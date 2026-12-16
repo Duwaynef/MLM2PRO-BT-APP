@@ -41,6 +41,22 @@ use crate::video::{ShotClipDownload, ShotClipSource, VideoFuture};
 pub const FILE_TRANSFER_PORT: u16 = 64646;
 /// CurveZMQ key bootstrap port for the file transfer channel.
 pub const FILE_TRANSFER_KEY_PORT: u16 = 64660;
+/// Where the unit serves files. Other ports than the default only in tests.
+#[derive(Debug, Clone, Copy)]
+pub struct TransferPorts {
+    pub data: u16,
+    pub key: u16,
+}
+
+impl Default for TransferPorts {
+    fn default() -> Self {
+        Self {
+            data: FILE_TRANSFER_PORT,
+            key: FILE_TRANSFER_KEY_PORT,
+        }
+    }
+}
+
 /// Download chunk size (`64 KiB`).
 pub const DOWNLOAD_CHUNK_SIZE: u64 = 65_536;
 /// Upload chunk size (`1 MiB`). The bridge only downloads, so this documented
@@ -53,6 +69,12 @@ pub const CHUNK_TIMEOUT_SECS: u64 = 20;
 pub const MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 /// Hard cap on total chunks in a single transfer.
 pub const MAX_CHUNKS: u64 = 8_192;
+
+/// Attempts per file. Each one starts over with a new socket, as the unit keeps
+/// its position in the file per connection.
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 2;
+/// Gives the unit time to let go of the failed connection: it accepts only one.
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -395,10 +417,23 @@ pub enum TransferError {
     Key(String),
     /// The `:64646` DEALER handshake failed.
     Handshake(String),
-    /// The device answered with something unusable.
+    /// The transfer broke off or got out of step: no answer, the wrong chunk or
+    /// a damaged one.
+    Interrupted(String),
+    /// The transfer cannot work, however often it is tried.
     Protocol(String),
     /// Local I/O failed.
     Io(String),
+}
+
+impl TransferError {
+    /// Whether a new connection may get the file after all.
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Key(_) | Self::Handshake(_) | Self::Interrupted(_) => true,
+            Self::Protocol(_) | Self::Io(_) => false,
+        }
+    }
 }
 
 impl std::fmt::Display for TransferError {
@@ -406,6 +441,7 @@ impl std::fmt::Display for TransferError {
         match self {
             TransferError::Key(e) => write!(f, "file-transfer key bootstrap failed: {e}"),
             TransferError::Handshake(e) => write!(f, "file-transfer handshake failed: {e}"),
+            TransferError::Interrupted(e) => write!(f, "file-transfer interrupted: {e}"),
             TransferError::Protocol(e) => write!(f, "file-transfer protocol error: {e}"),
             TransferError::Io(e) => write!(f, "file-transfer i/o error: {e}"),
         }
@@ -446,16 +482,31 @@ fn trace_chunk_reply(logger: &AppLogger, index: u64, parts: &[Vec<u8>]) {
 ///
 /// Writes into a sibling `.part.<pid>.<seq>` temporary file guarded by an RAII
 /// cleanup guard and atomically renames to `dest` only after `last_chunk` is
-/// verified and flushed. Runs entirely on the calling Tokio task — callers
+/// verified and flushed. A transfer that breaks off is started over once. Runs entirely on the calling Tokio task — callers
 /// spawn it so the shot / GSPro loop is never blocked.
 pub async fn download_file(
     ctx: &SharedContext,
     ip: &str,
     device_path: &str,
     dest: &Path,
+    ports: TransferPorts,
 ) -> Result<u64, TransferError> {
     let started = Instant::now();
-    let result = run_download(&ctx.logger, ip, device_path, dest).await;
+    let logger = &ctx.logger;
+    let mut attempt = 1;
+    let result = loop {
+        // Drops its socket before it returns.
+        match run_download(logger, ip, device_path, dest, ports).await {
+            Err(e) if e.is_transient() && attempt < MAX_DOWNLOAD_ATTEMPTS => {
+                logger.warn(format!(
+                    "FileTransfer: {device_path} attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS} failed: {e} - starting over in {RETRY_BACKOFF:?}"
+                ));
+                attempt += 1;
+                tokio::time::sleep(RETRY_BACKOFF).await;
+            }
+            result => break result,
+        }
+    };
     if let Err(e) = &result {
         ctx.logger.error(format!(
             "FileTransfer: {device_path} from {ip} failed after {} ms: {e}",
@@ -469,11 +520,21 @@ pub async fn download_file(
 pub struct ZmqClipSource {
     ctx: SharedContext,
     ip: String,
+    ports: TransferPorts,
 }
 
 impl ZmqClipSource {
     pub fn new(ctx: SharedContext, ip: impl Into<String>) -> Self {
-        Self { ctx, ip: ip.into() }
+        Self {
+            ctx,
+            ip: ip.into(),
+            ports: TransferPorts::default(),
+        }
+    }
+
+    pub fn with_ports(mut self, ports: TransferPorts) -> Self {
+        self.ports = ports;
+        self
     }
 }
 
@@ -483,9 +544,9 @@ impl ShotClipSource for ZmqClipSource {
         clip: ShotVideoAnnouncement,
         dest: PathBuf,
     ) -> VideoFuture<anyhow::Result<ShotClipDownload>> {
-        let (ctx, ip) = (self.ctx.clone(), self.ip.clone());
+        let (ctx, ip, ports) = (self.ctx.clone(), self.ip.clone(), self.ports);
         Box::pin(async move {
-            let bytes = download_file(&ctx, &ip, &clip.file_name, &dest).await?;
+            let bytes = download_file(&ctx, &ip, &clip.file_name, &dest, ports).await?;
             Ok(ShotClipDownload {
                 path: dest,
                 bytes,
@@ -502,11 +563,12 @@ async fn run_download(
     ip: &str,
     device_path: &str,
     dest: &Path,
+    ports: TransferPorts,
 ) -> Result<u64, TransferError> {
     let started = Instant::now();
     let addr: SocketAddr = ip
         .parse()
-        .map(|ip: std::net::IpAddr| SocketAddr::new(ip, FILE_TRANSFER_PORT))
+        .map(|ip: std::net::IpAddr| SocketAddr::new(ip, ports.data))
         .map_err(|e| TransferError::Protocol(format!("bad device IP {ip}: {e}")))?;
 
     logger.info(format!(
@@ -516,7 +578,7 @@ async fn run_download(
 
     let server_key = crate::launch_monitor::mlm2pro::kms::fetch_curve_server_key_on_port(
         ip,
-        FILE_TRANSFER_KEY_PORT,
+        ports.key,
     )
     .await
     .map_err(|e| TransferError::Key(e.to_string()))?;
@@ -552,7 +614,7 @@ async fn run_download(
     dealer
         .send(&[init.as_bytes()])
         .await
-        .map_err(|e| TransferError::Protocol(format!("init send failed: {e}")))?;
+        .map_err(|e| TransferError::Interrupted(format!("init send failed: {e}")))?;
 
     let mut written: u64 = 0;
     let mut index: u64 = 0;
@@ -568,7 +630,7 @@ async fn run_download(
         dealer
             .send(&[req.as_bytes()])
             .await
-            .map_err(|e| TransferError::Protocol(format!("chunk {index} request failed: {e}")))?;
+            .map_err(|e| TransferError::Interrupted(format!("chunk {index} request failed: {e}")))?;
 
         let parts = match tokio::time::timeout(
             Duration::from_secs(CHUNK_TIMEOUT_SECS),
@@ -579,13 +641,13 @@ async fn run_download(
             Ok(Ok(parts)) => parts,
             Ok(Err(e)) => {
                 best_effort_stop(logger, &mut dealer, index).await;
-                return Err(TransferError::Protocol(format!(
+                return Err(TransferError::Interrupted(format!(
                     "chunk {index} recv failed: {e}"
                 )));
             }
             Err(_) => {
                 best_effort_stop(logger, &mut dealer, index).await;
-                return Err(TransferError::Protocol(format!("chunk {index} timed out")));
+                return Err(TransferError::Interrupted(format!("chunk {index} timed out")));
             }
         };
 
@@ -599,7 +661,7 @@ async fn run_download(
                     parts.len()
                 ));
                 best_effort_stop(logger, &mut dealer, index).await;
-                return Err(TransferError::Protocol(format!("chunk {index}: {reason}")));
+                return Err(TransferError::Interrupted(format!("chunk {index}: {reason}")));
             }
         };
 
@@ -610,7 +672,7 @@ async fn run_download(
                 blob.len()
             ));
             best_effort_stop(logger, &mut dealer, index).await;
-            return Err(TransferError::Protocol(reason));
+            return Err(TransferError::Interrupted(reason));
         }
 
         let Some(next_written) = written

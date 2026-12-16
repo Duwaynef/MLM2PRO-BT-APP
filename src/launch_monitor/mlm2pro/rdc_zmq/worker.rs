@@ -87,9 +87,7 @@ impl RdcZmqClient {
         if let Ok(mut guard) = self.hitting_area.lock() {
             *guard = None;
         }
-        if let Ok(mut guard) = self.pending_shot.lock() {
-            guard.clear_session();
-        }
+        self.finish_pending_shot();
         self.ctx.set_native_rhost_connected(true);
         self.ctx.set_native_wifi_ip(&ip);
         self.ctx.set_lm_status("CONNECTED (FW4 RDC)");

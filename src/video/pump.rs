@@ -641,12 +641,12 @@ impl FramePump {
 
                 // Kill + reap the child BEFORE joining the stderr drainer
                 // thread so its stderr write end is guaranteed to close.
-                {
-                    let mut slot = child_slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(mut c) = slot.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
+                // Not while holding the slot: `stop_inner` locks it on the UI
+                // thread, which must not wait for a child that is slow to die.
+                let child = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(mut c) = child {
+                    let _ = c.kill();
+                    let _ = c.wait();
                 }
 
                 let err_tail = stderr_handle
@@ -712,7 +712,9 @@ impl FramePump {
     /// Signal + kill the child without touching the user-visible status.
     /// Killing unblocks a reader that is waiting on a stalled pipe, and
     /// notifying the condition variable wakes any paused/paced reader
-    /// immediately so it exits and reaps the child.
+    /// immediately so it exits and reaps the child. Called on the UI thread, also
+    /// by `Drop`: never waits for the child or the reader, and nobody may hold
+    /// the locks it takes while waiting for something.
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         {

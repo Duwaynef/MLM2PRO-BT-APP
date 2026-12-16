@@ -1,6 +1,6 @@
 use crate::ble::{
     format_bytes_dec, peripheral_name, rank_known_peripherals, write_characteristic_with_fallback,
-    ScanCandidates,
+    ScanCandidates, WriteOutcome,
 };
 use crate::launch_monitor::mlm2pro::crypto::{
     build_auth_request, build_initial_parameters, bytes_to_upper_hex, decrypt_aes256_cbc,
@@ -143,6 +143,15 @@ pub struct BluetoothManager {
     notif_abort: Arc<std::sync::Mutex<Option<AbortHandle>>>,
     heartbeat_abort: Arc<std::sync::Mutex<Option<AbortHandle>>>,
     searching: Arc<AtomicBool>,
+    /// Set by a disconnect the user asked for and cleared only by the next
+    /// explicit connect: until then nothing connects by itself.
+    user_disconnected: Arc<AtomicBool>,
+    /// Raised by every [`Self::disconnect`]. A search started before it
+    /// ([`Self::search_gen`]) is cancelled, even if the user has clicked
+    /// Connect again by the time it notices.
+    cancel_gen: Arc<AtomicU64>,
+    /// [`Self::cancel_gen`] when the running search started.
+    search_gen: Arc<AtomicU64>,
     cleaning_up: Arc<AtomicUsize>,
     /// Set by [`Self::retire`], never cleared.
     retired: Arc<AtomicBool>,
@@ -171,6 +180,9 @@ impl BluetoothManager {
             notif_abort: Arc::new(std::sync::Mutex::new(None)),
             heartbeat_abort: Arc::new(std::sync::Mutex::new(None)),
             searching: Arc::new(AtomicBool::new(false)),
+            user_disconnected: Arc::new(AtomicBool::new(false)),
+            cancel_gen: Arc::new(AtomicU64::new(0)),
+            search_gen: Arc::new(AtomicU64::new(0)),
             cleaning_up: Arc::new(AtomicUsize::new(0)),
             retired: Arc::new(AtomicBool::new(false)),
             setting_up: Arc::new(AtomicBool::new(false)),
@@ -200,6 +212,33 @@ impl BluetoothManager {
 
     fn is_retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Whether the running search has to stop.
+    fn search_cancelled(&self) -> bool {
+        self.is_cleaning_up()
+            || self.user_disconnected.load(Ordering::SeqCst)
+            || self.search_gen.load(Ordering::SeqCst) != self.cancel_gen.load(Ordering::SeqCst)
+    }
+
+    /// Completes once [`Self::search_cancelled`].
+    async fn until_search_cancelled(&self) {
+        while !self.search_cancelled() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Whether the background loop has to leave the device alone. The driver
+    /// carries this over when it switches the mode.
+    pub fn set_user_disconnected(&self, disconnected: bool) {
+        self.user_disconnected.store(disconnected, Ordering::SeqCst);
+    }
+
+    /// Whether the background loop may connect.
+    pub(super) fn may_auto_connect(&self, auto_start: bool) -> bool {
+        auto_start
+            && !self.user_disconnected.load(Ordering::SeqCst)
+            && !self.searching.load(Ordering::SeqCst)
     }
 
     /// Never connect again: cancels a running attempt and ends the reconnect
@@ -321,7 +360,7 @@ impl BluetoothManager {
         tokio::spawn(async move {
             let settings = mgr.ctx.get_settings();
             if mgr.is_selected(settings.monitors.mlm2pro.connection_mode)
-                && settings.launch_monitor.auto_start_launch_monitor
+                && mgr.may_auto_connect(settings.launch_monitor.auto_start_launch_monitor)
             {
                 mgr.discover_and_connect().await;
             }
@@ -350,7 +389,7 @@ impl BluetoothManager {
                 let connected = mgr.is_connected().await;
                 if connected {
                     mgr.refresh_rssi().await;
-                } else if auto_start && !mgr.searching.load(Ordering::SeqCst) {
+                } else if mgr.may_auto_connect(auto_start) {
                     mgr.discover_and_connect().await;
                 }
             }
@@ -384,11 +423,23 @@ impl BluetoothManager {
     }
 
     pub async fn manual_connect(&self) {
+        // Before the first wait, so that a later disconnect wins.
+        self.user_disconnected.store(false, Ordering::SeqCst);
+        let my_gen = self.cancel_gen.load(Ordering::SeqCst);
+        let superseded = || self.is_retired() || self.cancel_gen.load(Ordering::SeqCst) != my_gen;
         // Wait for any in-flight disconnect to finish before starting discovery.
         {
             let _lifecycle = self.lifecycle_lock.lock().await;
         }
-        if self.is_retired() {
+        // The search it cancelled may need a moment to end. One that is still
+        // wanted goes on, and serves this request as well.
+        while self.searching.load(Ordering::SeqCst)
+            && self.search_gen.load(Ordering::SeqCst) != my_gen
+            && !superseded()
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        if superseded() {
             return;
         }
         self.connection_attempts.store(0, Ordering::SeqCst);
@@ -401,7 +452,9 @@ impl BluetoothManager {
             return;
         }
         let _searching_guard = FlagGuard::new(&self.searching);
-        if self.is_cleaning_up() {
+        let cancel_gen = self.cancel_gen.load(Ordering::SeqCst);
+        self.search_gen.store(cancel_gen, Ordering::SeqCst);
+        if self.search_cancelled() {
             return;
         }
 
@@ -431,7 +484,7 @@ impl BluetoothManager {
         // (a `BlueZ*` GAP name alone never short-circuits the scan; see `MatchStrength`).
         if let Ok(Ok(known)) = tokio::time::timeout(BLE_GATT_TIMEOUT, adapter.peripherals()).await {
             for (strength, p) in rank_known_peripherals(&filter, known).await {
-                if self.is_cleaning_up() {
+                if self.search_cancelled() {
                     return Ok(());
                 }
                 if !strength.is_confident() {
@@ -460,7 +513,7 @@ impl BluetoothManager {
             ScanCandidates::new(tokio::time::Instant::now(), Duration::from_secs(12));
 
         while !candidates.is_done(tokio::time::Instant::now()) {
-            if self.is_cleaning_up() {
+            if self.search_cancelled() {
                 break;
             }
             tokio::select! {
@@ -487,7 +540,7 @@ impl BluetoothManager {
 
         let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, adapter.stop_scan()).await;
 
-        if self.is_cleaning_up() {
+        if self.search_cancelled() {
             return Ok(());
         }
 
@@ -520,13 +573,13 @@ impl BluetoothManager {
                 .logger
                 .error("Bluetooth Manager: Failed to connect after 5 attempts.");
             self.ctx.set_lm_status("NOT CONNECTED");
-            self.disconnect().await;
+            self.tear_down_link().await;
             self.connection_attempts.store(0, Ordering::SeqCst);
             return false;
         }
 
         let _lifecycle = self.lifecycle_lock.lock().await;
-        if self.is_cleaning_up() {
+        if self.search_cancelled() {
             return false;
         }
 
@@ -565,7 +618,14 @@ impl BluetoothManager {
             );
         }
 
-        match tokio::time::timeout(BLE_CONNECT_TIMEOUT, p.connect()).await {
+        let connected = tokio::select! {
+            result = tokio::time::timeout(BLE_CONNECT_TIMEOUT, p.connect()) => result,
+            () = self.until_search_cancelled() => {
+                self.drop_cancelled_link(&p).await;
+                return false;
+            }
+        };
+        match connected {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 self.ctx
@@ -603,6 +663,11 @@ impl BluetoothManager {
                 self.ctx.set_lm_status("NOT CONNECTED");
                 return false;
             }
+        }
+
+        if self.search_cancelled() {
+            self.drop_cancelled_link(&p).await;
+            return false;
         }
 
         let chars = extract_characteristics(&p);
@@ -652,7 +717,9 @@ impl BluetoothManager {
         self.ctx.set_lm_status("SENDING AUTH REQUEST");
 
         let auth_ok = if let Some(auth_char) = &chars.auth_request {
-            self.write_characteristic(&p, auth_char, &auth_bytes).await
+            self.write_characteristic(&p, auth_char, &auth_bytes)
+                .await
+                .is_ok()
         } else {
             false
         };
@@ -671,6 +738,14 @@ impl BluetoothManager {
         self.ctx.logger.debug("Auth request sent.");
         self.start_heartbeat(conn_gen);
         true
+    }
+
+    /// The user disconnected while `p` was still being connected.
+    async fn drop_cancelled_link(&self, p: &Peripheral) {
+        self.ctx
+            .logger
+            .info("Bluetooth: connection attempt cancelled by a disconnect");
+        let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
     }
 
     async fn subscribe_all(&self, p: &Peripheral, chars: &DeviceChars) -> bool {
@@ -908,7 +983,7 @@ impl BluetoothManager {
                     .logger
                     .warn(format!("### Unknown WRITE RESPONSE type: {byte2}"));
                 if self.connection_gen.load(Ordering::SeqCst) == conn_gen {
-                    self.disconnect().await;
+                    self.tear_down_link().await;
                     self.discover_and_connect().await;
                 }
                 return;
@@ -1135,6 +1210,12 @@ impl BluetoothManager {
                 self.ctx.set_lm_status("CONNECTED, DISARMED");
                 self.ctx.logger.info("BluetoothManager: device disarmed");
             }
+            // Answer to ARM. `2` (ready) follows and sets the status.
+            5 if decrypted.len() > 1 && decrypted[1] == 0 => {
+                self.ctx
+                    .logger
+                    .debug("BluetoothManager: device armed (no longer disarmed)");
+            }
             code => {
                 self.ctx.logger.warn(format!(
                     "Unknown or unhandled EVENT code {code}: {}",
@@ -1239,7 +1320,10 @@ impl BluetoothManager {
                 }
 
                 if let Some(hb) = &chars.heartbeat {
-                    let _ = mgr.write_characteristic(&p, hb, &[0x01]).await;
+                    let sent = mgr.write_characteristic(&p, hb, &[0x01]).await;
+                    if sent == WriteOutcome::LinkClosed {
+                        break;
+                    }
                 }
                 sleep(Duration::from_secs(2)).await;
             }
@@ -1269,7 +1353,17 @@ impl BluetoothManager {
         }
     }
 
+    /// Disconnect and stay disconnected until [`Self::manual_connect`]: cancels
+    /// a running search and keeps the reconnect loop from starting another.
     pub async fn disconnect(&self) {
+        self.user_disconnected.store(true, Ordering::SeqCst);
+        self.cancel_gen.fetch_add(1, Ordering::SeqCst);
+        self.ctx.set_lm_status("DISCONNECTING...");
+        self.tear_down_link().await;
+    }
+
+    /// Drop the current link. The reconnect loop may open a new one.
+    async fn tear_down_link(&self) {
         let _cleaning_guard = CounterGuard::new(&self.cleaning_up);
         let _lifecycle = self.lifecycle_lock.lock().await;
         self.connection_gen.fetch_add(1, Ordering::SeqCst);
@@ -1312,7 +1406,7 @@ impl BluetoothManager {
         if let (Some(p), Some(chars)) = (p_opt, c_opt) {
             if let Some(cmd) = &chars.command {
                 if let Ok(enc) = encrypt_aes256_cbc(data, &DEFAULT_KEY) {
-                    return self.write_characteristic(&p, cmd, &enc).await;
+                    return self.write_characteristic(&p, cmd, &enc).await.is_ok();
                 }
             }
         }
@@ -1329,7 +1423,7 @@ impl BluetoothManager {
         if let (Some(p), Some(chars)) = (p_opt, c_opt) {
             if let Some(cfg) = &chars.configure {
                 if let Ok(enc) = encrypt_aes256_cbc(data, &DEFAULT_KEY) {
-                    return self.write_characteristic(&p, cfg, &enc).await;
+                    return self.write_characteristic(&p, cfg, &enc).await.is_ok();
                 }
             }
         }
@@ -1341,10 +1435,11 @@ impl BluetoothManager {
         p: &Peripheral,
         char_: &Characteristic,
         data: &[u8],
-    ) -> bool {
+    ) -> WriteOutcome {
+        let conn_gen = self.connection_gen.load(Ordering::SeqCst);
         // Without response, like the official Android app, where the device
         // offers it.
-        write_characteristic_with_fallback(
+        let outcome = write_characteristic_with_fallback(
             p,
             char_,
             data,
@@ -1353,7 +1448,39 @@ impl BluetoothManager {
             &self.ctx.logger,
             "Bluetooth",
         )
-        .await
+        .await;
+        if outcome == WriteOutcome::LinkClosed {
+            // Not from here: the caller may hold the lifecycle lock, or be one of
+            // the tasks that end with the link.
+            let mgr = self.clone();
+            tokio::spawn(async move { mgr.drop_lost_link(conn_gen).await });
+        }
+        outcome
+    }
+
+    /// The device closed the connection `conn_gen`: clean up without writing to
+    /// it any more. This is no disconnect by the user, so the reconnect loop may
+    /// open a new one. Does nothing if the link was dropped already.
+    async fn drop_lost_link(&self, conn_gen: u64) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if !self.is_current_gen(conn_gen) {
+            return;
+        }
+        let peripheral = self.peripheral.lock().await.take();
+        let chars = self.chars.lock().await.take();
+        if peripheral.is_none() && chars.is_none() {
+            return;
+        }
+        self.connection_gen.fetch_add(1, Ordering::SeqCst);
+        self.abort_connection_tasks();
+        self.is_armed.store(false, Ordering::SeqCst);
+        self.ctx
+            .logger
+            .warn("Bluetooth: connection to the device lost; cleaning up");
+        self.ctx.set_lm_status("DISCONNECTED");
+        if let Some(p) = peripheral {
+            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+        }
     }
 
     pub async fn test_web_api(&self) {
@@ -1457,6 +1584,140 @@ mod tests {
     fn arm_and_disarm_command_bytes_match_protocol() {
         assert_eq!(CMD_ARM, [0x01, 0x0D, 0x00, 0x01, 0x00, 0x00, 0x00]);
         assert_eq!(CMD_DISARM, [0x01, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    fn test_manager(tag: &str) -> (BluetoothManager, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "mlm2pro-bluetooth-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        (BluetoothManager::new(ctx), dir)
+    }
+
+    /// The reconnect loop used to search again right after a disconnect.
+    #[tokio::test]
+    async fn nothing_connects_by_itself_after_a_user_disconnect() {
+        let (mgr, dir) = test_manager("stay");
+        assert!(mgr.may_auto_connect(true));
+        assert!(!mgr.may_auto_connect(false));
+
+        mgr.disconnect().await;
+        assert!(!mgr.may_auto_connect(true));
+        mgr.discover_and_connect().await;
+        assert_eq!(mgr.ctx.snapshot().lm_status, "DISCONNECTED");
+        assert!(!mgr.searching.load(Ordering::SeqCst));
+
+        // A link that was dropped for other reasons may come back.
+        mgr.set_user_disconnected(false);
+        mgr.tear_down_link().await;
+        assert!(mgr.may_auto_connect(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A write found the connection closed while the status still said CONNECTED.
+    #[tokio::test]
+    async fn a_lost_link_is_dropped_once_and_may_come_back() {
+        let (mgr, dir) = test_manager("lost");
+        let link_up = || async {
+            *mgr.chars.lock().await = Some(DeviceChars {
+                auth_request: None,
+                command: None,
+                configure: None,
+                events: None,
+                heartbeat: None,
+                measurement: None,
+                write_response: None,
+            });
+            mgr.is_armed.store(true, Ordering::SeqCst);
+            mgr.heartbeat_running.store(true, Ordering::SeqCst);
+            mgr.ctx.set_lm_status("CONNECTED, READY");
+            mgr.connection_gen.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let lost = link_up().await;
+        mgr.drop_lost_link(lost).await;
+        assert_eq!(mgr.ctx.snapshot().lm_status, "DISCONNECTED");
+        assert!(mgr.chars.lock().await.is_none());
+        assert!(!mgr.is_armed() && !mgr.heartbeat_running.load(Ordering::SeqCst));
+        assert!(!mgr.is_current_gen(lost));
+        assert!(mgr.may_auto_connect(true), "the user did not disconnect");
+
+        // A late report about the old link leaves the new one alone.
+        let new = link_up().await;
+        mgr.drop_lost_link(lost).await;
+        assert_eq!(mgr.ctx.snapshot().lm_status, "CONNECTED, READY");
+        assert!(mgr.is_current_gen(new) && mgr.is_armed());
+
+        // The user's disconnect still counts when its own writes fail.
+        mgr.disconnect().await;
+        mgr.ctx.set_lm_status("as it was");
+        mgr.drop_lost_link(mgr.connection_gen.load(Ordering::SeqCst)).await;
+        assert_eq!(mgr.ctx.snapshot().lm_status, "as it was");
+        assert!(!mgr.may_auto_connect(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `5, 0` answers ARM and is followed by `2`.
+    #[tokio::test]
+    async fn event_5_tells_disarmed_from_armed() {
+        let (mgr, dir) = test_manager("event5");
+        mgr.ctx.logger.set_level(crate::logger::LogLevel::Debug);
+        let event = |code: u8, value: u8| {
+            let mut plain = [0u8; 20];
+            (plain[0], plain[1]) = (code, value);
+            encrypt_aes256_cbc(&plain, &DEFAULT_KEY).unwrap()
+        };
+        let status = || mgr.ctx.snapshot().lm_status;
+        mgr.handle_event_notification(&event(5, 1)).await;
+        assert_eq!(status(), "CONNECTED, DISARMED");
+        mgr.handle_event_notification(&event(5, 0)).await;
+        assert_eq!(status(), "CONNECTED, DISARMED", "ready comes with 2");
+        mgr.handle_event_notification(&event(2, 0)).await;
+        assert_eq!(status(), "CONNECTED, READY");
+        let log = || std::fs::read_to_string(dir.join("appLog.log")).unwrap();
+        assert!(log().contains("device armed"), "{}", log());
+        assert!(!log().contains("unhandled EVENT"), "{}", log());
+        mgr.handle_event_notification(&event(5, 9)).await;
+        assert!(log().contains("unhandled EVENT code 5"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Disconnect, then Connect before the old search has noticed.
+    #[tokio::test]
+    async fn a_disconnect_cancels_the_running_search_for_good() {
+        let (mgr, dir) = test_manager("cancel");
+        let begin_search = || {
+            let cancel_gen = mgr.cancel_gen.load(Ordering::SeqCst);
+            mgr.search_gen.store(cancel_gen, Ordering::SeqCst);
+        };
+        begin_search();
+        assert!(!mgr.search_cancelled());
+        mgr.disconnect().await;
+        tokio::time::timeout(Duration::from_secs(1), mgr.until_search_cancelled())
+            .await
+            .expect("cancelled");
+        mgr.set_user_disconnected(false);
+        assert!(mgr.search_cancelled(), "only a new search may go on");
+        begin_search();
+        assert!(!mgr.search_cancelled());
+
+        // Connect waits for the old search, and a later Disconnect wins.
+        mgr.searching.store(true, Ordering::SeqCst);
+        mgr.cancel_gen.fetch_add(1, Ordering::SeqCst);
+        let mut connect = Box::pin(mgr.manual_connect());
+        tokio::time::timeout(Duration::from_millis(150), &mut connect)
+            .await
+            .expect_err("waits");
+        mgr.disconnect().await;
+        tokio::time::timeout(Duration::from_secs(1), connect)
+            .await
+            .expect("given up");
+        assert_eq!(mgr.ctx.snapshot().lm_status, "DISCONNECTED");
+        assert!(!mgr.may_auto_connect(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// DEF-05 regression: the WRITE_RESPONSE queue must stay bounded at 64

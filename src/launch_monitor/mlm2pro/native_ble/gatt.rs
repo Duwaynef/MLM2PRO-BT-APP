@@ -212,6 +212,7 @@ pub(super) async fn gatt_write(
 ) -> bool {
     write_characteristic_with_fallback(p, ch, data, false, GATT_OP_TIMEOUT, logger, "Native BLE")
         .await
+        .is_ok()
 }
 
 pub(super) async fn gatt_subscribe(p: &Peripheral, ch: &Characteristic) -> Result<(), String> {

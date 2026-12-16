@@ -6,11 +6,38 @@ use btleplug::platform::Peripheral;
 use std::fmt::Write as _;
 use tokio::time::Duration;
 
+/// How a GATT write ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Written,
+    Failed,
+    /// The connection is gone, so no later write can succeed either.
+    LinkClosed,
+}
+
+impl WriteOutcome {
+    pub fn is_ok(self) -> bool {
+        self == Self::Written
+    }
+}
+
+/// Whether `error` says that the connection is gone. Windows closes the GATT
+/// objects of a lost device (`RO_E_CLOSED`), and may do so well before it reports
+/// the device as disconnected.
+fn is_link_closed(error: &btleplug::Error) -> bool {
+    if matches!(error, btleplug::Error::NotConnected) {
+        return true;
+    }
+    let text = error.to_string();
+    text.contains("0x80000013") || text.contains("object has been closed")
+}
+
 /// Write `data` to GATT characteristic `ch` with a per-attempt timeout and
 /// automatic fallback to the alternate `WriteType` when supported.
 ///
 /// Logs any write error or timeout even when no fallback `WriteType` exists,
-/// and logs only the payload byte length (never raw bytes).
+/// and logs only the payload byte length (never raw bytes). A closed link is not
+/// tried again.
 pub async fn write_characteristic_with_fallback(
     p: &Peripheral,
     ch: &Characteristic,
@@ -19,7 +46,7 @@ pub async fn write_characteristic_with_fallback(
     timeout: Duration,
     logger: &AppLogger,
     label: &str,
-) -> bool {
+) -> WriteOutcome {
     let has_without = ch
         .properties
         .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
@@ -35,8 +62,17 @@ pub async fn write_characteristic_with_fallback(
         WriteType::WithResponse
     };
 
+    let link_closed = |e: btleplug::Error| {
+        logger.warn(format!(
+            "{label}: cannot write {} ({}B) - the connection is closed: {e}",
+            ch.uuid,
+            data.len()
+        ));
+        WriteOutcome::LinkClosed
+    };
     let primary_err = match tokio::time::timeout(timeout, p.write(ch, data, primary)).await {
-        Ok(Ok(())) => return true,
+        Ok(Ok(())) => return WriteOutcome::Written,
+        Ok(Err(e)) if is_link_closed(&e) => return link_closed(e),
         Ok(Err(e)) => e.to_string(),
         Err(_) => format!("timed out after {}ms", timeout.as_millis()),
     };
@@ -55,11 +91,12 @@ pub async fn write_characteristic_with_fallback(
             primary,
             ch.properties
         ));
-        return false;
+        return WriteOutcome::Failed;
     };
 
     match tokio::time::timeout(timeout, p.write(ch, data, fallback)).await {
-        Ok(Ok(())) => true,
+        Ok(Ok(())) => WriteOutcome::Written,
+        Ok(Err(e)) if is_link_closed(&e) => link_closed(e),
         Ok(Err(e)) => {
             logger.error(format!(
                 "{label}: failed to write {} ({}B, props={:?}): primary {:?} -> {primary_err}; fallback {:?} -> {e}",
@@ -69,7 +106,7 @@ pub async fn write_characteristic_with_fallback(
                 primary,
                 fallback
             ));
-            false
+            WriteOutcome::Failed
         }
         Err(_) => {
             logger.warn(format!(
@@ -81,7 +118,7 @@ pub async fn write_characteristic_with_fallback(
                 fallback,
                 timeout.as_millis()
             ));
-            false
+            WriteOutcome::Failed
         }
     }
 }
@@ -105,6 +142,18 @@ pub fn format_bytes_dec(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_links_are_told_from_failed_writes() {
+        let other = |text: &str| btleplug::Error::Other(text.to_string().into());
+        // As logged on Windows.
+        let closed = "Error { code: HRESULT(0x80000013), message: \"The object has been closed.\" }";
+        assert!(is_link_closed(&other(closed)));
+        assert!(is_link_closed(&other("HRESULT(0x80000013): Das Objekt wurde geschlossen.")));
+        assert!(is_link_closed(&btleplug::Error::NotConnected));
+        assert!(!is_link_closed(&other("GATT Protocol Error: Write Not Permitted")));
+        assert!(!is_link_closed(&btleplug::Error::PermissionDenied));
+    }
 
     #[test]
     fn format_bytes_dec_formats_without_trailing_separator() {

@@ -47,18 +47,28 @@ fn default_port(settings: &OpenConnectSettings) -> u16 {
     }
 }
 
-fn flags(message: &OpenConnectApiMessage) -> String {
+fn flags(message: &OpenConnectApiMessage, split: bool) -> String {
     let Some(o) = &message.shot_data_options else {
         return "-".to_string();
     };
     let flags = [
         (o.contains_ball_data, "Ball"),
         (o.contains_club_data, "Club"),
+        // Before the rest, so that a narrow column does not cut it off.
+        (split, "(split)"),
         (o.launch_monitor_is_ready, "Ready"),
         (o.is_heart_beat, "HB"),
     ];
     let set: Vec<&str> = flags.iter().filter(|f| f.0).map(|f| f.1).collect();
     set.join(" ")
+}
+
+/// The JSON of a shot; both packets if it arrived split.
+fn shot_json(shot: &Shot) -> String {
+    match &shot.club_raw {
+        Some(club) => format!("{}\n\n{}", pretty_json(&shot.raw), pretty_json(club)),
+        None => shot.raw.clone(),
+    }
 }
 
 fn pretty_json(raw: &str) -> String {
@@ -313,7 +323,7 @@ impl TesterWindow {
         egui::SidePanel::right("shot_json")
             .default_width(300.0)
             .show_inside(ui, |ui| {
-                json_preview(ui, selected.map(|s| s.raw.as_str()));
+                json_preview(ui, selected.map(shot_json).as_deref());
             });
         egui::CentralPanel::default().show_inside(ui, |ui| {
             ui.style_mut().interaction.selectable_labels = false;
@@ -354,7 +364,7 @@ impl TesterWindow {
                             ball(|b| b.vla, 1),
                             ball(|b| b.total_spin, 0),
                             shot.club.clone(),
-                            flags(m),
+                            flags(m, shot.split),
                         ] {
                             row.col(|ui| {
                                 ui.label(cell);

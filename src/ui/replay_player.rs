@@ -118,6 +118,8 @@ pub(crate) struct ReplayPlayer {
     /// The clips of `tile_a` and `tile_b`.
     clip_a: Option<ClipFrames>,
     clip_b: Option<ClipFrames>,
+    /// Shot shown last, and whether it had a clip for each angle.
+    seen: Option<(String, [bool; 2])>,
     /// What `clip_a` and `clip_b` were opened for: shot id and slots with a clip.
     clips_of: Option<(String, [Option<u8>; 2])>,
     /// Both tiles are to show the frame at the current position as soon as it is
@@ -157,6 +159,7 @@ impl ReplayPlayer {
             tile_b: ReplayTile::default(),
             clip_a: None,
             clip_b: None,
+            seen: None,
             clips_of: None,
             still_wanted: false,
             scrubbing: None,
@@ -177,6 +180,7 @@ impl ReplayPlayer {
         shots_dir: &Path,
         id_prefix: &str,
     ) {
+        self.show_new_clips(shot, shots_dir);
         self.tick(ui.ctx(), shot, shots_dir);
         render_metrics(ui, shot);
         ui.add_space(6.0);
@@ -187,6 +191,29 @@ impl ReplayPlayer {
         // Only while playing or awaiting a paused preview frame.
         if self.needs_repaint() {
             ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+        }
+    }
+
+    /// The clips of a shot arrive one after the other. Show the second one as
+    /// well as soon as it is there, at the position of the first. Nobody can have
+    /// chosen against it: with one clip there is only one angle to choose.
+    fn show_new_clips(&mut self, shot: &StoredShot, shots_dir: &Path) {
+        let clips = [shot.angle1.is_some(), shot.angle2.is_some()];
+        let seen = self.seen.replace((shot.id.clone(), clips));
+        let arrived = seen.is_some_and(|(id, before)| id == shot.id && before != clips);
+        let angle = ReplayAngle::for_shot(shot);
+        if !arrived || self.angle == angle {
+            return;
+        }
+        self.angle = angle;
+        self.tile_a.clear_texture();
+        self.tile_b.clear_texture();
+        if self.playing {
+            self.start_pumps(shot, shots_dir);
+        } else {
+            self.pump_a.stop();
+            self.pump_b.stop();
+            self.still_wanted = true;
         }
     }
 
@@ -831,7 +858,9 @@ fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) {
     let spin_axis = format!("{:.1}", s.spin_axis);
     let hla = format!("{:.1}", s.hla);
     let vla = format!("{:.1}", s.vla);
-    let metrics: [(&str, &str, &str); 9] = [
+    let attack = s.attack_angle.map(|a| format!("{a:.1}"));
+    let path = s.club_path.map(|a| format!("{a:.1}"));
+    let mut metrics: Vec<(&str, &str, &str)> = vec![
         ("Result", s.result.as_str(), ""),
         ("Club", s.club.as_str(), ""),
         ("Ball Speed", ball_speed.as_str(), "mph"),
@@ -842,6 +871,9 @@ fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) {
         ("Launch H", hla.as_str(), "°"),
         ("Launch V", vla.as_str(), "°"),
     ];
+    for (label, angle) in [("Attack", &attack), ("Club Path", &path)] {
+        metrics.extend(angle.as_ref().map(|a| (label, a.as_str(), "°")));
+    }
     // One row, or two if they would get too narrow. Tiles do not wrap by
     // themselves: they would make the window's content wider than the window.
     const GAP: f32 = 8.0;
@@ -853,7 +885,11 @@ fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) {
         ((available - GAP * (columns - 1.0)) / columns - chrome).floor()
     };
     let one_row = inner(metrics.len()) >= MIN_WIDTH;
-    let columns = if one_row { metrics.len() } else { 5 };
+    let columns = if one_row {
+        metrics.len()
+    } else {
+        metrics.len().div_ceil(2)
+    };
     for (row, metrics) in metrics.chunks(columns).enumerate() {
         if row > 0 {
             ui.add_space(6.0);
@@ -931,6 +967,8 @@ mod tests {
                 vla: 18.0,
                 back_spin: 6500.0,
                 side_spin: 0.0,
+                attack_angle: None,
+                club_path: None,
             },
         );
         if angles >= 1 {
@@ -1037,6 +1075,36 @@ mod tests {
             assert!((seek.min.x - video.min.x).abs() < 0.5, "{angle:?}");
             assert!(seek.min.y >= video.max.y - 0.5, "below the video");
             assert!(seek.min.y - video.max.y < 12.0, "directly under it");
+        }
+    }
+
+    /// The swing video opens the window, the impact video follows.
+    #[test]
+    fn a_second_clip_joins_the_first_once_it_arrives() {
+        let dir = std::env::temp_dir();
+        for (first, second) in [(1, 2), (2, 1)] {
+            let clip = |shot: &mut StoredShot, slot: i32| match slot {
+                1 => shot.angle1 = Some("angle_1.mp4".into()),
+                _ => shot.angle2 = Some("angle_2.mp4".into()),
+            };
+            let mut shot = sample_shot("shot-0001-1", 0);
+            clip(&mut shot, first);
+            let mut player = ReplayPlayer::new(40, ReplayAngle::for_shot(&shot));
+            player.show_new_clips(&shot, &dir);
+            assert_ne!(player.angle, ReplayAngle::SideBySide);
+            player.timeline.seek(0.5);
+
+            clip(&mut shot, second);
+            player.show_new_clips(&shot, &dir);
+            assert_eq!(player.angle, ReplayAngle::SideBySide);
+            assert!(player.still_wanted, "both get a picture");
+            assert_eq!(player.timeline.position, 0.5);
+
+            // From now on it is the user's choice, as it is for other shots.
+            player.angle = ReplayAngle::Angle1;
+            player.show_new_clips(&shot, &dir);
+            player.show_new_clips(&sample_shot("shot-0002-2", 2), &dir);
+            assert_eq!(player.angle, ReplayAngle::Angle1);
         }
     }
 

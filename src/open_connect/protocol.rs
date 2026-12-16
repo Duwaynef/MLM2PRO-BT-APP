@@ -88,7 +88,11 @@ pub struct OpenConnectApiMessage {
         default = "default_api_version"
     )]
     pub api_version: String,
-    #[serde(alias = "ballData", default)]
+    #[serde(
+        alias = "ballData",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ball_data: Option<BallData>,
     #[serde(alias = "clubData", default)]
     pub club_data: Option<ClubData>,
@@ -174,6 +178,37 @@ impl OpenConnectApiMessage {
         }
     }
 
+    /// First of two split packets: flagged to contain the ball data only. Club
+    /// data known already stays in here for the shot list; [`Self::to_json`]
+    /// does not send it.
+    pub fn ball_only(mut self) -> Self {
+        if let Some(options) = &mut self.shot_data_options {
+            options.contains_club_data = false;
+        }
+        self
+    }
+
+    /// Second of two split packets: the club data of the ball that was sent with
+    /// the same shot number.
+    pub fn club_only(mut self) -> Self {
+        self.ball_data = None;
+        if let Some(options) = &mut self.shot_data_options {
+            options.contains_ball_data = false;
+            options.contains_club_data = true;
+        }
+        self
+    }
+
+    /// Whether this is a [`Self::club_only`] packet.
+    pub fn is_club_only(&self) -> bool {
+        self.ball_data.is_none()
+            && self.club_data.is_some()
+            && self
+                .shot_data_options
+                .as_ref()
+                .is_some_and(|o| o.contains_club_data && !o.contains_ball_data)
+    }
+
     pub fn random_test_shot(shot_number: i32, pretend_square_golf: bool) -> Self {
         let mut rng = rand::thread_rng();
         let speed = round1(rng.gen_range(30.0..160.0));
@@ -204,6 +239,13 @@ impl OpenConnectApiMessage {
 
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         validate_message_floats(self)?;
+        let has_club = |o: &ShotDataOptions| o.contains_club_data;
+        if self.club_data.is_some() && !self.shot_data_options.as_ref().is_none_or(has_club) {
+            return serde_json::to_string(&Self {
+                club_data: None,
+                ..self.clone()
+            });
+        }
         serde_json::to_string(self)
     }
 
@@ -377,6 +419,8 @@ pub fn shot_record_from_msg(
         vla: msg.ball_data.as_ref().map(|b| b.vla).unwrap_or(0.0),
         back_spin: msg.ball_data.as_ref().map(|b| b.back_spin).unwrap_or(0.0),
         side_spin: msg.ball_data.as_ref().map(|b| b.side_spin).unwrap_or(0.0),
+        attack_angle: msg.club_data.as_ref().and_then(|c| c.angle_of_attack),
+        club_path: msg.club_data.as_ref().and_then(|c| c.path),
     }
 }
 
@@ -589,6 +633,52 @@ mod tests {
         assert_eq!(sv["DeviceID"], "SquareGolf");
         assert_eq!(sv["ShotNumber"], 5);
         assert_eq!(sv["BallData"]["Speed"], 140.0);
+    }
+
+    /// GSPro takes a shot in two packets that share the shot number.
+    #[test]
+    fn split_packets_say_what_they_contain() {
+        let ball = BallData {
+            speed: 140.0,
+            spin_axis: 1.5,
+            total_spin: 3000.0,
+            back_spin: 2999.0,
+            side_spin: 79.0,
+            hla: 0.5,
+            vla: 14.0,
+        };
+        let club = ClubData {
+            angle_of_attack: Some(-4.5),
+            path: Some(1.7),
+            ..ClubData::from_speed(100.0)
+        };
+        let shot = OpenConnectApiMessage::new_shot(7, false, ball, Some(club), true);
+        assert!(!shot.is_club_only());
+        let json = |msg: &OpenConnectApiMessage| -> serde_json::Value {
+            serde_json::from_str(&msg.build_payload(false).unwrap()).unwrap()
+        };
+
+        let first = shot.clone().ball_only();
+        assert!(!first.is_club_only());
+        assert!(first.club_data.is_some(), "kept for the shot list");
+        let v = json(&first);
+        assert_eq!(v["ShotNumber"], 7);
+        assert_eq!(v["BallData"]["Speed"], 140.0);
+        assert!(v["ClubData"].is_null(), "{v}");
+        assert_eq!(v["ShotDataOptions"]["ContainsBallData"], true);
+        assert_eq!(v["ShotDataOptions"]["ContainsClubData"], false);
+
+        let second = shot.club_only();
+        assert!(second.is_club_only());
+        let v = json(&second);
+        assert_eq!(v["ShotNumber"], 7);
+        assert!(v.get("BallData").is_none(), "{v}");
+        assert_eq!(v["ClubData"]["Speed"], 100.0);
+        assert_eq!(v["ClubData"]["AngleOfAttack"], -4.5);
+        assert_eq!(v["ClubData"]["Path"], 1.7);
+        assert_eq!(v["ShotDataOptions"]["ContainsBallData"], false);
+        assert_eq!(v["ShotDataOptions"]["ContainsClubData"], true);
+        assert_eq!(v["ShotDataOptions"]["IsHeartBeat"], false);
     }
 
     #[test]

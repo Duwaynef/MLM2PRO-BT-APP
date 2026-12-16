@@ -89,6 +89,7 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         );
 
         // ── Launch monitor card ────────────────────────────────────────────
+        let mut clicked = None;
         collapsible_card(
             ui,
             card_width,
@@ -162,13 +163,24 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                                 button = button.on_hover_text(action.hover);
                             }
                             if button.clicked() {
-                                app.ctx.send((action.command)());
+                                clicked = Some((action.command)());
                             }
                         }
                     });
                 }
             },
         );
+        if let Some(command) = clicked {
+            let cx = MonitorUiContext {
+                ctx: &app.ctx,
+                state,
+            };
+            let held_back = matches!(command, MonitorCommand::Connect)
+                && app.monitor_panel.intercept_connect(&ctx, &cx);
+            if !held_back {
+                app.ctx.send(command);
+            }
+        }
 
         // ── Putting card ────────────────────────────────────────────────
         collapsible_card(
@@ -512,7 +524,7 @@ fn collapsible_card(
 }
 
 /// Columns of the shot table, and the widest text each usually has.
-const SHOT_COLUMNS: [(&str, &str); 13] = [
+const SHOT_COLUMNS: [(&str, &str); 15] = [
     ("Shot", "000"),
     ("Result", "Invalid"),
     ("Club", "PT"),
@@ -525,6 +537,8 @@ const SHOT_COLUMNS: [(&str, &str); 13] = [
     ("VLaunch", "-00.0 °"),
     ("Back Spin", "00000 rpm"),
     ("Side Spin", "-0000 rpm"),
+    ("Attack", "-00.0 °"),
+    ("Path", "-00.0 °"),
     ("Replay", ""),
 ];
 
@@ -709,6 +723,11 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 row.col(|ui| {
                     ui.label(format!("{:.0} rpm", s.side_spin));
                 });
+                for angle in [s.attack_angle, s.club_path] {
+                    row.col(|ui| {
+                        ui.label(angle.map_or("--".to_string(), |a| format!("{a:.1} °")));
+                    });
+                }
                 row.col(|ui| {
                     // Per-shot replay: opens that shot in a dedicated OS
                     // window (metrics + both angles + scrub + speed).

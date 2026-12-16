@@ -107,6 +107,10 @@ pub struct Shot {
     pub club: String,
     pub left_handed: bool,
     pub raw: String,
+    /// The club data arrived in a second packet with the same shot number.
+    pub split: bool,
+    /// That second packet, if `split`.
+    pub club_raw: Option<String>,
 }
 
 pub struct State {
@@ -204,6 +208,9 @@ impl State {
             return None;
         }
         self.add_log(Direction::Rx, raw.clone(), false);
+        if message.is_club_only() && self.merge_club_data(&message, &raw) {
+            return self.ack_mode.response();
+        }
         self.shot_count += 1;
         let shot = Shot {
             id: self.id(),
@@ -212,12 +219,38 @@ impl State {
             club: self.club.to_string(),
             left_handed: self.left_handed,
             raw,
+            split: false,
+            club_raw: None,
         };
         self.shots.push(shot);
         if self.shots.len() > MAX_SHOTS {
             self.shots.remove(0);
         }
         self.ack_mode.response()
+    }
+
+    /// Adds the second packet of a split shot to the last shot. Returns `false`
+    /// if that one is not waiting for it.
+    fn merge_club_data(&mut self, message: &OpenConnectApiMessage, raw: &str) -> bool {
+        let Some(shot) = self.shots.last_mut().filter(|s| {
+            s.message.shot_number == message.shot_number
+                && s.message.ball_data.is_some()
+                && s.message.club_data.is_none()
+        }) else {
+            return false;
+        };
+        shot.message.club_data = message.club_data.clone();
+        if let Some(options) = &mut shot.message.shot_data_options {
+            options.contains_club_data = true;
+        }
+        shot.split = true;
+        shot.club_raw = Some(raw.to_string());
+        let note = format!(
+            "Club-only follow-up merged into Shot #{}",
+            message.shot_number
+        );
+        self.add_log(Direction::Rx, note, false);
+        true
     }
 }
 
@@ -504,6 +537,49 @@ mod tests {
         let shot = &state.shots[1].message;
         assert_eq!(shot.device_id, "GSPRO-MLM2PRO");
         assert_eq!(shot.ball_data.as_ref().unwrap().hla, -1.2);
+    }
+
+    const CLUB: &str = r#"{"DeviceID":"GSPRO-MLM2PRO","Units":"Yards","ShotNumber":1,"APIversion":"1","ClubData":{"Speed":90.5},"ShotDataOptions":{"ContainsBallData":false,"ContainsClubData":true,"LaunchMonitorIsReady":true,"IsHeartBeat":false}}"#;
+
+    fn ball_packet() -> String {
+        SHOT.replace(r#""ShotNumber":3"#, r#""ShotNumber":1"#)
+    }
+
+    #[test]
+    fn split_packets_make_one_shot() {
+        let mut state = State::default();
+        for raw in [ball_packet(), CLUB.to_string()] {
+            assert!(state.receive(raw).unwrap().contains(r#""Code":200"#));
+        }
+        assert_eq!((state.shot_count, state.shots.len()), (1, 1));
+        assert_eq!(state.message_count, 2);
+        let shot = &state.shots[0];
+        assert!(shot.split);
+        assert!(shot.message.ball_data.is_some());
+        assert_eq!(shot.message.club_data.as_ref().unwrap().speed, 90.5);
+        let options = shot.message.shot_data_options.as_ref().unwrap();
+        assert!(options.contains_ball_data && options.contains_club_data);
+        assert_eq!(shot.raw, ball_packet());
+        assert_eq!(shot.club_raw.as_deref(), Some(CLUB));
+        let note = state.log.last().unwrap();
+        assert_eq!(note.direction, Direction::Rx);
+        assert_eq!(note.text, "Club-only follow-up merged into Shot #1");
+
+        // Club data that is already there is not overwritten.
+        state.receive(CLUB.to_string());
+        assert_eq!((state.shot_count, state.shots.len()), (2, 2));
+    }
+
+    #[test]
+    fn unmatched_club_packet_is_its_own_shot() {
+        let mut state = State::default();
+        state.receive(ball_packet());
+        let other = CLUB.replace(r#""ShotNumber":1"#, r#""ShotNumber":2"#);
+        assert!(state.receive(other).unwrap().contains(r#""Code":200"#));
+        assert_eq!((state.shot_count, state.shots.len()), (2, 2));
+        assert!(state.shots[0].message.club_data.is_none());
+        assert!(state.shots[1].message.ball_data.is_none());
+        assert!(state.shots.iter().all(|s| !s.split));
     }
 
     /// Reads until `count` objects arrived.

@@ -20,6 +20,7 @@ use crate::launch_monitor::{
 use crate::state::{BackendCommand, SharedContext, UiState};
 use crate::video::{CameraSpec, LiveStreamInfo, LiveVideoSource, ShotClipSource};
 use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::Mutex as AsyncMutex;
@@ -81,6 +82,9 @@ static CAMERAS: [CameraSpec; 2] = [
 pub enum Mlm2ProCommand {
     /// Fetch a 3rd-party user token from the Rapsodo web API.
     TestWebApi,
+    /// Scan for Wi-Fi networks although none is configured yet. Opens the
+    /// Bluetooth link for it, which the next `Connect` continues on.
+    ScanWifiForSetup,
 }
 
 impl From<Mlm2ProCommand> for MonitorCommand {
@@ -106,6 +110,9 @@ pub struct Mlm2ProMonitor {
     /// Held while a manager disconnects, so that a mode switch waits for a
     /// teardown that is already running.
     teardown: Arc<AsyncMutex<()>>,
+    /// The user's last word was Disconnect, not Connect. Survives a switch of
+    /// the mode, which disconnects as well.
+    user_disconnected: Arc<AtomicBool>,
 }
 
 impl Mlm2ProMonitor {
@@ -124,6 +131,7 @@ impl Mlm2ProMonitor {
             mode: Arc::new(Mutex::new(mode)),
             wifi_mode: Arc::new(Mutex::new(wifi_mode)),
             teardown: Arc::new(AsyncMutex::new(())),
+            user_disconnected: Arc::new(AtomicBool::new(false)),
             ctx,
         }
     }
@@ -140,6 +148,27 @@ impl Mlm2ProMonitor {
         // Likewise the other way round.
         self.native_wifi.set_driver_mode(mode);
         self.bluetooth.set_driver_mode(mode);
+    }
+
+    /// Tear the active mode's link down.
+    async fn tear_down(&self) {
+        let mode = self.mode();
+        let _teardown = self.teardown.lock().await;
+        match mode {
+            ConnectionMode::ThirdPartyBle => self.bluetooth.disconnect().await,
+            ConnectionMode::NativeWifi => self.native_wifi.disconnect().await,
+        }
+    }
+
+    /// After a [`Self::tear_down`] for new settings: connect again with
+    /// Auto-Connect, unless the user wants to stay disconnected.
+    fn resume_connection(&self, auto_start: bool) {
+        let stay = self.user_disconnected.load(Ordering::SeqCst);
+        self.bluetooth.set_user_disconnected(stay);
+        self.native_wifi.set_user_disconnected(stay);
+        if auto_start && !stay {
+            tokio::spawn(self.connect());
+        }
     }
 }
 
@@ -234,6 +263,7 @@ impl LaunchMonitor for Mlm2ProMonitor {
     }
 
     fn connect(&self) -> MonitorFuture {
+        self.user_disconnected.store(false, Ordering::SeqCst);
         let this = self.clone();
         match self.mode() {
             ConnectionMode::ThirdPartyBle => {
@@ -246,15 +276,9 @@ impl LaunchMonitor for Mlm2ProMonitor {
     }
 
     fn disconnect(&self) -> MonitorFuture {
+        self.user_disconnected.store(true, Ordering::SeqCst);
         let this = self.clone();
-        let mode = self.mode();
-        Box::pin(async move {
-            let _teardown = this.teardown.lock().await;
-            match mode {
-                ConnectionMode::ThirdPartyBle => this.bluetooth.disconnect().await,
-                ConnectionMode::NativeWifi => this.native_wifi.disconnect().await,
-            }
-        })
+        Box::pin(async move { this.tear_down().await })
     }
 
     fn shutdown(&self) -> MonitorFuture {
@@ -362,21 +386,21 @@ impl LaunchMonitor for Mlm2ProMonitor {
                 this.ctx
                     .logger
                     .info(format!("Connection mode switched from {old:?} to {new:?}"));
-                this.disconnect().await;
+                this.tear_down().await;
                 this.set_mode(new);
-                if settings.launch_monitor.auto_start_launch_monitor {
-                    tokio::spawn(this.connect());
-                }
-            } else if direct_changed && new == ConnectionMode::NativeWifi {
+                this.resume_connection(settings.launch_monitor.auto_start_launch_monitor);
+            } else if direct_changed
+                && new == ConnectionMode::NativeWifi
+                // The Wi-Fi setup window connects right after saving.
+                && !this.native_wifi.is_choosing_wifi()
+            {
                 // Home Wi-Fi <-> Direct Connect: the unit has to be asked again
                 // which network it joins, so the session is rebuilt.
                 this.ctx
                     .logger
                     .info(format!("Wi-Fi mode switched to {wifi_mode:?}"));
-                this.disconnect().await;
-                if settings.launch_monitor.auto_start_launch_monitor {
-                    tokio::spawn(this.connect());
-                }
+                this.tear_down().await;
+                this.resume_connection(settings.launch_monitor.auto_start_launch_monitor);
             } else if new == ConnectionMode::NativeWifi {
                 this.sync_player(&this.ctx.current_club(), &this.ctx.current_handed());
                 if !settings.video.alignment_gate_enabled && this.ctx.take_awaiting_alignment() {
@@ -431,6 +455,12 @@ impl LaunchMonitor for Mlm2ProMonitor {
             Some(Mlm2ProCommand::TestWebApi) => {
                 let this = self.clone();
                 Ok(Box::pin(async move { this.bluetooth.test_web_api().await }))
+            }
+            Some(Mlm2ProCommand::ScanWifiForSetup) => {
+                let this = self.clone();
+                Ok(Box::pin(async move {
+                    this.native_wifi.scan_wifi_for_setup().await;
+                }))
             }
             None => Err(MonitorError::Unsupported("another monitor's command")),
         }

@@ -578,7 +578,7 @@ async fn tc_e2e01_full_fw4_session_lifecycle_over_loopback_curvezmq() {
         "ArmDevice 10004 must be sent at READY (GAP-06)"
     );
 
-    // GAP-01: shot pipeline. 9043 -> 9044 (no club data) -> 9046 merge.
+    // GAP-01: shot pipeline. 9043 -> 9044 (ball packet) -> 9046 (club packet).
     h.push_event(json!({
         "EventID": 9043,
         "EventName": "APIEvent::ShotTriggered",
@@ -603,8 +603,8 @@ async fn tc_e2e01_full_fw4_session_lifecycle_over_loopback_curvezmq() {
             "ValidShotParams": true
         }
     }));
-    // Club data arrives inside the 350 ms merge window.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The simulator is GSPro, which gets the ball data right away.
+    let shot = h.wait_shot(Instant::now() + Duration::from_secs(10)).await;
     h.push_event(json!({
         "EventID": 9046,
         "EventName": "APIEvent::ClubDataParameters",
@@ -612,7 +612,9 @@ async fn tc_e2e01_full_fw4_session_lifecycle_over_loopback_curvezmq() {
         "Data": { "AttackAngle": -2.4, "ClubPath": 1.7, "ClubDataEstType": 1 }
     }));
 
-    let shot = h.wait_shot(Instant::now() + Duration::from_secs(10)).await;
+    let club_packet = h.wait_shot(Instant::now() + Duration::from_secs(10)).await;
+    assert_eq!(club_packet["ShotNumber"], shot["ShotNumber"]);
+    assert_eq!(club_packet["ShotDataOptions"]["ContainsBallData"], false);
     let ball = shot
         .get("BallData")
         .or_else(|| shot.get("ballData"))
@@ -627,9 +629,8 @@ async fn tc_e2e01_full_fw4_session_lifecycle_over_loopback_curvezmq() {
         Some(round1(65.0 * MS_TO_MPH)),
         "BallSpeed 65 m/s must convert to mph: {shot}"
     );
-    let club = shot
+    let club = club_packet
         .get("ClubData")
-        .or_else(|| shot.get("clubData"))
         .and_then(Value::as_object)
         .expect("club data present");
     let aoa = club

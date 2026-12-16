@@ -331,9 +331,10 @@ mod tests {
     #[test]
     fn alignment_hold_prompts_once_and_ends_on_release_or_disconnect() {
         let (ctx, dir) = test_ctx("align-hold");
-        assert!(!ctx.alignment_gate_active(), "the gate is opt-in");
+        assert!(ctx.alignment_gate_active(), "on by default");
+        ctx.update_settings(|s| s.video.alignment_gate_enabled = false);
+        assert!(!ctx.alignment_gate_active(), "the user can turn it off");
         ctx.update_settings(|s| s.video.alignment_gate_enabled = true);
-        assert!(ctx.alignment_gate_active());
         assert!(!ctx.clone().with_headless(true).alignment_gate_active());
 
         ctx.set_native_rhost_connected(true);

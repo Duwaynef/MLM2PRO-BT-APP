@@ -58,6 +58,13 @@ pub fn log_warning(text: &str) {
     }
 }
 
+/// [`log_warning`] for what is no problem.
+pub fn log_info(text: &str) {
+    if let Some(logger) = LOGGER.get() {
+        logger.info(text);
+    }
+}
+
 /// Run `f` and return its panic instead of crashing. Only for library code that
 /// leaves nothing half-done behind.
 pub fn guard<T>(f: impl FnOnce() -> T) -> Result<T, Box<dyn Any + Send>> {

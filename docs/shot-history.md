@@ -20,11 +20,12 @@ Before your first shot it says **no shots yet -- connect and swing!** Use **Coll
 
 ## The Shot Data Table
 
-Below that, **Shot Data** lists your shots with these columns: **Shot**, **Result**, **Club**, **Smash**, **Club Speed**, **Ball Speed**, **Spin Axis**, **Spin Rate**, **HLaunch**, **VLaunch**, **Back Spin**, **Side Spin**, and **Replay**.
+Below that, **Shot Data** lists your shots with these columns: **Shot**, **Result**, **Club**, **Smash**, **Club Speed**, **Ball Speed**, **Spin Axis**, **Spin Rate**, **HLaunch**, **VLaunch**, **Back Spin**, **Side Spin**, **Attack**, **Path**, and **Replay**.
 
 - **Result** shows whether the shot was a good read.
 - **Club** comes from your simulator's club selection (see [Simulator Setup](simulator-setup.md)).
 - **Smash** (smash factor) is ball speed divided by club speed. Around 1.45 to 1.50 with a driver is a well-struck shot.
+- **Attack** (angle of attack) and **Path** (club path) are in degrees. They show **--** if the launch monitor did not measure them. Over Native Wi-Fi they appear a few seconds after the shot.
 - **Replay** opens the shot in its own window, with video if clips were saved (see [Video Replays & Alignment](video-and-alignment.md)).
 
 **Shots are kept between sessions.** When you reopen the app, your earlier shots load back into the table automatically. To start with an empty table instead, untick **Load Previous Shots on Startup** in **Settings** -> **Video & Alignment**.

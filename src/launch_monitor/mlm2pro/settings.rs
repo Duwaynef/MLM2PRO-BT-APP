@@ -176,3 +176,14 @@ pub struct NativeWifiSettings {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub kms_cache: BTreeMap<String, CachedKmsCredentials>,
 }
+
+impl NativeWifiSettings {
+    /// Whether the user has chosen how the unit gets onto Wi-Fi: its own
+    /// hotspot, or a home network by name. A new installation has neither.
+    pub fn is_configured(&self) -> bool {
+        match self.wifi_mode {
+            WifiMode::DirectAp => true,
+            WifiMode::LocalNetwork => !self.wifi_ssid.trim().is_empty(),
+        }
+    }
+}

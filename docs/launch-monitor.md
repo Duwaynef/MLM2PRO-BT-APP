@@ -86,6 +86,8 @@ In this mode the app uses Bluetooth to wake the MLM2PRO and hand it your Wi-Fi d
 4. Pick a **Tracking Mode**: **Indoor**, **Outdoor**, **Practice**, or **Range**, to match where you are hitting.
 5. Click **Save Settings**.
 
+You can also skip this: as long as no Wi-Fi is set up, **Connect** on the **Home** page opens a **Wi-Fi Setup** window. Choose **Home Wi-Fi** (click **Scan for Networks** and pick yours, or type its name, then enter the password) or **Hotspot** (see **Direct Connect** below), and click **Save & Connect**. With Home Wi-Fi this also turns on **Automatically Send Wi-Fi Settings on Connect**, so step 3 is done for you.
+
 **Step 3: Send the Wi-Fi details to the MLM2PRO (provisioning)**
 
 "Provisioning" just means handing the MLM2PRO your Wi-Fi name and password over Bluetooth so it can join your network.
@@ -99,7 +101,7 @@ If you see **BLE READY — CONFIGURE WI-FI IN SETTINGS**, the app reached the un
 
 **Step 4: Align (optional) and play**
 
-- If **Require Alignment Before Session** is on (**Settings** -> **Video & Alignment**), the **Alignment** window opens automatically so you can line up and level the unit. Click **Start Session** when you are ready. See [Video Replays & Alignment](video-and-alignment.md).
+- As long as **Require Alignment Before Session** is on (**Settings** -> **Video & Alignment**; it is by default), the **Alignment** window opens automatically so you can line up and level the unit. Click **Start Session** when you are ready. See [Video Replays & Alignment](video-and-alignment.md).
 - The unit connects **disarmed**. It gets ready when your simulator asks for it (as soon as you are in a round) or when you click **ARM**.
 
 ## Direct Connect (MLM2PRO Hotspot)
@@ -184,7 +186,7 @@ These live in **Settings** -> **Launch Monitor**:
 
 - **Status line:** What the connection is doing right now, such as **CONNECTED, READY**, **DEVICE SLEEPING**, or **DISCONNECTED**.
 - **Batt** and **RSSI:** Battery level, and Bluetooth signal strength in dBm (closer to 0 is stronger; around -80 dBm or lower is weak).
-- **Connect / Disconnect, ARM / DISARM:** Manual controls.
+- **Connect / Disconnect, ARM / DISARM:** Manual controls. After **Disconnect** the app leaves the unit alone until you click **Connect** again, even with **Auto-Connect Launch Monitor** on.
 - **Test Auth:** Checks your third-party authorization (Bluetooth Only mode).
 - **ReSub:** Refreshes the shot data connection. Use it if the light is green but shots are not appearing.
 

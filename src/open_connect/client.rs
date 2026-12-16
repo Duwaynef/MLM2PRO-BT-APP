@@ -6,7 +6,7 @@ use super::protocol::{
 use super::relay::OpenConnectRelay;
 use crate::launch_monitor::{ArmIntent, MonitorCommand};
 use crate::settings::{OpenConnectSettings, SIMULATOR_PORTS};
-use crate::state::{BackendCommand, SharedContext};
+use crate::state::{BackendCommand, SharedContext, RELAYED_RESULT};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -143,6 +143,7 @@ impl SessionShared {
         self.ctx
             .logger
             .info("OpenConnectTCPClient: Connected to server.");
+        self.ctx.set_simulator_port(Some(port));
         self.ctx.set_gspro_status("CONNECTED");
         if port != configured_port {
             self.ctx.show_snackbar(
@@ -171,6 +172,7 @@ impl SessionShared {
         self.connected.store(false, Ordering::SeqCst);
         self.is_device_armed.store(false, Ordering::SeqCst);
         self.is_putting.store(false, Ordering::SeqCst);
+        self.ctx.set_simulator_port(None);
         if let Ok(mut w) = self.writer_tx.lock() {
             *w = None;
         }
@@ -503,6 +505,9 @@ pub struct OpenConnectManager {
     /// `(enabled, port)` last handed to the relay. Unrelated settings changes
     /// must not retry (and report) a bind that already failed.
     relay_applied: Option<(bool, u16)>,
+    /// Number of the last shot the simulator got, and the connection generation
+    /// it went out on.
+    last_sent_shot: Option<(i32, u64)>,
 }
 
 impl Drop for OpenConnectManager {
@@ -541,6 +546,7 @@ impl OpenConnectManager {
             known_ports: SIMULATOR_PORTS.to_vec(),
             relay,
             relay_applied: None,
+            last_sent_shot: None,
         }
     }
 
@@ -724,6 +730,7 @@ impl OpenConnectManager {
             self.connecting.store(false, Ordering::SeqCst);
             self.is_device_armed.store(false, Ordering::SeqCst);
             self.is_putting.store(false, Ordering::SeqCst);
+            self.ctx.set_simulator_port(None);
             if let Ok(mut w) = self.writer_tx.lock() {
                 *w = None;
             }
@@ -850,7 +857,54 @@ impl OpenConnectManager {
         }
     }
 
+    /// Second part of a shot whose ball data went out on its own: pass it on to
+    /// the simulator and add it to the stored shot.
+    async fn send_club_data(&self, msg: OpenConnectApiMessage) {
+        let number = msg.shot_number;
+        let payload = match msg.to_json() {
+            Ok(payload) => payload,
+            Err(e) => {
+                self.ctx.logger.error(format!(
+                    "OpenConnectTCPClient: Failed to serialize club data of shot #{number}: {e}"
+                ));
+                return;
+            }
+        };
+        // Useless to a simulator that does not have the ball, and one that gets
+        // Square Golf packets would take it for another shot.
+        let this_connection = self.conn_gen.load(Ordering::SeqCst);
+        if self.last_sent_shot != Some((number, this_connection))
+            || self.ctx.get_settings().open_connect.pretend_square_golf
+        {
+            self.ctx.logger.info(format!(
+                "OpenConnectTCPClient: Club data of shot #{number} only stored - the simulator \
+                 did not get its ball data"
+            ));
+        } else if self.send_raw_json(&payload) {
+            self.ctx
+                .logger
+                .info(format!("Club data of shot #{number} sent to the simulator"));
+            self.ctx
+                .logger
+                .debug(format!("Sent club payload: {payload}"));
+        } else {
+            self.ctx.logger.warn(format!(
+                "OpenConnectTCPClient: Club data of shot #{number} could not be sent"
+            ));
+        }
+
+        if let Some(club) = msg.club_data {
+            // Reads the stored shots.
+            let ctx = self.ctx.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || ctx.attach_club_data(number, &club)).await;
+        }
+    }
+
     pub async fn send_shot_data(&mut self, msg: OpenConnectApiMessage) {
+        if msg.is_club_only() {
+            return self.send_club_data(msg).await;
+        }
         let ball_speed = msg.ball_data.as_ref().map(|b| b.speed).unwrap_or(0.0);
         if !ball_speed.is_finite() || ball_speed <= 0.0 {
             self.ctx.logger.warn(format!(
@@ -883,6 +937,7 @@ impl OpenConnectManager {
 
         if self.send_raw_json(&payload) {
             self.ctx.logger.info("message successfully sent!");
+            self.remember_sent(&msg);
             self.ctx
                 .record_shot(shot_record_from_msg(&msg, &self.ctx, "Success"));
             self.ctx.set_gspro_status("CONNECTED, SHOT SENT!");
@@ -896,6 +951,7 @@ impl OpenConnectManager {
 
         if self.send_raw_json(&payload) {
             self.ctx.logger.info("Second attempt worked!");
+            self.remember_sent(&msg);
             self.ctx
                 .record_shot(shot_record_from_msg(&msg, &self.ctx, "Success"));
             self.ctx.set_gspro_status("CONNECTED, SHOT SENT!");
@@ -908,6 +964,10 @@ impl OpenConnectManager {
         }
     }
 
+    fn remember_sent(&mut self, msg: &OpenConnectApiMessage) {
+        self.last_sent_shot = Some((msg.shot_number, self.conn_gen.load(Ordering::SeqCst)));
+    }
+
     pub fn relay_outgoing_message(&mut self, json: String) {
         if json.trim().is_empty() {
             return;
@@ -917,7 +977,7 @@ impl OpenConnectManager {
         self.ctx.logger.debug(&json);
         if let Ok(msg) = serde_json::from_str::<OpenConnectApiMessage>(&json) {
             self.ctx
-                .record_shot(shot_record_from_msg(&msg, &self.ctx, "Relayed"));
+                .record_shot(shot_record_from_msg(&msg, &self.ctx, RELAYED_RESULT));
         }
         self.send_raw_json(&json);
     }
@@ -1059,7 +1119,7 @@ fn process_player_info(
 
 #[cfg(test)]
 mod tests {
-    use super::super::protocol::BallData;
+    use super::super::protocol::{BallData, ClubData};
     use super::*;
     use tokio::net::{TcpListener, TcpSocket};
 
@@ -1396,6 +1456,77 @@ mod tests {
         assert!(mgr.is_connected());
         assert_eq!(ctx.snapshot().gspro_status, "CONNECTED");
         mgr.disconnect();
+    }
+
+    /// Both packets reach the simulator under one number, and the shot list ends
+    /// up with one complete shot.
+    #[tokio::test]
+    async fn a_split_shot_is_sent_in_two_packets_and_stored_as_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ctx, _cmd_rx) = test_ctx();
+        set_test_endpoint(&ctx, "127.0.0.1", port);
+        let mut mgr = OpenConnectManager::new(ctx.clone());
+        mgr.auto_connect().await;
+        assert_eq!(ctx.snapshot().simulator_port, Some(port));
+        let (mut peer, _) = listener.accept().await.unwrap();
+
+        let ball = BallData {
+            speed: 120.0,
+            spin_axis: 0.0,
+            total_spin: 5000.0,
+            back_spin: 5000.0,
+            side_spin: 0.0,
+            hla: 0.0,
+            vla: 18.0,
+        };
+        let shot = |number, speed, aoa| {
+            let club = ClubData {
+                angle_of_attack: aoa,
+                ..ClubData::from_speed(speed)
+            };
+            OpenConnectApiMessage::new_shot(number, false, ball.clone(), Some(club), true)
+        };
+        mgr.send_shot_data(shot(1, 80.0, None).ball_only()).await;
+        assert_eq!(ctx.snapshot().shots[0].club_speed, 80.0, "known already");
+        mgr.send_shot_data(shot(1, 100.0, Some(-4.5)).club_only()).await;
+
+        let mut framer = JsonObjectFramer::new();
+        let mut packets = Vec::new();
+        let mut buf = [0u8; 4096];
+        while packets.len() < 2 {
+            let n = timeout(Duration::from_secs(5), peer.read(&mut buf)).await;
+            packets.extend(framer.push(&buf[..n.unwrap().unwrap()]));
+        }
+        let packets: Vec<serde_json::Value> = packets
+            .iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect();
+        for packet in &packets {
+            assert_eq!(packet["ShotNumber"], 1);
+        }
+        assert!(packets[0]["ClubData"].is_null());
+        assert_eq!(packets[0]["ShotDataOptions"]["ContainsClubData"], false);
+        assert_eq!(packets[1]["ClubData"]["AngleOfAttack"], -4.5);
+        assert_eq!(packets[1]["ShotDataOptions"]["ContainsBallData"], false);
+
+        let state = ctx.snapshot();
+        assert_eq!((state.shots.len(), state.shot_store.len()), (1, 1));
+        let stored = &state.shot_store[0].shot;
+        assert_eq!((stored.club_speed, stored.smash_factor), (100.0, 1.2));
+        assert_eq!(stored.attack_angle, Some(-4.5));
+
+        // The ball data never got there: only stored.
+        mgr.disconnect();
+        assert_eq!(ctx.snapshot().simulator_port, None);
+        mgr.auto_connect().await;
+        mgr.send_shot_data(shot(1, 90.0, None).club_only()).await;
+        assert_eq!(ctx.snapshot().shots[0].club_speed, 90.0);
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let nothing = timeout(Duration::from_millis(200), peer.read(&mut buf)).await;
+        assert!(nothing.is_err(), "{nothing:?}");
+        mgr.disconnect();
+        let _ = std::fs::remove_dir_all(&ctx.data_dir);
     }
 
     #[tokio::test]

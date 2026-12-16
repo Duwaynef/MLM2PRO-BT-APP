@@ -12,7 +12,7 @@
 use serde_json::{Map, Value};
 
 pub const VERSION_KEY: &str = "SettingsVersion";
-pub const CURRENT_VERSION: u64 = 1;
+pub const CURRENT_VERSION: u64 = 2;
 
 type Document = Map<String, Value>;
 
@@ -25,10 +25,25 @@ pub fn version(document: &Document) -> u64 {
 
 /// Change `document` to the layout of [`CURRENT_VERSION`].
 pub fn upgrade(document: &mut Document) {
-    if version(document) < 1 {
+    let version = version(document);
+    if version < 1 {
         fix_key_case(document);
         keep_external_putting(document);
         move_mlm2pro_settings(document);
+    }
+    if version < 2 {
+        reset_alignment_gate(document);
+    }
+}
+
+/// "Require Alignment Before Session" used to be off by default, and every file
+/// has all settings in it, so an old `false` says nothing about the user's
+/// wish. Give it the new default once; turning it off again is kept.
+fn reset_alignment_gate(document: &mut Document) {
+    if let Some(Value::Object(video)) = document.get_mut("Video") {
+        if video.get("AlignmentGateEnabled") == Some(&Value::Bool(false)) {
+            video.remove("AlignmentGateEnabled");
+        }
     }
 }
 
@@ -328,7 +343,7 @@ mod tests {
                 "Video"
             ]
         );
-        assert!(text.starts_with("{\n  \"SettingsVersion\": 1,"), "{text}");
+        assert!(text.starts_with("{\n  \"SettingsVersion\": 2,"), "{text}");
         for gone in [
             "Accent",
             "UseBackupManager",
@@ -368,6 +383,33 @@ mod tests {
         assert_eq!(settings.open_connect.api_relay_port, 1951);
         let url = &settings.monitors.mlm2pro.web_api.web_api_url;
         assert_eq!(url, "https://example.invalid/");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_old_default_of_the_alignment_gate_is_replaced_once() {
+        let path = temp_file("gate");
+        let gate_of = |version: u64, gate: bool| {
+            let file = json!({
+                "SettingsVersion": version,
+                "LaunchMonitor": {},
+                "Video": { "AlignmentGateEnabled": gate, "VideoFps": 24 }
+            });
+            std::fs::write(&path, file.to_string()).unwrap();
+            let (settings, warning) = load_settings_with_warning(&path);
+            assert_eq!((settings.video.video_fps, warning), (24, None));
+            settings.video.alignment_gate_enabled
+        };
+        assert!(AppSettings::default().video.alignment_gate_enabled);
+        assert!(gate_of(1, false), "nobody chose that");
+        assert!(gate_of(1, true));
+        assert!(!gate_of(super::CURRENT_VERSION, false), "turned off since");
+        // Also after the upgrade has rewritten the file.
+        assert!(gate_of(1, false));
+        let (mut settings, _) = load_settings_with_warning(&path);
+        settings.video.alignment_gate_enabled = false;
+        crate::settings::save_settings(&path, &settings).unwrap();
+        assert!(!load_settings_with_warning(&path).0.video.alignment_gate_enabled);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

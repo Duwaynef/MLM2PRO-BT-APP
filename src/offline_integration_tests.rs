@@ -70,6 +70,8 @@ fn shot_record(number: i32) -> ShotRecord {
         vla: 14.0,
         back_spin: 2500.0,
         side_spin: 100.0,
+        attack_angle: None,
+        club_path: None,
     }
 }
 

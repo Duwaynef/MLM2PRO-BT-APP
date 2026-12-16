@@ -82,6 +82,7 @@ impl NativeWifiManager {
 
     pub async fn scan_wifi_networks(&self) {
         if self.is_cancelled() {
+            self.ctx.set_wifi_scanning(false);
             return;
         }
 
@@ -93,6 +94,7 @@ impl NativeWifiManager {
                 state.session_key,
             ) else {
                 drop(state);
+                self.ctx.set_wifi_scanning(false);
                 self.ctx
                     .show_snackbar("Connect to MLM2PRO over Native BLE first.", 4);
                 self.ctx
@@ -105,6 +107,7 @@ impl NativeWifiManager {
         };
 
         let Some(nets_c) = &chars.available_nets else {
+            self.ctx.set_wifi_scanning(false);
             self.ctx
                 .logger
                 .warn("Native BLE: AvailableNetworks characteristic not present.");

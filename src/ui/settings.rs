@@ -434,6 +434,11 @@ fn render_debug(app: &mut AppShell, ui: &mut egui::Ui) {
     });
 }
 
+const SPLIT_PACKETS_HINT: &str =
+    "Sends the ball data right away, so the ball flies without delay. The club data follows in a \
+     second packet with the same shot number as soon as the launch monitor has it. Off: the shot \
+     waits up to 3.5 seconds for the club data. GSPro only; applies to the MLM2PRO over Native Wi-Fi.";
+
 fn render_simulator(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Presets:");
@@ -478,6 +483,28 @@ fn render_simulator(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             .changed()
         {
             app.settings_dirty = true;
+        }
+        let supported = oc.supports_split_packets();
+        let mut split = oc.split_packets && supported;
+        if left
+            .add_enabled(
+                supported,
+                egui::Checkbox::new(&mut split, "OpenConnect Split Packets (GSPro)"),
+            )
+            .on_hover_text(SPLIT_PACKETS_HINT)
+            .on_disabled_hover_text(SPLIT_PACKETS_HINT)
+            .changed()
+        {
+            oc.split_packets = split;
+            app.settings_dirty = true;
+        }
+        if !supported {
+            left.weak(if oc.pretend_square_golf {
+                "Split packets are not available while pretending to be SquareGolf."
+            } else {
+                "Split packets need GSPro (port 921). Other simulators get one packet per shot, \
+                 once the club data is there."
+            });
         }
         let mut relay = state.settings.open_connect.enable_api_relay;
         if left
@@ -1012,6 +1039,7 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.open_connect.gs_pro_port = draft.open_connect.gs_pro_port;
     target.open_connect.gs_pro_exe = draft.open_connect.gs_pro_exe.clone();
     target.open_connect.api_relay_port = draft.open_connect.api_relay_port;
+    target.open_connect.split_packets = draft.open_connect.split_packets;
 
     // Launch monitors: each one decides what belongs to its driver (MLM2PRO:
     // preserve bluetooth_device_name, known_bluetooth_ids, kms_cache and the
@@ -1196,6 +1224,7 @@ mod tests {
         s.open_connect.enable_api_relay = true;
         s.open_connect.api_relay_port = 1951;
         s.open_connect.pretend_square_golf = true;
+        s.open_connect.split_packets = false;
 
         s.monitors.mlm2pro.web_api.web_api_url = "https://webapi.distinctive.invalid/".to_string();
         s.monitors.mlm2pro.web_api.web_api_token = "distinctive-token".to_string();
@@ -1263,7 +1292,7 @@ mod tests {
         };
         s.putting.native_putting = np;
 
-        s.video.alignment_gate_enabled = true;
+        s.video.alignment_gate_enabled = false;
         s.video.auto_download_shot_videos = false;
         s.video.video_fps = 30;
         s.video.video_width = 1280;
@@ -1602,7 +1631,7 @@ mod tests {
         draft.open_connect.gs_pro_port = 1234;
         let live = distinctive_settings();
         super::sync_live_settings(&mut draft, &live);
-        assert!(draft.video.alignment_gate_enabled);
+        assert!(!draft.video.alignment_gate_enabled);
         assert!(draft.open_connect.enable_api_relay);
         let app = &draft.application_settings;
         assert!(app.high_contrast && !app.dark_theme);

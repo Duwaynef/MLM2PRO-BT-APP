@@ -56,6 +56,9 @@ pub const RECONNECT_HANDOVER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Deadline for the mDNS IP recovery fallback (OS resolver + RFC 6762 query).
 pub const MDNS_RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// How long a disconnect waits for a cancelled search to notice it.
+const SEARCH_CANCEL_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Pure decision for the background reconnect loop: auto-reconnect only in
 /// Native Wi-Fi mode with auto-start enabled and no explicit user disconnect.
 pub(crate) fn auto_reconnect_allowed(
@@ -102,6 +105,10 @@ pub struct NativeWifiManager {
     pub(super) provisioning_in_flight: Arc<AtomicBool>,
     /// Set by an explicit user disconnect and cleared only by the next connect.
     pub(super) user_disconnected: Arc<AtomicBool>,
+    /// The Bluetooth link only serves the user's choice of a Wi-Fi network: it
+    /// stays up for scans, and nothing goes on to the LAN until the next
+    /// [`Self::manual_connect`]. See [`Self::scan_wifi_for_setup`].
+    setup_link: Arc<AtomicBool>,
     /// Bound on the pre-connect CoAP upload; shortened by loopback tests.
     pub(super) pre_connect_coap_timeout: Duration,
     /// The connection mode the driver is currently driving. The background
@@ -138,6 +145,7 @@ impl NativeWifiManager {
             retired: Arc::new(AtomicBool::new(false)),
             provisioning_in_flight: Arc::new(AtomicBool::new(false)),
             user_disconnected: Arc::new(AtomicBool::new(false)),
+            setup_link: Arc::new(AtomicBool::new(false)),
             pre_connect_coap_timeout: handover::PRE_CONNECT_COAP_TIMEOUT,
             driver_mode: Arc::new(Mutex::new(driver_mode)),
             hotspot_undo: Arc::new(AsyncMutex::new(None)),
@@ -162,6 +170,27 @@ impl NativeWifiManager {
         self.ctx
             .read_ui(|ui| ui.settings.monitors.mlm2pro.native_wifi.wifi_mode)
             == WifiMode::DirectAp
+    }
+
+    /// The user is choosing a Wi-Fi network, see [`Self::scan_wifi_for_setup`].
+    pub fn is_choosing_wifi(&self) -> bool {
+        self.setup_link.load(Ordering::SeqCst)
+    }
+
+    /// Whether a LAN address the unit reports may be connected to right away.
+    pub(super) fn may_dial_reported_ip(&self) -> bool {
+        !self.any_transport_connected() && !self.direct_ap_selected() && !self.is_choosing_wifi()
+    }
+
+    /// Whether the background loop has to leave the device alone. The driver
+    /// carries this over when it switches the mode.
+    pub fn set_user_disconnected(&self, disconnected: bool) {
+        self.user_disconnected.store(disconnected, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn is_user_disconnected(&self) -> bool {
+        self.user_disconnected.load(Ordering::SeqCst)
     }
 
     pub(super) fn lock_session(&self) -> MutexGuard<'_, BleSessionState> {
@@ -291,6 +320,41 @@ impl NativeWifiManager {
     }
 
     pub async fn manual_connect(&self) {
+        let setup_link = self.setup_link.swap(false, Ordering::SeqCst);
+        self.connect_now(setup_link).await;
+    }
+
+    /// Scan for Wi-Fi networks before any is configured. Opens the Bluetooth
+    /// link this needs, but goes no further: the next [`Self::manual_connect`]
+    /// continues on it with the network the user chose.
+    pub async fn scan_wifi_for_setup(&self) {
+        if self.is_retired() || self.any_transport_connected() {
+            return;
+        }
+        self.setup_link.store(true, Ordering::SeqCst);
+        self.ctx.set_wifi_scanning(true);
+        if !self.is_ble_connected().await {
+            self.connect_now(false).await;
+        }
+        // No longer, if the user has cancelled or gone on meanwhile.
+        if !self.is_choosing_wifi() {
+            self.ctx.set_wifi_scanning(false);
+            return;
+        }
+        if self.ble_link_snapshot().is_none() {
+            self.ctx.set_wifi_scanning(false);
+            self.ctx.show_snackbar(
+                "Could not reach the MLM2PRO to scan. Turn it on and try again, or type the network name.",
+                6,
+            );
+            return;
+        }
+        self.scan_wifi_networks().await;
+    }
+
+    /// Connect on user request. With `continue_link` an existing Bluetooth link
+    /// is used instead of looking for the unit again.
+    async fn connect_now(&self, continue_link: bool) {
         if self.is_retired() {
             return;
         }
@@ -300,10 +364,41 @@ impl NativeWifiManager {
         self.ctx.set_lm_status("LOOKING FOR DEVICE (NATIVE)");
 
         let _lifecycle = self.lifecycle_lock.lock().await;
+        // A search of the background loop is cancelled by the new generation.
+        // Looking again before it has ended would do nothing at all.
+        while self.searching.load(Ordering::SeqCst)
+            && self.session_gen.load(Ordering::SeqCst) == my_gen
+        {
+            sleep(Duration::from_millis(50)).await;
+            if !self.searching.load(Ordering::SeqCst) && self.any_transport_connected() {
+                return; // It got through just before that.
+            }
+        }
         if self.session_gen.load(Ordering::SeqCst) != my_gen {
             return;
         }
+        if continue_link && self.continue_setup_link(my_gen).await {
+            return;
+        }
         self.discover_and_connect().await;
+    }
+
+    /// Go on from the link of [`Self::scan_wifi_for_setup`]. Returns `false` if
+    /// it is gone.
+    async fn continue_setup_link(&self, session_gen: u64) -> bool {
+        let Some(_search_guard) = SearchingGuard::try_acquire(&self.searching) else {
+            return false;
+        };
+        let Some((p, chars, key)) = self.ble_link_snapshot() else {
+            return false;
+        };
+        if !gatt_is_connected(&p).await {
+            return false;
+        }
+        let dev_conn = self.read_dev_conn(&p, &chars, &key).await;
+        self.open_data_plane(&p, &chars, key, dev_conn, session_gen)
+            .await;
+        true
     }
 
     pub async fn discover_and_connect(&self) {
@@ -431,7 +526,10 @@ impl NativeWifiManager {
         self.provision_gen.fetch_add(1, Ordering::SeqCst);
         self.scan_gen.fetch_add(1, Ordering::SeqCst);
         self.user_disconnected.store(true, Ordering::SeqCst);
+        self.setup_link.store(false, Ordering::SeqCst);
+        self.ctx.set_wifi_scanning(false);
         self.abort_inflight_handover();
+        self.ctx.set_lm_status("DISCONNECTING...");
 
         // Kill every local ffmpeg RTSP decoder first so an active viewer on `:554`
         // cannot hold the MLM2PRO's Wi-Fi session LED solid blue during teardown.
@@ -456,6 +554,18 @@ impl NativeWifiManager {
         }
 
         self.cleanup_ble_only().await;
+        // A search in the middle of a connection attempt still writes its
+        // status, and may have opened a link since.
+        let deadline = tokio::time::Instant::now() + SEARCH_CANCEL_TIMEOUT;
+        while self.searching.load(Ordering::SeqCst)
+            && self.session_gen.load(Ordering::SeqCst) == my_gen
+            && tokio::time::Instant::now() < deadline
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        if self.session_gen.load(Ordering::SeqCst) == my_gen && self.ble_link_snapshot().is_some() {
+            self.cleanup_ble_only().await;
+        }
 
         if self.session_gen.load(Ordering::SeqCst) != my_gen {
             self.ctx.logger.warn(
@@ -604,6 +714,42 @@ mod tests {
 
         assert_eq!(ctx.snapshot().lm_status, "LOOKING FOR DEVICE (NATIVE)");
         assert!(!mgr.user_disconnected.load(Ordering::SeqCst));
+    }
+
+    /// A cancelled search may still write its status: "DISCONNECTED" has to be
+    /// the last word.
+    #[tokio::test]
+    async fn disconnect_settles_after_the_search_has_ended() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new(cmd_tx);
+        let mgr = NativeWifiManager::new(ctx.clone());
+        mgr.setup_link.store(true, Ordering::SeqCst);
+        ctx.set_wifi_scanning(true);
+        let search = SearchingGuard::try_acquire(&mgr.searching).unwrap();
+        let mut disconnect = Box::pin(mgr.disconnect());
+        tokio::time::timeout(Duration::from_millis(200), &mut disconnect)
+            .await
+            .expect_err("waits for the search");
+        assert!(mgr.is_cancelled() && !mgr.is_choosing_wifi());
+        ctx.set_lm_status("NATIVE BLE CONNECTING: late");
+        drop(search);
+        tokio::time::timeout(Duration::from_secs(5), disconnect)
+            .await
+            .expect("finishes");
+        let state = ctx.snapshot();
+        assert_eq!(state.lm_status, "DISCONNECTED");
+        use crate::launch_monitor::mlm2pro::Mlm2ProView;
+        assert!(!state.mlm2pro().wifi_scanning);
+        assert!(mgr.is_user_disconnected());
+    }
+
+    #[test]
+    fn an_address_is_not_dialled_while_the_user_chooses_a_network() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = NativeWifiManager::new(SharedContext::new(cmd_tx));
+        assert!(mgr.may_dial_reported_ip());
+        mgr.setup_link.store(true, Ordering::SeqCst);
+        assert!(!mgr.may_dial_reported_ip());
     }
 
     #[test]

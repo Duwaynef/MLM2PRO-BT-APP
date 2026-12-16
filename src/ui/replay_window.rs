@@ -6,6 +6,7 @@ use crate::state::{SharedContext, UiState};
 use crate::ui::replay_player::{ReplayAngle, ReplayPlayer};
 use crate::ui::theme;
 use eframe::egui;
+use std::time::Instant;
 
 /// Everything the standalone replay window owns. Held by `AppShell`, never cloned.
 pub struct ShotReplayWindowState {
@@ -14,6 +15,9 @@ pub struct ShotReplayWindowState {
     /// Cached viewport title so we don't format every frame.
     title: String,
     player: ReplayPlayer,
+    /// When it was asked for, and whether it was drawn since.
+    requested: Instant,
+    drawn: bool,
 }
 
 impl ShotReplayWindowState {
@@ -23,12 +27,20 @@ impl ShotReplayWindowState {
             shot_id: shot.id.clone(),
             title: format!("MLM2PRO — Shot Replay · {}", shot.id),
             player: ReplayPlayer::new(shot.clip_fps, ReplayAngle::for_shot(shot)),
+            requested: Instant::now(),
+            drawn: false,
         }
     }
 
     /// Stop both decoders (window close / app exit).
-    pub fn stop_all(&mut self) {
+    pub fn stop_all(&mut self, ctx: &SharedContext) {
+        let started = Instant::now();
         self.player.close();
+        ctx.logger.info(format!(
+            "Shot Replay: closed {} (decoders stopped in {} ms)",
+            self.shot_id,
+            started.elapsed().as_millis()
+        ));
     }
 
     /// The stored shot this window was opened for (still in the store?).
@@ -55,8 +67,13 @@ pub fn render(
         .application_settings
         .clamped_ui_scale_percent();
     let title = state.title.clone();
+    let first = !std::mem::replace(&mut state.drawn, true);
+    if first {
+        ctx.logger
+            .info(format!("Shot Replay: opening {}", state.shot_id));
+    }
 
-    theme::show_secondary_window(
+    let still_open = theme::show_secondary_window(
         egui_ctx,
         replay_viewport_id(),
         title,
@@ -66,7 +83,15 @@ pub fn render(
         |vp_ctx, ui| {
             render_body(ctx, state, ui_state, vp_ctx, ui);
         },
-    )
+    );
+    if first && still_open {
+        ctx.logger.info(format!(
+            "Shot Replay: {} is on screen, {} ms after it was asked for",
+            state.shot_id,
+            state.requested.elapsed().as_millis()
+        ));
+    }
+    still_open
 }
 
 fn render_body(
@@ -135,6 +160,8 @@ mod tests {
                 vla: 18.0,
                 back_spin: 6500.0,
                 side_spin: 0.0,
+                attack_angle: None,
+                club_path: None,
             },
         );
         if angles >= 1 {

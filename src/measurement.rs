@@ -1,6 +1,7 @@
 //! Shot measurement decoding, unit conversions, Rapsodo club/handedness
 //! mappings, and RFC 4180 CSV export.
 
+use crate::open_connect::ClubData;
 use anyhow::{anyhow, Result};
 use std::fmt::Write as _;
 
@@ -34,6 +35,25 @@ pub struct ShotRecord {
     pub vla: f64,
     pub back_spin: f64,
     pub side_spin: f64,
+    /// Degrees; only if the launch monitor measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_angle: Option<f64>,
+    /// Degrees; only if the launch monitor measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub club_path: Option<f64>,
+}
+
+impl ShotRecord {
+    /// Take over club data that came after the ball data. What it does not
+    /// contain stays as it is.
+    pub fn add_club_data(&mut self, club: &ClubData) {
+        if club.speed > 0.0 {
+            self.club_speed = club.speed;
+            self.smash_factor = calculate_smash_factor(self.ball_speed, club.speed);
+        }
+        self.attack_angle = club.angle_of_attack.or(self.attack_angle);
+        self.club_path = club.path.or(self.club_path);
+    }
 }
 
 pub fn round2(v: f64) -> f64 {
@@ -145,7 +165,7 @@ fn write_csv_field(out: &mut String, field: &str) {
 
 pub fn format_shots_csv(shots: &[ShotRecord]) -> String {
     const HEADER: &str =
-        "ShotNumber,Result,Club,Smash,ClubSpeed,BallSpeed,SpinAxis,SpinRate,HLA,VLA,BackSpin,SideSpin\n";
+        "ShotNumber,Result,Club,Smash,ClubSpeed,BallSpeed,SpinAxis,SpinRate,HLA,VLA,BackSpin,SideSpin,AttackAngle,ClubPath\n";
     let mut csv = String::with_capacity(HEADER.len() + shots.len() * 84);
     csv.push_str(HEADER);
     for s in shots {
@@ -153,7 +173,7 @@ pub fn format_shots_csv(shots: &[ShotRecord]) -> String {
         write_csv_field(&mut csv, &s.result);
         csv.push(',');
         write_csv_field(&mut csv, &s.club);
-        let _ = writeln!(
+        let _ = write!(
             csv,
             ",{},{},{},{},{},{},{},{},{}",
             s.smash_factor,
@@ -166,6 +186,13 @@ pub fn format_shots_csv(shots: &[ShotRecord]) -> String {
             s.back_spin,
             s.side_spin
         );
+        for angle in [s.attack_angle, s.club_path] {
+            csv.push(',');
+            if let Some(angle) = angle {
+                let _ = write!(csv, "{}", round2(angle));
+            }
+        }
+        csv.push('\n');
     }
     csv
 }
@@ -224,9 +251,18 @@ mod tests {
             vla: 12.0,
             back_spin: 2500.0,
             side_spin: 0.0,
+            attack_angle: None,
+            club_path: None,
         };
-        let csv = format_shots_csv(&[shot]);
+        let csv = format_shots_csv(std::slice::from_ref(&shot));
         let line = csv.lines().nth(1).unwrap();
+        assert!(line.ends_with(",0,,"), "no club angles: {line}");
+        let measured = ShotRecord {
+            attack_angle: Some(-4.4805),
+            club_path: Some(1.5),
+            ..shot
+        };
+        assert!(format_shots_csv(&[measured]).ends_with(",0,-4.48,1.5\n"));
         assert!(line.starts_with("1,\"Good, \"\"OK\"\"\",\"'=CMD()\",1.45"));
     }
 

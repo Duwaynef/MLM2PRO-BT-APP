@@ -6,8 +6,9 @@
 mod alignment_window;
 mod debug_tool;
 mod settings_sections;
+mod wifi_prompt;
 
-use crate::launch_monitor::mlm2pro::{Mlm2ProCommand, Mlm2ProView};
+use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView};
 use crate::launch_monitor::{
     ConnectionSlot, LaunchMonitorKind, MonitorAction, MonitorCommand, MonitorSettingsSection,
     MonitorUiContext, MonitorUiPanel, SectionPlacement,
@@ -17,6 +18,7 @@ use crate::state::SharedContext;
 use alignment_window::{AlignmentWindowState, VideoTab, WindowOutcome};
 use debug_tool::DebugTool;
 use eframe::egui;
+use wifi_prompt::WifiPrompt;
 
 const HOME_ACTIONS: [MonitorAction; 1] = [MonitorAction {
     label: "Test Auth",
@@ -44,6 +46,10 @@ pub struct Mlm2ProPanel {
     show_wifi_password: bool,
     show_web_api_details: bool,
     debug_tool: DebugTool,
+    /// Asks for the Wi-Fi settings a connection needs, while it is open.
+    wifi_prompt: Option<WifiPrompt>,
+    /// The window has saved settings the Settings page does not know yet.
+    wifi_saved: bool,
 }
 
 impl Mlm2ProPanel {
@@ -129,6 +135,29 @@ impl MonitorUiPanel for Mlm2ProPanel {
         &HOME_ACTIONS
     }
 
+    fn intercept_connect(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) -> bool {
+        let settings = &cx.state.settings.monitors.mlm2pro;
+        if settings.connection_mode != ConnectionMode::NativeWifi
+            || settings.native_wifi.is_configured()
+            || cx.state.mlm2pro().native_rhost_connected
+        {
+            return false;
+        }
+        self.wifi_prompt.get_or_insert_default();
+        crate::ui::theme::focus_window(egui_ctx, wifi_prompt::viewport_id());
+        true
+    }
+
+    fn sync_draft(&mut self, draft: &mut AppSettings, saved: &AppSettings) {
+        if std::mem::take(&mut self.wifi_saved) {
+            let (draft, saved) = (
+                &mut draft.monitors.mlm2pro.native_wifi,
+                &saved.monitors.mlm2pro.native_wifi,
+            );
+            draft.clone_from(saved);
+        }
+    }
+
     fn connection_mode(
         &mut self,
         ui: &mut egui::Ui,
@@ -192,6 +221,17 @@ impl MonitorUiPanel for Mlm2ProPanel {
     }
 
     fn windows(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) {
+        if let Some(prompt) = &mut self.wifi_prompt {
+            if !prompt.render(egui_ctx, cx) {
+                self.wifi_prompt = None;
+                // Not after Cancel, which leaves the Settings page alone.
+                let saved = |ui: &crate::state::UiState| {
+                    let mlm2pro = &ui.settings.monitors.mlm2pro;
+                    mlm2pro.native_wifi.is_configured()
+                };
+                self.wifi_saved = cx.ctx.read_ui(saved);
+            }
+        }
         if !self.show_alignment {
             return;
         }

@@ -143,6 +143,8 @@ mod tests {
             vla: 18.0,
             back_spin: 6500.0,
             side_spin: 0.0,
+            attack_angle: None,
+            club_path: None,
         };
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let mut shot = StoredShot::new(format!("shot-{number}"), at, record);
@@ -329,6 +331,8 @@ mod tests {
                 vla: 18.0,
                 back_spin: 6000.0,
                 side_spin: 0.0,
+                attack_angle: None,
+                club_path: None,
             },
         );
         stored.angle1 = Some("angle_1.mp4".to_string());

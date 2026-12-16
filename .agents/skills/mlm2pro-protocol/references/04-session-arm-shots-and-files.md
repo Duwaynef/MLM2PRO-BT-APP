@@ -83,6 +83,7 @@ Low/critical battery, heat warning, sleep, and disconnect events surface as UI w
 
 ### 3.5 Chunked File Transfer (`ZMQFileTransfer`)
 - Transfer port **`64646`**, CurveZMQ key port **`64660`**, download chunk **`65536`** B, upload chunk **`1048576`** B.
+- **One client at a time:** a second connection to `64646` restarts the running transfer at chunk 0 and gets no reply itself (FW 4.1.19, 2026-12-16). Download one file after the other, as `ZMQFileTransferHost::launchDownload` does.
 - Messages: `InitFileTransfer`, `RequestChunk`, `ChunkInfo`, `DownloadFileCommandData` (`chunk_count`, `chunk_index`, `chunkSize`, `chunk_size`, `ident`).
 - Each chunk is CRC32-checked; a CRC mismatch, chunk-index mismatch, undecodable request, or missing blob terminates the transfer. Each reply is `ChunkInfo` (frame 0) + blob (frame 1).
 - File-ready events: `9012` swing video, `9002` RIFF, `9030` shot log, carrying filenames.

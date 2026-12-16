@@ -65,7 +65,7 @@ Encryption column verified from raw `f3021`–`f3222` and a live FW `4.1.19` pro
   - `value[0] == 0`: Configuration accepted.
 - **Heartbeat:** Write `[0x01]` to `HEARTBEAT` every `2s` (start `5s` after auth); re-subscribe if `>120s` since last notification.
 - **`COMMAND` (AES-encrypted 7B):** Arm `01 0D 00 01 00 00 00` (also `01 18 00 01 00 00 00`), Disarm `01 0D 00 00 00 00 00` (also `01 18 00 00 00 00 00`), Disconnect `00 00 00 00 00 00 00`.
-- **`EVENTS` (AES-decrypted):** `0` = Shot happened, `1` = Processing shot, `2` = Ready, `3` + `byte[1]` = Battery %, `5` + `byte[1]==1` = Disarmed.
+- **`EVENTS` (AES-decrypted):** `0` = Shot happened, `1` = Processing shot, `2` = Ready, `3` + `byte[1]` = Battery %, `5` + `byte[1]==1` = Disarmed, `5` + `byte[1]==0` = armed (answers ARM about 1 s later, right before `2`; live capture).
 - **`MEASUREMENT` (AES-decrypted, `>=16B` LE):**
   - `[0..2]` `i16` ClubHeadSpeed (`/ 10.0 * 2.2375` -> mph)
   - `[2..4]` `i16` BallSpeed (`/ 10.0 * 2.2375` -> mph)

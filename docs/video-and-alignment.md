@@ -30,7 +30,7 @@ If the level readout stops updating (**Level readout paused**), click **Refresh*
 
 **Require alignment before every session**
 
-Tick **Require alignment before session** in the Alignment window, or **Require Alignment Before Session** in **Settings** -> **Video & Alignment**. They are the same setting, and it takes effect immediately.
+**Require alignment before session** in the Alignment window and **Require Alignment Before Session** in **Settings** -> **Video & Alignment** are the same setting. It is on by default, and changing it takes effect immediately. (Updating from a version where it was off by default turns it on once.)
 
 - **On:** The Alignment window opens by itself when a new Wi-Fi session starts, and hitting stays paused until you click **Start Session**.
 - **Off:** Alignment is skipped. The launch monitor still connects **disarmed** — it is armed when you click **ARM** or when your simulator tells it to (GSPro's "ready for shots"), like the official Rapsodo app.
@@ -42,7 +42,7 @@ When **Automatically Download Shot Videos** is ticked (it is by default), the ap
 - **Angle 1 — Down-The-Line (Shot Vision):** the swing video recorded by the MLM2PRO's radar camera.
 - **Angle 2 — Impact Vision:** a close-up of the ball and club at impact, built from the high-speed frames the unit records for its own Impact Vision feature (the app assembles them into a clip on your computer, exactly like the official Rapsodo app does).
 
-With **Open Shot Replay After Each Shot** ticked (default), the **Shot Replay** window opens by itself as soon as a shot's video arrives, so you can watch it right away and switch between the two angles.
+With **Open Shot Replay After Each Shot** ticked (default), the **Shot Replay** window opens by itself as soon as a shot's video arrives, so you can watch it right away. The swing video usually comes first; the impact video joins it side by side in the same window as soon as it has arrived.
 
 **From the Shot Data table**
 
@@ -64,7 +64,7 @@ In **Settings** -> **Video & Alignment**:
 
 | Setting | What it does |
 | --- | --- |
-| **Require Alignment Before Session** | Opens Alignment before each Wi-Fi session (see above). Applies immediately. |
+| **Require Alignment Before Session** | Opens Alignment before each Wi-Fi session (see above; default on). Applies immediately. |
 | **Automatically Download Shot Videos** | Saves each shot's clips so you can replay them. |
 | **Open Shot Replay After Each Shot** | Opens the Shot Replay window by itself when a shot's video arrives (default on). |
 | **Keep Alignment Level Sensor Active** | Keeps the level readout from pausing while you align. |

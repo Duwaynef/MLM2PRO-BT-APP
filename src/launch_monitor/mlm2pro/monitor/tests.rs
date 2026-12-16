@@ -255,3 +255,49 @@ async fn a_monitor_that_was_shut_down_never_connects_again() {
         assert_eq!(f.ctx.snapshot().lm_status, "SOMEONE ELSE", "{mode:?}");
     }
 }
+
+/// Auto-Connect is for links that get lost. After Disconnect the unit is left
+/// alone until Connect, also if the user changes the mode meanwhile.
+#[tokio::test]
+async fn a_user_disconnect_outlives_a_mode_switch_until_connect() {
+    use ConnectionMode::{NativeWifi, ThirdPartyBle};
+    for (from, to) in [(ThirdPartyBle, NativeWifi), (NativeWifi, ThirdPartyBle)] {
+        let f = Fixture::new("stay", from);
+        let driver = f.driver();
+        let suppressed = || {
+            [
+                !driver.bluetooth.may_auto_connect(true),
+                driver.native_wifi.is_user_disconnected(),
+            ]
+        };
+        f.monitor.disconnect().await;
+        assert_eq!(f.monitor.status().text, "DISCONNECTED");
+        assert_eq!(suppressed(), [from == ThirdPartyBle, from == NativeWifi]);
+
+        f.ctx.update_settings(|s| {
+            s.launch_monitor.auto_start_launch_monitor = true;
+            s.monitors.mlm2pro.connection_mode = to;
+        });
+        f.monitor.settings_changed().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(f.monitor.status().text, "DISCONNECTED", "{from:?}");
+        assert_eq!(suppressed(), [true, true]);
+
+        // Bookkeeping only: nobody runs the connection attempt.
+        drop(f.monitor.connect());
+        assert!(!driver.user_disconnected.load(Ordering::SeqCst));
+    }
+}
+
+/// Without a Disconnect before it, the switch itself suppresses nothing.
+#[tokio::test]
+async fn a_mode_switch_leaves_auto_connect_working() {
+    let f = Fixture::new("resume", ConnectionMode::ThirdPartyBle);
+    for mode in [ConnectionMode::NativeWifi, ConnectionMode::ThirdPartyBle] {
+        f.ctx
+            .update_settings(|s| s.monitors.mlm2pro.connection_mode = mode);
+        f.monitor.settings_changed().await;
+        assert!(f.driver().bluetooth.may_auto_connect(true));
+        assert!(!f.driver().native_wifi.is_user_disconnected());
+    }
+}

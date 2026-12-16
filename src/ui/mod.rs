@@ -243,7 +243,10 @@ impl AppShell {
 
     /// Open the dedicated per-shot replay viewport (Recent Shots replay button).
     pub fn open_shot_replay(&mut self, shot: &StoredShot, egui_ctx: &egui::Context) {
-        self.shot_replay_state = Some(replay_window::ShotReplayWindowState::open(shot));
+        let next = replay_window::ShotReplayWindowState::open(shot);
+        if let Some(mut previous) = self.shot_replay_state.replace(next) {
+            previous.stop_all(&self.ctx);
+        }
         self.show_shot_replay = true;
         // Raise the new window: on Wayland it would otherwise map behind the
         // main window.
@@ -252,9 +255,8 @@ impl AppShell {
 
     /// Act on [`UiState::replay_prompt_seq`]: the backend attached a fresh
     /// shot video and "Open Shot Replay After Each Shot" is on. Open (or
-    /// focus) the window for that shot; an already open player picks up a
-    /// later-attached second angle (Impact) on its own and the angle bar
-    /// switches between Down-The-Line and Impact.
+    /// focus) the window for that shot; an already open player shows a
+    /// later-attached second angle side by side with the first on its own.
     fn sync_shot_replay_prompt(&mut self, egui_ctx: &egui::Context, ui_state: &UiState) {
         if ui_state.replay_prompt_seq == self.last_replay_prompt {
             return;
@@ -313,6 +315,8 @@ impl eframe::App for AppShell {
 
         settings::sync_live_settings(&mut self.settings_draft, &ui_state.settings);
         self.sync_monitor(egui_ctx, ui_state.active_monitor);
+        self.monitor_panel
+            .sync_draft(&mut self.settings_draft, &ui_state.settings);
         self.sync_putting_window(&ui_state);
         self.sync_shot_replay_prompt(egui_ctx, &ui_state);
         let cx = MonitorUiContext {
@@ -542,7 +546,7 @@ impl eframe::App for AppShell {
             if !still_open {
                 self.show_shot_replay = false;
                 if let Some(mut state) = self.shot_replay_state.take() {
-                    state.stop_all();
+                    state.stop_all(&self.ctx);
                 }
             }
         }
@@ -610,7 +614,7 @@ impl eframe::App for AppShell {
             .stop_with_timeout(Duration::from_millis(1000));
         self.monitor_panel.on_exit();
         if let Some(mut state) = self.shot_replay_state.take() {
-            state.stop_all();
+            state.stop_all(&self.ctx);
         }
         self.ctx.send(BackendCommand::Shutdown);
     }
@@ -678,7 +682,7 @@ fn load_kofi_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch_monitor::mlm2pro::{Mlm2ProContext, WifiMode};
+    use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProContext, WifiMode};
 
     #[test]
     fn putting_window_follows_the_putter_with_its_camera() {
@@ -748,6 +752,8 @@ mod tests {
             vla: 18.0,
             back_spin: 6500.0,
             side_spin: 0.0,
+            attack_angle: None,
+            club_path: None,
         });
         let shot_id = ctx.snapshot().shot_store[0].id.clone();
 
@@ -915,8 +921,23 @@ mod tests {
                     vla: 0.0,
                     back_spin: 0.0,
                     side_spin: 0.0,
+                    attack_angle: None,
+                    club_path: None,
                 },
             );
+            // The Wi-Fi setup, as nothing is configured.
+            self.ctx.update_settings(|s| {
+                s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+            });
+            let state = self.ctx.snapshot();
+            let cx = MonitorUiContext {
+                ctx: &self.ctx,
+                state: &state,
+            };
+            assert!(self
+                .app
+                .monitor_panel
+                .intercept_connect(&self.egui_ctx, &cx));
             self.app.open_shot_replay(&shot, &self.egui_ctx);
             self.app.open_putting_window(&self.egui_ctx);
             self.app.open_tester(&self.egui_ctx);
@@ -976,6 +997,8 @@ mod tests {
                     vla: 18.5,
                     back_spin: 10400.0,
                     side_spin: -1200.0,
+                    attack_angle: Some(-10.5),
+                    club_path: Some(-10.5),
                 };
                 let mut shot = StoredShot::new(format!("shot-{number:02}"), at, shot);
                 shot.angle1 = Some("angle_1.mp4".into());
@@ -1043,7 +1066,7 @@ mod tests {
                 for (width, height) in SIZES {
                     test.resize(width, height);
                     let screen = test.screen.borrow();
-                    assert!(screen.windows.len() >= 6, "{:?}", screen.windows.keys());
+                    assert!(screen.windows.len() >= 7, "{:?}", screen.windows.keys());
                     for (title, (size, texts)) in &screen.windows {
                         // Log lines may be longer than the window.
                         if title.contains("Debug") {
@@ -1250,16 +1273,16 @@ mod tests {
         test.open_all();
         for _ in 0..3 {
             let windows = test.draw();
-            assert_eq!(windows.len(), 5, "{windows:?}");
+            assert_eq!(windows.len(), 6, "{windows:?}");
             assert!(windows.iter().all(Option::is_some), "{windows:?}");
         }
         // And while nothing is drawn for them: closed by the user, reopened.
         test.app.tester = None;
-        assert_eq!(test.draw().len(), 4);
+        assert_eq!(test.draw().len(), 5);
         test.app.open_tester(&test.egui_ctx);
         test.app.open_tester(&test.egui_ctx);
         let windows = test.draw();
-        assert!(windows.len() == 5 && windows.iter().all(Option::is_some));
+        assert!(windows.len() == 6 && windows.iter().all(Option::is_some));
         assert_eq!(test.empty.get(), 0, "empty windows");
     }
 

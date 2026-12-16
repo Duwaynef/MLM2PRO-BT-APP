@@ -144,7 +144,7 @@ impl StoredShot {
         self.dir(shots).join(name)
     }
 
-    fn csv_path(&self, shots: &Path) -> Option<PathBuf> {
+    pub fn csv_path(&self, shots: &Path) -> Option<PathBuf> {
         is_session_name(&self.session).then(|| session_csv_path(shots, &self.session, self.grouped))
     }
 }
@@ -194,6 +194,32 @@ pub fn append_session_csv(path: &Path, records: &[ShotRecord]) -> std::io::Resul
         csv.split_once('\n').map_or("", |(_, rows)| rows)
     };
     file.write_all(rows.as_bytes())
+}
+
+/// Replace the row of `old` in a session's CSV by that of `new`. Returns whether
+/// there was one.
+pub fn replace_session_csv_row(
+    path: &Path,
+    old: &ShotRecord,
+    new: &ShotRecord,
+) -> Result<bool, String> {
+    let row = |shot| {
+        let csv = format_shots_csv(std::slice::from_ref(shot));
+        csv.split_once('\n')
+            .map_or(String::new(), |(_, row)| row.to_string())
+    };
+    let old = row(old);
+    let mut csv = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let Some((at, _)) = csv
+        .rmatch_indices(&old)
+        .find(|(at, _)| *at == 0 || csv.as_bytes()[at - 1] == b'\n')
+    else {
+        return Ok(false);
+    };
+    csv.replace_range(at..at + old.len(), &row(new));
+    crate::settings::write_file_atomic(path, csv.as_bytes(), false)
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(true)
 }
 
 /// Build a filesystem-safe shot id: `shot-<unix-secs>-<shot_number>`.
@@ -546,6 +572,8 @@ mod tests {
                 vla: 13.5,
                 back_spin: 2640.0,
                 side_spin: 208.0,
+                attack_angle: None,
+                club_path: None,
             },
         )
     }
@@ -642,6 +670,24 @@ mod tests {
         assert_eq!(sessions[0].shots, 2);
         assert_eq!(delete_shots(&shots, &[a, b]), 2);
         assert_eq!(std::fs::read_dir(&shots).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_csv_row_is_replaced_in_place() {
+        let dir = temp_shots_dir("csv-row");
+        let csv = dir.join("shots.csv");
+        // The row of shot 1 is also the end of the one of shot 11.
+        let shots = [11, 1, 2].map(|n| sample_shot(n, 0).shot);
+        append_session_csv(&csv, &shots).unwrap();
+        let mut new = shots[1].clone();
+        new.attack_angle = Some(-4.5);
+        assert_eq!(replace_session_csv_row(&csv, &shots[1], &new), Ok(true));
+        let expected = format_shots_csv(&[shots[0].clone(), new.clone(), shots[2].clone()]);
+        assert_eq!(std::fs::read_to_string(&csv).unwrap(), expected);
+        assert_eq!(replace_session_csv_row(&csv, &shots[1], &new), Ok(false));
+        std::fs::remove_file(&csv).unwrap();
+        assert!(replace_session_csv_row(&csv, &new, &shots[1]).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

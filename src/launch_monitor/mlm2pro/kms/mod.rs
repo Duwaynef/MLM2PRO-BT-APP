@@ -30,6 +30,8 @@ mod zmtp_key;
 pub use crate::launch_monitor::mlm2pro::settings::CachedKmsCredentials;
 pub use cloud::fetch_kms_credentials;
 pub use coap::{upload_dh_data, COAP_PORT};
+#[cfg(test)]
+pub(crate) use zmtp_key::tests::serve_server_key;
 pub use zmtp_key::{fetch_curve_server_key_on_port, ZMTP_PORT};
 
 // ---------------------------------------------------------------------------

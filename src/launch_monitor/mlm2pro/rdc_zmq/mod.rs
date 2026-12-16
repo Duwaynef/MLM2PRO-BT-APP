@@ -76,8 +76,11 @@ mod worker;
 #[cfg(test)]
 mod e2e_tests;
 #[cfg(test)]
+mod shot_video_tests;
+#[cfg(test)]
 mod tests;
 
+use crate::launch_monitor::mlm2pro::file_transfer::TransferPorts;
 use crate::launch_monitor::mlm2pro::Mlm2ProContext;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -132,8 +135,14 @@ pub use self::shots::{
 #[allow(unused_imports)]
 pub(crate) use self::teardown::{end_session_followup, EndSessionFollowup, TeardownStep};
 
-/// Maximum concurrent `9012 MLMFileReady` shot-video downloads.
-const MAX_CONCURRENT_FILE_TRANSFERS: usize = 2;
+/// Downloads on the file transfer channel (`:64646`) at a time, over both the
+/// `9012` swing videos and the `9002` impact archives.
+///
+/// Must stay 1: the unit serves a single client there. A second connection
+/// restarts the first transfer ("chunk index mismatch: expected 21, received 0")
+/// and gets no answer itself, so both files are lost. The official app
+/// (`ZMQFileTransferHost::launchDownload`) downloads one after the other, too.
+const MAX_CONCURRENT_FILE_TRANSFERS: usize = 1;
 
 /// FW 4.x RDC client: one CURVE-authenticated DEALER peer per `connect`.
 #[derive(Clone)]
@@ -150,11 +159,12 @@ pub struct RdcZmqClient {
     /// Last `HittingAreaData` (9053) key (placement + tilt), used to keep
     /// the ~1-2 Hz radar stream out of the log (first/changed only).
     hitting_area: Arc<Mutex<Option<HittingAreaKey>>>,
-    /// GAP-01: shot/club merge state (350 ms merge window + 2 s
-    /// `recent_club` window).
+    /// GAP-01: shot/club merge state.
     pending_shot: Arc<Mutex<RdcPendingShotState>>,
-    /// Bounds concurrent `9012 MLMFileReady` background clip downloads.
+    /// Lets the clip downloads wait for each other, in the order they were
+    /// announced; see [`MAX_CONCURRENT_FILE_TRANSFERS`].
     pub(super) file_transfer_sem: Arc<Semaphore>,
+    pub(super) transfer_ports: TransferPorts,
     /// RDC channel port: [`RDC_ZMQ_PORT`] outside tests.
     pub(super) rdc_port: u16,
     /// Device CoAP port: [`crate::launch_monitor::mlm2pro::kms::COAP_PORT`] outside tests.
@@ -176,6 +186,7 @@ impl RdcZmqClient {
             hitting_area: Arc::new(Mutex::new(None)),
             pending_shot: Arc::new(Mutex::new(RdcPendingShotState::default())),
             file_transfer_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
+            transfer_ports: TransferPorts::default(),
             rdc_port: RDC_ZMQ_PORT,
             coap_port: crate::launch_monitor::mlm2pro::kms::COAP_PORT,
             arm_ack_window: ARM_ACK_WINDOW,
@@ -444,9 +455,7 @@ impl RdcZmqClient {
         if let Ok(mut guard) = self.hitting_area.lock() {
             *guard = None;
         }
-        if let Ok(mut guard) = self.pending_shot.lock() {
-            guard.clear_session();
-        }
+        self.finish_pending_shot();
         self.ctx.set_native_rhost_connected(false);
         if was_connected {
             self.ctx.set_lm_status("RDC DISCONNECTED");

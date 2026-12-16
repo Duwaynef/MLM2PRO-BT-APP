@@ -698,6 +698,60 @@ pub fn take_window_failure(ctx: &egui::Context) -> Option<String> {
     ctx.data_mut(|d| d.remove_temp(window_failure_id()))
 }
 
+/// Windows are created and drawn on the UI thread: beyond this, the app hangs
+/// noticeably.
+const SLOW_WINDOW: Duration = Duration::from_millis(500);
+
+/// Where the time for one frame of a window went.
+#[derive(Debug, Clone, Copy)]
+struct WindowTiming {
+    /// The window was not there before.
+    first: bool,
+    /// Until the content was asked for. Includes creating the window.
+    prepare: Duration,
+    content: Duration,
+    /// Painting it and handing it to the screen.
+    present: Duration,
+}
+
+impl WindowTiming {
+    fn is_slow(&self) -> bool {
+        self.prepare + self.content + self.present > SLOW_WINDOW
+    }
+
+    /// What to log, if anything: each new window and every slow frame.
+    fn report(&self, title: &str) -> Option<String> {
+        if !self.first && !self.is_slow() {
+            return None;
+        }
+        let what = match (self.first, self.is_slow()) {
+            (true, false) => "opened",
+            (true, true) => "was slow to open",
+            (false, _) => "was slow to draw",
+        };
+        Some(format!(
+            "Window \"{title}\" {what}: {} ms ({} {} ms, content {} ms, painting {} ms)",
+            (self.prepare + self.content + self.present).as_millis(),
+            if self.first { "creating it" } else { "preparing" },
+            self.prepare.as_millis(),
+            self.content.as_millis(),
+            self.present.as_millis()
+        ))
+    }
+}
+
+/// Whether the window is drawn for the first time since it was last closed.
+fn is_first_frame(parent_ctx: &egui::Context, viewport_id: egui::ViewportId) -> bool {
+    let id = viewport_id.0.with("last_shown");
+    let pass = parent_ctx.cumulative_pass_nr();
+    let last = parent_ctx.data_mut(|d| {
+        let last = d.get_temp::<u64>(id);
+        d.insert_temp(id, pass);
+        last
+    });
+    last.is_none_or(|last| pass > last + 1)
+}
+
 /// [`show_secondary_window`] for windows that need other properties as well.
 ///
 /// Creating a window can fail, and egui panics then. This catches it and treats
@@ -715,8 +769,20 @@ pub fn show_window(
     let builder = builder.with_transparent(false);
     let title = builder.title.clone().unwrap_or_default();
 
+    let first = is_first_frame(parent_ctx, viewport_id);
+    if first {
+        // Before it is created, so that a hang there shows in the log as well.
+        crate::crash::log_info(&format!("Opening window \"{title}\""));
+    }
+    let started = Instant::now();
+    let (mut prepare, mut content) = (Duration::ZERO, Duration::ZERO);
+
     let result = crate::crash::guard(|| {
         parent_ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
+            if !shown {
+                prepare = started.elapsed();
+            }
+            let content_started = Instant::now();
             shown = true;
             crate::crash::unguarded(|| {
                 if vp_ctx.input(|i| i.viewport().close_requested()) {
@@ -735,11 +801,24 @@ pub fn show_window(
                         body(vp_ctx, ui);
                     });
             });
+            content += content_started.elapsed();
         });
     });
 
     match result {
-        Ok(()) => {}
+        Ok(()) => {
+            let timing = WindowTiming {
+                first,
+                prepare,
+                content,
+                present: started.elapsed().saturating_sub(prepare + content),
+            };
+            match timing.report(&title) {
+                Some(text) if timing.is_slow() => crate::crash::log_warning(&text),
+                Some(text) => crate::crash::log_info(&text),
+                None => {}
+            }
+        }
         // Not the window, but what is in it.
         Err(panic) if shown => std::panic::resume_unwind(panic),
         Err(_) => {
@@ -864,6 +943,45 @@ mod tests {
                 )
             })
         })
+    }
+
+    #[test]
+    fn new_and_slow_windows_are_reported() {
+        let ms = Duration::from_millis;
+        let timing = |first, prepare| WindowTiming {
+            first,
+            prepare: ms(prepare),
+            content: ms(20),
+            present: ms(10),
+        };
+        assert_eq!(timing(false, 5).report("W"), None);
+        let opened = timing(true, 100);
+        assert!(!opened.is_slow());
+        assert_eq!(
+            opened.report("W").unwrap(),
+            "Window \"W\" opened: 130 ms (creating it 100 ms, content 20 ms, painting 10 ms)"
+        );
+        assert!(!timing(true, 470).is_slow() && timing(true, 471).is_slow());
+        let hang = timing(true, 30_000).report("W").unwrap();
+        assert!(hang.contains("slow to open: 30030 ms"), "{hang}");
+        let later = timing(false, 600).report("W").unwrap();
+        assert!(later.contains("slow to draw: 630 ms"), "{later}");
+    }
+
+    #[test]
+    fn a_window_is_new_again_after_it_was_closed() {
+        let ctx = egui::Context::default();
+        let id = egui::ViewportId::from_hash_of("w");
+        let mut pass = |open: bool| {
+            let mut first = None;
+            let _ = ctx.run(Default::default(), |ctx| {
+                first = open.then(|| is_first_frame(ctx, id));
+            });
+            first
+        };
+        let seen = [true, true, true, false, true, true].map(&mut pass);
+        let (new, old) = (Some(true), Some(false));
+        assert_eq!(seen, [new, old, old, None, new, old]);
     }
 
     /// The dropdown bug: text in every widget state, including selected items,

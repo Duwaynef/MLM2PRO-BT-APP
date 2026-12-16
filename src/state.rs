@@ -16,7 +16,7 @@ use crate::launch_monitor::{
 };
 use crate::logger::{AppLogger, LogLevel};
 use crate::measurement::ShotRecord;
-use crate::open_connect::OpenConnectApiMessage;
+use crate::open_connect::{ClubData, OpenConnectApiMessage};
 use crate::putting_tracker::PuttClip;
 use crate::settings::{load_settings_with_warning, resolve_data_dir, save_settings, AppSettings};
 use crate::shot_store::{self, SessionSummary, StoredShot};
@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
+
+/// [`ShotRecord::result`] of shots another connector sent through the relay.
+pub const RELAYED_RESULT: &str = "Relayed";
 
 /// Cap the in-memory shot tables; disk (`shots/`) remains the source of truth.
 const MAX_IN_MEMORY_SHOTS: usize = 500;
@@ -187,6 +190,8 @@ pub struct UiState {
     /// The GUI must close: an installed update takes over.
     pub should_exit: bool,
     pub relay_status: RelayStatus,
+    /// Port of the connected simulator, which may differ from the settings.
+    pub simulator_port: Option<u16>,
     /// Current settings (`Arc` for O(1) snapshot).
     pub settings: Arc<AppSettings>,
     pub next_shot_number: i32,
@@ -222,6 +227,7 @@ impl UiState {
             update_install_state: UpdateInstallState::default(),
             should_exit: false,
             relay_status: RelayStatus::default(),
+            simulator_port: None,
             settings: Arc::new(settings),
             next_shot_number: 0,
         }
@@ -259,6 +265,15 @@ fn initial_lm_status(settings: &AppSettings) -> String {
     }
 }
 
+/// What is not in the session's CSV yet, because a spreadsheet program had it
+/// locked.
+#[derive(Default)]
+struct CsvBacklog {
+    shots: Vec<ShotRecord>,
+    /// Rows to replace: the file, the row in it, and the new one.
+    changes: Vec<(PathBuf, ShotRecord, ShotRecord)>,
+}
+
 #[derive(Clone)]
 pub struct SharedContext {
     pub ui: Arc<Mutex<UiState>>,
@@ -269,9 +284,7 @@ pub struct SharedContext {
     shot_store_io: Arc<Mutex<()>>,
     /// The session of this run, see [`shot_store`].
     session_id: Arc<str>,
-    /// Shots not in the session's CSV yet, because a spreadsheet program had it
-    /// locked.
-    csv_backlog: Arc<Mutex<Vec<ShotRecord>>>,
+    csv_backlog: Arc<Mutex<CsvBacklog>>,
     cmd_tx: UnboundedSender<BackendCommand>,
     headless: bool,
     /// Weak, because the driver itself holds a context.
@@ -620,14 +633,88 @@ impl SharedContext {
     fn append_to_session_csv(&self, shots_dir: &Path, stored: &StoredShot) {
         let csv = shot_store::session_csv_path(shots_dir, &stored.session, stored.grouped);
         let mut backlog = self.csv_backlog.lock().unwrap_or_else(|e| e.into_inner());
-        backlog.push(stored.shot.clone());
-        match shot_store::append_session_csv(&csv, &backlog) {
-            Ok(()) => backlog.clear(),
+        backlog.shots.push(stored.shot.clone());
+        match shot_store::append_session_csv(&csv, &backlog.shots) {
+            Ok(()) => backlog.shots.clear(),
             Err(e) => self.logger.warn(format!(
                 "ShotStore: cannot write {} ({e}); trying again with the next shot",
                 csv.display()
             )),
         }
+        self.write_csv_changes(&mut backlog);
+    }
+
+    /// Keeps the changes that cannot be written for the next time.
+    fn write_csv_changes(&self, backlog: &mut CsvBacklog) {
+        backlog.changes.retain(|(csv, old, new)| {
+            match shot_store::replace_session_csv_row(csv, old, new) {
+                Ok(true) => false,
+                Ok(false) => {
+                    self.logger.warn(format!(
+                        "ShotStore: shot #{} is not in {} any more",
+                        old.shot_number,
+                        csv.display()
+                    ));
+                    false
+                }
+                Err(e) => {
+                    self.logger.warn(format!(
+                        "ShotStore: cannot update {} ({e}); trying again with the next shot",
+                        csv.display()
+                    ));
+                    true
+                }
+            }
+        });
+    }
+
+    /// Add club data that arrived after its shot was recorded: to the stored
+    /// shot, its line in the session's CSV, and the lists. Returns the id of the
+    /// shot, `None` if this session has no such shot.
+    pub fn attach_club_data(&self, shot_number: i32, club: &ClubData) -> Option<String> {
+        let _io = self.shot_store_io.lock().unwrap_or_else(|e| e.into_inner());
+        let shots_dir = self.shots_dir();
+        let mut shots = shot_store::load_shots(&shots_dir);
+        // Relayed shots are numbered by the other connector.
+        let Some(stored) = shots.iter_mut().find(|s| {
+            s.session == *self.session_id
+                && s.shot.shot_number == shot_number
+                && s.shot.result != RELAYED_RESULT
+        }) else {
+            self.logger.warn(format!(
+                "ShotStore: club data arrived but shot #{shot_number} is not stored (ignored)"
+            ));
+            return None;
+        };
+        let before = stored.shot.clone();
+        stored.shot.add_club_data(club);
+        if stored.shot == before {
+            return Some(stored.id.clone());
+        }
+        match shot_store::save_shot(&shots_dir, stored) {
+            Ok(_) => self
+                .logger
+                .info(format!("ShotStore: added club data to shot {}", stored.id)),
+            Err(e) => self.logger.error(format!("ShotStore: {e}")),
+        }
+        if let Some(csv) = stored.csv_path(&shots_dir) {
+            let mut backlog = self.csv_backlog.lock().unwrap_or_else(|e| e.into_inner());
+            match backlog.shots.iter_mut().rfind(|s| **s == before) {
+                Some(waiting) => *waiting = stored.shot.clone(),
+                None => {
+                    let change = (csv, before.clone(), stored.shot.clone());
+                    backlog.changes.push(change);
+                    self.write_csv_changes(&mut backlog);
+                }
+            }
+        }
+        self.show_updated_shot(stored);
+        self.update_ui(|ui| {
+            if let Some(i) = ui.shots.iter().position(|s| *s == before) {
+                Arc::make_mut(&mut ui.shots)[i] = stored.shot.clone();
+            }
+        });
+        Some(stored.id.clone())
     }
 
     /// Read the stored sessions from disk for the UI.
@@ -731,7 +818,7 @@ impl SharedContext {
         let current = self.is_current_session(id);
         if current && left.is_empty() {
             let mut backlog = self.csv_backlog.lock().unwrap_or_else(|e| e.into_inner());
-            backlog.clear();
+            *backlog = CsvBacklog::default();
         }
         self.update_ui(|ui| {
             if left.is_empty() && ui.shown_session.as_deref() == Some(id) {
@@ -869,6 +956,18 @@ impl SharedContext {
         }
     }
 
+    pub fn set_simulator_port(&self, port: Option<u16>) {
+        self.update_ui(|ui| ui.simulator_port = port);
+    }
+
+    /// Whether the simulator gets ball and club data in separate packets.
+    pub fn sends_split_packets(&self) -> bool {
+        self.read_ui(|ui| {
+            let settings = &ui.settings.open_connect;
+            settings.sends_split_packets(ui.simulator_port)
+        })
+    }
+
     pub fn set_relay_status(&self, status: RelayStatus) {
         self.lock_ui().relay_status = status;
         self.request_repaint();
@@ -941,6 +1040,8 @@ mod tests {
             vla: 18.0,
             back_spin: 6500.0,
             side_spin: 0.0,
+            attack_angle: None,
+            club_path: None,
         }
     }
 
@@ -1074,6 +1175,60 @@ mod tests {
         ctx.record_shot(sample_record(5));
         let last = &ctx.snapshot().shot_store[0];
         assert!(ctx.shots_dir().join(&last.id).join("meta.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Club data comes seconds after the ball data, possibly after the next ball.
+    #[test]
+    fn late_club_data_reaches_the_shot_everywhere() {
+        let (ctx, dir) = test_ctx("late-club");
+        let club = |speed, aoa, path| ClubData {
+            angle_of_attack: aoa,
+            path,
+            ..ClubData::from_speed(speed)
+        };
+        ctx.record_shot(sample_record(1));
+        let mut relayed = sample_record(1);
+        relayed.result = RELAYED_RESULT.into();
+        ctx.record_shot(relayed.clone());
+        ctx.record_shot(sample_record(2));
+        let data = club(90.0, Some(-4.48), Some(1.5));
+        let id = ctx.attach_club_data(1, &data).expect("stored");
+
+        let check = |shot: &ShotRecord| {
+            assert_eq!((shot.club_speed, shot.smash_factor), (90.0, 1.3));
+            assert_eq!((shot.attack_angle, shot.club_path), (Some(-4.48), Some(1.5)));
+            assert_eq!(shot.ball_speed, 117.3);
+        };
+        let snap = ctx.snapshot();
+        let listed = snap.shot_store.iter().find(|s| s.id == id).unwrap();
+        check(&listed.shot);
+        check(&snap.shots[2]);
+        assert_eq!((&snap.shots[0], &snap.shots[1]), (&sample_record(2), &relayed));
+        let on_disk = shot_store::load_shots(&ctx.shots_dir());
+        check(&on_disk.iter().find(|s| s.id == id).unwrap().shot);
+        let csv_file = ctx.shots_dir().join(&*ctx.session_id).join("shots.csv");
+        let csv = || std::fs::read_to_string(&csv_file).unwrap();
+        let rows = [listed.shot.clone(), relayed, sample_record(2)];
+        assert_eq!(csv(), crate::measurement::format_shots_csv(&rows));
+
+        // Speed only leaves the angles alone, and unknown shots are ignored.
+        ctx.attach_club_data(1, &club(0.0, None, None));
+        check(&ctx.snapshot().shots[2]);
+        assert_eq!(ctx.attach_club_data(77, &data), None);
+
+        // A CSV that cannot be written gets the club data with the next shot.
+        let content = csv();
+        std::fs::remove_file(&csv_file).unwrap();
+        std::fs::create_dir(&csv_file).unwrap();
+        ctx.attach_club_data(2, &data).unwrap();
+        ctx.record_shot(sample_record(3));
+        ctx.attach_club_data(3, &data).unwrap();
+        std::fs::remove_dir(&csv_file).unwrap();
+        std::fs::write(&csv_file, content).unwrap();
+        ctx.record_shot(sample_record(4));
+        assert_eq!(csv().matches(",-4.48,1.5").count(), 3, "{}", csv());
+        assert_eq!(csv().lines().count(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

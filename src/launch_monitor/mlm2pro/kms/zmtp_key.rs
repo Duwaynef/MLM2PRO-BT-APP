@@ -223,7 +223,7 @@ pub async fn fetch_curve_server_key_on_port(ip: &str, port: u16) -> Result<Strin
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -289,6 +289,60 @@ mod tests {
         assert!(decode_server_key_reply(&reply, &mask[..40]).is_err());
     }
 
+    /// Accept one client up to its mask.
+    async fn accept_key_request(
+        listener: &tokio::net::TcpListener,
+    ) -> (ZmtpStream, Vec<u8>) {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut peer = ZmtpStream::new(sock);
+
+        let client_g = peer.read_greeting().await.unwrap();
+        zmtp::validate_greeting_for(&client_g, b"NULL").unwrap();
+        peer.write_all(&zmtp::build_greeting_for(b"NULL"))
+            .await
+            .unwrap();
+
+        let ready = peer.read_frame().await.unwrap();
+        assert_eq!(
+            ready.flags & zmtp::ZMTP_FLAG_COMMAND,
+            zmtp::ZMTP_FLAG_COMMAND
+        );
+        assert!(ready.body.starts_with(zmtp::READY_NAME));
+
+        let mut srv_ready = zmtp::READY_NAME.to_vec();
+        srv_ready.extend_from_slice(&zmtp::zmtp_property(b"Socket-Type", b"REP"));
+        peer.write_frame(zmtp::ZMTP_FLAG_COMMAND, &srv_ready)
+            .await
+            .unwrap();
+
+        // Client sends empty MORE delimiter + 100-byte mask frame.
+        let delim = peer.read_frame().await.unwrap();
+        assert_eq!(delim.flags, zmtp::ZMTP_FLAG_MORE);
+        assert!(delim.body.is_empty());
+        let mask_frame = peer.read_frame().await.unwrap();
+        assert_eq!(mask_frame.flags, 0x00);
+        assert_eq!(mask_frame.body.len(), ZMTP_MASK_LEN);
+        (peer, mask_frame.body)
+    }
+
+    /// Send `key` behind an empty delimiter, hidden by `mask`.
+    async fn send_key(peer: &mut ZmtpStream, mask: &[u8], key: &str) {
+        let mut masked = vec![0u8; ZMTP_MASK_LEN];
+        for (i, b) in key.bytes().enumerate() {
+            masked[i] = b ^ mask[i];
+        }
+        masked[ZMTP_SERVER_KEY_LEN] = mask[ZMTP_SERVER_KEY_LEN];
+        peer.write_frame(zmtp::ZMTP_FLAG_MORE, &[]).await.unwrap();
+        peer.write_frame(0x00, &masked).await.unwrap();
+    }
+
+    /// Answer one request for the CurveZMQ server key, for tests of the
+    /// channels that start with it.
+    pub(crate) async fn serve_server_key(listener: &tokio::net::TcpListener, key: &str) {
+        let (mut peer, mask) = accept_key_request(listener).await;
+        send_key(&mut peer, &mask, key).await;
+    }
+
     #[tokio::test]
     async fn fetch_curve_server_key_answers_ping_and_decodes_reply() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -296,36 +350,7 @@ mod tests {
         let expected_key = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd";
 
         let server = tokio::spawn(async move {
-            let (sock, _) = listener.accept().await.unwrap();
-            let mut peer = ZmtpStream::new(sock);
-
-            let client_g = peer.read_greeting().await.unwrap();
-            zmtp::validate_greeting_for(&client_g, b"NULL").unwrap();
-            peer.write_all(&zmtp::build_greeting_for(b"NULL"))
-                .await
-                .unwrap();
-
-            let ready = peer.read_frame().await.unwrap();
-            assert_eq!(
-                ready.flags & zmtp::ZMTP_FLAG_COMMAND,
-                zmtp::ZMTP_FLAG_COMMAND
-            );
-            assert!(ready.body.starts_with(zmtp::READY_NAME));
-
-            let mut srv_ready = zmtp::READY_NAME.to_vec();
-            srv_ready.extend_from_slice(&zmtp::zmtp_property(b"Socket-Type", b"REP"));
-            peer.write_frame(zmtp::ZMTP_FLAG_COMMAND, &srv_ready)
-                .await
-                .unwrap();
-
-            // Client sends empty MORE delimiter + 100-byte mask frame.
-            let delim = peer.read_frame().await.unwrap();
-            assert_eq!(delim.flags, zmtp::ZMTP_FLAG_MORE);
-            assert!(delim.body.is_empty());
-            let mask_frame = peer.read_frame().await.unwrap();
-            assert_eq!(mask_frame.flags, 0x00);
-            assert_eq!(mask_frame.body.len(), ZMTP_MASK_LEN);
-            let mask = mask_frame.body;
+            let (mut peer, mask) = accept_key_request(&listener).await;
 
             // Interleave a PING command before replying; client must answer PONG.
             let ping = zmtp::build_ping(50, b"ctx1");
@@ -339,14 +364,7 @@ mod tests {
             );
             assert_eq!(pong.body, zmtp::build_pong(b"ctx1"));
 
-            // Send empty MORE delimiter + 100-byte masked reply.
-            let mut masked = vec![0u8; ZMTP_MASK_LEN];
-            for (i, b) in expected_key.bytes().enumerate() {
-                masked[i] = b ^ mask[i];
-            }
-            masked[ZMTP_SERVER_KEY_LEN] = mask[ZMTP_SERVER_KEY_LEN];
-            peer.write_frame(zmtp::ZMTP_FLAG_MORE, &[]).await.unwrap();
-            peer.write_frame(0x00, &masked).await.unwrap();
+            send_key(&mut peer, &mask, expected_key).await;
         });
 
         let got = fetch_curve_server_key_on_port("127.0.0.1", port)

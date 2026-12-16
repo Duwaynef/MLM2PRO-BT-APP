@@ -11,7 +11,7 @@ mod scan;
 
 pub use connect::{close_link, is_connected, open_link, BleCentral, FoundDevice};
 pub use filter::{DeviceFilter, ManufacturerDataMatch, MatchStrength};
-pub use gatt::{format_bytes_dec, write_characteristic_with_fallback};
+pub use gatt::{format_bytes_dec, write_characteristic_with_fallback, WriteOutcome};
 #[cfg(test)]
 pub(crate) use scan::NAME_MATCH_GRACE;
 pub use scan::{peripheral_local_name, peripheral_name, rank_known_peripherals, ScanCandidates};

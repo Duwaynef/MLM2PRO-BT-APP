@@ -367,9 +367,7 @@ impl RdcZmqClient {
         chain.pending_session_info = None;
         chain.pending_club = None;
         if self.is_current_session(sid) {
-            if let Ok(mut guard) = self.pending_shot.lock() {
-                guard.clear_session();
-            }
+            self.finish_pending_shot();
         }
     }
 }

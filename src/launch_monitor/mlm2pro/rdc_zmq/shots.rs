@@ -1,6 +1,7 @@
 //! GAP-01: FW 4.x shot / club / trigger / dry-swing payloads, shot+club
 //! merging, OpenConnect forwarding, and bounded async shot-video downloads.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -109,21 +110,38 @@ pub struct RdcDrySwing {
     pub valid_dry_swing_params: Option<bool>,
 }
 
-/// GAP-01: shot/club merge state — a shot stashed for 350 ms waiting for its
-/// club data, plus a 2 s `recent_club` window for clubs arriving just before.
+/// How long a shot waits for its club data if both go out in one packet. The
+/// unit sends `9046` 2.0 to 2.5 s after `9044`.
+pub(super) const CLUB_MERGE_WAIT: Duration = Duration::from_millis(3500);
+/// With split packets: how long club data is taken for that of the last ball.
+pub(super) const SPLIT_CLUB_WAIT: Duration = Duration::from_secs(6);
+
+/// A shot whose ball data went out on its own and whose club data is to follow.
+pub(super) struct SplitShot {
+    pub(super) token: u64,
+    pub(super) shot_number: i32,
+    pub(super) shot: RdcShotParameters,
+}
+
+/// GAP-01: shot/club merge state — a shot stashed for [`CLUB_MERGE_WAIT`] (or
+/// the last split one), plus a 2 s `recent_club` window for clubs arriving just
+/// before.
 #[derive(Default)]
 pub(super) struct RdcPendingShotState {
     pub(super) pending_shot: Option<(u64, RdcShotParameters)>,
     pub(super) next_token: u64,
     pub(super) recent_club: Option<(Instant, RdcClubData)>,
+    pub(super) split_shot: Option<SplitShot>,
 }
 
 impl RdcPendingShotState {
     /// Clear in-flight shot/club data on session boundary without resetting
-    /// `next_token` so stale 350 ms timers can never collide with new tokens.
-    pub(super) fn clear_session(&mut self) {
-        self.pending_shot = None;
+    /// `next_token` so stale timers can never collide with new tokens. Returns
+    /// the shot that was still waiting.
+    fn clear_session(&mut self) -> Option<RdcShotParameters> {
         self.recent_club = None;
+        self.split_shot = None;
+        self.pending_shot.take().map(|(_, shot)| shot)
     }
 }
 
@@ -295,9 +313,10 @@ impl RdcZmqClient {
         self.log_event("ShotTriggered", message);
     }
 
-    /// GAP-01: `ShotParameters` (`9044` / `9005` / `10004`) — validate, merge
-    /// with `recent_club` (2 s window) or stash for 350 ms in a single lock
-    /// acquisition, immediately flushing any displaced `pending_shot`.
+    /// GAP-01: `ShotParameters` (`9044` / `9005` / `10004`) — validate, then
+    /// merge with `recent_club` (2 s window), or send the ball data at once
+    /// (split packets), or stash for [`CLUB_MERGE_WAIT`]. Any displaced
+    /// `pending_shot` is flushed immediately.
     pub(super) fn handle_shot_parameters(&self, chain: &mut RdcChain, message: &Value) {
         self.note_shot_activity(chain);
         self.trace_raw_event("ShotParameters", message);
@@ -337,29 +356,27 @@ impl RdcZmqClient {
             shot.spin_rate
         ));
 
-        let (emit_now, displaced, spawn_token) = {
+        let split = self.ctx.sends_split_packets();
+        let (fresh_club, displaced, token) = {
             let Ok(mut guard) = self.pending_shot.lock() else {
                 self.ctx
                     .logger
                     .error("RDC: shot dropped - pending shot lock poisoned");
                 return;
             };
+            // Club data from now on belongs to this shot.
+            guard.split_shot = None;
             let fresh_club = guard
                 .recent_club
                 .take()
                 .and_then(|(at, club)| (at.elapsed() <= Duration::from_secs(2)).then_some(club));
-            if let Some(club) = fresh_club {
-                let displaced = guard.pending_shot.take().map(|(_, prev)| prev);
-                (Some((shot, club)), displaced, None)
-            } else {
-                guard.next_token = guard.next_token.wrapping_add(1);
-                let token = guard.next_token;
-                let displaced = guard
-                    .pending_shot
-                    .replace((token, shot))
-                    .map(|(_, prev)| prev);
-                (None, displaced, Some(token))
+            guard.next_token = guard.next_token.wrapping_add(1);
+            let token = guard.next_token;
+            let displaced = guard.pending_shot.take().map(|(_, prev)| prev);
+            if fresh_club.is_none() && !split {
+                guard.pending_shot = Some((token, shot.clone()));
             }
+            (fresh_club, displaced, token)
         };
 
         if let Some(prev_shot) = displaced {
@@ -368,54 +385,107 @@ impl RdcZmqClient {
                 .warn("RDC: new shot arrived before club data - sending previous shot without it");
             self.emit_open_connect_shot(&prev_shot, None);
         }
-        if let Some((shot, club)) = emit_now {
+        if let Some(club) = fresh_club {
             self.emit_open_connect_shot(&shot, Some(&club));
-            return;
+        } else if split {
+            self.emit_ball_data(shot, token);
+        } else {
+            self.emit_after_merge_wait(token);
         }
+    }
 
-        if let Some(token) = spawn_token {
-            let client = self.clone();
-            let sid = self.session_id.load(Ordering::SeqCst);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                if !client.is_current_session(sid) {
+    /// Send the stashed shot `token` without club data if none came in time.
+    fn emit_after_merge_wait(&self, token: u64) {
+        let client = self.clone();
+        let sid = self.session_id.load(Ordering::SeqCst);
+        tokio::spawn(async move {
+            tokio::time::sleep(CLUB_MERGE_WAIT).await;
+            if !client.is_current_session(sid) {
+                client
+                    .ctx
+                    .logger
+                    .debug("RDC: club data wait abandoned - session changed");
+                return;
+            }
+            let shot_to_emit = {
+                let Ok(mut guard) = client.pending_shot.lock() else {
                     client
                         .ctx
                         .logger
-                        .debug("RDC: club data wait abandoned - session changed");
+                        .error("RDC: shot dropped - pending shot lock poisoned");
                     return;
-                }
-                let shot_to_emit = {
-                    let Ok(mut guard) = client.pending_shot.lock() else {
-                        client
-                            .ctx
-                            .logger
-                            .error("RDC: shot dropped - pending shot lock poisoned");
-                        return;
-                    };
-                    if guard
-                        .pending_shot
-                        .as_ref()
-                        .is_some_and(|(t, _)| *t == token)
-                    {
-                        guard.pending_shot.take().map(|(_, s)| s)
-                    } else {
-                        None
-                    }
                 };
-                if let Some(shot) = shot_to_emit {
-                    client
-                        .ctx
-                        .logger
-                        .debug("RDC: no club data within 350 ms - sending shot without it");
-                    client.emit_open_connect_shot(&shot, None);
-                }
+                guard
+                    .pending_shot
+                    .take_if(|(t, _)| *t == token)
+                    .map(|(_, shot)| shot)
+            };
+            if let Some(shot) = shot_to_emit {
+                client.ctx.logger.debug(format!(
+                    "RDC: no club data within {} ms - sending shot without it",
+                    CLUB_MERGE_WAIT.as_millis()
+                ));
+                client.emit_open_connect_shot(&shot, None);
+            }
+        });
+    }
+
+    /// Split packets: send the ball data now, and remember the shot for the club
+    /// data. If that does not come, the club speed of the ball event is sent
+    /// instead, so that the simulator gets one in any case.
+    fn emit_ball_data(&self, shot: RdcShotParameters, token: u64) {
+        let shot_number = self.ctx.next_shot_number();
+        let msg = self.open_connect_message(shot_number, &shot, None);
+        self.queue_for_open_connect(msg.ball_only(), "ball data, club data follows");
+        if let Ok(mut guard) = self.pending_shot.lock() {
+            guard.split_shot = Some(SplitShot {
+                token,
+                shot_number,
+                shot,
             });
+        }
+        let client = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SPLIT_CLUB_WAIT).await;
+            let late = client
+                .pending_shot
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.split_shot.take_if(|s| s.token == token));
+            let Some(late) = late else { return };
+            client.ctx.logger.info(format!(
+                "RDC: no club data for shot #{} within {} ms",
+                late.shot_number,
+                SPLIT_CLUB_WAIT.as_millis()
+            ));
+            if late.shot.club_speed > 0.0 {
+                client.emit_club_data(&late, None);
+            }
+        });
+    }
+
+    /// Split packets: the second one.
+    fn emit_club_data(&self, sent: &SplitShot, club: Option<&RdcClubData>) {
+        let msg = self.open_connect_message(sent.shot_number, &sent.shot, club);
+        self.queue_for_open_connect(msg.club_only(), "club data");
+    }
+
+    /// Forget the shots of the session. One that still waits for its club data
+    /// goes out without it: the ball was hit.
+    pub(super) fn finish_pending_shot(&self) {
+        let pending = self
+            .pending_shot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.clear_session());
+        if let Some(shot) = pending {
+            self.emit_open_connect_shot(&shot, None);
         }
     }
 
     /// GAP-01: `ClubDataParameters` (`9046` / `9036`) — merge with the stashed
-    /// shot (emitting immediately) or store as the 2 s `recent_club`.
+    /// shot (emitting immediately), or send as the second packet of a split shot,
+    /// or store as the 2 s `recent_club`.
     pub(super) fn handle_club_data(&self, message: &Value) {
         self.trace_raw_event("ClubDataParameters", message);
         let payload = rdc_payload_of(message);
@@ -434,36 +504,37 @@ impl RdcZmqClient {
                 .logger
                 .warn("RDC: ClubDataParameters (9046/9036) carries no club metrics");
         }
-        let shot = {
+        let (pending, split) = {
             let Ok(mut guard) = self.pending_shot.lock() else {
                 self.ctx
                     .logger
                     .error("RDC: club data dropped - pending shot lock poisoned");
                 return;
             };
-            match guard.pending_shot.take() {
-                Some((_, shot)) => shot,
-                None => {
-                    guard.recent_club = Some((Instant::now(), club));
-                    drop(guard);
-                    self.ctx
-                        .logger
-                        .debug("RDC: club data arrived before its shot - held for 2 s");
-                    return;
-                }
+            let pending = guard.pending_shot.take();
+            let split = guard.split_shot.take();
+            if pending.is_none() && split.is_none() {
+                guard.recent_club = Some((Instant::now(), club.clone()));
             }
+            (pending, split)
         };
-        self.emit_open_connect_shot(&shot, Some(&club));
+        if let Some((_, shot)) = pending {
+            self.emit_open_connect_shot(&shot, Some(&club));
+        } else if let Some(sent) = split {
+            self.emit_club_data(&sent, Some(&club));
+        } else {
+            self.ctx
+                .logger
+                .debug("RDC: club data arrived before its shot - held for 2 s");
+        }
     }
 
-    /// GAP-01: `DrySwingParameters` (`9047`) — logged, clears any stale
-    /// `recent_club` so dry-swing club metrics never leak onto a later shot,
-    /// and is NEVER forwarded to OpenConnect.
+    /// GAP-01: `DrySwingParameters` (`9047`) — logged, ends the
+    /// wait for club data and clears any stale `recent_club`, so dry-swing club
+    /// metrics never leak onto a shot, and is NEVER forwarded to OpenConnect.
     pub(super) fn handle_dry_swing(&self, chain: &mut RdcChain, message: &Value) {
         self.note_shot_activity(chain);
-        if let Ok(mut guard) = self.pending_shot.lock() {
-            guard.recent_club = None;
-        }
+        self.finish_pending_shot();
         self.trace_raw_event("DrySwingParameters", message);
         let payload = rdc_payload_of(message);
         let missing = missing_fields(&payload, &["ClubSpeed"]);
@@ -489,21 +560,39 @@ impl RdcZmqClient {
         self.log_event("DrySwingParameters", message);
     }
 
+    fn open_connect_message(
+        &self,
+        shot_number: i32,
+        shot: &RdcShotParameters,
+        club: Option<&RdcClubData>,
+    ) -> OpenConnectApiMessage {
+        let settings = self.ctx.get_settings();
+        build_rdc_open_connect_shot(
+            shot_number,
+            settings.open_connect.pretend_square_golf,
+            shot,
+            club,
+        )
+    }
+
     /// GAP-01: convert and emit one OpenConnect shot message.
     pub(super) fn emit_open_connect_shot(
         &self,
         shot: &RdcShotParameters,
         club: Option<&RdcClubData>,
     ) {
-        let settings = self.ctx.get_settings();
-        let shot_number = self.ctx.next_shot_number();
-        let msg = build_rdc_open_connect_shot(
-            shot_number,
-            settings.open_connect.pretend_square_golf,
-            shot,
-            club,
-        );
-        match serde_json::to_string(&msg) {
+        let msg = self.open_connect_message(self.ctx.next_shot_number(), shot, club);
+        let contents = if club.is_some() {
+            "with club data"
+        } else {
+            "without club data"
+        };
+        self.queue_for_open_connect(msg, contents);
+    }
+
+    fn queue_for_open_connect(&self, msg: OpenConnectApiMessage, contents: &str) {
+        let shot_number = msg.shot_number;
+        match msg.to_json() {
             Ok(json) => self
                 .ctx
                 .logger
@@ -514,9 +603,38 @@ impl RdcZmqClient {
         }
         self.ctx.send(BackendCommand::SendShot(msg));
         self.ctx.logger.info(format!(
-            "RDC: shot #{shot_number} queued for OpenConnect ({} club data)",
-            if club.is_some() { "with" } else { "without" }
+            "RDC: shot #{shot_number} queued for OpenConnect ({contents})"
         ));
+    }
+
+    /// The shot that a clip announced now belongs to. Asked for right away, not
+    /// when the download is done: the next ball may be hit by then. A shot that
+    /// still waits for its club data is only stored afterwards, so then the
+    /// answer takes a moment.
+    pub(super) fn announced_shot_id(&self) -> impl Future<Output = Option<String>> {
+        let ctx = self.ctx.clone();
+        let newest = ctx.latest_shot_id();
+        let waiting = self
+            .pending_shot
+            .lock()
+            .is_ok_and(|guard| guard.pending_shot.is_some());
+        let lookup = waiting.then(|| {
+            let before = newest.clone();
+            tokio::spawn(async move {
+                // Sending it may include a reconnect to the simulator.
+                let deadline = Instant::now() + CLUB_MERGE_WAIT + Duration::from_secs(5);
+                while ctx.latest_shot_id() == before && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                ctx.latest_shot_id()
+            })
+        });
+        async move {
+            match lookup {
+                Some(lookup) => lookup.await.unwrap_or(newest),
+                None => newest,
+            }
+        }
     }
 
     /// `9012 MLMFileReady`: download the shot video over `ZMQFileTransfer`
@@ -561,9 +679,9 @@ impl RdcZmqClient {
 
         let ctx = self.ctx.clone();
         let sem = Arc::clone(&self.file_transfer_sem);
+        let ports = self.transfer_ports;
         let file_name = announcement.file_name.clone();
-        // Now, not when the download is done: the next ball may be hit by then.
-        let shot_id = ctx.latest_shot_id();
+        let shot_id = self.announced_shot_id();
 
         tokio::spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
@@ -579,8 +697,7 @@ impl RdcZmqClient {
             ));
             let started = Instant::now();
             let dest = temp_clip_path(&file_name);
-            let source =
-                crate::launch_monitor::mlm2pro::file_transfer::ZmqClipSource::new(ctx.clone(), ip);
+            let source = file_transfer::ZmqClipSource::new(ctx.clone(), ip).with_ports(ports);
             match source.fetch_clip(announcement, dest).await {
                 Ok(download) => {
                     ctx.logger.info(format!(
@@ -592,7 +709,7 @@ impl RdcZmqClient {
                     // Down-The-Line angle and removes the temporary file.
                     ctx.send(BackendCommand::ShotClipReady(ShotClipDownload {
                         angle: Some(SWING_ANGLE),
-                        shot_id,
+                        shot_id: shot_id.await,
                         ..download
                     }));
                 }
@@ -641,12 +758,12 @@ impl RdcZmqClient {
 
         let ctx = self.ctx.clone();
         let sem = Arc::clone(&self.file_transfer_sem);
+        let ports = self.transfer_ports;
         let file_name = announcement.file_name.clone();
-        // Now, not when the download is done: the next ball may be hit by then.
-        let shot_id = ctx.latest_shot_id();
+        let shot_id = self.announced_shot_id();
 
         tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
+            let Ok(permit) = sem.acquire_owned().await else {
                 ctx.logger.warn(format!(
                     "FileTransfer: {file_name} dropped - transfer queue closed"
                 ));
@@ -662,7 +779,7 @@ impl RdcZmqClient {
             // Outside `work_dir`, so cleaning the work directory up cannot
             // take the generated clip with it.
             let video = work_dir.with_extension("mp4");
-            let source = file_transfer::ZmqClipSource::new(ctx.clone(), ip);
+            let source = file_transfer::ZmqClipSource::new(ctx.clone(), ip).with_ports(ports);
             let zip_announcement = crate::video::ShotClipAnnouncement {
                 file_name: file_name.clone(),
                 fps: 0,
@@ -679,6 +796,9 @@ impl RdcZmqClient {
                     return;
                 }
             };
+
+            // The next file need not wait for ffmpeg.
+            drop(permit);
 
             // Extract + ffmpeg run off the async worker pool; every temporary
             // file is removed afterwards, whatever the outcome.
@@ -712,7 +832,7 @@ impl RdcZmqClient {
                         bytes,
                         fps: riff::IMPACT_VIDEO_FPS,
                         angle: Some(IMPACT_ANGLE),
-                        shot_id,
+                        shot_id: shot_id.await,
                     }));
                 }
                 Ok(Err(e)) => {

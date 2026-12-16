@@ -19,7 +19,8 @@ use uuid::Uuid;
 use super::direct_ap::{direct_ap_action, DirectApAction};
 use super::gatt::{
     extract_native_characteristics, gatt_connect, gatt_disconnect, gatt_discover_services,
-    gatt_properties, gatt_read, get_ble_adapter, GATT_OP_TIMEOUT, GATT_SUBSCRIBE_TIMEOUT,
+    gatt_properties, gatt_read, get_ble_adapter, NativeDeviceChars, GATT_OP_TIMEOUT,
+    GATT_SUBSCRIBE_TIMEOUT,
     NATIVE_AVAILABLE_NETS_UUID, NATIVE_CLIENT_IP_UUID, NATIVE_DEV_CONN_UUID,
     NATIVE_INFO_ALERTS_UUID, NATIVE_SIGNAL_STRENGTH_UUID, NATIVE_VERSION_BATTERY_UUID,
 };
@@ -576,6 +577,24 @@ impl NativeWifiManager {
             return false;
         }
 
+        if self.is_choosing_wifi() {
+            self.ctx.set_lm_status("BLE READY — CHOOSE A WI-FI NETWORK");
+            return true;
+        }
+        self.open_data_plane(&p, &chars, session_key, dev_conn_mode, session_gen)
+            .await
+    }
+
+    /// Steps 7 and 8 of the connect flow: from an encrypted Bluetooth link to
+    /// the connection over Wi-Fi.
+    pub(super) async fn open_data_plane(
+        &self,
+        p: &Peripheral,
+        chars: &NativeDeviceChars,
+        session_key: [u8; 32],
+        dev_conn_mode: Option<ConnectionType>,
+        session_gen: u64,
+    ) -> bool {
         // 7. Direct Connect (MLM2PRO hotspot) replaces the whole home-Wi-Fi
         // flow: switch the unit to AP mode, read its hotspot credentials, join
         // it from this computer, and only then dial `192.168.35.1`.
@@ -583,7 +602,7 @@ impl NativeWifiManager {
         let action = direct_ap_action(wifi_mode, dev_conn_mode);
         if action != DirectApAction::LocalNetwork {
             return self
-                .run_direct_ap(&p, &chars, session_key, session_gen, action)
+                .run_direct_ap(p, chars, session_key, session_gen, action)
                 .await;
         }
 
@@ -612,7 +631,7 @@ impl NativeWifiManager {
             || dev_conn_mode.is_none()
             || quick_conn
         {
-            self.read_client_ip(&p, &chars, &session_key).await
+            self.read_client_ip(p, chars, &session_key).await
         } else {
             None
         };
@@ -954,7 +973,7 @@ impl NativeWifiManager {
                 self.cache_last_known_ip(&serial, &ip);
             }
             self.provisioning_in_flight.store(false, Ordering::SeqCst);
-            if !self.any_transport_connected() && !self.direct_ap_selected() {
+            if self.may_dial_reported_ip() {
                 self.spawn_handover(ip, key);
             }
         } else {
@@ -982,7 +1001,7 @@ impl NativeWifiManager {
                 if let Some((p, chars, key)) = self.ble_link_snapshot() {
                     if let Some(ip) = self.read_client_ip(&p, &chars, &key).await {
                         self.provisioning_in_flight.store(false, Ordering::SeqCst);
-                        if !self.any_transport_connected() && !self.direct_ap_selected() {
+                        if self.may_dial_reported_ip() {
                             self.spawn_handover(ip, key);
                         }
                     }

@@ -205,6 +205,26 @@ pub struct OpenConnectSettings {
     pub enable_api_relay: bool,
     pub api_relay_port: u16,
     pub pretend_square_golf: bool,
+    /// Send the ball data at once and the club data in a second packet, see
+    /// [`Self::sends_split_packets`].
+    pub split_packets: bool,
+}
+
+impl OpenConnectSettings {
+    /// Only GSPro is known to put two packets with the same shot number
+    /// together. It is recognized by its port. Packets in the Square Golf format
+    /// always claim to contain both, so they cannot be split.
+    pub fn supports_split_packets(&self) -> bool {
+        self.gs_pro_port == GSPRO_PORT && !self.pretend_square_golf
+    }
+
+    /// Whether to split the shots for the simulator on `connected_port`, which is
+    /// not always the one from the settings.
+    pub fn sends_split_packets(&self, connected_port: Option<u16>) -> bool {
+        self.split_packets
+            && !self.pretend_square_golf
+            && connected_port.unwrap_or(self.gs_pro_port) == GSPRO_PORT
+    }
 }
 
 impl Default for OpenConnectSettings {
@@ -218,6 +238,7 @@ impl Default for OpenConnectSettings {
             enable_api_relay: false,
             api_relay_port: 951,
             pretend_square_golf: false,
+            split_packets: true,
         }
     }
 }
@@ -375,7 +396,7 @@ pub struct VideoSettings {
 impl Default for VideoSettings {
     fn default() -> Self {
         Self {
-            alignment_gate_enabled: false,
+            alignment_gate_enabled: true,
             auto_download_shot_videos: true,
             video_fps: 15,
             video_width: 640,
@@ -891,6 +912,23 @@ mod tests {
         assert_eq!(parsed.monitors.mlm2pro.web_api.web_api_token, "");
         assert_eq!(parsed.monitors.mlm2pro.web_api.web_api_user_id, 12345);
         assert_eq!(parsed.open_connect.gs_pro_port, 921);
+    }
+
+    #[test]
+    fn packets_are_only_split_for_gspro() {
+        let mut oc = OpenConnectSettings::default();
+        assert!(oc.supports_split_packets() && oc.sends_split_packets(None));
+        assert!(oc.sends_split_packets(Some(GSPRO_PORT)));
+        assert!(!oc.sends_split_packets(Some(INFINITE_TEES_PORT)), "found there");
+        oc.gs_pro_port = MUNI_GOLF_PORT;
+        assert!(!oc.supports_split_packets() && !oc.sends_split_packets(None));
+        assert!(oc.sends_split_packets(Some(GSPRO_PORT)), "found there");
+        oc.gs_pro_port = GSPRO_PORT;
+        oc.split_packets = false;
+        assert!(oc.supports_split_packets() && !oc.sends_split_packets(None));
+        oc.split_packets = true;
+        oc.pretend_square_golf = true;
+        assert!(!oc.supports_split_packets() && !oc.sends_split_packets(None));
     }
 
     #[test]
@@ -1532,7 +1570,10 @@ mod tests {
             "/Video/AutoLoadShotHistory",
             "/Video/GroupShotsBySession",
             "/Video/AutoOpenShotReplay",
+            // Off does not survive the upgrade, and on is the default.
+            "/Video/AlignmentGateEnabled",
             "/Monitors/Mlm2Pro/WifiMode",
+            "/OpenConnect/SplitPackets",
         ];
         fn unchanged(path: String, a: &Value, default: &Value, out: &mut Vec<String>) {
             match (a, default) {
@@ -1612,6 +1653,7 @@ mod tests {
                 enable_api_relay: true,
                 api_relay_port: 1951,
                 pretend_square_golf: true,
+                split_packets: true,
             }
         );
         assert_eq!(

@@ -42,7 +42,8 @@ use super::protocol::{
 };
 use super::shots::{
     build_rdc_open_connect_shot, compute_smash_factor, is_valid_rdc_shot, rdc_payload_of,
-    synthesize_trace_t, RdcClubData, RdcDrySwing, RdcShotParameters,
+    synthesize_trace_t, RdcClubData, RdcDrySwing, RdcShotParameters, CLUB_MERGE_WAIT,
+    SPLIT_CLUB_WAIT,
 };
 use super::teardown::{
     compute_teardown_steps, end_session_followup, is_session_end_ack_event, is_teardown_ack_event,
@@ -1672,11 +1673,143 @@ fn arm_grace_never_fires_pre_auth_and_send_arm_preserves_last_cmd_and_seq() {
     );
 }
 
-/// Fix 7: two shots arriving within the 350 ms club-merge window immediately
+fn next_shot(
+    rx: &mut mpsc::UnboundedReceiver<BackendCommand>,
+) -> Option<crate::open_connect::OpenConnectApiMessage> {
+    std::iter::from_fn(|| rx.try_recv().ok()).find_map(|cmd| match cmd {
+        BackendCommand::SendShot(msg) => Some(msg),
+        _ => None,
+    })
+}
+
+/// A client with a shot list of its own, which sends split packets or not.
+fn shot_client(
+    tag: &str,
+    split: bool,
+) -> (RdcZmqClient, mpsc::UnboundedReceiver<BackendCommand>) {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let dir = std::env::temp_dir().join(format!("mlm2pro-rdc-{tag}-{}", std::process::id()));
+    let ctx = SharedContext::new_in_dir(dir, cmd_tx);
+    ctx.update_settings(|s| s.open_connect.split_packets = split);
+    (RdcZmqClient::new(ctx), cmd_rx)
+}
+
+fn ball_event(speed: f64) -> Value {
+    json!({
+        "EventID": 9044,
+        "Data": { "BallSpeed": speed, "ClubSpeed": 40.0, "LaunchAngle": 12.0, "SpinRate": 2500.0 }
+    })
+}
+
+fn club_event() -> Value {
+    json!({
+        "EventID": 9046,
+        "Data": { "AttackAngle": -4.5, "ClubPath": 1.7, "ClubSpeed": 42.0 }
+    })
+}
+
+/// The ball flies at once, and the club data follows under the same number.
+#[tokio::test]
+async fn split_packets_send_the_ball_at_once_and_the_club_later() {
+    let (client, mut rx) = shot_client("split", true);
+    let mut chain = RdcChain::new();
+    client.handle_shot_parameters(&mut chain, &ball_event(60.0));
+    let ball = next_shot(&mut rx).expect("no waiting");
+    let options = ball.shot_data_options.as_ref().unwrap();
+    assert!(options.contains_ball_data && !options.contains_club_data);
+
+    client.handle_club_data(&club_event());
+    let club = next_shot(&mut rx).expect("the club data");
+    assert!(club.is_club_only());
+    assert_eq!(club.shot_number, ball.shot_number);
+    let data = club.club_data.unwrap();
+    assert_eq!(data.speed, round1(42.0 * MS_TO_MPH));
+    assert_eq!((data.angle_of_attack, data.path), (Some(-4.5), Some(1.7)));
+
+    // After the next ball or a dry swing it belongs to something else.
+    client.handle_shot_parameters(&mut chain, &ball_event(61.0));
+    client.handle_shot_parameters(&mut chain, &ball_event(62.0));
+    assert!(next_shot(&mut rx).is_some());
+    let last = next_shot(&mut rx).unwrap();
+    client.handle_club_data(&club_event());
+    assert_eq!(next_shot(&mut rx).unwrap().shot_number, last.shot_number);
+    client.handle_shot_parameters(&mut chain, &ball_event(63.0));
+    assert!(next_shot(&mut rx).is_some());
+    client.handle_dry_swing(&mut chain, &json!({ "Data": { "ClubSpeed": 40.0 } }));
+    client.handle_club_data(&club_event());
+    assert!(next_shot(&mut rx).is_none());
+    let _ = std::fs::remove_dir_all(&client.ctx.data_dir);
+}
+
+/// Without `9046`, the simulator still gets the club speed of `9044`.
+#[tokio::test]
+async fn split_packets_fall_back_to_the_club_speed_of_the_ball_event() {
+    let (client, mut rx) = shot_client("split-late", true);
+    client.handle_shot_parameters(&mut RdcChain::new(), &ball_event(60.0));
+    let ball = next_shot(&mut rx).unwrap();
+    tokio::time::sleep(SPLIT_CLUB_WAIT + Duration::from_millis(300)).await;
+    let club = next_shot(&mut rx).expect("after the wait");
+    assert!(club.is_club_only());
+    assert_eq!(club.shot_number, ball.shot_number);
+    assert_eq!(club.club_data.unwrap().speed, round1(40.0 * MS_TO_MPH));
+    assert!(client.pending_shot.lock().unwrap().split_shot.is_none());
+    let _ = std::fs::remove_dir_all(&client.ctx.data_dir);
+}
+
+/// The unit sends the club data up to 2.5 s after the ball data.
+#[tokio::test]
+async fn combined_packet_waits_long_enough_for_the_club_data() {
+    assert!(CLUB_MERGE_WAIT >= Duration::from_millis(3500));
+    let (client, mut rx) = shot_client("combined", false);
+    let mut chain = RdcChain::new();
+    client.handle_shot_parameters(&mut chain, &ball_event(60.0));
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    assert!(next_shot(&mut rx).is_none(), "still waiting");
+    client.handle_club_data(&club_event());
+    let shot = next_shot(&mut rx).expect("as soon as it is complete");
+    let options = shot.shot_data_options.as_ref().unwrap();
+    assert!(options.contains_ball_data && options.contains_club_data);
+    assert!(shot.ball_data.is_some());
+    assert_eq!(shot.club_data.unwrap().angle_of_attack, Some(-4.5));
+
+    // The session ends while another one waits.
+    client.handle_shot_parameters(&mut chain, &ball_event(61.0));
+    assert!(next_shot(&mut rx).is_none());
+    client.mark_disconnected();
+    assert!(next_shot(&mut rx).is_some(), "not lost");
+    let _ = std::fs::remove_dir_all(&client.ctx.data_dir);
+}
+
+/// The video may be announced while its shot still waits for the club data.
+#[tokio::test]
+async fn a_video_is_not_given_to_the_shot_before_the_waiting_one() {
+    let (client, mut rx) = shot_client("early-video", false);
+    let store = |msg| {
+        let record = crate::open_connect::shot_record_from_msg(&msg, &client.ctx, "Success");
+        client.ctx.record_shot(record);
+        client.ctx.latest_shot_id().unwrap()
+    };
+    let mut chain = RdcChain::new();
+    client.handle_shot_parameters(&mut chain, &ball_event(60.0));
+    client.handle_club_data(&club_event());
+    let first = store(next_shot(&mut rx).unwrap());
+    assert_eq!(client.announced_shot_id().await.as_ref(), Some(&first));
+
+    client.handle_shot_parameters(&mut chain, &ball_event(61.0));
+    let announced = client.announced_shot_id();
+    client.handle_club_data(&club_event());
+    let second = store(next_shot(&mut rx).unwrap());
+    assert_ne!(first, second);
+    assert_eq!(announced.await, Some(second));
+    let _ = std::fs::remove_dir_all(&client.ctx.data_dir);
+}
+
+/// Fix 7: two shots arriving within the club-merge window immediately
 /// flush the displaced first shot instead of silently dropping it.
 #[tokio::test]
 async fn displaced_pending_shot_is_flushed_immediately_not_dropped() {
-    let (client, mut cmd_rx) = test_client();
+    let (client, mut cmd_rx) = shot_client("displaced", false);
+    while cmd_rx.try_recv().is_ok() {}
     let mut chain = RdcChain::new();
 
     let shot1 = json!({
@@ -1691,7 +1824,7 @@ async fn displaced_pending_shot_is_flushed_immediately_not_dropped() {
     client.handle_shot_parameters(&mut chain, &shot1);
     assert!(
         cmd_rx.try_recv().is_err(),
-        "first shot waits in 350ms club-merge window"
+        "first shot waits in the club-merge window"
     );
 
     client.handle_shot_parameters(&mut chain, &shot2);
@@ -1704,8 +1837,9 @@ async fn displaced_pending_shot_is_flushed_immediately_not_dropped() {
         other => panic!("expected displaced first shot to flush, got {other:?}"),
     }
 
-    // Wait for shot2's 350ms timer to flush shot2 as well.
-    let second = tokio::time::timeout(Duration::from_secs(1), cmd_rx.recv())
+    // Wait for shot2's timer to flush shot2 as well.
+    let patience = CLUB_MERGE_WAIT + Duration::from_secs(1);
+    let second = tokio::time::timeout(patience, cmd_rx.recv())
         .await
         .expect("shot2 flush timer");
     match second {

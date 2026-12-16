@@ -162,6 +162,7 @@ impl Link {
             "Square Golf",
         )
         .await
+        .is_ok()
     }
 
     async fn resubscribe(&self) {

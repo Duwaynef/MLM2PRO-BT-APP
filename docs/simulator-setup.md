@@ -70,6 +70,15 @@ Either way, the app then waits up to 60 seconds for the simulator to get ready a
 
 For GSPro, pointing the path straight at **GSPro.exe** (instead of the GSPro launcher) opens the game directly. The **Skip Simulator Launcher** setting is saved with your other settings as a preference.
 
+## Split Packets (GSPro)
+
+Over Native Wi-Fi, the MLM2PRO reports the club data (angle of attack, club path) 2 to 2.5 seconds after the ball data. **OpenConnect Split Packets (GSPro)** decides what happens meanwhile:
+
+- **On (default):** The ball data goes to GSPro right away, so the ball flies without delay. The club data follows in a second packet with the same shot number as soon as it is there.
+- **Off, or any other simulator:** The shot is sent once, when the club data is there, but at most 3.5 seconds after the ball data.
+
+The app recognizes GSPro by its port, **921**. With another port the box is grayed out. Either way, the shot list, the replay window and the CSV files show the club data.
+
 ## Club Selection Sync
 
 When your simulator tells the app which club and which hand you are playing, the **Simulator Software** card shows them as **CLUB** and **HAND**. This matters because:
