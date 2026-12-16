@@ -1,0 +1,214 @@
+//! Device abstraction layer: everything the generic app needs to drive a golf
+//! launch monitor without knowing which product it is.
+//!
+//! A driver implements [`LaunchMonitor`], describes itself with a
+//! [`MonitorDescriptor`] and is registered in [`MonitorRegistry`]. Shots leave a
+//! driver as [`MonitorEvent::Shot`], already in OpenConnect form.
+
+mod capabilities;
+mod device_state;
+mod events;
+pub mod mlm2pro;
+#[cfg(test)]
+pub(crate) mod mock_monitor;
+mod registry;
+pub mod square_golf;
+mod ui_panel;
+
+pub use capabilities::{MonitorCapabilities, TransportKind};
+pub use device_state::MonitorStateSlot;
+pub use events::{ArmIntent, MonitorCommand, MonitorEvent, MonitorExtension, WifiCredentials};
+pub use registry::{LaunchMonitorKind, MonitorDescriptor, MonitorRegistry};
+pub use ui_panel::{
+    ConnectionSlot, MonitorAction, MonitorSettingsSection, MonitorUiContext, MonitorUiPanel,
+    SectionPlacement,
+};
+
+use crate::state::SharedContext;
+use crate::video::{LiveVideoSource, ShotClipSource};
+use futures::future::BoxFuture;
+use std::any::Any;
+use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Device I/O started by a [`LaunchMonitor`] method. It owns everything it
+/// needs, so it can be spawned, delayed or bounded by a timeout. Nothing is sent
+/// to the device until it is polled.
+pub type MonitorFuture = BoxFuture<'static, ()>;
+
+pub type MonitorHandle = Arc<dyn LaunchMonitor>;
+
+/// What the host application hands a driver at construction time.
+pub struct MonitorServices {
+    pub ctx: SharedContext,
+    pub event_tx: UnboundedSender<MonitorEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MonitorLinkState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+/// Status snapshot for the generic UI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MonitorStatus {
+    pub link: MonitorLinkState,
+    pub armed: bool,
+    /// User-facing status line.
+    pub text: String,
+    /// Display strings; empty when unknown.
+    pub battery: String,
+    pub rssi: String,
+    pub firmware: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitorError {
+    /// The monitor, in its current mode, cannot do this.
+    Unsupported(&'static str),
+}
+
+impl std::fmt::Display for MonitorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(what) => write!(f, "launch monitor does not support {what}"),
+        }
+    }
+}
+
+impl std::error::Error for MonitorError {}
+
+/// One launch monitor driver.
+///
+/// Methods returning a [`MonitorFuture`] apply their local bookkeeping (e.g.
+/// "the user disarmed") before returning; only the device I/O is deferred.
+///
+/// The backend polls every future once before it handles the next command, so
+/// I/O that only queues a message keeps its order.
+pub trait LaunchMonitor: Send + Sync + 'static {
+    fn kind(&self) -> LaunchMonitorKind;
+
+    /// What the monitor can do in its current mode.
+    fn capabilities(&self) -> &'static MonitorCapabilities;
+
+    /// Must be cheap and never wait for device I/O.
+    fn status(&self) -> MonitorStatus;
+
+    /// Start auto-connect, reconnect and watchdog tasks.
+    fn start_background_tasks(&self);
+
+    /// Connect on user request.
+    fn connect(&self) -> MonitorFuture;
+
+    /// Ordered teardown of the active link.
+    fn disconnect(&self) -> MonitorFuture;
+
+    /// Final teardown, on exit or before another monitor takes over, including
+    /// any stale link of an inactive mode. Background tasks end, and nothing may
+    /// touch the device or the shared state once this has finished.
+    fn shutdown(&self) -> MonitorFuture {
+        self.disconnect()
+    }
+
+    fn arm(&self, intent: ArmIntent) -> MonitorFuture;
+
+    fn disarm(&self) -> MonitorFuture;
+
+    /// Re-subscribe to device notifications.
+    fn resubscribe(&self) -> MonitorFuture;
+
+    /// The user changed the settings. Await this before issuing more commands:
+    /// it may tear down one transport and switch to another.
+    fn settings_changed(&self) -> MonitorFuture {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Club / handedness selected in the simulator.
+    fn sync_player(&self, _club: &str, _handed: &str) {}
+
+    /// `Some` exactly when [`MonitorCapabilities::live_video`] is set.
+    fn live_video(&self) -> Option<&dyn LiveVideoSource> {
+        None
+    }
+
+    /// Clip downloads from the connected device, if it offers any right now.
+    #[allow(dead_code)] // The MLM2PRO driver downloads its clips itself, as they are announced.
+    fn shot_clips(&self) -> Option<Box<dyn ShotClipSource>> {
+        None
+    }
+
+    fn scan_wifi_networks(&self) -> Result<MonitorFuture, MonitorError> {
+        Err(MonitorError::Unsupported("Wi-Fi network scans"))
+    }
+
+    fn provision_wifi(&self, _credentials: WifiCredentials) -> Result<MonitorFuture, MonitorError> {
+        Err(MonitorError::Unsupported("Wi-Fi provisioning"))
+    }
+
+    /// Handle a command only this driver understands.
+    fn extension_command(&self, _command: MonitorExtension) -> Result<MonitorFuture, MonitorError> {
+        Err(MonitorError::Unsupported("this extension command"))
+    }
+
+    /// `self`, for `downcast_ref` on `dyn LaunchMonitor`.
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl dyn LaunchMonitor {
+    /// The concrete driver, for code that belongs to that driver.
+    #[allow(dead_code)] // So far drivers are only reached through the trait, except in tests.
+    pub fn downcast_ref<T: LaunchMonitor>(&self) -> Option<&T> {
+        self.as_any().downcast_ref()
+    }
+
+    /// Dispatch a [`MonitorCommand`] to the matching method.
+    pub fn execute(&self, command: MonitorCommand) -> Result<MonitorFuture, MonitorError> {
+        let video = || {
+            self.live_video()
+                .ok_or(MonitorError::Unsupported("live video"))
+        };
+        let capabilities = self.capabilities();
+        Ok(match command {
+            MonitorCommand::Arm(ArmIntent::Simulator) if !capabilities.remote_arm => {
+                return Err(MonitorError::Unsupported("being armed by the simulator"));
+            }
+            MonitorCommand::Connect => self.connect(),
+            MonitorCommand::Disconnect => self.disconnect(),
+            MonitorCommand::Arm(intent) => self.arm(intent),
+            MonitorCommand::Disarm => self.disarm(),
+            MonitorCommand::Resubscribe => self.resubscribe(),
+            MonitorCommand::SyncPlayer { club, handed } => {
+                // Comes with every simulator message, so not worth an error.
+                if capabilities.player_sync {
+                    self.sync_player(&club, &handed);
+                }
+                done()
+            }
+            MonitorCommand::StartCameraStream { camera_id } => {
+                video()?.start_stream(camera_id);
+                done()
+            }
+            MonitorCommand::StopCameraStream { camera_id } => {
+                video()?.stop_stream(camera_id);
+                done()
+            }
+            MonitorCommand::StopAllCameraStreams => {
+                // Cleanup: nothing to stop is not an error.
+                if let Some(video) = self.live_video() {
+                    video.stop_all_streams();
+                }
+                done()
+            }
+            MonitorCommand::ScanWifiNetworks => self.scan_wifi_networks()?,
+            MonitorCommand::ProvisionWifi(credentials) => self.provision_wifi(credentials)?,
+            MonitorCommand::Extension(command) => self.extension_command(command)?,
+        })
+    }
+}
+
+fn done() -> MonitorFuture {
+    Box::pin(std::future::ready(()))
+}

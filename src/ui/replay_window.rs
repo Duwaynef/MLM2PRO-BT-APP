@@ -1,0 +1,161 @@
+//! Per-shot **Replay** window: one persisted shot
+//! ([`crate::shot_store::StoredShot`]) in a [`ReplayPlayer`].
+
+use crate::shot_store::StoredShot;
+use crate::state::{SharedContext, UiState};
+use crate::ui::replay_player::{ReplayAngle, ReplayPlayer};
+use crate::ui::theme;
+use eframe::egui;
+
+/// Everything the standalone replay window owns. Held by `AppShell`, never cloned.
+pub struct ShotReplayWindowState {
+    /// Id of the persisted shot being replayed.
+    pub shot_id: String,
+    /// Cached viewport title so we don't format every frame.
+    title: String,
+    player: ReplayPlayer,
+}
+
+impl ShotReplayWindowState {
+    /// Open the window for one stored shot.
+    pub fn open(shot: &StoredShot) -> Self {
+        Self {
+            shot_id: shot.id.clone(),
+            title: format!("MLM2PRO — Shot Replay · {}", shot.id),
+            player: ReplayPlayer::new(shot.clip_fps, ReplayAngle::for_shot(shot)),
+        }
+    }
+
+    /// Stop both decoders (window close / app exit).
+    pub fn stop_all(&mut self) {
+        self.player.close();
+    }
+
+    /// The stored shot this window was opened for (still in the store?).
+    fn shot<'a>(&self, ui_state: &'a UiState) -> Option<&'a StoredShot> {
+        ui_state.shot_store.iter().find(|s| s.id == self.shot_id)
+    }
+}
+
+/// The viewport id of the per-shot replay window (used to focus it on open).
+pub fn replay_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("mlm2pro_shot_replay_window")
+}
+
+/// Render the replay window as a separate native OS viewport. Returns `false`
+/// when the user closed it.
+pub fn render(
+    ctx: &SharedContext,
+    state: &mut ShotReplayWindowState,
+    ui_state: &UiState,
+    egui_ctx: &egui::Context,
+) -> bool {
+    let scale_percent = ui_state
+        .settings
+        .application_settings
+        .clamped_ui_scale_percent();
+    let title = state.title.clone();
+
+    theme::show_secondary_window(
+        egui_ctx,
+        replay_viewport_id(),
+        title,
+        [1080.0, 720.0],
+        [640.0, 500.0],
+        scale_percent,
+        |vp_ctx, ui| {
+            render_body(ctx, state, ui_state, vp_ctx, ui);
+        },
+    )
+}
+
+fn render_body(
+    ctx: &SharedContext,
+    state: &mut ShotReplayWindowState,
+    ui_state: &UiState,
+    vp_ctx: &egui::Context,
+    ui: &mut egui::Ui,
+) {
+    let Some(shot) = state.shot(ui_state).cloned() else {
+        ui.label(
+            egui::RichText::new(format!(
+                "Shot {} is no longer in the shots/ folder (pruned?).",
+                state.shot_id
+            ))
+            .weak(),
+        );
+        if ui.button("Close").clicked() {
+            vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        return;
+    };
+
+    let shots_dir = ctx.shots_dir();
+
+    // --- header -------------------------------------------------------------
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("Shot replay · {}", shot.id))
+                .strong()
+                .size(18.0),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Close").clicked() {
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+    });
+    ui.separator();
+
+    state
+        .player
+        .show(ui, &shot, &shots_dir, "standalone_replay");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measurement::ShotRecord;
+    use std::time::SystemTime;
+
+    fn sample_shot(id: &str, angles: usize) -> StoredShot {
+        let mut shot = StoredShot::new(
+            id.to_string(),
+            SystemTime::UNIX_EPOCH,
+            ShotRecord {
+                shot_number: 1,
+                result: "Good".into(),
+                club: "7I".into(),
+                smash_factor: 1.38,
+                club_speed: 85.0,
+                ball_speed: 117.3,
+                spin_axis: 0.0,
+                spin_rate: 6500.0,
+                hla: 0.5,
+                vla: 18.0,
+                back_spin: 6500.0,
+                side_spin: 0.0,
+            },
+        );
+        if angles >= 1 {
+            shot.angle1 = Some("angle_1.mp4".to_string());
+        }
+        if angles >= 2 {
+            shot.angle2 = Some("angle_2.mp4".to_string());
+        }
+        shot
+    }
+
+    #[test]
+    fn open_caches_title_and_picks_angle_from_clip_count() {
+        let one = sample_shot("shot-0001-1", 1);
+        let st1 = ShotReplayWindowState::open(&one);
+        assert_eq!(st1.title, "MLM2PRO — Shot Replay · shot-0001-1");
+        assert_eq!(st1.player.angle, ReplayAngle::Angle1);
+
+        let two = sample_shot("shot-0002-2", 2);
+        let st2 = ShotReplayWindowState::open(&two);
+        assert_eq!(st2.title, "MLM2PRO — Shot Replay · shot-0002-2");
+        assert_eq!(st2.player.angle, ReplayAngle::SideBySide);
+    }
+}

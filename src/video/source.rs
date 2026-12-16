@@ -1,0 +1,65 @@
+//! Where video comes from: interfaces a launch monitor driver implements so the
+//! shared pumps and the shot store need no device protocol knowledge.
+
+use futures::future::BoxFuture;
+use std::path::PathBuf;
+
+/// Owned future returned by the object-safe video interfaces.
+pub type VideoFuture<T> = BoxFuture<'static, T>;
+
+/// One camera a device offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraSpec {
+    pub id: u8,
+    pub label: &'static str,
+}
+
+/// A live stream the device is currently serving; `url` is ready to hand to
+/// [`FramePump::start_live_with`](super::FramePump::start_live_with).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveStreamInfo {
+    pub camera_id: u8,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub url: String,
+}
+
+/// A clip the device recorded for a shot and offers for download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShotClipAnnouncement {
+    /// Device-side file name. Untrusted: sanitise before using it locally.
+    pub file_name: String,
+    pub fps: u32,
+    /// Index of the frame showing impact.
+    pub shot_frame: u32,
+}
+
+/// A clip that was completely downloaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShotClipDownload {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub fps: u32,
+}
+
+/// Live video control. Starting and stopping are requests: the outcome shows up
+/// in [`active_stream`](Self::active_stream).
+#[allow(dead_code)] // The alignment window still reads `Mlm2ProState::camera_streams` itself.
+pub trait LiveVideoSource: Send + Sync {
+    fn cameras(&self) -> &'static [CameraSpec];
+    fn active_stream(&self, camera_id: u8) -> Option<LiveStreamInfo>;
+    fn start_stream(&self, camera_id: u8);
+    fn stop_stream(&self, camera_id: u8);
+    fn stop_all_streams(&self);
+}
+
+/// Post-shot clip download.
+pub trait ShotClipSource: Send + Sync {
+    /// Download `clip` to `dest`. `dest` must only appear once complete.
+    fn fetch_clip(
+        &self,
+        clip: ShotClipAnnouncement,
+        dest: PathBuf,
+    ) -> VideoFuture<anyhow::Result<ShotClipDownload>>;
+}

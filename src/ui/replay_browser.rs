@@ -1,0 +1,345 @@
+//! Browser for the stored shot clips: pick a shot, play it in a
+//! [`ReplayPlayer`]. Embedded by windows of launch monitors that record video.
+
+use crate::shot_store::StoredShot;
+use crate::state::UiState;
+use crate::ui::replay_player::{ReplayAngle, ReplayPlayer};
+use eframe::egui;
+use std::path::Path;
+
+#[derive(Default)]
+pub struct ReplayBrowser {
+    /// Id of the selected shot.
+    shot: Option<String>,
+    player: ReplayPlayer,
+}
+
+impl ReplayBrowser {
+    pub fn pause(&mut self) {
+        self.player.pause();
+    }
+
+    pub fn stop(&mut self) {
+        self.player.close();
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, ui_state: &UiState, shots_dir: &Path) {
+        let candidates: Vec<&StoredShot> = ui_state
+            .shot_store
+            .iter()
+            .filter(|s| s.video_count() > 0)
+            .collect();
+
+        if candidates.is_empty() {
+            self.shot = None;
+            self.player.close();
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("No shot replays yet.").strong());
+            storage_location(ui, shots_dir);
+            return;
+        }
+
+        // Default the selection to the newest shot with clips (or re-select if
+        // the previous shot was pruned). The decoders start lazily until the user
+        // picks a shot or clicks Play / Replay.
+        let needs_default = match self.shot.as_deref() {
+            None => true,
+            Some(selected) => !candidates.iter().any(|s| s.id == selected),
+        };
+        if needs_default {
+            let first = candidates[0];
+            self.shot = Some(first.id.clone());
+            self.player.configure_for_shot(first);
+            self.player.angle = ReplayAngle::for_shot(first);
+        }
+        let selected = self.shot.as_deref();
+        let current = candidates
+            .iter()
+            .position(|s| Some(s.id.as_str()) == selected);
+        let current = current.unwrap_or(0);
+        let picked = shot_picker(ui, &candidates, current, shots_dir);
+
+        let shot = candidates[picked];
+        if picked != current {
+            // Keep the angle that was chosen, unless there was no choice.
+            let choose = candidates[current].video_count() < 2;
+            self.shot = Some(shot.id.clone());
+            self.player.configure_for_shot(shot);
+            if choose {
+                self.player.angle = ReplayAngle::for_shot(shot);
+            }
+            self.player.restart_from_zero(shot, shots_dir);
+        }
+        self.player.show(ui, shot, shots_dir, "inline_replay");
+    }
+}
+
+/// Which of `shots` (newest first) to show. Returns its index.
+fn shot_picker(
+    ui: &mut egui::Ui,
+    shots: &[&StoredShot],
+    current: usize,
+    shots_dir: &Path,
+) -> usize {
+    let mut picked = current;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Shot:").strong());
+        egui::ComboBox::from_id_salt("inline_replay_shot_picker")
+            .selected_text(shots[current].label())
+            .width(300.0)
+            .show_ui(ui, |ui| {
+                for (i, shot) in shots.iter().enumerate() {
+                    let label = ui.selectable_label(i == current, shot.label());
+                    if label.on_hover_text(&shot.id).clicked() {
+                        picked = i;
+                    }
+                }
+            });
+        let older = current + 1 < shots.len();
+        if ui.add_enabled(older, egui::Button::new("Older")).clicked() {
+            picked = current + 1;
+        }
+        let newer = current > 0;
+        if ui.add_enabled(newer, egui::Button::new("Newer")).clicked() {
+            picked = current - 1;
+        }
+        ui.weak(format!("{} of {}", current + 1, shots.len()));
+    });
+    storage_location(ui, shots_dir);
+    picked
+}
+
+/// Where shot replay videos are saved, as selectable text.
+fn storage_location(ui: &mut egui::Ui, shots_dir: &Path) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Saved in:").weak());
+        ui.add(
+            egui::Label::new(egui::RichText::new(shots_dir.display().to_string()).monospace())
+                .truncate()
+                .selectable(true),
+        );
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measurement::ShotRecord;
+    use crate::shot_store;
+    use crate::state::SharedContext;
+    use std::time::{Duration, SystemTime};
+
+    fn stored(number: i32, clips: usize) -> StoredShot {
+        let record = ShotRecord {
+            shot_number: number,
+            result: "Good".into(),
+            club: "7I".into(),
+            smash_factor: 1.38,
+            club_speed: 85.0,
+            ball_speed: 110.0 + f64::from(number),
+            spin_axis: 2.5,
+            spin_rate: 6500.0,
+            hla: 0.5,
+            vla: 18.0,
+            back_spin: 6500.0,
+            side_spin: 0.0,
+        };
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut shot = StoredShot::new(format!("shot-{number}"), at, record);
+        shot.angle1 = (clips > 0).then(|| "angle_1.mp4".to_string());
+        shot.angle2 = (clips > 1).then(|| "angle_2.mp4".to_string());
+        shot
+    }
+
+    /// The tab has what the window of a single shot has, for every shot.
+    #[test]
+    fn shots_are_browsed_with_their_numbers() {
+        let dir = std::env::temp_dir().join(format!("mlm2pro-browser-{}", std::process::id()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = SharedContext::new_in_dir(dir.clone(), tx).snapshot();
+        // Newest first; 4 has no video, so it is skipped.
+        state.shot_store = vec![stored(4, 0), stored(3, 1), stored(2, 2), stored(1, 2)].into();
+        let ctx = egui::Context::default();
+        let mut browser = ReplayBrowser::default();
+        let draw = |browser: &mut ReplayBrowser, state: &UiState, click: Option<&str>| {
+            let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
+            for pass in 0..4 {
+                let target = click.filter(|_| pass == 1);
+                let at = target.map(|label| {
+                    let found = texts.iter().find(|(t, _)| t == label);
+                    found.unwrap_or_else(|| panic!("no {label}")).1
+                });
+                let button = |pos, pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                let events = at.map_or(Vec::new(), |at| {
+                    vec![
+                        egui::Event::PointerMoved(at),
+                        button(at, true),
+                        button(at, false),
+                    ]
+                });
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1080.0, 760.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| browser.ui(ui, state, &dir));
+                });
+                let shapes = output.shapes.iter();
+                texts = shapes
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((
+                            t.galley.text().to_string(),
+                            t.visual_bounding_rect().center(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            texts.into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+        };
+        let has = |texts: &[String], wanted: &[&str]| {
+            for text in wanted {
+                assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+            }
+        };
+
+        let texts = draw(&mut browser, &state, None);
+        has(
+            &texts,
+            &["Ball Speed", "113.0", "Spin Rate", "6500", "1 of 3"],
+        );
+        has(&texts, &["Play", "-1f", "+1f", "Speed:", "Side by side"]);
+        assert_eq!(browser.player.angle, ReplayAngle::Angle1);
+
+        // There is a second angle now, so both are shown.
+        has(&draw(&mut browser, &state, Some("Older")), &["112.0"]);
+        assert_eq!(browser.player.angle, ReplayAngle::SideBySide);
+        // The user's own choice is kept.
+        draw(&mut browser, &state, Some("Angle 2"));
+        let texts = draw(&mut browser, &state, Some("Older"));
+        has(&texts, &["111.0", "3 of 3"]);
+        assert_eq!(browser.player.angle, ReplayAngle::Angle2);
+        // Nothing older than that.
+        has(&draw(&mut browser, &state, Some("Older")), &["111.0"]);
+        has(&draw(&mut browser, &state, Some("Newer")), &["112.0"]);
+
+        // One clip only: no second angle to show.
+        draw(&mut browser, &state, Some("Angle 2"));
+        draw(&mut browser, &state, Some("Newer"));
+        assert_eq!(browser.player.angle, ReplayAngle::Angle1);
+        draw(&mut browser, &state, Some("Angle 2"));
+        assert_eq!(browser.player.angle, ReplayAngle::Angle1);
+
+        // The shown shot was deleted.
+        state.shot_store = vec![stored(1, 2)].into();
+        has(&draw(&mut browser, &state, None), &["111.0", "1 of 1"]);
+        browser.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tab in its window's smallest size (less the tabs above it), larger ones
+    /// and back: everything stays in the window.
+    #[test]
+    fn resizing_keeps_everything_in_the_window() {
+        let dir = std::env::temp_dir().join(format!("mlm2pro-browse-size-{}", std::process::id()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = SharedContext::new_in_dir(dir.clone(), tx).snapshot();
+        state.shot_store = vec![stored(2, 2), stored(1, 2)].into();
+        let ctx = egui::Context::default();
+        let app = &state.settings.application_settings;
+        crate::ui::theme::apply(&ctx, crate::ui::theme::theme_key(app));
+        let long_path = dir.join("a-rather-long-folder-name".repeat(6));
+        let mut browser = ReplayBrowser::default();
+        let smallest = egui::vec2(640.0, 508.0);
+        for size in [
+            egui::vec2(1080.0, 708.0),
+            smallest,
+            egui::vec2(2560.0, 1300.0),
+            egui::vec2(1400.0, smallest.y),
+            egui::vec2(smallest.x, 1300.0),
+            smallest,
+        ] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut shapes = Vec::new();
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| browser.ui(ui, &state, &long_path));
+                });
+                shapes = output.shapes;
+            }
+            let mut found = 0;
+            for shape in &shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                let (label, rect) = (text.galley.text(), text.visual_bounding_rect());
+                found += usize::from(["Play", "Angle 2", "Launch V", "Speed:"].contains(&label));
+                assert!(
+                    !rect.is_positive() || screen.contains_rect(rect),
+                    "{label:?} {rect:?} at {size:?}"
+                );
+            }
+            // "Angle 2" is a button and above its video.
+            assert_eq!(found, 5, "at {size:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_replay_resolves_clips_under_shots_dir_not_data_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "mlm2pro-inline-replay-shots-dir-{}",
+            std::process::id()
+        ));
+        let shots = shot_store::shots_dir(&base);
+        let shot_folder = shot_store::shot_dir(&shots, "shot-0001-1");
+        std::fs::create_dir_all(&shot_folder).unwrap();
+        let a1 = shot_folder.join("angle_1.mp4");
+        let a2 = shot_folder.join("angle_2.mp4");
+        std::fs::write(&a1, b"mp4-1").unwrap();
+        std::fs::write(&a2, b"mp4-2").unwrap();
+
+        let mut stored = StoredShot::new(
+            "shot-0001-1".to_string(),
+            SystemTime::UNIX_EPOCH,
+            ShotRecord {
+                shot_number: 1,
+                result: "Good".into(),
+                club: "7I".into(),
+                smash_factor: 1.35,
+                club_speed: 85.0,
+                ball_speed: 115.0,
+                spin_axis: 0.0,
+                spin_rate: 6000.0,
+                hla: 0.0,
+                vla: 18.0,
+                back_spin: 6000.0,
+                side_spin: 0.0,
+            },
+        );
+        stored.angle1 = Some("angle_1.mp4".to_string());
+        stored.angle2 = Some("angle_2.mp4".to_string());
+
+        // Passing `data_dir` directly fails to find the clips (the old bug).
+        assert!(shot_store::shot_video_path(&base, &stored, 1).is_none());
+        // Passing `shots_dir` resolves both angles cleanly.
+        assert_eq!(shot_store::shot_video_path(&shots, &stored, 1), Some(a1));
+        assert_eq!(shot_store::shot_video_path(&shots, &stored, 2), Some(a2));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

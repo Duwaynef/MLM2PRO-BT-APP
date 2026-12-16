@@ -1,0 +1,170 @@
+# Connecting Your Launch Monitor
+
+This page explains the two ways MLM2PRO-BT-APP can talk to your Rapsodo MLM2PRO, how to set each one up step by step, and how to keep the connection rock solid.
+
+You choose the mode in **Settings** -> **Launch Monitor** -> **Connection Mode**. Remember to click **Save Settings** at the bottom of the Settings page after changing it.
+
+## The Two Modes in Plain English
+
+| | Bluetooth Only (3rd-Party) | Wi-Fi + Bluetooth (Full Features) |
+| --- | --- | --- |
+| **How it talks** | Bluetooth the whole time | Bluetooth to wake and set up the unit, then your home Wi-Fi |
+| **Shot data to your simulator** | Yes | Yes |
+| **Alignment camera (live video)** | No | Yes (needs FFmpeg) |
+| **Shot video replays** | No | Yes (needs FFmpeg) |
+| **Unit level (tilt) readout** | No | Yes |
+| **Rapsodo requirement** | A 3rd-party app authorized in the Rapsodo app | No third-party authorization needed |
+| **Pairing in your computer's Bluetooth settings** | Yes, once | No |
+| **Wi-Fi network needed** | No | Yes, computer and MLM2PRO on the same network |
+
+**Which should I pick?**
+
+- Pick **Bluetooth Only (3rd-Party)** if you just want shots in your simulator with the least setup, or you play somewhere without Wi-Fi.
+- Pick **Wi-Fi + Bluetooth (Full Features)** if you want the alignment camera, the level readout, and video replays of your shots, and your MLM2PRO runs firmware 3.x or 4.x.
+
+## Do I Need to Sign In to a Rapsodo Account?
+
+**No sign-in happens inside this app.** It works like this instead:
+
+- **Bluetooth Only mode** uses the third-party authorization you set up in the **Rapsodo MLM2PRO mobile app**. The app reads that authorization automatically when it connects (you can see its expiry date in **Settings** -> **Third-Party Authorization**). Your computer needs an internet connection for this check.
+- **Wi-Fi + Bluetooth mode** does not use the third-party authorization at all. The first time it connects to a unit, your computer needs internet access so the app can fetch that unit's security keys. After that they are stored (encrypted) in your **Settings.json**.
+
+## Option 1: Bluetooth Only (3rd-Party)
+
+**Step 1: Authorize a third-party app in the Rapsodo app**
+
+1. Open the **Rapsodo MLM2PRO** app on your phone and sign in.
+2. Go to **Play** -> **Third Party**.
+3. Authorize **Awesome Golf**. (You do **not** need Awesome Golf itself. This app uses the same third-party access.)
+
+> **Why:** Rapsodo only lets the MLM2PRO send shot data to outside programs when a third-party app is authorized on your account.
+
+**Step 2: Pair the MLM2PRO with your computer (first time only)**
+
+1. Turn the MLM2PRO on and wait for the light to turn **solid red**.
+2. Open your computer's Bluetooth settings and choose **Add device** / **Pair new device**.
+3. Pick the device named **MLM2-** followed by your serial number (on Linux it may appear as **BlueZ**, which is fine).
+4. **Do not** pick the one named **MLM2_BT_...**. That is a different radio used for Wi-Fi setup.
+5. Windows 11: if nothing shows up, set **Bluetooth devices discovery** to **Advanced** in **Bluetooth & devices** -> **Devices**.
+
+**Step 3: Pick the mode in the app**
+
+1. Open **Settings** -> **Launch Monitor**.
+2. Set **Connection Mode** to **Bluetooth Only (3rd-Party)**.
+3. Leave **Auto-Connect Launch Monitor** checked so it connects on its own.
+4. Click **Save Settings**.
+
+**Step 4: Connect and play**
+
+1. On the **Home** page, the **MLM2PRO** card shows the connection status. If it does not connect automatically, click **Connect**.
+2. Start your simulator and **load into a round or the range**.
+3. The MLM2PRO light turns **green** when it is ready for a shot. When you leave the round, it goes back to **blue**.
+
+The **Test Auth** button on the MLM2PRO card checks your third-party authorization if you suspect it expired.
+
+## Option 2: Wi-Fi + Bluetooth (Full Features)
+
+In this mode the app uses Bluetooth to wake the MLM2PRO and hand it your Wi-Fi details. The unit then joins your network, and from that point everything (shots, video, level readout) travels over Wi-Fi, which is faster and has much more bandwidth than Bluetooth.
+
+**Before you start**
+
+- Your **computer** and the **MLM2PRO** must be on the **same Wi-Fi network**. (Your computer can be wired by Ethernet, as long as it is the same network.)
+- Bluetooth must be on, but you do **not** need to pair the MLM2PRO in your computer's settings.
+- Your computer needs internet access the first time you connect a unit.
+
+**Step 1: Pick the mode**
+
+1. Open **Settings** -> **Launch Monitor**.
+2. Set **Connection Mode** to **Wi-Fi + Bluetooth (Full Features)**.
+3. Click **Save Settings**.
+
+**Step 2: Enter your Wi-Fi details**
+
+1. Go to **Settings** -> **Wi-Fi Setup**.
+2. Type your **Wi-Fi Network Name** (also called the SSID), or click **Scan Networks** and choose yours from **Nearby Networks**.
+3. Type your **Wi-Fi Password**. Tick **Show** to double-check it. The password is stored encrypted on your computer.
+4. Pick a **Tracking Mode**: **Indoor**, **Outdoor**, **Practice**, or **Range**, to match where you are hitting.
+5. Click **Save Settings**.
+
+**Step 3: Send the Wi-Fi details to the MLM2PRO (provisioning)**
+
+"Provisioning" just means handing the MLM2PRO your Wi-Fi name and password over Bluetooth so it can join your network.
+
+- Click **Send Wi-Fi to MLM2PRO**, **or**
+- Tick **Automatically Send Wi-Fi Settings on Connect** so the app does it for you every time it connects.
+
+You will see the MLM2PRO card status move through messages such as **LOOKING FOR DEVICE**, **JOINING WI-FI...**, and **CONNECTING WI-FI (RHOST)...** to **CONNECTED (WIFI)**. Once joined, the **Wi-Fi Setup** section shows the unit's **Firmware** and **IP Address** and a green **Wi-Fi Connected** badge.
+
+If you see **BLE READY — CONFIGURE WI-FI IN SETTINGS**, the app reached the unit by Bluetooth but still needs your Wi-Fi details. Fill them in and click **Send Wi-Fi to MLM2PRO**.
+
+**Step 4: Align (optional) and play**
+
+- If **Require Alignment Before Session** is on (**Settings** -> **Video & Alignment**), the **Alignment** window opens automatically so you can line up and level the unit. Click **Start Session** when you are ready. See [Video Replays & Alignment](video-and-alignment.md).
+- Otherwise the unit gets ready on its own as soon as your simulator is in a round.
+
+## Square Golf Home and Omni (Experimental)
+
+The app can also work with **Square Golf** launch monitors over Bluetooth. This support is new: the messages, including full shots, club data and alignment, have been checked against recordings from a real **Home**, but the app itself has not been confirmed on one yet, and the **Omni** is untested. Please compare the first shots with the numbers in the Square Golf app.
+
+1. Close the **Square Golf** app on your phone. The unit only accepts one connection at a time.
+2. Turn the unit on. Do **not** pair it in your computer's Bluetooth settings.
+3. In **Settings** -> **Launch Monitor**, set **Launch Monitor** to **Square Golf (Experimental)**, and click **Save Settings**. The app switches over within a few seconds; there is no need to restart it.
+4. On the **Home** page, click **Connect** if it does not connect by itself, then load into a round or the range.
+
+The **Square Golf** card on the **Home** page shows what the unit sees: **No Ball**, **Move Ball** (orange) or **Ball Ready** (green). The **Ball Position** button at the top opens the position window at any time; opened that way, it stays open until you close it. The window starts near the bottom right corner of your main screen, or the screen and corner you pick in the settings, and remembers where you move it and how large you make it. The light square is the hitting area, 15 x 15 cm (6 x 6 in) on a Home and 25 x 25 cm (10 x 10 in) on an Omni. The ball can lie anywhere inside it.
+
+**Alignment (Home only):** to make sure straight shots also fly straight in the simulator, click **Alignment** at the top.
+
+1. Lay the alignment stick on the floor straight in front of the unit, 42 cm (16.5 in) away, pointing at your target. This is not where the ball goes: the ball lies 23 cm (9 in) further from the target. Leave the stick still. The unit can need half a minute or longer to find it.
+2. The window shows how far the stick points to the left (**L**) or right (**R**) of where the unit points. Turn the unit until it is close to 0.
+3. Click **Save**. The app corrects the direction of every shot and putt by what is left, up to 5 degrees. The unit is ready for shots again once the window is closed.
+
+The saved angle is shown on the **Alignment** button. It is kept when you restart the app, so align again, or click **Remove** in that window, whenever the unit has been moved.
+
+After you click **Disconnect**, the app leaves the unit alone until you click **Connect** again, so your phone can use it.
+
+| Setting | What it does |
+| --- | --- |
+| **Model** | **Automatic** recognizes the unit by itself. Choose **Home** or **Omni** only if it gets it wrong. |
+| **Spin** | **Measured** or **Calculated**. A Home needs OS version 1.1 or newer to measure spin; older ones always calculate it. The mode really in use is shown below the setting while connected. |
+| **Send Selected Club to Launch Monitor** | Tells the unit which club and hand your simulator has selected. Turn it off if shots are not detected with some clubs. |
+| **Ball Position Window**: **Screen**, **Position** | The screen and the corner, or the center, where the **Ball Position** window opens, for example your projector or a second screen. **Automatic** is your main screen, which is also used while the chosen one is not connected. Both take effect at once. If you move the window yourself, it stays where you put it and the position shows **Custom**; pick a screen or position to send it back. |
+| **Ball Position Window**: **Size** | Five sizes from 0.5x to 2x, or **Custom** for your own: use the slider, or type any number from 0.2 to 20 and press Enter. The window never gets larger than the screen, and very small ones show only the picture. Takes effect at once. If you resize the window yourself, this shows **Resized by Hand**; pick a size to go back. |
+| **Alignment Window** | The same for the **Alignment** window, which opens in the center of your main screen by default. |
+| **Show Ball Position While Placing the Ball** | Keeps a small window open while the unit waits for the ball. It shows which way to move the ball, and closes a few seconds after the ball is ready. |
+| **Ignore Full Shots Without Spin** | A full shot without spin is usually a misread and flies far too long. Off by default. Putts are always sent. |
+
+The Home does not send club speed, so it is shown as 0. Club path, face angle, angle of attack and loft need the club sticker on your club. With **Putting** enabled, putts come from the putting camera and the unit's own putt readings are ignored.
+
+**Reporting a problem:** set **Settings** -> **Debug** -> **Log Level** to **Trace**, repeat the problem, and attach **appLog.log** to your report. It then contains every message exchanged with the unit.
+
+## Auto-Connect, Auto-Wake, and Reconnecting
+
+These live in **Settings** -> **Launch Monitor**:
+
+- **Auto-Connect Launch Monitor:** Connects as soon as the app opens and keeps trying in the background. Leave this on.
+- **Wake Launch Monitor Automatically:** Wakes the unit if it has gone to sleep.
+- **Reconnect Wait Time:** How many seconds to wait between reconnect attempts after the connection drops (default **10 s**).
+- **Auto-Disarm Between Shots (Not for Driving Range):** Lets the simulator disarm the unit between shots. Leave this **off** on driving ranges, where shots come quickly one after another.
+- **Device Name:** Read-only. Shows the unit the app last connected to.
+
+**Arming:** When your simulator is in a round and ready for a shot, the app automatically **arms** the MLM2PRO (green light). You can also use the **ARM** / **DISARM** buttons on the MLM2PRO card yourself.
+
+## The MLM2PRO Card on the Home Page
+
+- **Status line:** What the connection is doing right now, such as **CONNECTED, READY**, **DEVICE SLEEPING**, or **DISCONNECTED**.
+- **Batt** and **RSSI:** Battery level, and Bluetooth signal strength in dBm (closer to 0 is stronger; around -80 dBm or lower is weak).
+- **Connect / Disconnect, ARM / DISARM:** Manual controls.
+- **Test Auth:** Checks your third-party authorization (Bluetooth Only mode).
+- **ReSub:** Refreshes the shot data connection. Use it if the light is green but shots are not appearing.
+
+## Best Practices for a Stable Connection
+
+- **Keep it close.** Bluetooth works best within a few meters with nothing metal in between. A USB Bluetooth adapter on a short extension cable, placed in view of the MLM2PRO, helps a lot on desktop PCs.
+- **Charge the MLM2PRO.** A low battery causes dropouts and sleep.
+- **Avoid crowded 2.4 GHz air.** Microwaves, wireless speakers, and lots of other Bluetooth devices nearby can interfere.
+- **Strong Wi-Fi (Wi-Fi mode).** Put your router or a mesh point near your hitting bay. A wired connection for the computer is ideal.
+- **One app at a time.** Close the Rapsodo mobile app and any other connector before connecting. Only one program can talk to the MLM2PRO at once.
+- **Do not press other buttons while the light is green.** If shots stop appearing, try **ReSub** first.
+
+Still stuck? See [Troubleshooting](troubleshooting.md).

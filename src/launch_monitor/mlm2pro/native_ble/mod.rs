@@ -1,0 +1,587 @@
+//! Native Wi-Fi BLE provisioning and LAN data-plane lifecycle manager
+//! (`NativeWifiManager`).
+//!
+//! Coordinates BLE GATT bring-up ([`handshake`], [`gatt`]), Wi-Fi network
+//! scanning and provisioning ([`provisioning`]), mDNS IP recovery ([`mdns`]),
+//! and FW 4.x CurveZMQ / FW 3.x RHost handover ([`handover`]).
+
+mod gatt;
+mod handover;
+mod handshake;
+mod mdns;
+mod provisioning;
+
+use crate::launch_monitor::mlm2pro::native_crypto::{DeviceFeatures, WifiScanAssembler};
+use crate::launch_monitor::mlm2pro::rhost::RHostClient;
+use crate::launch_monitor::mlm2pro::ConnectionMode;
+use crate::launch_monitor::mlm2pro::Mlm2ProContext;
+use crate::measurement::map_gspro_handed_to_rapsodo;
+use crate::state::SharedContext;
+use btleplug::platform::{Manager, Peripheral};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::AbortHandle;
+use tokio::time::{sleep, Duration};
+
+use self::gatt::{gatt_is_connected, NativeDeviceChars, SearchingGuard};
+
+#[allow(unused_imports)]
+pub(crate) use self::gatt::NATIVE_SUBSCRIBE_UUIDS;
+#[allow(unused_imports)]
+pub use self::gatt::{
+    NATIVE_AP_MODE_UUID, NATIVE_AUTH_UUID, NATIVE_AVAILABLE_NETS_UUID, NATIVE_CHANGE_DEV_CONN_UUID,
+    NATIVE_CLIENT_IP_UUID, NATIVE_CONNECT_NETWORK_UUID, NATIVE_DEV_CONN_UUID,
+    NATIVE_ENCRYPTION_UUID, NATIVE_INFO_ALERTS_UUID, NATIVE_SERIAL_UUID, NATIVE_SERVICE_UUID,
+    NATIVE_SIGNAL_STRENGTH_UUID, NATIVE_VERSION_BATTERY_UUID,
+};
+#[allow(unused_imports)]
+pub(crate) use self::handshake::resolve_connect_ip;
+#[allow(unused_imports)]
+pub use self::handshake::{choose_reconnect_route, ReconnectRoute};
+
+/// Deadline for the activation handshake (`"rapsodo\0"` auth write +
+/// one-shot VersionAndBattery read).
+pub const BLE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Deadline for the 33 B encryption-key exchange (`0x0020` write).
+pub const BLE_ENCRYPTION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Hard deadline for a single LAN data-plane handover attempt (`:53560` probe,
+/// KMS/CoAP bootstrap, and RDC/RHost connect).
+pub const RECONNECT_HANDOVER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Deadline for the mDNS IP recovery fallback (OS resolver + RFC 6762 query).
+pub const MDNS_RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Pure decision for the background reconnect loop: auto-reconnect only in
+/// Native Wi-Fi mode with auto-start enabled and no explicit user disconnect.
+pub(crate) fn auto_reconnect_allowed(
+    mode: ConnectionMode,
+    auto_start: bool,
+    user_disconnected: bool,
+) -> bool {
+    mode == ConnectionMode::NativeWifi && auto_start && !user_disconnected
+}
+
+/// Consolidated BLE link state guarded by a single synchronous [`Mutex`].
+///
+/// Using `std::sync::Mutex` makes holding the lock across an `.await` a
+/// compile-time error in `Send` futures and ensures teardown clears all
+/// link-scoped fields atomically.
+#[derive(Default)]
+pub(super) struct BleSessionState {
+    pub(super) peripheral: Option<Peripheral>,
+    chars: Option<NativeDeviceChars>,
+    pub(super) session_key: Option<[u8; 32]>,
+    pub(super) connected_serial: Option<String>,
+    pub(super) features: DeviceFeatures,
+    pub(super) scan_assembler: WifiScanAssembler,
+}
+
+#[derive(Clone)]
+pub struct NativeWifiManager {
+    pub(super) ctx: SharedContext,
+    pub(super) rhost: RHostClient,
+    pub(super) rdc: crate::launch_monitor::mlm2pro::rdc_zmq::RdcZmqClient,
+    pub(super) session: Arc<Mutex<BleSessionState>>,
+    pub(super) notif_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    pub(super) ble_manager: Arc<AsyncMutex<Option<Manager>>>,
+    pub(super) lifecycle_lock: Arc<AsyncMutex<()>>,
+    pub(super) session_gen: Arc<AtomicU64>,
+    pub(super) handover_abort: Arc<Mutex<Option<AbortHandle>>>,
+    pub(super) connect_flight: Arc<AsyncMutex<()>>,
+    pub(super) scan_gen: Arc<AtomicU64>,
+    pub(super) provision_gen: Arc<AtomicU64>,
+    pub(super) searching: Arc<AtomicBool>,
+    pub(super) cleaning_up: Arc<AtomicBool>,
+    /// Set by [`Self::retire`], never cleared.
+    retired: Arc<AtomicBool>,
+    pub(super) provisioning_in_flight: Arc<AtomicBool>,
+    /// Set by an explicit user disconnect and cleared only by the next connect.
+    pub(super) user_disconnected: Arc<AtomicBool>,
+    /// Bound on the pre-connect CoAP upload; shortened by loopback tests.
+    pub(super) pre_connect_coap_timeout: Duration,
+}
+
+impl NativeWifiManager {
+    pub fn new(ctx: SharedContext) -> Self {
+        let rhost = RHostClient::new(ctx.clone());
+        let rdc = crate::launch_monitor::mlm2pro::rdc_zmq::RdcZmqClient::new(ctx.clone());
+        Self {
+            ctx,
+            rhost,
+            rdc,
+            session: Arc::new(Mutex::new(BleSessionState::default())),
+            notif_task: Arc::new(Mutex::new(None)),
+            ble_manager: Arc::new(AsyncMutex::new(None)),
+            lifecycle_lock: Arc::new(AsyncMutex::new(())),
+            session_gen: Arc::new(AtomicU64::new(0)),
+            handover_abort: Arc::new(Mutex::new(None)),
+            connect_flight: Arc::new(AsyncMutex::new(())),
+            scan_gen: Arc::new(AtomicU64::new(0)),
+            provision_gen: Arc::new(AtomicU64::new(0)),
+            searching: Arc::new(AtomicBool::new(false)),
+            cleaning_up: Arc::new(AtomicBool::new(false)),
+            retired: Arc::new(AtomicBool::new(false)),
+            provisioning_in_flight: Arc::new(AtomicBool::new(false)),
+            user_disconnected: Arc::new(AtomicBool::new(false)),
+            pre_connect_coap_timeout: handover::PRE_CONNECT_COAP_TIMEOUT,
+        }
+    }
+
+    pub(super) fn lock_session(&self) -> MutexGuard<'_, BleSessionState> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn connected_serial_snapshot(&self) -> Option<String> {
+        self.lock_session().connected_serial.clone()
+    }
+
+    fn ble_link_snapshot(&self) -> Option<(Peripheral, NativeDeviceChars, [u8; 32])> {
+        let state = self.lock_session();
+        Some((
+            state.peripheral.clone()?,
+            state.chars.clone()?,
+            state.session_key?,
+        ))
+    }
+
+    /// Lazy diagnostic logger: skips closure evaluation and string allocation
+    /// when `verbose_diagnostics` is disabled.
+    pub(super) fn diag_log<F, S>(&self, msg: F)
+    where
+        F: FnOnce() -> S,
+        S: AsRef<str>,
+    {
+        if self.ctx.verbose_diagnostics() {
+            self.ctx.logger.debug(msg());
+        }
+    }
+
+    /// Either data-plane transport counts as connected: legacy FW 3.x RHost
+    /// (`:6024`) or FW 4.x CurveZMQ RDC (`:32501`).
+    pub(super) fn any_transport_connected(&self) -> bool {
+        self.rhost.is_connected() || self.rdc.is_connected()
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cleaning_up.load(Ordering::SeqCst)
+            || self.user_disconnected.load(Ordering::SeqCst)
+            || self.is_retired()
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Never connect again: cancels a running attempt and ends the reconnect
+    /// loop.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+
+    /// Disconnect after [`Self::retire`] and wait for a running scan to stop.
+    pub async fn shutdown(&self) {
+        self.disconnect().await;
+        while self.searching.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub(super) fn is_cancelled_for(&self, expected_gen: u64) -> bool {
+        self.is_cancelled() || self.session_gen.load(Ordering::SeqCst) != expected_gen
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_rhost_connecting(&self) -> bool {
+        self.connect_flight.try_lock().is_err()
+    }
+
+    pub fn start_background_tasks(&self) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let settings = mgr.ctx.get_settings();
+            if settings.monitors.mlm2pro.connection_mode == ConnectionMode::NativeWifi
+                && settings.launch_monitor.auto_start_launch_monitor
+            {
+                mgr.discover_and_connect().await;
+            }
+
+            loop {
+                let settings = mgr.ctx.get_settings();
+                let interval = settings.launch_monitor.reconnect_interval.max(3);
+                sleep(Duration::from_secs(interval)).await;
+                if mgr.is_retired() {
+                    break;
+                }
+
+                let settings = mgr.ctx.get_settings();
+                if mgr.cleaning_up.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if !auto_reconnect_allowed(
+                    settings.monitors.mlm2pro.connection_mode,
+                    settings.launch_monitor.auto_start_launch_monitor,
+                    mgr.user_disconnected.load(Ordering::SeqCst),
+                ) {
+                    continue;
+                }
+
+                if mgr.any_transport_connected() {
+                    continue;
+                }
+
+                let ble_connected = mgr.is_ble_connected().await;
+                if !ble_connected && !mgr.searching.load(Ordering::SeqCst) {
+                    mgr.discover_and_connect().await;
+                }
+            }
+        });
+    }
+
+    async fn is_ble_connected(&self) -> bool {
+        let p_opt = self.lock_session().peripheral.clone();
+        if let Some(p) = p_opt {
+            gatt_is_connected(&p).await
+        } else {
+            false
+        }
+    }
+
+    pub async fn manual_connect(&self) {
+        if self.is_retired() {
+            return;
+        }
+        let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.cleaning_up.store(false, Ordering::SeqCst);
+        self.user_disconnected.store(false, Ordering::SeqCst);
+        self.ctx.set_lm_status("LOOKING FOR DEVICE (NATIVE)");
+
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.session_gen.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
+        self.discover_and_connect().await;
+    }
+
+    pub async fn discover_and_connect(&self) {
+        let Some(_search_guard) = SearchingGuard::try_acquire(&self.searching) else {
+            return;
+        };
+        if self.is_cancelled() {
+            return;
+        }
+        let my_gen = self.session_gen.load(Ordering::SeqCst);
+
+        self.ctx.set_lm_status("LOOKING FOR DEVICES (NATIVE)");
+        self.ctx
+            .logger
+            .info("Native BLE: Looking for MLM2PRO devices...");
+
+        if let Err(e) = self.discover_inner(my_gen).await {
+            self.ctx
+                .logger
+                .error(format!("Native BLE: Discovery error: {e}"));
+        }
+    }
+
+    /// `APICommand::StartCameraStream` (10009) — `{"CameraId": 0|RSCamera | 1|GSCamera}`.
+    pub fn start_camera_stream(&self, camera_id: u8) {
+        self.rdc.start_camera_stream(camera_id);
+    }
+
+    /// `APICommand::StopCameraStream` (10010) for one camera id.
+    pub fn stop_camera_stream(&self, camera_id: u8) {
+        self.rdc.stop_camera_stream(camera_id);
+    }
+
+    /// Stop both camera streams (window close / shutdown / disconnect).
+    pub fn stop_all_camera_streams(&self) {
+        self.rdc.stop_all_camera_streams();
+    }
+
+    pub fn arm_device(&self) {
+        if self.rdc.is_connected() {
+            self.rdc.arm();
+        } else {
+            self.rhost.arm();
+        }
+    }
+
+    /// ARM asked for by the simulator; the RDC session decides whether the
+    /// alignment gate allows it.
+    pub fn auto_arm_device(&self) {
+        if self.rdc.is_connected() {
+            self.rdc.auto_arm();
+        } else {
+            self.ctx.clear_user_disarmed();
+            self.rhost.arm();
+        }
+    }
+
+    /// Restart the tilt stream of a session that is being aligned.
+    pub fn arm_for_alignment(&self) {
+        self.rdc.arm_for_alignment();
+    }
+
+    pub fn disarm_device(&self) {
+        if self.rdc.is_connected() {
+            self.rdc.disarm();
+        } else {
+            self.rhost.disarm();
+        }
+    }
+
+    pub fn sync_player_info(&self, club: &str, handed: &str) {
+        // FW 4.x RDC path: encrypted `SetSessionInfo` (10008) + `SetGolfClubType` (10021).
+        if self.rdc.is_connected() {
+            if !handed.is_empty() {
+                let handedness = map_gspro_handed_to_rapsodo(handed);
+                self.rdc.sync_session_info(
+                    0, // SessionType: ST_Net
+                    crate::launch_monitor::mlm2pro::rdc_zmq::DEFAULT_BAROMETER_HPA,
+                    crate::launch_monitor::mlm2pro::rdc_zmq::DEFAULT_TEMPERATURE_C,
+                    handedness,
+                );
+            }
+            if !club.is_empty() {
+                self.rdc.sync_club_info(club);
+            }
+            return;
+        }
+        // Legacy FW 3.x RHost path (4003 MLMSessionInfo / 4004 MLMClubInfo).
+        if !self.rhost.is_connected() {
+            return;
+        }
+        let settings = self.ctx.get_settings();
+        if !handed.is_empty() {
+            self.rhost
+                .send_session_info(settings.monitors.mlm2pro.native_wifi.algo_mode, handed);
+        }
+        if !club.is_empty() {
+            self.rhost.send_club_info(club);
+        }
+    }
+
+    pub async fn resubscribe(&self) {
+        let (p_opt, c_opt) = {
+            let state = self.lock_session();
+            (state.peripheral.clone(), state.chars.clone())
+        };
+        if let (Some(p), Some(chars)) = (p_opt, c_opt) {
+            self.unsubscribe_native(&p, &chars).await;
+            self.subscribe_native(&p, &chars).await;
+            let session_key = self.lock_session().session_key;
+            if let Some(key) = session_key {
+                if !self.any_transport_connected() {
+                    if let Some(ip) = self.read_client_ip(&p, &chars, &key).await {
+                        let _ = self.handover_with_timeout(ip, key).await;
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn disconnect(&self) {
+        let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.cleaning_up.store(true, Ordering::SeqCst);
+        self.provisioning_in_flight.store(false, Ordering::SeqCst);
+        self.provision_gen.fetch_add(1, Ordering::SeqCst);
+        self.scan_gen.fetch_add(1, Ordering::SeqCst);
+        self.user_disconnected.store(true, Ordering::SeqCst);
+        self.abort_inflight_handover();
+
+        // Kill every local ffmpeg RTSP decoder first so an active viewer on `:554`
+        // cannot hold the MLM2PRO's Wi-Fi session LED solid blue during teardown.
+        let killed = crate::video::kill_all_live_pumps();
+        if killed > 0 {
+            self.ctx.logger.info(format!(
+                "Native BLE: disconnect - killed {killed} live RTSP decoder(s) first"
+            ));
+        }
+        self.stop_all_camera_streams();
+        self.rhost.disconnect();
+
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        // Ordered RDC teardown budget (~21s worst case including Disarm + EndSession + POPOPO).
+        self.rdc.disconnect_and_wait(Duration::from_secs(25)).await;
+
+        if self.session_gen.load(Ordering::SeqCst) != my_gen {
+            self.ctx
+                .logger
+                .warn("Native BLE: disconnect superseded by newer connect; preserving new session");
+            return;
+        }
+
+        self.cleanup_ble_only().await;
+
+        if self.session_gen.load(Ordering::SeqCst) != my_gen {
+            self.ctx.logger.warn(
+                "Native BLE: disconnect superseded during BLE cleanup; preserving new session",
+            );
+            return;
+        }
+
+        self.ctx.set_native_wifi_ip("");
+        self.ctx.set_native_rhost_connected(false);
+        self.ctx.set_lm_status("DISCONNECTED");
+        self.cleaning_up.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_reconnect_respects_mode_autostart_and_user_disconnect() {
+        use ConnectionMode::*;
+        assert!(auto_reconnect_allowed(NativeWifi, true, false));
+        assert!(!auto_reconnect_allowed(NativeWifi, true, true));
+        assert!(!auto_reconnect_allowed(ThirdPartyBle, true, false));
+        assert!(!auto_reconnect_allowed(NativeWifi, false, false));
+    }
+
+    #[test]
+    fn connected_serial_snapshot_releases_the_guard() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = NativeWifiManager::new(SharedContext::new(cmd_tx));
+        mgr.lock_session().connected_serial = Some("M2P000000000".to_string());
+
+        let serial = mgr.connected_serial_snapshot();
+        assert_eq!(serial.as_deref(), Some("M2P000000000"));
+
+        let guard = mgr.lock_session();
+        assert_eq!(guard.connected_serial.as_deref(), Some("M2P000000000"));
+    }
+
+    #[tokio::test]
+    async fn rhost_connecting_guard_deduplicates_concurrent_spawns() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = NativeWifiManager::new(SharedContext::new(cmd_tx));
+
+        // Hold the single-flight mutex to simulate an in-flight connect.
+        let held = mgr
+            .connect_flight
+            .clone()
+            .try_lock_owned()
+            .expect("initial single-flight lock must succeed");
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let m = mgr.clone();
+            tasks.push(tokio::spawn(async move {
+                m.connect_rhost("127.0.0.1".to_string(), [0u8; 32]).await
+            }));
+        }
+        for t in tasks {
+            let connected = tokio::time::timeout(Duration::from_secs(5), t)
+                .await
+                .expect("deduplicated connect_rhost spawn must return immediately")
+                .unwrap();
+            assert!(!connected);
+        }
+
+        // Deduplicated spawns must not release the flight lock owned by the first connect.
+        assert!(mgr.is_rhost_connecting());
+        drop(held);
+        assert!(!mgr.is_rhost_connecting());
+    }
+
+    #[tokio::test]
+    async fn cancelled_rhost_connect_releases_the_single_flight_flag() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _addr)) = listener.accept().await {
+                // Hold the socket open without replying so ZMTP greeting read blocks.
+                sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = NativeWifiManager::new(SharedContext::new(cmd_tx));
+
+        let mut fut = Box::pin(mgr.connect_rhost_on_port("127.0.0.1".to_string(), port, [0u8; 32]));
+        let _ = tokio::time::timeout(Duration::from_millis(50), fut.as_mut()).await;
+        assert!(
+            mgr.is_rhost_connecting(),
+            "the in-flight bring-up must own the single-flight lock"
+        );
+
+        drop(fut);
+        assert!(
+            !mgr.is_rhost_connecting(),
+            "a cancelled connect_rhost must release the single-flight lock"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn superseded_disconnect_preserves_newer_session_status() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new(cmd_tx);
+        let mgr = NativeWifiManager::new(ctx.clone());
+
+        // Hold lifecycle_lock to simulate a disconnect waiting on teardown.
+        let lifecycle = mgr.lifecycle_lock.clone().lock_owned().await;
+        let mgr_disc = mgr.clone();
+        let disc_task = tokio::spawn(async move {
+            mgr_disc.disconnect().await;
+        });
+
+        // Wait until disconnect bumps session_gen and enters lifecycle wait.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while mgr.session_gen.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("disconnect should advance session_gen");
+
+        // Simulate a newer connect superseding the disconnect while it waits.
+        mgr.session_gen.fetch_add(1, Ordering::SeqCst);
+        mgr.cleaning_up.store(false, Ordering::SeqCst);
+        mgr.user_disconnected.store(false, Ordering::SeqCst);
+        ctx.set_lm_status("LOOKING FOR DEVICE (NATIVE)");
+
+        drop(lifecycle);
+        tokio::time::timeout(Duration::from_secs(5), disc_task)
+            .await
+            .expect("disconnect task must finish")
+            .unwrap();
+
+        assert_eq!(ctx.snapshot().lm_status, "LOOKING FOR DEVICE (NATIVE)");
+        assert!(!mgr.user_disconnected.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn no_if_let_pins_a_mutex_guard_across_its_block() {
+        let sources = [
+            ("mod.rs", include_str!("mod.rs")),
+            ("gatt.rs", include_str!("gatt.rs")),
+            ("handshake.rs", include_str!("handshake.rs")),
+            ("provisioning.rs", include_str!("provisioning.rs")),
+            ("handover.rs", include_str!("handover.rs")),
+            ("mdns.rs", include_str!("mdns.rs")),
+        ];
+        let mut offenders = Vec::new();
+        for (file, content) in sources {
+            for (idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("if let") && trimmed.contains(".lock().await") {
+                    offenders.push(format!("  native_ble/{file}:{}: {trimmed}", idx + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "`if let` holds a mutex guard across its block:\n{}",
+            offenders.join("\n")
+        );
+    }
+}

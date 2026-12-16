@@ -1,0 +1,219 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [mlm2pro-linux, master]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [mlm2pro-linux, master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+            artifact_name: mlm2pro-bt-app-linux-x86_64
+            archive_ext: tar.gz
+            cache_key: linux-x86_64
+          - os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            artifact_name: mlm2pro-bt-app-windows-x86_64
+            archive_ext: zip
+            cache_key: windows-x86_64
+          - os: macos-latest
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
+            cache_key: macos-universal
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libdbus-1-dev \
+            pkg-config \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libv4l-dev \
+            libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cache_key }}
+
+      - name: Run unit tests (Linux / Windows)
+        if: runner.os != 'macOS'
+        run: cargo test --target ${{ matrix.targets }}
+
+      - name: Run unit tests (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --target aarch64-apple-darwin
+
+      - name: Build release binary (Linux / Windows)
+        if: runner.os != 'macOS'
+        run: cargo build --release --target ${{ matrix.targets }}
+
+      - name: Build release binaries (macOS arm64 + x86_64)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist/${{ matrix.artifact_name }}
+          cp target/${{ matrix.targets }}/release/mlm2pro-bt-app dist/${{ matrix.artifact_name }}/
+          cp README.md LICENSE.txt dist/${{ matrix.artifact_name }}/
+          cp assets/mlm2pro-bt-app.png assets/mlm2pro-bt-app.desktop dist/${{ matrix.artifact_name }}/
+          tar -czvf ${{ matrix.artifact_name }}.tar.gz -C dist ${{ matrix.artifact_name }}
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/${{ matrix.artifact_name }}
+          Copy-Item target/${{ matrix.targets }}/release/mlm2pro-bt-app.exe dist/${{ matrix.artifact_name }}/MLM2PRO-BT-APP.exe
+          Copy-Item README.md, LICENSE.txt dist/${{ matrix.artifact_name }}/
+          Compress-Archive -Path dist/${{ matrix.artifact_name }}/* -DestinationPath ${{ matrix.artifact_name }}.zip
+
+      - name: Package macOS .app bundles
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # AppIcon.icns from the 256x256 source (no upscaled 512px variants).
+          iconset="dist/AppIcon.iconset"
+          mkdir -p "${iconset}"
+          for size in 16 32 128 256; do
+            sips -z "${size}" "${size}" assets/mlm2pro-bt-app.png --out "${iconset}/icon_${size}x${size}.png"
+          done
+          for size in 16 32 128; do
+            double=$((size * 2))
+            sips -z "${double}" "${double}" assets/mlm2pro-bt-app.png --out "${iconset}/icon_${size}x${size}@2x.png"
+          done
+          iconutil -c icns "${iconset}" -o dist/AppIcon.icns
+
+          package_macos() {
+            local target="$1"
+            local artifact="$2"
+            local stage="dist/${artifact}"
+            local app_dir="${stage}/MLM2PRO-BT-APP.app"
+
+            rm -rf "${stage}"
+            mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources"
+            cp "target/${target}/release/mlm2pro-bt-app" "${app_dir}/Contents/MacOS/mlm2pro-bt-app"
+            cp "dist/AppIcon.icns" "${app_dir}/Contents/Resources/AppIcon.icns"
+            cat > "${app_dir}/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>mlm2pro-bt-app</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.mlm2pro.btapp</string>
+            <key>CFBundleName</key>
+            <string>MLM2PRO-BT-APP</string>
+            <key>CFBundleDisplayName</key>
+            <string>MLM2PRO Bluetooth Connector</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>2.0.0</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSBluetoothAlwaysUsageDescription</key>
+            <string>MLM2PRO-BT-APP requires Bluetooth access to connect to your Rapsodo MLM2PRO launch monitor.</string>
+            <key>NSCameraUsageDescription</key>
+            <string>MLM2PRO-BT-APP requires camera access for optional webcam putting tracking.</string>
+          </dict>
+          </plist>
+          EOF
+            chmod +x "${app_dir}/Contents/MacOS/mlm2pro-bt-app"
+            xattr -cr "${app_dir}"
+            codesign --force --sign - "${app_dir}"
+            test -f "${app_dir}/Contents/_CodeSignature/CodeResources"
+            test -f "${app_dir}/Contents/Resources/AppIcon.icns"
+            codesign --verify --deep --strict --verbose=2 "${app_dir}"
+            cp README.md LICENSE.txt "${stage}/"
+            COPYFILE_DISABLE=1 tar -czvf "${artifact}.tar.gz" -C "${stage}" MLM2PRO-BT-APP.app README.md LICENSE.txt
+            local verify_dir="dist/verify-${artifact}"
+            rm -rf "${verify_dir}"
+            mkdir -p "${verify_dir}"
+            tar -xzf "${artifact}.tar.gz" -C "${verify_dir}"
+            test -f "${verify_dir}/MLM2PRO-BT-APP.app/Contents/_CodeSignature/CodeResources"
+            codesign --display --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
+            codesign --verify --deep --strict --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
+            rm -rf "${verify_dir}"
+          }
+
+          package_macos "aarch64-apple-darwin" "mlm2pro-bt-app-macos-arm64"
+          package_macos "x86_64-apple-darwin" "mlm2pro-bt-app-macos-x86_64"
+
+      - name: Upload artifact (Linux / Windows)
+        if: runner.os != 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+
+      - name: Upload macOS arm64 artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mlm2pro-bt-app-macos-arm64
+          path: mlm2pro-bt-app-macos-arm64.tar.gz
+
+      - name: Upload macOS x86_64 artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mlm2pro-bt-app-macos-x86_64
+          path: mlm2pro-bt-app-macos-x86_64.tar.gz
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*

@@ -1,0 +1,38 @@
+# MLM2PRO-BT-APP (Rust Rewrite)
+
+Cross-platform Rust connector bridging a Rapsodo MLM2PRO (3rd-party BLE or Native Wi-Fi / CurveZMQ) or a Square Golf Home/Omni (BLE, experimental) to GSPro / Infinite Tees (OpenConnect TCP) and optional webcam putting (`cam-putting-py`).
+
+## Branches & Layout
+- Branches: `mlm2pro-linux` (Rust: `btleplug` + `egui`/`eframe` + `tokio` + `crypto_box`); `master` / `mlm2pro-windows-backup` (legacy C# WPF `.NET 9`).
+- Core/UI: `src/main.rs` (`1280x720`), `backend.rs`, `state.rs`, `logger.rs`, `crash.rs` (panics go to the app log and end the app, except inside `crash::guard`; open windows only through `theme::show_window`, which needs it, and raise them with `theme::focus_window`, never with `send_viewport_cmd_to`), `updates.rs`, `settings.rs` (`Settings.json` next to exe or `~/.config/MLM2PRO-BT-APP`), `shot_store.rs` (sessions: `shots/<session>/` with CSV, or one folder per shot), `ball_flight.rs` (carry estimate), `src/ui/` (`theme.rs`), `.github/workflows/release.yml`.
+- Shared (under `src/`): `ble/` (generic `DeviceFilter`, plus `connect.rs`: `BleCentral::find_device`/`open_link` for new drivers; the MLM2PRO managers still have their own connect code), `secrets.rs` (AES + `enc:` key), `measurement.rs`, `video/` (ffmpeg pumps, `clip.rs` in-memory frames for scrubbing, `source.rs` traits), `open_connect/` (`921`/`999`/`951`; `tester.rs` is the built-in mock simulator, window in `ui/tester_window.rs`), `putting.rs` (`8888`), `putting_tracker/` (`capture.rs`: camera modes and frame decoding; frames stay compressed in the replay buffer, several threads decode them; `balls.rs`: built-in and own ball colors, "Custom" is derived by comparing values, never stored; `simulated_putts.rs`: drawn putts with blur, friction and glare through detection and speed, extend it when changing either; `controls/`: webcam settings on a worker thread, standard ones via V4L2 (Linux only) and `kiyo.rs` for the Kiyo Pro Ultra; never send it `exposure_time_absolute` or guessed commands).
+- Monitor abstraction: `src/launch_monitor/` (`LaunchMonitor` trait, registry, events); `backend.rs` drives the active monitor only through it (`BackendCommand::Monitor(MonitorCommand)`, `MonitorEvent`). Device-only commands go through `MonitorCommand::Extension`, device-only UI state through `UiState::monitor_state`.
+- Settings: `settings.rs` holds the common sections and `monitors` (`ActiveMonitor` + one section per monitor, each type in its driver's `settings.rs`). `MonitorsSettings::merge_draft`/`restored_defaults` are the only places that list all of them. The file holds exactly the settings this version uses plus `SettingsVersion`; unknown keys are dropped, and a null or unusable value gets its default without affecting the others. Files of older layouts (version 0: the C# app and the first Rust versions) are backed up as `Settings.json.before-upgrade-*` and rewritten while loading, see `settings_upgrade.rs`. New keys only need a default and removed ones nothing; renaming, moving or reinterpreting a key needs a higher `CURRENT_VERSION` and a step in `upgrade`. Files need not be readable by older versions. Saving another `ActiveMonitor` switches without a restart: the backend shuts the old driver down for good (`LaunchMonitor::shutdown`), clears its state (`reset_monitor_state`) and creates the new one; the shell swaps the UI panel when `UiState::active_monitor` changes.
+- UI: `src/ui/` is the generic shell (`AppShell`, `form.rs`, `replay_player.rs` (`ReplayPlayer::show` is the whole view of a shot, shared by the per-shot window and `replay_browser.rs`), `video_tiles.rs`, `panel.rs` (cards and rows for side panels), `putting_settings.rs` (putting side panel, with `ball_picker.rs`), `settings_transfer.rs` (export/import), `window_place.rs`: window screen, corner, scale and remembered position; on Wayland the app runs through XWayland for them unless `MLM2PRO_WAYLAND` is set); driver-only UI plugs in through `MonitorUiPanel` (`src/launch_monitor/ui_panel.rs`), whose section placements and row slots decide where it appears.
+- MLM2PRO driver, all under `src/launch_monitor/mlm2pro/`: `monitor.rs` (trait impl), `mode.rs` (`ConnectionMode`), `filter.rs` (BLE filter), `state.rs` (`Mlm2ProState` + `Mlm2ProContext`/`Mlm2ProView` accessors), `settings.rs`, `ui/` (`Mlm2ProPanel`, `settings_sections.rs`, `alignment_window/`, `debug_tool.rs`).
+  - 3rd-party BLE: `bluetooth.rs`, `crypto.rs`, `web_api.rs`.
+  - Native Wi-Fi / Video (FW 3.x/4.x): `native_ble/`, `native_crypto.rs`, `kms/`, `curvezmq/`, `rdc_zmq/`, `rhost.rs`, `file_transfer.rs`, `alignment/`.
+
+- Square Golf driver, all under `src/launch_monitor/square_golf/`: `protocol.rs` (encode/decode), `clubs.rs` (`Model` Home/Omni, club codes), `session.rs` (conversation state machine, no I/O, simulated-clock tests), `link.rs` (connection task), `monitor.rs` (trait impl, reconnect), `shot.rs` (to OpenConnect, flips spin signs), `filter.rs`, `settings.rs`, `state.rs`, `ui.rs`, `ball_view.rs` (ball position window), `align_view.rs` (alignment stick window). Protocol, club codes and putts checked against a recording from a Home; full shots, club data and stick alignment too; the driver itself is not confirmed on hardware. Alignment is corrected in software (`shot::aim`), never stored in the unit. Write it from the protocol specification; never copy code from other connectors or vendor software.
+- Adding a monitor: a `LaunchMonitorKind` variant, a driver module with a `DESCRIPTOR`, one line in `MonitorRegistry::with_defaults`, and a `MonitorsSettings` field (with its lines in `merge_draft`, `restored_defaults` and `from_document`).
+
+## Invariants & Safety
+- Keep exact PascalCase `Settings.json` keys (incl. `KnownBluetoothIDs`); keep `WifiPassword`/`KmsCache`/`WebApiToken` secrets `enc:<hex>` on disk.
+- Keep `reqwest` on `rustls-tls` (no OpenSSL), `curvezmq/` pure-Rust (no `libzmq`), and `NSBluetoothAlwaysUsageDescription` + `NSCameraUsageDescription` in macOS `Info.plist`.
+- Never commit `target/`, `Settings.json`, `appLog.log`, `mlm2bt/`, LAN IPs, MACs, serials, Wi-Fi creds, or auth tokens/keys.
+
+## Build & Verify
+```bash
+cargo test && cargo clippy --all-targets -- -D warnings && cargo build --release
+```
+- After UI changes also resize every window in the real app, see `TC-GUI11` in `docs/TEST_PLAN.md`. New windows go into `WindowTest::open_all` (`src/ui/mod.rs`), whose tests draw all windows at many sizes. Never let content set its own width: one row that is too wide makes everything below it too wide as well.
+
+## Skill Routing Index
+- Protocol router (constants/UUIDs/schemas): `.agents/skills/mlm2pro-protocol/SKILL.md` (`references/01-constants-and-schemas.md`)
+- KMS/CoAP, BLE handshake, 113B Wi-Fi & IP join: `.agents/skills/mlm2pro-protocol/references/02-prereqs-ble-and-wifi-join.md`
+- mDNS, CurveZMQ `:53560`/`:32501`, `APIAuthenticate`, Rust LAN map: `.agents/skills/mlm2pro-protocol/references/03-lan-curvezmq-and-auth.md`
+- Session, arm/disarm, `ShotParameters`, `ZMQFileTransfer`: `.agents/skills/mlm2pro-protocol/references/04-session-arm-shots-and-files.md`
+- Teardown (`10003`), reconnection, open questions: `.agents/skills/mlm2pro-protocol/references/05-teardown-index-and-gaps.md`
+- Alignment wizard, overlay geometry, RTSP streams: `.agents/skills/mlm2pro-protocol/references/06-alignment-wizard-and-video.md`
+- BLE launch monitor protocol for service `86601001` (the Square Golf driver; families `H` = Home, `O` = Omni): `.agents/skills/ble-launch-monitor-8660/SKILL.md`
+- iOS `.pklg` / `tshark` HCI capture analysis: `.agents/skills/mlm2pro-ble-log-analysis/SKILL.md` (`references/capture-evidence.md`)

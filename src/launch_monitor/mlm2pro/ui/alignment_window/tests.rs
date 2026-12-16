@@ -1,0 +1,391 @@
+//! Drives the real Alignment window UI through a headless `egui::Context`.
+
+use super::*;
+use crate::launch_monitor::mlm2pro::alignment::{TiltReading, TiltStatus};
+use std::path::PathBuf;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct Window {
+    ctx: SharedContext,
+    rx: UnboundedReceiver<BackendCommand>,
+    state: AlignmentWindowState,
+    egui: egui::Context,
+    dir: PathBuf,
+}
+
+impl Window {
+    /// A connected session that the pre-arm gate just handed to the GUI.
+    fn prompted(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("mlm2pro-video-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| s.video.alignment_gate_enabled = true);
+        ctx.set_native_rhost_connected(true);
+        ctx.begin_alignment_hold();
+        let mut state = AlignmentWindowState::default();
+        state.sync_connection(true);
+        let mut last_seq = 0;
+        assert!(take_alignment_prompt(&mut last_seq, &ctx.snapshot()));
+        assert!(!take_alignment_prompt(&mut last_seq, &ctx.snapshot()));
+        state.begin_alignment_prompt();
+        let mut window = Self {
+            ctx,
+            rx,
+            state,
+            egui: egui::Context::default(),
+            dir,
+        };
+        window.sent();
+        window
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> (WindowOutcome, egui::FullOutput) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1000.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let ui_state = self.ctx.snapshot();
+        let mut outcome = WindowOutcome::Open;
+        let output = self.egui.clone().run(input, |egui_ctx| {
+            outcome = render(&self.ctx, &mut self.state, &ui_state, egui_ctx);
+        });
+        (outcome, output)
+    }
+
+    /// Click the widget whose text is `label`, returning the final outcome.
+    fn click(&mut self, label: &str) -> WindowOutcome {
+        self.frame(vec![]); // embedded windows need a frame to settle
+        self.frame(vec![]);
+        let (_, output) = self.frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| find_text(&s.shape, label))
+            .unwrap_or_else(|| panic!("no {label:?} on screen"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        self.frame(vec![egui::Event::PointerMoved(pos)]);
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)]).0
+    }
+
+    /// Commands queued since the last call.
+    fn sent(&mut self) -> Vec<String> {
+        std::iter::from_fn(|| self.rx.try_recv().ok())
+            .map(|c| format!("{c:?}"))
+            .collect()
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Every text string painted in one frame.
+fn texts(output: &egui::FullOutput) -> Vec<String> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    output.shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+    out
+}
+
+fn find_text(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+    match shape {
+        egui::Shape::Text(t) if t.galley.text() == label => {
+            Some(t.pos + t.galley.rect.center().to_vec2())
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_text(s, label)),
+        _ => None,
+    }
+}
+
+fn level() -> TiltReading {
+    TiltReading {
+        status: TiltStatus::Ok,
+        degrees: 0.1,
+        placed: Some(true),
+        gs_cam_tilt_angle: None,
+        zero_direction_angle: None,
+    }
+}
+
+#[test]
+fn start_session_closes_the_window_then_stops_streams_then_arms() {
+    let mut w = Window::prompted("start");
+    assert_eq!(w.frame(vec![]).0, WindowOutcome::Open);
+    assert_eq!(
+        w.sent(),
+        ["Monitor(StartCameraStream { camera_id: 1 })"],
+        "opens on Impact Vision"
+    );
+
+    w.ctx.set_tilt(level());
+    assert_eq!(w.click("Start Session"), WindowOutcome::SessionStarted);
+    assert!(w.sent().is_empty(), "only `close` sends the start sequence");
+    close(&w.ctx, &mut w.state, true);
+    assert_eq!(
+        w.sent(),
+        ["Monitor(StopAllCameraStreams)", "MonitorDelayed(Arm(User))"]
+    );
+    assert!(w.state.session_released && w.state.tilt_gate.is_locked());
+    assert!(!w.state.pre_arm_gate);
+
+    // Reopening in the same session must not restart the Impact camera, even
+    // on a camera tab click.
+    assert_eq!(w.state.tab, VideoTab::Alignment);
+    assert_eq!(w.frame(vec![]).0, WindowOutcome::Open);
+    w.click("SHOT VISION");
+    w.click("IMPACT VISION");
+    assert!(w.sent().is_empty());
+
+    // Re-align turns the camera back on and unfreezes the level readout.
+    assert_eq!(w.click("Re-align"), WindowOutcome::Open);
+    assert!(!w.state.session_released && !w.state.tilt_gate.is_locked());
+    w.frame(vec![]);
+    assert_eq!(w.sent(), ["Monitor(StartCameraStream { camera_id: 1 })"]);
+
+    // Disconnecting while the window is closed resets it for the next session.
+    w.state.session_released = true;
+    w.state.sync_connection(false);
+    assert!(!w.state.session_released && !w.state.tilt_gate.is_locked());
+}
+
+#[test]
+fn closing_without_start_session_only_stops_streams() {
+    let mut w = Window::prompted("x");
+    w.frame(vec![]);
+    w.sent();
+    close(&w.ctx, &mut w.state, false);
+    assert_eq!(w.sent(), ["Monitor(StopAllCameraStreams)"]);
+    assert!(!w.state.session_released);
+    assert!(w.ctx.awaiting_alignment(), "the device is still held");
+}
+
+#[test]
+fn single_screen_shows_level_under_the_video_and_only_two_tabs() {
+    let mut w = Window::prompted("screen");
+    w.ctx.set_tilt(level());
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let (_, output) = w.frame(vec![]);
+    let shown = texts(&output);
+    for expected in [
+        "Alignment",
+        "Shot Replays",
+        "IMPACT VISION",
+        "SHOT VISION",
+        "Ball Placement: OFF",
+        "Unit Level",
+        "+0.1°",
+        "Level",
+        "Start Session",
+        "Require alignment before session",
+    ] {
+        assert!(shown.iter().any(|t| t == expected), "{expected:?} missing");
+    }
+    for gone in [
+        "Live Video",
+        "1. Alignment",
+        "2. Unit Level",
+        "3. Ball Placement",
+        "Continue >",
+        "Skip / auto-start session",
+    ] {
+        assert!(!shown.iter().any(|t| t == gone), "{gone:?} still shown");
+    }
+}
+
+#[test]
+fn start_session_needs_a_level_unit_while_the_gate_is_on() {
+    let mut w = Window::prompted("gate");
+    assert_eq!(
+        w.click("Start Session"),
+        WindowOutcome::Open,
+        "not level yet"
+    );
+    assert!(!w.state.session_released);
+
+    w.ctx.set_tilt(TiltReading {
+        status: TiltStatus::TooFarForward,
+        degrees: 0.6,
+        ..level()
+    });
+    assert_eq!(w.click("Start Session"), WindowOutcome::Open, "tilted");
+    assert!(!w.state.session_released);
+
+    w.state.begin_alignment_prompt();
+    assert!(!w.state.session_released);
+    assert_eq!(w.state.tab, VideoTab::Alignment);
+    assert_eq!(w.state.wizard_camera_requested, None);
+    assert!(!w.state.wizard.ball_placement);
+}
+
+#[test]
+fn ball_placement_toggle_keeps_the_current_camera_view() {
+    let mut w = Window::prompted("ball");
+    w.frame(vec![]);
+    assert_eq!(w.sent(), ["Monitor(StartCameraStream { camera_id: 1 })"]);
+
+    w.click("Ball Placement: OFF");
+    assert!(w.state.wizard.ball_placement);
+    assert_eq!(w.state.wizard.camera, CAMERA_GS, "still Impact Vision");
+    assert!(w.sent().is_empty(), "no camera switch");
+
+    w.click("SHOT VISION");
+    assert_eq!(w.state.wizard.camera, CAMERA_RS);
+    assert!(w.state.wizard.ball_placement, "survives a tab change");
+    assert_eq!(w.sent(), ["Monitor(StartCameraStream { camera_id: 0 })"]);
+
+    w.click("Ball Placement: ON");
+    assert!(!w.state.wizard.ball_placement);
+    assert_eq!(w.state.wizard.camera, CAMERA_RS, "still Shot Vision");
+    assert!(w.sent().is_empty());
+}
+
+#[test]
+fn shot_replays_tab_only_shows_where_videos_are_stored() {
+    let mut w = Window::prompted("replays");
+    assert_eq!(w.click("Shot Replays"), WindowOutcome::Open);
+    assert_eq!(w.state.tab, VideoTab::Replay);
+    let (_, output) = w.frame(vec![]);
+    let shown = texts(&output);
+    let dir = w.ctx.shots_dir().display().to_string();
+    assert!(shown.iter().any(|t| t == "No shot replays yet."));
+    assert!(shown.iter().any(|t| t == &dir), "{dir} not shown");
+    for t in &shown {
+        assert!(
+            !t.contains("9012") && !t.contains("ZMQFileTransfer") && !t.contains("64646"),
+            "technical text shown: {t}"
+        );
+    }
+    assert!(!shown.iter().any(|t| t == "Start Session"));
+}
+
+#[test]
+fn unchecking_the_gate_releases_a_waiting_session() {
+    let mut w = Window::prompted("uncheck");
+    w.frame(vec![]);
+    w.sent();
+    assert_eq!(
+        w.click("Require alignment before session"),
+        WindowOutcome::SessionStarted
+    );
+    assert!(!w.ctx.get_settings().video.alignment_gate_enabled);
+    assert!(
+        !w.ctx.awaiting_alignment(),
+        "claimed before SettingsUpdated runs"
+    );
+    close(&w.ctx, &mut w.state, true);
+    assert_eq!(
+        w.sent(),
+        [
+            "SettingsUpdated",
+            "Monitor(StopAllCameraStreams)",
+            "MonitorDelayed(Arm(User))"
+        ]
+    );
+
+    // With nothing waiting it is a plain setting.
+    for _ in 0..2 {
+        assert_eq!(
+            w.click("Require alignment before session"),
+            WindowOutcome::Open
+        );
+    }
+}
+
+/// The Settings page uses the same switch, with the window open or closed.
+#[test]
+fn settings_checkbox_applies_the_gate_like_the_window_does() {
+    let mut w = Window::prompted("settings-gate");
+    let ui_state = w.ctx.snapshot();
+    assert!(!set_alignment_gate(&w.ctx, &mut w.state, &ui_state, true));
+    assert!(
+        w.ctx.awaiting_alignment(),
+        "turning it on changes nothing here"
+    );
+    w.sent();
+
+    close(&w.ctx, &mut w.state, false);
+    w.sent();
+    let ui_state = w.ctx.snapshot();
+    assert!(set_alignment_gate(&w.ctx, &mut w.state, &ui_state, false));
+    assert!(!w.ctx.awaiting_alignment());
+    close(&w.ctx, &mut w.state, true);
+    assert_eq!(
+        w.sent(),
+        [
+            "SettingsUpdated",
+            "Monitor(StopAllCameraStreams)",
+            "MonitorDelayed(Arm(User))"
+        ]
+    );
+
+    let ui_state = w.ctx.snapshot();
+    assert!(!set_alignment_gate(&w.ctx, &mut w.state, &ui_state, false));
+    assert_eq!(w.sent(), ["SettingsUpdated"], "nothing is waiting any more");
+}
+
+#[test]
+fn tilt_resume_stays_off_impact_vision_and_holds_its_camera() {
+    let mut w = Window::prompted("tilt");
+    let mut ui_state = w.ctx.snapshot();
+    let stale = TiltFreshness::Stale;
+    assert!(
+        !w.state.wants_tilt_resume(&ui_state, stale),
+        "Impact Vision"
+    );
+    w.state.wizard.camera = CAMERA_RS;
+    assert!(w.state.wants_tilt_resume(&ui_state, stale));
+    assert!(!w.state.wants_tilt_resume(&ui_state, TiltFreshness::Live));
+    w.state.wizard.camera = CAMERA_GS;
+
+    ui_state.mlm2pro_mut().camera_streams[CAMERA_GS as usize] = Some(
+        crate::launch_monitor::mlm2pro::alignment::CameraStreamInfo {
+            camera_id: CAMERA_GS,
+            fps: 5,
+            width: 640,
+            height: 480,
+            url: String::new(),
+        },
+    );
+    w.state.wizard_camera_requested = Some(CAMERA_GS);
+    let mut actions = Vec::new();
+    w.state.push_tilt_resume(&ui_state, &mut actions);
+    assert!(matches!(
+        actions[..],
+        [
+            MonitorCommand::StopCameraStream {
+                camera_id: CAMERA_GS
+            },
+            MonitorCommand::Arm(ArmIntent::AlignmentPreview)
+        ]
+    ));
+    assert_eq!(w.state.wizard_camera_requested, None);
+
+    // Impact Vision comes back once the level readout is live again.
+    ui_state.mlm2pro_mut().camera_streams[CAMERA_GS as usize] = None;
+    assert!(!w.state.wants_camera_start(&ui_state, stale), "held");
+    assert!(w.state.wants_camera_start(&ui_state, TiltFreshness::Live));
+
+    w.state.wizard.camera = CAMERA_RS;
+    w.state.last_auto_arm = Some(Instant::now());
+    assert!(!w.state.wants_tilt_resume(&ui_state, stale), "cooldown");
+}

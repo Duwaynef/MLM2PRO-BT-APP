@@ -6,3 +6,7 @@ riderModule.iml
 .idea/
 .vs/
 mlm2bt/
+/target/
+appLog.log
+Settings.json
+vendor/

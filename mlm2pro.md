@@ -578,14 +578,11 @@ From there we know the tokens expiry time in UNIX time, and the token required t
 It is possible to bypass this authorization token on the device. but this connector is not designed to do that.
 
 I personally like what rapsodo is doing with the MLM2PRO and I believe we should support them in their efforts
-by maintaining a subscription to their service, and going this route ensures the user has a subscription to use this connector.
+by using the official authorization route instead of bypassing it, which is what this connector does.
 
-How to get the API secret.
+About the API secret.
 
-There are many methods some easier than others. but it is not hard to obtain. you can decompile any of the applications that support
-direct bluetooth connection to the device and look for it there.
-
-Easiest method is to download Fiddler Classic free open it and enable HTTPS packet inspection, download Awesome golf simulator for pc and connect your device.
+The secret is issued by Rapsodo for authorised connectors. This project does not document how to obtain it from other software.
 
 ## Support my work
 If you like my work and want to support me, you can donate to me via ko-fi. I would be very grateful for your support.

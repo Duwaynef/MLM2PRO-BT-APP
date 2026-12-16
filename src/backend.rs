@@ -1,0 +1,1121 @@
+//! Async backend command coordinator (`backend::run`).
+//!
+//! Owns the lifecycle of the OpenConnect simulator bridge, the active launch
+//! monitor, and the Putting manager, processing `BackendCommand` messages from
+//! GUI and `--headless` drivers. The launch monitor is only ever used through
+//! [`LaunchMonitor`], so nothing here depends on which product it is.
+//!
+//! [`LaunchMonitor`]: crate::launch_monitor::LaunchMonitor
+
+use crate::launch_monitor::{
+    LaunchMonitorKind, MonitorCommand, MonitorEvent, MonitorFuture, MonitorHandle, MonitorRegistry,
+    MonitorServices,
+};
+use crate::open_connect::{OpenConnectApiMessage, OpenConnectManager, SIMULATOR_START_PATIENCE};
+use crate::putting::PuttingManager;
+use crate::putting_tracker::PuttClip;
+use crate::state::{BackendCommand, SharedContext};
+use crate::updates::check_for_updates;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::task::Poll;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, Duration};
+
+/// Controls startup side effects for GUI vs headless CLI invocations.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BackendOptions {
+    pub headless: bool,
+    pub disconnect_only: bool,
+}
+
+/// Which background features [`run`] brings up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartupPlan {
+    /// Shot store, launch monitor background tasks, GSPro connect, OpenConnect relay,
+    /// and (when enabled in settings) GSPro launch and putting.
+    services: bool,
+    /// GitHub release check. Its only output is a GUI button and snackbar.
+    update_check: bool,
+}
+
+impl StartupPlan {
+    fn new(opts: BackendOptions) -> Self {
+        Self {
+            services: !opts.disconnect_only,
+            update_check: !opts.headless && !opts.disconnect_only,
+        }
+    }
+}
+
+/// Budget for each side step of shutdown: stopping putting, joining an
+/// in-flight disconnect, and a driver dropping links it does not currently use.
+/// Matches the 5 s BLE disconnect timeout. None of these owns a live device
+/// session, so a wedged one must not stall exit.
+pub(crate) const SHUTDOWN_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Budget for the launch monitor's live session. An ordered device teardown may
+/// take 25 s (MLM2PRO RDC), and cutting that short can leave the device stuck
+/// in-session (`03-lan-curvezmq-and-auth.md` §3 item 6); the rest covers
+/// dropping the underlying (GATT) link.
+pub(crate) const SHUTDOWN_ACTIVE_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Upper bound on handling [`BackendCommand::Shutdown`]: putting, then the
+/// in-flight join, then the launch monitor. Callers joining the backend
+/// task must wait at least this long.
+pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(
+    2 * SHUTDOWN_DISCONNECT_TIMEOUT.as_secs() + SHUTDOWN_ACTIVE_DISCONNECT_TIMEOUT.as_secs(),
+);
+
+/// How long [`BackendCommand::MonitorDelayed`] holds back the device I/O.
+const MONITOR_COMMAND_DELAY: Duration = Duration::from_secs(1);
+
+/// Run one shutdown disconnect under `budget`, logging a scannable
+/// completion/timeout marker for either outcome.
+pub(crate) async fn disconnect_bounded<F: std::future::Future<Output = ()>>(
+    name: &str,
+    logger: &crate::logger::AppLogger,
+    budget: Duration,
+    fut: F,
+) {
+    match tokio::time::timeout(budget, fut).await {
+        Ok(()) => logger.info(format!("Shutdown: {name} manager disconnect completed")),
+        Err(_) => logger.error(format!(
+            "Shutdown: {name} manager disconnect exceeded {budget:?} (wedged) - proceeding without it"
+        )),
+    }
+}
+
+/// Start launch monitor I/O without waiting for it. The first poll happens here
+/// rather than on the spawned task, so commands that merely queue something for
+/// the device take effect in the order they were sent. Returns the task running
+/// the rest, if there is any.
+async fn start_io(mut io: MonitorFuture) -> Option<JoinHandle<()>> {
+    let first = std::future::poll_fn(|cx| Poll::Ready(io.as_mut().poll(cx))).await;
+    first.is_pending().then(|| tokio::spawn(io))
+}
+
+fn execute(
+    ctx: &SharedContext,
+    monitor: &MonitorHandle,
+    command: MonitorCommand,
+) -> Option<MonitorFuture> {
+    match monitor.execute(command) {
+        Ok(io) => Some(io),
+        Err(e) => {
+            ctx.logger.warn(format!("Backend: command ignored - {e}"));
+            None
+        }
+    }
+}
+
+/// Create the driver for `kind` and make it the active one. `None` if this
+/// version has no such driver.
+fn create_monitor(
+    ctx: &SharedContext,
+    registry: &MonitorRegistry,
+    kind: LaunchMonitorKind,
+) -> Option<(MonitorHandle, UnboundedReceiver<MonitorEvent>)> {
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let services = MonitorServices {
+        ctx: ctx.clone(),
+        event_tx,
+    };
+    let (Some(descriptor), Some(monitor)) =
+        (registry.descriptor(kind), registry.create(kind, services))
+    else {
+        ctx.logger
+            .error(format!("No driver for launch monitor {kind:?}"));
+        return None;
+    };
+    ctx.logger.debug(format!(
+        "Launch monitor: {} by {} ({:?})",
+        descriptor.short_name,
+        descriptor.vendor,
+        monitor.kind()
+    ));
+    ctx.set_active_monitor(&monitor);
+    Some((monitor, event_rx))
+}
+
+/// Final teardown of `monitor`, after any disconnect that is already running.
+async fn shut_down_monitor(
+    ctx: &SharedContext,
+    monitor: &MonitorHandle,
+    inflight_disconnect: &mut Option<JoinHandle<()>>,
+) {
+    // Decoders first: an active viewer can keep the device's session open.
+    let _ = crate::video::kill_all_live_pumps();
+    if let Some(video) = monitor.live_video() {
+        video.stop_all_streams();
+    }
+    if let Some(prev) = inflight_disconnect.take() {
+        let _ = tokio::time::timeout(SHUTDOWN_DISCONNECT_TIMEOUT, prev).await;
+    }
+    disconnect_bounded(
+        "launch monitor",
+        &ctx.logger,
+        SHUTDOWN_ACTIVE_DISCONNECT_TIMEOUT,
+        monitor.shutdown(),
+    )
+    .await;
+}
+
+async fn handle_monitor_event(
+    ctx: &SharedContext,
+    open_connect: &mut OpenConnectManager,
+    event: MonitorEvent,
+) {
+    match event {
+        MonitorEvent::Shot(msg) => open_connect.send_shot_data(*msg).await,
+        MonitorEvent::ShotClipReady(clip) => {
+            let ctx = ctx.clone();
+            tokio::task::spawn_blocking(move || {
+                ctx.attach_latest_shot_video(clip.fps, &clip.path);
+            });
+        }
+        MonitorEvent::StatusChanged(status) => {
+            ctx.set_lm_status(status.text);
+            ctx.update_ui(|ui| {
+                ui.lm_battery = status.battery;
+                ui.lm_rssi = status.rssi;
+            });
+        }
+        MonitorEvent::AlignmentRequired if ctx.is_headless() => ctx
+            .logger
+            .warn("Launch monitor: alignment request ignored - no window to align in"),
+        MonitorEvent::AlignmentRequired => ctx.hold_for_alignment(),
+        MonitorEvent::Error(e) => ctx.logger.error(format!("Launch monitor: {e}")),
+        MonitorEvent::Extension(event) => ctx
+            .logger
+            .debug(format!("Launch monitor: unhandled {event:?}")),
+    }
+}
+
+pub async fn run(
+    ctx: SharedContext,
+    cmd_rx: UnboundedReceiver<BackendCommand>,
+    opts: BackendOptions,
+) {
+    run_with_registry(ctx, cmd_rx, opts, &MonitorRegistry::with_defaults()).await;
+}
+
+async fn run_with_registry(
+    ctx: SharedContext,
+    mut cmd_rx: UnboundedReceiver<BackendCommand>,
+    opts: BackendOptions,
+    registry: &MonitorRegistry,
+) {
+    let mut open_connect = OpenConnectManager::new(ctx.clone());
+    let putting = PuttingManager::new(ctx.clone());
+
+    let settings = ctx.get_settings();
+    let mut last_retention = (
+        settings.video.keep_all_shots,
+        settings.video.max_shots_to_keep,
+    );
+
+    ctx.logger.info("Application Started");
+
+    let kind = settings.monitors.active_monitor;
+    let Some((mut monitor, mut event_rx)) = create_monitor(&ctx, registry, kind) else {
+        return;
+    };
+
+    let plan = StartupPlan::new(opts);
+    if plan.services {
+        // Load persisted shot data off the async worker pool so startup never stalls.
+        let ctx_shots = ctx.clone();
+        let _ = tokio::task::spawn_blocking(move || ctx_shots.load_shot_store()).await;
+
+        if settings.putting.putting_enabled && settings.putting.auto_start_putting {
+            let p = putting.clone();
+            tokio::spawn(async move {
+                p.enable().await;
+            });
+        }
+
+        if settings.open_connect.auto_start_gs_pro {
+            let ctx_gs = ctx.clone();
+            tokio::task::spawn_blocking(move || {
+                ctx_gs.send(if start_simulator_process(&ctx_gs) {
+                    BackendCommand::ConnectLaunchedGsPro
+                } else {
+                    BackendCommand::ConnectGsPro
+                });
+            });
+        } else {
+            ctx.send(BackendCommand::ConnectGsPro);
+        }
+
+        open_connect.sync_relay();
+        monitor.start_background_tasks();
+    }
+
+    if plan.update_check {
+        let ctx_up = ctx.clone();
+        tokio::spawn(async move {
+            let current = env!("CARGO_PKG_VERSION");
+            ctx_up.logger.info(format!("Current version: {current}"));
+            if let Some(release) =
+                check_for_updates("DuwayneF", "MLM2PRO-BT-APP", current, &ctx_up.logger).await
+            {
+                if let Some(url) = release.html_url {
+                    ctx_up.set_update_url(url);
+                    ctx_up
+                        .show_snackbar("Application update available, click button on menu bar", 5);
+                }
+            } else {
+                ctx_up.logger.debug("No updates found.");
+            }
+        });
+    }
+
+    let mut inflight_disconnect: Option<JoinHandle<()>> = None;
+
+    loop {
+        let cmd = tokio::select! {
+            // Shots first: one measured before `Shutdown` still goes out.
+            biased;
+            Some(event) = event_rx.recv() => {
+                handle_monitor_event(&ctx, &mut open_connect, event).await;
+                continue;
+            }
+            cmd = cmd_rx.recv() => cmd,
+        };
+        let Some(cmd) = cmd else { break };
+        match cmd {
+            BackendCommand::ConnectGsPro => {
+                if !open_connect.is_connected() {
+                    open_connect.connect();
+                }
+            }
+            BackendCommand::ConnectLaunchedGsPro => {
+                open_connect.connect_when_ready(SIMULATOR_START_PATIENCE);
+            }
+            BackendCommand::DisconnectGsPro => {
+                open_connect.disconnect();
+            }
+            BackendCommand::SendShot(msg) => {
+                open_connect.send_shot_data(msg).await;
+            }
+            BackendCommand::SendRawOpenConnectJson(json) => {
+                open_connect.relay_outgoing_message(json);
+            }
+            BackendCommand::SendTestShot => {
+                let pretend = ctx.get_settings().open_connect.pretend_square_golf;
+                let shot_num = ctx.next_shot_number();
+                let msg = OpenConnectApiMessage::random_test_shot(shot_num, pretend);
+                open_connect.send_shot_data(msg).await;
+            }
+            BackendCommand::StartGsPro => {
+                let ctx_gs = ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    if start_simulator_process(&ctx_gs) {
+                        ctx_gs.send(BackendCommand::ConnectLaunchedGsPro);
+                    }
+                });
+            }
+            BackendCommand::Monitor(MonitorCommand::Disconnect) => {
+                // Kill every local ffmpeg RTSP decoder BEFORE device-side
+                // teardown starts: an active viewer can keep the device's
+                // session open.
+                let killed = crate::video::kill_all_live_pumps();
+                if killed > 0 {
+                    ctx.logger
+                        .info(format!("Disconnect: killed {killed} live RTSP decoder(s)"));
+                }
+                if let Some(prev) = inflight_disconnect.take() {
+                    let _ = prev.await;
+                }
+                inflight_disconnect = start_io(monitor.disconnect()).await;
+            }
+            BackendCommand::Monitor(command) => {
+                if let Some(io) = execute(&ctx, &monitor, command) {
+                    start_io(io).await;
+                }
+            }
+            BackendCommand::MonitorDelayed(command) => {
+                if let Some(io) = execute(&ctx, &monitor, command) {
+                    let target = Arc::downgrade(&monitor);
+                    tokio::spawn(async move {
+                        sleep(MONITOR_COMMAND_DELAY).await;
+                        // Not if another monitor has taken over meanwhile.
+                        if target.strong_count() > 0 {
+                            io.await;
+                        }
+                    });
+                }
+            }
+            BackendCommand::PuttingEnable => {
+                let p = putting.clone();
+                tokio::spawn(async move {
+                    p.enable().await;
+                });
+            }
+            BackendCommand::PuttingDisable => {
+                let p = putting.clone();
+                tokio::spawn(async move {
+                    p.disable().await;
+                });
+            }
+            BackendCommand::StartPutting => {
+                let p = putting.clone();
+                tokio::spawn(async move {
+                    p.start_putting().await;
+                });
+            }
+            BackendCommand::StopPutting => {
+                let p = putting.clone();
+                tokio::spawn(async move {
+                    p.stop_putting(false).await;
+                });
+            }
+            BackendCommand::PuttingToggleAutoClose => {
+                let p = putting.clone();
+                tokio::spawn(async move {
+                    p.toggle_auto_close().await;
+                });
+            }
+            BackendCommand::SubmitNativePutt {
+                ball_speed,
+                hla,
+                bypass_club_check,
+            } => {
+                putting.submit_native_putt(
+                    crate::putting::PuttingBallData {
+                        ball_speed,
+                        total_spin: 0.0,
+                        launch_direction: hla,
+                    },
+                    bypass_club_check,
+                );
+            }
+            BackendCommand::AttachPuttReplay(clip) => {
+                let ctx_clip = ctx.clone();
+                tokio::task::spawn_blocking(move || attach_putt_replay(&ctx_clip, &clip));
+            }
+            BackendCommand::RefreshSessions => {
+                let ctx = ctx.clone();
+                tokio::task::spawn_blocking(move || ctx.refresh_sessions());
+            }
+            BackendCommand::ShowSession(id) => {
+                let ctx = ctx.clone();
+                tokio::task::spawn_blocking(move || ctx.show_session(id));
+            }
+            BackendCommand::ClearShots { delete_files } => {
+                let ctx = ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    ctx.clear_shots(delete_files);
+                    ctx.refresh_sessions();
+                });
+            }
+            BackendCommand::DeleteSession { id, shots } => {
+                let ctx = ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    ctx.delete_session(&id, shots);
+                    ctx.refresh_sessions();
+                });
+            }
+            BackendCommand::SettingsUpdated => {
+                open_connect.on_settings_updated();
+                let p = putting.clone();
+                tokio::spawn(async move {
+                    p.apply_settings().await;
+                });
+                let updated = ctx.get_settings();
+                let next_retention = (
+                    updated.video.keep_all_shots,
+                    updated.video.max_shots_to_keep,
+                );
+                if next_retention != last_retention {
+                    last_retention = next_retention;
+                    let ctx_prune = ctx.clone();
+                    tokio::task::spawn_blocking(move || ctx_prune.prune_shot_store());
+                }
+
+                let kind = updated.monitors.active_monitor;
+                if kind == monitor.kind() {
+                    monitor.settings_changed().await;
+                    ctx.set_monitor_capabilities(*monitor.capabilities());
+                    continue;
+                }
+                let Some(descriptor) = registry.descriptor(kind) else {
+                    ctx.logger
+                        .error(format!("No driver for launch monitor {kind:?}"));
+                    continue;
+                };
+                ctx.logger
+                    .info(format!("Switching to {}", descriptor.display_name));
+                ctx.set_lm_status(format!("SWITCHING TO {}", descriptor.short_name));
+                shut_down_monitor(&ctx, &monitor, &mut inflight_disconnect).await;
+                // What it measured still counts, what it says about itself does not.
+                while let Ok(event) = event_rx.try_recv() {
+                    if matches!(
+                        event,
+                        MonitorEvent::Shot(_) | MonitorEvent::ShotClipReady(_)
+                    ) {
+                        handle_monitor_event(&ctx, &mut open_connect, event).await;
+                    }
+                }
+                ctx.reset_monitor_state(descriptor);
+                let Some(next) = create_monitor(&ctx, registry, kind) else {
+                    continue;
+                };
+                (monitor, event_rx) = next;
+                if monitor.capabilities().player_sync {
+                    monitor.sync_player(&ctx.current_club(), &ctx.current_handed());
+                }
+                if plan.services {
+                    monitor.start_background_tasks();
+                }
+                open_connect.rearm_monitor();
+            }
+            BackendCommand::Shutdown => {
+                let _ = crate::video::kill_all_live_pumps();
+                let _ = tokio::time::timeout(SHUTDOWN_DISCONNECT_TIMEOUT, putting.shutdown()).await;
+                open_connect.stop_relay();
+                open_connect.disconnect();
+                shut_down_monitor(&ctx, &monitor, &mut inflight_disconnect).await;
+                break;
+            }
+        }
+    }
+}
+
+/// Stores the clip with its putt and deletes the temporary file in any case.
+fn attach_putt_replay(ctx: &SharedContext, clip: &PuttClip) {
+    match ctx.attach_putt_video(clip) {
+        Ok(Some(name)) => ctx.logger.info(format!("Putt replay saved as {name}")),
+        Ok(None) => ctx
+            .logger
+            .info("Putt replay discarded: the putt was not recorded"),
+        Err(e) => ctx.logger.error(format!("Putt replay not saved: {e}")),
+    }
+    if let Err(e) = std::fs::remove_file(&clip.path) {
+        ctx.logger.warn(format!(
+            "Cannot delete temporary putt replay {}: {e}",
+            clip.path.display()
+        ));
+    }
+}
+
+/// Returns whether it was started.
+fn start_simulator_process(ctx: &SharedContext) -> bool {
+    let exe_path = ctx.get_settings().open_connect.gs_pro_exe;
+    if exe_path.trim().is_empty() {
+        ctx.logger.warn("The GSPro application path is empty.");
+        return false;
+    }
+
+    let path = Path::new(&exe_path);
+    if !path.exists() {
+        ctx.logger.warn("The GSPro application does not exist.");
+        return false;
+    }
+
+    let mut cmd = Command::new(path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            cmd.current_dir(parent);
+        }
+    }
+
+    match cmd.spawn() {
+        Ok(_) => {
+            ctx.logger.info("GSPro Started");
+            true
+        }
+        Err(e) => {
+            ctx.logger
+                .error(format!("Error starting the GSPro process: {e}"));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProContext};
+    use crate::launch_monitor::{
+        ArmIntent, LaunchMonitor, MonitorCapabilities, MonitorDescriptor, MonitorError,
+        MonitorExtension, MonitorStatus,
+    };
+    use std::time::Instant;
+    use tokio::io::AsyncReadExt;
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mlm2pro-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_app_log(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("appLog.log")).unwrap_or_default()
+    }
+
+    /// DEF-08: `Shutdown` must invoke disconnect teardown for BOTH managers
+    /// even when the active mode designates only one of them — neither manager
+    /// is skipped (baseline `9c11437:src/backend.rs` parity). Verified via the
+    /// scannable shutdown markers + the Bluetooth manager's own teardown log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_disconnects_both_managers() {
+        let dir = temp_test_dir("def08-both");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::ThirdPartyBle;
+        });
+
+        let run = tokio::spawn(run(
+            ctx.clone(),
+            rx,
+            BackendOptions {
+                headless: true,
+                disconnect_only: true,
+            },
+        ));
+        // Let the run loop initialize, then shut it down.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ctx.send(BackendCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("run() must exit on Shutdown")
+            .unwrap();
+
+        let log = read_app_log(&dir);
+        // Active manager (Bluetooth) ran its own full teardown...
+        assert!(
+            log.contains("Disconnected and cleaned up resources."),
+            "active Bluetooth manager teardown marker missing from appLog"
+        );
+        // ...and the inactive manager (NativeWifi) was disconnected too.
+        assert!(
+            log.contains("Shutdown: NativeWifi manager disconnect completed"),
+            "inactive NativeWifi manager must not be skipped on shutdown; appLog tail: {}",
+            log.lines().rev().take(6).collect::<Vec<_>>().join(" | ")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DEF-08: a wedged manager disconnect must not stall exit: its budget
+    /// expires, the timeout is logged, and shutdown moves on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_disconnect_bounded_gives_up_on_wedged_manager() {
+        let dir = temp_test_dir("def08-wedged");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+
+        const BUDGET: Duration = Duration::from_millis(200);
+        let start = Instant::now();
+        disconnect_bounded(
+            "WedgedManager",
+            &ctx.logger,
+            BUDGET,
+            std::future::pending::<()>(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed >= BUDGET,
+            "bounded disconnect must honor the full budget before giving up (took {elapsed:?})"
+        );
+        assert!(
+            elapsed < BUDGET + Duration::from_secs(2),
+            "bounded disconnect must give up promptly at the budget (took {elapsed:?})"
+        );
+        let log = read_app_log(&dir);
+        assert!(log.contains("Shutdown: WedgedManager manager disconnect exceeded"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Turning the gate off in Settings while a session waits for alignment
+    /// releases it; so does an explicit ARM.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alignment_hold_is_released_by_settings_or_arm() {
+        let dir = temp_test_dir("align-release");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+            s.video.alignment_gate_enabled = true;
+        });
+        let backend = tokio::spawn(run(
+            ctx.clone(),
+            rx,
+            BackendOptions {
+                headless: true,
+                disconnect_only: true,
+            },
+        ));
+        let released = || async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ctx.awaiting_alignment() && Instant::now() < deadline {
+                sleep(Duration::from_millis(10)).await;
+            }
+            !ctx.awaiting_alignment()
+        };
+
+        ctx.begin_alignment_hold();
+        ctx.update_settings(|s| s.video.auto_download_shot_videos = false);
+        sleep(Duration::from_millis(200)).await;
+        assert!(ctx.awaiting_alignment(), "unrelated settings keep the hold");
+        ctx.send(MonitorCommand::Arm(ArmIntent::Simulator));
+        ctx.send(MonitorCommand::Arm(ArmIntent::AlignmentPreview));
+        sleep(Duration::from_millis(200)).await;
+        assert!(ctx.awaiting_alignment(), "automatic ARMs keep the hold");
+        ctx.send(MonitorCommand::Arm(ArmIntent::User));
+        assert!(released().await);
+
+        ctx.begin_alignment_hold();
+        ctx.update_settings(|s| s.video.alignment_gate_enabled = false);
+        assert!(released().await);
+
+        ctx.send(BackendCommand::Shutdown);
+        backend.await.unwrap();
+        let log = read_app_log(&dir);
+        assert_eq!(
+            log.matches("gate turned off while waiting").count(),
+            1,
+            "{log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A driver that only logs, standing in for a product this file knows
+    /// nothing about.
+    struct FakeMonitor(MonitorServices);
+
+    static FAKE_CAPS: MonitorCapabilities = MonitorCapabilities {
+        live_video: true,
+        ..MonitorCapabilities::NONE
+    };
+
+    static FAKE_PROFILES: [&MonitorCapabilities; 1] = [&FAKE_CAPS];
+
+    impl FakeMonitor {
+        fn note(&self, what: &str) -> MonitorFuture {
+            self.0.ctx.logger.info(format!("fake: {what} requested"));
+            let (logger, what) = (self.0.ctx.logger.clone(), what.to_string());
+            Box::pin(async move { logger.info(format!("fake: {what} sent")) })
+        }
+    }
+
+    impl LaunchMonitor for FakeMonitor {
+        fn kind(&self) -> LaunchMonitorKind {
+            LaunchMonitorKind::default()
+        }
+        fn capabilities(&self) -> &'static MonitorCapabilities {
+            &FAKE_CAPS
+        }
+        fn status(&self) -> MonitorStatus {
+            MonitorStatus {
+                text: "FAKE".into(),
+                ..MonitorStatus::default()
+            }
+        }
+        fn start_background_tasks(&self) {}
+        fn connect(&self) -> MonitorFuture {
+            let shot = OpenConnectApiMessage::random_test_shot(77, false);
+            let _ = self.0.event_tx.send(MonitorEvent::Shot(Box::new(shot)));
+            self.note("connect")
+        }
+        fn disconnect(&self) -> MonitorFuture {
+            self.note("disconnect")
+        }
+        fn arm(&self, intent: ArmIntent) -> MonitorFuture {
+            self.note(&format!("arm {intent:?}"))
+        }
+        fn disarm(&self) -> MonitorFuture {
+            self.note("disarm")
+        }
+        fn resubscribe(&self) -> MonitorFuture {
+            self.note("resubscribe")
+        }
+        fn extension_command(
+            &self,
+            command: MonitorExtension,
+        ) -> Result<MonitorFuture, MonitorError> {
+            match command.downcast_ref::<u8>() {
+                Some(n) => Ok(self.note(&format!("extension {n}"))),
+                None => Err(MonitorError::Unsupported("that")),
+            }
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The backend drives whatever the registry creates, in command order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn any_registered_monitor_is_driven_through_the_trait() {
+        let dir = temp_test_dir("fake-monitor");
+        let gspro = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| {
+            s.open_connect.gs_pro_ip = "127.0.0.1".to_string();
+            s.open_connect.gs_pro_port = gspro.local_addr().unwrap().port();
+        });
+        let mut registry = MonitorRegistry::default();
+        registry.register(MonitorDescriptor {
+            kind: LaunchMonitorKind::default(),
+            vendor: "Fake",
+            display_name: "Fake",
+            short_name: "Fake",
+            profiles: &FAKE_PROFILES,
+            capabilities: |_| &FAKE_CAPS,
+            create: |services| Arc::new(FakeMonitor(services)),
+            ui_panel: || unreachable!("the backend has no UI"),
+        });
+        let backend_ctx = ctx.clone();
+        let backend = tokio::spawn(async move {
+            let opts = BackendOptions {
+                headless: true,
+                disconnect_only: true,
+            };
+            run_with_registry(backend_ctx, rx, opts, &registry).await;
+        });
+
+        ctx.send(BackendCommand::ConnectGsPro);
+        let (mut sim, _) = tokio::time::timeout(Duration::from_secs(10), gspro.accept())
+            .await
+            .expect("connects to the simulator")
+            .unwrap();
+        while ctx.snapshot().gspro_status != "CONNECTED" {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ctx.snapshot().monitor_capabilities, FAKE_CAPS);
+        assert_eq!(ctx.monitor_status().unwrap().text, "FAKE");
+
+        ctx.send(BackendCommand::MonitorDelayed(MonitorCommand::Disarm));
+        ctx.send(MonitorCommand::Connect);
+        ctx.send(MonitorCommand::Arm(ArmIntent::User));
+        ctx.send(MonitorCommand::Arm(ArmIntent::Simulator)); // not in FAKE_CAPS
+        ctx.send(MonitorCommand::Extension(MonitorExtension::new(7u8)));
+        ctx.send(MonitorCommand::Extension(MonitorExtension::new("other")));
+        ctx.send(MonitorCommand::Disconnect);
+
+        let mut received = String::new();
+        while !received.contains("\"ShotNumber\":77") {
+            let mut buf = [0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(5), sim.read(&mut buf))
+                .await
+                .expect("the shot reaches the simulator")
+                .unwrap();
+            assert_ne!(n, 0, "{received}");
+            received.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        sleep(MONITOR_COMMAND_DELAY + Duration::from_millis(500)).await;
+        ctx.send(BackendCommand::Shutdown);
+        backend.await.unwrap();
+        assert!(ctx.monitor_status().is_none(), "the driver was dropped");
+
+        let log = read_app_log(&dir);
+        let steps: Vec<&str> = log
+            .lines()
+            .filter_map(|l| l.split_once("fake: ").map(|(_, step)| step.trim()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                "disarm requested",
+                "connect requested",
+                "connect sent",
+                "arm User requested",
+                "arm User sent",
+                "extension 7 requested",
+                "extension 7 sent",
+                "disconnect requested",
+                "disconnect sent",
+                "disarm sent",
+                "disconnect requested",
+                "disconnect sent",
+            ]
+        );
+        assert_eq!(log.matches("command ignored").count(), 2, "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving another monitor in the settings hands over to its driver: the old
+    /// one is torn down first, leaves nothing behind, and the new one gets the
+    /// ARM the simulator had already asked for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_monitor_takes_over_without_a_restart() {
+        use crate::launch_monitor::mock_monitor;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = temp_test_dir("switch");
+        let gspro = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| {
+            s.launch_monitor.auto_start_launch_monitor = false;
+            s.open_connect.gs_pro_ip = "127.0.0.1".to_string();
+            s.open_connect.gs_pro_port = gspro.local_addr().unwrap().port();
+        });
+        let mut registry = MonitorRegistry::default();
+        registry.register(mock_monitor::DESCRIPTOR);
+        registry.register(MonitorDescriptor {
+            kind: LaunchMonitorKind::Mlm2Pro,
+            vendor: "Fake",
+            display_name: "Fake",
+            short_name: "Fake",
+            profiles: &FAKE_PROFILES,
+            capabilities: |_| &FAKE_CAPS,
+            create: |services| Arc::new(FakeMonitor(services)),
+            ui_panel: || unreachable!("the backend has no UI"),
+        });
+        let backend_ctx = ctx.clone();
+        let backend = tokio::spawn(async move {
+            let opts = BackendOptions {
+                headless: true,
+                disconnect_only: true,
+            };
+            run_with_registry(backend_ctx, rx, opts, &registry).await;
+        });
+        let until = |what: &'static str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        ctx.send(BackendCommand::ConnectGsPro);
+        let (mut sim, _) = gspro.accept().await.unwrap();
+        sim.write_all(br#"{"Code":201,"Message":"","Player":{"Handed":"RH","Club":"DR"}}"#)
+            .await
+            .unwrap();
+        // The fake one cannot be armed by the simulator, but was asked to.
+        until("asked to arm", &|| {
+            read_app_log(&dir).contains("command ignored")
+        });
+        ctx.hold_for_alignment();
+        ctx.set_lm_battery(50);
+        ctx.set_lm_rssi(-40);
+        // Must not reach the device after the switch.
+        ctx.send(BackendCommand::MonitorDelayed(MonitorCommand::Disarm));
+
+        ctx.update_settings(|s| s.monitors.active_monitor = LaunchMonitorKind::Mock);
+        until("the mock is armed", &|| {
+            ctx.monitor_status()
+                .is_some_and(|status| status.text == "MOCK" && status.armed)
+        });
+        let state = ctx.snapshot();
+        assert_eq!(state.active_monitor, LaunchMonitorKind::Mock);
+        assert_eq!(state.monitor_capabilities, mock_monitor::CAPS);
+        assert_eq!(state.lm_status, "NOT CONNECTED");
+        assert!(state.lm_battery.is_empty() && state.lm_rssi.is_empty());
+        assert!(!state.remote_arm_held);
+        assert_eq!(state.alignment_prompt_seq, 0, "no stale alignment prompt");
+        assert_eq!(state.gspro_status, "CONNECTED", "the simulator stays");
+        sleep(MONITOR_COMMAND_DELAY + Duration::from_millis(300)).await;
+        let log = read_app_log(&dir);
+        assert!(log.contains("fake: disconnect sent"), "{log}");
+        assert!(!log.contains("fake: disarm sent"), "{log}");
+
+        // And back, quitting at the same moment.
+        ctx.update_settings(|s| s.monitors.active_monitor = LaunchMonitorKind::Mlm2Pro);
+        ctx.send(BackendCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(10), backend)
+            .await
+            .expect("still exits")
+            .unwrap();
+        assert_eq!(ctx.snapshot().active_monitor, LaunchMonitorKind::Mlm2Pro);
+        let log = read_app_log(&dir);
+        assert_eq!(log.matches("fake: disconnect sent").count(), 2, "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `AlignmentRequired` does all a driver needs to get its alignment window
+    /// opened, not just hold back simulator ARMs.
+    #[tokio::test]
+    async fn alignment_required_holds_arms_and_prompts_the_gui() {
+        let dir = temp_test_dir("align-event");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let mut open_connect = OpenConnectManager::new(ctx.clone());
+        let status = MonitorStatus {
+            text: "ALIGN ME".into(),
+            ..MonitorStatus::default()
+        };
+
+        handle_monitor_event(&ctx, &mut open_connect, MonitorEvent::StatusChanged(status)).await;
+        handle_monitor_event(&ctx, &mut open_connect, MonitorEvent::AlignmentRequired).await;
+        let snap = ctx.snapshot();
+        assert!(snap.remote_arm_held);
+        assert_eq!(snap.alignment_prompt_seq, 1);
+        assert_eq!(snap.lm_status, "ALIGN ME", "the driver owns the status");
+        assert!(ctx.release_remote_arm());
+
+        let headless = ctx.clone().with_headless(true);
+        handle_monitor_event(
+            &headless,
+            &mut open_connect,
+            MonitorEvent::AlignmentRequired,
+        )
+        .await;
+        let snap = ctx.snapshot();
+        assert!(!snap.remote_arm_held, "nobody could end the hold");
+        assert_eq!(snap.alignment_prompt_seq, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_disconnect_only_skips_startup_services() {
+        let plan = |headless, disconnect_only| {
+            StartupPlan::new(BackendOptions {
+                headless,
+                disconnect_only,
+            })
+        };
+        let gui = plan(false, false);
+        assert!(gui.services && gui.update_check);
+        let headless = plan(true, false);
+        assert!(
+            headless.services,
+            "--headless must start the simulator bridge"
+        );
+        assert!(!headless.update_check, "no GUI to show an update in");
+        let disconnect_only = plan(true, true);
+        assert!(!disconnect_only.services && !disconnect_only.update_check);
+    }
+
+    /// Run the real backend headless against a loopback GSPro and report
+    /// whether it connected there, plus its log.
+    async fn run_headless_startup(disconnect_only: bool) -> (bool, String) {
+        let dir = temp_test_dir(if disconnect_only {
+            "m5-disc"
+        } else {
+            "m5-headless"
+        });
+        let gspro = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gspro_port = gspro.local_addr().unwrap().port();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| {
+            s.launch_monitor.auto_start_launch_monitor = false; // no BLE scan
+            s.open_connect.auto_start_gs_pro = false;
+            s.open_connect.gs_pro_ip = "127.0.0.1".to_string();
+            s.open_connect.gs_pro_port = gspro_port;
+            s.open_connect.enable_api_relay = true;
+            s.open_connect.api_relay_port = 0;
+            s.putting.putting_enabled = true;
+            s.putting.auto_start_putting = true;
+            s.putting.use_native_putting = true;
+        });
+        // Drop the `SettingsUpdated` just queued: it would start the relay itself.
+        while rx.try_recv().is_ok() {}
+        let backend = tokio::spawn(run(
+            ctx.clone(),
+            rx,
+            BackendOptions {
+                headless: true,
+                disconnect_only,
+            },
+        ));
+
+        let wait = Duration::from_millis(if disconnect_only { 500 } else { 10_000 });
+        let connected = tokio::time::timeout(wait, gspro.accept()).await.is_ok();
+        if connected {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline
+                && !(ctx.snapshot().putting_enabled
+                    && read_app_log(&dir).contains("OpenConnectServer: Starting server"))
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+        ctx.send(BackendCommand::Shutdown);
+        tokio::time::timeout(SHUTDOWN_BUDGET, backend)
+            .await
+            .expect("run() must exit on Shutdown")
+            .unwrap();
+        let log = read_app_log(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        (connected, log)
+    }
+
+    /// M5: `--headless` runs the same simulator bridge as the GUI.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn headless_starts_gspro_relay_and_putting() {
+        let (connected, log) = run_headless_startup(false).await;
+        assert!(connected, "headless must connect to GSPro");
+        assert!(log.contains("OpenConnectServer: Starting server"), "{log}");
+        assert!(
+            log.contains("Native Rust putting tracker is enabled."),
+            "{log}"
+        );
+    }
+
+    /// The simulator opens its port only some time after it was launched.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connects_to_a_launched_simulator_once_it_is_ready() {
+        for automatic in [true, false] {
+            let dir = temp_test_dir("launch-sim");
+            // Refuses connections until it listens.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = socket.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+            ctx.update_settings(|s| {
+                s.launch_monitor.auto_start_launch_monitor = false; // no BLE scan
+                s.putting.putting_enabled = false;
+                s.open_connect.auto_start_gs_pro = automatic;
+                s.open_connect.gs_pro_exe = "/bin/pwd".to_string();
+                s.open_connect.gs_pro_ip = addr.ip().to_string();
+                s.open_connect.gs_pro_port = addr.port();
+            });
+            let opts = BackendOptions {
+                headless: true,
+                disconnect_only: !automatic,
+            };
+            let backend = tokio::spawn(run(ctx.clone(), rx, opts));
+            if !automatic {
+                ctx.send(BackendCommand::StartGsPro);
+            }
+            let status = || ctx.snapshot().gspro_status;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !status().starts_with("LOOKING FOR SIMULATOR") {
+                assert!(Instant::now() < deadline, "{}", status());
+                sleep(Duration::from_millis(10)).await;
+            }
+            sleep(Duration::from_millis(2500)).await;
+            let sim = socket.listen(8).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), sim.accept())
+                .await
+                .expect("connects by itself")
+                .unwrap();
+            ctx.send(BackendCommand::Shutdown);
+            tokio::time::timeout(SHUTDOWN_BUDGET, backend)
+                .await
+                .expect("run() must exit on Shutdown")
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// M5: `--disconnect-only` must not touch anything but the launch monitor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_only_starts_nothing() {
+        let (connected, log) = run_headless_startup(true).await;
+        assert!(!connected, "--disconnect-only must not connect to GSPro");
+        assert!(!log.contains("OpenConnectServer: Starting server"), "{log}");
+        assert!(!log.contains("putting tracker is enabled"), "{log}");
+    }
+}
