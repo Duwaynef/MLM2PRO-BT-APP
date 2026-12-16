@@ -30,7 +30,7 @@ mod test_shot;
 mod tester_window;
 
 use crate::shot_store::StoredShot;
-use crate::state::{BackendCommand, SharedContext, UiState};
+use crate::state::{BackendCommand, SharedContext, UiState, UpdateInstallState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,8 @@ pub struct AppShell {
     /// that arrives meanwhile changes the list, which withdraws the question.
     confirm_clear_shots: Option<Arc<Vec<StoredShot>>>,
     shot_replay_state: Option<replay_window::ShotReplayWindowState>,
+    /// Last [`UiState::replay_prompt_seq`] this shell has acted on.
+    last_replay_prompt: u64,
     shot_columns: home::ShotColumns,
 }
 
@@ -117,6 +119,8 @@ impl AppShell {
                     replay_ctx.send(BackendCommand::AttachPuttReplay(clip));
                 })),
         );
+        // A clip attached before the shell existed must not pop a window late.
+        let last_replay_prompt = ctx.read_ui(|ui| ui.replay_prompt_seq);
 
         Self {
             ctx,
@@ -154,6 +158,7 @@ impl AppShell {
             sessions_window: None,
             confirm_clear_shots: None,
             shot_replay_state: None,
+            last_replay_prompt,
             shot_columns: home::ShotColumns::default(),
         }
     }
@@ -244,6 +249,39 @@ impl AppShell {
         // main window.
         theme::focus_window(egui_ctx, replay_window::replay_viewport_id());
     }
+
+    /// Act on [`UiState::replay_prompt_seq`]: the backend attached a fresh
+    /// shot video and "Open Shot Replay After Each Shot" is on. Open (or
+    /// focus) the window for that shot; an already open player picks up a
+    /// later-attached second angle (Impact) on its own and the angle bar
+    /// switches between Down-The-Line and Impact.
+    fn sync_shot_replay_prompt(&mut self, egui_ctx: &egui::Context, ui_state: &UiState) {
+        if ui_state.replay_prompt_seq == self.last_replay_prompt {
+            return;
+        }
+        self.last_replay_prompt = ui_state.replay_prompt_seq;
+        let Some(shot_id) = ui_state.replay_prompt_shot.clone() else {
+            return;
+        };
+        let open_for_same = self.show_shot_replay
+            && self
+                .shot_replay_state
+                .as_ref()
+                .is_some_and(|state| state.shot_id == shot_id);
+        if open_for_same {
+            theme::focus_window(egui_ctx, replay_window::replay_viewport_id());
+            return;
+        }
+        let Some(shot) = ui_state
+            .shot_store
+            .iter()
+            .find(|s| s.id == shot_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.open_shot_replay(&shot, egui_ctx);
+    }
 }
 
 /// Whether the built-in Putting window should be open for the selected club.
@@ -260,6 +298,9 @@ fn putting_follows_club(state: &UiState) -> Option<bool> {
 impl eframe::App for AppShell {
     fn update(&mut self, egui_ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let ui_state = self.ctx.snapshot();
+        if ui_state.should_exit {
+            egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.sync_theme(egui_ctx, &ui_state.settings.application_settings);
         settings::poll_exe_picker(self);
         settings_transfer::poll(self, egui_ctx);
@@ -273,6 +314,7 @@ impl eframe::App for AppShell {
         settings::sync_live_settings(&mut self.settings_draft, &ui_state.settings);
         self.sync_monitor(egui_ctx, ui_state.active_monitor);
         self.sync_putting_window(&ui_state);
+        self.sync_shot_replay_prompt(egui_ctx, &ui_state);
         let cx = MonitorUiContext {
             ctx: &self.ctx,
             state: &ui_state,
@@ -391,27 +433,7 @@ impl eframe::App for AppShell {
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                                    if let Some(url) = &ui_state.update_url {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("Update Available")
-                                                        .color(theme::on_status(
-                                                            egui_ctx,
-                                                            theme::DANGER,
-                                                        ))
-                                                        .strong(),
-                                                )
-                                                .fill(theme::DANGER)
-                                                .corner_radius(14.0),
-                                            )
-                                            .on_hover_text("Click to download the newest version")
-                                            .clicked()
-                                        {
-                                            let _ = open::that(url);
-                                        }
-                                        ui.add_space(4.0);
-                                    }
+                                    update_button(&self.ctx, ui, &ui_state);
 
                                     let putting_label = if self.show_putting_window {
                                         "Putting Cam (open)"
@@ -594,6 +616,57 @@ impl eframe::App for AppShell {
     }
 }
 
+/// Top-bar button for an available update, or the progress of its installation.
+fn update_button(ctx: &SharedContext, ui: &mut egui::Ui, state: &UiState) {
+    let Some(update) = &state.available_update else {
+        return;
+    };
+    let install_state = &state.update_install_state;
+    let label = if install_state.is_installing() {
+        update_progress_label(install_state)
+    } else {
+        "Update Available".to_string()
+    };
+    let text_color = theme::on_status(ui.ctx(), theme::DANGER);
+    let button = egui::Button::new(egui::RichText::new(label).color(text_color).strong())
+        .fill(theme::DANGER)
+        .corner_radius(14.0);
+    let self_update = update.can_self_update();
+    let hover = if self_update {
+        format!("Click to install {} and restart the app", update.tag_name)
+    } else {
+        format!("Click to download {}", update.tag_name)
+    };
+    let clicked = ui
+        .add_enabled(!install_state.is_busy(), button)
+        .on_hover_text(hover)
+        .clicked();
+    if clicked && self_update {
+        ctx.send(BackendCommand::InstallUpdate);
+    } else if clicked {
+        let _ = open::that(&update.html_url);
+    }
+    ui.add_space(4.0);
+}
+
+/// Short text for what the updater is doing. Empty if it does nothing.
+fn update_progress_label(state: &UpdateInstallState) -> String {
+    match state {
+        UpdateInstallState::Idle | UpdateInstallState::Error(_) => String::new(),
+        UpdateInstallState::Checking => "Checking...".to_string(),
+        UpdateInstallState::Downloading {
+            downloaded,
+            total: Some(total @ 1..),
+        } => format!("Downloading {}%", (downloaded * 100 / total).min(100)),
+        UpdateInstallState::Downloading { downloaded, .. } => {
+            format!("Downloading {} MB", downloaded / 1_000_000)
+        }
+        UpdateInstallState::Verifying => "Verifying...".to_string(),
+        UpdateInstallState::Installing => "Installing...".to_string(),
+        UpdateInstallState::Restarting => "Restarting...".to_string(),
+    }
+}
+
 fn load_kofi_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let bytes = include_bytes!("../../assets/githubbutton_sm.png");
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
@@ -605,6 +678,7 @@ fn load_kofi_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch_monitor::mlm2pro::{Mlm2ProContext, WifiMode};
 
     #[test]
     fn putting_window_follows_the_putter_with_its_camera() {
@@ -643,6 +717,65 @@ mod tests {
         app.sync_putting_window(&ctx.snapshot());
         assert!(app.show_putting_window && app.putting_tracker.is_running());
         app.close_putting();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh shot video prompt opens the Shot Replay window; the window for
+    /// the same shot is only focused again when the second angle arrives.
+    #[test]
+    fn shot_replay_prompt_opens_the_window_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "mlm2pro-ui-replay-prompt-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let egui_ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        let mut app = AppShell::new(&cc, ctx.clone());
+
+        ctx.record_shot(crate::measurement::ShotRecord {
+            shot_number: 1,
+            result: "Good".into(),
+            club: "7I".into(),
+            smash_factor: 1.38,
+            club_speed: 85.0,
+            ball_speed: 117.3,
+            spin_axis: 0.0,
+            spin_rate: 6500.0,
+            hla: 0.5,
+            vla: 18.0,
+            back_spin: 6500.0,
+            side_spin: 0.0,
+        });
+        let shot_id = ctx.snapshot().shot_store[0].id.clone();
+
+        // No prompt yet: nothing opens.
+        app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
+        assert!(!app.show_shot_replay);
+
+        // The backend attached a clip: the window opens for that shot.
+        ctx.update_ui(|ui| {
+            ui.replay_prompt_seq += 1;
+            ui.replay_prompt_shot = Some(shot_id.clone());
+        });
+        app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
+        assert!(app.show_shot_replay);
+        assert_eq!(
+            app.shot_replay_state.as_ref().map(|s| s.shot_id.as_str()),
+            Some(shot_id.as_str())
+        );
+
+        // The Impact clip of the same shot: stays open (the player picks the
+        // new angle up on its own), a repeated prompt does nothing.
+        ctx.update_ui(|ui| {
+            ui.replay_prompt_seq += 1;
+            ui.replay_prompt_shot = Some(shot_id.clone());
+        });
+        app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
+        assert!(app.show_shot_replay);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -894,27 +1027,41 @@ mod tests {
         let mut problems = Vec::new();
         for page in [ActivePage::Home, ActivePage::Settings, ActivePage::Help] {
             test.app.page = page;
-            for (width, height) in SIZES {
-                test.resize(width, height);
-                let screen = test.screen.borrow();
-                assert!(screen.windows.len() >= 6, "{:?}", screen.windows.keys());
-                for (title, (size, texts)) in &screen.windows {
-                    // Log lines may be longer than the window.
-                    if title.contains("Debug") {
-                        continue;
-                    }
-                    for Drawn { text, rect, clip } in texts {
-                        let clip =
-                            clip.intersect(egui::Rect::from_min_size(egui::Pos2::ZERO, *size));
-                        let in_rows = rect.y_range().intersects(clip.y_range());
-                        if in_rows
-                            && (rect.left() < clip.left() - 1.0
-                                || rect.right() > clip.right() + 1.0)
-                        {
-                            let text: String = text.chars().take(40).collect();
-                            problems.push(format!(
-                                "{page:?} {title} {size:?}: {text:?} {rect:?} in {clip:?}"
-                            ));
+            // The Settings page grows a Direct Connect hotspot panel; draw it
+            // both with and without credentials read from the unit.
+            for direct_ap in [false, true] {
+                test.app.settings_draft.monitors.mlm2pro.native_wifi.wifi_mode = if direct_ap {
+                    WifiMode::DirectAp
+                } else {
+                    WifiMode::LocalNetwork
+                };
+                test.ctx.set_direct_ap_credentials(
+                    "MLM2PRO-AP_12345678901234567890",
+                    "hotspot-password-1234567890",
+                );
+                test.ctx.set_direct_ap_status("Joined through 192.168.35.100.");
+                for (width, height) in SIZES {
+                    test.resize(width, height);
+                    let screen = test.screen.borrow();
+                    assert!(screen.windows.len() >= 6, "{:?}", screen.windows.keys());
+                    for (title, (size, texts)) in &screen.windows {
+                        // Log lines may be longer than the window.
+                        if title.contains("Debug") {
+                            continue;
+                        }
+                        for Drawn { text, rect, clip } in texts {
+                            let clip =
+                                clip.intersect(egui::Rect::from_min_size(egui::Pos2::ZERO, *size));
+                            let in_rows = rect.y_range().intersects(clip.y_range());
+                            if in_rows
+                                && (rect.left() < clip.left() - 1.0
+                                    || rect.right() > clip.right() + 1.0)
+                            {
+                                let text: String = text.chars().take(40).collect();
+                                problems.push(format!(
+                                    "{page:?} direct_ap={direct_ap} {title} {size:?}: {text:?} {rect:?} in {clip:?}"
+                                ));
+                            }
                         }
                     }
                 }
@@ -927,6 +1074,90 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(problems.is_empty(), "{} cut off:\n{shown}", problems.len());
+    }
+
+    /// The About page and the top bar while there is an update, in every state.
+    #[test]
+    fn updates_are_offered_and_fit_at_any_size() {
+        let mut test = WindowTest::new("updates");
+        test.app.page = ActivePage::Help;
+        test.app.help_page = about::HelpPage::About;
+        let update = |self_update: bool| crate::updates::UpdateInfo {
+            tag_name: "preview-12-10-10-1234".into(),
+            html_url: "https://example.test/release".into(),
+            asset_name: Some("a.tar.gz".into()),
+            asset_url: Some("https://example.test/a.tar.gz".into()),
+            sha256sums_url: self_update.then(|| "https://example.test/SHA256SUMS.txt".into()),
+            body: None,
+            is_prerelease: true,
+        };
+        let downloading = UpdateInstallState::Downloading {
+            downloaded: 45_000_000,
+            total: Some(100_000_000),
+        };
+        let long_error = "The app folder cannot be written to. ".repeat(12);
+        let cases = [
+            (None, UpdateInstallState::Idle, "Up to Date"),
+            (None, UpdateInstallState::Checking, "Checking..."),
+            (
+                Some(update(true)),
+                UpdateInstallState::Idle,
+                "Install Update & Restart",
+            ),
+            (
+                Some(update(false)),
+                UpdateInstallState::Idle,
+                "Download the New Version",
+            ),
+            (Some(update(true)), downloading, "Downloading 45%"),
+            (
+                Some(update(true)),
+                UpdateInstallState::Error(long_error.clone()),
+                long_error.as_str(),
+            ),
+        ];
+        for (available, state, expected) in cases {
+            test.ctx.update_ui(|ui| {
+                ui.available_update = available;
+                ui.update_install_state = state;
+            });
+            for (width, height) in SIZES {
+                test.resize(width, height);
+                let (size, texts) = test.window(MAIN);
+                assert!(texts.iter().any(|t| t.text == expected), "no {expected}");
+                let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                for Drawn { text, rect, clip } in &texts {
+                    let clip = clip.intersect(window);
+                    assert!(
+                        !rect.y_range().intersects(clip.y_range())
+                            || (rect.left() >= clip.left() - 1.0
+                                && rect.right() <= clip.right() + 1.0),
+                        "{text:?} {rect:?} in {clip:?} at {size:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_app_closes_for_an_installed_update() {
+        let test = WindowTest::new("update-exit");
+        let WindowTest { ctx, egui_ctx, .. } = &test;
+        let mut app = AppShell::new(
+            &eframe::CreationContext::_new_kittest(egui_ctx.clone()),
+            ctx.clone(),
+        );
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut closes = || {
+            let output = egui_ctx.run(egui::RawInput::default(), |egui_ctx| {
+                eframe::App::update(&mut app, egui_ctx, &mut frame);
+            });
+            let root = &output.viewport_output[&egui::ViewportId::ROOT];
+            root.commands.contains(&egui::ViewportCommand::Close)
+        };
+        assert!(!closes());
+        ctx.update_ui(|ui| ui.should_exit = true);
+        assert!(closes());
     }
 
     /// The controls of a replay have to stay in reach below the video.

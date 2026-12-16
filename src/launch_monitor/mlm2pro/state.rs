@@ -10,6 +10,9 @@ use std::time::Instant;
 
 /// Launch monitor status while the pre-arm alignment gate holds the ARM.
 pub const LM_STATUS_ALIGN_UNIT: &str = "CONNECTED - ALIGN UNIT (FW4 RDC)";
+/// [`lm_status`](crate::state::UiState::lm_status) of a connected, disarmed FW
+/// 4.x session.
+pub const LM_STATUS_CONNECTED: &str = "CONNECTED (FW4 RDC)";
 
 #[derive(Debug, Clone)]
 pub struct Mlm2ProState {
@@ -39,6 +42,13 @@ pub struct Mlm2ProState {
     pub ball_position: Option<BallPositionSample>,
     pub wifi_scan_results: Vec<(String, i32)>,
     pub wifi_scanning: bool,
+    /// Hotspot the unit runs in Direct Connect mode, read from `AP_MODE`
+    /// (`0x003d`) over BLE. Kept in memory only so the Settings page can show
+    /// and copy it: never persisted and never logged.
+    pub direct_ap_ssid: String,
+    pub direct_ap_password: String,
+    /// Latest Direct Connect status line for the Settings page.
+    pub direct_ap_status: String,
 }
 
 impl Mlm2ProState {
@@ -58,6 +68,9 @@ impl Mlm2ProState {
             ball_position: None,
             wifi_scan_results: Vec::new(),
             wifi_scanning: false,
+            direct_ap_ssid: String::new(),
+            direct_ap_password: String::new(),
+            direct_ap_status: String::new(),
         }
     }
 }
@@ -138,6 +151,11 @@ pub trait Mlm2ProContext {
     fn set_ball_position(&self, sample: BallPositionSample);
     fn set_wifi_scan_results(&self, results: Vec<(String, i32)>);
     fn set_wifi_scanning(&self, scanning: bool);
+    /// Publish the Direct Connect hotspot the unit is running. The password is
+    /// for the UI's Copy button only: never log it.
+    fn set_direct_ap_credentials(&self, ssid: impl Into<String>, password: impl Into<String>);
+    /// Latest Direct Connect status line shown on the Settings page.
+    fn set_direct_ap_status(&self, status: impl Into<String>);
 }
 
 /// Write one camera's slot; unknown camera ids are ignored.
@@ -259,6 +277,18 @@ impl Mlm2ProContext for SharedContext {
 
     fn set_wifi_scanning(&self, scanning: bool) {
         self.update_ui(|ui| ui.mlm2pro_mut().wifi_scanning = scanning);
+    }
+
+    fn set_direct_ap_credentials(&self, ssid: impl Into<String>, password: impl Into<String>) {
+        self.update_ui(|ui| {
+            let state = ui.mlm2pro_mut();
+            state.direct_ap_ssid = ssid.into();
+            state.direct_ap_password = password.into();
+        });
+    }
+
+    fn set_direct_ap_status(&self, status: impl Into<String>) {
+        self.update_ui(|ui| ui.mlm2pro_mut().direct_ap_status = status.into());
     }
 }
 

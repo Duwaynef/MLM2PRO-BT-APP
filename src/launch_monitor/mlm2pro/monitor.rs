@@ -9,7 +9,9 @@ use crate::launch_monitor::mlm2pro::bluetooth::BluetoothManager;
 use crate::launch_monitor::mlm2pro::file_transfer::ZmqClipSource;
 use crate::launch_monitor::mlm2pro::native_ble::NativeWifiManager;
 use crate::launch_monitor::mlm2pro::ui::Mlm2ProPanel;
-use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProContext, Mlm2ProView};
+use crate::launch_monitor::mlm2pro::{
+    ConnectionMode, Mlm2ProContext, Mlm2ProView, WifiMode, LM_STATUS_CONNECTED,
+};
 use crate::launch_monitor::{
     ArmIntent, LaunchMonitor, LaunchMonitorKind, MonitorCapabilities, MonitorCommand,
     MonitorDescriptor, MonitorError, MonitorEvent, MonitorExtension, MonitorFuture,
@@ -98,6 +100,9 @@ pub struct Mlm2ProMonitor {
     /// The mode commands go to. Follows the settings only in
     /// `settings_changed`, after the previous mode was disconnected.
     mode: Arc<Mutex<ConnectionMode>>,
+    /// The Wi-Fi mode being driven. Switching it (Home Wi-Fi <-> Direct
+    /// Connect) tears the session down like a transport switch does.
+    wifi_mode: Arc<Mutex<WifiMode>>,
     /// Held while a manager disconnects, so that a mode switch waits for a
     /// teardown that is already running.
     teardown: Arc<AsyncMutex<()>>,
@@ -109,13 +114,15 @@ impl Mlm2ProMonitor {
         let MonitorServices { ctx, event_tx } = services;
         let manager_ctx = divert_shots(&ctx, event_tx);
         let mode = ctx.get_settings().monitors.mlm2pro.connection_mode;
-        ctx.logger.debug(format!("ConnectionMode: {mode:?}"));
+        let wifi_mode = ctx.get_settings().monitors.mlm2pro.native_wifi.wifi_mode;
+        ctx.logger.debug(format!("ConnectionMode: {mode:?}, WifiMode: {wifi_mode:?}"));
         Self {
             #[cfg(test)]
             manager_ctx: manager_ctx.clone(),
             bluetooth: BluetoothManager::new(manager_ctx.clone()),
             native_wifi: NativeWifiManager::new(manager_ctx),
             mode: Arc::new(Mutex::new(mode)),
+            wifi_mode: Arc::new(Mutex::new(wifi_mode)),
             teardown: Arc::new(AsyncMutex::new(())),
             ctx,
         }
@@ -127,11 +134,17 @@ impl Mlm2ProMonitor {
 
     fn set_mode(&self, mode: ConnectionMode) {
         *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+        // Keep the Native manager's background loop idle until it is the
+        // driver's mode again: a BLE -> Native switch must finish tearing the
+        // 3rd-party BLE session down before Native BLE starts.
+        // Likewise the other way round.
+        self.native_wifi.set_driver_mode(mode);
+        self.bluetooth.set_driver_mode(mode);
     }
 }
 
-/// Context for the managers: the shots they send to the backend become
-/// [`MonitorEvent::Shot`], every other command passes through.
+/// Context for the managers: the shots and shot clips they send to the
+/// backend become [`MonitorEvent`]s, every other command passes through.
 fn divert_shots(ctx: &SharedContext, event_tx: UnboundedSender<MonitorEvent>) -> SharedContext {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let backend = ctx.clone();
@@ -145,6 +158,13 @@ fn divert_shots(ctx: &SharedContext, event_tx: UnboundedSender<MonitorEvent>) ->
                             .error("MLM2PRO: shot dropped - nobody listens for monitor events");
                     }
                 }
+                BackendCommand::ShotClipReady(clip) => {
+                    if event_tx.send(MonitorEvent::ShotClipReady(clip)).is_err() {
+                        backend.logger.error(
+                            "MLM2PRO: shot clip dropped - nobody listens for monitor events",
+                        );
+                    }
+                }
                 other => backend.send(other),
             }
         }
@@ -155,7 +175,7 @@ fn divert_shots(ctx: &SharedContext, event_tx: UnboundedSender<MonitorEvent>) ->
 /// The managers only publish their link as a status line, so the state is
 /// derived from it (the same rule `--headless` uses to detect a ready link).
 fn link_state(mode: ConnectionMode, state: &UiState) -> MonitorLinkState {
-    const CONNECTING: [&str; 10] = [
+    const CONNECTING: [&str; 12] = [
         "LOOKING FOR",
         "ATTEMPTING TO CONNECT",
         "SEARCHING",
@@ -165,6 +185,8 @@ fn link_state(mode: ConnectionMode, state: &UiState) -> MonitorLinkState {
         "CONNECTING",
         "PROVISIONING",
         "JOINING",
+        "DIRECT CONNECT: SWITCHING",
+        "DIRECT CONNECT: JOINING",
         "Watching for",
     ];
     let connected = match mode {
@@ -329,6 +351,13 @@ impl LaunchMonitor for Mlm2ProMonitor {
         Box::pin(async move {
             let settings = this.ctx.get_settings();
             let (old, new) = (this.mode(), settings.monitors.mlm2pro.connection_mode);
+            let wifi_mode = settings.monitors.mlm2pro.native_wifi.wifi_mode;
+            let direct_changed = {
+                let mut driven = this.wifi_mode.lock().unwrap_or_else(|e| e.into_inner());
+                let changed = *driven != wifi_mode;
+                *driven = wifi_mode;
+                changed
+            };
             if new != old {
                 this.ctx
                     .logger
@@ -338,17 +367,24 @@ impl LaunchMonitor for Mlm2ProMonitor {
                 if settings.launch_monitor.auto_start_launch_monitor {
                     tokio::spawn(this.connect());
                 }
+            } else if direct_changed && new == ConnectionMode::NativeWifi {
+                // Home Wi-Fi <-> Direct Connect: the unit has to be asked again
+                // which network it joins, so the session is rebuilt.
+                this.ctx
+                    .logger
+                    .info(format!("Wi-Fi mode switched to {wifi_mode:?}"));
+                this.disconnect().await;
+                if settings.launch_monitor.auto_start_launch_monitor {
+                    tokio::spawn(this.connect());
+                }
             } else if new == ConnectionMode::NativeWifi {
                 this.sync_player(&this.ctx.current_club(), &this.ctx.current_handed());
                 if !settings.video.alignment_gate_enabled && this.ctx.take_awaiting_alignment() {
                     this.ctx
                         .logger
-                        .info("Alignment gate turned off while waiting - arming the device");
+                        .info("Alignment gate turned off while waiting - the device stays disarmed until it is asked to arm");
                     this.ctx.send(MonitorCommand::StopAllCameraStreams);
-                    this.ctx
-                        .send(BackendCommand::MonitorDelayed(MonitorCommand::Arm(
-                            ArmIntent::User,
-                        )));
+                    this.ctx.set_lm_status(LM_STATUS_CONNECTED);
                 }
             }
         })

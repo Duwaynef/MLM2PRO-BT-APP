@@ -15,12 +15,12 @@ You choose the mode in **Settings** -> **Launch Monitor** -> **Connection Mode**
 | **Unit level (tilt) readout** | No | Yes |
 | **Rapsodo requirement** | A 3rd-party app authorized in the Rapsodo app | No third-party authorization needed |
 | **Pairing in your computer's Bluetooth settings** | Yes, once | No |
-| **Wi-Fi network needed** | No | Yes, computer and MLM2PRO on the same network |
+| **Wi-Fi network needed** | No | Yes, computer and MLM2PRO on the same network — or the unit's own hotspot (see **Direct Connect** below) |
 
 **Which should I pick?**
 
 - Pick **Bluetooth Only (3rd-Party)** if you just want shots in your simulator with the least setup, or you play somewhere without Wi-Fi.
-- Pick **Wi-Fi + Bluetooth (Full Features)** if you want the alignment camera, the level readout, and video replays of your shots, and your MLM2PRO runs firmware 3.x or 4.x.
+- Pick **Wi-Fi + Bluetooth (Full Features)** if you want the alignment camera, the level readout, and video replays of your shots, and your MLM2PRO runs firmware 3.x or 4.x. Inside it, **Wi-Fi Mode** decides whether the unit joins your router (**Home Wi-Fi**) or runs its own hotspot that your computer joins (**Direct Connect**).
 
 ## Do I Need to Sign In to a Rapsodo Account?
 
@@ -100,7 +100,37 @@ If you see **BLE READY — CONFIGURE WI-FI IN SETTINGS**, the app reached the un
 **Step 4: Align (optional) and play**
 
 - If **Require Alignment Before Session** is on (**Settings** -> **Video & Alignment**), the **Alignment** window opens automatically so you can line up and level the unit. Click **Start Session** when you are ready. See [Video Replays & Alignment](video-and-alignment.md).
-- Otherwise the unit gets ready on its own as soon as your simulator is in a round.
+- The unit connects **disarmed**. It gets ready when your simulator asks for it (as soon as you are in a round) or when you click **ARM**.
+
+## Direct Connect (MLM2PRO Hotspot)
+
+**Wi-Fi + Bluetooth** mode has a second way to reach the unit, chosen with **Wi-Fi Mode** in **Settings** -> **Wi-Fi Setup**:
+
+- **Home Wi-Fi (Local Network)** — the default, and what every `Settings.json` written before this setting existed does. The app sends your router's name and password to the unit and it joins your network as a client. See Option 2 above.
+- **Direct Connect (MLM2PRO Hotspot)** — the unit runs its own Wi-Fi access point and this computer joins it. Nothing is sent to your router, and no home Wi-Fi details are needed (the fields are greyed out).
+
+Use Direct Connect where there is no suitable Wi-Fi network, or where you do not want the unit on the same network as your computer's other traffic.
+
+**How it works**
+
+1. Over Bluetooth the app switches the unit to access-point mode and reads back the hotspot name and password it generated.
+2. It then joins that hotspot from your computer: `netsh wlan` on Windows, `nmcli` on Linux, `networksetup` on macOS.
+3. Only once this computer really holds a `192.168.35.x` address does the app connect to the unit at `192.168.35.1`. If the join did not work, it says so instead of dialling a dead address, and shows you the name and password to join by hand.
+
+**Step by step**
+
+1. Open **Settings** -> **Wi-Fi Setup**, set **Wi-Fi Mode** to **Direct Connect (MLM2PRO Hotspot)** and click **Save Settings**. The app reconnects and the unit's hotspot appears in the **MLM2PRO Hotspot** panel.
+2. If the computer did not join by itself (it tries for about a minute or two), join it manually from your operating system's Wi-Fi list using the **Hotspot Name** and **Hotspot Password** shown there (each has a **Copy** button). The app notices and connects. The unit keeps the same hotspot until it is restarted or switched back.
+3. Once the computer is on the hotspot the status line reads **CONNECTED (WIFI)** as usual, and **IP Address** shows `192.168.35.1`.
+
+Notes:
+
+- The hotspot password is read from the unit each time it connects and is only ever shown in this window — it is never written to `Settings.json` or to the log.
+- While the computer is on the unit's hotspot it usually has no internet access, so connect to the internet some other way if you need it (for example Ethernet, or a second Wi-Fi adapter).
+- When you click **Disconnect**, switch the mode, or close the app, the computer goes back to the Wi-Fi network it was on, and the hotspot is removed from its saved networks again unless you had saved it yourself. With a second Wi-Fi adapter that is not in use, the app joins with that one and leaves your home network alone.
+- Switching back to **Home Wi-Fi** leaves the unit in hotspot mode until it gets your Wi-Fi settings: click **Send Wi-Fi to MLM2PRO**, or tick **Automatically Send Wi-Fi Settings on Connect**.
+- The first time, let the app connect while the computer has internet access: it fetches the unit's keys before it joins the hotspot.
+- Switching **Wi-Fi Mode** rebuilds the connection, exactly like switching **Connection Mode** does.
 
 ## Square Golf Home and Omni (Experimental)
 

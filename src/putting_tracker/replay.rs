@@ -349,6 +349,10 @@ pub fn render_overlay(
 /// H.264 encoders of ffmpeg this app knows how to drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Encoder {
+    /// `libopenh264` — the LGPL-compatible CPU software encoder, tried first
+    /// so the bundled LGPL ffmpeg (and distro builds without `libx264`) work.
+    OpenH264,
+    /// `libx264` (GPL) — only when OpenH264 is unavailable.
     Cpu,
     Nvidia,
     Amd,
@@ -360,8 +364,26 @@ impl Encoder {
     /// On the GPU, in the order they are tried.
     const HARDWARE: [Self; 4] = [Self::Nvidia, Self::Amd, Self::Intel, Self::Apple];
 
+    /// The CPU software encoders, in the order they are tried: the
+    /// LGPL-compatible OpenH264 first, `libx264` only as a last resort.
+    const CPU: [Self; 2] = [Self::OpenH264, Self::Cpu];
+
     /// The encoder with about the quality that `crf` means for x264.
-    fn args(self, crf: u32) -> Vec<String> {
+    ///
+    /// `size` is the `(width, height, fps)` of the video when known: OpenH264
+    /// has no CRF, so it gets the target bitrate that quality implies for
+    /// that picture.
+    fn args(self, crf: u32, size: Option<(u32, u32, u32)>) -> Vec<String> {
+        if self == Self::OpenH264 {
+            // OpenH264 has no CRF: give it the target bitrate the quality
+            // implies for the picture, when the size is known.
+            let mut args: Vec<String> = vec!["-c:v".into(), "libopenh264".into()];
+            if let Some((w, h, fps)) = size {
+                args.extend(["-b:v".into(), openh264_bitrate(crf, w, h, fps)]);
+            }
+            args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+            return args;
+        }
         // Leaves the CPU time for tracking the next putt.
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2));
         let (threads, q, apple) = (
@@ -370,8 +392,16 @@ impl Encoder {
             100u32.saturating_sub(2 * crf).to_string(),
         );
         let args: &[&str] = match self {
+            Self::OpenH264 => unreachable!("handled above"),
             Self::Cpu => &[
-                "libx264", "-preset", "fast", "-crf", &q, "-threads", &threads, "-pix_fmt",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                &q,
+                "-threads",
+                &threads,
+                "-pix_fmt",
                 "yuv420p",
             ],
             Self::Nvidia => &[
@@ -388,14 +418,37 @@ impl Encoder {
                 "nv12",
             ],
             Self::Amd => &[
-                "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", &q, "-qp_p", &q,
-                "-pix_fmt", "nv12",
+                "h264_amf",
+                "-quality",
+                "quality",
+                "-rc",
+                "cqp",
+                "-qp_i",
+                &q,
+                "-qp_p",
+                &q,
+                "-pix_fmt",
+                "nv12",
             ],
-            Self::Intel => &["h264_qsv", "-global_quality", &q, "-pix_fmt", "nv12"],
-            Self::Apple => &["h264_videotoolbox", "-q:v", &apple, "-pix_fmt", "nv12"],
+            Self::Intel => &[
+                "h264_qsv",
+                "-global_quality",
+                &q,
+                "-pix_fmt",
+                "nv12",
+            ],
+            Self::Apple => &[
+                "h264_videotoolbox",
+                "-q:v",
+                &apple,
+                "-pix_fmt",
+                "nv12",
+            ],
         };
-        let args = ["-c:v"].iter().chain(args);
-        args.map(|arg| arg.to_string()).collect()
+        std::iter::once("-c:v")
+            .chain(args.iter().copied())
+            .map(|arg| arg.to_string())
+            .collect()
     }
 
     /// Whether this computer has it, found out by using it.
@@ -403,13 +456,27 @@ impl Encoder {
         let mut cmd = ffmpeg(exe);
         cmd.args(["-hide_banner", "-loglevel", "quiet", "-f", "lavfi", "-i"])
             .arg("color=s=1280x720:r=30:d=0.1")
-            .args(self.args(20))
+            .args(self.args(20, None))
             .args(["-f", "null", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         cmd.status().is_ok_and(|status| status.success())
     }
+}
+
+/// Target bitrate (bits per second) for the OpenH264 encoder at a quality
+/// that matches x264 `crf`: the same bits-per-pixel estimate
+/// [`PuttingReplayQuality::estimated_megabytes`] is built on, without the
+/// clip-length factor.
+fn openh264_bitrate(crf: u32, w: u32, h: u32, fps: u32) -> String {
+    const BITS_PER_PIXEL: f64 = 0.94;
+    let pixels = (w as f64) * (h as f64);
+    let quality = ((18.0 - crf as f64) / 6.0).exp2();
+    let denser = (pixels / (640.0 * 480.0)).max(1.0).powf(-0.25);
+    let faster = (fps as f64 / 25.0).max(1.0).powf(-0.25);
+    let bits = BITS_PER_PIXEL * quality * denser * faster * pixels * fps as f64;
+    (bits.clamp(300e3, 60e6) as u64).to_string()
 }
 
 /// The GPU's encoder, if there is one. Looked for once.
@@ -419,6 +486,19 @@ fn hardware_encoder(exe: &Path) -> Option<Encoder> {
         let mut encoders = Encoder::HARDWARE.into_iter();
         encoders.find(|encoder| encoder.works(exe))
     })
+}
+
+/// The CPU software encoder to use, if the machine has one: `libopenh264` first
+/// (it is in the bundled LGPL ffmpeg), `libx264` only when that is unavailable.
+/// Looked for until one was found, since ffmpeg may be installed meanwhile.
+fn cpu_encoder(exe: &Path) -> Option<Encoder> {
+    static FOUND: OnceLock<Encoder> = OnceLock::new();
+    if let Some(found) = FOUND.get() {
+        return Some(*found);
+    }
+    let mut encoders = Encoder::CPU.into_iter();
+    let found = encoders.find(|encoder| encoder.works(exe))?;
+    Some(*FOUND.get_or_init(|| found))
 }
 
 /// Whether a video is so heavy that encoding it should not be left to the CPU,
@@ -470,7 +550,7 @@ fn encode_args(
     ]
     .map(str::to_string)
     .to_vec();
-    args.extend(encoder.args(quality.crf()));
+    args.extend(encoder.args(quality.crf(), Some((w, h, fps))));
     let rest = [
         "-g",
         &key_frames,
@@ -523,10 +603,14 @@ pub fn encode_putt_replay_mp4(
         .then(|| hardware_encoder(&exe))
         .flatten();
     let on_gpu = hardware.map(encode);
-    // The GPU may be busy with the simulator, or not support the size.
+    // The GPU may be busy with the simulator, or not support the size. The
+    // CPU fallback is the LGPL-compatible OpenH264 first, `libx264` last.
     let result = match on_gpu {
         Some(Ok(())) => Ok(()),
-        _ => encode(Encoder::Cpu),
+        _ => match cpu_encoder(&exe) {
+            Some(encoder) => encode(encoder),
+            None => Err("no ffmpeg H.264 encoder (libopenh264 or libx264)".to_string()),
+        },
     };
     match result {
         Ok(()) => Ok(out),
@@ -811,6 +895,39 @@ mod tests {
         }
     }
 
+    /// OpenH264 is the primary CPU fallback and `libx264` only the last
+    /// resort; OpenH264 gets a target bitrate because it has no CRF.
+    #[test]
+    fn cpu_fallback_order_and_openh264_bitrate() {
+        assert_eq!(Encoder::CPU, [Encoder::OpenH264, Encoder::Cpu]);
+
+        let openh264 = Encoder::OpenH264.args(18, Some((1920, 1080, 30)));
+        assert_eq!(&openh264[..2], ["-c:v", "libopenh264"]);
+        let bitrate_at = openh264
+            .iter()
+            .position(|a| a == "-b:v")
+            .expect("a target bitrate");
+        let bitrate: u64 = openh264[bitrate_at + 1].parse().expect("a number");
+        assert!((300_000..=60_000_000).contains(&bitrate), "{bitrate}");
+        assert!(openh264.windows(2).any(|a| a == ["-pix_fmt", "yuv420p"]));
+
+        // The probe (no size) still drives the encoder without a bitrate.
+        let probe = Encoder::OpenH264.args(20, None);
+        assert_eq!(&probe[..2], ["-c:v", "libopenh264"]);
+        assert!(!probe.contains(&"-b:v".to_string()));
+
+        // Better quality and bigger pictures ask for more bitrate, capped.
+        let low = openh264_bitrate(26, 1920, 1080, 30).parse::<u64>().unwrap();
+        let high = openh264_bitrate(18, 1920, 1080, 30).parse::<u64>().unwrap();
+        let max = openh264_bitrate(10, 3840, 2160, 120).parse::<u64>().unwrap();
+        assert!(low < high && high < max && max <= 60_000_000);
+
+        // libx264 keeps its CRF workflow.
+        let x264 = Encoder::Cpu.args(18, Some((1920, 1080, 30)));
+        assert_eq!(&x264[..2], ["-c:v", "libx264"]);
+        assert!(x264.windows(2).any(|a| a == ["-crf", "18"]));
+    }
+
     #[test]
     fn encode_rejects_unusable_frames() {
         let m = meta(2.0, 2.0);
@@ -824,12 +941,14 @@ mod tests {
         assert!(encode(&[frame((2, 2), &[0; 11], now)]).is_err());
     }
 
-    /// Runs the real ffmpeg; skipped where it or its H.264 encoder is missing.
-    /// The second size is one for the GPU, if there is any.
+    /// Runs the real ffmpeg; skipped where it or any CPU H.264 encoder
+    /// (OpenH264, libx264) is missing. The second size is one for the GPU, if
+    /// there is any.
     #[test]
     fn encodes_camera_frames_to_mp4() {
-        let Some(exe) = find_ffmpeg_for_host().filter(|exe| Encoder::Cpu.works(exe)) else {
-            eprintln!("skipped: no ffmpeg with libx264");
+        let Some(exe) = find_ffmpeg_for_host().and_then(|exe| cpu_encoder(&exe).map(|_| exe))
+        else {
+            eprintln!("skipped: no ffmpeg with libopenh264 or libx264");
             return;
         };
         for (w, h, fps) in [(641u32, 481u32, 30), (3840, 2160, 60)] {

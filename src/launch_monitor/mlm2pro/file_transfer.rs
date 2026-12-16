@@ -49,8 +49,6 @@ pub const DOWNLOAD_CHUNK_SIZE: u64 = 65_536;
 pub const UPLOAD_CHUNK_SIZE: u64 = 1_048_576;
 /// Per-chunk receive deadline; a ~13 MB clip is ~200 chunks.
 pub const CHUNK_TIMEOUT_SECS: u64 = 20;
-/// How many downloaded clips the cache keeps before rotating the oldest away.
-pub const CACHE_KEEP: usize = 12;
 /// Hard cap on total downloaded bytes for a single transfer (`256 MiB`).
 pub const MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 /// Hard cap on total chunks in a single transfer.
@@ -275,13 +273,8 @@ pub fn parse_shot_video_announcement(value: &Value) -> Option<ShotVideoAnnouncem
 }
 
 // ---------------------------------------------------------------------------
-// Local cache
+// Device file names
 // ---------------------------------------------------------------------------
-
-/// `<data_dir>/shot_videos` — where downloaded clips land.
-pub fn cache_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("shot_videos")
-}
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
     matches!(
@@ -311,12 +304,13 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
     )
 }
 
-/// Sanitise a device-supplied file name into a safe local file name.
+/// Sanitise a device-supplied file name into a safe local file name for the
+/// temporary download.
 ///
 /// Splits on both `/` and `\` (taking the last non-empty segment), replaces
 /// unsafe characters, prefixes Windows reserved device stems, and clamps the
 /// result to 200 characters.
-pub fn safe_cache_file_name(raw: &str) -> String {
+pub fn safe_file_name(raw: &str) -> String {
     let base = raw
         .split(['/', '\\'])
         .rfind(|s| !s.is_empty())
@@ -349,50 +343,6 @@ pub fn safe_cache_file_name(raw: &str) -> String {
         "shot_video.bin".to_string()
     } else {
         final_name.to_string()
-    }
-}
-
-/// Rotate the cache so at most [`CACHE_KEEP`] clips survive.
-///
-/// Pure over a directory listing: returns the paths to delete, oldest first
-/// (by modification time, falling back to name order).
-pub fn rotation_victims(entries: &[(PathBuf, std::time::SystemTime)]) -> Vec<PathBuf> {
-    if entries.len() <= CACHE_KEEP {
-        return Vec::new();
-    }
-    let mut sorted = entries.to_vec();
-    sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    sorted.truncate(entries.len() - CACHE_KEEP);
-    sorted.into_iter().map(|(p, _)| p).collect()
-}
-
-/// Best-effort rotation of `dir`; skips symlinks and `.part.` temp files,
-/// logs nothing, never fails the caller.
-pub fn rotate_cache(dir: &Path) {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries = Vec::new();
-    for entry in read.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        // `DirEntry::file_type()` does not follow symlinks, so `is_file()` is
-        // true only for regular files.
-        if !ft.is_file() {
-            continue;
-        }
-        if entry.file_name().to_string_lossy().contains(".part.") {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        entries.push((entry.path(), modified));
-    }
-    for victim in rotation_victims(&entries) {
-        let _ = std::fs::remove_file(victim);
     }
 }
 
@@ -540,6 +490,8 @@ impl ShotClipSource for ZmqClipSource {
                 path: dest,
                 bytes,
                 fps: clip.fps,
+                angle: None,
+                shot_id: None,
             })
         })
     }
@@ -932,54 +884,33 @@ mod tests {
     }
 
     #[test]
-    fn safe_cache_file_name_strips_path_traversal_and_reserved_stems() {
-        assert_eq!(safe_cache_file_name("../../etc/passwd"), "passwd");
-        assert_eq!(safe_cache_file_name("/device/dir/clip.mp4"), "clip.mp4");
-        assert_eq!(safe_cache_file_name("/device/dir/clip.mp4///"), "clip.mp4");
-        assert_eq!(safe_cache_file_name("weird name?.mp4"), "weird_name_.mp4");
-        assert_eq!(safe_cache_file_name("..."), "shot_video.bin");
-        assert_eq!(safe_cache_file_name(""), "shot_video.bin");
-        assert_eq!(safe_cache_file_name("..\\..\\x.mp4"), "x.mp4");
-        assert_eq!(safe_cache_file_name("C:\\dir\\sub/clip.mp4"), "clip.mp4");
+    fn safe_file_name_strips_path_traversal_and_reserved_stems() {
+        assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_file_name("/device/dir/clip.mp4"), "clip.mp4");
+        assert_eq!(safe_file_name("/device/dir/clip.mp4///"), "clip.mp4");
+        assert_eq!(safe_file_name("weird name?.mp4"), "weird_name_.mp4");
+        assert_eq!(safe_file_name("..."), "shot_video.bin");
+        assert_eq!(safe_file_name(""), "shot_video.bin");
+        assert_eq!(safe_file_name("..\\..\\x.mp4"), "x.mp4");
+        assert_eq!(safe_file_name("C:\\dir\\sub/clip.mp4"), "clip.mp4");
 
         // Windows reserved device stems are prefixed.
-        assert_eq!(safe_cache_file_name("CON"), "_CON");
-        assert_eq!(safe_cache_file_name("con.mp4"), "_con.mp4");
-        assert_eq!(safe_cache_file_name("NUL.bin"), "_NUL.bin");
-        assert_eq!(safe_cache_file_name("PRN"), "_PRN");
-        assert_eq!(safe_cache_file_name("AUX.mp4"), "_AUX.mp4");
-        assert_eq!(safe_cache_file_name("COM1.mp4"), "_COM1.mp4");
-        assert_eq!(safe_cache_file_name("lpt9.mp4"), "_lpt9.mp4");
-        assert_eq!(safe_cache_file_name("COM10.mp4"), "COM10.mp4");
+        assert_eq!(safe_file_name("CON"), "_CON");
+        assert_eq!(safe_file_name("con.mp4"), "_con.mp4");
+        assert_eq!(safe_file_name("NUL.bin"), "_NUL.bin");
+        assert_eq!(safe_file_name("PRN"), "_PRN");
+        assert_eq!(safe_file_name("AUX.mp4"), "_AUX.mp4");
+        assert_eq!(safe_file_name("COM1.mp4"), "_COM1.mp4");
+        assert_eq!(safe_file_name("lpt9.mp4"), "_lpt9.mp4");
+        assert_eq!(safe_file_name("COM10.mp4"), "COM10.mp4");
 
         // Length is clamped to 200 characters.
         let huge = format!("{}.mp4", "a".repeat(250));
-        assert_eq!(safe_cache_file_name(&huge).chars().count(), 200);
+        assert_eq!(safe_file_name(&huge).chars().count(), 200);
         let huge_reserved = format!("CON.{}", "a".repeat(250));
-        let cleaned_reserved = safe_cache_file_name(&huge_reserved);
+        let cleaned_reserved = safe_file_name(&huge_reserved);
         assert!(cleaned_reserved.starts_with("_CON."));
         assert_eq!(cleaned_reserved.chars().count(), 200);
-    }
-
-    #[test]
-    fn cache_rotation_keeps_the_newest_entries() {
-        use std::time::SystemTime;
-        let base = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let entries: Vec<(PathBuf, SystemTime)> = (0..(CACHE_KEEP + 5))
-            .map(|i| {
-                (
-                    PathBuf::from(format!("clip_{i:02}.mp4")),
-                    base + std::time::Duration::from_secs(i as u64),
-                )
-            })
-            .collect();
-        let victims = rotation_victims(&entries);
-        assert_eq!(victims.len(), 5);
-        assert_eq!(victims[0], PathBuf::from("clip_00.mp4"));
-        assert_eq!(victims[4], PathBuf::from("clip_04.mp4"));
-
-        // At or under the cap nothing is evicted.
-        assert!(rotation_victims(&entries[..CACHE_KEEP]).is_empty());
     }
 
     #[test]
@@ -1004,58 +935,6 @@ mod tests {
 
         let _ = std::fs::remove_file(&kept);
         let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn rotate_cache_skips_part_files_and_symlinks() {
-        let dir = std::env::temp_dir().join(format!("mlm2_ft_rotate_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-
-        // Create CACHE_KEEP + 2 regular clips plus a `.part.` file (and a
-        // symlink on Unix); only regular clips beyond CACHE_KEEP may be evicted.
-        for i in 0..(CACHE_KEEP + 2) {
-            std::fs::write(dir.join(format!("clip_{i:02}.mp4")), b"video").expect("write clip");
-        }
-        let part_file = dir.join("active.mp4.part.1.0");
-        std::fs::write(&part_file, b"in-progress").expect("write part");
-
-        #[cfg(unix)]
-        let symlink_path = {
-            let link = dir.join("00_oldest_link.mp4");
-            std::os::unix::fs::symlink(dir.join("clip_00.mp4"), &link).expect("symlink");
-            link
-        };
-
-        rotate_cache(&dir);
-
-        assert!(
-            part_file.exists(),
-            "rotate_cache must not delete .part. temp files"
-        );
-        #[cfg(unix)]
-        assert!(
-            symlink_path.symlink_metadata().is_ok(),
-            "rotate_cache must ignore symlinks"
-        );
-
-        let remaining_clips = std::fs::read_dir(&dir)
-            .expect("read_dir")
-            .flatten()
-            .filter(|e| {
-                e.file_type().map(|ft| ft.is_file()).unwrap_or(false)
-                    && !e.file_name().to_string_lossy().contains(".part.")
-            })
-            .count();
-        assert_eq!(remaining_clips, CACHE_KEEP);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cache_dir_lives_under_the_data_dir() {
-        let dir = cache_dir(Path::new("/nonexistent/data"));
-        assert_eq!(dir, PathBuf::from("/nonexistent/data/shot_videos"));
     }
 
     #[test]

@@ -170,7 +170,7 @@ Yes. Only the alignment camera and video replays need it.
 Shot data goes to your simulator (and any app connected to the Connector Relay). The app also contacts Rapsodo's servers for authorization and security keys, and GitHub to check for updates.
 
 **How do I update?**
-When the red **Update Available** button appears in the top bar, click it and download the new version. Your settings and shots are kept.
+When the red **Update Available** button appears in the top bar, click it. The app installs the new version and restarts. Your settings and shots are kept. You can also check for updates yourself under **Help** -> **About & Updates**, where **Include preview/test builds** offers test versions as well.
 
 ### The app looks blurry or behaves oddly on Linux with Wayland
 

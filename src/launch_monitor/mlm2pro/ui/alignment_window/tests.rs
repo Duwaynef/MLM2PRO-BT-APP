@@ -285,21 +285,18 @@ fn unchecking_the_gate_releases_a_waiting_session() {
     w.sent();
     assert_eq!(
         w.click("Require alignment before session"),
-        WindowOutcome::SessionStarted
+        WindowOutcome::Closed
     );
     assert!(!w.ctx.get_settings().video.alignment_gate_enabled);
     assert!(
         !w.ctx.awaiting_alignment(),
         "claimed before SettingsUpdated runs"
     );
-    close(&w.ctx, &mut w.state, true);
+    close(&w.ctx, &mut w.state, false);
     assert_eq!(
         w.sent(),
-        [
-            "SettingsUpdated",
-            "Monitor(StopAllCameraStreams)",
-            "MonitorDelayed(Arm(User))"
-        ]
+        ["SettingsUpdated", "Monitor(StopAllCameraStreams)"],
+        "only the user or the simulator arms the device"
     );
 
     // With nothing waiting it is a plain setting.
@@ -328,14 +325,11 @@ fn settings_checkbox_applies_the_gate_like_the_window_does() {
     let ui_state = w.ctx.snapshot();
     assert!(set_alignment_gate(&w.ctx, &mut w.state, &ui_state, false));
     assert!(!w.ctx.awaiting_alignment());
-    close(&w.ctx, &mut w.state, true);
+    close(&w.ctx, &mut w.state, false);
     assert_eq!(
         w.sent(),
-        [
-            "SettingsUpdated",
-            "Monitor(StopAllCameraStreams)",
-            "MonitorDelayed(Arm(User))"
-        ]
+        ["SettingsUpdated", "Monitor(StopAllCameraStreams)"],
+        "only the user or the simulator arms the device"
     );
 
     let ui_state = w.ctx.snapshot();

@@ -31,7 +31,6 @@ pub const NATIVE_CLIENT_IP_UUID: Uuid = Uuid::from_u128(0x7A49ABF2_8747_4F7F_9AA
 pub const NATIVE_VERSION_BATTERY_UUID: Uuid =
     Uuid::from_u128(0x62030E19_E702_4FA7_8D18_C9903AF84875);
 pub const NATIVE_SERIAL_UUID: Uuid = Uuid::from_u128(0xE7BFA27A_EDCC_40E9_B9F3_0DA9B0BD2638);
-#[allow(dead_code)]
 pub const NATIVE_AP_MODE_UUID: Uuid = Uuid::from_u128(0x9D448324_19D9_4858_99EA_4E1F72D676A8);
 pub const NATIVE_DEV_CONN_UUID: Uuid = Uuid::from_u128(0x4C7B68C6_100E_4D1F_B33A_2EF276A7EF6C);
 
@@ -71,6 +70,8 @@ pub(super) struct NativeDeviceChars {
     pub(super) version_battery: Option<Characteristic>,
     pub(super) serial: Option<Characteristic>,
     pub(super) dev_conn: Option<Characteristic>,
+    /// `AP_MODE` (`0x003d`): the hotspot the unit runs in AP mode.
+    pub(super) ap_mode: Option<Characteristic>,
 }
 
 /// RAII guard for [`NativeWifiManager::searching`] so panics, early returns,
@@ -118,6 +119,8 @@ pub(super) fn extract_native_characteristics(p: &Peripheral) -> NativeDeviceChar
             chars.serial = Some(c);
         } else if c.uuid == NATIVE_DEV_CONN_UUID {
             chars.dev_conn = Some(c);
+        } else if c.uuid == NATIVE_AP_MODE_UUID {
+            chars.ap_mode = Some(c);
         }
     }
     chars

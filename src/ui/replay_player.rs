@@ -48,19 +48,20 @@ impl ReplayAngle {
 
     /// Shows every clip of `shot`.
     pub fn for_shot(shot: &StoredShot) -> Self {
-        if shot.video_count() >= 2 {
-            Self::SideBySide
-        } else {
-            Self::Angle1
+        match (&shot.angle1, &shot.angle2) {
+            (Some(_), Some(_)) => Self::SideBySide,
+            (None, Some(_)) => Self::Angle2,
+            _ => Self::Angle1,
         }
     }
 
-    /// How many downloaded clips this mode needs.
-    pub fn needed(self) -> usize {
+    /// Whether `shot` has the clips for this mode. Either one may be missing: the
+    /// Impact Vision clip can arrive first, or be the only one.
+    pub fn available(self, shot: &StoredShot) -> bool {
         match self {
-            ReplayAngle::Angle1 => 1,
-            // The first clip always becomes angle 1.
-            ReplayAngle::Angle2 | ReplayAngle::SideBySide => 2,
+            ReplayAngle::Angle1 => shot.angle1.is_some(),
+            ReplayAngle::Angle2 => shot.angle2.is_some(),
+            ReplayAngle::SideBySide => shot.angle1.is_some() && shot.angle2.is_some(),
         }
     }
 }
@@ -77,6 +78,12 @@ pub const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
 
 /// How long the seek bar has to stand still for [`ReplayPlayer::sharpen`].
 const SHARPEN_AFTER: Duration = Duration::from_millis(120);
+
+/// Index of the frame a clip with `fps` shows at `seconds`.
+fn frame_at(seconds: f64, fps: f64) -> usize {
+    // Rounding must not turn the start of a frame into the end of the last one.
+    (seconds * fps + 1e-6).floor().max(0.0) as usize
+}
 
 /// A replay tile's texture, geometry, and paused-preview gate.
 #[derive(Default)]
@@ -192,8 +199,8 @@ impl ReplayPlayer {
         let speed = self.timeline.speed;
         self.timeline = ReplayTimeline::new(NOMINAL_CLIP_SECS, shot.clip_fps.max(1) as f64);
         self.timeline.set_speed(speed);
-        if shot.video_count() < self.angle.needed() {
-            self.angle = ReplayAngle::Angle1;
+        if !self.angle.available(shot) {
+            self.angle = ReplayAngle::for_shot(shot);
         }
     }
 
@@ -283,13 +290,16 @@ impl ReplayPlayer {
     /// Put the frames at the current position on the tiles, if they are in memory.
     fn show_still(&mut self, ctx: &egui::Context) {
         let index = self.frame_index();
+        let seconds = index as f64 / self.timeline.fps;
         let mut missing = false;
         for (clip, tile, id) in [
             (&self.clip_a, &mut self.tile_a, "replay_still_a"),
             (&self.clip_b, &mut self.tile_b, "replay_still_b"),
         ] {
             let Some(clip) = clip else { continue };
-            match clip.frame(index) {
+            // The two clips have different frame rates: 40 and 3 fps.
+            let fps = clip.info().map_or(self.timeline.fps, |info| info.fps as f64);
+            match clip.frame(frame_at(seconds, fps)) {
                 Some(frame) => {
                     upload_texture(ctx, id, &mut tile.tex, &mut tile.size, &frame);
                 }
@@ -568,7 +578,7 @@ impl ReplayPlayer {
                 ReplayAngle::Angle2,
                 ReplayAngle::SideBySide,
             ] {
-                let available = shot.video_count() >= angle.needed();
+                let available = angle.available(shot);
                 let selected = self.angle == angle;
                 let resp = ui
                     .add_enabled_ui(available, |ui| {
@@ -578,10 +588,8 @@ impl ReplayPlayer {
                 let clicked = resp.clicked();
                 if !available {
                     resp.on_disabled_hover_text(format!(
-                        "This shot has {} clip(s); {} needs {}",
-                        shot.video_count(),
-                        angle.label(),
-                        angle.needed()
+                        "This shot has no clip for {}",
+                        angle.label()
                     ));
                 }
                 if clicked && self.angle != angle {
@@ -1032,6 +1040,20 @@ mod tests {
         }
     }
 
+    /// Side by side, the 3 fps Impact Vision clip has to show the same moment as
+    /// the 40 fps swing video, not the frame of the same number.
+    #[test]
+    fn each_clip_is_asked_for_its_own_frame_number() {
+        assert_eq!(frame_at(40.0 / 40.0, 40.0), 40);
+        assert_eq!(frame_at(40.0 / 40.0, 3.0), 3);
+        assert_eq!(frame_at(39.0 / 40.0, 3.0), 2);
+        for frame in 0..500 {
+            for fps in [3.0, 25.0, 30.0, 40.0, 60.0] {
+                assert_eq!(frame_at(frame as f64 / fps, fps), frame);
+            }
+        }
+    }
+
     /// Runs the real ffmpeg; skipped where it is missing.
     #[test]
     fn picture_follows_the_seek_bar_while_it_is_dragged() {
@@ -1042,7 +1064,7 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("mlm2pro-scrub-{}", std::process::id()));
         let mut shot = sample_shot("shot-0001-1", 0);
-        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip, Some(1)).unwrap();
 
         let ctx = egui::Context::default();
         let mut player = ReplayPlayer::new(30, ReplayAngle::Angle1);

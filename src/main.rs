@@ -316,6 +316,9 @@ fn main() -> eframe::Result<()> {
         let _ = join_backend_shutdown(&ctx, backend_handle, "GUI").await;
     });
 
+    // Only now: the new version wants the launch monitor, ports and files.
+    updates::start_installed_update(&ctx.logger);
+
     gui_result
 }
 

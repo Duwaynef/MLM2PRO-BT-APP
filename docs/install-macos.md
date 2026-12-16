@@ -42,22 +42,7 @@ The Mac release is **ad-hoc signed**. That means it is signed, but not "notarize
 - **"MLM2PRO-BT-APP" Not Opened** / **Apple could not verify "MLM2PRO-BT-APP" is free of malware.**
 - **"MLM2PRO-BT-APP" is damaged and can't be opened. You should move it to the Trash.**
 
-The app is not actually damaged. macOS shows these because the file came from a browser download. Use **Method A** first; if you see the "damaged" message, go straight to **Method B**.
-
-**Method A: Privacy & Security -> Open Anyway**
-
-1. Double-click **MLM2PRO-BT-APP** in Applications. When the warning appears, click **Done** or **OK** (do **not** click Move to Trash).
-2. Open the **Apple menu** -> **System Settings** -> **Privacy & Security**.
-3. Scroll down to the **Security** section. You will see a message like **"MLM2PRO-BT-APP" was blocked to protect your Mac.**
-4. Click **Open Anyway**.
-5. Enter your Mac password (or use Touch ID) when asked.
-6. In the next box, click **Open Anyway** (or **Open**) once more.
-
-On older macOS versions (Monterey and earlier) you can also **right-click** (or Control-click) the app, choose **Open**, then click **Open** in the dialog.
-
-**Method B: Terminal command (works for every message, including "damaged")**
-
-This removes the "downloaded from the internet" flag (called the **quarantine** attribute) from the app.
+The app is not actually damaged. macOS shows these because the file came from a browser download, which gives it a **quarantine** flag. Remove that flag **before you open the app for the first time**:
 
 1. Open **Terminal** (press **Command + Space**, type `Terminal`, press **Enter**).
 2. Copy and paste this command, then press **Enter**:
@@ -66,7 +51,7 @@ This removes the "downloaded from the internet" flag (called the **quarantine** 
 xattr -cr /Applications/MLM2PRO-BT-APP.app
 ```
 
-3. Double-click the app again. It opens normally from now on.
+3. Double-click **MLM2PRO-BT-APP** in Applications. It opens normally from now on.
 
 > **Tip:** If you kept the app somewhere else, type `xattr -cr ` (with a space at the end), **drag the app from Finder into the Terminal window** to fill in its location, and press **Enter**.
 
@@ -76,7 +61,13 @@ xattr -cr /Applications/MLM2PRO-BT-APP.app
 xattr -dr com.apple.quarantine /Applications/MLM2PRO-BT-APP.app
 ```
 
-You only need to do this once per download. Repeat it after you install an update.
+**Why not just Privacy & Security -> Open Anyway?**
+
+You can also double-click the app, close the warning with **Done** (do **not** click Move to Trash), and click **Open Anyway** under **System Settings** -> **Privacy & Security**. On newer macOS versions that alone is often not enough for ad-hoc signed apps: the icon keeps bouncing or gets **stuck in the Dock** and no window appears. If that happens, right-click the icon in the Dock, choose **Force Quit**, and run the `xattr -cr` command above.
+
+**Updates do not need this again**
+
+Once the app is installed, it can update itself: click **Update Available** in the top bar, or **Install Update & Restart** under **Help** -> **About & Updates**. Updates installed this way are not quarantined, so there is no need to run `xattr -cr` again. Only a version you download with your browser needs it. After an update, macOS may ask for the Bluetooth and Camera permissions again.
 
 ## Step 5: Allow Bluetooth and Camera
 

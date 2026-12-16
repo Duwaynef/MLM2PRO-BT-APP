@@ -73,13 +73,15 @@ fn shot_record(number: i32) -> ShotRecord {
     }
 }
 
-/// TC-INT01: `record_shot` -> disk persistence -> reload -> retention pruning.
+/// TC-INT01: `record_shot` -> disk persistence -> reload; `shots/` is never
+/// auto-pruned.
 ///
 /// Exercises the full shots pipeline through [`SharedContext`]: unique ids,
-/// atomic meta writes, newest-first in-memory list, `load_shot_store` reload
-/// and cap-based pruning when `keep_all_shots` is disabled.
+/// atomic meta writes, newest-first in-memory list and `load_shot_store`
+/// reload. Files in `shots/` survive every settings change; only an explicit
+/// delete removes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tc_int01_shot_persistence_and_retention_pipeline() {
+async fn tc_int01_shot_persistence_never_prunes() {
     let dir = temp_dir("shots");
     let (ctx, mut rx) = ctx_with_channel(dir.clone());
     ctx.update_settings(|s| s.video.group_shots_by_session = false);
@@ -111,19 +113,18 @@ async fn tc_int01_shot_persistence_and_retention_pipeline() {
     assert_eq!(snap.shot_store.len(), 3, "reload sees all three shots");
     assert_eq!(snap.shot_store[0].shot.shot_number, 3, "newest shot first");
 
-    // Retention: cap at 2 and prune.
-    ctx.update_settings(|s| {
-        s.video.keep_all_shots = false;
-        s.video.max_shots_to_keep = 2;
-    });
-    ctx.prune_shot_store();
-    assert_eq!(dirs().len(), 2, "pruning evicts the oldest shot on disk");
+    // Nothing is ever deleted automatically: recording more shots and
+    // changing settings keeps every folder on disk.
+    ctx.record_shot(shot_record(4));
+    ctx.update_settings(|s| s.video.auto_open_shot_replay = false);
+    while rx.try_recv().is_ok() {}
+    assert_eq!(dirs().len(), 4, "shots/ survives every settings change");
     let snap = ctx.snapshot();
-    assert_eq!(snap.shot_store.len(), 2, "in-memory list respects the cap");
-    assert!(
-        snap.shot_store.iter().all(|s| s.shot.shot_number != 1),
-        "shot 1 (oldest) must be evicted"
-    );
+    assert_eq!(snap.shot_store.len(), 4);
+
+    // Only an explicit user delete removes shots from disk.
+    ctx.clear_shots(true);
+    assert_eq!(dirs().len(), 0, "explicit delete empties shots/");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

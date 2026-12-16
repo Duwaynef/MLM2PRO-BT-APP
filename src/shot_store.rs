@@ -14,9 +14,9 @@
 //! shots/session-20261215-170151.csv       <- every shot of the session
 //! ```
 //!
-//! Retention is user-configurable (see [`crate::settings::VideoSettings`]):
-//! with `KeepAllShots` unchecked, [`prune_shots`] deletes the oldest shots
-//! until at most `MaxShotsToKeep` remain.
+//! Files in `shots/` are never deleted automatically: a shot or session is
+//! only removed when the user explicitly deletes it ([`delete_shots`],
+//! reached from the shot list or the Sessions window).
 
 use crate::ball_flight::estimate_carry_yards;
 use crate::measurement::{format_shots_csv, ShotRecord};
@@ -47,7 +47,7 @@ const LONGEST_HITS: usize = 3;
 pub struct StoredShot {
     /// File or folder name in the store — also the stable identity of the shot.
     pub id: String,
-    /// Unix seconds when the shot was recorded (drives retention order).
+    /// Unix seconds when the shot was recorded (orders the shot lists).
     pub created_at: i64,
     /// The live metrics shown in the Recent Shots table / replay window.
     pub shot: ShotRecord,
@@ -307,18 +307,12 @@ pub fn sort_shots_newest_first(shots: &mut [StoredShot]) {
     });
 }
 
-/// Delete the oldest stored shots until at most `max_keep` remain, and return
-/// the ids of the others. Never fails the caller: what cannot be removed simply
-/// stays.
-pub fn prune_shots(shots: &Path, max_keep: usize) -> BTreeSet<String> {
-    let mut kept = load_shots(shots);
-    let victims = kept.split_off(max_keep.min(kept.len()));
-    delete_shots(shots, &victims);
-    kept.into_iter().map(|s| s.id).collect()
-}
-
 /// Delete `victims` with their clips. The CSV and folder of a session go with
 /// its last shot. Returns how many were removed completely.
+///
+/// Only an explicit user delete reaches this (emptying the shot list with
+/// "delete files", or deleting a session); nothing removes `shots/` content
+/// automatically.
 pub fn delete_shots(shots: &Path, victims: &[StoredShot]) -> usize {
     let mut removed = 0;
     for shot in victims {
@@ -431,17 +425,20 @@ fn summarize(shots: &Path, id: String, stored: &[StoredShot]) -> (i64, SessionSu
     (first.created_at, summary)
 }
 
-/// Copy a freshly downloaded clip from the transfer cache into the shot's
-/// folder as `angle_<n>.mp4` (n = 1 or 2), after its id in a session folder. Returns the stored file name.
+/// Copy a freshly downloaded clip into the shot's folder as `angle_<n>.mp4`
+/// (n = 1 or 2), after its id in a session folder. Returns the stored file
+/// name.
 ///
-/// The protocol carries no angle discriminator (`9012 MLMFileReady` is one
-/// file per announcement), so the first clip of a shot becomes Angle 1 and
-/// the second Angle 2; further clips are ignored.
+/// `angle` names the slot the clip belongs to (`1` = Down-The-Line,
+/// `2` = Impact Vision); `None` fills the first free slot. One shot's `9012`
+/// swing video and `9002` Impact Vision clip carry the two angles; a clip
+/// whose slot is already taken is ignored (`Ok(None)`), never overwritten.
 pub fn attach_shot_video(
     shots: &Path,
     stored: &mut StoredShot,
     clip_fps: u32,
     cache_clip: &Path,
+    angle: Option<u8>,
 ) -> Result<Option<String>, String> {
     if stored.angle1.is_some() && stored.angle2.is_some() {
         return Ok(None);
@@ -449,7 +446,13 @@ pub fn attach_shot_video(
     if !cache_clip.is_file() {
         return Err(format!("{} is not a file", cache_clip.display()));
     }
-    let slot: u8 = if stored.angle1.is_none() { 1 } else { 2 };
+    let slot: u8 = match angle {
+        Some(2) if stored.angle2.is_none() => 2,
+        Some(1) if stored.angle1.is_none() => 1,
+        None if stored.angle1.is_none() => 1,
+        None if stored.angle2.is_none() => 2,
+        _ => return Ok(None),
+    };
     let dir = stored.dir(shots);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let ext = cache_clip
@@ -477,7 +480,11 @@ pub fn attach_shot_video(
     std::fs::copy(cache_clip, &dest_path)
         .map_err(|e| format!("copy into {} failed: {e}", dir.display()))?;
     let mut updated = stored.clone();
-    updated.clip_fps = clip_fps.max(1);
+    // One value for both: that of the swing video, which the Impact Vision clip
+    // must not replace, whichever comes first.
+    if slot == 1 || updated.angle1.is_none() {
+        updated.clip_fps = clip_fps.max(1);
+    }
     match slot {
         1 => updated.angle1 = Some(file_name.clone()),
         _ => updated.angle2 = Some(file_name.clone()),
@@ -574,7 +581,7 @@ mod tests {
             save_shot(&shots, shot).unwrap();
             let csv = session_csv_path(&shots, SESSION, true);
             append_session_csv(&csv, std::slice::from_ref(&shot.shot)).unwrap();
-            let name = attach_shot_video(&shots, shot, 30, &clip).unwrap();
+            let name = attach_shot_video(&shots, shot, 30, &clip, None).unwrap();
             assert_eq!(name, Some(format!("{}_angle_1.mp4", shot.id)));
         }
         let legacy = sample_shot(9, 86_400 * 3);
@@ -738,37 +745,6 @@ mod tests {
     }
 
     #[test]
-    fn prune_shots_removes_oldest_directories_on_disk() {
-        let dir = temp_shots_dir("prune");
-        let shots = shots_dir(&dir);
-
-        // Five shots, recorded one minute apart.
-        for i in 0..5 {
-            let at = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i as u64 * 60);
-            let stored =
-                StoredShot::new(new_shot_id(i, at), at, sample_shot(i, i as u64 * 60).shot);
-            save_shot(&shots, &stored).expect("save");
-        }
-
-        assert_eq!(prune_shots(&shots, 3).len(), 3, "oldest two removed");
-
-        let remaining = load_shots(&shots);
-        assert_eq!(remaining.len(), 3);
-        // The three newest survive (ids end in the shot number, newest first).
-        let suffixes: Vec<char> = remaining
-            .iter()
-            .map(|s| s.id.chars().last().expect("non-empty id"))
-            .collect();
-        assert_eq!(suffixes, vec!['4', '3', '2']);
-
-        // Nothing to do below the limit.
-        prune_shots(&shots, 10);
-        assert_eq!(load_shots(&shots).len(), 3);
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
     fn attach_video_fills_angle_slots_in_order() {
         let dir = temp_shots_dir("attach");
         let shots = shots_dir(&dir);
@@ -780,7 +756,7 @@ mod tests {
 
         let clip1 = cache.join("SWING_A.mp4");
         std::fs::write(&clip1, b"fake-clip-one").unwrap();
-        let name1 = attach_shot_video(&shots, &mut stored, 30, &clip1)
+        let name1 = attach_shot_video(&shots, &mut stored, 30, &clip1, Some(1))
             .expect("attach 1")
             .expect("some name");
         assert_eq!(name1, "angle_1.mp4");
@@ -789,7 +765,7 @@ mod tests {
 
         let clip2 = cache.join("SWING_B.mp4");
         std::fs::write(&clip2, b"fake-clip-two").unwrap();
-        let name2 = attach_shot_video(&shots, &mut stored, 30, &clip2)
+        let name2 = attach_shot_video(&shots, &mut stored, 30, &clip2, Some(2))
             .expect("attach 2")
             .expect("some name");
         assert_eq!(name2, "angle_2.mp4");
@@ -797,7 +773,7 @@ mod tests {
         // A third clip is ignored (two angles max per shot).
         let clip3 = cache.join("SWING_C.mp4");
         std::fs::write(&clip3, b"fake-clip-three").unwrap();
-        assert!(attach_shot_video(&shots, &mut stored, 30, &clip3)
+        assert!(attach_shot_video(&shots, &mut stored, 30, &clip3, None)
             .expect("attach 3")
             .is_none());
         assert_eq!(stored.video_count(), 2);
@@ -817,13 +793,68 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The Impact clip (angle 2) may arrive before the swing clip (angle 1):
+    /// each still lands in its own slot, and a clip never overwrites one.
+    #[test]
+    fn attach_video_honours_the_angle_slot_even_when_it_arrives_first() {
+        let dir = temp_shots_dir("attach-reversed");
+        let shots = shots_dir(&dir);
+
+        let mut stored = sample_shot(10, 5);
+        save_shot(&shots, &stored).expect("save");
+
+        let impact = dir.join("RIFF_x_impact.mp4");
+        std::fs::write(&impact, b"impact").unwrap();
+        let name = attach_shot_video(&shots, &mut stored, 3, &impact, Some(2))
+            .expect("attach impact")
+            .expect("some name");
+        assert_eq!(name, "angle_2.mp4");
+        assert_eq!(stored.angle1, None, "angle 1 still free");
+
+        let swing = dir.join("RIFF_x.mp4");
+        std::fs::write(&swing, b"swing").unwrap();
+        let name = attach_shot_video(&shots, &mut stored, 40, &swing, Some(1))
+            .expect("attach swing")
+            .expect("some name");
+        assert_eq!(name, "angle_1.mp4");
+
+        assert_eq!(stored.clip_fps, 40, "the rate of the swing video");
+
+        // A duplicate swing clip is ignored, not written over angle 1.
+        assert!(attach_shot_video(&shots, &mut stored, 40, &swing, Some(1))
+            .expect("attach dup")
+            .is_none());
+        assert_eq!(std::fs::read(shot_video_path(&shots, &stored, 1).unwrap()).unwrap(), b"swing");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A second swing video must not take the place of the Impact Vision clip
+    /// that is still being made, and that clip keeps the swing's frame rate.
+    #[test]
+    fn a_duplicate_swing_video_leaves_the_impact_slot_free() {
+        let dir = temp_shots_dir("attach-duplicate");
+        let shots = shots_dir(&dir);
+        let mut stored = sample_shot(12, 5);
+        save_shot(&shots, &stored).expect("save");
+        let clip = dir.join("RIFF_x.mp4");
+        std::fs::write(&clip, b"clip").unwrap();
+        let mut attach = |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle);
+
+        assert!(attach(40, Some(1)).unwrap().is_some());
+        assert!(attach(40, Some(1)).unwrap().is_none());
+        assert_eq!(attach(3, Some(2)).unwrap().as_deref(), Some("angle_2.mp4"));
+        assert_eq!(stored.clip_fps, 40);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn attach_video_rejects_missing_clips() {
         let dir = temp_shots_dir("attach-missing");
         let shots = shots_dir(&dir);
         let mut stored = sample_shot(11, 1);
         save_shot(&shots, &stored).expect("save");
-        let err = attach_shot_video(&shots, &mut stored, 15, Path::new("/nonexistent/x.mp4"))
+        let err = attach_shot_video(&shots, &mut stored, 15, Path::new("/nonexistent/x.mp4"), None)
             .expect_err("must fail");
         assert!(err.contains("not a file"), "{err}");
         assert!(stored.angle1.is_none());

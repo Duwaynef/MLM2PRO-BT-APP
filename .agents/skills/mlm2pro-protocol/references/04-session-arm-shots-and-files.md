@@ -86,3 +86,34 @@ Low/critical battery, heat warning, sleep, and disconnect events surface as UI w
 - Messages: `InitFileTransfer`, `RequestChunk`, `ChunkInfo`, `DownloadFileCommandData` (`chunk_count`, `chunk_index`, `chunkSize`, `chunk_size`, `ident`).
 - Each chunk is CRC32-checked; a CRC mismatch, chunk-index mismatch, undecodable request, or missing blob terminates the transfer. Each reply is `ChunkInfo` (frame 0) + blob (frame 1).
 - File-ready events: `9012` swing video, `9002` RIFF, `9030` shot log, carrying filenames.
+
+### 3.6 Impact Vision & Down-The-Line Videos (verified live, FW 4.1.19)
+Per shot the device autonomously produces **two** artifacts — there is **no** capture-control
+command and **no** `SetSessionInfo`/`StartSession` flag for video (`10008` carries only
+`BallType/SessionType/Barometer/Temperature/Handedness`; `10002` is empty):
+
+| Artifact | Device file | Announcement |
+| --- | --- | --- |
+| Down-The-Line swing video (RS camera, HEVC 1536x1440 @ 40 fps) | `/userdata/riff/videos/RIFF_<DD>_<MM>_<YYYY>_<H>_<M>_<S>.mp4` | `9012 MLMFileReady` `{"FileName","Fps","ShotFrame"}` |
+| Impact Vision high-speed frames (GS camera) | `/userdata/riff/RIFF_<same timestamp>.zip` | `9002 MLMRiffReady` `{"FileName"}` |
+
+- Both share the **same `RIFF_<timestamp>` stem**, which ties them to the same shot.
+- Per-shot wire order (live capture): `9043` -> ~3 s `9044` -> ~2 s `9046` -> ~1 s `9012` ->
+  ~1 s `9002`. Exactly **one** `9012` and **one** `9002` per shot.
+- The RIFF zip holds the GS `%02d.png` impact frames plus `algoResult.json` and `clubData.json`.
+  **Impact Vision is generated client-side** — the official app downloads the zip over the same
+  `ZMQFileTransfer` `:64646` channel and runs, on the phone:
+  `ffmpeg -y -framerate 3 -i <extracted>/%02d.png -c:v libx264 -pix_fmt yuv420p -vf transpose=3 <stem>_impact.mp4`
+  (retried up to 3x; `transpose=3` matches the GS sensor's 480x640 portrait orientation). It is
+  never a video file on the device.
+- The official native lib auto-downloads on `9012`/`9002`/`9030` and then issues a
+  `RemoveFileOnDevice` (`RemoveFileCommandData{Path}`) to free device storage.
+- `9028 MLMVideoRecordEnd` is a log-only no-op in the official lib. `4023 MLMGSStreamEnable` and
+  `2014 VideoFile` are legacy FW 3.x RHost mechanisms, irrelevant to FW 4.x post-shot retrieval.
+- Beware two event-ID spaces: the wire uses `APIEvent` ids (`9012`, `9002`, `2006`...), while the
+  official app's Java layer uses an internal `RDCEventId` space (`2006`=ShotParameters,
+  `2014`=HeatWarning, `2018`=SwingVideoFileReady, `2019`=RiffFileReady...). The wire table in `01`
+  §6.1 is authoritative for FW 4.x.
+- This app implements it in `src/launch_monitor/mlm2pro/riff.rs` + `rdc_zmq/shots.rs`:
+  `9012` -> Angle 1 (DTL), `9002` -> extract zip -> generate the Impact Vision mp4 with the same
+  ffmpeg command (OpenH264 fallback) -> Angle 2, both attached to the same shot.

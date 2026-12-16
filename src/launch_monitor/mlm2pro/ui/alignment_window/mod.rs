@@ -24,6 +24,7 @@ mod tests;
 mod tiles;
 mod wizard;
 
+use crate::launch_monitor::mlm2pro::LM_STATUS_CONNECTED;
 use crate::launch_monitor::mlm2pro::alignment::{
     tilt_freshness, AlignmentWizard, TiltFreshness, TiltGate, TiltStabilizer, CAMERA_GS, CAMERA_RS,
 };
@@ -59,9 +60,9 @@ pub enum VideoTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowOutcome {
     Open,
-    /// Closed with the Close button or the window X.
+    /// Closed with the Close button or the window X, or the gate was released.
     Closed,
-    /// The alignment was finished (or its gate released): close and arm.
+    /// The alignment was finished: close and arm.
     SessionStarted,
 }
 
@@ -87,6 +88,8 @@ pub struct AlignmentWindowState {
     pre_arm_gate: bool,
     /// The session was started this frame; consumed by [`render`].
     start_requested: bool,
+    /// The gate was released this frame; consumed by [`render`].
+    close_requested: bool,
     /// Freeze the tilt readout at the value the session was aligned with.
     pub(super) tilt_gate: TiltGate,
     /// Rate-limited / debounced view of the live tilt feed.
@@ -134,6 +137,7 @@ impl Default for AlignmentWindowState {
             session_released: false,
             pre_arm_gate: false,
             start_requested: false,
+            close_requested: false,
             tilt_gate: TiltGate::new(),
             tilt_stab: TiltStabilizer::new(),
             was_connected: false,
@@ -188,6 +192,7 @@ impl AlignmentWindowState {
         self.replay.stop();
         self.pre_arm_gate = false;
         self.start_requested = false;
+        self.close_requested = false;
     }
 
     /// Switch tabs. A replay does not keep playing out of sight.
@@ -222,6 +227,7 @@ impl AlignmentWindowState {
         self.last_auto_arm = None;
         self.pre_arm_gate = true;
         self.start_requested = false;
+        self.close_requested = false;
     }
 
     /// Finish the alignment: freeze the tilt reading, release the gate and ask
@@ -231,6 +237,14 @@ impl AlignmentWindowState {
         self.session_released = true;
         self.pre_arm_gate = false;
         self.start_requested = true;
+    }
+
+    /// Skip the alignment of a waiting session and ask the app to close the
+    /// window. The device stays disarmed, as without the gate.
+    fn release_session(&mut self) {
+        self.session_released = true;
+        self.pre_arm_gate = false;
+        self.close_requested = true;
     }
 
     /// Go back to aligning after the session was started: unfreeze the level
@@ -343,13 +357,15 @@ pub fn set_alignment_gate(
         && ui_state.mlm2pro().native_rhost_connected
         && (ui_state.awaiting_alignment() || state.pre_arm_gate);
     if release {
-        // Claim the hold first so the backend's settings handler does not arm
-        // the device a second time.
-        ctx.take_awaiting_alignment();
+        // Claim the hold first so the backend's settings handler does not
+        // release it a second time.
+        if ctx.take_awaiting_alignment() {
+            ctx.set_lm_status(LM_STATUS_CONNECTED);
+        }
     }
     ctx.update_settings(move |s| s.video.alignment_gate_enabled = enabled);
     if release {
-        state.start_session();
+        state.release_session();
     }
     release
 }
@@ -390,9 +406,10 @@ pub fn render(
             render_inner(ctx, state, ui_state, vp_ctx, ui);
         },
     );
+    let close_requested = std::mem::take(&mut state.close_requested);
     if std::mem::take(&mut state.start_requested) {
         WindowOutcome::SessionStarted
-    } else if still_open {
+    } else if still_open && !close_requested {
         WindowOutcome::Open
     } else {
         WindowOutcome::Closed
@@ -468,7 +485,7 @@ fn render_inner(
         }
     }
 
-    if state.start_requested {
+    if state.start_requested || state.close_requested {
         // `close` queues the stream stop and the ARM; a camera start from this
         // frame must not slip in front of them.
         return;

@@ -532,6 +532,54 @@ pub fn encode_connection_mode(mode: ConnectionType) -> [u8; 2] {
     [val, 0x00]
 }
 
+/// Offset where the password starts in the `AP_MODE` (`0x003d`) plaintext.
+pub const AP_MODE_PASSWORD_OFFSET: usize = 32;
+
+/// Decrypted `AP_MODE` (`0x003d`): the hotspot the unit itself runs in
+/// [`ConnectionType::Ap`], `[0..32]` SSID and `[32..96]` password, each trimmed
+/// at its first NUL byte.
+///
+/// The password is a secret: never log it, only the SSID.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApModeCredentials {
+    pub ssid: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for ApModeCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApModeCredentials")
+            .field("ssid", &self.ssid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parses the decrypted `AP_MODE` (`0x003d`) plaintext.
+///
+/// FW `4.1.19` sends 96 bytes (`[0..32]` SSID + `[32..96]` password, NUL
+/// padded). Shorter replies are accepted as long as they carry the SSID slot
+/// plus at least one password byte, because a truncated GATT read is still
+/// usable for the SSID.
+pub fn parse_ap_mode(bytes: &[u8]) -> Result<ApModeCredentials> {
+    if bytes.len() < AP_MODE_PASSWORD_OFFSET + 1 {
+        return Err(anyhow!(
+            "AP_MODE payload too short ({} bytes, need at least {})",
+            bytes.len(),
+            AP_MODE_PASSWORD_OFFSET + 1
+        ));
+    }
+    let ssid_slot = &bytes[..AP_MODE_PASSWORD_OFFSET];
+    let pass_slot = &bytes[AP_MODE_PASSWORD_OFFSET..];
+    let ssid = parse_nul_terminated_ascii(ssid_slot);
+    if ssid.is_empty() {
+        return Err(anyhow!("AP_MODE payload carries an empty SSID"));
+    }
+    Ok(ApModeCredentials {
+        ssid,
+        password: parse_nul_terminated_ascii(pass_slot),
+    })
+}
+
 /// Parses decrypted `ClientIpAddress` (`0x0034`) bytes.
 ///
 /// Legacy firmware sends `[ip0, ip1, ip2, ip3, status_flag, ...]`, where a valid IPv4 address is
@@ -942,6 +990,56 @@ mod tests {
         assert_eq!(parse_ble_alert(&[1, 1, 0]), Some(BleAlert::ChangeWifiFail));
         assert_eq!(parse_signal_strength(&[0x01]), None);
         assert_eq!(parse_signal_strength(&[(-58i8) as u8]), Some(-58));
+    }
+
+    #[test]
+    fn ap_mode_ninety_six_byte_plaintext_splits_ssid_and_password() {
+        let mut pt = [0u8; 96];
+        pt[..12].copy_from_slice(b"MLM2PRO-AP_1");
+        pt[32..45].copy_from_slice(b"hotspot-pass1");
+
+        let creds = parse_ap_mode(&pt).expect("96B AP_MODE must parse");
+        assert_eq!(creds.ssid, "MLM2PRO-AP_1");
+        assert_eq!(creds.password, "hotspot-pass1");
+        assert!(!format!("{creds:?}").contains("hotspot-pass1"));
+
+        // Full 32/64-byte slots with no NUL padding at all.
+        let mut full = [0u8; 96];
+        full[..32].copy_from_slice(b"0123456789abcdefghijAAAAAAAAAAAA");
+        full[32..96].copy_from_slice(
+            b"0123456789abcdefghij0123456789abcdefghij0123456789ABCDEFGHIJKLMN",
+        );
+        let full = parse_ap_mode(&full).expect("fully packed AP_MODE must parse");
+        assert_eq!(full.ssid.len(), 32);
+        assert_eq!(full.password.len(), 64);
+
+        // A NUL inside a slot ends the string, the rest is ignored.
+        let mut mid = [0u8; 96];
+        mid[..5].copy_from_slice(b"AP_12");
+        mid[5] = 0;
+        mid[6..10].copy_from_slice(b"junk");
+        mid[32..36].copy_from_slice(b"pw12");
+        let mid = parse_ap_mode(&mid).expect("NUL-terminated AP_MODE must parse");
+        assert_eq!(mid.ssid, "AP_12");
+        assert_eq!(mid.password, "pw12");
+    }
+
+    #[test]
+    fn ap_mode_rejects_short_and_empty_payloads() {
+        assert!(parse_ap_mode(&[]).is_err());
+        assert!(parse_ap_mode(&[0u8; 32]).is_err(), "no password byte at all");
+        // SSID slot present but empty, one password byte.
+        let mut empty_ssid = [0u8; 33];
+        empty_ssid[32] = b'x';
+        assert!(parse_ap_mode(&empty_ssid).is_err());
+        // Truncated GATT read that still carries the SSID is accepted.
+        let mut short = b"AP_9".to_vec();
+        short.extend_from_slice(&[0u8; 28]);
+        short.extend_from_slice(b"pw");
+        assert_eq!(short.len(), 34);
+        let short = parse_ap_mode(&short).expect("SSID + password must parse");
+        assert_eq!(short.ssid, "AP_9");
+        assert_eq!(short.password, "pw");
     }
 
     #[test]

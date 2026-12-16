@@ -890,6 +890,31 @@ fn session_started_9041_numeric_advances_to_ready() {
     assert_eq!(chain.stage, ChainStage::Start);
 }
 
+/// The two per-shot media announcements: `9012` (swing video) and `9002`
+/// (Impact Vision RIFF zip), classified by their numeric event id.
+#[test]
+fn shot_media_events_9012_and_9002_are_classified() {
+    assert_eq!(
+        classify_rdc_event(&json!({ "EventID": 9012 })),
+        Some(RdcEvent::FileReady)
+    );
+    assert_eq!(
+        classify_rdc_event(&json!({
+            "EventID": 9002,
+            "EventName": "APIEvent::MLMRiffReady",
+            "Data": { "FileName": "/userdata/riff/RIFF_16_12_2026_9_26_12.zip" }
+        })),
+        Some(RdcEvent::RiffReady)
+    );
+    // The Impact Vision clip is generated client-side; see `mlm2pro::riff`.
+    assert_eq!(
+        crate::launch_monitor::mlm2pro::riff::riff_stem(
+            "/userdata/riff/RIFF_16_12_2026_9_26_12.zip"
+        ),
+        "RIFF_16_12_2026_9_26_12"
+    );
+}
+
 #[test]
 fn request_arm_in_stage_idle_queues_instead_of_sending() {
     assert_eq!(
@@ -1106,6 +1131,8 @@ fn rf1d_auto_rearm_on_2008_after_shot_and_respects_user_disarm() {
     let mut chain = RdcChain::new();
     chain.stage = ChainStage::Ready;
     chain.in_session = true;
+    // The user/simulator asked for the ARM: a post-shot 2008 re-arms it.
+    chain.arm_requested = true;
 
     assert_eq!(apply_device_state(&mut chain, 5), Some(false));
     assert!(chain.triggered);
@@ -1120,9 +1147,18 @@ fn rf1d_auto_rearm_on_2008_after_shot_and_respects_user_disarm() {
 
     assert!(!rf1d_auto_rearm(false, &chain));
 
+    // Never armed on its own: without a user/simulator ARM request a shot
+    // leaves the device disarmed.
+    let mut unrequested = RdcChain::new();
+    unrequested.stage = ChainStage::Ready;
+    unrequested.in_session = true;
+    unrequested.triggered = true;
+    assert!(!rf1d_auto_rearm(true, &unrequested));
+
     let mut pre_auth = RdcChain::new();
     pre_auth.stage = ChainStage::Auth;
     pre_auth.in_session = true;
+    pre_auth.arm_requested = true;
     assert!(!rf1d_auto_rearm(true, &pre_auth));
 
     chain.halted = true;
@@ -2289,17 +2325,19 @@ fn gate_on_automatic_arms_never_skip_the_alignment() {
     }
 }
 
-/// `AlignmentGateEnabled = false`: no prompt, one automatic ARM at `9041`, and
-/// later `201`s arm directly.
+/// `AlignmentGateEnabled = false`: no prompt, the session connects DISARMED,
+/// and a simulator `201` (early or late) is what arms it.
 #[test]
-fn gate_off_skips_the_alignment_and_arms() {
+fn gate_off_session_stays_disarmed_until_the_simulator_arms() {
     let client = client_with_gate(false, false);
     let mut chain = RdcChain::new();
     chain.stage = ChainStage::Start;
     let mut cameras = CameraState::default();
     let mut outbox = Vec::new();
     client.request_auto_arm(&mut chain, &mut outbox);
+    // Queued for the session start, not sent pre-Ready.
     assert!(outbox.is_empty());
+    assert!(chain.pending_arm);
     let started = json!({ "EventID": 9041 });
     assert_eq!(inbound(&client, &mut chain, &mut cameras, started), [10004]);
     let snap = client.ctx.snapshot();
@@ -2310,8 +2348,10 @@ fn gate_off_skips_the_alignment_and_arms() {
     assert_eq!(command_ids(&outbox), [10004]);
 }
 
+/// The device is never armed on connect: with the gate off or in `--headless`
+/// the ready session stays DISARMED until the user or the simulator arms it.
 #[test]
-fn session_ready_auto_arms_when_the_gate_is_off_or_headless() {
+fn session_ready_never_auto_arms_when_the_gate_is_off_or_headless() {
     for (gate, headless) in [(false, false), (false, true), (true, true)] {
         let client = client_with_gate(gate, headless);
         let mut chain = RdcChain::new();
@@ -2323,10 +2363,17 @@ fn session_ready_auto_arms_when_the_gate_is_off_or_headless() {
             &mut cameras,
             json!({ "EventID": 9041 }),
         );
-        assert_eq!(sent, [10004], "gate={gate} headless={headless}");
+        assert!(sent.is_empty(), "gate={gate} headless={headless}: {sent:?}");
+        assert!(!chain.arm_requested);
         let snap = client.ctx.snapshot();
         assert!(!snap.awaiting_alignment());
         assert_eq!(snap.alignment_prompt_seq, 0);
+
+        // An explicit user ARM at READY arms it.
+        let mut outbox = Vec::new();
+        client.request_arm(&mut chain, &mut outbox);
+        assert_eq!(command_ids(&outbox), [10004]);
+        assert!(chain.arm_requested);
     }
 }
 

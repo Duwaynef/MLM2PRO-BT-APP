@@ -1,13 +1,15 @@
 //! GAP-01: FW 4.x shot / club / trigger / dry-swing payloads, shot+club
 //! merging, OpenConnect forwarding, and bounded async shot-video downloads.
 
-use std::sync::atomic::Ordering;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::launch_monitor::mlm2pro::{file_transfer, riff};
 use crate::logger::LogLevel;
 use crate::measurement::{round1, MS_TO_MPH};
 use crate::open_connect::{BallData, ClubData, OpenConnectApiMessage};
@@ -18,6 +20,11 @@ use super::chain::{cancel_arm_retry, RdcChain};
 use super::crypto::RDC_TS_FORMAT;
 use super::protocol::redact_value_to_string;
 use super::RdcZmqClient;
+
+/// Angle slot of the `9012` Down-The-Line swing video.
+const SWING_ANGLE: u8 = 1;
+/// Angle slot of the `9002` Impact Vision clip generated from the RIFF zip.
+const IMPACT_ANGLE: u8 = 2;
 
 /// `APIEvent::ShotParameters` (`9044` / `MLMProcessAlgoEnd` `9005` /
 /// `ProcessAlgoEnd` `10004`) payload — speeds in m/s, angles in degrees.
@@ -512,9 +519,13 @@ impl RdcZmqClient {
         ));
     }
 
-    /// `9012 MLMFileReady`: download the shot video over `ZMQFileTransfer` on
-    /// a bounded background task, offloading blocking filesystem/cache/attach
-    /// operations to `tokio::task::spawn_blocking`.
+    /// `9012 MLMFileReady`: download the shot video over `ZMQFileTransfer`
+    /// into a temporary file on a bounded background task, then hand it to
+    /// the backend as [`BackendCommand::ShotClipReady`]. The backend moves it
+    /// into `shots/<session>/<shot-id>_angle_N.mp4` (attaching it to the
+    /// shot that was the newest when the file was announced) and deletes the temporary file on every
+    /// path — nothing is cached outside `shots/`, and `shots/` itself is
+    /// never auto-pruned.
     pub(super) fn handle_file_ready(&self, value: &Value, ip: &str) {
         self.trace_raw_event("MLMFileReady", value);
         let Some(announcement) =
@@ -551,10 +562,8 @@ impl RdcZmqClient {
         let ctx = self.ctx.clone();
         let sem = Arc::clone(&self.file_transfer_sem);
         let file_name = announcement.file_name.clone();
-        let fps = announcement.fps;
-        let cache = crate::launch_monitor::mlm2pro::file_transfer::cache_dir(&ctx.data_dir);
-        let dest = cache
-            .join(crate::launch_monitor::mlm2pro::file_transfer::safe_cache_file_name(&file_name));
+        // Now, not when the download is done: the next ball may be hit by then.
+        let shot_id = ctx.latest_shot_id();
 
         tokio::spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
@@ -563,62 +572,184 @@ impl RdcZmqClient {
                 ));
                 return;
             };
-            let cache_for_mkdir = cache.clone();
-            match tokio::task::spawn_blocking(move || std::fs::create_dir_all(&cache_for_mkdir))
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    ctx.logger.error(format!(
-                        "FileTransfer: cannot create {}: {e}",
-                        cache.display()
-                    ));
-                    return;
-                }
-                Err(e) => {
-                    ctx.logger
-                        .error(format!("FileTransfer: cache directory task failed: {e}"));
-                    return;
-                }
-            }
 
             ctx.logger.debug(format!(
-                "FileTransfer: request file={file_name} device={ip} fps={fps} dest={}",
-                dest.display()
+                "FileTransfer: request file={file_name} device={ip} fps={}",
+                announcement.fps
             ));
             let started = Instant::now();
+            let dest = temp_clip_path(&file_name);
             let source =
                 crate::launch_monitor::mlm2pro::file_transfer::ZmqClipSource::new(ctx.clone(), ip);
-            match source.fetch_clip(announcement, dest.clone()).await {
-                Ok(ShotClipDownload { bytes, .. }) => {
+            match source.fetch_clip(announcement, dest).await {
+                Ok(download) => {
                     ctx.logger.info(format!(
-                        "FileTransfer: {} cached ({bytes} bytes)",
-                        dest.display()
-                    ));
-                    ctx.logger.debug(format!(
-                        "FileTransfer: response file={file_name} bytes={bytes} elapsed={} ms",
+                        "FileTransfer: {file_name} downloaded ({} bytes) in {} ms",
+                        download.bytes,
                         started.elapsed().as_millis()
                     ));
+                    // The backend attaches it to the shot as the
+                    // Down-The-Line angle and removes the temporary file.
+                    ctx.send(BackendCommand::ShotClipReady(ShotClipDownload {
+                        angle: Some(SWING_ANGLE),
+                        shot_id,
+                        ..download
+                    }));
                 }
                 Err(e) => {
                     ctx.logger.error(format!(
                         "FileTransfer: {file_name} download failed after {} ms: {e}",
                         started.elapsed().as_millis()
                     ));
-                    return;
                 }
-            }
-
-            let ctx_for_attach = ctx.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || {
-                crate::launch_monitor::mlm2pro::file_transfer::rotate_cache(&cache);
-                ctx_for_attach.attach_latest_shot_video(fps, &dest);
-            })
-            .await
-            {
-                ctx.logger
-                    .error(format!("FileTransfer: cache/attach task failed: {e}"));
             }
         });
     }
+
+    /// `9002 MLMRiffReady`: the Impact Vision high-speed frame zip of the
+    /// shot just announced by `9012` — both share the `RIFF_<ts>` stem, which
+    /// is how they are tied to the same shot. The device stores no second
+    /// video: like the official app, this downloads the zip over the same
+    /// `ZMQFileTransfer` channel, extracts the GS `%02d.png` frames and
+    /// generates the Impact Vision mp4 locally (see [`riff`]), then hands it
+    /// to the backend as the shot's second angle.
+    pub(super) fn handle_riff_ready(&self, value: &Value, ip: &str) {
+        self.trace_raw_event("MLMRiffReady", value);
+        let Some(announcement) = file_transfer::parse_shot_video_announcement(value) else {
+            self.ctx
+                .logger
+                .warn("RDC: evt9002 MLMRiffReady has no file name - Impact Vision skipped");
+            self.diag_evt("evt9002 MLMRiffReady", value);
+            return;
+        };
+        let stem = riff::riff_stem(&announcement.file_name);
+
+        if !self.ctx.get_settings().video.auto_download_shot_videos {
+            self.ctx.logger.warn(format!(
+                "RDC: Impact Vision {stem} skipped - shot video auto-download is disabled"
+            ));
+            return;
+        }
+
+        let ip = ip.trim().to_string();
+        if ip.is_empty() {
+            self.ctx
+                .logger
+                .warn("RDC: cannot fetch Impact Vision - no device IP known");
+            return;
+        }
+
+        let ctx = self.ctx.clone();
+        let sem = Arc::clone(&self.file_transfer_sem);
+        let file_name = announcement.file_name.clone();
+        // Now, not when the download is done: the next ball may be hit by then.
+        let shot_id = ctx.latest_shot_id();
+
+        tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                ctx.logger.warn(format!(
+                    "FileTransfer: {file_name} dropped - transfer queue closed"
+                ));
+                return;
+            };
+
+            ctx.logger.info(format!(
+                "FileTransfer: Impact Vision {stem} ready on device ({file_name})"
+            ));
+            let started = Instant::now();
+            let (zip_path, work_dir) = temp_riff_paths(&file_name);
+            let frames_dir = work_dir.join("frames");
+            // Outside `work_dir`, so cleaning the work directory up cannot
+            // take the generated clip with it.
+            let video = work_dir.with_extension("mp4");
+            let source = file_transfer::ZmqClipSource::new(ctx.clone(), ip);
+            let zip_announcement = crate::video::ShotClipAnnouncement {
+                file_name: file_name.clone(),
+                fps: 0,
+                shot_frame: 0,
+            };
+            let bytes = match source.fetch_clip(zip_announcement, zip_path.clone()).await {
+                Ok(download) => download.bytes,
+                Err(e) => {
+                    ctx.logger.error(format!(
+                        "FileTransfer: {file_name} download failed after {} ms: {e}",
+                        started.elapsed().as_millis()
+                    ));
+                    let _ = std::fs::remove_file(&zip_path);
+                    return;
+                }
+            };
+
+            // Extract + ffmpeg run off the async worker pool; every temporary
+            // file is removed afterwards, whatever the outcome.
+            let zip_for_task = zip_path.clone();
+            let generated = tokio::task::spawn_blocking(move || {
+                let frames = riff::extract_riff_zip(&zip_for_task, &frames_dir)?;
+                if frames == 0 {
+                    return Err("RIFF zip holds no impact frames".to_string());
+                }
+                if let Err(e) = riff::generate_impact_video(&frames_dir, &video) {
+                    let _ = std::fs::remove_file(&video);
+                    return Err(e);
+                }
+                Ok(video)
+            })
+            .await;
+
+            let _ = std::fs::remove_file(&zip_path);
+            let _ = std::fs::remove_dir_all(&work_dir);
+
+            match generated {
+                Ok(Ok(video)) => {
+                    ctx.logger.info(format!(
+                        "FileTransfer: Impact Vision {stem} generated ({bytes} byte zip) in {} ms",
+                        started.elapsed().as_millis()
+                    ));
+                    // The backend attaches it to the shot as the Impact
+                    // Vision angle and removes the temporary file.
+                    ctx.send(BackendCommand::ShotClipReady(ShotClipDownload {
+                        path: video,
+                        bytes,
+                        fps: riff::IMPACT_VIDEO_FPS,
+                        angle: Some(IMPACT_ANGLE),
+                        shot_id,
+                    }));
+                }
+                Ok(Err(e)) => {
+                    ctx.logger
+                        .error(format!("RDC: Impact Vision {stem} generation failed: {e}"))
+                }
+                Err(e) => ctx.logger.error(format!(
+                    "RDC: Impact Vision {stem} generation task failed: {e}"
+                )),
+            }
+        });
+    }
+}
+
+static TEMP_CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A unique temporary path for one downloaded shot clip. The file is a
+/// transfer scratch space only: [`BackendCommand::ShotClipReady`] hands it to
+/// the shot store, which moves it into `shots/` and deletes it on every
+/// failure path.
+fn temp_clip_path(file_name: &str) -> PathBuf {
+    let safe = file_transfer::safe_file_name(file_name);
+    let seq = TEMP_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "mlm2pro-shot-{pid}-{seq}-{safe}",
+        pid = std::process::id()
+    ))
+}
+
+/// Unique temporary paths for one `9002` RIFF download: the zip itself and a
+/// work directory for its extracted frames and the generated Impact Vision
+/// mp4. Both are removed once handled.
+fn temp_riff_paths(file_name: &str) -> (PathBuf, PathBuf) {
+    let safe = file_transfer::safe_file_name(file_name);
+    let seq = TEMP_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let zip = std::env::temp_dir().join(format!("mlm2pro-riff-{pid}-{seq}-{safe}"));
+    let work = std::env::temp_dir().join(format!("mlm2pro-riff-{pid}-{seq}.d"));
+    (zip, work)
 }

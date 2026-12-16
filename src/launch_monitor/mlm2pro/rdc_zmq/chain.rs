@@ -108,6 +108,10 @@ pub(super) struct RdcChain {
     pub(super) triggered: bool,
     /// GAP-04: user explicitly disarmed; suppresses post-shot auto re-arm.
     pub(super) user_disarmed: bool,
+    /// GAP-04: the user or the simulator asked for an ARM during this
+    /// connection. The device itself is never armed on connect (the .NET app
+    /// connects DISARMED); a post-shot `2008` only re-arms when this is set.
+    pub(super) arm_requested: bool,
     /// GAP-18: device announced `2025 Sleep`; next `ArmDevice` sends `10006` first.
     pub(super) sleeping: bool,
     /// `10004 ArmDevice` attempts in the current arm sequence; `0` when no ARM
@@ -145,6 +149,7 @@ impl RdcChain {
             in_session: false,
             triggered: false,
             user_disarmed: false,
+            arm_requested: false,
             sleeping: false,
             arm_attempts: 0,
             arm_ack_due: None,
@@ -260,9 +265,14 @@ pub(super) fn apply_device_state(chain: &mut RdcChain, state: i64) -> Option<boo
 }
 
 /// GAP-04: pure post-shot auto re-arm decision on `2008 DeviceDisarmed`.
+///
+/// Only re-arms when the user or the simulator asked for the ARM during this
+/// connection (`arm_requested`): like the .NET app, the device is never armed
+/// on its own — a shot that was never asked for leaves it disarmed.
 pub(super) fn rf1d_auto_rearm(was_triggered: bool, chain: &RdcChain) -> bool {
     was_triggered
         && chain.in_session
+        && chain.arm_requested
         && !chain.user_disarmed
         && chain.stage == ChainStage::Ready
         && !chain.halted
@@ -753,9 +763,13 @@ impl RdcZmqClient {
         true
     }
 
-    /// Decide what follows `StartSession`: an ARM the user asked for goes out
-    /// regardless; otherwise the alignment gate holds the device disarmed, or
-    /// it is armed right away when the gate is off.
+    /// Decide what follows `StartSession`: an ARM the user or the simulator
+    /// asked for goes out regardless; otherwise the device stays DISARMED —
+    /// like the .NET app it is never armed on connect — and the alignment
+    /// gate (when on) holds it and prompts for the alignment first.
+    ///
+    /// FW 4.1.19 repeats `9041` after every disarm. Those repeats return
+    /// early, so this decision is made once per connection.
     fn arm_or_hold_for_alignment(&self, chain: &mut RdcChain, outbox: &mut Vec<String>) {
         if std::mem::take(&mut chain.pending_arm) {
             chain.arm_due = None;
@@ -770,15 +784,10 @@ impl RdcZmqClient {
                 "RDC: session ready - ARM held until the unit is aligned (AlignmentGateEnabled)",
             );
             self.ctx.begin_alignment_hold();
-        } else if chain.user_disarmed {
-            self.ctx
-                .logger
-                .info("RDC: session ready - left disarmed (DISARM requested while connecting)");
         } else {
-            self.ctx
-                .logger
-                .info("RDC: session ready - auto-arming (10004)");
-            self.send_arm(chain, outbox);
+            self.ctx.logger.info(
+                "RDC: session ready - left disarmed; only the user's ARM or a simulator 201 arms it",
+            );
         }
     }
 
@@ -855,6 +864,21 @@ impl RdcZmqClient {
     /// An explicit request supersedes any earlier disarm and starts a fresh
     /// attempt budget, as each new arm intent does.
     pub(super) fn request_arm(&self, chain: &mut RdcChain, outbox: &mut Vec<String>) {
+        self.request_arm_inner(chain, outbox, true);
+    }
+
+    /// `session_intent`: the request came from the user or the simulator, so
+    /// a post-shot `2008` may re-arm it ([`rf1d_auto_rearm`]). An alignment
+    /// preview ARM does not count.
+    fn request_arm_inner(
+        &self,
+        chain: &mut RdcChain,
+        outbox: &mut Vec<String>,
+        session_intent: bool,
+    ) {
+        if session_intent {
+            chain.arm_requested = true;
+        }
         chain.user_disarmed = false;
         cancel_arm_retry(chain);
         match arm_disposition(chain.stage, chain.halted) {
@@ -884,30 +908,33 @@ impl RdcZmqClient {
 
     /// ARM asked for by the simulator (OpenConnect `201`), not by the user.
     ///
-    /// Dropped while the session is starting: [`Self::arm_or_hold_for_alignment`]
-    /// then arms or holds on its own, and a queued ARM would look like an
-    /// explicit one and skip the alignment.
+    /// Dropped while the alignment hold waits for the user. While the session
+    /// is still starting it is kept as a queued ARM when nothing holds it
+    /// (the session-ready handler then sends it); with the alignment gate on
+    /// it is dropped, so a queued ARM cannot look like an explicit one and
+    /// skip the alignment.
     pub(super) fn request_auto_arm(&self, chain: &mut RdcChain, outbox: &mut Vec<String>) {
         if self.ctx.awaiting_alignment() {
             self.ctx
                 .logger
                 .debug("RDC: simulator ARM ignored - waiting for the alignment to finish");
-        } else if chain.stage != ChainStage::Ready {
+        } else if chain.stage == ChainStage::Ready || !self.ctx.alignment_gate_active() {
+            self.ctx.clear_user_disarmed();
+            self.request_arm(chain, outbox);
+        } else {
             self.ctx.logger.debug(format!(
                 "RDC: simulator ARM ignored - session start decides (stage={:?})",
                 chain.stage
             ));
-        } else {
-            self.ctx.clear_user_disarmed();
-            self.request_arm(chain, outbox);
         }
     }
 
     /// ARM that only feeds an alignment preview (Shot Vision camera, tilt
-    /// stream). Never queued as the session's ARM, so it cannot skip the gate.
+    /// stream). Never queued as the session's ARM, so it cannot skip the
+    /// gate, and it does not count as a user/simulator ARM request.
     pub(super) fn request_preview_arm(&self, chain: &mut RdcChain, outbox: &mut Vec<String>) {
         if chain.stage == ChainStage::Ready || !self.ctx.alignment_gate_active() {
-            self.request_arm(chain, outbox);
+            self.request_arm_inner(chain, outbox, false);
         } else {
             self.ctx
                 .logger

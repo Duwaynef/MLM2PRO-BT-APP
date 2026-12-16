@@ -5,8 +5,9 @@
 //! Layout mirrors the Settings page: a 220 px left `SidePanel` of grouped
 //! pill buttons and a scrolling content column on the right.
 
-use crate::state::UiState;
-use crate::ui::{theme, AppShell};
+use crate::state::{BackendCommand, UiState, UpdateInstallState};
+use crate::ui::{theme, update_progress_label, AppShell};
+use crate::updates;
 use eframe::egui;
 use egui::text::LayoutJob;
 use std::sync::OnceLock;
@@ -887,7 +888,13 @@ fn render_about(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label("Version:");
-            theme::pill(ui, concat!("v", env!("CARGO_PKG_VERSION")), palette.accent);
+            let version = updates::current_version_display();
+            if updates::is_preview_build() {
+                theme::pill(ui, &version, palette.accent);
+                theme::pill(ui, "Preview Build", theme::BLUE_GREY);
+            } else {
+                theme::pill(ui, &format!("v{version}"), palette.accent);
+            }
         });
     });
 
@@ -896,37 +903,7 @@ fn render_about(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         ui.set_width(ui.available_width());
         theme::section_title(ui, "Updates");
         ui.add_space(6.0);
-        match &state.update_url {
-            Some(url) => {
-                ui.horizontal(|ui| {
-                    theme::pill(ui, "Update Available", theme::DANGER);
-                    ui.label("A newer version of the app has been released.");
-                });
-                ui.add_space(6.0);
-                if ui
-                    .add(theme::accent_button(ui.ctx(), "Download the New Version"))
-                    .on_hover_text(url.as_str())
-                    .clicked()
-                {
-                    let _ = open::that(url);
-                }
-            }
-            None => {
-                ui.horizontal(|ui| {
-                    theme::pill(ui, "Up to Date", theme::OK);
-                    ui.label("No newer version was found when the app started.");
-                });
-            }
-        }
-        ui.add_space(6.0);
-        ui.small(
-            "The app checks GitHub for new releases each time it starts. When one is found, \
-             an Update Available button also appears in the top bar.",
-        );
-        ui.add_space(6.0);
-        if ui.button("Open Releases Page").clicked() {
-            let _ = open::that(RELEASES_URL);
-        }
+        render_updates(app, ui, state);
     });
 
     ui.add_space(12.0);
@@ -999,6 +976,107 @@ fn render_about(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 ui.label("•");
                 ui.hyperlink_to(name, url);
             });
+        }
+    });
+}
+
+/// Content of the Updates card.
+fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let install_state = &state.update_install_state;
+    let busy = install_state.is_busy();
+
+    match &state.available_update {
+        Some(update) => {
+            ui.horizontal_wrapped(|ui| {
+                theme::pill(ui, "Update Available", theme::DANGER);
+                ui.label(format!("{} has been released.", update.tag_name));
+                if update.is_prerelease {
+                    theme::pill(ui, "Preview Build", theme::BLUE_GREY);
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let download = if update.can_self_update() {
+                    let install = theme::accent_button(ui.ctx(), "Install Update & Restart");
+                    if ui.add_enabled(!busy, install).clicked() {
+                        app.ctx.send(BackendCommand::InstallUpdate);
+                    }
+                    // The way out if this app cannot replace itself.
+                    matches!(install_state, UpdateInstallState::Error(_))
+                        && ui.button("Download Manually").clicked()
+                } else {
+                    let download = theme::accent_button(ui.ctx(), "Download the New Version");
+                    ui.add(download)
+                        .on_hover_text(update.html_url.as_str())
+                        .clicked()
+                };
+                if download {
+                    let _ = open::that(&update.html_url);
+                }
+            });
+        }
+        None if *install_state == UpdateInstallState::Idle => {
+            ui.horizontal_wrapped(|ui| {
+                theme::pill(ui, "Up to Date", theme::OK);
+                ui.label("No newer version was found.");
+            });
+        }
+        None => {}
+    }
+
+    match install_state {
+        UpdateInstallState::Idle => {}
+        UpdateInstallState::Error(reason) => {
+            ui.add_space(6.0);
+            let color = theme::Palette::of(ui.ctx()).strong;
+            ui.label(egui::RichText::new(reason).color(color));
+        }
+        UpdateInstallState::Downloading {
+            downloaded,
+            total: Some(total @ 1..),
+        } => {
+            ui.add_space(6.0);
+            ui.add(egui::ProgressBar::new(
+                *downloaded as f32 / *total as f32,
+            ));
+            ui.label(update_progress_label(install_state));
+        }
+        _ => {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(update_progress_label(install_state));
+            });
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.small(
+        "The app checks GitHub for new releases each time it starts. When one is found, \
+         an Update Available button also appears in the top bar.",
+    );
+    ui.add_space(6.0);
+    let always = updates::is_preview_build();
+    let mut previews = always || state.settings.application_settings.check_preview_updates;
+    let checkbox = egui::Checkbox::new(&mut previews, "Include preview/test builds");
+    if ui.add_enabled(!always && !busy, checkbox).changed() {
+        app.ctx
+            .update_settings(|s| s.application_settings.check_preview_updates = previews);
+        app.ctx.send(BackendCommand::CheckForUpdates);
+    }
+    ui.small(if always {
+        "This is a preview build, so newer previews are always offered."
+    } else {
+        "Previews are for testing new features and may have bugs."
+    });
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        let check = egui::Button::new("Check for Updates");
+        if ui.add_enabled(!busy, check).clicked() {
+            app.ctx.send(BackendCommand::CheckForUpdates);
+        }
+        if ui.button("Open Releases Page").clicked() {
+            let _ = open::that(RELEASES_URL);
         }
     });
 }

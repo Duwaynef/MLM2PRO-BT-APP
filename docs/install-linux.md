@@ -1,13 +1,13 @@
 # Installing on Linux
 
-This guide covers downloading and extracting the Linux build, making sure Bluetooth (BlueZ) is running, installing the optional FFmpeg video tool, allowing camera access for putting, and adding a menu icon.
+This guide covers downloading and extracting the Linux build, making sure Bluetooth (BlueZ) is running, the bundled FFmpeg video tool, allowing camera access for putting, and adding a menu icon.
 
 ## What You Need
 
 - **A 64-bit (x86_64) Linux PC** with a desktop (X11 or Wayland).
 - **Bluetooth Low Energy (Bluetooth 4.0 or newer)**, built in or a USB adapter.
 - **BlueZ**, the standard Linux Bluetooth service (installed on almost every desktop distro).
-- **Optional:** **FFmpeg** for the alignment camera and shot video replays, and a **webcam** for putting.
+- **Optional:** a **webcam** for putting. (FFmpeg for the alignment camera and shot video replays is bundled.)
 
 ## Step 1: Download and Extract
 
@@ -21,6 +21,8 @@ tar -xzf mlm2pro-bt-app-linux-x86_64.tar.gz
 
 3. You now have a folder called **mlm2pro-bt-app-linux-x86_64** containing:
    - **mlm2pro-bt-app** (the app)
+   - **ffmpeg** (the bundled FFmpeg, LGPL build — used for the alignment camera and shot video replays)
+   - **FFMPEG-LICENSE.txt** and **FFMPEG-COPYING.txt** (FFmpeg attribution notice and license text)
    - **mlm2pro-bt-app.desktop** and **mlm2pro-bt-app.png** (optional menu entry and icon)
    - **README.md** and **LICENSE.txt**
 
@@ -59,9 +61,11 @@ bluetoothctl power on
 
 **Pairing:** In **Bluetooth Only (3rd-Party)** mode you pair the MLM2PRO once (see [Connecting Your Launch Monitor](launch-monitor.md)). You can use your desktop's Bluetooth settings, or `bluetoothctl` in a terminal. In **Wi-Fi + Bluetooth** mode no pairing is needed.
 
-## Step 3: Install FFmpeg (Optional, for Video)
+## Step 3: FFmpeg (already included)
 
-**FFmpeg** is a free video tool. The app uses it for the live **Alignment** camera and **shot video replays**. Shot data and simulators work fine without it.
+**FFmpeg** is a free video tool. The app uses it for the live **Alignment** camera and **shot video replays**. The Linux release already bundles an **LGPL FFmpeg build** as **ffmpeg** next to the app — nothing to install, and its license and attribution notice are in **FFMPEG-LICENSE.txt**.
+
+The app finds FFmpeg next to the program first, then anywhere on your PATH, then in `/usr/local/bin` and `/usr/bin` (handy when a desktop launcher passes a minimal PATH). The bundled binary always wins, so you only need a system FFmpeg if you prefer one with more codecs:
 
 | Distro | Command |
 | --- | --- |
@@ -69,13 +73,11 @@ bluetoothctl power on
 | Arch / CachyOS / Manjaro | `sudo pacman -S ffmpeg` |
 | Fedora | `sudo dnf install ffmpeg` (enable RPM Fusion first for the full version) |
 
-Check it:
+Check the bundled one:
 
 ```bash
-ffmpeg -version
+./ffmpeg -version
 ```
-
-The app finds FFmpeg next to the program, anywhere on your PATH, or in `/usr/local/bin` and `/usr/bin` (handy when a desktop launcher passes a minimal PATH). **Restart the app** after installing.
 
 ## Step 4: Camera Permission (Only for Webcam Putting)
 

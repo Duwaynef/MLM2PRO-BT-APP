@@ -10,7 +10,8 @@
 //!   (FW 3.x).
 //!
 //! [`alignment`] holds the camera stream and tilt protocol, [`file_transfer`]
-//! the shot clip downloads, [`state`] what the MLM2PRO windows display.
+//! the shot clip downloads, [`riff`] the `9002 MLMRiffReady` Impact Vision
+//! archives, [`state`] what the MLM2PRO windows display.
 
 pub mod alignment;
 pub mod bluetooth;
@@ -24,12 +25,13 @@ mod monitor;
 pub mod native_ble;
 pub mod native_crypto;
 pub mod rdc_zmq;
+pub mod riff;
 pub mod rhost;
 pub mod settings;
 pub mod state;
 pub mod ui;
 pub mod web_api;
 
-pub use mode::ConnectionMode;
+pub use mode::{ConnectionMode, WifiMode};
 pub use monitor::{Mlm2ProCommand, DESCRIPTOR};
-pub use state::{Mlm2ProContext, Mlm2ProView, LM_STATUS_ALIGN_UNIT};
+pub use state::{Mlm2ProContext, Mlm2ProView, LM_STATUS_ALIGN_UNIT, LM_STATUS_CONNECTED};

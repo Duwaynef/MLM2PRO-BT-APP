@@ -34,7 +34,7 @@ Below that, **Shot Data** lists your shots with these columns: **Shot**, **Resul
 - **Clear List Only** empties the table. The shots stay saved, so you can load them as a session, and they are listed again after a restart if **Load Previous Shots on Startup** is on.
 - **Delete ... From Disk** deletes every shot in the table and its videos for good. While an earlier session is loaded, that is only this session.
 
-**How many shots are kept** is controlled in **Settings** -> **Video & Alignment**: **Keep All Saved Shots** (default, nothing is ever deleted) or, with it unticked, **Maximum Saved Shots** (default 50; the oldest are removed automatically).
+**Nothing is ever deleted automatically.** Shots and their videos stay in the `shots` folder until you delete them yourself — with **Delete ... From Disk** above, or a session's **Delete...** in the Sessions window.
 
 ## Sessions
 
@@ -92,9 +92,8 @@ The exact path for saved shots is also shown at the bottom of **Settings** -> **
 | **Settings.json** | All your settings. Wi-Fi password and security keys are stored encrypted. |
 | **appLog.log** | The app's log, useful when asking for help. |
 | **appLog-....log** | Older logs, if **Keep Backup of Previous Log File** is on (**Settings** -> **Debug**). |
-| **shots/session-.../** | One folder per session: `shots.csv` (all numbers), and for each shot a `.json` file and its `_angle_1.mp4` / `_angle_2.mp4` videos. |
+| **shots/session-.../** | One folder per session: `shots.csv` (all numbers), and for each shot a `.json` file and its `_angle_1.mp4` (Down-The-Line swing) / `_angle_2.mp4` (Impact Vision) videos. |
 | **shots/shot-.../** | A shot saved on its own (older versions, or **Save Each Session in Its Own Folder** off): `meta.json`, `angle_1.mp4`, `angle_2.mp4`. The CSV of such a session is `shots/session-....csv`. |
-| **shot_videos/** | Temporary download area for video clips. |
 | **Export/** | Your CSV exports (unless you chose another **Shot Export Folder**). |
 | **Settings.json.before-import-...** | Your previous settings, kept each time you import settings. |
 | **Settings.json.before-upgrade-...** | Your settings file from an older version of the app, kept when the app converts it to the current format. |

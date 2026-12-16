@@ -79,7 +79,7 @@ fn render_body(
     let Some(shot) = state.shot(ui_state).cloned() else {
         ui.label(
             egui::RichText::new(format!(
-                "Shot {} is no longer in the shots/ folder (pruned?).",
+                "Shot {} is no longer in the shots/ folder (deleted?).",
                 state.shot_id
             ))
             .weak(),
@@ -157,5 +157,13 @@ mod tests {
         let st2 = ShotReplayWindowState::open(&two);
         assert_eq!(st2.title, "MLM2PRO — Shot Replay · shot-0002-2");
         assert_eq!(st2.player.angle, ReplayAngle::SideBySide);
+
+        // The swing video failed or is still on its way: show what there is.
+        let mut impact = sample_shot("shot-0003-3", 2);
+        impact.angle1 = None;
+        let st3 = ShotReplayWindowState::open(&impact);
+        assert_eq!(st3.player.angle, ReplayAngle::Angle2);
+        assert!(!ReplayAngle::Angle1.available(&impact));
+        assert!(!ReplayAngle::SideBySide.available(&impact));
     }
 }

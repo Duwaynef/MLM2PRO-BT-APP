@@ -662,7 +662,8 @@ impl RHostClient {
 
         let club = self.ctx.current_club();
         self.send_club_info(&club);
-        self.arm();
+        // Like the .NET app and the FW 4.x RDC path, the session connects
+        // DISARMED: only an explicit user ARM or a simulator `201` arms it.
     }
 
     pub fn disconnect(&self) {

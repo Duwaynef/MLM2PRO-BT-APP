@@ -610,17 +610,26 @@ impl OpenConnectManager {
     /// Try to connect once.
     pub fn connect(&mut self) {
         if !self.connecting.load(Ordering::SeqCst) {
-            self.start_connecting(None);
+            self.start_connecting(None, false);
+        }
+    }
+
+    /// The startup one-shot attempt: never blocks the caller, and a failure
+    /// only reports `NOT CONNECTED` (the simulator may simply not be running
+    /// yet), not the error state a manual connect shows.
+    pub fn connect_at_startup(&mut self) {
+        if !self.connecting.load(Ordering::SeqCst) {
+            self.start_connecting(None, true);
         }
     }
 
     /// Keep trying until the simulator, which was just launched, accepts the
     /// connection. Replaces an attempt that is already running.
     pub fn connect_when_ready(&mut self, patience: Duration) {
-        self.start_connecting(Some(Instant::now() + patience));
+        self.start_connecting(Some(Instant::now() + patience), false);
     }
 
-    fn start_connecting(&mut self, wait_until: Option<Instant>) {
+    fn start_connecting(&mut self, wait_until: Option<Instant>, startup: bool) {
         let my_gen = {
             // A running attempt must not succeed between the check and the new
             // generation.
@@ -670,11 +679,20 @@ impl OpenConnectManager {
             let stream = match result {
                 Ok(stream) => stream,
                 Err(e) => {
-                    shared.ctx.logger.error(format!(
-                        "OpenConnectTCPClient: Failed to connect to {addr}: {e}"
-                    ));
+                    if startup {
+                        shared.ctx.logger.info(format!(
+                            "OpenConnectTCPClient: GSPro was not reachable at startup ({e}); \
+                             use Connect once it is running, or enable auto-start."
+                        ));
+                    } else {
+                        shared.ctx.logger.error(format!(
+                            "OpenConnectTCPClient: Failed to connect to {addr}: {e}"
+                        ));
+                    }
                     let status = if wait_until.is_some() {
                         "NOT CONNECTED, SIMULATOR NOT FOUND"
+                    } else if startup {
+                        "NOT CONNECTED"
                     } else {
                         "SERVER ERROR"
                     };
@@ -751,7 +769,7 @@ impl OpenConnectManager {
                     .warn("Reconnecting to OpenConnect API using updated settings.");
                 // Still waiting for the simulator: go on at the new address.
                 let waiting = self.wait_until.filter(|until| *until > Instant::now());
-                self.start_connecting(waiting);
+                self.start_connecting(waiting, false);
             }
         }
     }
@@ -1217,6 +1235,36 @@ mod tests {
         sleep(Duration::from_millis(1300)).await;
         assert_eq!(ctx.snapshot().gspro_status, "DISCONNECTED");
         assert!(!mgr.connecting.load(Ordering::SeqCst));
+    }
+
+    /// The startup one-shot never blocks and does not leave the app looking
+    /// broken when GSPro is not running yet: a clean `NOT CONNECTED`.
+    #[tokio::test]
+    async fn startup_connect_is_non_blocking_and_clean_without_gspro() {
+        let (ctx, _cmd_rx) = test_ctx();
+        let (_closed, port) = closed_port();
+        set_test_endpoint(&ctx, "127.0.0.1", port);
+        let mut mgr = OpenConnectManager::new(ctx.clone());
+
+        let started = Instant::now();
+        mgr.connect_at_startup();
+        // The call itself returned without waiting for the connect attempt.
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // The attempt ends on its own (each port has a 2 s timeout).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while mgr.connecting.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the startup attempt must finish"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(ctx.snapshot().gspro_status, "NOT CONNECTED");
+        assert!(!mgr.is_connected());
+        // The Connect button works again and reports the error state.
+        mgr.connect();
+        wait_for_status(&ctx, "SERVER ERROR").await;
     }
 
     #[tokio::test]

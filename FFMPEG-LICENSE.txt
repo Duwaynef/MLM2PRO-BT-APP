@@ -1,0 +1,58 @@
+FFMPEG-LICENSE.txt — bundled FFmpeg license and attribution notice
+===================================================================
+
+MLM2PRO-BT-APP can ship an FFmpeg binary next to its own executable. The
+Windows and Linux release archives bundle FFmpeg built as an **LGPL** variant
+(no GPL-only or non-free components); the app uses it strictly as a separate
+subprocess (live camera decoding, shot-replay decoding, and encoding of the
+putt replay and Impact Vision clips), which keeps the app's own MIT license
+unaffected.
+
+What is bundled
+---------------
+
+* FFmpeg (LGPL build), from the BtbN/FFmpeg-Builds project:
+  - Project:      https://github.com/BtbN/FFmpeg-Builds
+  - Upstream:     https://ffmpeg.org (source: https://github.com/FFmpeg/FFmpeg)
+  - Download tag: https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest
+  - Windows:      ffmpeg-master-latest-win64-lgpl.zip
+  - Linux (x86_64): ffmpeg-master-latest-linux64-lgpl.tar.xz
+  - The exact build's version, configuration and component licenses can be
+    printed by the bundled binary itself:  ffmpeg -version
+  - macOS releases intentionally bundle nothing (BtbN builds are Windows and
+    Linux only); install FFmpeg from a package manager of your choice (the app
+    finds it on your PATH).
+
+Licenses
+--------
+
+* FFmpeg itself: GNU Lesser General Public License, version 3 or later. (FFmpeg
+  is LGPL v2.1 or later; BtbN configures it with --enable-version3.)
+  Full text: FFMPEG-COPYING.txt next to this file, taken from the same BtbN
+  archive as the binary, and https://www.gnu.org/licenses/lgpl-3.0.txt
+  The LGPL build is configured without GPL-only components (no libx264 /
+  libx265) and without non-free components, per the BtbN/FFmpeg-Builds
+  "lgpl" variant. Source code for the exact build is available from the
+  BtbN/FFmpeg-Builds repository above (the release notes name the FFmpeg
+  commit each build was made from).
+
+* OpenH264 (Cisco's H.264 encoder, linked into the bundled builds and used as
+  the app's primary CPU software H.264 fallback): BSD 2-Clause License.
+  - Source:       https://github.com/cisco/openh264
+  - License text: https://github.com/cisco/openh264/blob/master/LICENSE
+  - Copyright (c) Cisco and/or its affiliates.
+
+* Every other library inside the bundled FFmpeg (zlib, libvpx, libopus,
+  libwebp, lame, libass, freetype, etc.) keeps its own license; `ffmpeg -version`
+  on the bundled binary lists which ones are compiled in, and the BtbN
+  repository names the source of each.
+
+Your obligations
+----------------
+
+Using the bundled binary as a subprocess leaves you free to use MLM2PRO-BT-APP
+as is. If you redistribute the bundled FFmpeg binary, keep this notice, the
+LGPL text (or a pointer to it), and make the corresponding buildable source
+available for FFmpeg and OpenH264 as those licenses require.
+
+The app's own license: see LICENSE.txt (MIT).

@@ -187,6 +187,9 @@ pub(super) const EVT_API_AUTH_RESULT: i64 = 9039;
 pub(super) const EVT_SESSION_ENDED: i64 = 9042;
 /// `APIEvent::MLMFileReady` (9012).
 pub(super) const EVT_MLM_FILE_READY: i64 = 9012;
+/// `APIEvent::MLMRiffReady` (9002): the Impact Vision high-speed frame zip
+/// of the same shot as the `9012` swing video (shared `RIFF_<ts>` stem).
+pub(super) const EVT_MLM_RIFF_READY: i64 = 9002;
 /// `APIEvent::SessionStarted` (9041).
 pub const EVT_SESSION_STARTED: i64 = 9041;
 
@@ -284,6 +287,7 @@ pub(super) enum RdcEvent {
     RtspStreamStopped,
     BallAlignment,
     FileReady,
+    RiffReady,
     Unknown(i64),
 }
 
@@ -691,6 +695,7 @@ pub(super) fn classify_rdc_event(message: &Value) -> Option<RdcEvent> {
         }
         crate::launch_monitor::mlm2pro::alignment::EVT_BALL_ALIGNMENT => RdcEvent::BallAlignment,
         EVT_MLM_FILE_READY => RdcEvent::FileReady,
+        EVT_MLM_RIFF_READY => RdcEvent::RiffReady,
         other => RdcEvent::Unknown(other),
     })
 }

@@ -41,6 +41,13 @@ pub struct ShotClipDownload {
     pub path: PathBuf,
     pub bytes: u64,
     pub fps: u32,
+    /// Which angle slot of the shot this clip belongs to (`1` = first angle,
+    /// `2` = second angle, e.g. the MLM2PRO's Impact Vision clip). `None`
+    /// lets the shot store fill the first free slot.
+    pub angle: Option<u8>,
+    /// Id of the stored shot the clip was announced for. `None` means the newest
+    /// one, which may be another by the time a download is finished.
+    pub shot_id: Option<String>,
 }
 
 /// Live video control. Starting and stopping are requests: the outcome shows up

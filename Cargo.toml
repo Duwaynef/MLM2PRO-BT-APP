@@ -25,6 +25,12 @@ rand = "0.8"
 dirs = "6"
 open = "5"
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+# Raw-deflate inflate for the `9002 MLMRiffReady` Impact Vision zip
+# (`src/launch_monitor/mlm2pro/riff.rs`) and gzip for the self-updater
+# (`src/updates.rs`). Both are part of flate2's default features.
+flate2 = "1"
+# Checksums of the self-updater (`src/updates.rs`).
+sha2 = "0.10"
 anyhow = "1"
 log = { version = "0.4", features = ["std"] }
 nokhwa = { version = "0.10", features = ["input-native"] }
@@ -44,6 +50,17 @@ display-info = "0.5"
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
 x11rb = { version = "0.13", features = ["randr"] }
 winit = { version = "0.30", default-features = false, features = ["x11"] }
+
+# Release archives (`src/updates.rs`).
+[target.'cfg(windows)'.dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(windows))'.dependencies]
+tar = { version = "0.4", default-features = false }
+
+# Windows archives are tested everywhere.
+[dev-dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

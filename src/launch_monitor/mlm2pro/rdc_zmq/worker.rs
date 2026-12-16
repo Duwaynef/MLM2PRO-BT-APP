@@ -221,6 +221,9 @@ impl RdcZmqClient {
                             }
                         }
                         Some(RdcOutbound::Disarm) => {
+                            // An alignment preview arms the device again later;
+                            // that must not bring the re-arm after shots back.
+                            chain.arm_requested = false;
                             client.push_disarm_packet(&mut chain, &mut outbox);
                         }
                         Some(RdcOutbound::StartCameraStream(camera_id)) => {
@@ -532,6 +535,9 @@ impl RdcZmqClient {
                 }
                 Some(RdcEvent::FileReady) => {
                     self.handle_file_ready(&message, ip);
+                }
+                Some(RdcEvent::RiffReady) => {
+                    self.handle_riff_ready(&message, ip);
                 }
                 Some(RdcEvent::Unknown(other)) => {
                     self.log_full(&format!("evt{other}"), &redact_value_to_string(&message));

@@ -178,6 +178,26 @@ async fn mode_switch_waits_for_a_running_teardown() {
 }
 
 #[tokio::test]
+async fn wifi_mode_switch_rebuilds_the_native_session() {
+    let f = Fixture::new("wifi-mode", ConnectionMode::NativeWifi);
+    f.ctx.set_lm_status("CONNECTED, READY");
+    f.ctx.update_settings(|s| {
+        s.monitors.mlm2pro.native_wifi.wifi_mode = WifiMode::DirectAp;
+    });
+    f.monitor.settings_changed().await;
+    assert_eq!(
+        f.monitor.status().text,
+        "DISCONNECTED",
+        "the unit has to be asked again which network it joins"
+    );
+
+    // A save that changes nothing leaves the link alone.
+    f.ctx.set_lm_status("CONNECTED, READY");
+    f.monitor.settings_changed().await;
+    assert_eq!(f.monitor.status().text, "CONNECTED, READY");
+}
+
+#[tokio::test]
 async fn status_reports_the_link_per_mode() {
     let ble = Fixture::new("status-ble", ConnectionMode::ThirdPartyBle);
     for (text, link) in [

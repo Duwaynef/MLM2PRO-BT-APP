@@ -834,34 +834,19 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             .video_options(left, &mut app.settings_draft);
         let v = &mut app.settings_draft.video;
         if left
-            .checkbox(&mut v.keep_all_shots, "Keep All Saved Shots")
+            .checkbox(
+                &mut v.auto_open_shot_replay,
+                "Open Shot Replay After Each Shot",
+            )
             .on_hover_text(
-                "Keep all shot history and videos forever. Uncheck to limit how many \
-                     saved shots are kept (oldest are removed automatically).",
+                "Open the Shot Replay window automatically when a new shot video has been \
+                     downloaded, with Angle 1 (Down-The-Line) and Angle 2 (Impact) switches \
+                     when both exist.",
             )
             .changed()
         {
             app.settings_dirty = true;
         }
-        let keep_all = v.keep_all_shots;
-        left.horizontal(|ui| {
-            ui.label("Maximum Saved Shots:");
-            let mut max_keep = v.max_shots_to_keep as i64;
-            let resp = ui
-                .add_enabled(
-                    !keep_all,
-                    egui::DragValue::new(&mut max_keep)
-                        .range(1..=10_000)
-                        .suffix(" shots")
-                        .speed(1.0),
-                )
-                .on_hover_text("Active when \"Keep All Saved Shots\" is unchecked.")
-                .on_disabled_hover_text("Active when \"Keep All Saved Shots\" is unchecked.");
-            if resp.changed() {
-                v.max_shots_to_keep = max_keep.max(1) as usize;
-                app.settings_dirty = true;
-            }
-        });
         if left
             .checkbox(
                 &mut v.auto_load_shot_history,
@@ -951,6 +936,7 @@ pub(super) fn sync_live_settings(draft: &mut AppSettings, live: &AppSettings) {
     app.dark_theme = live_app.dark_theme;
     app.theme = live_app.theme;
     app.high_contrast = live_app.high_contrast;
+    app.check_preview_updates = live_app.check_preview_updates;
 }
 
 fn open_exe_picker(
@@ -1051,8 +1037,7 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     // Video (preserve alignment_overlay_enabled; alignment_gate_enabled persists
     // immediately when toggled)
     target.video.auto_download_shot_videos = draft.video.auto_download_shot_videos;
-    target.video.keep_all_shots = draft.video.keep_all_shots;
-    target.video.max_shots_to_keep = draft.video.max_shots_to_keep;
+    target.video.auto_open_shot_replay = draft.video.auto_open_shot_replay;
     target.video.auto_load_shot_history = draft.video.auto_load_shot_history;
     target.video.group_shots_by_session = draft.video.group_shots_by_session;
     target.video.auto_resume_tilt_stream = draft.video.auto_resume_tilt_stream;
@@ -1177,6 +1162,7 @@ mod tests {
     use super::merge_settings_draft;
     use crate::launch_monitor::mlm2pro::settings::CachedKmsCredentials;
     use crate::launch_monitor::mlm2pro::ConnectionMode;
+    use crate::launch_monitor::mlm2pro::WifiMode;
     use crate::launch_monitor::square_golf::settings::{ModelSelection, SpinSource};
     use crate::launch_monitor::LaunchMonitorKind;
     use crate::logger::LogLevel;
@@ -1200,6 +1186,7 @@ mod tests {
         s.application_settings.rotate_log_on_startup = false;
         s.application_settings.backup_log_on_rotate = true;
         s.application_settings.ui_scale_percent = 137;
+        s.application_settings.check_preview_updates = true;
 
         s.open_connect.auto_start_gs_pro = true;
         s.open_connect.skip_gs_pro_launcher = true;
@@ -1225,6 +1212,7 @@ mod tests {
         s.launch_monitor.custom_export_path = "DistinctiveExport".to_string();
         s.monitors.mlm2pro.known_bluetooth_ids = vec!["distinctive-id-1".to_string()];
 
+        s.monitors.mlm2pro.native_wifi.wifi_mode = WifiMode::DirectAp;
         s.monitors.mlm2pro.native_wifi.wifi_ssid = "DistinctiveSSID".to_string();
         s.monitors.mlm2pro.native_wifi.wifi_password = "DistinctivePass".to_string();
         s.monitors.mlm2pro.native_wifi.algo_mode = 42;
@@ -1280,8 +1268,7 @@ mod tests {
         s.video.video_fps = 30;
         s.video.video_width = 1280;
         s.video.video_height = 720;
-        s.video.keep_all_shots = false;
-        s.video.max_shots_to_keep = 7;
+        s.video.auto_open_shot_replay = false;
         s.video.auto_load_shot_history = false;
         s.video.group_shots_by_session = false;
         s.video.auto_resume_tilt_stream = false;
@@ -1300,6 +1287,7 @@ mod tests {
         "Monitors.SquareGolf.BallWindow",
         "Monitors.SquareGolf.TargetAngle",
         // Application: theme/scale/console persist immediately on toggle.
+        "ApplicationSettings.CheckPreviewUpdates",
         "ApplicationSettings.DarkTheme",
         "ApplicationSettings.Theme",
         "ApplicationSettings.HighContrast",
@@ -1579,8 +1567,7 @@ mod tests {
                 "Require Alignment Before Session",
                 "Automatically Download Shot Videos",
                 "Keep Alignment Level Sensor Active",
-                "Keep All Saved Shots",
-                "Maximum Saved Shots:",
+                "Open Shot Replay After Each Shot",
                 "Load Previous Shots on Startup",
                 "Save Each Session in Its Own Folder",
             ],
@@ -1619,6 +1606,7 @@ mod tests {
         assert!(draft.open_connect.enable_api_relay);
         let app = &draft.application_settings;
         assert!(app.high_contrast && !app.dark_theme);
+        assert!(app.check_preview_updates);
         assert_eq!(app.theme, AppTheme::Nordic);
         assert_eq!(
             draft.open_connect.gs_pro_port, 1234,

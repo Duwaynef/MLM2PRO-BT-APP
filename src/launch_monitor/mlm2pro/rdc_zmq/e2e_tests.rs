@@ -1018,13 +1018,14 @@ async fn tc_e2e08_alignment_gate_holds_arm_until_start_session() {
     h.cleanup();
 }
 
-/// TC-E2E09: the session arms itself when the gate is off, and in `--headless`
-/// even when the gate is on.
+/// TC-E2E09: the session never arms itself (the .NET behaviour). With the gate
+/// off or in `--headless` it connects DISARMED — no `10004` without a request
+/// — and an explicit ARM, the user's or the simulator's `201`, arms it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tc_e2e09_session_auto_arms_without_gate_or_headless() {
+async fn tc_e2e09_session_stays_disarmed_until_asked_to_arm() {
     for (gate_off, headless) in [(true, false), (false, true)] {
         let h = Harness::new(
-            "auto-arm",
+            "disarmed-until-asked",
             ScriptOpts {
                 gate_off,
                 headless,
@@ -1033,14 +1034,30 @@ async fn tc_e2e09_session_auto_arms_without_gate_or_headless() {
         )
         .await;
         h.connect().await;
+        // Let the chain run to READY, plus time any blind ARM would show up.
         wait_until(Instant::now() + Duration::from_secs(15), || {
+            (h.log().count(10002) >= 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            h.log().count(10004),
+            0,
+            "no ARM without a request: {:?}",
+            h.log().ids()
+        );
+        let snap = h.client.ctx.snapshot();
+        assert_eq!(snap.alignment_prompt_seq, 0);
+        assert!(!snap.awaiting_alignment());
+        assert!(!h.client.is_armed());
+
+        // The user's ARM (or a simulator 201) arms it.
+        h.client.arm();
+        wait_until(Instant::now() + Duration::from_secs(10), || {
             h.client.is_armed().then_some(())
         })
         .await;
         assert_eq!(h.log().count(10004), 1);
-        let snap = h.client.ctx.snapshot();
-        assert_eq!(snap.alignment_prompt_seq, 0);
-        assert!(!snap.awaiting_alignment());
         h.client.disconnect_and_wait(Duration::from_secs(30)).await;
         h.cleanup();
     }

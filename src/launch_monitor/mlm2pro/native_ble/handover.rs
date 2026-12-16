@@ -438,7 +438,12 @@ impl NativeWifiManager {
 
     /// Persist a successfully decrypted LAN IP into the internal
     /// `KmsCache.<serial>.last_known_ip` field off the async worker pool.
+    ///
+    /// The unit's address on its own hotspot is no LAN address.
     pub(super) fn cache_last_known_ip(&self, serial: &str, ip: &str) {
+        if ip == super::direct_wifi::DIRECT_AP_GATEWAY {
+            return;
+        }
         let current = self
             .ctx
             .get_settings()
@@ -468,7 +473,7 @@ impl NativeWifiManager {
         });
     }
 
-    async fn persist_kms_cache_entry(
+    pub(super) async fn persist_kms_cache_entry(
         &self,
         serial: String,
         creds: crate::launch_monitor::mlm2pro::kms::CachedKmsCredentials,

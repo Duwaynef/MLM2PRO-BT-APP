@@ -2,7 +2,7 @@
 
 In **Wi-Fi + Bluetooth (Full Features)** mode, the MLM2PRO's own cameras become available inside this app. You can use them to **line up and level** the unit before you play, and to **watch slow-motion replays** of every shot.
 
-> **Requirements:** These features need **Wi-Fi + Bluetooth (Full Features)** mode (see [Connecting Your Launch Monitor](launch-monitor.md)) and the free **FFmpeg** video tool installed on your computer (see the install guide for [Windows](install-windows.md), [macOS](install-macos.md), or [Linux](install-linux.md)). In **Bluetooth Only** mode there is no video.
+> **Requirements:** These features need **Wi-Fi + Bluetooth (Full Features)** mode (see [Connecting Your Launch Monitor](launch-monitor.md)) and the free **FFmpeg** video tool. The Windows and Linux releases bundle an LGPL FFmpeg build next to the app; on macOS install it from your package manager (see the install guide for [Windows](install-windows.md), [macOS](install-macos.md), or [Linux](install-linux.md)). In **Bluetooth Only** mode there is no video.
 
 ## The Two Camera Views
 
@@ -33,11 +33,16 @@ If the level readout stops updating (**Level readout paused**), click **Refresh*
 Tick **Require alignment before session** in the Alignment window, or **Require Alignment Before Session** in **Settings** -> **Video & Alignment**. They are the same setting, and it takes effect immediately.
 
 - **On:** The Alignment window opens by itself when a new Wi-Fi session starts, and hitting stays paused until you click **Start Session**.
-- **Off:** Alignment is skipped and the launch monitor gets ready automatically.
+- **Off:** Alignment is skipped. The launch monitor still connects **disarmed** — it is armed when you click **ARM** or when your simulator tells it to (GSPro's "ready for shots"), like the official Rapsodo app.
 
 ## Watching Shot Replays
 
-When **Automatically Download Shot Videos** is ticked (it is by default), the app downloads each shot's video clips from the MLM2PRO a few seconds after the shot. A shot can have up to two clips, one per camera (**Angle 1** and **Angle 2**).
+When **Automatically Download Shot Videos** is ticked (it is by default), the app downloads each shot's video clips from the MLM2PRO a few seconds after the shot. A shot has up to two clips:
+
+- **Angle 1 — Down-The-Line (Shot Vision):** the swing video recorded by the MLM2PRO's radar camera.
+- **Angle 2 — Impact Vision:** a close-up of the ball and club at impact, built from the high-speed frames the unit records for its own Impact Vision feature (the app assembles them into a clip on your computer, exactly like the official Rapsodo app does).
+
+With **Open Shot Replay After Each Shot** ticked (default), the **Shot Replay** window opens by itself as soon as a shot's video arrives, so you can watch it right away and switch between the two angles.
 
 **From the Shot Data table**
 
@@ -61,13 +66,14 @@ In **Settings** -> **Video & Alignment**:
 | --- | --- |
 | **Require Alignment Before Session** | Opens Alignment before each Wi-Fi session (see above). Applies immediately. |
 | **Automatically Download Shot Videos** | Saves each shot's clips so you can replay them. |
+| **Open Shot Replay After Each Shot** | Opens the Shot Replay window by itself when a shot's video arrives (default on). |
 | **Keep Alignment Level Sensor Active** | Keeps the level readout from pausing while you align. |
-| **Keep All Saved Shots** | Keeps every shot and video forever. Untick to limit storage. |
-| **Maximum Saved Shots** | When **Keep All Saved Shots** is off, only this many recent shots are kept (default **50**). The oldest are deleted automatically. |
 | **Load Previous Shots on Startup** | Lists the shots of earlier sessions when the app starts (see [Shot History](shot-history.md)). |
 | **Save Each Session in Its Own Folder** | One folder per session instead of one per shot. |
 | **Video Frame Rate** | Live video frame rate, 5 to 30 fps (default **15**). Lower it if video feels sluggish. |
 | **Video Resolution** | Size the live video is decoded at (default **640 x 360**). Lower it on older computers. |
+
+Shots and their videos are **never deleted automatically** — only an explicit delete (Clear All with "Delete ... From Disk", or a session's **Delete...**) removes them.
 
 ## Where Videos Are Stored
 
@@ -78,17 +84,19 @@ shots/
   session-20261215-170151/               (date and time the app was opened)
     shots.csv                            (the numbers of all shots)
     shot-001734567890-12.json            (one shot: time stamp + shot number)
-    shot-001734567890-12_angle_1.mp4     (first camera clip)
-    shot-001734567890-12_angle_2.mp4     (second camera clip, if there is one)
+    shot-001734567890-12_angle_1.mp4     (Down-The-Line swing clip)
+    shot-001734567890-12_angle_2.mp4     (Impact Vision clip, if there is one)
 ```
 
 With **Save Each Session in Its Own Folder** off, each shot has its own folder instead.
 
-The exact location is shown at the bottom of **Settings** -> **Video & Alignment** (**Saved shot data and videos are stored in ...**). There is also a **shot_videos** folder used as a temporary download area. See [Shot History & Your Files](shot-history.md) for the data folder on each system.
+The exact location is shown at the bottom of **Settings** -> **Video & Alignment** (**Saved shot data and videos are stored in ...**). Videos are downloaded to a temporary file and moved straight into the shot's folder; nothing is kept in a separate cache, and nothing in `shots` is ever pruned automatically. See [Shot History & Your Files](shot-history.md) for the data folder on each system.
 
 ## How FFmpeg Is Used
 
-The MLM2PRO streams live video and stores clips in formats that need decoding. The app runs **FFmpeg** in the background to turn them into pictures it can draw. Nothing is uploaded anywhere; it all happens on your computer.
+The MLM2PRO streams live video and stores clips in formats that need decoding. The app runs **FFmpeg** in the background to turn them into pictures it can draw, and to assemble the Impact Vision clip from the unit's high-speed frames. Nothing is uploaded anywhere; it all happens on your computer.
+
+The Windows and Linux releases ship an **LGPL FFmpeg build** (`ffmpeg.exe` / `ffmpeg`) next to the app, with its license and attribution in **FFMPEG-LICENSE.txt**. When encoding (putt replays, Impact Vision clips), the app prefers your graphics card's encoder and otherwise uses the LGPL-compatible **OpenH264** software encoder, falling back to **libx264** only when that is unavailable — so the bundled build works out of the box.
 
 The app looks for FFmpeg in this order:
 
@@ -98,7 +106,7 @@ The app looks for FFmpeg in this order:
 
 ## Fixing Video Problems
 
-- **Video tiles say "ffmpeg missing" or "ffmpeg not found":** Install FFmpeg (see your install guide), then **quit and reopen the app**. Check it in a terminal with `ffmpeg -version`.
+- **Video tiles say "ffmpeg missing" or "ffmpeg not found":** On Windows and Linux the release bundles FFmpeg next to the app — make sure you extracted the whole zip/tar and that **ffmpeg.exe** / **ffmpeg** is still beside the program. On macOS install FFmpeg (see your install guide), then **quit and reopen the app**. Check it in a terminal with `ffmpeg -version`.
 - **Stuck on "Connecting…" or "Stalled (no frames)":** Make sure the MLM2PRO card shows **CONNECTED (WIFI)**. Close the Alignment window and open it again. Check that your computer's firewall is not blocking the app on your home network.
 - **Choppy or laggy video:** Lower **Video Frame Rate** and **Video Resolution**, and keep the computer close to your Wi-Fi router.
 - **No Replay clips:** Make sure **Automatically Download Shot Videos** is ticked and you are in Wi-Fi mode. Clips appear a few seconds after the shot.

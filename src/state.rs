@@ -7,7 +7,7 @@
 //! - Never hold `ui` while locking `logger`, `repaint_ctx`, or `shot_store_io`,
 //!   and never perform disk I/O while holding `ui`.
 //! - `shot_store_io` serializes all `shots/` directory mutations (`load`,
-//!   `record`, `prune`, `attach_latest_shot_video`) so dual-angle `9012`
+//!   `record`, `delete`, `attach_shot_video`) so dual-angle `9012`
 //!   attachments never clobber Angle 1/Angle 2 or concurrent shots.
 
 use crate::launch_monitor::{
@@ -20,6 +20,8 @@ use crate::open_connect::OpenConnectApiMessage;
 use crate::putting_tracker::PuttClip;
 use crate::settings::{load_settings_with_warning, resolve_data_dir, save_settings, AppSettings};
 use crate::shot_store::{self, SessionSummary, StoredShot};
+use crate::updates::UpdateInfo;
+use crate::video::ShotClipDownload;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -38,6 +40,36 @@ pub enum RelayStatus {
     Listening(u16),
     /// The port could not be opened; carries the user-facing reason.
     Failed(String),
+}
+
+/// What the updater is doing, shown in the top bar and on the About page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateInstallState {
+    #[default]
+    Idle,
+    Checking,
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying,
+    Installing,
+    /// Installed; the app is closing for the new version to take over.
+    Restarting,
+    /// The last check or installation failed; carries the user-facing reason.
+    Error(String),
+}
+
+impl UpdateInstallState {
+    /// Nothing else may be started meanwhile.
+    pub fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle | Self::Error(_))
+    }
+
+    /// An update is being installed, as opposed to looked for.
+    pub fn is_installing(&self) -> bool {
+        self.is_busy() && *self != Self::Checking
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +101,11 @@ pub enum BackendCommand {
     /// The replay clip of a native putt is ready. The file is temporary and is
     /// deleted once handled.
     AttachPuttReplay(PuttClip),
+    /// A shot video clip was downloaded to `path` (a temporary file). The
+    /// backend moves it into the shot store and offers the replay window when
+    /// [`VideoSettings::auto_open_shot_replay`](crate::settings::VideoSettings::auto_open_shot_replay)
+    /// is on. Drivers emit this through their monitor event channel.
+    ShotClipReady(ShotClipDownload),
     /// List the stored sessions in [`UiState::sessions`].
     RefreshSessions,
     /// Show a stored session in the shot list, or the live list for `None`.
@@ -84,6 +121,10 @@ pub enum BackendCommand {
         shots: usize,
     },
     SettingsUpdated,
+    /// Look for a newer release on GitHub.
+    CheckForUpdates,
+    /// Install [`UiState::available_update`] and restart the app.
+    InstallUpdate,
     Shutdown,
 }
 
@@ -113,6 +154,13 @@ pub struct UiState {
     /// the Alignment window when it sees a new value. Only starts over when
     /// another monitor takes over.
     pub alignment_prompt_seq: u64,
+    /// Bumped once per shot video that was attached to a stored shot while
+    /// `auto_open_shot_replay` is on. The GUI opens (or focuses) the Shot
+    /// Replay window for [`Self::replay_prompt_shot`] when it sees a new
+    /// value.
+    pub replay_prompt_seq: u64,
+    /// The shot [`Self::replay_prompt_seq`] was bumped for.
+    pub replay_prompt_shot: Option<String>,
     /// State only the active monitor's driver and its windows understand.
     pub monitor_state: MonitorStateSlot,
     /// The listed shots, newest first (`Arc` for O(1) snapshot): the live list,
@@ -133,7 +181,11 @@ pub struct UiState {
     /// Current session shots, newest first (`Arc` for O(1) snapshot).
     pub shots: Arc<Vec<ShotRecord>>,
     pub snackbar: Option<(String, Instant, u64)>,
-    pub update_url: Option<String>,
+    /// The newest release, if it is newer than this app.
+    pub available_update: Option<UpdateInfo>,
+    pub update_install_state: UpdateInstallState,
+    /// The GUI must close: an installed update takes over.
+    pub should_exit: bool,
     pub relay_status: RelayStatus,
     /// Current settings (`Arc` for O(1) snapshot).
     pub settings: Arc<AppSettings>,
@@ -154,6 +206,8 @@ impl UiState {
             monitor_capabilities: MonitorCapabilities::NONE,
             remote_arm_held: false,
             alignment_prompt_seq: 0,
+            replay_prompt_seq: 0,
+            replay_prompt_shot: None,
             monitor_state: MonitorStateSlot::default(),
             shot_store: Arc::new(Vec::new()),
             live_store: None,
@@ -164,7 +218,9 @@ impl UiState {
             putting_wanted: false,
             shots: Arc::new(Vec::new()),
             snackbar: None,
-            update_url: None,
+            available_update: None,
+            update_install_state: UpdateInstallState::default(),
+            should_exit: false,
             relay_status: RelayStatus::default(),
             settings: Arc::new(settings),
             next_shot_number: 0,
@@ -530,21 +586,15 @@ impl SharedContext {
         self.request_repaint();
     }
 
-    /// Record one measured shot: in-memory lists, persistent `shots/` folder
-    /// (JSON metrics and the session's CSV) and retention pruning.
+    /// Record one measured shot: in-memory lists and the persistent `shots/`
+    /// folder (JSON metrics and the session's CSV). Nothing in `shots/` is
+    /// ever deleted automatically — only an explicit user delete removes it.
     pub fn record_shot(&self, shot: ShotRecord) {
         self.push_shot(shot.clone());
 
         let _io = self.shot_store_io.lock().unwrap_or_else(|e| e.into_inner());
         let shots_dir = self.shots_dir();
-        let (grouped, keep_all, max_keep) = self.read_ui(|ui| {
-            let video = &ui.settings.video;
-            (
-                video.group_shots_by_session,
-                video.keep_all_shots,
-                video.effective_shot_limit(),
-            )
-        });
+        let grouped = self.read_ui(|ui| ui.settings.video.group_shots_by_session);
         let at = SystemTime::now();
         let id = shot_store::unique_shot_id(&shots_dir, &self.session_id, shot.shot_number, at);
         let stored = StoredShot::new(id, at, shot).in_session(&self.session_id, grouped);
@@ -559,15 +609,11 @@ impl SharedContext {
         }
         self.append_to_session_csv(&shots_dir, &stored);
 
-        if !keep_all {
-            shot_store::prune_shots(&shots_dir, max_keep);
-        }
-
         self.update_ui(|ui| {
             ui.show_live_list();
             let list = ui.live_list();
             list.insert(0, stored);
-            list.truncate(max_keep.min(MAX_IN_MEMORY_SHOTS));
+            list.truncate(MAX_IN_MEMORY_SHOTS);
         });
     }
 
@@ -582,21 +628,6 @@ impl SharedContext {
                 csv.display()
             )),
         }
-    }
-
-    /// Re-apply retention after shot retention settings change and drop the
-    /// shots from the lists that were removed.
-    pub fn prune_shot_store(&self) {
-        let _io = self.shot_store_io.lock().unwrap_or_else(|e| e.into_inner());
-        let video = self.read_ui(|ui| ui.settings.video.clone());
-        if video.keep_all_shots {
-            return;
-        }
-        let kept = shot_store::prune_shots(&self.shots_dir(), video.effective_shot_limit());
-        self.update_ui(|ui| {
-            ui.live_list().retain(|s| kept.contains(&s.id));
-            Arc::make_mut(&mut ui.shot_store).retain(|s| kept.contains(&s.id));
-        });
     }
 
     /// Read the stored sessions from disk for the UI.
@@ -718,29 +749,78 @@ impl SharedContext {
         });
     }
 
-    /// Attach a freshly downloaded shot clip to the newest shot of this session
-    /// (Angle 1 / Angle 2 slots), serialized via `shot_store_io` so concurrent
-    /// dual-angle downloads never overwrite each other.
-    pub fn attach_latest_shot_video(&self, clip_fps: u32, cache_clip: &Path) {
+    /// Id of the newest shot of this session, which a clip that is announced now
+    /// belongs to.
+    pub fn latest_shot_id(&self) -> Option<String> {
+        self.read_ui(|ui| {
+            let live = ui.live_store.as_ref().unwrap_or(&ui.shot_store);
+            let newest = live.first().filter(|s| s.session == *self.session_id);
+            newest.map(|s| s.id.clone())
+        })
+    }
+
+    /// Attach a freshly downloaded shot clip to the shot `shot_id` of this
+    /// session, or its newest one (the slot `angle` names, or the first free one), serialized via
+    /// `shot_store_io` so concurrent dual-angle downloads never overwrite each
+    /// other.
+    ///
+    /// The clip is a temporary download: it is copied into the shot's folder
+    /// and its source file is deleted in every case, so nothing ever piles up
+    /// outside `shots/`. Returns the id of the shot the clip was attached to,
+    /// `None` when there was none to attach it to.
+    pub fn attach_shot_video(
+        &self,
+        shot_id: Option<&str>,
+        clip_fps: u32,
+        clip: &Path,
+        angle: Option<u8>,
+    ) -> Option<String> {
         let _io = self.shot_store_io.lock().unwrap_or_else(|e| e.into_inner());
         let shots_dir = self.shots_dir();
         let mut shots = shot_store::load_shots(&shots_dir);
-        let Some(stored) = shots.first_mut().filter(|s| s.session == *self.session_id) else {
+        let mut session = shots.iter_mut().filter(|s| s.session == *self.session_id);
+        let Some(stored) = session.find(|s| shot_id.is_none_or(|id| s.id == id)) else {
             self.logger
                 .warn("ShotStore: shot video arrived but no stored shot to attach it to (ignored)");
-            return;
+            self.discard_temp_clip(clip);
+            return None;
         };
-        match shot_store::attach_shot_video(&shots_dir, stored, clip_fps, cache_clip) {
-            Ok(Some(name)) => self
-                .logger
-                .info(format!("ShotStore: attached {name} to shot {}", stored.id)),
-            Ok(None) => self.logger.info(format!(
-                "ShotStore: shot {} already has both angles (clip ignored)",
-                stored.id
-            )),
-            Err(e) => self.logger.error(format!("ShotStore: {e}")),
-        }
+        let attached = match shot_store::attach_shot_video(&shots_dir, stored, clip_fps, clip, angle)
+        {
+            Ok(Some(name)) => {
+                self.logger
+                    .info(format!("ShotStore: attached {name} to shot {}", stored.id));
+                Some(stored.id.clone())
+            }
+            Ok(None) => {
+                self.logger.info(format!(
+                    "ShotStore: shot {} already has this clip (ignored)",
+                    stored.id
+                ));
+                None
+            }
+            Err(e) => {
+                self.logger.error(format!("ShotStore: {e}"));
+                None
+            }
+        };
         self.show_updated_shot(stored);
+        self.discard_temp_clip(clip);
+        attached
+    }
+
+    /// Delete a downloaded clip's temporary file once it is (or can no longer
+    /// be) part of the shot store. `shots/` itself is only ever touched by an
+    /// explicit user delete — see [`shot_store::delete_shots`].
+    fn discard_temp_clip(&self, clip: &Path) {
+        match std::fs::remove_file(clip) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => self.logger.warn(format!(
+                "ShotStore: cannot delete temporary clip {}: {e}",
+                clip.display()
+            )),
+        }
     }
 
     /// Attach a putt replay to its putt. Putts that were not recorded (no putter
@@ -754,7 +834,7 @@ impl SharedContext {
         let Some(stored) = session.find(|s| is_putt_of(s, clip)) else {
             return Ok(None);
         };
-        let name = shot_store::attach_shot_video(&shots_dir, stored, clip.fps, &clip.path)?;
+        let name = shot_store::attach_shot_video(&shots_dir, stored, clip.fps, &clip.path, None)?;
         self.show_updated_shot(stored);
         Ok(name)
     }
@@ -794,9 +874,38 @@ impl SharedContext {
         self.request_repaint();
     }
 
-    pub fn set_update_url(&self, url: impl Into<String>) {
-        self.lock_ui().update_url = Some(url.into());
-        self.request_repaint();
+    pub fn set_update_install_state(&self, state: UpdateInstallState) {
+        self.update_ui(|ui| ui.update_install_state = state);
+    }
+
+    /// Enter [`UpdateInstallState::Checking`], unless the updater is busy.
+    pub fn begin_update_check(&self) -> bool {
+        self.update_ui(|ui| {
+            let free = !ui.update_install_state.is_busy();
+            if free {
+                ui.update_install_state = UpdateInstallState::Checking;
+            }
+            free
+        })
+    }
+
+    /// Claim the updater for installing the available update. `None` if it is
+    /// busy already, or the update has to be installed by hand.
+    pub fn begin_update_install(&self) -> Option<UpdateInfo> {
+        self.update_ui(|ui| {
+            if ui.update_install_state.is_busy() {
+                return None;
+            }
+            let update = ui.available_update.clone()?;
+            if !update.can_self_update() {
+                return None;
+            }
+            ui.update_install_state = UpdateInstallState::Downloading {
+                downloaded: 0,
+                total: None,
+            };
+            Some(update)
+        })
     }
 }
 
@@ -836,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_attach_latest_shot_video_preserves_both_angles() {
+    fn concurrent_attach_shot_video_preserves_both_angles() {
         let (ctx, dir) = test_ctx("dual-angle");
         ctx.record_shot(sample_record(1));
 
@@ -845,10 +954,12 @@ mod tests {
         std::fs::write(&c1, b"video-one").unwrap();
         std::fs::write(&c2, b"video-two").unwrap();
 
+        // The `9012` swing clip and the `9002` Impact clip name their slots.
         let ctx1 = ctx.clone();
         let ctx2 = ctx.clone();
-        let t1 = std::thread::spawn(move || ctx1.attach_latest_shot_video(30, &c1));
-        let t2 = std::thread::spawn(move || ctx2.attach_latest_shot_video(30, &c2));
+        let (c1_for_task, c2_for_task) = (c1.clone(), c2.clone());
+        let t1 = std::thread::spawn(move || ctx1.attach_shot_video(None, 30, &c1_for_task, Some(1)));
+        let t2 = std::thread::spawn(move || ctx2.attach_shot_video(None, 30, &c2_for_task, Some(2)));
         t1.join().unwrap();
         t2.join().unwrap();
 
@@ -857,7 +968,38 @@ mod tests {
         assert_eq!(snap.shot_store[0].video_count(), 2);
         assert!(snap.shot_store[0].angle1.is_some());
         assert!(snap.shot_store[0].angle2.is_some());
+        // The temporary downloads are gone: `shots/` holds the only copies.
+        assert!(!c1.exists() && !c2.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The next ball may be hit before the clips of the last one are here.
+    #[test]
+    fn a_clip_goes_to_the_shot_it_was_announced_for() {
+        let (ctx, dir) = test_ctx("late-clip");
+        assert_eq!(ctx.latest_shot_id(), None);
+        ctx.record_shot(sample_record(1));
+        let first = ctx.latest_shot_id().expect("recorded");
+        ctx.record_shot(sample_record(2));
+        assert_ne!(ctx.latest_shot_id().as_ref(), Some(&first));
+
+        let clip = dir.join("clip.mp4");
+        std::fs::write(&clip, b"video").unwrap();
+        let attached = ctx.attach_shot_video(Some(&first), 40, &clip, Some(1));
+        assert_eq!(attached.as_ref(), Some(&first));
+        let videos = |id: &str| {
+            let store = ctx.snapshot().shot_store;
+            store.iter().find(|s| s.id == id).unwrap().video_count()
+        };
+        assert_eq!(videos(&first), 1);
+        assert_eq!(videos(&ctx.latest_shot_id().unwrap()), 0);
+
+        // Its shot was deleted: the clip must not end up on another one.
+        std::fs::write(&clip, b"video").unwrap();
+        assert_eq!(ctx.attach_shot_video(Some("gone"), 40, &clip, Some(1)), None);
+        assert!(!clip.exists());
+        assert_eq!(videos(&ctx.latest_shot_id().unwrap()), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1012,7 +1154,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(ctx.shots_dir()).unwrap().count(), 0);
 
         // No clip for a shot that is gone.
-        ctx.attach_latest_shot_video(30, &clip.path);
+        ctx.attach_shot_video(None, 30, &clip.path, None);
         assert!(listed(&ctx).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1091,6 +1233,35 @@ mod tests {
             assert!(text.contains("could not be deleted"), "{text}");
         }
         lock(0o755);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_one_update_is_installed_at_a_time() {
+        let (ctx, dir) = test_ctx("update");
+        assert!(ctx.begin_update_install().is_none(), "there is none");
+        let update = UpdateInfo {
+            tag_name: "v9.0.0".into(),
+            html_url: "https://example.test/v9.0.0".into(),
+            asset_name: Some("a.tar.gz".into()),
+            asset_url: Some("https://example.test/a.tar.gz".into()),
+            sha256sums_url: None,
+            body: None,
+            is_prerelease: false,
+        };
+        ctx.update_ui(|ui| ui.available_update = Some(update.clone()));
+        assert!(ctx.begin_update_install().is_none(), "no checksums");
+        ctx.update_ui(|ui| {
+            let update = ui.available_update.as_mut().unwrap();
+            update.sha256sums_url = Some("https://example.test/SHA256SUMS.txt".into());
+        });
+        assert!(ctx.begin_update_check());
+        assert!(!ctx.begin_update_check() && ctx.begin_update_install().is_none());
+
+        ctx.set_update_install_state(UpdateInstallState::Error("offline".into()));
+        assert!(ctx.begin_update_install().is_some(), "can be tried again");
+        assert!(ctx.begin_update_install().is_none());
+        assert!(!ctx.begin_update_check());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

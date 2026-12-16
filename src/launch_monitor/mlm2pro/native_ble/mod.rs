@@ -5,6 +5,8 @@
 //! scanning and provisioning ([`provisioning`]), mDNS IP recovery ([`mdns`]),
 //! and FW 4.x CurveZMQ / FW 3.x RHost handover ([`handover`]).
 
+mod direct_ap;
+mod direct_wifi;
 mod gatt;
 mod handover;
 mod handshake;
@@ -14,7 +16,7 @@ mod provisioning;
 use crate::launch_monitor::mlm2pro::native_crypto::{DeviceFeatures, WifiScanAssembler};
 use crate::launch_monitor::mlm2pro::rhost::RHostClient;
 use crate::launch_monitor::mlm2pro::ConnectionMode;
-use crate::launch_monitor::mlm2pro::Mlm2ProContext;
+use crate::launch_monitor::mlm2pro::{Mlm2ProContext, WifiMode};
 use crate::measurement::map_gspro_handed_to_rapsodo;
 use crate::state::SharedContext;
 use btleplug::platform::{Manager, Peripheral};
@@ -102,12 +104,22 @@ pub struct NativeWifiManager {
     pub(super) user_disconnected: Arc<AtomicBool>,
     /// Bound on the pre-connect CoAP upload; shortened by loopback tests.
     pub(super) pre_connect_coap_timeout: Duration,
+    /// The connection mode the driver is currently driving. The background
+    /// loop stays idle while it differs from the saved settings, so a mode
+    /// switch tears the previous session (e.g. an in-flight 3rd-party BLE
+    /// one) down before Native BLE starts.
+    driver_mode: Arc<Mutex<ConnectionMode>>,
+    /// What Direct Connect changed in this computer's Wi-Fi, until it is undone.
+    /// Locked for as long as a join runs, so that the previous network is only
+    /// restored once the join cannot change anything any more.
+    hotspot_undo: Arc<AsyncMutex<Option<direct_wifi::HotspotUndo>>>,
 }
 
 impl NativeWifiManager {
     pub fn new(ctx: SharedContext) -> Self {
         let rhost = RHostClient::new(ctx.clone());
         let rdc = crate::launch_monitor::mlm2pro::rdc_zmq::RdcZmqClient::new(ctx.clone());
+        let driver_mode = ctx.get_settings().monitors.mlm2pro.connection_mode;
         Self {
             ctx,
             rhost,
@@ -127,7 +139,29 @@ impl NativeWifiManager {
             provisioning_in_flight: Arc::new(AtomicBool::new(false)),
             user_disconnected: Arc::new(AtomicBool::new(false)),
             pre_connect_coap_timeout: handover::PRE_CONNECT_COAP_TIMEOUT,
+            driver_mode: Arc::new(Mutex::new(driver_mode)),
+            hotspot_undo: Arc::new(AsyncMutex::new(None)),
         }
+    }
+
+    /// The mode [`Self::start_background_tasks`] acts on; updated by the
+    /// driver when the settings switch to the other transport.
+    pub fn driver_mode(&self) -> ConnectionMode {
+        *self.driver_mode.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Follow the driver's mode switch: until it matches the saved settings
+    /// again, the background loop leaves both transports alone.
+    pub fn set_driver_mode(&self, mode: ConnectionMode) {
+        *self.driver_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    /// Direct Connect is selected: the LAN address the unit reports belongs to
+    /// the home network, or is not reachable yet.
+    pub(super) fn direct_ap_selected(&self) -> bool {
+        self.ctx
+            .read_ui(|ui| ui.settings.monitors.mlm2pro.native_wifi.wifi_mode)
+            == WifiMode::DirectAp
     }
 
     pub(super) fn lock_session(&self) -> MutexGuard<'_, BleSessionState> {
@@ -202,7 +236,8 @@ impl NativeWifiManager {
         let mgr = self.clone();
         tokio::spawn(async move {
             let settings = mgr.ctx.get_settings();
-            if settings.monitors.mlm2pro.connection_mode == ConnectionMode::NativeWifi
+            if mgr.driver_mode() == ConnectionMode::NativeWifi
+                && settings.monitors.mlm2pro.connection_mode == ConnectionMode::NativeWifi
                 && settings.launch_monitor.auto_start_launch_monitor
             {
                 mgr.discover_and_connect().await;
@@ -218,6 +253,12 @@ impl NativeWifiManager {
 
                 let settings = mgr.ctx.get_settings();
                 if mgr.cleaning_up.load(Ordering::SeqCst) {
+                    continue;
+                }
+                // A mode switch tears the previous session down before this
+                // manager acts on the new settings; until the driver follows,
+                // stay idle (see `Mlm2ProMonitor::set_mode`).
+                if mgr.driver_mode() != settings.monitors.mlm2pro.connection_mode {
                     continue;
                 }
                 if !auto_reconnect_allowed(
@@ -374,7 +415,7 @@ impl NativeWifiManager {
             self.subscribe_native(&p, &chars).await;
             let session_key = self.lock_session().session_key;
             if let Some(key) = session_key {
-                if !self.any_transport_connected() {
+                if !self.any_transport_connected() && !self.direct_ap_selected() {
                     if let Some(ip) = self.read_client_ip(&p, &chars, &key).await {
                         let _ = self.handover_with_timeout(ip, key).await;
                     }
@@ -423,6 +464,12 @@ impl NativeWifiManager {
             return;
         }
 
+        self.restore_previous_wifi().await;
+        if self.session_gen.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
+
+        self.ctx.set_direct_ap_status("");
         self.ctx.set_native_wifi_ip("");
         self.ctx.set_native_rhost_connected(false);
         self.ctx.set_lm_status("DISCONNECTED");
@@ -563,6 +610,8 @@ mod tests {
     fn no_if_let_pins_a_mutex_guard_across_its_block() {
         let sources = [
             ("mod.rs", include_str!("mod.rs")),
+            ("direct_ap.rs", include_str!("direct_ap.rs")),
+            ("direct_wifi.rs", include_str!("direct_wifi.rs")),
             ("gatt.rs", include_str!("gatt.rs")),
             ("handshake.rs", include_str!("handshake.rs")),
             ("provisioning.rs", include_str!("provisioning.rs")),

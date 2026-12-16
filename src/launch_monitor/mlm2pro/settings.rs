@@ -1,6 +1,6 @@
 //! MLM2PRO settings, stored as `Monitors.Mlm2Pro` in `Settings.json`.
 
-use crate::launch_monitor::mlm2pro::ConnectionMode;
+use crate::launch_monitor::mlm2pro::{ConnectionMode, WifiMode};
 use crate::settings::{decrypt_setting_value, deserialize_null_default, encrypt_setting_value};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,7 @@ impl Mlm2ProSettings {
         self.connection_mode = draft.connection_mode;
         self.auto_wake = draft.auto_wake;
         // Native Wi-Fi (preserve kms_cache)
+        self.native_wifi.wifi_mode = draft.native_wifi.wifi_mode;
         self.native_wifi.wifi_ssid = draft.native_wifi.wifi_ssid.clone();
         self.native_wifi.wifi_password = draft.native_wifi.wifi_password.clone();
         self.native_wifi.algo_mode = draft.native_wifi.algo_mode;
@@ -162,6 +163,10 @@ impl CachedKmsCredentials {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct NativeWifiSettings {
+    /// Which network the unit joins. Missing in files written before this
+    /// setting existed, which therefore keep [`WifiMode::LocalNetwork`].
+    #[serde(default)]
+    pub wifi_mode: WifiMode,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub wifi_ssid: String,
     #[serde(deserialize_with = "deserialize_null_default")]

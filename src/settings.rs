@@ -159,6 +159,9 @@ pub struct ApplicationSettings {
     /// Overall UI zoom in percent (100 = native, clamped 70..=200).
     #[serde(default = "default_ui_scale")]
     pub ui_scale_percent: u32,
+    /// Offer preview/test builds as updates, not only stable releases.
+    #[serde(default)]
+    pub check_preview_updates: bool,
 }
 
 fn default_ui_scale() -> u32 {
@@ -184,6 +187,7 @@ impl Default for ApplicationSettings {
             backup_log_on_rotate: false,
             log_level: LogLevel::Info,
             ui_scale_percent: default_ui_scale(),
+            check_preview_updates: false,
         }
     }
 }
@@ -338,8 +342,9 @@ impl Default for PuttingSettings {
 #[serde(rename_all = "PascalCase", default)]
 pub struct VideoSettings {
     /// Hold a Native Wi-Fi (FW 4.x) session disarmed and open the Alignment
-    /// window until the user starts it. When `false`, and always in
-    /// `--headless`, the device is armed as soon as the session is ready.
+    /// window until the user starts it. The device is never armed
+    /// automatically at session-ready either way: only an explicit ARM from
+    /// the user or an OpenConnect `201` from the simulator arms it.
     pub alignment_gate_enabled: bool,
     /// Fetch each shot's video over `ZMQFileTransfer` as soon as `9012`
     /// `MLMFileReady` arrives.
@@ -350,16 +355,13 @@ pub struct VideoSettings {
     pub video_width: u32,
     /// Decode height handed to the `ffmpeg` subprocess.
     pub video_height: u32,
-    /// "Store all shots": keep every persisted shot in `shots/` forever.
-    /// When `false`, [`Self::max_shots_to_keep`] bounds the folder and the
-    /// oldest shots are pruned automatically.
-    pub keep_all_shots: bool,
-    /// How many stored shots survive when [`Self::keep_all_shots`] is `false`.
-    pub max_shots_to_keep: usize,
     /// List the shots of earlier sessions when the app starts.
     pub auto_load_shot_history: bool,
     /// Store new shots in one folder per session instead of one per shot.
     pub group_shots_by_session: bool,
+    /// Open the Shot Replay window automatically when a new shot video has
+    /// been downloaded and attached to its shot.
+    pub auto_open_shot_replay: bool,
     /// Re-arm the device when the `9053 HittingAreaData` tilt stream goes
     /// stale while the alignment pane is open. FW 4.1.19 normally keeps it
     /// running while disarmed, so this only covers a stalled stream.
@@ -378,24 +380,11 @@ impl Default for VideoSettings {
             video_fps: 15,
             video_width: 640,
             video_height: 360,
-            keep_all_shots: true,
-            max_shots_to_keep: 50,
             auto_load_shot_history: true,
             group_shots_by_session: true,
+            auto_open_shot_replay: true,
             auto_resume_tilt_stream: true,
             alignment_overlay_enabled: true,
-        }
-    }
-}
-
-impl VideoSettings {
-    /// Effective shot-store cap: `usize::MAX` when storing everything,
-    /// otherwise the user-configured retention (at least 1 shot).
-    pub fn effective_shot_limit(&self) -> usize {
-        if self.keep_all_shots {
-            usize::MAX
-        } else {
-            self.max_shots_to_keep.max(1)
         }
     }
 }
@@ -845,6 +834,7 @@ mod tests {
         CachedKmsCredentials, NativeWifiSettings, WebApiSettings,
     };
     use crate::launch_monitor::mlm2pro::ConnectionMode;
+    use crate::launch_monitor::mlm2pro::WifiMode;
     use crate::putting_tracker::NativePuttingConfig;
     use std::collections::BTreeMap;
 
@@ -1010,6 +1000,50 @@ mod tests {
 
         let parsed = read(&json);
         assert_eq!(parsed, settings);
+    }
+
+
+    #[test]
+    fn wifi_mode_defaults_to_local_network_and_roundtrips() {
+        // A file written before the setting existed keeps the home-Wi-Fi flow.
+        let legacy = r#"{
+            "Monitors": { "Mlm2Pro": {
+                "ConnectionMode": "NativeWifi",
+                "WifiSsid": "SimNet",
+                "WifiPassword": "pw"
+            } }
+        }"#;
+        let parsed = read(legacy);
+        assert_eq!(
+            parsed.monitors.mlm2pro.native_wifi.wifi_mode,
+            WifiMode::LocalNetwork
+        );
+        assert_eq!(parsed.monitors.mlm2pro.native_wifi.wifi_ssid, "SimNet");
+
+        // An explicit choice survives a round trip.
+        let mut settings = AppSettings::default();
+        settings.monitors.mlm2pro.native_wifi.wifi_mode = WifiMode::DirectAp;
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"WifiMode\":\"DirectAp\""), "{json}");
+        assert_eq!(
+            read(&json).monitors.mlm2pro.native_wifi.wifi_mode,
+            WifiMode::DirectAp
+        );
+
+        // A null, unknown or malformed value gets the default without touching
+        // the rest of the file.
+        for bad in ["null", "\"nonsense\"", "42", "\"\"", "{}"] {
+            let doc = format!(
+                r#"{{ "Monitors": {{ "Mlm2Pro": {{ "WifiMode": {bad}, "WifiSsid": "Kept" }} }} }}"#
+            );
+            let parsed = read(&doc);
+            assert_eq!(
+                parsed.monitors.mlm2pro.native_wifi.wifi_mode,
+                WifiMode::LocalNetwork,
+                "{bad}"
+            );
+            assert_eq!(parsed.monitors.mlm2pro.native_wifi.wifi_ssid, "Kept", "{bad}");
+        }
     }
 
     #[test]
@@ -1216,56 +1250,42 @@ mod tests {
         assert!(creds.is_complete());
     }
 
-    /// Shot retention defaults: store everything, 50-shot cap when the
-    /// "Store all shots" box is unchecked, and the effective limit honours
-    /// both modes.
+    /// Shot storage defaults: the replay window opens automatically after a
+    /// shot video arrives, and nothing is ever deleted on its own.
     #[test]
-    fn shot_retention_defaults_and_effective_limit() {
+    fn shot_replay_defaults() {
         let defaults = VideoSettings::default();
-        assert!(defaults.keep_all_shots);
-        assert_eq!(defaults.max_shots_to_keep, 50);
+        assert!(defaults.auto_open_shot_replay);
+        assert!(defaults.auto_download_shot_videos);
         assert!(defaults.auto_resume_tilt_stream);
-        assert_eq!(defaults.effective_shot_limit(), usize::MAX);
-
-        let capped = VideoSettings {
-            keep_all_shots: false,
-            max_shots_to_keep: 7,
-            ..VideoSettings::default()
-        };
-        assert_eq!(capped.effective_shot_limit(), 7);
-
-        // A zero/negative retention still keeps at least one shot.
-        let zeroed = VideoSettings {
-            keep_all_shots: false,
-            max_shots_to_keep: 0,
-            ..VideoSettings::default()
-        };
-        assert_eq!(zeroed.effective_shot_limit(), 1);
     }
 
-    /// The new retention keys round-trip under their PascalCase names and
-    /// fall back to the defaults when absent from an older Settings.json.
+    /// The replay key round-trips under its PascalCase name and falls back to
+    /// the default when absent from an older Settings.json. Retired retention
+    /// keys in an older file are ignored without affecting the others.
     #[test]
-    fn shot_retention_settings_roundtrip_and_legacy_defaults() {
+    fn shot_replay_setting_roundtrip_and_legacy_defaults() {
         let mut settings = AppSettings::default();
-        settings.video.keep_all_shots = false;
-        settings.video.max_shots_to_keep = 12;
+        settings.video.auto_open_shot_replay = false;
         settings.video.auto_resume_tilt_stream = false;
 
         let json = serde_json::to_string_pretty(&settings).unwrap();
-        assert!(json.contains("\"KeepAllShots\": false"));
-        assert!(json.contains("\"MaxShotsToKeep\": 12"));
+        assert!(json.contains("\"AutoOpenShotReplay\": false"));
         assert!(json.contains("\"AutoResumeTiltStream\": false"));
 
         let parsed = read(&json);
         assert_eq!(parsed, settings);
 
-        // Legacy file without the new keys -> defaults apply.
-        let legacy = read(r#"{"Video": { "AlignmentGateEnabled": true, "VideoFps": 24 }}"#);
-        assert!(legacy.video.keep_all_shots);
-        assert_eq!(legacy.video.max_shots_to_keep, 50);
+        // Legacy file without the new keys (and with retired retention keys)
+        // -> defaults apply, the retired keys change nothing.
+        let legacy = read(
+            r#"{"Video": { "AlignmentGateEnabled": true, "VideoFps": 24,
+                        "KeepAllShots": false, "MaxShotsToKeep": 3 }}"#,
+        );
+        assert!(legacy.video.auto_open_shot_replay);
         assert!(legacy.video.auto_resume_tilt_stream);
         assert_eq!(legacy.video.video_fps, 24);
+        assert!(legacy.video.alignment_gate_enabled);
     }
 
     /// The Video window's "Alignment overlay" checkbox persists across
@@ -1498,6 +1518,7 @@ mod tests {
     #[test]
     fn flat_fixture_changes_every_setting() {
         const ADDED_LATER: &[&str] = &[
+            "/ApplicationSettings/CheckPreviewUpdates",
             "/Monitors/ActiveMonitor",
             "/Monitors/SquareGolf",
             "/Putting/NativePutting/camera_width",
@@ -1510,6 +1531,8 @@ mod tests {
             "/Putting/NativePutting/replay_quality",
             "/Video/AutoLoadShotHistory",
             "/Video/GroupShotsBySession",
+            "/Video/AutoOpenShotReplay",
+            "/Monitors/Mlm2Pro/WifiMode",
         ];
         fn unchanged(path: String, a: &Value, default: &Value, out: &mut Vec<String>) {
             match (a, default) {
@@ -1575,6 +1598,7 @@ mod tests {
                 backup_log_on_rotate: true,
                 log_level: LogLevel::Debug,
                 ui_scale_percent: 120,
+                check_preview_updates: false,
             }
         );
         assert_eq!(
@@ -1646,10 +1670,9 @@ mod tests {
                 video_fps: 24,
                 video_width: 1280,
                 video_height: 720,
-                keep_all_shots: false,
-                max_shots_to_keep: 12,
                 auto_load_shot_history: true,
                 group_shots_by_session: true,
+                auto_open_shot_replay: true,
                 auto_resume_tilt_stream: false,
                 alignment_overlay_enabled: false,
             }
@@ -1672,6 +1695,7 @@ mod tests {
                 auto_wake: false,
                 known_bluetooth_ids: vec!["test-id-1".into(), "test-id-2".into()],
                 native_wifi: NativeWifiSettings {
+                    wifi_mode: WifiMode::LocalNetwork,
                     wifi_ssid: "SimNet".into(),
                     wifi_password: "wifi-pass".into(),
                     algo_mode: 2,
@@ -1740,6 +1764,9 @@ mod tests {
         let dropped = [
             ("ApplicationSettings", "Accent"),
             ("LaunchMonitor", "UseBackupManager"),
+            // Retired with automatic pruning: `shots/` is never auto-deleted.
+            ("Video", "KeepAllShots"),
+            ("Video", "MaxShotsToKeep"),
         ];
         for (section, values) in flat.as_object().unwrap() {
             for (key, value) in values.as_object().unwrap() {

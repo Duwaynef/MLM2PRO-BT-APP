@@ -14,8 +14,9 @@ use crate::launch_monitor::{
 use crate::open_connect::{OpenConnectApiMessage, OpenConnectManager, SIMULATOR_START_PATIENCE};
 use crate::putting::PuttingManager;
 use crate::putting_tracker::PuttClip;
-use crate::state::{BackendCommand, SharedContext};
-use crate::updates::check_for_updates;
+use crate::state::{BackendCommand, SharedContext, UpdateInstallState};
+use crate::updates;
+use crate::video::ShotClipDownload;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -170,12 +171,7 @@ async fn handle_monitor_event(
 ) {
     match event {
         MonitorEvent::Shot(msg) => open_connect.send_shot_data(*msg).await,
-        MonitorEvent::ShotClipReady(clip) => {
-            let ctx = ctx.clone();
-            tokio::task::spawn_blocking(move || {
-                ctx.attach_latest_shot_video(clip.fps, &clip.path);
-            });
-        }
+        MonitorEvent::ShotClipReady(clip) => handle_shot_clip_ready(ctx, clip),
         MonitorEvent::StatusChanged(status) => {
             ctx.set_lm_status(status.text);
             ctx.update_ui(|ui| {
@@ -192,6 +188,25 @@ async fn handle_monitor_event(
             .logger
             .debug(format!("Launch monitor: unhandled {event:?}")),
     }
+}
+
+/// Attach a downloaded shot clip (a temporary file) to its shot in `shots/`,
+/// then — with "Open Shot Replay After Each Shot" on — prompt the GUI to show
+/// it. Runs the blocking store work on the worker pool.
+fn handle_shot_clip_ready(ctx: &SharedContext, clip: ShotClipDownload) {
+    let open_replay = ctx.get_settings().video.auto_open_shot_replay;
+    let ctx = ctx.clone();
+    tokio::task::spawn_blocking(move || {
+        // Moves the temporary download into `shots/` (and deletes the
+        // temp file either way), then offers the replay window.
+        let attached = ctx.attach_shot_video(clip.shot_id.as_deref(), clip.fps, &clip.path, clip.angle);
+        if let (true, Some(shot_id)) = (open_replay, attached) {
+            ctx.update_ui(|ui| {
+                ui.replay_prompt_seq += 1;
+                ui.replay_prompt_shot = Some(shot_id);
+            });
+        }
+    });
 }
 
 pub async fn run(
@@ -212,10 +227,6 @@ async fn run_with_registry(
     let putting = PuttingManager::new(ctx.clone());
 
     let settings = ctx.get_settings();
-    let mut last_retention = (
-        settings.video.keep_all_shots,
-        settings.video.max_shots_to_keep,
-    );
 
     ctx.logger.info("Application Started");
 
@@ -226,6 +237,9 @@ async fn run_with_registry(
 
     let plan = StartupPlan::new(opts);
     if plan.services {
+        // May have to wait for the previous version to exit.
+        std::thread::spawn(updates::cleanup_old_update_artifacts);
+
         // Load persisted shot data off the async worker pool so startup never stalls.
         let ctx_shots = ctx.clone();
         let _ = tokio::task::spawn_blocking(move || ctx_shots.load_shot_store()).await;
@@ -247,7 +261,9 @@ async fn run_with_registry(
                 });
             });
         } else {
-            ctx.send(BackendCommand::ConnectGsPro);
+            // Non-blocking one-shot attempt: when GSPro is not running yet the
+            // app stays usable and shows a clean NOT CONNECTED, not an error.
+            open_connect.connect_at_startup();
         }
 
         open_connect.sync_relay();
@@ -255,22 +271,9 @@ async fn run_with_registry(
     }
 
     if plan.update_check {
-        let ctx_up = ctx.clone();
-        tokio::spawn(async move {
-            let current = env!("CARGO_PKG_VERSION");
-            ctx_up.logger.info(format!("Current version: {current}"));
-            if let Some(release) =
-                check_for_updates("DuwayneF", "MLM2PRO-BT-APP", current, &ctx_up.logger).await
-            {
-                if let Some(url) = release.html_url {
-                    ctx_up.set_update_url(url);
-                    ctx_up
-                        .show_snackbar("Application update available, click button on menu bar", 5);
-                }
-            } else {
-                ctx_up.logger.debug("No updates found.");
-            }
-        });
+        let current = updates::current_version_display();
+        ctx.logger.info(format!("Current version: {current}"));
+        start_update_check(&ctx, false);
     }
 
     let mut inflight_disconnect: Option<JoinHandle<()>> = None;
@@ -397,6 +400,9 @@ async fn run_with_registry(
                 let ctx_clip = ctx.clone();
                 tokio::task::spawn_blocking(move || attach_putt_replay(&ctx_clip, &clip));
             }
+            // Drivers normally deliver clips as `MonitorEvent::ShotClipReady`;
+            // this keeps a direct send working the same way.
+            BackendCommand::ShotClipReady(clip) => handle_shot_clip_ready(&ctx, clip),
             BackendCommand::RefreshSessions => {
                 let ctx = ctx.clone();
                 tokio::task::spawn_blocking(move || ctx.refresh_sessions());
@@ -425,18 +431,8 @@ async fn run_with_registry(
                 tokio::spawn(async move {
                     p.apply_settings().await;
                 });
-                let updated = ctx.get_settings();
-                let next_retention = (
-                    updated.video.keep_all_shots,
-                    updated.video.max_shots_to_keep,
-                );
-                if next_retention != last_retention {
-                    last_retention = next_retention;
-                    let ctx_prune = ctx.clone();
-                    tokio::task::spawn_blocking(move || ctx_prune.prune_shot_store());
-                }
 
-                let kind = updated.monitors.active_monitor;
+                let kind = ctx.get_settings().monitors.active_monitor;
                 if kind == monitor.kind() {
                     monitor.settings_changed().await;
                     ctx.set_monitor_capabilities(*monitor.capabilities());
@@ -473,6 +469,8 @@ async fn run_with_registry(
                 }
                 open_connect.rearm_monitor();
             }
+            BackendCommand::CheckForUpdates => start_update_check(&ctx, true),
+            BackendCommand::InstallUpdate => start_update_install(&ctx),
             BackendCommand::Shutdown => {
                 let _ = crate::video::kill_all_live_pumps();
                 let _ = tokio::time::timeout(SHUTDOWN_DISCONNECT_TIMEOUT, putting.shutdown()).await;
@@ -483,6 +481,78 @@ async fn run_with_registry(
             }
         }
     }
+}
+
+/// Look for a newer release in the background. Nobody waits for the check at
+/// startup, so unlike one `requested` by the user it only speaks up if there is
+/// an update.
+fn start_update_check(ctx: &SharedContext, requested: bool) {
+    if !ctx.begin_update_check() {
+        return;
+    }
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let include_previews = updates::is_preview_build()
+            || ctx.read_ui(|ui| ui.settings.application_settings.check_preview_updates);
+        let result = updates::check_for_updates(
+            "DuwayneF",
+            "MLM2PRO-BT-APP",
+            include_previews,
+            &ctx.logger,
+        )
+        .await;
+        match result {
+            Ok(update) => {
+                let message = match &update {
+                    Some(_) => Some("Application update available, click button on menu bar"),
+                    None if requested => Some("You have the newest version."),
+                    None => None,
+                };
+                ctx.update_ui(|ui| {
+                    ui.available_update = update;
+                    ui.update_install_state = UpdateInstallState::Idle;
+                });
+                if let Some(message) = message {
+                    ctx.show_snackbar(message, 5);
+                }
+            }
+            Err(e) => {
+                ctx.logger.warn(format!("Update check failed: {e}"));
+                ctx.set_update_install_state(if requested {
+                    UpdateInstallState::Error(format!("Could not check for updates: {e}"))
+                } else {
+                    UpdateInstallState::Idle
+                });
+            }
+        }
+    });
+}
+
+/// Install the available update in the background, then have the GUI close.
+/// `main` starts the new version once everything is shut down.
+fn start_update_install(ctx: &SharedContext) {
+    let Some(update) = ctx.begin_update_install() else {
+        return;
+    };
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let progress_ctx = ctx.clone();
+        let progress = move |state| progress_ctx.set_update_install_state(state);
+        match updates::download_and_install_update(&update, progress, &ctx.logger).await {
+            Ok(()) => {
+                ctx.show_snackbar("Update installed, restarting...", 10);
+                ctx.update_ui(|ui| {
+                    ui.update_install_state = UpdateInstallState::Restarting;
+                    ui.should_exit = true;
+                });
+            }
+            Err(e) => {
+                ctx.logger.error(format!("Update failed: {e}"));
+                ctx.show_snackbar(format!("Update failed: {e}"), 8);
+                ctx.set_update_install_state(UpdateInstallState::Error(e));
+            }
+        }
+    });
 }
 
 /// Stores the clip with its putt and deletes the temporary file in any case.

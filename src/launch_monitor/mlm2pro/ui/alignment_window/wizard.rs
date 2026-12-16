@@ -333,13 +333,14 @@ fn session_controls(
             .on_hover_text(
                 "When checked, this window opens before your session and keeps\n\
                  hitting paused until you click Start Session.\n\
-                 When unchecked, alignment is skipped and the launch monitor gets\n\
-                 ready right away, including a session that is waiting now.\n\
+                 When unchecked, alignment is skipped, including a session that is\n\
+                 waiting now. Either way the device stays disarmed until your ARM\n\
+                 or the simulator arms it.\n\
                  Same setting as Settings > Video & Alignment.",
             )
             .changed()
         {
-            // Releasing a waiting session sets `start_requested`.
+            // Releasing a waiting session also closes the window.
             set_alignment_gate(ctx, state, ui_state, gate);
         }
         ui.separator();

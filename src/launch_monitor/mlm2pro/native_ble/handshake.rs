@@ -14,7 +14,9 @@ use btleplug::platform::Peripheral;
 use futures::StreamExt;
 use std::sync::atomic::Ordering;
 use tokio::time::{sleep, Duration};
+use uuid::Uuid;
 
+use super::direct_ap::{direct_ap_action, DirectApAction};
 use super::gatt::{
     extract_native_characteristics, gatt_connect, gatt_disconnect, gatt_discover_services,
     gatt_properties, gatt_read, get_ble_adapter, GATT_OP_TIMEOUT, GATT_SUBSCRIBE_TIMEOUT,
@@ -37,18 +39,72 @@ pub(super) fn build_v2_serial_cmd() -> Result<Vec<u8>, String> {
     Ok(format!("serial2_{pid}").into_bytes())
 }
 
-/// Pick the LAN IP to dial. In AP mode (device advertises `ConnectionType::Ap`
-/// with no usable station IP) fall back to the MLM2PRO direct-AP address
-/// `192.168.35.1`; otherwise return the trimmed, non-empty, non-`0.0.0.0` IP.
-pub(crate) fn resolve_connect_ip(raw_ip: Option<&str>, is_ap_mode: bool) -> Option<String> {
-    let usable = raw_ip
+/// The LAN IP to dial: trimmed, and neither empty nor `0.0.0.0`.
+///
+/// There is no fallback to the unit's hotspot address `192.168.35.1`: in
+/// [`WifiMode::LocalNetwork`](crate::launch_monitor::mlm2pro::WifiMode) this
+/// computer is not on that network.
+pub(crate) fn resolve_connect_ip(raw_ip: Option<&str>) -> Option<String> {
+    raw_ip
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "0.0.0.0");
-    match usable {
-        Some(ip) => Some(ip.to_string()),
-        None if is_ap_mode => Some("192.168.35.1".to_string()),
-        None => None,
+        .filter(|s| !s.is_empty() && *s != "0.0.0.0")
+        .map(str::to_string)
+}
+
+/// How long [`wait_for_fresh_local_name`] polls for a fresh advertisement
+/// while scanning.
+const FRESH_ADVERT_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// GAP Device Name — the fallback session-key source when no advertisement
+/// carries a usable local name.
+const GAP_DEVICE_NAME_UUID: Uuid =
+    Uuid::from_u128(0x00002A00_0000_1000_8000_00805F9B34FB);
+
+/// A local name must be at least this long to seed the session key.
+const MIN_SESSION_KEY_NAME_LEN: usize = 4;
+
+/// Wait up to [`FRESH_ADVERT_TIMEOUT`] for a fresh advertisement whose
+/// `local_name` is usable (>= [`MIN_SESSION_KEY_NAME_LEN`] bytes), polling
+/// every 200 ms.
+///
+/// Only of use while a scan is running: the name is in the scan response, which
+/// on Windows arrives after the advertisement that the unit is recognized by,
+/// and a connected unit does not advertise at all.
+async fn wait_for_fresh_local_name(
+    p: &Peripheral,
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + FRESH_ADVERT_TIMEOUT;
+    loop {
+        let name = usable_local_name(p).await;
+        if name.is_some() || cancelled() || tokio::time::Instant::now() >= deadline {
+            return name;
+        }
+        sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// The advertised name, if the session key can be derived from it.
+async fn usable_local_name(p: &Peripheral) -> Option<String> {
+    peripheral_local_name(p)
+        .await
+        .filter(|n| n.len() >= MIN_SESSION_KEY_NAME_LEN)
+}
+
+/// Read the GATT GAP Device Name (`0x2A00`) as the session-key fallback when
+/// neither the pre-connect nor a fresh advertisement carries a usable
+/// `local_name`. The device names itself the same way in both.
+async fn read_gap_device_name(p: &Peripheral) -> Option<String> {
+    let ch = p
+        .characteristics()
+        .into_iter()
+        .find(|c| c.uuid == GAP_DEVICE_NAME_UUID)?;
+    let bytes = gatt_read(p, &ch).await.ok()?;
+    let name = String::from_utf8_lossy(&bytes)
+        .trim_matches('\0')
+        .trim()
+        .to_string();
+    (name.len() >= MIN_SESSION_KEY_NAME_LEN).then_some(name)
 }
 
 /// In AP mode with auto-provisioning enabled and a non-empty SSID, provision
@@ -59,6 +115,13 @@ pub(super) fn should_auto_provision_from_ap(
     ssid: &str,
 ) -> bool {
     matches!(mode, Some(ConnectionType::Ap)) && auto_provision_wifi && !ssid.trim().is_empty()
+}
+
+/// Whether a unit in AP mode has to wait for the user to send it the home Wi-Fi
+/// settings. It reports no LAN address then, and dialing its hotspot address
+/// instead only loops on `RHOST CONNECT FAILED`.
+pub(super) fn ap_mode_needs_wifi_setup(mode: Option<ConnectionType>, lan_ip: Option<&str>) -> bool {
+    matches!(mode, Some(ConnectionType::Ap)) && lan_ip.is_none()
 }
 
 /// Recovery route chosen in [`NativeWifiManager::connect_and_setup`] when the
@@ -171,13 +234,18 @@ impl NativeWifiManager {
             }
         }
 
+        let best = candidates.into_best();
+        if let Some((_, p)) = &best {
+            // The session key needs the name, and only the scan can deliver it.
+            let _ = wait_for_fresh_local_name(p, || self.is_cancelled_for(session_gen)).await;
+        }
         let _ = tokio::time::timeout(GATT_OP_TIMEOUT, adapter.stop_scan()).await;
 
         if self.is_cancelled_for(session_gen) {
             return Ok(());
         }
 
-        if let Some((strength, p)) = candidates.into_best() {
+        if let Some((strength, p)) = best {
             let name = peripheral_name(&p).await;
             if let Ok(Some(rssi)) = gatt_properties(&p)
                 .await
@@ -207,7 +275,7 @@ impl NativeWifiManager {
         }
 
         let display_name = peripheral_name(&p).await;
-        let mut local_name = peripheral_local_name(&p).await;
+        let local_name = usable_local_name(&p).await;
         self.ctx
             .set_lm_status(format!("NATIVE BLE CONNECTING: {display_name}"));
         self.ctx
@@ -352,12 +420,23 @@ impl NativeWifiManager {
 
         // 3. Generate dynamic session key from the advertised BLE local_name
         // (never from a D-Bus path or platform UUID fallback) and write it to 0x0020.
-        if local_name.is_none() {
-            local_name = peripheral_local_name(&p).await;
+        // The scan waits for the name; if it never came, fall back to the GATT GAP
+        // Device Name (0x2A00) before failing the session-key derivation.
+        let mut advertised_name = local_name;
+        if advertised_name.is_none() {
+            advertised_name = usable_local_name(&p).await;
         }
-        let Some(advertised_name) = local_name.filter(|n| n.len() >= 4) else {
+        if advertised_name.is_none() {
+            advertised_name = read_gap_device_name(&p).await;
+            if advertised_name.is_some() {
+                self.ctx.logger.info(
+                    "Native BLE: session key derived from the GATT GAP Device Name (0x2A00)",
+                );
+            }
+        }
+        let Some(advertised_name) = advertised_name else {
             self.ctx.logger.error(format!(
-                "Native BLE: Cannot derive session key for {display_name} — advertised local_name is missing or shorter than 4 bytes"
+                "Native BLE: Cannot derive session key for {display_name} — advertised local_name and GATT Device Name are both missing or shorter than 4 bytes"
             ));
             self.cleanup_ble_only().await;
             return false;
@@ -497,7 +576,18 @@ impl NativeWifiManager {
             return false;
         }
 
-        // 7. Handover to data-plane transport (AP auto-provision -> ClientIpAddress ->
+        // 7. Direct Connect (MLM2PRO hotspot) replaces the whole home-Wi-Fi
+        // flow: switch the unit to AP mode, read its hotspot credentials, join
+        // it from this computer, and only then dial `192.168.35.1`.
+        let wifi_mode = self.ctx.get_settings().monitors.mlm2pro.native_wifi.wifi_mode;
+        let action = direct_ap_action(wifi_mode, dev_conn_mode);
+        if action != DirectApAction::LocalNetwork {
+            return self
+                .run_direct_ap(&p, &chars, session_key, session_gen, action)
+                .await;
+        }
+
+        // 8. Handover to data-plane transport (AP auto-provision -> ClientIpAddress ->
         // cached IP / mDNS recovery -> Wi-Fi setup).
         let settings = self.ctx.get_settings();
 
@@ -532,10 +622,31 @@ impl NativeWifiManager {
             return false;
         }
 
-        let resolved_ip = resolve_connect_ip(
-            raw_ip.as_deref(),
-            matches!(dev_conn_mode, Some(ConnectionType::Ap)),
-        );
+        let resolved_ip = resolve_connect_ip(raw_ip.as_deref());
+
+        // Pause cleanly: the BLE link stays up, so that Settings can scan for
+        // networks and send the unit the Wi-Fi settings.
+        if ap_mode_needs_wifi_setup(dev_conn_mode, resolved_ip.as_deref()) {
+            let ssid = settings.monitors.mlm2pro.native_wifi.wifi_ssid.trim();
+            let (saved, hint) = if ssid.is_empty() {
+                (
+                    "no",
+                    "MLM2PRO is in AP mode. Configure or scan your Wi-Fi network in Settings to connect it.",
+                )
+            } else {
+                (
+                    "unsent",
+                    "MLM2PRO is in AP mode. Click \"Send Wi-Fi to MLM2PRO\" in Settings, or let the app send it on connect.",
+                )
+            };
+            self.ctx.logger.warn(format!(
+                "Native BLE: device is in AP mode and there are {saved} Wi-Fi credentials - not dialing the direct-AP address; configure Wi-Fi in Settings",
+            ));
+            self.ctx
+                .set_lm_status("AP MODE — CONFIGURE WI-FI IN SETTINGS");
+            self.ctx.show_snackbar(hint, 8);
+            return true;
+        }
 
         if let Some(ip) = resolved_ip {
             self.ctx.logger.info(format!(
@@ -843,7 +954,7 @@ impl NativeWifiManager {
                 self.cache_last_known_ip(&serial, &ip);
             }
             self.provisioning_in_flight.store(false, Ordering::SeqCst);
-            if !self.any_transport_connected() {
+            if !self.any_transport_connected() && !self.direct_ap_selected() {
                 self.spawn_handover(ip, key);
             }
         } else {
@@ -871,7 +982,7 @@ impl NativeWifiManager {
                 if let Some((p, chars, key)) = self.ble_link_snapshot() {
                     if let Some(ip) = self.read_client_ip(&p, &chars, &key).await {
                         self.provisioning_in_flight.store(false, Ordering::SeqCst);
-                        if !self.any_transport_connected() {
+                        if !self.any_transport_connected() && !self.direct_ap_selected() {
                             self.spawn_handover(ip, key);
                         }
                     }
@@ -944,38 +1055,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_connect_ip_handles_ap_fallback() {
+    fn resolve_connect_ip_never_invents_an_address() {
+        for unusable in [None, Some("0.0.0.0"), Some(""), Some("   ")] {
+            assert_eq!(resolve_connect_ip(unusable), None);
+        }
         assert_eq!(
-            resolve_connect_ip(None, true),
-            Some("192.168.35.1".to_string())
-        );
-        assert_eq!(
-            resolve_connect_ip(Some("0.0.0.0"), true),
-            Some("192.168.35.1".to_string())
-        );
-        assert_eq!(
-            resolve_connect_ip(Some(""), true),
-            Some("192.168.35.1".to_string())
-        );
-        assert_eq!(
-            resolve_connect_ip(Some("   "), true),
-            Some("192.168.35.1".to_string())
-        );
-        assert_eq!(
-            resolve_connect_ip(Some("192.168.1.42"), true),
-            Some("192.168.1.42".to_string())
-        );
-        assert_eq!(
-            resolve_connect_ip(Some("  10.0.0.5  "), true),
+            resolve_connect_ip(Some("  10.0.0.5  ")),
             Some("10.0.0.5".to_string())
         );
-        assert_eq!(
-            resolve_connect_ip(Some(" 10.0.0.5 "), false),
-            Some("10.0.0.5".to_string())
-        );
-        assert_eq!(resolve_connect_ip(Some("0.0.0.0"), false), None);
-        assert_eq!(resolve_connect_ip(Some(""), false), None);
-        assert_eq!(resolve_connect_ip(None, false), None);
     }
 
     #[test]
@@ -1005,6 +1092,25 @@ mod tests {
             Some(ConnectionType::Ap),
             true,
             "   "
+        ));
+    }
+
+    #[test]
+    fn ap_mode_without_a_lan_address_waits_for_the_user() {
+        // The dead-end of the old fallback, with or without saved credentials.
+        assert!(ap_mode_needs_wifi_setup(Some(ConnectionType::Ap), None));
+        // It reports an address (quick connection), or is no access point.
+        assert!(!ap_mode_needs_wifi_setup(
+            Some(ConnectionType::Ap),
+            Some("192.0.2.10")
+        ));
+        assert!(!ap_mode_needs_wifi_setup(Some(ConnectionType::Client), None));
+        assert!(!ap_mode_needs_wifi_setup(None, None));
+        // Empty credentials are never sent.
+        assert!(!should_auto_provision_from_ap(
+            Some(ConnectionType::Ap),
+            true,
+            ""
         ));
     }
 

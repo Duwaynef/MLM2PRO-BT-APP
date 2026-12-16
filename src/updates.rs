@@ -1,7 +1,134 @@
-//! GitHub release update checker.
+//! Looks for new releases on GitHub and installs them in place.
+//!
+//! Stable releases are tagged `v<major>.<minor>.<patch>`, preview builds
+//! `preview-<major>-<minor>-<patch>-<build>`. Previews must never contain a
+//! dot: the old Windows app (1.x) ignores GitHub's prerelease flag, but cannot
+//! parse a version without dots.
+//!
+//! An update is downloaded and unpacked next to the installed app, so putting
+//! it in place is a mere rename. [`start_installed_update`] then starts it, at
+//! the very end of `main`.
 
 use crate::logger::AppLogger;
+use crate::state::UpdateInstallState;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+const USER_AGENT: &str = "MLM2PRO-BT-APP";
+const SHA256SUMS: &str = "SHA256SUMS.txt";
+/// Give up on a download after this long without any data.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bytes between two progress reports.
+const PROGRESS_STEP: u64 = 512 * 1024;
+/// Start of the name of the folder an update is prepared in.
+const STAGING_PREFIX: &str = ".mlm2pro-update-";
+/// Staging folders older than this are left over from a crash.
+const STALE_STAGING_AGE: Duration = Duration::from_secs(60 * 60);
+
+// ── Versions ───────────────────────────────────────────────────────────────
+
+/// Version of a release. The previews of a version come before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    /// Build number of a preview, `None` for a stable release.
+    pub preview: Option<u32>,
+}
+
+impl Ord for AppVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |v: &Self| {
+            let stable = v.preview.is_none();
+            (v.major, v.minor, v.patch, stable, v.preview.unwrap_or(0))
+        };
+        key(self).cmp(&key(other))
+    }
+}
+
+impl PartialOrd for AppVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// `None` for anything that is neither a stable nor a preview release.
+pub fn parse_release_tag(tag: &str) -> Option<AppVersion> {
+    /// `str::parse` alone would accept a sign.
+    fn numbers(text: &str, separator: char) -> Option<Vec<u32>> {
+        let number = |part: &str| {
+            let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            digits.then(|| part.parse().ok()).flatten()
+        };
+        text.split(separator).map(number).collect()
+    }
+
+    const PREVIEW: &str = "preview-";
+    let tag = tag.trim();
+    if let Some((prefix, rest)) = tag.split_at_checked(PREVIEW.len()) {
+        if prefix.eq_ignore_ascii_case(PREVIEW) {
+            return match numbers(rest, '-')?[..] {
+                [major, minor, patch, build] => Some(AppVersion {
+                    major,
+                    minor,
+                    patch,
+                    preview: Some(build),
+                }),
+                _ => None,
+            };
+        }
+    }
+    let version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    let (major, minor, patch) = match numbers(version, '.')?[..] {
+        [major, minor] => (major, minor, 0),
+        // The old Windows app had four parts.
+        [major, minor, patch] | [major, minor, patch, _] => (major, minor, patch),
+        _ => return None,
+    };
+    Some(AppVersion {
+        major,
+        minor,
+        patch,
+        preview: None,
+    })
+}
+
+/// Tag this app was released as. `None` if it was built from anything else.
+pub fn current_build_tag() -> Option<&'static str> {
+    // Set by `build.rs`.
+    Some(env!("MLM2PRO_RELEASE_TAG")).filter(|tag| !tag.is_empty())
+}
+
+pub fn is_preview_build() -> bool {
+    current_build_tag()
+        .and_then(parse_release_tag)
+        .is_some_and(|version| version.preview.is_some())
+}
+
+pub fn current_app_version() -> AppVersion {
+    current_build_tag()
+        .and_then(parse_release_tag)
+        .or_else(|| parse_release_tag(env!("CARGO_PKG_VERSION")))
+        .expect("Cargo.toml has a three-part version")
+}
+
+/// The preview's tag, or the plain version of a stable release.
+pub fn current_version_display() -> String {
+    match current_build_tag() {
+        Some(tag) if is_preview_build() => tag.to_string(),
+        _ => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
+// ── Looking for updates ────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GitHubRelease {
@@ -12,161 +139,1073 @@ pub struct GitHubRelease {
     pub draft: bool,
     #[serde(default)]
     pub prerelease: bool,
+    #[serde(default)]
+    pub assets: Vec<GitHubReleaseAsset>,
 }
 
-fn parse_version_tuple(tag: &str) -> Option<Vec<u32>> {
-    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
-    // Strip any `-prerelease` or `+build` metadata before splitting numeric segments.
-    let core = trimmed.split(['-', '+']).next().unwrap_or("");
-    if core.is_empty() {
-        return None;
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// A release newer than this app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub tag_name: String,
+    /// Release page, for installing it by hand.
+    pub html_url: String,
+    /// The archive for this computer, if the release has one.
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub sha256sums_url: Option<String>,
+    pub body: Option<String>,
+    pub is_prerelease: bool,
+}
+
+impl UpdateInfo {
+    fn new(release: GitHubRelease, version: AppVersion, asset_name: Option<&str>) -> Self {
+        let asset = |name: &str| release.assets.iter().find(|a| a.name == name);
+        let archive = asset_name.and_then(asset);
+        Self {
+            asset_name: archive.map(|a| a.name.clone()),
+            asset_url: archive.map(|a| a.browser_download_url.clone()),
+            sha256sums_url: asset(SHA256SUMS).map(|a| a.browser_download_url.clone()),
+            tag_name: release.tag_name.unwrap_or_default(),
+            html_url: release.html_url.unwrap_or_default(),
+            body: release.body,
+            is_prerelease: release.prerelease || version.preview.is_some(),
+        }
     }
-    let parts: Option<Vec<u32>> = core.split('.').map(|p| p.parse::<u32>().ok()).collect();
-    parts.filter(|v| !v.is_empty())
-}
 
-fn is_prerelease_tag(tag: &str) -> bool {
-    tag.contains('-')
-}
-
-pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
-    if is_prerelease_tag(latest_tag) {
-        return false;
+    /// Whether the app can install it, rather than the user.
+    pub fn can_self_update(&self) -> bool {
+        self.asset_url.is_some() && self.sha256sums_url.is_some()
     }
-    let (Some(mut cur), Some(mut lat)) = (
-        parse_version_tuple(current),
-        parse_version_tuple(latest_tag),
-    ) else {
-        return false;
-    };
-    let len = cur.len().max(lat.len());
-    cur.resize(len, 0);
-    lat.resize(len, 0);
-    lat > cur
 }
 
-/// Pick the newest non-draft, non-prerelease release strictly newer than `current_version`.
+/// The archive `.github/workflows/release.yml` publishes for this computer.
+pub fn expected_asset_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("mlm2pro-bt-app-macos-arm64.tar.gz"),
+        ("macos", "x86_64") => Some("mlm2pro-bt-app-macos-x86_64.tar.gz"),
+        ("linux", "x86_64") => Some("mlm2pro-bt-app-linux-x86_64.tar.gz"),
+        ("windows", "x86_64") => Some("mlm2pro-bt-app-windows-x86_64.zip"),
+        _ => None,
+    }
+}
+
+/// The newest release that is newer than `current`.
 fn select_best_update(
     releases: Vec<GitHubRelease>,
-    current_version: &str,
-) -> Option<GitHubRelease> {
-    let mut best: Option<(Vec<u32>, GitHubRelease)> = None;
-    for release in releases {
-        if release.draft || release.prerelease {
-            continue;
-        }
-        let Some(tag) = release.tag_name.as_deref() else {
-            continue;
-        };
-        if tag.eq_ignore_ascii_case("debug") || !is_newer_version(current_version, tag) {
-            continue;
-        }
-        let Some(ver) = parse_version_tuple(tag) else {
-            continue;
-        };
-        let replace = match &best {
-            None => true,
-            Some((best_ver, _)) => {
-                let len = best_ver.len().max(ver.len());
-                let mut a = best_ver.clone();
-                let mut b = ver.clone();
-                a.resize(len, 0);
-                b.resize(len, 0);
-                b > a
-            }
-        };
-        if replace {
-            best = Some((ver, release));
-        }
-    }
-    best.map(|(_, r)| r)
+    current: &AppVersion,
+    include_previews: bool,
+) -> Option<(AppVersion, GitHubRelease)> {
+    releases
+        .into_iter()
+        .filter(|release| !release.draft && (include_previews || !release.prerelease))
+        .filter_map(|release| Some((parse_release_tag(release.tag_name.as_deref()?)?, release)))
+        .filter(|(version, _)| include_previews || version.preview.is_none())
+        .filter(|(version, _)| version > current)
+        .max_by_key(|(version, _)| *version)
 }
 
+/// `Ok(None)` if this is the newest version.
 pub async fn check_for_updates(
     owner: &str,
     repo: &str,
-    current_version: &str,
+    include_previews: bool,
     logger: &AppLogger,
-) -> Option<GitHubRelease> {
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases");
+) -> Result<Option<UpdateInfo>, String> {
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=100");
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
         .build()
-        .ok()?;
-
-    let resp = match client
-        .get(&url)
-        .header("User-Agent", "MLM2PRO-BT-APP")
-        .send()
+        .map_err(describe)?;
+    let releases: Vec<GitHubRelease> = get(&client, &url)
+        .await?
+        .json()
         .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            logger.warn(format!("Error checking for updates: {e}"));
-            return None;
-        }
+        .map_err(|e| format!("GitHub's answer makes no sense ({})", describe(e)))?;
+
+    let Some((version, release)) =
+        select_best_update(releases, &current_app_version(), include_previews)
+    else {
+        logger.debug("No updates found.");
+        return Ok(None);
     };
-
-    if !resp.status().is_success() {
-        logger.warn(format!(
-            "GitHub update check returned HTTP {}",
-            resp.status()
-        ));
-        return None;
+    for asset in &release.assets {
+        logger.debug(format!("Asset: {} ({} bytes)", asset.name, asset.size));
     }
-
-    let releases: Vec<GitHubRelease> = match resp.json().await {
-        Ok(r) => r,
-        Err(e) => {
-            logger.error(format!("Error parsing GitHub releases: {e}"));
-            return None;
-        }
-    };
-
-    let release = select_best_update(releases, current_version)?;
-    if let Some(tag) = &release.tag_name {
-        logger.info(format!("Update available: {tag}"));
-    }
-    if let Some(body) = &release.body {
+    let update = UpdateInfo::new(release, version, expected_asset_name());
+    logger.info(format!("Update available: {}", update.tag_name));
+    if let Some(body) = &update.body {
         logger.debug(format!("Release notes:\n{body}"));
     }
-    Some(release)
+    Ok(Some(update))
+}
+
+/// The error with its causes, which `reqwest` does not show by itself.
+fn describe(error: impl std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    text
+}
+
+async fn get(client: &reqwest::Client, url: &str) -> Result<reqwest::Response, String> {
+    let request = client.get(url).header("User-Agent", USER_AGENT);
+    let response = request.send().await.map_err(describe)?;
+    if !response.status().is_success() {
+        return Err(format!("the server answered HTTP {}", response.status()));
+    }
+    Ok(response)
+}
+
+// ── Downloading ────────────────────────────────────────────────────────────
+
+/// The lower-case checksum of `filename` in the output of `sha256sum`.
+pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
+    contents.lines().find_map(|line| {
+        let (hash, name) = line.trim().split_once(char::is_whitespace)?;
+        let name = name.trim_start();
+        let name = name.strip_prefix('*').unwrap_or(name);
+        let valid = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+        (valid && name == filename).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Download `url` to `dest`, which is deleted again unless its checksum is
+/// `expected`.
+async fn download_verified(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected: &str,
+    progress: &(impl Fn(UpdateInstallState) + Send + Sync),
+) -> Result<(), String> {
+    let failed = |e: String| format!("The download failed: {e}");
+    let write_failed = |e: std::io::Error| format!("The download could not be saved: {e}");
+
+    let mut response = get(client, url).await.map_err(failed)?;
+    let total = response.content_length();
+    let mut file = tokio::fs::File::create(dest).await.map_err(write_failed)?;
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0;
+    let mut reported = 0;
+    progress(UpdateInstallState::Downloading { downloaded, total });
+    while let Some(chunk) = response.chunk().await.map_err(|e| failed(describe(e)))? {
+        file.write_all(&chunk).await.map_err(write_failed)?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+        if downloaded - reported >= PROGRESS_STEP {
+            reported = downloaded;
+            progress(UpdateInstallState::Downloading { downloaded, total });
+        }
+    }
+    file.flush().await.map_err(write_failed)?;
+    drop(file);
+
+    progress(UpdateInstallState::Verifying);
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = fs::remove_file(dest);
+        return Err(
+            "The downloaded file is damaged (wrong checksum). Nothing was installed.".to_string(),
+        );
+    }
+    Ok(())
+}
+
+// ── Installing ─────────────────────────────────────────────────────────────
+
+/// Folder an update is prepared in, next to what it replaces. Deleted with
+/// this value.
+struct Staging(PathBuf);
+
+impl Staging {
+    /// Also shows whether the app may be replaced at all.
+    fn create(install_dir: &Path) -> Result<Self, String> {
+        let dir = install_dir.join(format!("{STAGING_PREFIX}{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).map_err(|e| {
+            format!(
+                "The app cannot update itself because {} cannot be written to ({e}). \
+                 Please download the new version and install it by hand.",
+                install_dir.display()
+            )
+        })?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `path` with `.old` at its end.
+fn old_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".old");
+    name.into()
+}
+
+/// The installed app, as far as an update replaces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Installation {
+    /// The program, or the whole `.app` on macOS.
+    target: PathBuf,
+    /// The folder it is in.
+    dir: PathBuf,
+}
+
+impl Installation {
+    fn current() -> Result<Self, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("The app does not know where it is installed: {e}"))?;
+        if !exe.is_file() {
+            return Err("The app was moved or replaced while it was running. \
+                        Please restart it."
+                .to_string());
+        }
+        if cfg!(target_os = "macos") {
+            Self::of_bundle(&exe)
+        } else {
+            Self::of_file(exe)
+        }
+    }
+
+    fn of_file(target: PathBuf) -> Result<Self, String> {
+        match target.parent() {
+            Some(dir) => Ok(Self {
+                dir: dir.to_path_buf(),
+                target,
+            }),
+            None => Err(format!("{} is in no folder", target.display())),
+        }
+    }
+
+    /// For the program `<name>.app/Contents/MacOS/<exe>`.
+    fn of_bundle(exe: &Path) -> Result<Self, String> {
+        if exe.to_string_lossy().contains("/AppTranslocation/") {
+            return Err(
+                "macOS runs the app from a temporary, read-only location. Quit it, move \
+                 MLM2PRO-BT-APP.app to the Applications folder, run \
+                 \"xattr -cr /Applications/MLM2PRO-BT-APP.app\" in Terminal and try again."
+                    .to_string(),
+            );
+        }
+        let bundle = exe.parent().filter(|dir| dir.ends_with("Contents/MacOS"));
+        let bundle = bundle.and_then(|dir| dir.ancestors().nth(2));
+        match bundle.filter(|dir| dir.extension().is_some_and(|e| e == "app")) {
+            Some(bundle) => Self::of_file(bundle.to_path_buf()),
+            None => Err("The app is not installed as MLM2PRO-BT-APP.app. \
+                         Please download the new version and install it by hand."
+                .to_string()),
+        }
+    }
+}
+
+/// What [`start_installed_update`] runs.
+static INSTALLED_UPDATE: Mutex<Option<Command>> = Mutex::new(None);
+
+/// Install `update` in place of this app. The caller has to exit the app then;
+/// the new version is started by [`start_installed_update`].
+pub async fn download_and_install_update(
+    update: &UpdateInfo,
+    progress_cb: impl Fn(UpdateInstallState) + Send + Sync,
+    logger: &AppLogger,
+) -> Result<(), String> {
+    let (Some(asset_name), Some(asset_url), Some(sums_url)) = (
+        &update.asset_name,
+        &update.asset_url,
+        &update.sha256sums_url,
+    ) else {
+        return Err("This release has no download for this computer.".to_string());
+    };
+    let installation = Installation::current()?;
+    let staging = Staging::create(&installation.dir)?;
+    logger.info(format!(
+        "Updating {} to {}",
+        installation.target.display(),
+        update.tag_name
+    ));
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(DOWNLOAD_TIMEOUT)
+        .build()
+        .map_err(describe)?;
+    let sums = async { get(&client, sums_url).await?.text().await.map_err(describe) };
+    let sums = sums
+        .await
+        .map_err(|e| format!("The checksums could not be downloaded: {e}"))?;
+    let expected = parse_sha256sums(&sums, asset_name)
+        .ok_or_else(|| format!("The release has no checksum for {asset_name}."))?;
+    // Only a name: it comes from `expected_asset_name`.
+    let archive = staging.0.join(asset_name);
+    download_verified(&client, asset_url, &archive, &expected, &progress_cb).await?;
+
+    progress_cb(UpdateInstallState::Installing);
+    let task_logger = logger.clone();
+    let command = tokio::task::spawn_blocking(move || {
+        install(&installation, staging, &archive, &task_logger)
+    })
+    .await
+    .map_err(|e| format!("The installation was interrupted: {e}"))??;
+    *INSTALLED_UPDATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(command);
+    logger.info(format!("{} is installed", update.tag_name));
+    Ok(())
+}
+
+/// Start the version that was installed, if any. Call this last: it uses the
+/// same devices, ports and files, and on macOS replaces the app once this
+/// process is gone.
+pub fn start_installed_update(logger: &AppLogger) {
+    let command = INSTALLED_UPDATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(mut command) = command else { return };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Do not end together with the terminal this was started from.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    match command.spawn() {
+        Ok(_) => logger.info("Starting the new version"),
+        Err(e) => logger.error(format!("The new version could not be started: {e}")),
+    }
+}
+
+/// Unpack `archive` in `staging` and put it in place. Returns how to start it.
+#[cfg(not(target_os = "macos"))]
+fn install(
+    installation: &Installation,
+    staging: Staging,
+    archive: &Path,
+    logger: &AppLogger,
+) -> Result<Command, String> {
+    let unpacked = staging.0.join("unpacked");
+    #[cfg(windows)]
+    extract_zip(archive, &unpacked)?;
+    #[cfg(not(windows))]
+    extract_tar_gz(archive, &unpacked)?;
+    install_files(installation, &unpacked, logger)?;
+    Ok(Command::new(&installation.target))
+}
+
+#[cfg(target_os = "macos")]
+fn install(
+    installation: &Installation,
+    staging: Staging,
+    archive: &Path,
+    _logger: &AppLogger,
+) -> Result<Command, String> {
+    let unpacked = staging.0.join("unpacked");
+    extract_tar_gz(archive, &unpacked)?;
+    let app = unpacked.join("MLM2PRO-BT-APP.app");
+    if !app.join("Contents/MacOS/mlm2pro-bt-app").is_file() {
+        return Err("The downloaded archive does not contain the app.".to_string());
+    }
+    let command =
+        replace_bundle_command(installation, &app, &staging.0, Path::new("/usr/bin/open"));
+    // The command deletes it.
+    std::mem::forget(staging);
+    Ok(command)
+}
+
+#[cfg(not(windows))]
+fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
+    let extract = || {
+        fs::create_dir_all(dest)?;
+        let file = std::io::BufReader::new(fs::File::open(archive)?);
+        // Skips or refuses whatever would end up outside of `dest`.
+        tar::Archive::new(flate2::read::GzDecoder::new(file)).unpack(dest)
+    };
+    extract().map_err(|e| format!("The update could not be unpacked: {}", describe(e)))
+}
+
+#[cfg(any(windows, test))]
+fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
+    let extract = || -> Result<(), zip::result::ZipError> {
+        fs::create_dir_all(dest)?;
+        let file = std::io::BufReader::new(fs::File::open(archive)?);
+        let mut zip = zip::ZipArchive::new(file)?;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let Some(name) = entry.enclosed_name() else {
+                return Err(zip::result::ZipError::InvalidArchive("unsafe path".into()));
+            };
+            let path = dest.join(name);
+            if entry.is_dir() {
+                fs::create_dir_all(&path)?;
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            std::io::copy(&mut entry, &mut fs::File::create(&path)?)?;
+        }
+        Ok(())
+    };
+    extract().map_err(|e| format!("The update could not be unpacked: {}", describe(e)))
+}
+
+/// The file `name` in `dir` or a folder in it.
+#[cfg(any(not(target_os = "macos"), test))]
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+            Ok(kind) if kind.is_file() && entry.file_name() == name => return Some(entry.path()),
+            _ => {}
+        }
+    }
+    folders.iter().find_map(|folder| find_file(folder, name))
+}
+
+/// Replace the program, and the FFmpeg that came with it.
+#[cfg(not(target_os = "macos"))]
+fn install_files(
+    installation: &Installation,
+    unpacked: &Path,
+    logger: &AppLogger,
+) -> Result<(), String> {
+    let (exe_name, ffmpeg_name) = if cfg!(windows) {
+        ("MLM2PRO-BT-APP.exe", "ffmpeg.exe")
+    } else {
+        ("mlm2pro-bt-app", "ffmpeg")
+    };
+    let new_exe = find_file(unpacked, exe_name)
+        .ok_or_else(|| "The downloaded archive does not contain the app.".to_string())?;
+    replace_file(&new_exe, &installation.target)
+        .map_err(|e| format!("The app could not be replaced: {e}"))?;
+
+    // On Linux the app may have been copied to a folder like `~/.local/bin`. An
+    // FFmpeg there is the user's, and a new one would hide that of the system.
+    let ffmpeg = installation.dir.join(ffmpeg_name);
+    let ours = installation.dir.join("FFMPEG-LICENSE.txt").is_file() && ffmpeg.is_file();
+    if let Some(new_ffmpeg) = find_file(unpacked, ffmpeg_name).filter(|_| cfg!(windows) || ours) {
+        // The new version works with the previous one as well.
+        if let Err(e) = replace_file(&new_ffmpeg, &ffmpeg) {
+            logger.warn(format!("{} was not updated: {e}", ffmpeg.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Move `new` to `target`, even if that is a running program.
+#[cfg(not(target_os = "macos"))]
+fn replace_file(new: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(new, fs::Permissions::from_mode(0o755))?;
+    }
+    if cfg!(windows) {
+        replace_via_old(new, target)
+    } else {
+        fs::rename(new, target)
+    }
+}
+
+/// Windows does not let a running program be overwritten, only renamed.
+#[cfg(any(not(target_os = "macos"), test))]
+fn replace_via_old(new: &Path, target: &Path) -> std::io::Result<()> {
+    if !target.exists() {
+        return fs::rename(new, target);
+    }
+    let old = old_path(target);
+    let _ = fs::remove_file(&old);
+    fs::rename(target, &old)?;
+    if let Err(e) = fs::rename(new, target) {
+        let _ = fs::rename(&old, target);
+        return Err(e);
+    }
+    // Fails while it is running: `cleanup_old_update_artifacts` deletes it.
+    let _ = fs::remove_file(&old);
+    Ok(())
+}
+
+/// Replaces the `.app` after the process `$1` has exited, and opens it. If that
+/// fails, the previous version is opened again.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+const REPLACE_BUNDLE_SCRIPT: &str = r#"
+pid=$1 app=$2 staged=$3 staging=$4 opener=$5
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+rm -rf "$app.old"
+if mv "$app" "$app.old"; then
+    if mv "$staged" "$app"; then
+        rm -rf "$app.old"
+    else
+        mv "$app.old" "$app"
+    fi
+fi
+rm -rf "$staging"
+exec "$opener" "$app"
+"#;
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn replace_bundle_command(
+    installation: &Installation,
+    staged: &Path,
+    staging: &Path,
+    opener: &Path,
+) -> Command {
+    let mut command = Command::new("/bin/sh");
+    // Paths are arguments, never part of the script.
+    command
+        .args(["-c", REPLACE_BUNDLE_SCRIPT, "mlm2pro-update"])
+        .arg(std::process::id().to_string())
+        .args([&installation.target, staged, staging, opener]);
+    command
+}
+
+/// Delete what earlier updates left behind, as far as possible. Takes a moment
+/// if the previous version is still exiting.
+pub fn cleanup_old_update_artifacts() {
+    if let Ok(installation) = Installation::current() {
+        cleanup_installation(&installation);
+    }
+}
+
+fn cleanup_installation(installation: &Installation) {
+    let ffmpeg = installation.dir.join("ffmpeg.exe");
+    for old in [old_path(&installation.target), old_path(&ffmpeg)] {
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let _ = if old.is_dir() {
+                fs::remove_dir_all(&old)
+            } else {
+                fs::remove_file(&old)
+            };
+            if !old.exists() {
+                break;
+            }
+        }
+    }
+    // A recent one may belong to another instance that is updating right now.
+    let stale = |entry: &fs::DirEntry| {
+        let modified = entry.metadata().and_then(|m| m.modified()).ok();
+        let age = modified.and_then(|at| at.elapsed().ok());
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(STAGING_PREFIX)
+            && age.is_some_and(|age| age > STALE_STAGING_AGE)
+    };
+    let entries = fs::read_dir(&installation.dir).into_iter().flatten();
+    for entry in entries.flatten().filter(stale) {
+        let _ = fs::remove_dir_all(entry.path());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use tokio::io::AsyncReadExt;
 
-    #[test]
-    fn version_comparison() {
-        assert!(is_newer_version("1.5.2.0", "v1.6.0.0"));
-        assert!(is_newer_version("2.0.0", "v2.0.1"));
-        assert!(!is_newer_version("2.0.0", "v2.0.0.0"));
-        assert!(!is_newer_version("2.0.0", "V1.5.2.0"));
-        // Prerelease suffixes must never be treated as newer stable versions.
-        assert!(!is_newer_version("2.0.0", "v2.0.0-beta.1"));
-        assert!(!is_newer_version("2.0.1", "v2.0.1-rc1"));
-        assert!(!is_newer_version("2.0.0", "nightly"));
+    fn version(tag: &str) -> AppVersion {
+        parse_release_tag(tag).unwrap_or_else(|| panic!("{tag}"))
     }
 
-    #[test]
-    fn select_best_update_skips_drafts_prereleases_and_out_of_order_tags() {
-        let mk = |tag: &str, draft: bool, prerelease: bool| GitHubRelease {
+    fn temp_dir() -> PathBuf {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "mlm2pro-updates-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Relaxed)
+        );
+        let dir = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(target_os = "linux")]
+    fn logger(dir: &Path) -> AppLogger {
+        AppLogger::new_with_rotation(dir.join("test.log"), false, false)
+    }
+
+    fn release(tag: &str) -> GitHubRelease {
+        GitHubRelease {
             html_url: Some(format!("https://example.test/{tag}")),
             tag_name: Some(tag.to_string()),
             body: None,
-            draft,
-            prerelease,
-        };
-        let releases = vec![
-            mk("nightly", false, false),
-            mk("v2.2.0", true, false),
-            mk("v2.1.5", false, true),
-            mk("v1.9.9", false, false),
-            mk("v2.0.5", false, false),
-            mk("v2.1.0", false, false),
+            draft: false,
+            prerelease: tag.starts_with("preview-"),
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn versions_are_ordered() {
+        let ordered = [
+            "v1.5.2.0",
+            "preview-2-0-0-1",
+            "preview-2-0-0-2",
+            "preview-2-0-0-10",
+            "v2.0.0",
+            "preview-2-0-1-1",
+            "v2.0.1",
+            "v2.0.10",
+            "v2.1",
+            "v10.0.0",
         ];
-        let picked = select_best_update(releases, "2.0.0").expect("should find v2.1.0");
-        assert_eq!(picked.tag_name.as_deref(), Some("v2.1.0"));
+        for pair in ordered.windows(2) {
+            assert!(version(pair[0]) < version(pair[1]), "{pair:?}");
+        }
+        assert_eq!(version("v2.0.0"), version("V2.0.0.0"));
+    }
+
+    #[test]
+    fn only_release_tags_are_parsed() {
+        let stable = AppVersion {
+            major: 2,
+            minor: 0,
+            patch: 1,
+            preview: None,
+        };
+        assert_eq!(parse_release_tag("v2.0.1"), Some(stable));
+        assert_eq!(parse_release_tag("V2.0.1"), Some(stable));
+        let preview = AppVersion {
+            preview: Some(3),
+            ..stable
+        };
+        assert_eq!(parse_release_tag("preview-2-0-1-3"), Some(preview));
+        assert_eq!(parse_release_tag("Preview-2-0-1-3"), Some(preview));
+        for tag in [
+            "",
+            "v",
+            "v2",
+            "debug",
+            "nightly",
+            "v2.0.0-beta.1",
+            "v2.0.0+1",
+            "v+2.0.0",
+            "v2..0",
+            "v1.2.3.4.5",
+            "v99999999999.0.0",
+            "preview-",
+            "preview-2.0.0-1",
+            "preview-2-0-0.1",
+            "preview-2-0-0",
+            "preview-2-0-0-1-1",
+            "preview-2-0-0-",
+            "preview-2-0--1",
+            "preview-2-0-0-rc1",
+            "prévieww-1",
+        ] {
+            assert_eq!(parse_release_tag(tag), None, "{tag}");
+        }
+    }
+
+    /// What the old Windows app makes of a tag: it removes all but digits and
+    /// dots, and `System.Version` needs at least one dot.
+    #[test]
+    fn the_old_windows_app_cannot_parse_preview_tags() {
+        let seen = |tag: &str| tag.replace(|c: char| !c.is_ascii_digit() && c != '.', "");
+        assert_eq!(seen("preview-2-0-0-1"), "2001");
+        assert_eq!(seen("v2.0.0"), "2.0.0");
+        assert_eq!(parse_release_tag("preview-2.0.0.1"), None);
+    }
+
+    #[test]
+    fn the_build_knows_its_version() {
+        let cargo = version(env!("CARGO_PKG_VERSION"));
+        if current_build_tag().is_none() {
+            assert!(!is_preview_build());
+            assert_eq!(current_app_version(), cargo);
+            assert_eq!(current_version_display(), env!("CARGO_PKG_VERSION"));
+        }
+    }
+
+    #[test]
+    fn the_newest_release_of_the_channel_is_selected() {
+        let best = |tags: &[&str], current: &str, previews: bool| {
+            let releases = tags.iter().map(|tag| release(tag)).collect();
+            select_best_update(releases, &version(current), previews)
+                .map(|(_, release)| release.tag_name.unwrap())
+        };
+        let all = [
+            "debug",
+            "nightly",
+            "preview-2-1-0-2",
+            "v1.9.9",
+            "v2.0.5",
+            "preview-2-1-0-10",
+            "v2.0.1",
+        ];
+        assert_eq!(best(&all, "v2.0.0", false).as_deref(), Some("v2.0.5"));
+        assert_eq!(
+            best(&all, "v2.0.0", true).as_deref(),
+            Some("preview-2-1-0-10")
+        );
+        assert_eq!(best(&all, "v2.0.5", false), None);
+        assert_eq!(best(&all, "preview-2-1-0-10", true), None);
+
+        // From a preview to its stable release, but never back.
+        let both = ["preview-2-0-0-3", "v2.0.0"];
+        for previews in [true, false] {
+            let next = best(&both, "preview-2-0-0-2", previews);
+            assert_eq!(next.as_deref(), Some("v2.0.0"));
+        }
+        assert_eq!(best(&both, "v2.0.0", true), None);
+    }
+
+    #[test]
+    fn drafts_and_flagged_prereleases_are_skipped() {
+        let mut draft = release("v2.2.0");
+        draft.draft = true;
+        let mut flagged = release("v2.1.5");
+        flagged.prerelease = true;
+        // Somebody forgot the flag: the tag still says what it is.
+        let mut unflagged = release("preview-3-0-0-1");
+        unflagged.prerelease = false;
+        let releases = vec![draft, flagged, unflagged, release("v2.1.0")];
+        let best = |previews| {
+            select_best_update(releases.clone(), &version("v2.0.0"), previews)
+                .and_then(|(_, release)| release.tag_name)
+        };
+        assert_eq!(best(false).as_deref(), Some("v2.1.0"));
+        assert_eq!(best(true).as_deref(), Some("preview-3-0-0-1"));
+    }
+
+    #[test]
+    fn an_update_needs_its_archive_and_checksums() {
+        let json = r#"{
+            "html_url": "https://example.test/r", "tag_name": "v2.1.0", "body": null,
+            "assets": [
+                {"name": "app.zip", "browser_download_url": "https://example.test/z", "size": 5},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.test/s"}
+            ]
+        }"#;
+        let release: GitHubRelease = serde_json::from_str(json).unwrap();
+        assert_eq!(release.assets[0].size, 5);
+        let info = |release: &GitHubRelease, name| {
+            UpdateInfo::new(release.clone(), version("v2.1.0"), name)
+        };
+        let update = info(&release, Some("app.zip"));
+        assert!(update.can_self_update() && !update.is_prerelease);
+        assert_eq!(update.asset_url.as_deref(), Some("https://example.test/z"));
+        assert!(!info(&release, Some("other.zip")).can_self_update());
+        assert!(!info(&release, None).can_self_update());
+        let mut unchecked = release.clone();
+        unchecked.assets.truncate(1);
+        assert!(!info(&unchecked, Some("app.zip")).can_self_update());
+    }
+
+    #[test]
+    fn the_release_workflow_publishes_what_the_updater_looks_for() {
+        let workflow = include_str!("../.github/workflows/release.yml");
+        assert!(workflow.contains(SHA256SUMS));
+        for artifact in [
+            "macos-arm64",
+            "macos-x86_64",
+            "linux-x86_64",
+            "windows-x86_64",
+        ] {
+            let artifact = format!("mlm2pro-bt-app-{artifact}");
+            assert!(workflow.contains(&artifact), "{artifact}");
+        }
+        if let Some(name) = expected_asset_name() {
+            let artifact = name.trim_end_matches(".tar.gz").trim_end_matches(".zip");
+            assert!(workflow.contains(artifact), "{artifact}");
+        }
+    }
+
+    #[test]
+    fn checksums_are_found_by_file_name() {
+        let (a, b) = ("a".repeat(64), "B".repeat(64));
+        let sums = format!(
+            "{a}  one.tar.gz\n{b} *two.zip\r\n{a} three.zip\n\
+             short  bad.zip\n{}  nothex.zip\n{a}\n",
+            "g".repeat(64)
+        );
+        assert_eq!(parse_sha256sums(&sums, "one.tar.gz"), Some(a.clone()));
+        let lower = Some("b".repeat(64));
+        assert_eq!(parse_sha256sums(&sums, "two.zip"), lower);
+        assert_eq!(parse_sha256sums(&sums, "three.zip"), Some(a));
+        for missing in ["bad.zip", "nothex.zip", "one.tar", "tar.gz", "four.zip", ""] {
+            assert_eq!(parse_sha256sums(&sums, missing), None, "{missing}");
+        }
+    }
+
+    /// Serves `body` once and returns its URL.
+    async fn serve(body: &'static [u8]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_download_with_the_wrong_checksum_is_deleted() {
+        let dir = temp_dir();
+        let dest = dir.join("archive");
+        let client = reqwest::Client::new();
+        let states = Mutex::new(Vec::new());
+        let progress = |state| states.lock().unwrap().push(state);
+        let right = hex::encode(Sha256::digest(b"hello")).to_uppercase();
+
+        let url = serve(b"hello").await;
+        let result = download_verified(&client, &url, &dest, &right, &progress).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs::read(&dest).unwrap(), b"hello");
+        let first = UpdateInstallState::Downloading {
+            downloaded: 0,
+            total: Some(5),
+        };
+        assert_eq!(
+            *states.lock().unwrap(),
+            [first, UpdateInstallState::Verifying]
+        );
+
+        let url = serve(b"hacked").await;
+        let result = download_verified(&client, &url, &dest, &right, &progress).await;
+        assert!(result.unwrap_err().contains("checksum"));
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tar_gz(path: &Path, files: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for (name, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, *data).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    fn zip(path: &Path, files: &[(&str, &[u8])]) {
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, data) in files {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn zip_files_are_unpacked_but_not_outside_of_the_folder() {
+        let dir = temp_dir();
+        let archive = dir.join("a.zip");
+        zip(&archive, &[("app.exe", b"new"), ("sub/ffmpeg.exe", b"ff")]);
+        let dest = dir.join("dest");
+        extract_zip(&archive, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("app.exe")).unwrap(), b"new");
+        let found = find_file(&dest, "ffmpeg.exe").unwrap();
+        assert_eq!(found, dest.join("sub").join("ffmpeg.exe"));
+        assert_eq!(find_file(&dest, "other"), None);
+
+        zip(&archive, &[("../evil.exe", b"evil")]);
+        assert!(extract_zip(&archive, &dest).is_err());
+        assert!(!dir.join("evil.exe").exists());
+        fs::write(&archive, "no zip").unwrap();
+        assert!(extract_zip(&archive, &dest).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The whole installation from the archive of a release.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_archive_replaces_the_installed_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let installation = Installation::of_file(dir.join("my-app")).unwrap();
+        let ffmpeg = dir.join("ffmpeg");
+        fs::write(&installation.target, "old").unwrap();
+        fs::write(&ffmpeg, "old").unwrap();
+        fs::write(dir.join("Settings.json"), "mine").unwrap();
+        let update = |files: &[(&str, &[u8])]| {
+            let staging = Staging::create(&dir).unwrap();
+            let (folder, archive) = (staging.0.clone(), staging.0.join("a.tar.gz"));
+            tar_gz(&archive, files);
+            let result = install(&installation, staging, &archive, &logger(&dir));
+            assert!(!folder.exists());
+            result
+        };
+
+        // Without the app in it, nothing changes.
+        assert!(update(&[("x/README.md", b"new")]).is_err());
+        assert_eq!(fs::read(&installation.target).unwrap(), b"old");
+
+        let files: &[(&str, &[u8])] = &[("x/mlm2pro-bt-app", b"new"), ("x/ffmpeg", b"new")];
+        let command = update(files).unwrap();
+        assert_eq!(command.get_program(), installation.target);
+        assert_eq!(fs::read(&installation.target).unwrap(), b"new");
+        let mode = fs::metadata(&installation.target).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&ffmpeg).unwrap(), b"old", "not ours");
+
+        fs::write(dir.join("FFMPEG-LICENSE.txt"), "").unwrap();
+        update(files).unwrap();
+        assert_eq!(fs::read(&ffmpeg).unwrap(), b"new");
+        assert_eq!(fs::read(dir.join("Settings.json")).unwrap(), b"mine");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// How it is done on Windows.
+    #[test]
+    fn a_failed_replacement_restores_the_old_file() {
+        let dir = temp_dir();
+        let (new, target) = (dir.join("new.exe"), dir.join("app.exe"));
+        fs::write(&target, "old").unwrap();
+        assert!(replace_via_old(&new, &target).is_err(), "there is no new");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+
+        fs::write(&new, "new").unwrap();
+        fs::write(old_path(&target), "older").unwrap();
+        replace_via_old(&new, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!new.exists() && !old_path(&target).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_folder_is_noticed_before_downloading() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Root may write anywhere.
+        if fs::write(dir.join("probe"), "").is_err() {
+            let error = Staging::create(&dir).err().expect("read-only");
+            assert!(error.contains("by hand"), "{error}");
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_macos_bundle_is_found() {
+        let bundle = |exe: &str| Installation::of_bundle(Path::new(exe));
+        let found = bundle("/Applications/My App.app/Contents/MacOS/mlm2pro-bt-app").unwrap();
+        assert_eq!(found.target, Path::new("/Applications/My App.app"));
+        assert_eq!(found.dir, Path::new("/Applications"));
+        assert!(bundle("/usr/local/bin/mlm2pro-bt-app").is_err());
+        assert!(bundle("/x/Contents/MacOS/mlm2pro-bt-app").is_err());
+        let translocated = "/private/var/folders/x/T/AppTranslocation/1-2/d/\
+                            MLM2PRO-BT-APP.app/Contents/MacOS/mlm2pro-bt-app";
+        assert!(bundle(translocated).unwrap_err().contains("Applications"));
+    }
+
+    /// The script works in any POSIX shell, so it is tested everywhere.
+    #[cfg(unix)]
+    #[test]
+    fn the_macos_bundle_is_replaced_or_restored() {
+        let dir = temp_dir().join("it's $(a) \"test\"");
+        fs::create_dir_all(&dir).unwrap();
+        let installation = Installation::of_file(dir.join("App.app")).unwrap();
+        let content = || fs::read_to_string(installation.target.join("file")).unwrap();
+        let opened = dir.join("opened");
+        let opener = dir.join("open.sh");
+        fs::write(
+            &opener,
+            "#!/bin/sh\necho \"$1\" > \"$(dirname \"$0\")/opened\"\n",
+        )
+        .unwrap();
+        let mut chmod = Command::new("chmod");
+        assert!(chmod.arg("+x").arg(&opener).status().unwrap().success());
+        fs::create_dir(&installation.target).unwrap();
+        fs::write(installation.target.join("file"), "old").unwrap();
+
+        for (update, expected) in [(false, "old"), (true, "new")] {
+            let staging = dir.join("staging");
+            let staged = staging.join("App.app");
+            fs::create_dir_all(&staging).unwrap();
+            if update {
+                fs::create_dir(&staged).unwrap();
+                fs::write(staged.join("file"), "new").unwrap();
+            }
+            let command = replace_bundle_command(&installation, &staged, &staging, &opener);
+            // This process does not exit, so wait for one that has.
+            let mut gone = Command::new("true").spawn().unwrap();
+            gone.wait().unwrap();
+            let mut args: Vec<_> = command.get_args().map(|a| a.to_owned()).collect();
+            assert_eq!(args[3], *std::process::id().to_string());
+            args[3] = gone.id().to_string().into();
+            let mut command = Command::new(command.get_program());
+            let status = command.args(args).stderr(Stdio::null()).status().unwrap();
+            assert!(status.success());
+
+            assert_eq!(content(), expected);
+            assert!(!staging.exists() && !old_path(&installation.target).exists());
+            let opened = fs::read_to_string(&opened).unwrap();
+            assert_eq!(opened.trim_end(), installation.target.to_str().unwrap());
+        }
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_installed_version_is_started_once() {
+        let dir = temp_dir();
+        let log = AppLogger::new_with_rotation(dir.join("test.log"), false, false);
+        let started = dir.join("started");
+        let mut command = Command::new("mkdir");
+        command.arg(&started);
+        *INSTALLED_UPDATE.lock().unwrap() = Some(command);
+        start_installed_update(&log);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists());
+        assert!(INSTALLED_UPDATE.lock().unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftovers_of_updates_are_deleted() {
+        let dir = temp_dir();
+        let installation = Installation::of_file(dir.join("app.exe")).unwrap();
+        let recent = dir.join(format!("{STAGING_PREFIX}1"));
+        fs::create_dir(&recent).unwrap();
+        for name in ["app.exe", "app.exe.old", "ffmpeg.exe.old", "Settings.old"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        cleanup_installation(&installation);
+        assert!(!dir.join("app.exe.old").exists() && !dir.join("ffmpeg.exe.old").exists());
+        assert!(dir.join("app.exe").exists() && dir.join("Settings.old").exists());
+        assert!(recent.exists(), "may still be in use");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

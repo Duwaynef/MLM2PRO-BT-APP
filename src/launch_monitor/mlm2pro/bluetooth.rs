@@ -8,6 +8,7 @@ use crate::launch_monitor::mlm2pro::crypto::{
 };
 use crate::launch_monitor::mlm2pro::filter::{third_party_ble_filter, MLM2_SERVICE_UUID};
 use crate::launch_monitor::mlm2pro::web_api::fetch_user_token;
+use crate::launch_monitor::mlm2pro::ConnectionMode;
 use crate::logger::redact_secret;
 use crate::measurement::parse_measurement_bytes;
 use crate::open_connect::{BallData, ClubData, OpenConnectApiMessage};
@@ -151,10 +152,14 @@ pub struct BluetoothManager {
     epoch: Instant,
     last_heartbeat_ms: Arc<AtomicU64>,
     heartbeat_running: Arc<AtomicBool>,
+    /// The mode the driver is in. Differs from the settings while a switch tears
+    /// the Native Wi-Fi session down; the background loop waits for that.
+    driver_mode: Arc<std::sync::Mutex<ConnectionMode>>,
 }
 
 impl BluetoothManager {
     pub fn new(ctx: SharedContext) -> Self {
+        let driver_mode = ctx.get_settings().monitors.mlm2pro.connection_mode;
         Self {
             ctx,
             bt_manager: Arc::new(AsyncMutex::new(None)),
@@ -174,7 +179,19 @@ impl BluetoothManager {
             epoch: Instant::now(),
             last_heartbeat_ms: Arc::new(AtomicU64::new(0)),
             heartbeat_running: Arc::new(AtomicBool::new(false)),
+            driver_mode: Arc::new(std::sync::Mutex::new(driver_mode)),
         }
+    }
+
+    /// Follow the driver's mode switch, see [`Self::driver_mode`].
+    pub fn set_driver_mode(&self, mode: ConnectionMode) {
+        *self.driver_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    /// This manager's turn, according to the settings and the driver.
+    fn is_selected(&self, saved: ConnectionMode) -> bool {
+        let driven = *self.driver_mode.lock().unwrap_or_else(|e| e.into_inner());
+        saved == ConnectionMode::ThirdPartyBle && driven == saved
     }
 
     fn is_cleaning_up(&self) -> bool {
@@ -303,8 +320,7 @@ impl BluetoothManager {
         let mgr = self.clone();
         tokio::spawn(async move {
             let settings = mgr.ctx.get_settings();
-            if settings.monitors.mlm2pro.connection_mode
-                == crate::launch_monitor::mlm2pro::ConnectionMode::ThirdPartyBle
+            if mgr.is_selected(settings.monitors.mlm2pro.connection_mode)
                 && settings.launch_monitor.auto_start_launch_monitor
             {
                 mgr.discover_and_connect().await;
@@ -324,9 +340,7 @@ impl BluetoothManager {
                 }
 
                 let current = mgr.ctx.get_settings();
-                if current.monitors.mlm2pro.connection_mode
-                    != crate::launch_monitor::mlm2pro::ConnectionMode::ThirdPartyBle
-                {
+                if !mgr.is_selected(current.monitors.mlm2pro.connection_mode) {
                     continue;
                 }
                 if mgr.is_cleaning_up() {
