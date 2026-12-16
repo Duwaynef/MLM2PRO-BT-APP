@@ -101,15 +101,8 @@ jobs:
             archive_ext: zip
             cache_key: windows-x86_64
           - os: macos-latest
-            targets: aarch64-apple-darwin
-            artifact_name: mlm2pro-bt-app-macos-arm64
-            archive_ext: tar.gz
-            cache_key: macos-aarch64
-          - os: macos-latest
-            targets: x86_64-apple-darwin
-            artifact_name: mlm2pro-bt-app-macos-x86_64
-            archive_ext: tar.gz
-            cache_key: macos-x86_64
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
+            cache_key: macos-universal
 
     runs-on: ${{ matrix.os }}
 
@@ -146,15 +139,23 @@ jobs:
         if: runner.os != 'macOS'
         run: cargo test --target ${{ matrix.targets }}
 
-      # The x86_64 job only builds: the runner is arm64.
       - name: Run unit tests (macOS)
-        if: matrix.targets == 'aarch64-apple-darwin'
+        if: runner.os == 'macOS'
         run: cargo test --target aarch64-apple-darwin
 
-      - name: Build release binary
+      - name: Build release binary (Linux / Windows)
+        if: runner.os != 'macOS'
         env:
           MLM2PRO_RELEASE_TAG: ${{ env.RELEASE_TAG }}
         run: cargo build --release --target ${{ matrix.targets }}
+
+      - name: Build release binaries (macOS arm64 + x86_64)
+        if: runner.os == 'macOS'
+        env:
+          MLM2PRO_RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
 
       # LGPL FFmpeg bundled next to the app binary (the app looks there first).
       # BtbN builds Windows and Linux only, so macOS ships nothing and finds
@@ -215,7 +216,7 @@ jobs:
           Copy-Item README.md, LICENSE.txt, FFMPEG-LICENSE.txt dist/${{ matrix.artifact_name }}/
           Copy-Item dist/ffmpeg-bundle/ffmpeg.exe, dist/ffmpeg-bundle/FFMPEG-COPYING.txt dist/${{ matrix.artifact_name }}/
 
-      - name: Package macOS .app bundle
+      - name: Package macOS .app bundles
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -303,7 +304,8 @@ jobs:
             rm -rf "${verify_dir}"
           }
 
-          package_macos "${{ matrix.targets }}" "${{ matrix.artifact_name }}"
+          package_macos "aarch64-apple-darwin" "mlm2pro-bt-app-macos-arm64"
+          package_macos "x86_64-apple-darwin" "mlm2pro-bt-app-macos-x86_64"
 
       - name: Upload artifact (Windows)
         if: runner.os == 'Windows'
@@ -319,12 +321,19 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
 
-      - name: Upload artifact (macOS)
+      - name: Upload macOS arm64 artifact
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+          name: mlm2pro-bt-app-macos-arm64
+          path: mlm2pro-bt-app-macos-arm64.tar.gz
+
+      - name: Upload macOS x86_64 artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mlm2pro-bt-app-macos-x86_64
+          path: mlm2pro-bt-app-macos-x86_64.tar.gz
 
   release:
     needs: [resolve-tag, build]
