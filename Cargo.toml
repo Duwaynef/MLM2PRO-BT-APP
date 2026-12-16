@@ -67,8 +67,8 @@ winresource = "0.1"
 
 [profile.release]
 opt-level = "s"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 # Panics must unwind: `src/crash.rs` catches those of libraries, and ends the app
 # for all others.
