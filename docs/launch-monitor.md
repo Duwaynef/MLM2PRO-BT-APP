@@ -60,7 +60,7 @@ You choose the mode in **Settings** -> **Launch Monitor** -> **Connection Mode**
 2. Start your simulator and **load into a round or the range**.
 3. The MLM2PRO light turns **green** when it is ready for a shot. When you leave the round, it goes back to **blue**.
 
-The **Test Auth** button on the MLM2PRO card checks your third-party authorization if you suspect it expired.
+The **Check Token** button on the MLM2PRO card checks your 3rd party token if you suspect it expired.
 
 ## Option 2: Wi-Fi + Bluetooth (Full Features)
 
@@ -95,9 +95,9 @@ You can also skip this: as long as no Wi-Fi is set up, **Connect** on the **Home
 - Click **Send Wi-Fi to MLM2PRO**, **or**
 - Tick **Automatically Send Wi-Fi Settings on Connect** so the app does it for you every time it connects.
 
-You will see the MLM2PRO card status move through messages such as **LOOKING FOR DEVICE**, **JOINING WI-FI...**, and **CONNECTING WI-FI (RHOST)...** to **CONNECTED (WIFI)**. Once joined, the **Wi-Fi Setup** section shows the unit's **Firmware** and **IP Address** and a green **Wi-Fi Connected** badge.
+You will see the MLM2PRO card status move through messages such as **LOOKING FOR DEVICE**, **JOINING WI-FI...**, and **CONNECTING OVER WI-FI...** to **CONNECTED**. Once joined, the **Wi-Fi Setup** section shows the unit's **Firmware** and **IP Address** and a green **Wi-Fi Connected** badge.
 
-If you see **BLE READY — CONFIGURE WI-FI IN SETTINGS**, the app reached the unit by Bluetooth but still needs your Wi-Fi details. Fill them in and click **Send Wi-Fi to MLM2PRO**.
+If you see **WI-FI SETUP NEEDED, OPEN SETTINGS**, the app reached the unit by Bluetooth but still needs your Wi-Fi details. Fill them in and click **Send Wi-Fi to MLM2PRO**.
 
 **Step 4: Align (optional) and play**
 
@@ -123,7 +123,7 @@ Use Direct Connect where there is no suitable Wi-Fi network, or where you do not
 
 1. Open **Settings** -> **Wi-Fi Setup**, set **Wi-Fi Mode** to **Direct Connect (MLM2PRO Hotspot)** and click **Save Settings**. The app reconnects and the unit's hotspot appears in the **MLM2PRO Hotspot** panel.
 2. If the computer did not join by itself (it tries for about a minute or two), join it manually from your operating system's Wi-Fi list using the **Hotspot Name** and **Hotspot Password** shown there (each has a **Copy** button). The app notices and connects. The unit keeps the same hotspot until it is restarted or switched back.
-3. Once the computer is on the hotspot the status line reads **CONNECTED (WIFI)** as usual, and **IP Address** shows `192.168.35.1`.
+3. Once the computer is on the hotspot the status line reads **CONNECTED** as usual, and **IP Address** shows `192.168.35.1`.
 
 Notes:
 
@@ -140,7 +140,7 @@ The app can also work with **Square Golf** launch monitors over Bluetooth. This 
 
 1. Close the **Square Golf** app on your phone. The unit only accepts one connection at a time.
 2. Turn the unit on. Do **not** pair it in your computer's Bluetooth settings.
-3. In **Settings** -> **Launch Monitor**, set **Launch Monitor** to **Square Golf (Experimental)**, and click **Save Settings**. The app switches over within a few seconds; there is no need to restart it.
+3. In **Settings** -> **Launch Monitor**, set **Launch Monitor** to **Square Golf (Home / Omni)**, and click **Save Settings**. The app switches over within a few seconds; there is no need to restart it.
 4. On the **Home** page, click **Connect** if it does not connect by itself, then load into a round or the range.
 
 The **Square Golf** card on the **Home** page shows what the unit sees: **No Ball**, **Move Ball** (orange) or **Ball Ready** (green). The **Ball Position** button at the top opens the position window at any time; opened that way, it stays open until you close it. The window starts near the bottom right corner of your main screen, or the screen and corner you pick in the settings, and remembers where you move it and how large you make it. The light square is the hitting area, 15 x 15 cm (6 x 6 in) on a Home and 25 x 25 cm (10 x 10 in) on an Omni. The ball can lie anywhere inside it.
@@ -170,6 +170,21 @@ The Home does not send club speed, so it is shown as 0. Club path, face angle, a
 
 **Reporting a problem:** set **Settings** -> **Debug** -> **Log Level** to **Trace**, repeat the problem, and attach **appLog.log** to your report. It then contains every message exchanged with the unit.
 
+## Rapsodo MLM2XPRO (Experimental)
+
+The **MLM2XPRO** is its own entry in the **Launch Monitor** list, separate from the MLM2PRO. This support was written from an analysis of Rapsodo's app and **has not been tried with a real unit**, so it may not connect or measure correctly. It uses Bluetooth only: no Wi-Fi, camera or shot videos.
+
+1. Close the Rapsodo app on your phone.
+2. Turn the unit on.
+3. In **Settings** -> **Launch Monitor**, set **Launch Monitor** to **Rapsodo MLM2XPRO**, and click **Save Settings**.
+4. On the **Home** page, click **Connect** if it does not connect by itself.
+
+The **MLM2XPRO** section on the Settings page sets the ball, session type, air pressure, temperature and sleep times. If your unit is not found, enter part of its Bluetooth name under **Extra Device Name**.
+
+A unit that asks for Rapsodo's online activation cannot be used yet. Compare the first shots with the Rapsodo app, especially whether left and right spin and direction are the right way round.
+
+**Reporting a problem:** set **Settings** -> **Debug** -> **Log Level** to **Trace**, repeat the problem, and attach **appLog.log** to your report.
+
 ## Auto-Connect, Auto-Wake, and Reconnecting
 
 These live in **Settings** -> **Launch Monitor**:
@@ -185,10 +200,10 @@ These live in **Settings** -> **Launch Monitor**:
 ## The MLM2PRO Card on the Home Page
 
 - **Status line:** What the connection is doing right now, such as **CONNECTED, READY**, **DEVICE SLEEPING**, or **DISCONNECTED**.
-- **Batt** and **RSSI:** Battery level, and Bluetooth signal strength in dBm (closer to 0 is stronger; around -80 dBm or lower is weak).
+- **Batt** and **Signal:** Battery level, and Bluetooth signal strength in dBm (closer to 0 is stronger; around -80 dBm or lower is weak).
 - **Connect / Disconnect, ARM / DISARM:** Manual controls. After **Disconnect** the app leaves the unit alone until you click **Connect** again, even with **Auto-Connect Launch Monitor** on.
-- **Test Auth:** Checks your third-party authorization (Bluetooth Only mode).
-- **ReSub:** Refreshes the shot data connection. Use it if the light is green but shots are not appearing.
+- **Check Token:** Checks your 3rd party token from the Rapsodo app (Bluetooth Only mode).
+- **Refresh:** Refreshes the shot data connection. Use it if the light is green but shots are not appearing.
 
 ## Best Practices for a Stable Connection
 
@@ -197,6 +212,6 @@ These live in **Settings** -> **Launch Monitor**:
 - **Avoid crowded 2.4 GHz air.** Microwaves, wireless speakers, and lots of other Bluetooth devices nearby can interfere.
 - **Strong Wi-Fi (Wi-Fi mode).** Put your router or a mesh point near your hitting bay. A wired connection for the computer is ideal.
 - **One app at a time.** Close the Rapsodo mobile app and any other connector before connecting. Only one program can talk to the MLM2PRO at once.
-- **Do not press other buttons while the light is green.** If shots stop appearing, try **ReSub** first.
+- **Do not press other buttons while the light is green.** If shots stop appearing, try **Refresh** first.
 
 Still stuck? See [Troubleshooting](troubleshooting.md).

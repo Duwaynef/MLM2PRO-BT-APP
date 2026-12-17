@@ -97,9 +97,9 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             |ui| {
                 card_header_row(ui, app.monitor.short_name, |ui| {
                     let rssi_text = if state.lm_rssi.is_empty() {
-                        "RSSI --".to_string()
+                        "Signal --".to_string()
                     } else {
-                        format!("{} dBm", state.lm_rssi)
+                        format!("Signal {} dBm", state.lm_rssi)
                     };
                     let rssi_bg = if state.lm_rssi.is_empty() {
                         theme::MUTED
@@ -143,8 +143,8 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     generic("DISARM", "", || MonitorCommand::Disarm),
                 ];
                 let after = [generic(
-                    "ReSub",
-                    "Refresh shot data connection if light is green but shots aren't appearing",
+                    "Refresh",
+                    "Use this if the light is green but your shots do not show up",
                     || MonitorCommand::Resubscribe,
                 )];
                 let actions: Vec<&MonitorAction> = before
@@ -429,7 +429,7 @@ fn render_clear_choice(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
 
 /// Renders a card header as one single non-wrapping row: the title pinned
 /// to the LEFT edge of the card and the status pills pinned to the RIGHT
-/// edge (e.g. Batt/RSSI).
+/// edge (e.g. battery and signal).
 ///
 /// The `pills` closure is added first so the pills land flush with the
 /// right edge; the title then claims every remaining pixel up to the left

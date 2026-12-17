@@ -1,5 +1,5 @@
 use super::protocol::{
-    build_square_golf_keepalive_message, normalize_club_code, normalize_handed,
+    build_sgo_keepalive_message, normalize_club_code, normalize_handed,
     shot_record_from_msg, JsonObjectFramer, OpenConnectApiMessage, OpenConnectApiResponse,
     PlayerInfo, MAX_JSON_FRAME_BYTES,
 };
@@ -367,7 +367,7 @@ async fn run_connected_session(
     });
     let writer_guard = AbortOnDrop(writer_handle.abort_handle());
 
-    // SquareGolf spoof keepalive loop
+    // SGO spoof keepalive loop
     let ctx_spoof = shared.ctx.clone();
     let tx_spoof = tx;
     let connected_spoof = shared.connected.clone();
@@ -391,15 +391,15 @@ async fn run_connected_session(
                 break;
             }
             let settings = ctx_spoof.get_settings();
-            if !settings.open_connect.pretend_square_golf {
+            if !settings.open_connect.pretend_sgo {
                 continue;
             }
-            let keepalive = build_square_golf_keepalive_message();
+            let keepalive = build_sgo_keepalive_message();
             let sent = match tx_spoof.try_send(keepalive.as_bytes().to_vec()) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     ctx_spoof.logger.warn(
-                        "OpenConnectTCPClient: Write queue full; dropping SquareGolf keepalive.",
+                        "OpenConnectTCPClient: Write queue full; dropping SGO keepalive.",
                     );
                     false
                 }
@@ -408,12 +408,12 @@ async fn run_connected_session(
             if sent {
                 ctx_spoof
                     .logger
-                    .trace("OpenConnectTCPClient: SquareGolf keepalive sent.");
+                    .trace("OpenConnectTCPClient: SGO keepalive sent.");
                 ctx_spoof.logger.trace(keepalive);
             } else {
                 ctx_spoof
                     .logger
-                    .trace("OpenConnectTCPClient: Failed to send SquareGolf spoof message.");
+                    .trace("OpenConnectTCPClient: Failed to send SGO spoof message.");
             }
         }
     });
@@ -700,7 +700,7 @@ impl OpenConnectManager {
                     } else if startup {
                         "NOT CONNECTED"
                     } else {
-                        "SERVER ERROR"
+                        "CONNECTION FAILED, IS THE SIMULATOR RUNNING?"
                     };
                     shared.set_status_if_current(my_gen, status);
                     shared.clear_active_if_current(my_gen);
@@ -871,10 +871,10 @@ impl OpenConnectManager {
             }
         };
         // Useless to a simulator that does not have the ball, and one that gets
-        // Square Golf packets would take it for another shot.
+        // SGO packets would take it for another shot.
         let this_connection = self.conn_gen.load(Ordering::SeqCst);
         if self.last_sent_shot != Some((number, this_connection))
-            || self.ctx.get_settings().open_connect.pretend_square_golf
+            || self.ctx.get_settings().open_connect.pretend_sgo
         {
             self.ctx.logger.info(format!(
                 "OpenConnectTCPClient: Club data of shot #{number} only stored - the simulator \
@@ -913,14 +913,14 @@ impl OpenConnectManager {
             self.ctx
                 .record_shot(shot_record_from_msg(&msg, &self.ctx, "Fail"));
             if self.is_connected() {
-                self.ctx.set_gspro_status("CONNECTED, LM MISREAD");
+                self.ctx.set_gspro_status("CONNECTED, SHOT NOT READ, HIT AGAIN");
             }
             return;
         }
 
         let settings = self.ctx.get_settings();
-        let pretend_square = settings.open_connect.pretend_square_golf;
-        let payload = match msg.build_payload(pretend_square) {
+        let pretend_sgo = settings.open_connect.pretend_sgo;
+        let payload = match msg.build_payload(pretend_sgo) {
             Ok(p) => p,
             Err(e) => {
                 self.ctx.logger.error(format!(
@@ -1098,7 +1098,9 @@ fn process_player_info(
             ));
             if is_putting.swap(false, Ordering::SeqCst) {
                 ctx.send(BackendCommand::StopPutting);
-                ctx.set_putting_status("CONNECTED, PUTTER NOT SELECTED");
+                if ctx.read_ui(|ui| ui.putting_wanted) {
+                    ctx.set_putting_status("CONNECTED, PUTTER NOT SELECTED");
+                }
             }
         }
         club
@@ -1287,7 +1289,7 @@ mod tests {
         wait_for_status(&ctx, "NOT CONNECTED, SIMULATOR NOT FOUND").await;
         // The button works again.
         mgr.connect();
-        wait_for_status(&ctx, "SERVER ERROR").await;
+        wait_for_status(&ctx, "CONNECTION FAILED, IS THE SIMULATOR RUNNING?").await;
 
         mgr.connect_when_ready(Duration::from_secs(30));
         wait_for_status(&ctx, "LOOKING").await;
@@ -1324,7 +1326,7 @@ mod tests {
         assert!(!mgr.is_connected());
         // The Connect button works again and reports the error state.
         mgr.connect();
-        wait_for_status(&ctx, "SERVER ERROR").await;
+        wait_for_status(&ctx, "CONNECTION FAILED, IS THE SIMULATOR RUNNING?").await;
     }
 
     #[tokio::test]
@@ -1338,7 +1340,7 @@ mod tests {
         // Not if the user chose a port of their own.
         mgr.known_ports = vec![right];
         mgr.connect();
-        wait_for_status(&ctx, "SERVER ERROR").await;
+        wait_for_status(&ctx, "CONNECTION FAILED, IS THE SIMULATOR RUNNING?").await;
 
         mgr.known_ports = vec![wrong, right];
         mgr.connect();

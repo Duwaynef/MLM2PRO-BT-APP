@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-use crate::launch_monitor::mlm2pro::web_api::fetch_user_token;
+use crate::launch_monitor::mlm2pro::web_api::fetch_user_code;
 use crate::launch_monitor::{ArmIntent, MonitorCommand};
 use crate::measurement::ShotRecord;
 use crate::open_connect::{BallData, ClubData, OpenConnectApiMessage, OpenConnectManager};
@@ -442,7 +442,7 @@ async fn post_putt(port: u16, body: &str) {
     );
 }
 
-/// TC-INT04: WebAPI token fetch guards (offline, no external network).
+/// TC-INT04: WebAPI code fetch guards (offline, no external network).
 ///
 /// The production client must refuse cleartext schemes before any socket is
 /// opened, and must fail cleanly (None + logged reason) when the endpoint is
@@ -453,7 +453,7 @@ async fn tc_int04_web_api_refuses_cleartext_and_unreachable() {
     let (ctx, _rx) = ctx_with_channel(dir.clone());
 
     // Cleartext scheme: refused before connecting.
-    let res = fetch_user_token("http://127.0.0.1:9/", 7, &ctx.logger).await;
+    let res = fetch_user_code("http://127.0.0.1:9/", 7, &ctx.logger).await;
     assert!(res.is_none(), "http:// must be refused");
     let log = ctx.logger.snapshot_arc().to_string();
     assert!(
@@ -462,7 +462,7 @@ async fn tc_int04_web_api_refuses_cleartext_and_unreachable() {
     );
 
     // https to a closed local port: clean failure, no panic, logged.
-    let res = fetch_user_token("https://127.0.0.1:1/", 7, &ctx.logger).await;
+    let res = fetch_user_code("https://127.0.0.1:1/", 7, &ctx.logger).await;
     assert!(res.is_none(), "unreachable endpoint must yield None");
     let log = ctx.logger.snapshot_arc().to_string();
     assert!(

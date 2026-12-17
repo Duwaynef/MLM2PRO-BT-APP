@@ -167,7 +167,7 @@ impl PuttingManager {
             self.manual_stop.store(false, Ordering::SeqCst);
             self.putting_enabled.store(true, Ordering::SeqCst);
             self.ctx.set_putting_enabled(true);
-            self.ctx.set_putting_status("CONNECTED, READY (NATIVE)");
+            self.ctx.set_putting_status("CONNECTED, READY");
             return;
         }
 
@@ -178,7 +178,7 @@ impl PuttingManager {
             self.ctx
                 .logger
                 .info("Download latest release of ball_tracking program from https://github.com/alleexx/cam-putting-py/releases and unzip to same folder as this program");
-            self.ctx.set_putting_status("ball_tracking.exe missing");
+            self.ctx.set_putting_status("PUTTING PROGRAM NOT FOUND");
             return;
         }
 
@@ -223,7 +223,7 @@ impl PuttingManager {
     pub async fn disable(&self) {
         self.wanted.store(false, Ordering::SeqCst);
         self.ctx.set_putting_wanted(false);
-        self.ctx.set_putting_status("SHUTDOWN");
+        self.ctx.set_putting_status("TURNED OFF");
         self.manual_stop.store(true, Ordering::SeqCst);
         self.putting_enabled.store(false, Ordering::SeqCst);
         self.ctx.set_putting_enabled(false);
@@ -231,7 +231,12 @@ impl PuttingManager {
         self.stop_http_server().await;
     }
 
+    /// The simulator selected the putter, or the external tracker has to be
+    /// started again. Does nothing while putting is turned off.
     pub async fn start_putting(&self) {
+        if !self.wanted.load(Ordering::SeqCst) {
+            return;
+        }
         self.putting_enabled.store(true, Ordering::SeqCst);
         self.ctx.set_putting_enabled(true);
         let settings = self.ctx.get_settings();
@@ -239,14 +244,13 @@ impl PuttingManager {
             self.launch_process().await;
         }
         self.ctx
-            .set_putting_status(if settings.putting.use_native_putting {
-                "CONNECTED, READY (NATIVE)"
-            } else {
-                "CONNECTED, READY"
-            });
+            .set_putting_status("CONNECTED, READY");
     }
 
     pub async fn stop_putting(&self, force: bool) {
+        if !force && !self.wanted.load(Ordering::SeqCst) {
+            return;
+        }
         if !force
             && self
                 .ctx
@@ -270,7 +274,7 @@ impl PuttingManager {
                 self.ctx.set_putting_status("DISCONNECTED");
             }
         } else if settings.putting.auto_hide_putting_when_auto_launch_disabled {
-            self.ctx.set_putting_status("CONNECTED, WINDOW UNFOCUSED");
+            self.ctx.set_putting_status("CONNECTED, PUTTER NOT SELECTED");
         }
     }
 
@@ -598,7 +602,7 @@ fn dispatch_putt_shot(
     bypass_club_check: bool,
     is_native: bool,
 ) {
-    ctx.set_putting_status("INCOMING MESSAGE");
+    ctx.set_putting_status("PUTT RECEIVED");
 
     let club_ok = bypass_club_check || ctx.current_club() == "PT";
     if putting_enabled.load(Ordering::SeqCst) && club_ok {
@@ -614,7 +618,7 @@ fn dispatch_putt_shot(
                 let shot_num = ctx.next_shot_number();
                 let msg = OpenConnectApiMessage::new_shot(
                     shot_num,
-                    settings.open_connect.pretend_square_golf,
+                    settings.open_connect.pretend_sgo,
                     BallData {
                         speed: putt_ball.ball_speed,
                         spin_axis: 0.0,
@@ -636,11 +640,7 @@ fn dispatch_putt_shot(
                     }),
                     ..msg
                 }));
-                ctx.set_putting_status(if is_native {
-                    "SHOT SENT (NATIVE)"
-                } else {
-                    "SHOT SENT"
-                });
+                ctx.set_putting_status("SHOT SENT");
             }
         }
     } else {
@@ -654,15 +654,10 @@ fn dispatch_putt_shot(
 
     let ctx_reset = ctx.clone();
     let enabled_reset = putting_enabled.clone();
-    let ready_status = if is_native {
-        "CONNECTED, READY (NATIVE)"
-    } else {
-        "CONNECTED, READY"
-    };
     tokio::spawn(async move {
         sleep(Duration::from_secs(2)).await;
         if enabled_reset.load(Ordering::SeqCst) {
-            ctx_reset.set_putting_status(ready_status);
+            ctx_reset.set_putting_status("CONNECTED, READY");
         }
     });
 }
@@ -913,6 +908,32 @@ mod tests {
         assert_eq!(on(), (true, true), "ready for the next putter");
         mgr.disable().await;
         assert_eq!(on(), (false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Selecting the putter in the simulator must not turn putting on.
+    #[tokio::test]
+    async fn the_putter_does_not_start_putting_that_is_turned_off() {
+        let dir = std::env::temp_dir().join(format!("mlm2pro-putting-{}", rand::random::<u64>()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let mgr = PuttingManager::new(ctx.clone());
+        let shown = || ctx.read_ui(|ui| (ui.putting_enabled, ui.putting_status.clone()));
+        for native in [true, false] {
+            ctx.update_settings(|s| s.putting.use_native_putting = native);
+            let before = shown();
+            mgr.start_putting().await;
+            assert_eq!(shown(), before, "never turned on");
+            mgr.stop_putting(false).await;
+            assert_eq!(shown(), before, "another club");
+            assert!(!before.0 && !before.1.contains("READY"));
+        }
+
+        ctx.update_settings(|s| s.putting.use_native_putting = true);
+        mgr.enable().await;
+        mgr.disable().await;
+        mgr.start_putting().await;
+        assert_eq!(shown(), (false, "TURNED OFF".to_string()), "turned off again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

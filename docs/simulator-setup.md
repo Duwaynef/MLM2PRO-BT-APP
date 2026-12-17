@@ -56,7 +56,7 @@ The simulator PC has to accept incoming connections on its port. If Windows asks
 
 ## Connecting Automatically
 
-- When MLM2PRO-BT-APP starts, it **tries to connect to the simulator once by itself**, or for up to 60 seconds if it also launches the simulator (see below). If the simulator was not running yet, the status shows **SERVER ERROR** or **NOT CONNECTED**. Just click **Connect** on the **Simulator Software** card once your simulator is up.
+- When MLM2PRO-BT-APP starts, it **tries to connect to the simulator once by itself**, or for up to 60 seconds if it also launches the simulator (see below). If the simulator was not running yet, the status shows **CONNECTION FAILED, IS THE SIMULATOR RUNNING?** or **NOT CONNECTED**. Just click **Connect** on the **Simulator Software** card once your simulator is up.
 - If nothing answers on your **Simulator Port**, the app also tries the other usual ports (**921**, **999** and **9210**) and tells you if it finds the simulator there. It does not do this if you entered a different port of your own.
 - If sending a shot fails, the app automatically tries to reconnect and send again.
 
@@ -115,9 +115,9 @@ Any program that accepts GSPro-style OpenConnect shot data over TCP should work:
 | --- | --- |
 | **CONNECTED** | Connected and ready. |
 | **CONNECTED, SHOT SENT!** | The last shot reached the simulator. |
-| **CONNECTED, LM MISREAD** | The simulator rejected the shot data (usually a misread). Just hit again. |
+| **CONNECTED, SHOT NOT READ, HIT AGAIN** | The simulator rejected the shot data (usually a misread). Just hit again. |
 | **NOT CONNECTED** / **DISCONNECTED** | Not connected. Click **Connect**. |
-| **SERVER ERROR** | Could not reach the simulator. Check it is running, then the IP address, port, and firewall. |
+| **CONNECTION FAILED, IS THE SIMULATOR RUNNING?** | Could not reach the simulator. Check it is running, then the IP address, port, and firewall. |
 | **DISCONNECTED, FAILED TO SEND SHOT** | The connection dropped while sending. Click **Connect**. |
 
 Want to use another connector app at the same time? See [Connector Relay](api-relay.md). Problems? See [Troubleshooting](troubleshooting.md).

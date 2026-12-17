@@ -1099,7 +1099,7 @@ mod tests {
         assert_eq!(rssi_color("-45"), OK);
         assert_eq!(status_color("CONNECTED"), OK);
         assert_eq!(status_color("DISCONNECTED"), WARN);
-        assert_eq!(status_color("AUTH FAILED"), DANGER);
+        assert_eq!(status_color("HANDSHAKE FAILED"), DANGER);
         assert_eq!(status_color("LOOKING FOR SIMULATOR... 42s"), BLUE_GREY);
         assert_eq!(status_color("NOT CONNECTED, SIMULATOR NOT FOUND"), WARN);
     }

@@ -18,6 +18,7 @@ mod ball_picker;
 mod camera_controls;
 mod debug;
 mod home;
+mod log_export_window;
 mod panel;
 mod putting_settings;
 mod putting_window;
@@ -74,6 +75,7 @@ pub struct AppShell {
     exe_picker: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     /// File dialog for exporting or importing the settings, while it is open.
     settings_transfer: Option<settings_transfer::Transfer>,
+    log_export: log_export_window::LogExport,
     putting_tracker: Arc<crate::putting_tracker::NativePuttingTracker>,
     show_putting_window: bool,
     /// What [`putting_follows_club`] said last.
@@ -146,6 +148,7 @@ impl AppShell {
             applied_theme: None,
             exe_picker: None,
             settings_transfer: None,
+            log_export: Default::default(),
             putting_tracker,
             show_putting_window: false,
             putting_follow: None,
@@ -255,7 +258,7 @@ impl AppShell {
 
     /// Act on [`UiState::replay_prompt_seq`]: the backend attached a fresh
     /// shot video and "Open Shot Replay After Each Shot" is on. Open (or
-    /// focus) the window for that shot; an already open player shows a
+    /// focus) the window for that shot and play it; an already open player shows a
     /// later-attached second angle side by side with the first on its own.
     fn sync_shot_replay_prompt(&mut self, egui_ctx: &egui::Context, ui_state: &UiState) {
         if ui_state.replay_prompt_seq == self.last_replay_prompt {
@@ -283,6 +286,9 @@ impl AppShell {
             return;
         };
         self.open_shot_replay(&shot, egui_ctx);
+        if let Some(state) = self.shot_replay_state.as_mut() {
+            state.autoplay();
+        }
     }
 }
 
@@ -312,6 +318,7 @@ impl eframe::App for AppShell {
             .application_settings
             .clamped_ui_scale_percent();
         theme::sync_zoom_factor(egui_ctx, scale_percent);
+        log_export_window::update(self, egui_ctx, scale_percent);
 
         settings::sync_live_settings(&mut self.settings_draft, &ui_state.settings);
         self.sync_monitor(egui_ctx, ui_state.active_monitor);
@@ -943,6 +950,7 @@ mod tests {
             self.app.open_tester(&self.egui_ctx);
             self.app.open_sessions(&self.egui_ctx);
             self.app.show_debug_console = true;
+            self.app.log_export.open = true;
         }
 
         /// Returns the titles of the windows eframe has to keep open, which are
@@ -1051,16 +1059,22 @@ mod tests {
         for page in [ActivePage::Home, ActivePage::Settings, ActivePage::Help] {
             test.app.page = page;
             // The Settings page grows a Direct Connect hotspot panel; draw it
-            // both with and without credentials read from the unit.
-            for direct_ap in [false, true] {
+            // both with and without join data read from the unit, plus the
+            // USB mode (which has no Wi-Fi join panel at all).
+            for (mode, direct_ap) in [
+                (ConnectionMode::NativeWifi, false),
+                (ConnectionMode::NativeWifi, true),
+                (ConnectionMode::Usb, false),
+            ] {
+                test.app.settings_draft.monitors.mlm2pro.connection_mode = mode;
                 test.app.settings_draft.monitors.mlm2pro.native_wifi.wifi_mode = if direct_ap {
                     WifiMode::DirectAp
                 } else {
                     WifiMode::LocalNetwork
                 };
-                test.ctx.set_direct_ap_credentials(
+                test.ctx.set_direct_ap_info(
                     "MLM2PRO-AP_12345678901234567890",
-                    "hotspot-password-1234567890",
+                    "hotspot-phrase-1234567890",
                 );
                 test.ctx.set_direct_ap_status("Joined through 192.168.35.100.");
                 for (width, height) in SIZES {
@@ -1082,7 +1096,7 @@ mod tests {
                             {
                                 let text: String = text.chars().take(40).collect();
                                 problems.push(format!(
-                                    "{page:?} direct_ap={direct_ap} {title} {size:?}: {text:?} {rect:?} in {clip:?}"
+                                    "{page:?} {mode:?} direct_ap={direct_ap} {title} {size:?}: {text:?} {rect:?} in {clip:?}"
                                 ));
                             }
                         }
@@ -1273,16 +1287,16 @@ mod tests {
         test.open_all();
         for _ in 0..3 {
             let windows = test.draw();
-            assert_eq!(windows.len(), 6, "{windows:?}");
+            assert_eq!(windows.len(), 7, "{windows:?}");
             assert!(windows.iter().all(Option::is_some), "{windows:?}");
         }
         // And while nothing is drawn for them: closed by the user, reopened.
         test.app.tester = None;
-        assert_eq!(test.draw().len(), 5);
+        assert_eq!(test.draw().len(), 6);
         test.app.open_tester(&test.egui_ctx);
         test.app.open_tester(&test.egui_ctx);
         let windows = test.draw();
-        assert!(windows.len() == 6 && windows.iter().all(Option::is_some));
+        assert!(windows.len() == 7 && windows.iter().all(Option::is_some));
         assert_eq!(test.empty.get(), 0, "empty windows");
     }
 
@@ -1349,13 +1363,13 @@ mod tests {
             });
             (app.monitor.kind, app.monitor_panel.kind())
         };
-        let (mlm2pro, square) = (LaunchMonitorKind::Mlm2Pro, LaunchMonitorKind::SquareGolf);
+        let (mlm2pro, sgo) = (LaunchMonitorKind::Mlm2Pro, LaunchMonitorKind::Sgo);
 
         // Saved, but the old monitor is still being disconnected.
-        ctx.update_settings(|s| s.monitors.active_monitor = square);
+        ctx.update_settings(|s| s.monitors.active_monitor = sgo);
         assert_eq!(shown(), (mlm2pro, mlm2pro));
 
-        for kind in [square, mlm2pro] {
+        for kind in [sgo, LaunchMonitorKind::Mlm2xPro, mlm2pro] {
             let monitors = MonitorRegistry::with_defaults();
             ctx.reset_monitor_state(monitors.descriptor(kind).unwrap());
             assert_eq!(shown(), (kind, kind));

@@ -20,6 +20,7 @@ cbc = { version = "0.1", features = ["alloc"] }
 crypto_box = { version = "0.9", default-features = false, features = ["std", "salsa20", "rand_core"] }
 uuid = "1"
 hex = "0.4"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["clock"] }
 rand = "0.8"
 dirs = "6"
@@ -37,10 +38,22 @@ nokhwa = { version = "0.10", features = ["input-native"] }
 # Already used by nokhwa; directly for decoding camera frames in a reduced size.
 mozjpeg = "0.10"
 socket2 = "0.6"
+# Network interface enumeration for the MLM2PRO USB (RNDIS) link detection
+# (`src/launch_monitor/mlm/mlm2pro/usb.rs`).
+if-addrs = "0.7"
+# Log export (`src/log_export.rs`) and, on Windows, release archives.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
 # Webcam settings (`src/putting_tracker/controls/linux.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+# The MLM2PRO USB bridge helper (`src/bin/mlm2pro_usb_bridge`): a user-space
+# RNDIS driver for macOS, where the OS ships no RNDIS driver. nusb is pure
+# Rust (IOKit on macOS, no libusb); libc drives the feth/BPF ioctls.
+[target.'cfg(target_os = "macos")'.dependencies]
+nusb = "0.2"
 libc = "0.2"
 
 # Window placement (`src/ui/window_place.rs`).
@@ -52,15 +65,8 @@ x11rb = { version = "0.13", features = ["randr"] }
 winit = { version = "0.30", default-features = false, features = ["x11"] }
 
 # Release archives (`src/updates.rs`).
-[target.'cfg(windows)'.dependencies]
-zip = { version = "2", default-features = false, features = ["deflate"] }
-
 [target.'cfg(not(windows))'.dependencies]
 tar = { version = "0.4", default-features = false }
-
-# Windows archives are tested everywhere.
-[dev-dependencies]
-zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
@@ -72,3 +78,10 @@ codegen-units = 16
 strip = true
 # Panics must unwind: `src/crash.rs` catches those of libraries, and ends the app
 # for all others.
+
+# The MLM2PRO USB bridge helper: a user-space RNDIS driver for macOS (the
+# `mlm2pro-usb` research skill and `Settings -> USB Bridge Setup` describe it).
+# macOS-only at runtime; on other systems the binary exits with a hint.
+[[bin]]
+name = "mlm2pro-usb-bridge"
+path = "src/bin/mlm2pro_usb_bridge/main.rs"

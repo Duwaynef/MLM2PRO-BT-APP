@@ -253,6 +253,8 @@ jobs:
             rm -rf "${stage}"
             mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources"
             cp "target/${target}/release/mlm2pro-bt-app" "${app_dir}/Contents/MacOS/mlm2pro-bt-app"
+            # The built-in USB bridge; the app looks for it next to its own program.
+            cp "target/${target}/release/mlm2pro-usb-bridge" "${app_dir}/Contents/MacOS/mlm2pro-usb-bridge"
             cp "dist/AppIcon.icns" "${app_dir}/Contents/Resources/AppIcon.icns"
             cat > "${app_dir}/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -286,8 +288,10 @@ jobs:
           </dict>
           </plist>
           EOF
-            chmod +x "${app_dir}/Contents/MacOS/mlm2pro-bt-app"
+            chmod +x "${app_dir}/Contents/MacOS/mlm2pro-bt-app" "${app_dir}/Contents/MacOS/mlm2pro-usb-bridge"
             xattr -cr "${app_dir}"
+            # Nested programs have to be signed before the bundle.
+            codesign --force --sign - "${app_dir}/Contents/MacOS/mlm2pro-usb-bridge"
             codesign --force --sign - "${app_dir}"
             test -f "${app_dir}/Contents/_CodeSignature/CodeResources"
             test -f "${app_dir}/Contents/Resources/AppIcon.icns"
@@ -299,6 +303,7 @@ jobs:
             mkdir -p "${verify_dir}"
             tar -xzf "${artifact}.tar.gz" -C "${verify_dir}"
             test -f "${verify_dir}/MLM2PRO-BT-APP.app/Contents/_CodeSignature/CodeResources"
+            test -x "${verify_dir}/MLM2PRO-BT-APP.app/Contents/MacOS/mlm2pro-usb-bridge"
             codesign --display --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
             codesign --verify --deep --strict --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
             rm -rf "${verify_dir}"

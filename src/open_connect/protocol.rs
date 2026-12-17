@@ -153,13 +153,13 @@ const DEVICE_ID: &str = "GSPRO-MLM2PRO";
 impl OpenConnectApiMessage {
     pub fn new_shot(
         shot_number: i32,
-        pretend_square_golf: bool,
+        pretend_sgo: bool,
         ball_data: BallData,
         club_data: Option<ClubData>,
         contains_club_data: bool,
     ) -> Self {
         Self {
-            device_id: if pretend_square_golf {
+            device_id: if pretend_sgo {
                 "SquareGolf".to_string()
             } else {
                 DEVICE_ID.to_string()
@@ -209,7 +209,7 @@ impl OpenConnectApiMessage {
                 .is_some_and(|o| o.contains_club_data && !o.contains_ball_data)
     }
 
-    pub fn random_test_shot(shot_number: i32, pretend_square_golf: bool) -> Self {
+    pub fn random_test_shot(shot_number: i32, pretend_sgo: bool) -> Self {
         let mut rng = rand::thread_rng();
         let speed = round1(rng.gen_range(30.0..160.0));
         let spin_axis = round1(rng.gen_range(-20.0..20.0));
@@ -222,7 +222,7 @@ impl OpenConnectApiMessage {
 
         Self::new_shot(
             shot_number,
-            pretend_square_golf,
+            pretend_sgo,
             BallData {
                 speed,
                 spin_axis,
@@ -249,36 +249,36 @@ impl OpenConnectApiMessage {
         serde_json::to_string(self)
     }
 
-    pub fn build_payload(&self, pretend_square_golf: bool) -> Result<String, serde_json::Error> {
-        if pretend_square_golf {
-            build_square_golf_shot_message(self)
+    pub fn build_payload(&self, pretend_sgo: bool) -> Result<String, serde_json::Error> {
+        if pretend_sgo {
+            build_sgo_shot_message(self)
         } else {
             self.to_json()
         }
     }
 }
 
-pub fn build_square_golf_keepalive_message() -> &'static str {
+pub fn build_sgo_keepalive_message() -> &'static str {
     "{\"DeviceID\":\"SquareGolf\",\"Units\":\"Yards\",\"ShotNumber\":2,\"APIversion\":\"1\",\"BallData\":{\"Speed\":0.0,\"SpinAxis\":0.0,\"TotalSpin\":0.0,\"BackSpin\":0.0,\"SideSpin\":0.0,\"HLA\":0.0,\"VLA\":0.0,\"CarryDistance\":0.0},\"ClubData\":{\"Speed\":0.0,\"AngleOfAttack\":0.0,\"FaceToTarget\":0.0,\"Lie\":0.0,\"Loft\":0.0,\"Path\":0.0,\"SpeedAtImpact\":0.0,\"VerticalFaceImpact\":0.0,\"HorizontalFaceImpact\":0.0,\"ClosureRate\":0.0},\"ShotDataOptions\":{\"ContainsBallData\":false,\"ContainsClubData\":false,\"LaunchMonitorIsReady\":true,\"LaunchMonitorBallDetected\":true,\"IsHeartBeat\":false}}"
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct SquareGolfShotPayload {
+struct SgoShotPayload {
     #[serde(rename = "DeviceID")]
     device_id: &'static str,
     units: &'static str,
     shot_number: i32,
     #[serde(rename = "APIversion")]
     api_version: &'static str,
-    ball_data: SquareGolfBallData,
-    club_data: SquareGolfClubData,
-    shot_data_options: SquareGolfShotDataOptions,
+    ball_data: SgoBallData,
+    club_data: SgoClubData,
+    shot_data_options: SgoShotDataOptions,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct SquareGolfBallData {
+struct SgoBallData {
     speed: f64,
     spin_axis: f64,
     total_spin: f64,
@@ -293,7 +293,7 @@ struct SquareGolfBallData {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct SquareGolfClubData {
+struct SgoClubData {
     speed: f64,
     angle_of_attack: f64,
     face_to_target: f64,
@@ -308,7 +308,7 @@ struct SquareGolfClubData {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct SquareGolfShotDataOptions {
+struct SgoShotDataOptions {
     contains_ball_data: bool,
     contains_club_data: bool,
     launch_monitor_is_ready: bool,
@@ -316,18 +316,18 @@ struct SquareGolfShotDataOptions {
     is_heart_beat: bool,
 }
 
-pub fn build_square_golf_shot_message(
+pub fn build_sgo_shot_message(
     msg: &OpenConnectApiMessage,
 ) -> Result<String, serde_json::Error> {
     validate_message_floats(msg)?;
     let b = msg.ball_data.as_ref();
     let c = msg.club_data.as_ref();
-    let payload = SquareGolfShotPayload {
+    let payload = SgoShotPayload {
         device_id: "SquareGolf",
         units: "Yards",
         shot_number: msg.shot_number,
         api_version: "1",
-        ball_data: SquareGolfBallData {
+        ball_data: SgoBallData {
             speed: b.map(|x| x.speed).unwrap_or(0.0),
             spin_axis: b.map(|x| x.spin_axis).unwrap_or(0.0),
             total_spin: b.map(|x| x.total_spin).unwrap_or(0.0),
@@ -337,7 +337,7 @@ pub fn build_square_golf_shot_message(
             vla: b.map(|x| x.vla).unwrap_or(0.0),
             carry_distance: 200.0,
         },
-        club_data: SquareGolfClubData {
+        club_data: SgoClubData {
             speed: c.map(|x| x.speed).unwrap_or(100.0),
             angle_of_attack: c.and_then(|x| x.angle_of_attack).unwrap_or(0.1),
             face_to_target: c.and_then(|x| x.face_to_target).unwrap_or(0.6),
@@ -349,7 +349,7 @@ pub fn build_square_golf_shot_message(
             horizontal_face_impact: -0.1,
             closure_rate: 1.4,
         },
-        shot_data_options: SquareGolfShotDataOptions {
+        shot_data_options: SgoShotDataOptions {
             contains_ball_data: true,
             contains_club_data: true,
             launch_monitor_is_ready: true,
@@ -607,8 +607,8 @@ mod tests {
     }
 
     #[test]
-    fn square_golf_payloads_contain_expected_fields() {
-        let keepalive = build_square_golf_keepalive_message();
+    fn sgo_payloads_contain_expected_fields() {
+        let keepalive = build_sgo_keepalive_message();
         let v: serde_json::Value = serde_json::from_str(keepalive).unwrap();
         assert_eq!(v["DeviceID"], "SquareGolf");
         assert_eq!(v["ShotDataOptions"]["LaunchMonitorBallDetected"], true);

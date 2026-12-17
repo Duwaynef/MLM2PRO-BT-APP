@@ -21,7 +21,7 @@ const MAX_SHOTS: usize = 1000;
 pub const MIN_DISTANCE: f32 = 0.1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Data flags win over `IsHeartBeat`: the "pretend Square Golf" payload sends
+/// Data flags win over `IsHeartBeat`: the "pretend SGO" payload sends
 /// real shots with `IsHeartBeat: true`.
 fn is_shot(message: &OpenConnectApiMessage) -> bool {
     match &message.shot_data_options {
@@ -528,7 +528,7 @@ mod tests {
         let mut state = State::default();
         assert_eq!(state.receive(HEARTBEAT.to_string()), None);
         assert!(state.receive(SHOT.to_string()).unwrap().contains("200"));
-        // "Pretend Square Golf" shots carry IsHeartBeat: true and HLA/VLA keys.
+        // "Pretend SGO" shots carry IsHeartBeat: true and HLA/VLA keys.
         let square = SHOT
             .replace(r#""IsHeartBeat":false"#, r#""IsHeartBeat":true"#)
             .replace("Hla", "HLA");

@@ -127,6 +127,34 @@ pub(crate) fn find_ffmpeg_for_host() -> Option<PathBuf> {
     resolve_ffmpeg(exe_dir.as_deref(), std::env::var_os("PATH"), &fallbacks)
 }
 
+/// Start `ffmpeg` once for nothing. Windows scans a new program when it is first
+/// started, which took 12 s after an update; better now than when the first
+/// picture is wanted. Blocks meanwhile.
+pub fn warm_up(logger: &crate::logger::AppLogger) {
+    let Some(exe) = find_ffmpeg_for_host() else {
+        logger.warn("ffmpeg not found: no camera pictures and shot videos");
+        return;
+    };
+    let started = std::time::Instant::now();
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("-version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let ms = || started.elapsed().as_millis();
+    match cmd.status() {
+        Ok(status) if status.success() => logger.info(format!("ffmpeg is ready after {} ms", ms())),
+        Ok(status) => logger.warn(format!("ffmpeg does not work: {status}, after {} ms", ms())),
+        Err(e) => logger.warn(format!("ffmpeg does not start: {e}, after {} ms", ms())),
+    }
+}
+
 /// RTP transport for a live RTSP input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RtspTransport {

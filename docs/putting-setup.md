@@ -40,7 +40,7 @@ Most people should use **Built-in Putting**.
 3. Make sure **Use Built-in Putting** is ticked.
 4. Click **Save Settings**.
 
-The **Putting** card on the **Home** page should now say **Enabled** with the status **CONNECTED, READY (NATIVE)**. If it does not, click **Connect** on that card.
+The **Putting** card on the **Home** page should now say **Enabled** with the status **CONNECTED, READY**. If it does not, click **Connect** on that card.
 
 **Step 2: Open the putting window**
 

@@ -32,6 +32,11 @@ impl ShotReplayWindowState {
         }
     }
 
+    /// Play the shot as soon as it is on the screen.
+    pub fn autoplay(&mut self) {
+        self.player.autoplay();
+    }
+
     /// Stop both decoders (window close / app exit).
     pub fn stop_all(&mut self, ctx: &SharedContext) {
         let started = Instant::now();

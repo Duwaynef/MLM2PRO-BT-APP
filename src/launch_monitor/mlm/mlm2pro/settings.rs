@@ -1,0 +1,235 @@
+//! MLM2PRO settings, stored as `Monitors.Mlm2Pro` in `Settings.json`.
+
+use crate::launch_monitor::mlm2pro::{ConnectionMode, WifiMode};
+use crate::settings::{unscramble_setting_value, deserialize_null_default, scramble_setting_value};
+use anyhow::Result;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+
+pub use crate::launch_monitor::mlm::profile::LinkProfile;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Mlm2ProSettings {
+    pub connection_mode: ConnectionMode,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub bluetooth_device_name: String,
+    pub auto_wake: bool,
+    #[serde(
+        rename = "KnownBluetoothIDs",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub known_bluetooth_ids: Vec<String>,
+    #[serde(flatten)]
+    pub native_wifi: NativeWifiSettings,
+    #[serde(flatten)]
+    pub web_api: WebApiSettings,
+    #[serde(flatten)]
+    pub usb: UsbSettings,
+}
+
+impl Default for Mlm2ProSettings {
+    fn default() -> Self {
+        Self {
+            connection_mode: ConnectionMode::ThirdPartyBle,
+            bluetooth_device_name: "MLM2-".to_string(),
+            auto_wake: true,
+            known_bluetooth_ids: Vec::new(),
+            native_wifi: NativeWifiSettings::default(),
+            web_api: WebApiSettings::default(),
+            usb: UsbSettings::default(),
+        }
+    }
+}
+
+impl Mlm2ProSettings {
+    /// Take over what the user can edit on the Settings page. The device name,
+    /// known ids, link cache and web API account belong to the driver.
+    ///
+    /// The draft is a copy from when the page was opened, while the driver
+    /// keeps storing fresh link data during a session. Never copy a whole
+    /// section from it: that would roll them back.
+    pub fn merge_draft(&mut self, draft: &Self) {
+        // LaunchMonitor (preserve bluetooth_device_name & known_bluetooth_ids)
+        self.connection_mode = draft.connection_mode;
+        self.auto_wake = draft.auto_wake;
+        // Native Wi-Fi (preserve link_cache)
+        self.native_wifi.wifi_mode = draft.native_wifi.wifi_mode;
+        self.native_wifi.wifi_ssid = draft.native_wifi.wifi_ssid.clone();
+        self.native_wifi.wifi_phrase = draft.native_wifi.wifi_phrase.clone();
+        self.native_wifi.algo_mode = draft.native_wifi.algo_mode;
+        self.native_wifi.auto_provision_wifi = draft.native_wifi.auto_provision_wifi;
+        // USB (the bridge choice is user-editable)
+        self.usb.usb_bridge = draft.usb.usb_bridge;
+    }
+
+    /// Defaults, except for the cached link data and the known devices.
+    pub fn restored_defaults(&self) -> Self {
+        Self {
+            known_bluetooth_ids: self.known_bluetooth_ids.clone(),
+            native_wifi: NativeWifiSettings {
+                link_cache: self.native_wifi.link_cache.clone(),
+                ..NativeWifiSettings::default()
+            },
+            web_api: self.web_api.clone(),
+            ..Self::default()
+        }
+    }
+
+    fn coded_values_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        [
+            &mut self.native_wifi.wifi_phrase,
+            &mut self.web_api.web_api_code,
+        ]
+        .into_iter()
+        .chain(self.native_wifi.link_cache.values_mut().flat_map(|creds| {
+            [
+                &mut creds.comm_seed,
+                &mut creds.exchange_blob,
+                &mut creds.session_seed_a,
+                &mut creds.session_seed_b,
+            ]
+        }))
+    }
+
+    /// Turn every coded value into its on-disk `enc:<hex>` form.
+    pub fn scramble_coded_values(&mut self) -> Result<()> {
+        for value in self.coded_values_mut() {
+            *value = scramble_setting_value(value)?;
+        }
+        Ok(())
+    }
+
+    /// Undo [`scramble_coded_values`](Self::scramble_coded_values). Returns whether any
+    /// value was stored as plain, so the file has to be saved again.
+    pub fn unscramble_coded_values(&mut self) -> bool {
+        let mut had_plaintext = false;
+        for value in self.coded_values_mut() {
+            let (plain, was_plaintext) = unscramble_setting_value(value);
+            *value = plain;
+            had_plaintext |= was_plaintext;
+        }
+        had_plaintext
+    }
+}
+
+/// Account for the 3rd-party Bluetooth handshake, maintained by the driver.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct WebApiSettings {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub web_api_url: String,
+    #[serde(rename = "WebApiToken", deserialize_with = "deserialize_null_default")]
+    pub web_api_code: String,
+    pub web_api_user_id: i32,
+    pub web_api_expire_date: i64,
+    pub web_api_device_id: i32,
+}
+
+impl Default for WebApiSettings {
+    fn default() -> Self {
+        Self {
+            web_api_url: "https://mlm.rapsodo.com/api/simulator/user/".to_string(),
+            web_api_code: String::new(),
+            web_api_user_id: 0,
+            web_api_expire_date: 0,
+            web_api_device_id: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct NativeWifiSettings {
+    /// Which network the unit joins. Missing in files written before this
+    /// setting existed, which therefore keep [`WifiMode::LocalNetwork`].
+    #[serde(default)]
+    pub wifi_mode: WifiMode,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub wifi_ssid: String,
+    #[serde(rename = "WifiPassword", deserialize_with = "deserialize_null_default")]
+    pub wifi_phrase: String,
+    pub algo_mode: i32,
+    pub auto_provision_wifi: bool,
+    #[serde(rename = "KmsCache", default, deserialize_with = "deserialize_null_default")]
+    pub link_cache: BTreeMap<String, LinkProfile>,
+}
+
+impl NativeWifiSettings {
+    /// Whether the user has chosen how the unit gets onto Wi-Fi: its own
+    /// hotspot, or a home network by name. A new installation has neither.
+    pub fn is_configured(&self) -> bool {
+        match self.wifi_mode {
+            WifiMode::DirectAp => true,
+            WifiMode::LocalNetwork => !self.wifi_ssid.trim().is_empty(),
+        }
+    }
+}
+
+/// Which program provides the MLM2PRO's USB network link on macOS.
+///
+/// Linux and Windows get the link from their built-in RNDIS drivers, so the
+/// choice is irrelevant there; it only matters on macOS, where the OS has no
+/// RNDIS driver and a user-space bridge has to create the interface. Stored
+/// as `UsbBridge` in `Settings.json`; a null, unknown or malformed value
+/// falls back to [`UsbBridge::TetherKit`] instead of failing the file.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+pub enum UsbBridge {
+    /// The third-party [TetherKit](https://github.com/XiaoMiku01/TetherKit)
+    /// app/CLI (MIT): a proven user-space RNDIS driver for macOS.
+    #[default]
+    TetherKit,
+    /// This project's own minimal macOS-only bridge
+    /// (`src/bin/mlm2pro_usb_bridge`), clean-room from the public RNDIS
+    /// specification. New, and not as battle-tested as TetherKit.
+    BuiltIn,
+}
+
+impl UsbBridge {
+    pub const ALL: [Self; 2] = [Self::TetherKit, Self::BuiltIn];
+
+    /// Name shown in the USB bridge window.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TetherKit => "Use TetherKit (third-party app)",
+            Self::BuiltIn => "Use the built-in helper (experimental)",
+        }
+    }
+
+    /// One-line explanation of [`Self::label`], shown under the option.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::TetherKit => {
+                "A free, MIT-licensed macOS app that adds the missing USB \
+                 network driver. Proven with the MLM2PRO by the Rapsodo community."
+            }
+            Self::BuiltIn => {
+                "Comes with this app, nothing to install: press Start and enter \
+                 your Mac password. New and less tested."
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UsbBridge {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        let name = raw
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        Ok(match name.as_deref() {
+            Some("builtin") | Some("built-in") | Some("built_in") => Self::BuiltIn,
+            _ => Self::default(),
+        })
+    }
+}
+
+/// USB-mode settings beyond the connection mode itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UsbSettings {
+    /// Which bridge provides the USB network link on macOS.
+    pub usb_bridge: UsbBridge,
+}

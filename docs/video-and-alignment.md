@@ -42,7 +42,7 @@ When **Automatically Download Shot Videos** is ticked (it is by default), the ap
 - **Angle 1 — Down-The-Line (Shot Vision):** the swing video recorded by the MLM2PRO's radar camera.
 - **Angle 2 — Impact Vision:** a close-up of the ball and club at impact, built from the high-speed frames the unit records for its own Impact Vision feature (the app assembles them into a clip on your computer, exactly like the official Rapsodo app does).
 
-With **Open Shot Replay After Each Shot** ticked (default), the **Shot Replay** window opens by itself as soon as a shot's video arrives, so you can watch it right away. The swing video usually comes first; the impact video joins it side by side in the same window as soon as it has arrived.
+With **Open Shot Replay After Each Shot** ticked (default), the **Shot Replay** window opens by itself and plays as soon as a shot's video arrives. The swing video usually comes first; the impact video joins it side by side in the same window as soon as it has arrived, and both play from the start if the swing video was already over.
 
 **From the Shot Data table**
 
@@ -66,7 +66,7 @@ In **Settings** -> **Video & Alignment**:
 | --- | --- |
 | **Require Alignment Before Session** | Opens Alignment before each Wi-Fi session (see above; default on). Applies immediately. |
 | **Automatically Download Shot Videos** | Saves each shot's clips so you can replay them. |
-| **Open Shot Replay After Each Shot** | Opens the Shot Replay window by itself when a shot's video arrives (default on). |
+| **Open Shot Replay After Each Shot** | Opens the Shot Replay window and plays the video by itself when it arrives (default on). |
 | **Keep Alignment Level Sensor Active** | Keeps the level readout from pausing while you align. |
 | **Load Previous Shots on Startup** | Lists the shots of earlier sessions when the app starts (see [Shot History](shot-history.md)). |
 | **Save Each Session in Its Own Folder** | One folder per session instead of one per shot. |
@@ -107,7 +107,7 @@ The app looks for FFmpeg in this order:
 ## Fixing Video Problems
 
 - **Video tiles say "ffmpeg missing" or "ffmpeg not found":** On Windows and Linux the release bundles FFmpeg next to the app — make sure you extracted the whole zip/tar and that **ffmpeg.exe** / **ffmpeg** is still beside the program. On macOS install FFmpeg (see your install guide), then **quit and reopen the app**. Check it in a terminal with `ffmpeg -version`.
-- **Stuck on "Connecting…" or "Stalled (no frames)":** Make sure the MLM2PRO card shows **CONNECTED (WIFI)**. Close the Alignment window and open it again. Check that your computer's firewall is not blocking the app on your home network.
+- **Stuck on "Connecting…" or "No picture right now":** Make sure the MLM2PRO card shows **CONNECTED**. Close the Alignment window and open it again. Check that your computer's firewall is not blocking the app on your home network.
 - **Choppy or laggy video:** Lower **Video Frame Rate** and **Video Resolution**, and keep the computer close to your Wi-Fi router.
 - **No Replay clips:** Make sure **Automatically Download Shot Videos** is ticked and you are in Wi-Fi mode. Clips appear a few seconds after the shot.
 

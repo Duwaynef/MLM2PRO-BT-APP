@@ -41,11 +41,11 @@ impl AdvancedTestShotState {
         self.club_speed = spec.7;
     }
 
-    fn send(&self, app: &AppShell, pretend_square_golf: bool) {
+    fn send(&self, app: &AppShell, pretend_sgo: bool) {
         let shot_number = app.ctx.next_shot_number();
         let msg = OpenConnectApiMessage::new_shot(
             shot_number,
-            pretend_square_golf,
+            pretend_sgo,
             BallData {
                 speed: self.ball_speed,
                 spin_axis: self.spin_axis,
@@ -97,7 +97,7 @@ const DISTANCE_SPECS: &[(&str, ShotPreset)] = &[
 pub fn render(app: &mut AppShell, egui_ctx: &egui::Context, ui_state: &UiState) {
     let mut open = app.show_advanced_test_shot;
     let mut close_requested = false;
-    let mut pretend_square_golf = ui_state.settings.open_connect.pretend_square_golf;
+    let mut pretend_sgo = ui_state.settings.open_connect.pretend_sgo;
 
     egui::Window::new("Advanced Test Shot")
         .open(&mut open)
@@ -111,7 +111,7 @@ pub fn render(app: &mut AppShell, egui_ctx: &egui::Context, ui_state: &UiState) 
                     for (name, spec) in CLUB_SPECS {
                         if ui.button(*name).clicked() {
                             app.adv_test_shot.apply_preset(*spec);
-                            app.adv_test_shot.send(app, pretend_square_golf);
+                            app.adv_test_shot.send(app, pretend_sgo);
                         }
                     }
                 });
@@ -125,7 +125,7 @@ pub fn render(app: &mut AppShell, egui_ctx: &egui::Context, ui_state: &UiState) 
                     for (name, spec) in DISTANCE_SPECS {
                         if ui.button(*name).clicked() {
                             app.adv_test_shot.apply_preset(*spec);
-                            app.adv_test_shot.send(app, pretend_square_golf);
+                            app.adv_test_shot.send(app, pretend_sgo);
                         }
                     }
                 });
@@ -150,12 +150,12 @@ pub fn render(app: &mut AppShell, egui_ctx: &egui::Context, ui_state: &UiState) 
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     if ui
-                        .checkbox(&mut pretend_square_golf, "Pretend to be SquareGolf")
+                        .checkbox(&mut pretend_sgo, "Pretend to be SquareGolf")
                         .changed()
                     {
-                        app.settings_draft.open_connect.pretend_square_golf = pretend_square_golf;
+                        app.settings_draft.open_connect.pretend_sgo = pretend_sgo;
                         app.ctx.update_settings(|s| {
-                            s.open_connect.pretend_square_golf = pretend_square_golf;
+                            s.open_connect.pretend_sgo = pretend_sgo;
                         });
                     }
                 });
@@ -174,7 +174,7 @@ pub fn render(app: &mut AppShell, egui_ctx: &egui::Context, ui_state: &UiState) 
                         )
                         .clicked()
                     {
-                        app.adv_test_shot.send(app, pretend_square_golf);
+                        app.adv_test_shot.send(app, pretend_sgo);
                     }
                 });
             });

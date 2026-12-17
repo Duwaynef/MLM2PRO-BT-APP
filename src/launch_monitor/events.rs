@@ -19,18 +19,18 @@ pub enum ArmIntent {
     AlignmentPreview,
 }
 
-/// `Debug` never shows the password.
+/// `Debug` never shows the phrase.
 #[derive(Clone, PartialEq, Eq)]
-pub struct WifiCredentials {
+pub struct WifiJoinInput {
     pub ssid: String,
-    pub password: String,
+    pub phrase: String,
 }
 
-impl fmt::Debug for WifiCredentials {
+impl fmt::Debug for WifiJoinInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WifiCredentials")
+        f.debug_struct("WifiJoinInput")
             .field("ssid", &self.ssid)
-            .field("password", &"<redacted>")
+            .field("phrase", &"<redacted>")
             .finish()
     }
 }
@@ -58,7 +58,7 @@ pub enum MonitorCommand {
     /// Stop every camera stream the device is currently pushing.
     StopAllCameraStreams,
     ScanWifiNetworks,
-    ProvisionWifi(WifiCredentials),
+    ProvisionWifi(WifiJoinInput),
     Extension(MonitorExtension),
 }
 
@@ -105,7 +105,7 @@ impl MonitorExtension {
     }
 }
 
-/// Shows the payload type only: the contents may be secret.
+/// Shows the payload type only: the contents may be sensitive.
 impl fmt::Debug for MonitorExtension {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "MonitorExtension({})", self.type_name)
@@ -129,10 +129,10 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_never_contains_the_wifi_password() {
-        let cmd = MonitorCommand::ProvisionWifi(WifiCredentials {
+    fn debug_output_never_contains_the_wifi_phrase() {
+        let cmd = MonitorCommand::ProvisionWifi(WifiJoinInput {
             ssid: "SimNet".into(),
-            password: "hunter2".into(),
+            phrase: "hunter2".into(),
         });
         let shown = format!("{cmd:?}");
         assert!(shown.contains("SimNet") && !shown.contains("hunter2"));

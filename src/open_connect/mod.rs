@@ -1,9 +1,9 @@
 //! OpenConnect TCP simulator bridge (GSPro / Infinite Tees) and optional API relay.
 //!
 //! Split into three focused submodules:
-//! - `protocol`: Wire schemas, SquareGolf payload formatting, normalization helpers,
+//! - `protocol`: Wire schemas, SGO payload formatting, normalization helpers,
 //!   and the bounded byte-level streaming [`JsonObjectFramer`].
-//! - `client`: [`OpenConnectManager`] TCP client lifecycle, SquareGolf spoof keepalive,
+//! - `client`: [`OpenConnectManager`] TCP client lifecycle, SGO spoof keepalive,
 //!   shot transmission, and incoming GSPro status/club/arming handling.
 //! - `relay`: [`OpenConnectRelay`] TCP fan-out/fan-in server for secondary OpenConnect
 //!   tools sharing the active GSPro session.

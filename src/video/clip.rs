@@ -131,6 +131,11 @@ impl ClipFrames {
         self.shared.lock().info
     }
 
+    /// Whether [`Self::info`] is final, also if the clip cannot be read.
+    pub fn is_probed(&self) -> bool {
+        self.shared.lock().probed
+    }
+
     /// [`Self::info`], waiting for it for a moment.
     pub fn wait_info(&self) -> Option<ClipInfo> {
         let waited = self.shared.probed.wait_timeout_while(

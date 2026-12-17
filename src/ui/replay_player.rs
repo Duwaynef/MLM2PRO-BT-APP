@@ -108,6 +108,10 @@ impl ReplayTile {
 pub(crate) struct ReplayPlayer {
     pub angle: ReplayAngle,
     pub playing: bool,
+    /// Play each new clip of the shot by itself.
+    autoplay: bool,
+    /// Start playing as soon as the clip can be read.
+    play_when_ready: bool,
     pub timeline: ReplayTimeline,
     /// Angle 1 (or single-view Angle 2) decoder.
     pump_a: FramePump,
@@ -152,6 +156,8 @@ impl ReplayPlayer {
         Self {
             angle,
             playing: false,
+            autoplay: false,
+            play_when_ready: false,
             timeline: ReplayTimeline::new(NOMINAL_CLIP_SECS, fps.max(1) as f64),
             pump_a: FramePump::default(),
             pump_b: FramePump::default(),
@@ -168,6 +174,21 @@ impl ReplayPlayer {
             reached_eof: false,
             last_tick: None,
             transport_h: DEFAULT_TRANSPORT_H,
+        }
+    }
+
+    /// Play the shot without being asked to, and again from the start if its
+    /// second clip arrives after the first one has ended.
+    pub(crate) fn autoplay(&mut self) {
+        self.autoplay = true;
+        self.play_when_ready = true;
+    }
+
+    /// Start what [`Self::autoplay`] asked for.
+    fn play_if_ready(&mut self, shot: &StoredShot, shots_dir: &Path) {
+        if self.play_when_ready && self.clip_a.as_ref().is_none_or(ClipFrames::is_probed) {
+            self.play_when_ready = false;
+            self.restart_from_zero(shot, shots_dir);
         }
     }
 
@@ -188,6 +209,8 @@ impl ReplayPlayer {
         ui.separator();
         self.render_tiles(ui, shot, id_prefix);
         self.render_transport(ui, shot, shots_dir, id_prefix);
+        // Now that the size of the video is known.
+        self.play_if_ready(shot, shots_dir);
         // Only while playing or awaiting a paused preview frame.
         if self.needs_repaint() {
             ui.ctx().request_repaint_after(REPAINT_INTERVAL);
@@ -214,6 +237,7 @@ impl ReplayPlayer {
             self.pump_a.stop();
             self.pump_b.stop();
             self.still_wanted = true;
+            self.play_when_ready |= self.autoplay && self.reached_eof;
         }
     }
 
@@ -251,6 +275,7 @@ impl ReplayPlayer {
         self.tile_a.preview_pending = false;
         self.tile_b.preview_pending = false;
         self.still_wanted = false;
+        self.play_when_ready = false;
         self.scrubbing = None;
         self.sharpen_since = None;
         self.reached_eof = false;
@@ -395,6 +420,7 @@ impl ReplayPlayer {
     /// paused seek/step preview frame.
     pub(crate) fn needs_repaint(&self) -> bool {
         self.playing
+            || self.play_when_ready
             || self.still_wanted
             || self.sharpen_since.is_some()
             || self.tile_a.preview_pending
@@ -1179,6 +1205,57 @@ mod tests {
         player.close();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&clip);
+    }
+
+    /// Runs the real ffmpeg; skipped where it is missing.
+    #[test]
+    fn a_new_shot_plays_by_itself_and_again_with_its_second_clip() {
+        use crate::video::clip_tests::sample_clip;
+        let (Some(swing), Some(impact)) = (
+            sample_clip("auto-swing", "320x240", 20, 25),
+            sample_clip("auto-impact", "240x320", 6, 3),
+        ) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("mlm2pro-auto-{}", std::process::id()));
+        let mut shot = sample_shot("shot-0001-1", 0);
+        shot_store::attach_shot_video(&dir, &mut shot, 40, &swing, Some(1)).unwrap();
+
+        let ctx = egui::Context::default();
+        let draw = |player: &mut ReplayPlayer, shot: &StoredShot| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| player.show(ui, shot, &dir, "auto"));
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let play_through = |player: &mut ReplayPlayer, shot: &StoredShot| {
+            for started in [true, false] {
+                let until = Instant::now() + Duration::from_secs(20);
+                while player.playing != started {
+                    assert!(Instant::now() < until, "playing: {}", player.playing);
+                    draw(player, shot);
+                }
+            }
+            assert!(player.reached_eof);
+        };
+
+        let mut player = ReplayPlayer::new(40, ReplayAngle::for_shot(&shot));
+        draw(&mut player, &shot);
+        assert!(!player.playing && !player.play_when_ready, "only if asked to");
+
+        player.autoplay();
+        play_through(&mut player, &shot);
+        draw(&mut player, &shot);
+        assert!(!player.playing, "once");
+
+        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2)).unwrap();
+        play_through(&mut player, &shot);
+        assert_eq!(player.angle, ReplayAngle::SideBySide);
+
+        player.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&swing);
+        let _ = std::fs::remove_file(&impact);
     }
 
     #[test]

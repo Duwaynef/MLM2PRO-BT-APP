@@ -229,7 +229,7 @@ mod tests {
   },
   "WebApiSettings": {
     "WebApiUrl": "https://mlm.rapsodo.com/api/simulator/user/",
-    "WebApiToken": "plain-token",
+    "WebApiToken": "plain-code",
     "WebApiUserId": 42,
     "WebApiExpireDate": 1900000000,
     "WebApiDeviceId": 7
@@ -292,7 +292,7 @@ mod tests {
         mlm2pro.bluetooth_device_name = "MLM2-TEST".into();
         mlm2pro.auto_wake = false;
         mlm2pro.known_bluetooth_ids = vec!["test-id-1".into()];
-        mlm2pro.web_api.web_api_token = "plain-token".into();
+        mlm2pro.web_api.web_api_code = "plain-code".into();
         mlm2pro.web_api.web_api_user_id = 42;
         mlm2pro.web_api.web_api_expire_date = 1_900_000_000;
         mlm2pro.web_api.web_api_device_id = 7;
@@ -348,7 +348,7 @@ mod tests {
             "Accent",
             "UseBackupManager",
             "LogSquareGolfHeartbeatMessages",
-            "plain-token",
+            "plain-code",
         ] {
             assert!(!text.contains(gone), "{gone}");
         }
@@ -362,7 +362,7 @@ mod tests {
             .expect("the old file is kept");
         assert!(!std::fs::read_to_string(&backup)
             .unwrap()
-            .contains("plain-token"));
+            .contains("plain-code"));
         assert_has_dotnet_values(&read_exported_settings(&backup).unwrap().0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

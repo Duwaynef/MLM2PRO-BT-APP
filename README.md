@@ -13,7 +13,9 @@ Run into a bug? Please [open an issue on GitHub](https://github.com/Duwaynef/MLM
 - **Sends every shot to your simulator.** Ball speed, launch angles, spin, and club speed go straight to GSPro, Infinite Tees, Muni Golf, or a custom OpenConnect simulator.
 - **Two ways to connect your MLM2PRO.** Use simple **Bluetooth Only (3rd-Party)** mode, or **Wi-Fi + Bluetooth (Full Features)** mode for the alignment camera and shot videos.
 - **Square Golf support (experimental).** Square Golf **Home** and **Omni** units can be used instead of an MLM2PRO. See [Connecting Your Launch Monitor](docs/launch-monitor.md).
+- **Rapsodo MLM2XPRO support (experimental).** Bluetooth only, and not yet tried with a unit. See [Connecting Your Launch Monitor](docs/launch-monitor.md).
 - **Webcam putting.** A built-in putting tracker turns any webcam into a putting sensor. No extra program needed.
+- **Logs for support.** *Export Logs for Support* in the Debug settings saves the log files (and, if you choose, your settings) as one zip file.
 - **Shot history.** Every shot is saved, can be replayed with video, and can be exported to a CSV file.
 - **Connector Relay.** Lets other connector apps reach your simulator through this app.
 - **Automatic update notifications.** When a newer version is out, an **Update Available** button appears in the top bar.

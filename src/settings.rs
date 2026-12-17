@@ -4,9 +4,9 @@
 //! - Keys are PascalCase, including `KnownBluetoothIDs`.
 //! - `Putting.NativePutting` uses `snake_case` keys via `NativePuttingConfig`;
 //!   do not add `rename_all = "PascalCase"` there without serde aliases.
-//! - Secrets (`WifiPassword`, `KmsCache.*` and `WebApiToken` under
-//!   `Monitors.Mlm2Pro`) are encrypted on disk as `enc:<hex>` and auto-upgraded
-//!   from plaintext on load.
+//! - Coded values (`WifiPassword`, `KmsCache.*` and `WebApiToken` under
+//!   `Monitors.Mlm2Pro`) are stored on disk as `enc:<hex>` and auto-upgraded
+//!   from plain on load.
 //! - Settings of one launch monitor live under `Monitors.<Kind>`.
 //!
 //! The file holds exactly the settings this version uses. One in an older
@@ -25,10 +25,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::launch_monitor::mlm2pro::settings::Mlm2ProSettings;
-use crate::launch_monitor::square_golf::settings::SquareGolfSettings;
+use crate::launch_monitor::mlm2xpro::settings::Mlm2xProSettings;
+use crate::launch_monitor::sgo::settings::SgoSettings;
 use crate::launch_monitor::LaunchMonitorKind;
 use crate::logger::LogLevel;
-use crate::secrets;
+use crate::transform;
 use crate::settings_upgrade::{upgrade, version, CURRENT_VERSION};
 
 const MIN_UI_SCALE_PERCENT: u32 = 70;
@@ -204,7 +205,8 @@ pub struct OpenConnectSettings {
     pub gs_pro_exe: String,
     pub enable_api_relay: bool,
     pub api_relay_port: u16,
-    pub pretend_square_golf: bool,
+    #[serde(rename = "PretendSquareGolf")]
+    pub pretend_sgo: bool,
     /// Send the ball data at once and the club data in a second packet, see
     /// [`Self::sends_split_packets`].
     pub split_packets: bool,
@@ -212,17 +214,17 @@ pub struct OpenConnectSettings {
 
 impl OpenConnectSettings {
     /// Only GSPro is known to put two packets with the same shot number
-    /// together. It is recognized by its port. Packets in the Square Golf format
+    /// together. It is recognized by its port. Packets in the SGO format
     /// always claim to contain both, so they cannot be split.
     pub fn supports_split_packets(&self) -> bool {
-        self.gs_pro_port == GSPRO_PORT && !self.pretend_square_golf
+        self.gs_pro_port == GSPRO_PORT && !self.pretend_sgo
     }
 
     /// Whether to split the shots for the simulator on `connected_port`, which is
     /// not always the one from the settings.
     pub fn sends_split_packets(&self, connected_port: Option<u16>) -> bool {
         self.split_packets
-            && !self.pretend_square_golf
+            && !self.pretend_sgo
             && connected_port.unwrap_or(self.gs_pro_port) == GSPRO_PORT
     }
 }
@@ -237,7 +239,7 @@ impl Default for OpenConnectSettings {
             gs_pro_exe: default_gspro_exe(),
             enable_api_relay: false,
             api_relay_port: 951,
-            pretend_square_golf: false,
+            pretend_sgo: false,
             split_packets: true,
         }
     }
@@ -283,7 +285,10 @@ pub struct MonitorsSettings {
     pub active_monitor: LaunchMonitorKind,
     #[serde(rename = "Mlm2Pro")]
     pub mlm2pro: Mlm2ProSettings,
-    pub square_golf: SquareGolfSettings,
+    #[serde(rename = "SquareGolf")]
+    pub sgo: SgoSettings,
+    #[serde(rename = "Mlm2xPro")]
+    pub mlm2xpro: Mlm2xProSettings,
 }
 
 impl MonitorsSettings {
@@ -292,10 +297,11 @@ impl MonitorsSettings {
     pub fn merge_draft(&mut self, draft: &Self) {
         self.active_monitor = draft.active_monitor;
         self.mlm2pro.merge_draft(&draft.mlm2pro);
-        self.square_golf.merge_draft(&draft.square_golf);
+        self.sgo.merge_draft(&draft.sgo);
+        self.mlm2xpro.merge_draft(&draft.mlm2xpro);
     }
 
-    /// Defaults, except for credentials and known devices.
+    /// Defaults, except for link data and known devices.
     fn restored_defaults(&self) -> Self {
         Self {
             mlm2pro: self.mlm2pro.restored_defaults(),
@@ -436,7 +442,7 @@ impl AppSettings {
         self.open_connect.gs_pro_port = MUNI_GOLF_PORT;
     }
 
-    /// Defaults, except for credentials and known devices.
+    /// Defaults, except for link data and known devices.
     pub fn restored_defaults(&self) -> Self {
         Self {
             monitors: self.monitors.restored_defaults(),
@@ -503,7 +509,8 @@ fn parse(mut document: Map<String, Value>) -> Parsed {
         monitors: MonitorsSettings {
             active_monitor,
             mlm2pro: section(&mut monitors, "Monitors.", "Mlm2Pro", &mut ignored),
-            square_golf: section(&mut monitors, "Monitors.", "SquareGolf", &mut ignored),
+            sgo: section(&mut monitors, "Monitors.", "SquareGolf", &mut ignored),
+            mlm2xpro: section(&mut monitors, "Monitors.", "Mlm2xPro", &mut ignored),
         },
     };
     Parsed {
@@ -545,10 +552,10 @@ fn section<T: Default + DeserializeOwned>(
     serde_json::from_value(Value::Object(values)).unwrap_or_default()
 }
 
-pub const ENC_PREFIX: &str = "enc:";
+pub const CODED_PREFIX: &str = "enc:";
 
-/// Keys whose values are encrypted on disk, wherever they are.
-const SECRET_KEYS: [&str; 6] = [
+/// Keys whose values are scrambled on disk, wherever they are.
+const CODED_KEYS: [&str; 6] = [
     "WifiPassword",
     "WebApiToken",
     "CommKey",
@@ -557,31 +564,31 @@ const SECRET_KEYS: [&str; 6] = [
     "SessionSecret",
 ];
 
-/// Encrypts a single setting value for storage on disk.
+/// Scrambles a single setting value for storage on disk.
 ///
-/// Empty values stay empty; already-encrypted values pass through untouched.
-/// Returns `Err` rather than silently falling back to plaintext on failure.
-pub fn encrypt_setting_value(plain: &str) -> Result<String> {
-    if plain.is_empty() || plain.starts_with(ENC_PREFIX) {
+/// Empty values stay empty; already-scrambled values pass through untouched.
+/// Returns `Err` rather than silently falling back to plain on failure.
+pub fn scramble_setting_value(plain: &str) -> Result<String> {
+    if plain.is_empty() || plain.starts_with(CODED_PREFIX) {
         return Ok(plain.to_string());
     }
-    let ct = secrets::encrypt_aes256_cbc(plain.as_bytes(), &secrets::DEFAULT_KEY)
-        .context("failed to encrypt secret setting value")?;
-    Ok(format!("{ENC_PREFIX}{}", hex::encode(ct)))
+    let coded = transform::scramble(plain.as_bytes(), &transform::APP_SEED)
+        .context("failed to scramble setting value")?;
+    Ok(format!("{CODED_PREFIX}{}", hex::encode(coded)))
 }
 
-/// Decrypts a single setting value read from disk.
+/// Unscrambles a single setting value read from disk.
 ///
-/// The returned bool is `true` when the value on disk was still plaintext, meaning the
-/// caller should re-save the settings so the value gets encrypted.
-pub fn decrypt_setting_value(raw: &str) -> (String, bool) {
+/// The returned bool is `true` when the value on disk was still plain, meaning the
+/// caller should re-save the settings so the value gets coded.
+pub fn unscramble_setting_value(raw: &str) -> (String, bool) {
     if raw.is_empty() {
         return (String::new(), false);
     }
-    if let Some(hex_ct) = raw.strip_prefix(ENC_PREFIX) {
+    if let Some(hex_ct) = raw.strip_prefix(CODED_PREFIX) {
         let plain = hex::decode(hex_ct)
             .ok()
-            .and_then(|bytes| secrets::decrypt_aes256_cbc(&bytes, &secrets::DEFAULT_KEY).ok())
+            .and_then(|bytes| transform::unscramble(&bytes, &transform::APP_SEED).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok());
         match plain {
             Some(plain) => (plain, false),
@@ -718,21 +725,21 @@ fn read_document(contents: &str) -> serde_json::Result<Map<String, Value>> {
     serde_json::from_str(contents.trim_start_matches('\u{feff}'))
 }
 
-/// Keep the document that is about to be replaced, with its secrets encrypted.
+/// Keep the document that is about to be replaced, with its values coded.
 fn back_up(path: &Path, mut document: Map<String, Value>) -> Result<PathBuf> {
-    fn encrypt(values: &mut Map<String, Value>) -> Result<()> {
+    fn scramble_coded(values: &mut Map<String, Value>) -> Result<()> {
         for (key, value) in values {
             match value {
-                Value::Object(values) => encrypt(values)?,
-                Value::String(text) if SECRET_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key)) => {
-                    *text = encrypt_setting_value(text)?;
+                Value::Object(values) => scramble_coded(values)?,
+                Value::String(text) if CODED_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key)) => {
+                    *text = scramble_setting_value(text)?;
                 }
                 _ => {}
             }
         }
         Ok(())
     }
-    encrypt(&mut document)?;
+    scramble_coded(&mut document)?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
     let backup = path.with_file_name(format!("Settings.json.before-upgrade-{stamp}"));
     write_file_atomic(
@@ -751,7 +758,7 @@ pub fn load_settings_with_warning(path: &Path) -> (AppSettings, Option<String>) 
         Ok(contents) => match read_document(&contents) {
             Ok(document) => {
                 let mut parsed = parse(document.clone());
-                let had_plaintext = parsed.settings.monitors.mlm2pro.decrypt_secrets();
+                let had_plaintext = parsed.settings.monitors.mlm2pro.unscramble_coded_values();
                 let mut warnings = Vec::from_iter(parsed.ignored_note());
                 if parsed.version > CURRENT_VERSION {
                     warnings.push(
@@ -826,7 +833,7 @@ pub fn read_exported_settings(path: &Path) -> Result<(AppSettings, Option<String
         "this is not a settings file"
     );
     let mut parsed = parse(document);
-    parsed.settings.monitors.mlm2pro.decrypt_secrets();
+    parsed.settings.monitors.mlm2pro.unscramble_coded_values();
     let note = parsed.ignored_note();
     Ok((parsed.settings, note))
 }
@@ -838,7 +845,7 @@ pub fn load_settings(path: &Path) -> AppSettings {
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<()> {
     let mut prepared = settings.clone();
-    prepared.monitors.mlm2pro.encrypt_secrets()?;
+    prepared.monitors.mlm2pro.scramble_coded_values()?;
     let file = SettingsFile {
         settings_version: CURRENT_VERSION,
         settings: &prepared,
@@ -852,7 +859,7 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<()> {
 mod tests {
     use super::*;
     use crate::launch_monitor::mlm2pro::settings::{
-        CachedKmsCredentials, NativeWifiSettings, WebApiSettings,
+        LinkProfile, NativeWifiSettings, UsbSettings, WebApiSettings,
     };
     use crate::launch_monitor::mlm2pro::ConnectionMode;
     use crate::launch_monitor::mlm2pro::WifiMode;
@@ -909,7 +916,7 @@ mod tests {
         }"#;
         let parsed = read(partial);
         assert!(!parsed.application_settings.dark_theme);
-        assert_eq!(parsed.monitors.mlm2pro.web_api.web_api_token, "");
+        assert_eq!(parsed.monitors.mlm2pro.web_api.web_api_code, "");
         assert_eq!(parsed.monitors.mlm2pro.web_api.web_api_user_id, 12345);
         assert_eq!(parsed.open_connect.gs_pro_port, 921);
     }
@@ -927,7 +934,7 @@ mod tests {
         oc.split_packets = false;
         assert!(oc.supports_split_packets() && !oc.sends_split_packets(None));
         oc.split_packets = true;
-        oc.pretend_square_golf = true;
+        oc.pretend_sgo = true;
         assert!(!oc.supports_split_packets() && !oc.sends_split_packets(None));
     }
 
@@ -1040,6 +1047,88 @@ mod tests {
         assert_eq!(parsed, settings);
     }
 
+    #[test]
+    fn usb_connection_mode_roundtrips() {
+        let mut settings = AppSettings::default();
+        settings.monitors.mlm2pro.connection_mode = ConnectionMode::Usb;
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"ConnectionMode\":\"Usb\""), "{json}");
+        assert_eq!(
+            read(&json).monitors.mlm2pro.connection_mode,
+            ConnectionMode::Usb
+        );
+
+        // A file with the new value keeps every other setting of its section.
+        let legacy = r#"{
+            "Monitors": { "Mlm2Pro": {
+                "ConnectionMode": "Usb",
+                "WifiSsid": "SimNet",
+                "AutoWake": false
+            } }
+        }"#;
+        let parsed = read(legacy);
+        assert_eq!(
+            parsed.monitors.mlm2pro.connection_mode,
+            ConnectionMode::Usb
+        );
+        assert_eq!(parsed.monitors.mlm2pro.native_wifi.wifi_ssid, "SimNet");
+        assert!(!parsed.monitors.mlm2pro.auto_wake);
+    }
+
+    #[test]
+    fn usb_bridge_choice_roundtrips_and_falls_back() {
+        use crate::launch_monitor::mlm2pro::settings::UsbBridge;
+
+        // The default (TetherKit) is not written... it is: the section always
+        // serialises, so the file records the choice explicitly.
+        let mut settings = AppSettings::default();
+        settings.monitors.mlm2pro.usb.usb_bridge = UsbBridge::BuiltIn;
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"UsbBridge\":\"BuiltIn\""), "{json}");
+        assert_eq!(
+            read(&json).monitors.mlm2pro.usb.usb_bridge,
+            UsbBridge::BuiltIn
+        );
+
+        // A missing, null or unknown value keeps the documented default.
+        for raw in [
+            r#"{"Monitors": {"Mlm2Pro": {}}}"#,
+            r#"{"Monitors": {"Mlm2Pro": {"UsbBridge": null}}}"#,
+            r#"{"Monitors": {"Mlm2Pro": {"UsbBridge": "nonsense"}}}"#,
+        ] {
+            assert_eq!(
+                read(raw).monitors.mlm2pro.usb.usb_bridge,
+                UsbBridge::TetherKit,
+                "{raw}"
+            );
+        }
+        // The stored spellings survive a round trip, case-insensitively.
+        for (raw, expected) in [
+            (r#""TetherKit""#, UsbBridge::TetherKit),
+            (r#""BuiltIn""#, UsbBridge::BuiltIn),
+            (r#""built-in""#, UsbBridge::BuiltIn),
+        ] {
+            let parsed: UsbBridge = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected, "{raw}");
+        }
+
+        // The choice is user-editable: a settings-page draft carries it.
+        let mut saved = AppSettings::default();
+        saved.monitors.mlm2pro.usb.usb_bridge = UsbBridge::BuiltIn;
+        let mut draft = saved.clone();
+        draft.monitors.mlm2pro.usb.usb_bridge = UsbBridge::TetherKit;
+        saved.monitors.mlm2pro.merge_draft(&draft.monitors.mlm2pro);
+        assert_eq!(
+            saved.monitors.mlm2pro.usb.usb_bridge,
+            UsbBridge::TetherKit
+        );
+        // ... while restore-defaults resets it (it is not device data).
+        let mut with_builtin = AppSettings::default();
+        with_builtin.monitors.mlm2pro.usb.usb_bridge = UsbBridge::BuiltIn;
+        let kept = with_builtin.monitors.mlm2pro.restored_defaults();
+        assert_eq!(kept.usb.usb_bridge, UsbBridge::TetherKit);
+    }
+
 
     #[test]
     fn wifi_mode_defaults_to_local_network_and_roundtrips() {
@@ -1085,35 +1174,35 @@ mod tests {
     }
 
     #[test]
-    fn encryption_helpers_roundtrip_and_flags_plaintext() {
-        let encrypted = encrypt_setting_value("top-secret").unwrap();
-        assert!(encrypted.starts_with(ENC_PREFIX));
-        assert_ne!(encrypted, "top-secret");
+    fn scramble_helpers_roundtrip_and_flags_plaintext() {
+        let scrambled = scramble_setting_value("top-value").unwrap();
+        assert!(scrambled.starts_with(CODED_PREFIX));
+        assert_ne!(scrambled, "top-value");
 
-        // Already encrypted values are passed through untouched.
-        assert_eq!(encrypt_setting_value(&encrypted).unwrap(), encrypted);
-        assert_eq!(encrypt_setting_value("").unwrap(), String::new());
+        // Already scrambled values are passed through untouched.
+        assert_eq!(scramble_setting_value(&scrambled).unwrap(), scrambled);
+        assert_eq!(scramble_setting_value("").unwrap(), String::new());
 
-        let (plain, needs_resave) = decrypt_setting_value(&encrypted);
-        assert_eq!(plain, "top-secret");
+        let (plain, needs_resave) = unscramble_setting_value(&scrambled);
+        assert_eq!(plain, "top-value");
         assert!(!needs_resave);
 
-        let (plain, needs_resave) = decrypt_setting_value("legacy-password");
-        assert_eq!(plain, "legacy-password");
+        let (plain, needs_resave) = unscramble_setting_value("legacy-value");
+        assert_eq!(plain, "legacy-value");
         assert!(needs_resave);
 
-        let (plain, needs_resave) = decrypt_setting_value("");
+        let (plain, needs_resave) = unscramble_setting_value("");
         assert_eq!(plain, "");
         assert!(!needs_resave);
     }
 
     #[test]
-    fn save_settings_encrypts_wifi_password_and_load_returns_plaintext() {
+    fn save_settings_scrambles_wifi_phrase_and_load_returns_plain() {
         let path = temp_settings_path("wifi");
 
         let mut settings = AppSettings::default();
         settings.monitors.mlm2pro.native_wifi.wifi_ssid = "SimNet".into();
-        settings.monitors.mlm2pro.native_wifi.wifi_password = "hunter2-s3cret".into();
+        settings.monitors.mlm2pro.native_wifi.wifi_phrase = "hunter2-s3cret".into();
 
         save_settings(&path, &settings).unwrap();
 
@@ -1123,13 +1212,13 @@ mod tests {
 
         // In-memory settings are never mutated by the save itself.
         assert_eq!(
-            settings.monitors.mlm2pro.native_wifi.wifi_password,
+            settings.monitors.mlm2pro.native_wifi.wifi_phrase,
             "hunter2-s3cret"
         );
 
         let loaded = load_settings(&path);
         assert_eq!(
-            loaded.monitors.mlm2pro.native_wifi.wifi_password,
+            loaded.monitors.mlm2pro.native_wifi.wifi_phrase,
             "hunter2-s3cret"
         );
         assert_eq!(loaded.monitors.mlm2pro.native_wifi.wifi_ssid, "SimNet");
@@ -1138,8 +1227,8 @@ mod tests {
     }
 
     #[test]
-    fn load_settings_auto_encrypts_plaintext_wifi_password_on_disk() {
-        let path = temp_settings_path("plaintext");
+    fn load_settings_auto_scrambles_plain_wifi_phrase_on_disk() {
+        let path = temp_settings_path("plain");
 
         let manual = r#"{
             "NativeWifi": {
@@ -1151,7 +1240,7 @@ mod tests {
 
         let first = load_settings(&path);
         assert_eq!(
-            first.monitors.mlm2pro.native_wifi.wifi_password,
+            first.monitors.mlm2pro.native_wifi.wifi_phrase,
             "clear-text-pass"
         );
 
@@ -1162,7 +1251,7 @@ mod tests {
 
         let second = load_settings(&path);
         assert_eq!(
-            second.monitors.mlm2pro.native_wifi.wifi_password,
+            second.monitors.mlm2pro.native_wifi.wifi_phrase,
             "clear-text-pass"
         );
         assert_eq!(second.monitors.mlm2pro.native_wifi.wifi_ssid, "SimNet");
@@ -1171,19 +1260,19 @@ mod tests {
     }
 
     #[test]
-    fn kms_cache_is_encrypted_on_disk_and_decrypted_on_load() {
-        let path = temp_settings_path("kms");
+    fn link_cache_is_scrambled_on_disk_and_unscrambled_on_load() {
+        let path = temp_settings_path("bootstrap");
 
         let mut settings = AppSettings::default();
-        settings.monitors.mlm2pro.native_wifi.kms_cache.insert(
+        settings.monitors.mlm2pro.native_wifi.link_cache.insert(
             "AA:BB:CC:DD:EE:FF".to_string(),
-            CachedKmsCredentials {
-                comm_key: "comm-key-material".to_string(),
-                dh_data: "dh-blob-material".to_string(),
-                session_key: "session-key-material".to_string(),
-                session_secret: "session-secret-material".to_string(),
+            LinkProfile {
+                comm_seed: "comm-key-material".to_string(),
+                exchange_blob: "dh-blob-material".to_string(),
+                session_seed_a: "seed-material-a".to_string(),
+                session_seed_b: "seed-material-b".to_string(),
                 coap_sent: true,
-                ..CachedKmsCredentials::default()
+                ..LinkProfile::default()
             },
         );
 
@@ -1197,30 +1286,30 @@ mod tests {
         assert!(on_disk.contains("\"SessionSecret\": \"enc:"));
         assert!(!on_disk.contains("comm-key-material"));
         assert!(!on_disk.contains("dh-blob-material"));
-        assert!(!on_disk.contains("session-key-material"));
-        assert!(!on_disk.contains("session-secret-material"));
+        assert!(!on_disk.contains("seed-material-a"));
+        assert!(!on_disk.contains("seed-material-b"));
 
         let loaded = load_settings(&path);
         let creds = loaded
             .monitors
             .mlm2pro
             .native_wifi
-            .kms_cache
+            .link_cache
             .get("AA:BB:CC:DD:EE:FF")
-            .expect("kms cache entry missing after load");
-        assert_eq!(creds.comm_key, "comm-key-material");
-        assert_eq!(creds.dh_data, "dh-blob-material");
-        assert_eq!(creds.session_key, "session-key-material");
-        assert_eq!(creds.session_secret, "session-secret-material");
+            .expect("link cache entry missing after load");
+        assert_eq!(creds.comm_seed, "comm-key-material");
+        assert_eq!(creds.exchange_blob, "dh-blob-material");
+        assert_eq!(creds.session_seed_a, "seed-material-a");
+        assert_eq!(creds.session_seed_b, "seed-material-b");
         assert!(creds.coap_sent);
-        assert_eq!(loaded.monitors.mlm2pro.native_wifi.kms_cache.len(), 1);
+        assert_eq!(loaded.monitors.mlm2pro.native_wifi.link_cache.len(), 1);
 
         cleanup(&path);
     }
 
     #[test]
-    fn load_settings_upgrades_plaintext_kms_cache_on_disk() {
-        let path = temp_settings_path("kms-plaintext");
+    fn load_settings_upgrades_plain_link_cache_on_disk() {
+        let path = temp_settings_path("bootstrap-plain");
 
         let manual = r#"{
             "NativeWifi": {
@@ -1230,7 +1319,7 @@ mod tests {
                         "CommKey": "plain-comm-key",
                         "DhData": "plain-dh",
                         "SessionKey": "plain-session-key",
-                        "SessionSecret": "plain-session-secret",
+                        "SessionSecret": "plain-session-value",
                         "CoapSent": true
                     }
                 }
@@ -1243,19 +1332,19 @@ mod tests {
             .monitors
             .mlm2pro
             .native_wifi
-            .kms_cache
+            .link_cache
             .get("11:22:33:44:55:66")
-            .expect("kms cache entry missing after load");
-        assert_eq!(creds.comm_key, "plain-comm-key");
-        assert_eq!(creds.dh_data, "plain-dh");
-        assert_eq!(creds.session_key, "plain-session-key");
-        assert_eq!(creds.session_secret, "plain-session-secret");
+            .expect("link cache entry missing after load");
+        assert_eq!(creds.comm_seed, "plain-comm-key");
+        assert_eq!(creds.exchange_blob, "plain-dh");
+        assert_eq!(creds.session_seed_a, "plain-session-key");
+        assert_eq!(creds.session_seed_b, "plain-session-value");
         assert!(creds.coap_sent);
 
         let on_disk = fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("\"CommKey\": \"enc:"));
         assert!(!on_disk.contains("plain-comm-key"));
-        assert!(!on_disk.contains("plain-session-secret"));
+        assert!(!on_disk.contains("plain-session-value"));
         assert_in_new_layout(&path, "KmsCache");
 
         let reloaded = load_settings(&path);
@@ -1263,28 +1352,28 @@ mod tests {
             .monitors
             .mlm2pro
             .native_wifi
-            .kms_cache
+            .link_cache
             .get("11:22:33:44:55:66")
-            .expect("kms cache entry missing after reload");
-        assert_eq!(creds.comm_key, "plain-comm-key");
-        assert_eq!(creds.session_secret, "plain-session-secret");
+            .expect("link cache entry missing after reload");
+        assert_eq!(creds.comm_seed, "plain-comm-key");
+        assert_eq!(creds.session_seed_b, "plain-session-value");
 
         cleanup(&path);
     }
 
     #[test]
-    fn kms_credentials_is_complete_requires_all_four_fields() {
-        let mut creds = CachedKmsCredentials {
-            comm_key: "comm".to_string(),
-            dh_data: String::new(),
-            session_key: "session-key".to_string(),
-            session_secret: "session-secret".to_string(),
+    fn link_profile_is_complete_requires_all_four_fields() {
+        let mut creds = LinkProfile {
+            comm_seed: "comm".to_string(),
+            exchange_blob: String::new(),
+            session_seed_a: "seed-a".to_string(),
+            session_seed_b: "seed-b".to_string(),
             coap_sent: false,
-            ..CachedKmsCredentials::default()
+            ..LinkProfile::default()
         };
         assert!(!creds.is_complete());
 
-        creds.dh_data = "dh".to_string();
+        creds.exchange_blob = "dh".to_string();
         assert!(creds.is_complete());
     }
 
@@ -1366,26 +1455,26 @@ mod tests {
     #[test]
     fn last_known_ip_defaults_and_roundtrips() {
         // Absent field -> empty string (container-level serde default).
-        let creds: CachedKmsCredentials = serde_json::from_str(
+        let creds: LinkProfile = serde_json::from_str(
             r#"{"CommKey":"a","DhData":"b","SessionKey":"c","SessionSecret":"d","CoapSent":false}"#,
         )
         .unwrap();
         assert_eq!(creds.last_known_ip, "");
 
         // Explicit null (legacy/hand-edited files) -> empty string.
-        let creds: CachedKmsCredentials = serde_json::from_str(r#"{"LastKnownIp":null}"#).unwrap();
+        let creds: LinkProfile = serde_json::from_str(r#"{"LastKnownIp":null}"#).unwrap();
         assert_eq!(creds.last_known_ip, "");
         assert!(creds.last_known_ip.is_empty());
 
         // Full round-trip through disk.
         let path = temp_settings_path("last-known-ip");
         let mut settings = AppSettings::default();
-        settings.monitors.mlm2pro.native_wifi.kms_cache.insert(
+        settings.monitors.mlm2pro.native_wifi.link_cache.insert(
             "M2P00000001".to_string(),
-            CachedKmsCredentials {
-                comm_key: "comm".to_string(),
+            LinkProfile {
+                comm_seed: "comm".to_string(),
                 last_known_ip: "192.168.1.50".to_string(),
-                ..CachedKmsCredentials::default()
+                ..LinkProfile::default()
             },
         );
         save_settings(&path, &settings).unwrap();
@@ -1399,27 +1488,27 @@ mod tests {
                 .monitors
                 .mlm2pro
                 .native_wifi
-                .kms_cache
+                .link_cache
                 .get("M2P00000001")
                 .map(|c| c.last_known_ip.as_str()),
             Some("192.168.1.50")
         );
 
         // A fresh entry created without the field still deserializes to "".
-        let creds: CachedKmsCredentials = serde_json::from_str(r#"{"CommKey":"x"}"#).unwrap();
+        let creds: LinkProfile = serde_json::from_str(r#"{"CommKey":"x"}"#).unwrap();
         assert_eq!(creds.last_known_ip, "");
 
         cleanup(&path);
     }
 
     #[test]
-    fn web_api_token_is_encrypted_on_disk_and_auto_upgraded() {
-        let path = temp_settings_path("web-api-token");
+    fn web_api_code_is_scrambled_on_disk_and_auto_upgraded() {
+        let path = temp_settings_path("web-api-code");
         let legacy = r#"{"WebApiSettings":{"WebApiToken":"987654321"}}"#;
         fs::write(&path, legacy).unwrap();
 
         let loaded = load_settings(&path);
-        assert_eq!(loaded.monitors.mlm2pro.web_api.web_api_token, "987654321");
+        assert_eq!(loaded.monitors.mlm2pro.web_api.web_api_code, "987654321");
 
         let on_disk = fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("\"WebApiToken\": \"enc:"));
@@ -1427,14 +1516,14 @@ mod tests {
         assert_in_new_layout(&path, "WebApiToken");
 
         let reloaded = load_settings(&path);
-        assert_eq!(reloaded.monitors.mlm2pro.web_api.web_api_token, "987654321");
+        assert_eq!(reloaded.monitors.mlm2pro.web_api.web_api_code, "987654321");
         cleanup(&path);
     }
 
     /// A version 0 file of the first Rust versions, with every value changed
     /// from its default.
     fn flat_settings_json() -> Value {
-        let enc = |plain: &str| encrypt_setting_value(plain).unwrap();
+        let enc = |plain: &str| scramble_setting_value(plain).unwrap();
         serde_json::json!({
             "ApplicationSettings": {
                 "DarkTheme": false,
@@ -1459,7 +1548,7 @@ mod tests {
             },
             "WebApiSettings": {
                 "WebApiUrl": "https://example.invalid/",
-                "WebApiToken": enc("token-1"),
+                "WebApiToken": enc("code-1"),
                 "WebApiUserId": 42,
                 "WebApiExpireDate": 1_900_000_000_i64,
                 "WebApiDeviceId": 7
@@ -1485,7 +1574,7 @@ mod tests {
                         "CommKey": enc("comm"),
                         "DhData": enc("dh"),
                         "SessionKey": enc("session"),
-                        "SessionSecret": enc("secret"),
+                        "SessionSecret": enc("s2"),
                         "CoapSent": true,
                         "LastKnownIp": "192.0.2.10"
                     },
@@ -1493,7 +1582,7 @@ mod tests {
                         "CommKey": enc("comm-2"),
                         "DhData": enc("dh-2"),
                         "SessionKey": enc("session-2"),
-                        "SessionSecret": enc("secret-2"),
+                        "SessionSecret": enc("value-2"),
                         "CoapSent": false,
                         "LastKnownIp": "192.0.2.11"
                     }
@@ -1559,6 +1648,7 @@ mod tests {
             "/ApplicationSettings/CheckPreviewUpdates",
             "/Monitors/ActiveMonitor",
             "/Monitors/SquareGolf",
+            "/Monitors/Mlm2xPro",
             "/Putting/NativePutting/camera_width",
             "/Putting/NativePutting/camera_height",
             "/Putting/NativePutting/camera_fps",
@@ -1573,6 +1663,8 @@ mod tests {
             // Off does not survive the upgrade, and on is the default.
             "/Video/AlignmentGateEnabled",
             "/Monitors/Mlm2Pro/WifiMode",
+            // Added after version 0: the USB bridge choice defaults to TetherKit.
+            "/Monitors/Mlm2Pro/UsbBridge",
             "/OpenConnect/SplitPackets",
         ];
         fn unchanged(path: String, a: &Value, default: &Value, out: &mut Vec<String>) {
@@ -1652,7 +1744,7 @@ mod tests {
                 gs_pro_exe: r"D:\GSPro.exe".into(),
                 enable_api_relay: true,
                 api_relay_port: 1951,
-                pretend_square_golf: true,
+                pretend_sgo: true,
                 split_packets: true,
             }
         );
@@ -1739,28 +1831,28 @@ mod tests {
                 native_wifi: NativeWifiSettings {
                     wifi_mode: WifiMode::LocalNetwork,
                     wifi_ssid: "SimNet".into(),
-                    wifi_password: "wifi-pass".into(),
+                    wifi_phrase: "wifi-pass".into(),
                     algo_mode: 2,
                     auto_provision_wifi: true,
-                    kms_cache: BTreeMap::from([
+                    link_cache: BTreeMap::from([
                         (
                             "SERIAL-1".to_string(),
-                            CachedKmsCredentials {
-                                comm_key: "comm".into(),
-                                dh_data: "dh".into(),
-                                session_key: "session".into(),
-                                session_secret: "secret".into(),
+                            LinkProfile {
+                                comm_seed: "comm".into(),
+                                exchange_blob: "dh".into(),
+                                session_seed_a: "session".into(),
+                                session_seed_b: "s2".into(),
                                 coap_sent: true,
                                 last_known_ip: "192.0.2.10".into(),
                             },
                         ),
                         (
                             "SERIAL-2".to_string(),
-                            CachedKmsCredentials {
-                                comm_key: "comm-2".into(),
-                                dh_data: "dh-2".into(),
-                                session_key: "session-2".into(),
-                                session_secret: "secret-2".into(),
+                            LinkProfile {
+                                comm_seed: "comm-2".into(),
+                                exchange_blob: "dh-2".into(),
+                                session_seed_a: "session-2".into(),
+                                session_seed_b: "value-2".into(),
                                 coap_sent: false,
                                 last_known_ip: "192.0.2.11".into(),
                             },
@@ -1769,16 +1861,17 @@ mod tests {
                 },
                 web_api: WebApiSettings {
                     web_api_url: "https://example.invalid/".into(),
-                    web_api_token: "token-1".into(),
+                    web_api_code: "code-1".into(),
                     web_api_user_id: 42,
                     web_api_expire_date: 1_900_000_000,
                     web_api_device_id: 7,
                 },
+                usb: UsbSettings::default(),
             }
         );
 
-        // It was rewritten at once: every value in its new place, ciphertexts
-        // unchanged, and nothing else.
+        // It was rewritten at once: every value in its new place, coded
+        // values unchanged, and nothing else.
         let mut saved = read_json(&path);
         assert_eq!(saved["SettingsVersion"], CURRENT_VERSION);
         // Added after version 0, so the old file has nothing to compare with.
@@ -1839,7 +1932,7 @@ mod tests {
         let mut json = flat_settings_json();
         json["NativeWifi"]["WifiPassword"] = "typed-by-hand".into();
         json["Monitors"] = serde_json::json!({ "Mlm2Pro": {
-            "WifiPassword": encrypt_setting_value("new-pass").unwrap(),
+            "WifiPassword": scramble_setting_value("new-pass").unwrap(),
             "AutoWake": false,
             "AlgoMode": null
         } });
@@ -1848,13 +1941,13 @@ mod tests {
         let (loaded, warning) = load_settings_with_warning(&path);
         assert_eq!(warning, None);
         let mlm2pro = &loaded.monitors.mlm2pro;
-        assert_eq!(mlm2pro.native_wifi.wifi_password, "new-pass");
+        assert_eq!(mlm2pro.native_wifi.wifi_phrase, "new-pass");
         assert_eq!(mlm2pro.native_wifi.algo_mode, 2);
         assert_eq!(mlm2pro.known_bluetooth_ids.len(), 2);
 
         for file in siblings(&path, "Settings.json") {
             let on_disk = fs::read_to_string(&file).unwrap();
-            assert!(!on_disk.contains("typed-by-hand"), "plaintext in {file:?}");
+            assert!(!on_disk.contains("typed-by-hand"), "plain in {file:?}");
         }
         assert_eq!(load_settings_with_warning(&path), (loaded, None));
         cleanup(&path);
@@ -1892,16 +1985,16 @@ mod tests {
         assert_eq!(read(nulls), AppSettings::default());
     }
 
-    /// Every serial's secrets are upgraded, not just the first one's.
+    /// Every serial's values are upgraded, not just the first one's.
     #[test]
-    fn plaintext_secrets_of_every_kms_serial_are_encrypted() {
-        let path = temp_settings_path("kms-serials");
+    fn plain_values_of_every_link_profile_serial_are_scrambled() {
+        let path = temp_settings_path("bootstrap-serials");
         let creds = |n: u32| {
             serde_json::json!({
                 "CommKey": format!("plain-comm-{n}"),
                 "DhData": format!("plain-dh-{n}"),
                 "SessionKey": format!("plain-session-{n}"),
-                "SessionSecret": format!("plain-secret-{n}"),
+                "SessionSecret": format!("plain-value-{n}"),
                 "CoapSent": n == 2,
                 "LastKnownIp": format!("192.0.2.{n}")
             })
@@ -1913,14 +2006,14 @@ mod tests {
 
         let (loaded, warning) = load_settings_with_warning(&path);
         assert_eq!(warning, None);
-        let cache = &loaded.monitors.mlm2pro.native_wifi.kms_cache;
+        let cache = &loaded.monitors.mlm2pro.native_wifi.link_cache;
         assert_eq!(cache.len(), 3);
         for n in 1..=3 {
             let creds = &cache[&format!("SERIAL-{n}")];
-            assert_eq!(creds.comm_key, format!("plain-comm-{n}"));
-            assert_eq!(creds.dh_data, format!("plain-dh-{n}"));
-            assert_eq!(creds.session_key, format!("plain-session-{n}"));
-            assert_eq!(creds.session_secret, format!("plain-secret-{n}"));
+            assert_eq!(creds.comm_seed, format!("plain-comm-{n}"));
+            assert_eq!(creds.exchange_blob, format!("plain-dh-{n}"));
+            assert_eq!(creds.session_seed_a, format!("plain-session-{n}"));
+            assert_eq!(creds.session_seed_b, format!("plain-value-{n}"));
             assert_eq!(creds.coap_sent, n == 2);
             assert_eq!(creds.last_known_ip, format!("192.0.2.{n}"));
         }
@@ -1947,8 +2040,9 @@ mod tests {
         }
         assert!(pointers.len() > 50);
         for pointer in pointers {
-            // Fits no setting but the one that is a number with a fraction.
-            let unusable = if pointer.ends_with("TargetAngle") {
+            // Fits no setting but those that are numbers with a fraction.
+            let fraction = ["TargetAngle", "Barometer", "Temperature"];
+            let unusable = if fraction.iter().any(|key| pointer.ends_with(key)) {
                 "x".into()
             } else {
                 (-1e300).into()
@@ -1973,7 +2067,7 @@ mod tests {
     }
 
     #[test]
-    fn a_value_out_of_range_does_not_cost_the_credentials() {
+    fn a_value_out_of_range_does_not_cost_the_link_data() {
         let path = temp_settings_path("range");
         let mut json = flat_settings_json();
         json["OpenConnect"]["GsProPort"] = 70_000.into();
@@ -1988,7 +2082,7 @@ mod tests {
         assert_eq!(loaded.open_connect.gs_pro_port, 921);
         assert_eq!(loaded.open_connect.gs_pro_ip, "192.0.2.50");
         assert_eq!(loaded.launch_monitor.reconnect_interval, 10);
-        assert_eq!(loaded.monitors.mlm2pro.web_api.web_api_token, "token-1");
+        assert_eq!(loaded.monitors.mlm2pro.web_api.web_api_code, "code-1");
         assert!(siblings(&path, ".corrupt-").is_empty());
         assert_eq!(
             load_settings_with_warning(&path),
@@ -1999,15 +2093,15 @@ mod tests {
     }
 
     #[test]
-    fn restoring_defaults_keeps_credentials_and_known_devices() {
+    fn restoring_defaults_keeps_link_data_and_known_devices() {
         let before = read(&flat_settings_json().to_string());
         let after = before.restored_defaults();
         let (old, new) = (&before.monitors.mlm2pro, &after.monitors.mlm2pro);
         assert_eq!(new.web_api, old.web_api);
-        assert_eq!(new.native_wifi.kms_cache, old.native_wifi.kms_cache);
+        assert_eq!(new.native_wifi.link_cache, old.native_wifi.link_cache);
         assert_eq!(new.known_bluetooth_ids, old.known_bluetooth_ids);
         assert_eq!(new.connection_mode, ConnectionMode::ThirdPartyBle);
-        assert_eq!(new.native_wifi.wifi_password, "");
+        assert_eq!(new.native_wifi.wifi_phrase, "");
         assert_eq!(after.open_connect, OpenConnectSettings::default());
     }
 
@@ -2018,11 +2112,11 @@ mod tests {
         let path = dir.join("export.json");
         let mut settings = AppSettings::default();
         settings.open_connect.gs_pro_port = 1234;
-        settings.monitors.mlm2pro.native_wifi.wifi_password = "secret".into();
-        settings.monitors.square_golf.ball_window.scale = 1.5;
+        settings.monitors.mlm2pro.native_wifi.wifi_phrase = "dummy".into();
+        settings.monitors.sgo.ball_window.scale = 1.5;
         save_settings(&path, &settings).unwrap();
         let exported = fs::read_to_string(&path).unwrap();
-        assert!(!exported.contains("secret"));
+        assert!(!exported.contains("dummy"));
         assert_eq!(read_exported_settings(&path).unwrap(), (settings, None));
 
         for other in ["", "[]", "{}", r#"{"name": "x"}"#, r#"{"OpenConnect": 5}"#] {
@@ -2090,7 +2184,7 @@ mod tests {
     #[cfg(unix)]
     fn save_settings_fails_loudly_on_unwritable_dir() {
         // Fault injection: a read-only data dir must surface an error instead
-        // of silently dropping the save (encrypt-failure semantics are fatal).
+        // of silently dropping the save (scramble-failure semantics are fatal).
         use std::os::unix::fs::PermissionsExt;
         let path = temp_settings_path("unwritable");
         let ro_dir = path.parent().unwrap().join("ro");

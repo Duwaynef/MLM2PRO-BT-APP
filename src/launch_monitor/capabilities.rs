@@ -4,6 +4,8 @@
 pub enum TransportKind {
     Ble,
     Wifi,
+    /// A USB network link (e.g. the MLM2PRO's RNDIS gadget).
+    Usb,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

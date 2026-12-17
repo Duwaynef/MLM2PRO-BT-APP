@@ -84,6 +84,7 @@ Low/critical battery, heat warning, sleep, and disconnect events surface as UI w
 ### 3.5 Chunked File Transfer (`ZMQFileTransfer`)
 - Transfer port **`64646`**, CurveZMQ key port **`64660`**, download chunk **`65536`** B, upload chunk **`1048576`** B.
 - **One client at a time:** a second connection to `64646` restarts the running transfer at chunk 0 and gets no reply itself (FW 4.1.19, 2026-12-16). Download one file after the other, as `ZMQFileTransferHost::launchDownload` does.
+- **End every transfer with `stop_transfer:true`, also after the last chunk.** Without it, a client connecting right afterwards got no answer at all in 4 of 4 cases (FW 4.1.19, 2026-12-16); after a stop and 1 s every retry worked. That the stop alone is enough is still to be confirmed on hardware.
 - Messages: `InitFileTransfer`, `RequestChunk`, `ChunkInfo`, `DownloadFileCommandData` (`chunk_count`, `chunk_index`, `chunkSize`, `chunk_size`, `ident`).
 - Each chunk is CRC32-checked; a CRC mismatch, chunk-index mismatch, undecodable request, or missing blob terminates the transfer. Each reply is `ChunkInfo` (frame 0) + blob (frame 1).
 - File-ready events: `9012` swing video, `9002` RIFF, `9030` shot log, carrying filenames.
@@ -101,7 +102,7 @@ command and **no** `SetSessionInfo`/`StartSession` flag for video (`10008` carri
 - Both share the **same `RIFF_<timestamp>` stem**, which ties them to the same shot.
 - Per-shot wire order (live capture): `9043` -> ~3 s `9044` -> ~2 s `9046` -> ~1 s `9012` ->
   ~1 s `9002`. Exactly **one** `9012` and **one** `9002` per shot.
-- The RIFF zip holds the GS `%02d.png` impact frames plus `algoResult.json` and `clubData.json`.
+- The RIFF zip holds the GS impact frames as `RIFF_<ts>/gscamOuts/frame_<N>_exp_<E>_gain_<G>.png` (640x480 gray, unordered) plus `algoResult.json` and other data; the official app renames them to `%02d.png` by `<N>`.
   **Impact Vision is generated client-side** — the official app downloads the zip over the same
   `ZMQFileTransfer` `:64646` channel and runs, on the phone:
   `ffmpeg -y -framerate 3 -i <extracted>/%02d.png -c:v libx264 -pix_fmt yuv420p -vf transpose=3 <stem>_impact.mp4`

@@ -133,6 +133,17 @@ xattr -d com.apple.quarantine /usr/local/bin/ffmpeg
 
 **Last step:** **Quit and reopen MLM2PRO-BT-APP** after installing FFmpeg.
 
+## Optional: Connect the MLM2PRO by USB Cable
+
+Over USB the MLM2PRO acts as a network adapter, and macOS has no driver for this kind. A small **bridge** program fills the gap. Choose **USB Cable** as the connection mode under **Settings**, and a window offers two:
+
+- **TetherKit:** a free app from another developer that you install yourself. The window shows the steps.
+- **Built-in helper (experimental):** comes with the app, nothing to install. Click **Start Bridge** and enter your Mac password in the Terminal window that opens. Keep that window open while you play.
+
+Then click **Connect** in the app. To change your choice later, click **USB Bridge Setup...** in the USB settings.
+
+> **Why the password?** macOS lets only an administrator add a network connection, so both options need it. You type it into macOS's own prompt, where nothing shows while you type. The app never sees it.
+
 ## Step 7: You Are Ready
 
 - Set up your launch monitor: [Connecting Your Launch Monitor](launch-monitor.md)

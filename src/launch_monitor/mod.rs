@@ -8,16 +8,17 @@
 mod capabilities;
 mod device_state;
 mod events;
-pub mod mlm2pro;
+pub mod mlm;
+pub use mlm::{mlm2pro, mlm2xpro};
 #[cfg(test)]
 pub(crate) mod mock_monitor;
 mod registry;
-pub mod square_golf;
+pub mod sgo;
 mod ui_panel;
 
 pub use capabilities::{MonitorCapabilities, TransportKind};
 pub use device_state::MonitorStateSlot;
-pub use events::{ArmIntent, MonitorCommand, MonitorEvent, MonitorExtension, WifiCredentials};
+pub use events::{ArmIntent, MonitorCommand, MonitorEvent, MonitorExtension, WifiJoinInput};
 pub use registry::{LaunchMonitorKind, MonitorDescriptor, MonitorRegistry};
 pub use ui_panel::{
     ConnectionSlot, MonitorAction, MonitorSettingsSection, MonitorUiContext, MonitorUiPanel,
@@ -144,7 +145,7 @@ pub trait LaunchMonitor: Send + Sync + 'static {
         Err(MonitorError::Unsupported("Wi-Fi network scans"))
     }
 
-    fn provision_wifi(&self, _credentials: WifiCredentials) -> Result<MonitorFuture, MonitorError> {
+    fn provision_wifi(&self, _join: WifiJoinInput) -> Result<MonitorFuture, MonitorError> {
         Err(MonitorError::Unsupported("Wi-Fi provisioning"))
     }
 
@@ -203,7 +204,7 @@ impl dyn LaunchMonitor {
                 done()
             }
             MonitorCommand::ScanWifiNetworks => self.scan_wifi_networks()?,
-            MonitorCommand::ProvisionWifi(credentials) => self.provision_wifi(credentials)?,
+            MonitorCommand::ProvisionWifi(join) => self.provision_wifi(join)?,
             MonitorCommand::Extension(command) => self.extension_command(command)?,
         })
     }

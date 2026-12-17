@@ -1,11 +1,11 @@
-//! Shot measurement decoding, unit conversions, Rapsodo club/handedness
+//! Shot measurement decoding, unit conversions, MLM club/handedness
 //! mappings, and RFC 4180 CSV export.
 
 use crate::open_connect::ClubData;
 use anyhow::{anyhow, Result};
 use std::fmt::Write as _;
 
-/// Conversion factor from meters per second to miles per hour used by Rapsodo
+/// Conversion factor from meters per second to miles per hour used by the MLM
 /// MLM2PRO BLE and Wi-Fi telemetry.
 pub const MS_TO_MPH: f64 = 2.2375;
 
@@ -80,9 +80,9 @@ pub fn calculate_smash_factor(ball_speed: f64, club_head_speed: f64) -> f64 {
     }
 }
 
-/// Map a GSPro club code to the Rapsodo wire club code (trimmed uppercase;
+/// Map a GSPro club code to the MLM wire club code (trimmed uppercase;
 /// driver shorthand `"DR"` and empty strings default to `"D"`).
-pub fn map_gspro_club_to_rapsodo(club: &str) -> String {
+pub fn map_gspro_club_to_mlm(club: &str) -> String {
     let trimmed = club.trim().to_uppercase();
     if trimmed.is_empty() || trimmed == "DR" {
         "D".to_string()
@@ -92,7 +92,7 @@ pub fn map_gspro_club_to_rapsodo(club: &str) -> String {
 }
 
 /// Map a GSPro handedness string (`"LEFT"` / `"LH"` -> `0`, otherwise `1`).
-pub fn map_gspro_handed_to_rapsodo(handed: &str) -> i32 {
+pub fn map_gspro_handed_to_mlm(handed: &str) -> i32 {
     match handed.trim().to_uppercase().as_str() {
         "LEFT" | "LH" => 0,
         _ => 1,
@@ -268,24 +268,24 @@ mod tests {
 
     #[test]
     fn club_and_handedness_maps_cover_protocol_codes() {
-        // GAP-11: empty/driver clubs normalize to Rapsodo "D".
-        assert_eq!(map_gspro_club_to_rapsodo("DR"), "D");
-        assert_eq!(map_gspro_club_to_rapsodo("dr"), "D");
-        assert_eq!(map_gspro_club_to_rapsodo(" Dr "), "D");
-        assert_eq!(map_gspro_club_to_rapsodo(""), "D");
-        assert_eq!(map_gspro_club_to_rapsodo("   "), "D");
+        // GAP-11: empty/driver clubs normalize to MLM "D".
+        assert_eq!(map_gspro_club_to_mlm("DR"), "D");
+        assert_eq!(map_gspro_club_to_mlm("dr"), "D");
+        assert_eq!(map_gspro_club_to_mlm(" Dr "), "D");
+        assert_eq!(map_gspro_club_to_mlm(""), "D");
+        assert_eq!(map_gspro_club_to_mlm("   "), "D");
         // Other clubs upper-case + trim, otherwise verbatim.
-        assert_eq!(map_gspro_club_to_rapsodo(" 7i "), "7I");
-        assert_eq!(map_gspro_club_to_rapsodo("PW"), "PW");
-        assert_eq!(map_gspro_club_to_rapsodo("P"), "P");
-        assert_eq!(map_gspro_club_to_rapsodo("_7I"), "_7I");
+        assert_eq!(map_gspro_club_to_mlm(" 7i "), "7I");
+        assert_eq!(map_gspro_club_to_mlm("PW"), "PW");
+        assert_eq!(map_gspro_club_to_mlm("P"), "P");
+        assert_eq!(map_gspro_club_to_mlm("_7I"), "_7I");
 
-        assert_eq!(map_gspro_handed_to_rapsodo("LEFT"), 0);
-        assert_eq!(map_gspro_handed_to_rapsodo("LH"), 0);
-        assert_eq!(map_gspro_handed_to_rapsodo(" left "), 0);
-        assert_eq!(map_gspro_handed_to_rapsodo("RH"), 1);
-        assert_eq!(map_gspro_handed_to_rapsodo("RIGHT"), 1);
-        assert_eq!(map_gspro_handed_to_rapsodo(""), 1);
+        assert_eq!(map_gspro_handed_to_mlm("LEFT"), 0);
+        assert_eq!(map_gspro_handed_to_mlm("LH"), 0);
+        assert_eq!(map_gspro_handed_to_mlm(" left "), 0);
+        assert_eq!(map_gspro_handed_to_mlm("RH"), 1);
+        assert_eq!(map_gspro_handed_to_mlm("RIGHT"), 1);
+        assert_eq!(map_gspro_handed_to_mlm(""), 1);
     }
 
     #[test]

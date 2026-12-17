@@ -75,12 +75,13 @@ impl PumpStatus {
     pub fn label(&self) -> String {
         match self {
             PumpStatus::FfmpegMissing => {
-                "ffmpeg not found — install ffmpeg to view video".to_string()
+                "Video needs FFmpeg, which is not installed".to_string()
             }
-            PumpStatus::Starting => "Starting decoder…".to_string(),
+            PumpStatus::Starting => "Starting video…".to_string(),
             PumpStatus::Running => "Live".to_string(),
-            PumpStatus::Failed(e) => format!("Decoder error: {e}"),
-            PumpStatus::Stalled => "No frames (stream stalled)".to_string(),
+            // The reason is technical and goes to the log, see `log_problem`.
+            PumpStatus::Failed(_) => "The video could not be shown".to_string(),
+            PumpStatus::Stalled => "No picture right now".to_string(),
             PumpStatus::Finished => "End of clip".to_string(),
             PumpStatus::Stopped => "Stopped".to_string(),
         }
@@ -218,8 +219,9 @@ struct PumpInner {
     queue: FrameQueue,
     status: PumpStatus,
     last_frame: Instant,
-    /// When the current child was spawned (bounds silent starts).
-    spawned_at: Instant,
+    /// When the current child was running (bounds silent starts). `None` while
+    /// the system is still starting it.
+    spawned_at: Option<Instant>,
     produced: u64,
     /// Monotonic generation tag for the active run; prevents a stopping reader
     /// thread from mutating state belonging to a restarted run.
@@ -267,7 +269,7 @@ impl Default for FramePump {
                 queue: FrameQueue::new(FRAME_QUEUE_CAP),
                 status: PumpStatus::Stopped,
                 last_frame: now,
-                spawned_at: now,
+                spawned_at: None,
                 produced: 0,
                 run_id: 0,
                 is_live: true,
@@ -388,14 +390,14 @@ impl FramePump {
     ) -> Result<(), String> {
         if width == 0 || height == 0 {
             let msg = "invalid frame dimensions (width and height must be non-zero)".to_string();
-            let mut guard = lock(&self.inner);
-            guard.status = PumpStatus::Failed(msg.clone());
+            log_problem(&msg);
+            lock(&self.inner).status = PumpStatus::Failed(msg.clone());
             return Err(msg);
         }
         let Some(frame_len) = Frame::checked_byte_len(width, height) else {
             let msg = "invalid frame dimensions (byte length overflow)".to_string();
-            let mut guard = lock(&self.inner);
-            guard.status = PumpStatus::Failed(msg.clone());
+            log_problem(&msg);
+            lock(&self.inner).status = PumpStatus::Failed(msg.clone());
             return Err(msg);
         };
 
@@ -409,6 +411,31 @@ impl FramePump {
             );
         };
 
+        let mut cmd = StdCommand::new(&exe);
+        cmd.args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        self.run(move || cmd.spawn(), frame_len, (width, height), is_live)
+    }
+
+    /// Read frames from the child that `launch` starts. It is called on the
+    /// reader thread: Windows scans a new program when it is first started, which
+    /// held up the UI for 12 s after an update.
+    fn run(
+        &mut self,
+        launch: impl FnOnce() -> std::io::Result<Child> + Send + 'static,
+        frame_len: usize,
+        (width, height): (u32, u32),
+        is_live: bool,
+    ) -> Result<(), String> {
         self.stop_inner();
 
         // A fresh stop flag + child slot per run so an aborted predecessor
@@ -430,9 +457,8 @@ impl FramePump {
             guard.queue.clear();
             guard.status = PumpStatus::Starting;
             guard.produced = 0;
-            let now = Instant::now();
-            guard.last_frame = now;
-            guard.spawned_at = now;
+            guard.last_frame = Instant::now();
+            guard.spawned_at = None;
             guard.paused = false;
             id
         };
@@ -450,49 +476,41 @@ impl FramePump {
             });
         }
 
-        let mut cmd = StdCommand::new(&exe);
-        cmd.args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            if is_live {
-                unregister_pump_run(&child_slot);
-            }
-            let msg = format!("failed to spawn ffmpeg: {e}");
-            set_status_for_run(&self.inner, my_run_id, PumpStatus::Failed(msg.clone()));
-            msg
-        })?;
-
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            if is_live {
-                unregister_pump_run(&child_slot);
-            }
-            let msg = "ffmpeg produced no stdout pipe".to_string();
-            set_status_for_run(&self.inner, my_run_id, PumpStatus::Failed(msg.clone()));
-            return Err(msg);
-        };
-        let stderr = child.stderr.take();
-
-        // Park the child in the run's slot: `stop_inner` kills it through
-        // here when a reader is blocked on a stalled pipe.
-        *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-
-        // Clone before the move so the thread-spawn failure path below can
-        // still reap the child and retire the registry entry.
         let slot_for_err = child_slot.clone();
         let handle = std::thread::Builder::new()
             .name("mlm2pro-frame-pump".to_string())
             .spawn(move || {
+                let launched = launch().and_then(|mut child| match child.stdout.take() {
+                    Some(stdout) => Ok((child, stdout)),
+                    None => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        Err(std::io::Error::other("no stdout pipe"))
+                    }
+                });
+                let (mut child, stdout) = match launched {
+                    Ok(launched) => launched,
+                    Err(e) => {
+                        if is_live {
+                            unregister_pump_run(&child_slot);
+                        }
+                        let status = PumpStatus::Failed(format!("failed to spawn ffmpeg: {e}"));
+                        set_status_for_run(&inner, my_run_id, status);
+                        return;
+                    }
+                };
+                let stderr = child.stderr.take();
+                // Park the child in the run's slot: `stop_inner` kills it through
+                // here when the reader is blocked on a stalled pipe. If it was
+                // called before, the loop below ends at once and kills the child.
+                *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                {
+                    let mut guard = lock(&inner);
+                    if guard.run_id == my_run_id {
+                        guard.spawned_at = Some(Instant::now());
+                    }
+                }
+
                 // Drain stderr concurrently for the entire lifetime of the
                 // child so noisy RTSP/HEVC logs can never fill the pipe buffer
                 // and deadlock `ffmpeg`.
@@ -659,6 +677,8 @@ impl FramePump {
 
                 // Only update shared pump status if this run is still active.
                 if !stop.load(Ordering::SeqCst) {
+                    let ffmpeg_errors = err_tail.trim().to_string();
+                    let mut problem = (!ffmpeg_errors.is_empty()).then_some(ffmpeg_errors);
                     let mut guard = lock(&inner);
                     if guard.run_id == my_run_id && !guard.stop {
                         if seq > 0 && eof {
@@ -667,29 +687,26 @@ impl FramePump {
                         } else if matches!(guard.status, PumpStatus::Starting) {
                             // The child died before producing a single frame.
                             let msg = if err_tail.is_empty() {
-                                "ffmpeg exited without producing frames".to_string()
+                                let msg = "ffmpeg exited without producing frames".to_string();
+                                problem = Some(msg.clone());
+                                msg
                             } else {
                                 err_tail
                             };
                             guard.status = PumpStatus::Failed(msg);
                         }
                     }
+                    drop(guard);
+                    if let Some(problem) = problem {
+                        log_problem(&problem);
+                    }
                 }
             })
             .map_err(|e| {
-                // The reader thread never ran: reap the child and retire the
-                // registry entry directly.
-                {
-                    let mut slot = slot_for_err.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(mut c) = slot.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
-                }
+                // The reader thread never ran, so there is no child either.
                 if is_live {
                     unregister_pump_run(&slot_for_err);
                 }
-                self.stop_inner();
                 let msg = format!("failed to start the frame pump thread: {e}");
                 set_status_for_run(&self.inner, my_run_id, PumpStatus::Failed(msg.clone()));
                 msg
@@ -736,14 +753,16 @@ impl FramePump {
 
     /// Bound a silent start: a child that connected (or tried) but delivered
     /// no frame within [`START_TIMEOUT`] is killed and reported as failed, so
-    /// the UI never hangs in "Starting decoder…" forever. Callers run this
+    /// the UI never hangs in "Starting video…" forever. Callers run this
     /// once per UI frame; a non-`Starting` pump is untouched.
     pub fn fail_if_silent_start(&mut self, now: Instant) {
         let silent = {
             let guard = lock(&self.inner);
             matches!(guard.status, PumpStatus::Starting)
                 && guard.produced == 0
-                && now.saturating_duration_since(guard.spawned_at) > START_TIMEOUT
+                && guard
+                    .spawned_at
+                    .is_some_and(|at| now.saturating_duration_since(at) > START_TIMEOUT)
         };
         if !silent {
             return;
@@ -751,10 +770,13 @@ impl FramePump {
         // Kill the silent child so it cannot wake up later into a stale pipe.
         self.stop_inner();
         let mut guard = lock(&self.inner);
-        guard.status = PumpStatus::Failed(format!(
+        let msg = format!(
             "no frames within {}s — stream silent",
             START_TIMEOUT.as_secs()
-        ));
+        );
+        guard.status = PumpStatus::Failed(msg.clone());
+        drop(guard);
+        log_problem(&msg);
     }
 
     /// Current status, downgraded to [`PumpStatus::Stalled`] when an unpaused
@@ -903,9 +925,24 @@ fn lock(inner: &Arc<Mutex<PumpInner>>) -> std::sync::MutexGuard<'_, PumpInner> {
 
 fn set_status_for_run(inner: &Arc<Mutex<PumpInner>>, run_id: u64, status: PumpStatus) {
     let mut guard = lock(inner);
-    if guard.run_id == run_id && !guard.stop {
-        guard.status = status;
+    if guard.run_id != run_id || guard.stop {
+        return;
     }
+    let problem = match &status {
+        PumpStatus::Failed(reason) => Some(reason.clone()),
+        _ => None,
+    };
+    guard.status = status;
+    drop(guard);
+    if let Some(problem) = problem {
+        log_problem(&problem);
+    }
+}
+
+/// What went wrong, for support. Users only see [`PumpStatus::label`].
+/// Never call it with a pump's lock held.
+fn log_problem(reason: &str) {
+    crate::crash::log_warning(&format!("Video: ffmpeg problem: {reason}"));
 }
 
 #[cfg(test)]
@@ -1051,6 +1088,9 @@ mod tests {
         // silent; either way `fail_if_silent_start` must bound the wait.
         let res = pump.start_live_with("rtsp://127.0.0.1:1/live", 16, 16, 5, RtspTransport::Tcp);
         if res.is_ok() {
+            while pump.status() == PumpStatus::Starting && lock(&pump.inner).spawned_at.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let now = Instant::now();
             // Still within the window: not failed by the timeout yet.
             pump.fail_if_silent_start(now);
@@ -1066,10 +1106,54 @@ mod tests {
         pump.stop();
     }
 
+    /// Starting a program for the first time can take Windows many seconds.
+    #[test]
+    fn a_slow_launch_neither_blocks_nor_counts_as_silent() {
+        let slow = |gate: std::sync::mpsc::Receiver<()>| {
+            move || {
+                let _ = gate.recv();
+                let mut cmd = StdCommand::new(if cfg!(windows) { "ping" } else { "sleep" });
+                let args: &[&str] = if cfg!(windows) { &["-n", "31", "127.0.0.1"] } else { &["30"] };
+                cmd.args(args).stdout(Stdio::piped()).spawn()
+            }
+        };
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let later = || Instant::now() + START_TIMEOUT * 2;
+
+        // Returns although the launch has not.
+        let mut pump = FramePump::default();
+        let (open, gate) = std::sync::mpsc::channel();
+        pump.run(slow(gate), 12, (2, 2), false).unwrap();
+        pump.fail_if_silent_start(later());
+        assert_eq!(pump.status(), PumpStatus::Starting, "still launching");
+        open.send(()).unwrap();
+        wait("launched", &|| lock(&pump.inner).spawned_at.is_some());
+        pump.fail_if_silent_start(later());
+        assert!(matches!(pump.status(), PumpStatus::Failed(_)), "now it is silent");
+
+        // Stopped meanwhile: the child must not outlive its launch.
+        let (open, gate) = std::sync::mpsc::channel();
+        pump.run(slow(gate), 12, (2, 2), false).unwrap();
+        let slot = pump.child_slot.clone();
+        pump.stop();
+        open.send(()).unwrap();
+        // The reader held the other reference, and ends only after the child.
+        wait("child killed", &|| Arc::strong_count(&slot) == 2);
+        assert!(slot.lock().unwrap().is_none());
+        assert_eq!(pump.status(), PumpStatus::Stopped);
+    }
+
     #[test]
     fn status_labels_are_human_readable() {
-        assert!(PumpStatus::FfmpegMissing.label().contains("ffmpeg"));
-        assert!(PumpStatus::Failed("boom".into()).label().contains("boom"));
+        assert!(PumpStatus::FfmpegMissing.label().contains("FFmpeg"));
+        let failed = PumpStatus::Failed("boom".into()).label();
+        assert!(!failed.contains("boom"), "only for the log: {failed}");
         assert!(PumpStatus::Finished.label().contains("clip"));
         assert!(PumpStatus::Running.is_live());
         assert!(PumpStatus::Starting.is_live());
@@ -1141,7 +1225,7 @@ mod tests {
         let mut pump = FramePump::default();
         let res = pump.start_live_with("rtsp://192.0.2.99/live", 16, 16, 5, RtspTransport::Tcp);
         if let Err(e) = res {
-            assert!(e.contains("ffmpeg"));
+            assert!(e.contains("FFmpeg"));
         }
         pump.stop();
         assert!(!pump.is_running());
@@ -1246,7 +1330,7 @@ mod tests {
             queue: FrameQueue::new(FRAME_QUEUE_CAP),
             status: PumpStatus::Running,
             last_frame: now,
-            spawned_at: now,
+            spawned_at: Some(now),
             produced: 3,
             run_id: 1,
             is_live: true,

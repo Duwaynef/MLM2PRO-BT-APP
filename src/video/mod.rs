@@ -50,7 +50,7 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(test)]
 pub(crate) use clip::tests as clip_tests;
 pub use clip::{ClipFrames, ClipInfo};
-pub(crate) use ffmpeg::find_ffmpeg_for_host;
+pub(crate) use ffmpeg::{find_ffmpeg_for_host, warm_up};
 #[allow(unused_imports)]
 pub use ffmpeg::{
     default_ffmpeg_fallback_dirs, file_args, live_args, resolve_ffmpeg, RtspTransport,

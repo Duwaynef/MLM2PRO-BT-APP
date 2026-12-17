@@ -31,22 +31,22 @@ Most problems have a quick fix. Find your symptom below and work through the ste
 
 - Power on the MLM2PRO and wait for a **solid red** light before opening the app.
 - Make sure your simulator is **in a round or on the range**. The unit only turns green when the simulator is ready for a shot.
-- Your third-party authorization may have expired. Click **Test Auth** on the MLM2PRO card. If it fails, or the status shows **APP TOKEN EXPIRED, REFRESH IN MLM SOFTWARE**, open the Rapsodo app and re-authorize **Awesome Golf** under **Play** -> **Third Party**.
-- **FIRST DEVICE CONNECTION REQUIRED** means the app has not received your authorization yet. Connect once with internet access.
+- Your 3rd party token may have expired. Click **Check Token** on the MLM2PRO card. If it fails, or the status shows **3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP**, open the Rapsodo app and re-authorize **Awesome Golf** under **Play** -> **Third Party**.
+- **CONNECT TO YOUR MLM2PRO ONCE FIRST** means the app has not received your 3rd party token yet. Connect once with internet access.
 
 **The light is green but no shots appear**
 
-- Click **ReSub** on the MLM2PRO card. Avoid pressing other connection buttons while the light is green.
+- Click **Refresh** on the MLM2PRO card. Avoid pressing other connection buttons while the light is green.
 - If it is still stuck, turn the MLM2PRO off and on again.
 
 **The connection keeps dropping**
 
 - Charge the MLM2PRO; a low battery causes dropouts.
-- Check **RSSI** on the MLM2PRO card. Readings around **-80 dBm** or lower are weak. Move closer or use a USB Bluetooth adapter on an extension cable.
+- Check **Signal** on the MLM2PRO card. Readings around **-80 dBm** or lower are weak. Move closer or use a USB Bluetooth adapter on an extension cable.
 
 ## Wi-Fi + Bluetooth Mode
 
-**It stays on "BLE READY — CONFIGURE WI-FI IN SETTINGS"**
+**It stays on "WI-FI SETUP NEEDED, OPEN SETTINGS"**
 
 The app reached the MLM2PRO over Bluetooth but has not given it your Wi-Fi details. Go to **Settings** -> **Wi-Fi Setup**, enter your **Wi-Fi Network Name** and **Wi-Fi Password**, click **Save Settings**, then click **Send Wi-Fi to MLM2PRO**.
 
@@ -69,7 +69,7 @@ The first time you connect a unit in Wi-Fi mode, your computer needs internet ac
 
 ## Simulator Will Not Connect
 
-**Status shows SERVER ERROR or NOT CONNECTED**
+**Status shows CONNECTION FAILED, IS THE SIMULATOR RUNNING? or NOT CONNECTED**
 
 1. Make sure the simulator is **running** (for GSPro, its **Connect / OpenAPI** window must be open).
 2. Check **Simulator Port** in **Settings** -> **Simulator**: **921** for GSPro, **999** for Infinite Tees, **9210** for Muni Golf. Use the **Presets** buttons to be sure.
@@ -81,7 +81,7 @@ The first time you connect a unit in Wi-Fi mode, your computer needs internet ac
 **Connected, but shots do not show up in the simulator**
 
 - Click **Send Test Shot** on the **Simulator Software** card. If the test shot appears, the simulator link is fine and the issue is on the launch monitor side (see the Bluetooth or Wi-Fi sections above).
-- **CONNECTED, LM MISREAD** means the simulator rejected that shot's data. Just hit again.
+- **CONNECTED, SHOT NOT READ, HIT AGAIN** means the simulator rejected that shot's data. Just hit again.
 - Make sure no other connector is also connected to the simulator. Use the [Connector Relay](api-relay.md) if you need two.
 
 **The Connector Relay will not start**

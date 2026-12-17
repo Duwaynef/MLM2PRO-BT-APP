@@ -7,6 +7,7 @@ use crate::state::{RelayStatus, UiState};
 use crate::ui::form::{
     labeled_i32_drag, labeled_text_edit, labeled_u16_drag, labeled_u64_drag, two_columns,
 };
+use crate::ui::log_export_window;
 use crate::ui::settings_transfer;
 use crate::ui::{theme, AppShell};
 use eframe::egui;
@@ -417,6 +418,8 @@ fn render_debug(app: &mut AppShell, ui: &mut egui::Ui) {
         }
         right.small("Opens the live app log in its own window.");
         right.add_space(6.0);
+        log_export_window::button(app, right);
+        right.add_space(6.0);
         if right
             .add(
                 egui::Button::new(egui::RichText::new("Open OpenConnect Tester").strong())
@@ -499,7 +502,7 @@ fn render_simulator(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             app.settings_dirty = true;
         }
         if !supported {
-            left.weak(if oc.pretend_square_golf {
+            left.weak(if oc.pretend_sgo {
                 "Split packets are not available while pretending to be SquareGolf."
             } else {
                 "Split packets need GSPro (port 921). Other simulators get one packet per shot, \
@@ -1029,9 +1032,9 @@ pub(super) fn poll_exe_picker(app: &mut AppShell) {
 }
 
 /// Merge only the user-editable fields owned by the Settings page, preserving
-/// backend-owned credentials, caches, and secondary-window preferences.
+/// backend-owned link data, caches, and secondary-window preferences.
 fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
-    // OpenConnect (preserve pretend_square_golf; enable_api_relay persists
+    // OpenConnect (preserve pretend_sgo; enable_api_relay persists
     // immediately when toggled)
     target.open_connect.auto_start_gs_pro = draft.open_connect.auto_start_gs_pro;
     target.open_connect.skip_gs_pro_launcher = draft.open_connect.skip_gs_pro_launcher;
@@ -1042,7 +1045,7 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.open_connect.split_packets = draft.open_connect.split_packets;
 
     // Launch monitors: each one decides what belongs to its driver (MLM2PRO:
-    // preserve bluetooth_device_name, known_bluetooth_ids, kms_cache and the
+    // preserve bluetooth_device_name, known_bluetooth_ids, link_cache and the
     // web API account, see `Mlm2ProSettings::merge_draft`).
     target.launch_monitor = draft.launch_monitor.clone();
     target.monitors.merge_draft(&draft.monitors);
@@ -1126,7 +1129,7 @@ fn render_footer(app: &mut AppShell, ui: &mut egui::Ui) {
                         .clicked()
                     {
                         let restored = app.ctx.get_settings().restored_defaults();
-                        // Again under the lock: the driver may just be storing credentials.
+                        // Again under the lock: the driver may just be storing link data.
                         app.ctx.update_settings(|s| *s = s.restored_defaults());
                         let next_scale = restored.application_settings.clamped_ui_scale_percent();
                         app.settings_draft = restored;
@@ -1134,7 +1137,7 @@ fn render_footer(app: &mut AppShell, ui: &mut egui::Ui) {
                         app.settings_dirty = false;
                         app.confirm_restore_defaults = false;
                         app.ctx.show_snackbar(
-                            "Restored default settings (credentials preserved).",
+                            "Default settings restored. If you use Wi-Fi, enter your Wi-Fi details again.",
                             3,
                         );
                     }
@@ -1188,10 +1191,11 @@ fn settings_section(
 #[cfg(test)]
 mod tests {
     use super::merge_settings_draft;
-    use crate::launch_monitor::mlm2pro::settings::CachedKmsCredentials;
+    use crate::launch_monitor::mlm2pro::settings::{LinkProfile, UsbBridge};
     use crate::launch_monitor::mlm2pro::ConnectionMode;
     use crate::launch_monitor::mlm2pro::WifiMode;
-    use crate::launch_monitor::square_golf::settings::{ModelSelection, SpinSource};
+    use crate::launch_monitor::mlm2xpro::settings::{BallType, SessionType};
+    use crate::launch_monitor::sgo::settings::{ModelSelection, SpinSource};
     use crate::launch_monitor::LaunchMonitorKind;
     use crate::logger::LogLevel;
     use crate::putting_tracker::NativePuttingConfig;
@@ -1202,7 +1206,7 @@ mod tests {
     /// Builds an `AppSettings` where **every** field differs from its default.
     ///
     /// Uses only reserved/documentation-range placeholders (TEST-NET IPs,
-    /// `.invalid` domains) — never real LAN IPs, MACs, or credentials.
+    /// `.invalid` domains) — never real LAN IPs, MACs, or link data.
     fn distinctive_settings() -> AppSettings {
         let mut s = AppSettings::default();
 
@@ -1223,11 +1227,11 @@ mod tests {
         s.open_connect.gs_pro_exe = "distinctive-gspro.exe".to_string();
         s.open_connect.enable_api_relay = true;
         s.open_connect.api_relay_port = 1951;
-        s.open_connect.pretend_square_golf = true;
+        s.open_connect.pretend_sgo = true;
         s.open_connect.split_packets = false;
 
         s.monitors.mlm2pro.web_api.web_api_url = "https://webapi.distinctive.invalid/".to_string();
-        s.monitors.mlm2pro.web_api.web_api_token = "distinctive-token".to_string();
+        s.monitors.mlm2pro.web_api.web_api_code = "distinctive-code".to_string();
         s.monitors.mlm2pro.web_api.web_api_user_id = 4242;
         s.monitors.mlm2pro.web_api.web_api_expire_date = 9_999_999;
         s.monitors.mlm2pro.web_api.web_api_device_id = 7777;
@@ -1243,32 +1247,42 @@ mod tests {
 
         s.monitors.mlm2pro.native_wifi.wifi_mode = WifiMode::DirectAp;
         s.monitors.mlm2pro.native_wifi.wifi_ssid = "DistinctiveSSID".to_string();
-        s.monitors.mlm2pro.native_wifi.wifi_password = "DistinctivePass".to_string();
+        s.monitors.mlm2pro.native_wifi.wifi_phrase = "DistinctivePass".to_string();
         s.monitors.mlm2pro.native_wifi.algo_mode = 42;
         s.monitors.mlm2pro.native_wifi.auto_provision_wifi = true;
+        s.monitors.mlm2pro.usb.usb_bridge = UsbBridge::BuiltIn;
         let mut cache = std::collections::BTreeMap::new();
         cache.insert(
             "distinctive-serial".to_string(),
-            CachedKmsCredentials {
-                comm_key: "distinctive-comm-key".to_string(),
-                dh_data: "distinctive-dh".to_string(),
-                session_key: "distinctive-session-key".to_string(),
-                session_secret: "distinctive-session-secret".to_string(),
+            LinkProfile {
+                comm_seed: "distinctive-comm-key".to_string(),
+                exchange_blob: "distinctive-dh".to_string(),
+                session_seed_a: "distinctive-session-key".to_string(),
+                session_seed_b: "distinctive-session-value".to_string(),
                 coap_sent: true,
                 last_known_ip: "192.0.2.99".to_string(),
             },
         );
-        s.monitors.mlm2pro.native_wifi.kms_cache = cache;
+        s.monitors.mlm2pro.native_wifi.link_cache = cache;
 
-        s.monitors.active_monitor = LaunchMonitorKind::SquareGolf;
-        s.monitors.square_golf.model = ModelSelection::Omni;
-        s.monitors.square_golf.spin_source = SpinSource::Calculated;
-        s.monitors.square_golf.send_club_selection = false;
-        s.monitors.square_golf.discard_shots_without_spin = true;
-        s.monitors.square_golf.show_ball_position = false;
-        s.monitors.square_golf.ball_window.position = Some([10.0, 20.0]);
-        s.monitors.square_golf.alignment_window.scale = 2.0;
-        s.monitors.square_golf.target_angle = 1.5;
+        s.monitors.active_monitor = LaunchMonitorKind::Sgo;
+        s.monitors.sgo.model = ModelSelection::Omni;
+        s.monitors.sgo.spin_source = SpinSource::Calculated;
+        s.monitors.sgo.send_club_selection = false;
+        s.monitors.sgo.discard_shots_without_spin = true;
+        s.monitors.sgo.show_ball_position = false;
+        s.monitors.sgo.ball_window.position = Some([10.0, 20.0]);
+        s.monitors.sgo.alignment_window.scale = 2.0;
+        s.monitors.sgo.target_angle = 1.5;
+
+        s.monitors.mlm2xpro.device_name_filter = "DistinctiveXpro".to_string();
+        s.monitors.mlm2xpro.ball_type = BallType::Range;
+        s.monitors.mlm2xpro.session_type = SessionType::DrivingRange;
+        s.monitors.mlm2xpro.barometer = 990.0;
+        s.monitors.mlm2xpro.temperature = 5.0;
+        s.monitors.mlm2xpro.send_club_selection = false;
+        s.monitors.mlm2xpro.sleep_seconds = 600;
+        s.monitors.mlm2xpro.turn_off_seconds = 900;
 
         s.putting.putting_enabled = true;
         s.putting.auto_start_putting = false;
@@ -1325,7 +1339,7 @@ mod tests {
         // OpenConnect: simulator-identity flags owned by presets / other UI.
         "OpenConnect.EnableApiRelay", // applied live by its checkbox
         "OpenConnect.PretendSquareGolf",
-        // Credentials, device name and known IDs, maintained by the driver.
+        // Link data, device name and known IDs, maintained by the driver.
         "Monitors.Mlm2Pro.WebApiUrl",
         "Monitors.Mlm2Pro.WebApiToken",
         "Monitors.Mlm2Pro.WebApiUserId",
@@ -1499,11 +1513,11 @@ mod tests {
     /// The MLM2PRO's settings keep the order users know, although the shell and
     /// the driver each contribute a part of the rows.
     #[test]
-    fn square_golf_page_shows_its_own_options_only() {
-        let texts = rendered_page(LaunchMonitorKind::SquareGolf);
+    fn sgo_page_shows_its_own_options_only() {
+        let texts = rendered_page(LaunchMonitorKind::Sgo);
         let shown = |label: &str| texts.iter().any(|(text, _)| text == label);
         for label in [
-            "Square Golf (Experimental)",
+            "Square Golf (Home / Omni)",
             "Model:",
             "Ball Position Window",
             "Alignment Window",
@@ -1531,6 +1545,27 @@ mod tests {
             "Device Name:",
             "Video & Alignment",
         ] {
+            assert!(!shown(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn mlm2xpro_page_shows_its_own_options_only() {
+        let texts = rendered_page(LaunchMonitorKind::Mlm2xPro);
+        let shown = |label: &str| texts.iter().any(|(text, _)| text == label);
+        for label in [
+            "Rapsodo MLM2XPRO",
+            "MLM2XPRO",
+            "Ball:",
+            "Session Type:",
+            "Extra Device Name:",
+            "Air Pressure:",
+            "Send Selected Club to Launch Monitor",
+            "Auto-Connect Launch Monitor",
+        ] {
+            assert!(shown(label), "{label}: {texts:?}");
+        }
+        for label in ["Connection Mode:", "Wi-Fi Setup", "Model:", "Device Name:"] {
             assert!(!shown(label), "{label}");
         }
     }

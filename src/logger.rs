@@ -272,9 +272,9 @@ impl AppLogger {
     }
 }
 
-/// Redact a secret string (token, key, password) for safe inclusion in logs.
-pub fn redact_secret(secret: &str) -> String {
-    let trimmed = secret.trim();
+/// Mask a sensitive value so its content never reaches the log.
+pub fn redact_value(value: &str) -> String {
+    let trimmed = value.trim();
     if trimmed.is_empty() {
         "<empty>".to_string()
     } else {
@@ -761,9 +761,9 @@ mod tests {
     }
 
     #[test]
-    fn redact_secret_masks_non_empty_values() {
-        assert_eq!(redact_secret(""), "<empty>");
-        assert_eq!(redact_secret("   "), "<empty>");
-        assert_eq!(redact_secret("12345678"), "<redacted len=8>");
+    fn redact_value_masks_non_empty_values() {
+        assert_eq!(redact_value(""), "<empty>");
+        assert_eq!(redact_value("   "), "<empty>");
+        assert_eq!(redact_value("12345678"), "<redacted len=8>");
     }
 }

@@ -7,6 +7,7 @@ mod ball_flight;
 mod ble;
 mod crash;
 mod launch_monitor;
+mod log_export;
 mod logger;
 mod measurement;
 #[cfg(test)]
@@ -14,7 +15,7 @@ mod offline_integration_tests;
 mod open_connect;
 mod putting;
 mod putting_tracker;
-mod secrets;
+mod transform;
 mod settings;
 mod settings_upgrade;
 mod shot_store;

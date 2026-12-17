@@ -239,6 +239,8 @@ async fn run_with_registry(
     if plan.services {
         // May have to wait for the previous version to exit.
         std::thread::spawn(updates::cleanup_old_update_artifacts);
+        let logger = ctx.logger.clone();
+        std::thread::spawn(move || crate::video::warm_up(&logger));
 
         // Load persisted shot data off the async worker pool so startup never stalls.
         let ctx_shots = ctx.clone();
@@ -308,7 +310,7 @@ async fn run_with_registry(
                 open_connect.relay_outgoing_message(json);
             }
             BackendCommand::SendTestShot => {
-                let pretend = ctx.get_settings().open_connect.pretend_square_golf;
+                let pretend = ctx.get_settings().open_connect.pretend_sgo;
                 let shot_num = ctx.next_shot_number();
                 let msg = OpenConnectApiMessage::random_test_shot(shot_num, pretend);
                 open_connect.send_shot_data(msg).await;

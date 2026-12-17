@@ -1,0 +1,2103 @@
+use crate::ble::{
+    format_bytes_dec, peripheral_name, rank_known_peripherals, write_characteristic_with_fallback,
+    ScanCandidates, WriteOutcome,
+};
+use crate::launch_monitor::mlm2pro::packets::{
+    build_handshake_request, build_initial_parameters, bytes_to_upper_hex, unscramble,
+    scramble, APP_SEED,
+};
+use crate::launch_monitor::mlm2pro::filter::{third_party_ble_filter, MLM2_SERVICE_UUID};
+use crate::launch_monitor::mlm2pro::web_api::fetch_user_code;
+use crate::launch_monitor::mlm2pro::ConnectionMode;
+use crate::logger::redact_value;
+use crate::measurement::parse_measurement_bytes;
+use crate::open_connect::{BallData, ClubData, OpenConnectApiMessage};
+use crate::state::{BackendCommand, SharedContext};
+use btleplug::api::{
+    Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter,
+};
+use btleplug::platform::{Adapter, Manager, Peripheral};
+use chrono::{DateTime, Local, Utc};
+use futures::StreamExt;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::task::AbortHandle;
+use tokio::time::{sleep, Duration};
+use uuid::Uuid;
+
+#[allow(dead_code)]
+pub const SERVICE_UUID: Uuid = MLM2_SERVICE_UUID;
+pub const HANDSHAKE_REQUEST_UUID: Uuid = Uuid::from_u128(0xB1E9CE5B_48C8_4A28_89DD_12FFD779F5E1);
+pub const COMMAND_UUID: Uuid = Uuid::from_u128(0x1EA0FA51_1649_4603_9C5F_59C940323471);
+pub const CONFIGURE_UUID: Uuid = Uuid::from_u128(0xDF5990CF_47FB_4115_8FDD_40061D40AF84);
+pub const EVENTS_UUID: Uuid = Uuid::from_u128(0x02E525FD_7960_4EF0_BFB7_DE0F514518FF);
+pub const HEARTBEAT_UUID: Uuid = Uuid::from_u128(0xEF6A028E_F78B_47A4_B56C_DDA6DAE85CBF);
+pub const MEASUREMENT_UUID: Uuid = Uuid::from_u128(0x76830BCE_B9A7_4F69_AEAA_FD5B9F6B0965);
+pub const WRITE_RESPONSE_UUID: Uuid = Uuid::from_u128(0xCFBBCB0D_7121_4BC2_BF54_8284166D61F0);
+
+const CMD_ARM: [u8; 7] = [0x01, 0x0D, 0x00, 0x01, 0x00, 0x00, 0x00];
+const CMD_DISARM: [u8; 7] = [0x01, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+const BLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const BLE_DISCOVER_TIMEOUT: Duration = Duration::from_secs(15);
+const BLE_GATT_TIMEOUT: Duration = Duration::from_secs(8);
+const HEARTBEAT_WATCHDOG_SECS: u64 = 120;
+
+/// Bound on queued WRITE_RESPONSE notifications awaiting the sequential
+/// handler worker.
+///
+/// Parity rationale (DEF-05): the baseline spawned an unbounded task per
+/// WRITE_RESPONSE (never dropped, but floodable); the BLE stack itself delivers
+/// every response per characteristic with no app-level queue. A 64-deep sequential queue (matching the OpenConnect writer bound)
+/// plus a non-blocking handshake branch (detached below) keeps bursts intact while
+/// preserving the hardening goal: the notification loop never blocks and
+/// memory stays bounded. Overflow is always logged, never silent.
+const WRITE_RESPONSE_QUEUE_CAPACITY: usize = 64;
+
+/// Sentinel value of [`BluetoothManager::handshake_inflight_gen`] meaning "no handshake
+/// task in flight". Connection generations are small monotonic counters
+/// (`fetch_add(1) + 1`), so `u64::MAX` can never collide with a real one.
+const HANDSHAKE_SLOT_IDLE: u64 = u64::MAX;
+
+struct FlagGuard(Arc<AtomicBool>);
+
+impl FlagGuard {
+    fn new(flag: &Arc<AtomicBool>) -> Self {
+        Self(Arc::clone(flag))
+    }
+}
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct CounterGuard(Arc<AtomicUsize>);
+
+impl CounterGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for CounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// DEF-05: RAII guard releasing the per-generation handshake slot on drop. The
+/// detached handshake task holds one, so an abort or panic mid-task can never leave
+/// that generation's slot permanently claimed — the slot is released on the
+/// unwind path exactly like on normal exit (via
+/// [`BluetoothManager::release_handshake_slot`], whose CAS still protects a newer
+/// generation's takeover from being clobbered).
+struct HandshakeSlotGuard {
+    mgr: BluetoothManager,
+    conn_gen: u64,
+}
+
+impl HandshakeSlotGuard {
+    fn new(mgr: &BluetoothManager, conn_gen: u64) -> Self {
+        Self {
+            mgr: mgr.clone(),
+            conn_gen,
+        }
+    }
+}
+
+impl Drop for HandshakeSlotGuard {
+    fn drop(&mut self) {
+        self.mgr.release_handshake_slot(self.conn_gen);
+    }
+}
+
+#[derive(Clone)]
+struct DeviceChars {
+    handshake_request: Option<Characteristic>,
+    command: Option<Characteristic>,
+    configure: Option<Characteristic>,
+    events: Option<Characteristic>,
+    heartbeat: Option<Characteristic>,
+    measurement: Option<Characteristic>,
+    write_response: Option<Characteristic>,
+}
+
+#[derive(Clone)]
+pub struct BluetoothManager {
+    ctx: SharedContext,
+    bt_manager: Arc<AsyncMutex<Option<Manager>>>,
+    peripheral: Arc<AsyncMutex<Option<Peripheral>>>,
+    chars: Arc<AsyncMutex<Option<DeviceChars>>>,
+    lifecycle_lock: Arc<AsyncMutex<()>>,
+    connection_gen: Arc<AtomicU64>,
+    /// DEF-05: connection generation whose detached handshake task is currently in
+    /// flight (`HANDSHAKE_SLOT_IDLE` when none). Deduplicates repeated type-2
+    /// WRITE_RESPONSEs so they cannot race concurrent `fetch_user_code`
+    /// calls / interleaved CONFIG writes on the same generation.
+    handshake_inflight_gen: Arc<AtomicU64>,
+    notif_abort: Arc<std::sync::Mutex<Option<AbortHandle>>>,
+    heartbeat_abort: Arc<std::sync::Mutex<Option<AbortHandle>>>,
+    searching: Arc<AtomicBool>,
+    /// Set by a disconnect the user asked for and cleared only by the next
+    /// explicit connect: until then nothing connects by itself.
+    user_disconnected: Arc<AtomicBool>,
+    /// Raised by every [`Self::disconnect`]. A search started before it
+    /// ([`Self::search_gen`]) is cancelled, even if the user has clicked
+    /// Connect again by the time it notices.
+    cancel_gen: Arc<AtomicU64>,
+    /// [`Self::cancel_gen`] when the running search started.
+    search_gen: Arc<AtomicU64>,
+    cleaning_up: Arc<AtomicUsize>,
+    /// Set by [`Self::retire`], never cleared.
+    retired: Arc<AtomicBool>,
+    setting_up: Arc<AtomicBool>,
+    is_armed: Arc<AtomicBool>,
+    connection_attempts: Arc<AtomicU8>,
+    epoch: Instant,
+    last_heartbeat_ms: Arc<AtomicU64>,
+    heartbeat_running: Arc<AtomicBool>,
+    /// The mode the driver is in. Differs from the settings while a switch tears
+    /// the Native Wi-Fi session down; the background loop waits for that.
+    driver_mode: Arc<std::sync::Mutex<ConnectionMode>>,
+}
+
+impl BluetoothManager {
+    pub fn new(ctx: SharedContext) -> Self {
+        let driver_mode = ctx.get_settings().monitors.mlm2pro.connection_mode;
+        Self {
+            ctx,
+            bt_manager: Arc::new(AsyncMutex::new(None)),
+            peripheral: Arc::new(AsyncMutex::new(None)),
+            chars: Arc::new(AsyncMutex::new(None)),
+            lifecycle_lock: Arc::new(AsyncMutex::new(())),
+            connection_gen: Arc::new(AtomicU64::new(0)),
+            handshake_inflight_gen: Arc::new(AtomicU64::new(HANDSHAKE_SLOT_IDLE)),
+            notif_abort: Arc::new(std::sync::Mutex::new(None)),
+            heartbeat_abort: Arc::new(std::sync::Mutex::new(None)),
+            searching: Arc::new(AtomicBool::new(false)),
+            user_disconnected: Arc::new(AtomicBool::new(false)),
+            cancel_gen: Arc::new(AtomicU64::new(0)),
+            search_gen: Arc::new(AtomicU64::new(0)),
+            cleaning_up: Arc::new(AtomicUsize::new(0)),
+            retired: Arc::new(AtomicBool::new(false)),
+            setting_up: Arc::new(AtomicBool::new(false)),
+            is_armed: Arc::new(AtomicBool::new(false)),
+            connection_attempts: Arc::new(AtomicU8::new(0)),
+            epoch: Instant::now(),
+            last_heartbeat_ms: Arc::new(AtomicU64::new(0)),
+            heartbeat_running: Arc::new(AtomicBool::new(false)),
+            driver_mode: Arc::new(std::sync::Mutex::new(driver_mode)),
+        }
+    }
+
+    /// Follow the driver's mode switch, see [`Self::driver_mode`].
+    pub fn set_driver_mode(&self, mode: ConnectionMode) {
+        *self.driver_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    /// This manager's turn, according to the settings and the driver.
+    fn is_selected(&self, saved: ConnectionMode) -> bool {
+        let driven = *self.driver_mode.lock().unwrap_or_else(|e| e.into_inner());
+        saved == ConnectionMode::ThirdPartyBle && driven == saved
+    }
+
+    fn is_cleaning_up(&self) -> bool {
+        self.cleaning_up.load(Ordering::SeqCst) > 0 || self.is_retired()
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Whether the running search has to stop.
+    fn search_cancelled(&self) -> bool {
+        self.is_cleaning_up()
+            || self.user_disconnected.load(Ordering::SeqCst)
+            || self.search_gen.load(Ordering::SeqCst) != self.cancel_gen.load(Ordering::SeqCst)
+    }
+
+    /// Completes once [`Self::search_cancelled`].
+    async fn until_search_cancelled(&self) {
+        while !self.search_cancelled() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Whether the background loop has to leave the device alone. The driver
+    /// carries this over when it switches the mode.
+    pub fn set_user_disconnected(&self, disconnected: bool) {
+        self.user_disconnected.store(disconnected, Ordering::SeqCst);
+    }
+
+    /// Whether the background loop may connect.
+    pub(super) fn may_auto_connect(&self, auto_start: bool) -> bool {
+        auto_start
+            && !self.user_disconnected.load(Ordering::SeqCst)
+            && !self.searching.load(Ordering::SeqCst)
+    }
+
+    /// Never connect again: cancels a running attempt and ends the reconnect
+    /// loop.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+
+    /// Disconnect after [`Self::retire`] and wait for a running scan to stop.
+    pub async fn shutdown(&self) {
+        self.disconnect().await;
+        while self.searching.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// DEF-05: true while `conn_gen` is still the manager's current connection
+    /// generation. Every state/status/settings/snackbar/GATT-write mutation in
+    /// [`Self::handle_handshake_write_response`] is gated on this, so a stale
+    /// detached handshake task can never clobber a newer connection's state.
+    fn is_current_gen(&self, conn_gen: u64) -> bool {
+        self.connection_gen.load(Ordering::SeqCst) == conn_gen
+    }
+
+    /// DEF-05: atomically claim the per-generation handshake slot for `conn_gen`.
+    ///
+    /// Returns `false` (caller skips the duplicate cleanly) when an handshake task
+    /// is already in flight for the SAME generation, or when a NEWER generation
+    /// owns the slot (this response is stale and must not run). A newer
+    /// generation may take the slot over from an older stale task.
+    fn claim_handshake_slot(&self, conn_gen: u64) -> bool {
+        loop {
+            let current = self.handshake_inflight_gen.load(Ordering::SeqCst);
+            if current == conn_gen {
+                return false;
+            }
+            if current != HANDSHAKE_SLOT_IDLE && current > conn_gen {
+                return false;
+            }
+            if self
+                .handshake_inflight_gen
+                .compare_exchange(current, conn_gen, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    /// DEF-05: release the handshake slot, but only if it still belongs to
+    /// `conn_gen` (a newer generation may have taken it over meanwhile).
+    /// Called by [`HandshakeSlotGuard::drop`] when the detached handshake task exits —
+    /// normally, by abort, or by panic unwind.
+    fn release_handshake_slot(&self, conn_gen: u64) {
+        let _ = self.handshake_inflight_gen.compare_exchange(
+            conn_gen,
+            HANDSHAKE_SLOT_IDLE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn now_mono_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn abort_connection_tasks(&self) {
+        if let Some(h) = self
+            .notif_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            h.abort();
+        }
+        if let Some(h) = self
+            .heartbeat_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            h.abort();
+        }
+        self.heartbeat_running.store(false, Ordering::SeqCst);
+    }
+
+    async fn get_adapters(&self) -> anyhow::Result<Vec<Adapter>> {
+        let cached = self.bt_manager.lock().await.clone();
+        if let Some(manager) = cached {
+            match tokio::time::timeout(BLE_GATT_TIMEOUT, manager.adapters()).await {
+                Ok(Ok(adapters)) => return Ok(adapters),
+                Ok(Err(e)) => {
+                    self.ctx.logger.error(format!(
+                        "Bluetooth: Cached manager failed ({e}); recreating BLE manager"
+                    ));
+                    *self.bt_manager.lock().await = None;
+                }
+                Err(_) => {
+                    self.ctx.logger.error(
+                        "Bluetooth: Cached manager timed out listing adapters; recreating BLE manager",
+                    );
+                    *self.bt_manager.lock().await = None;
+                }
+            }
+        }
+
+        let manager = tokio::time::timeout(BLE_GATT_TIMEOUT, Manager::new())
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out initializing Bluetooth manager"))??;
+        let adapters = tokio::time::timeout(BLE_GATT_TIMEOUT, manager.adapters())
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out listing Bluetooth adapters"))??;
+        *self.bt_manager.lock().await = Some(manager);
+        Ok(adapters)
+    }
+
+    pub fn start_background_tasks(&self) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let settings = mgr.ctx.get_settings();
+            if mgr.is_selected(settings.monitors.mlm2pro.connection_mode)
+                && mgr.may_auto_connect(settings.launch_monitor.auto_start_launch_monitor)
+            {
+                mgr.discover_and_connect().await;
+            }
+
+            // Periodic reconnect / RSSI watcher
+            loop {
+                let interval = mgr
+                    .ctx
+                    .get_settings()
+                    .launch_monitor
+                    .reconnect_interval
+                    .max(3);
+                sleep(Duration::from_secs(interval)).await;
+                if mgr.is_retired() {
+                    break;
+                }
+
+                let current = mgr.ctx.get_settings();
+                if !mgr.is_selected(current.monitors.mlm2pro.connection_mode) {
+                    continue;
+                }
+                if mgr.is_cleaning_up() {
+                    continue;
+                }
+                let auto_start = current.launch_monitor.auto_start_launch_monitor;
+                let connected = mgr.is_connected().await;
+                if connected {
+                    mgr.refresh_rssi().await;
+                } else if mgr.may_auto_connect(auto_start) {
+                    mgr.discover_and_connect().await;
+                }
+            }
+        });
+    }
+
+    pub async fn is_connected(&self) -> bool {
+        let p_opt = self.peripheral.lock().await.clone();
+        if let Some(p) = p_opt {
+            tokio::time::timeout(BLE_GATT_TIMEOUT, p.is_connected())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
+    async fn refresh_rssi(&self) {
+        let p_opt = self.peripheral.lock().await.clone();
+        if let Some(p) = p_opt {
+            if let Ok(Ok(Some(props))) =
+                tokio::time::timeout(BLE_GATT_TIMEOUT, p.properties()).await
+            {
+                if let Some(rssi) = props.rssi {
+                    self.ctx.set_lm_rssi(rssi);
+                }
+            }
+        }
+    }
+
+    pub async fn manual_connect(&self) {
+        // Before the first wait, so that a later disconnect wins.
+        self.user_disconnected.store(false, Ordering::SeqCst);
+        let my_gen = self.cancel_gen.load(Ordering::SeqCst);
+        let superseded = || self.is_retired() || self.cancel_gen.load(Ordering::SeqCst) != my_gen;
+        // Wait for any in-flight disconnect to finish before starting discovery.
+        {
+            let _lifecycle = self.lifecycle_lock.lock().await;
+        }
+        // The search it cancelled may need a moment to end. One that is still
+        // wanted goes on, and serves this request as well.
+        while self.searching.load(Ordering::SeqCst)
+            && self.search_gen.load(Ordering::SeqCst) != my_gen
+            && !superseded()
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        if superseded() {
+            return;
+        }
+        self.connection_attempts.store(0, Ordering::SeqCst);
+        self.ctx.set_lm_status("LOOKING FOR DEVICE");
+        self.discover_and_connect().await;
+    }
+
+    pub async fn discover_and_connect(&self) {
+        if self.searching.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _searching_guard = FlagGuard::new(&self.searching);
+        let cancel_gen = self.cancel_gen.load(Ordering::SeqCst);
+        self.search_gen.store(cancel_gen, Ordering::SeqCst);
+        if self.search_cancelled() {
+            return;
+        }
+
+        self.ctx.set_lm_status("LOOKING FOR DEVICES");
+        self.ctx.logger.info("Bluetooth: Looking for devices");
+
+        if let Err(e) = self.discover_inner().await {
+            self.ctx
+                .logger
+                .error(format!("Error during device discovery: {e}"));
+        }
+    }
+
+    async fn discover_inner(&self) -> anyhow::Result<()> {
+        let adapters = self.get_adapters().await?;
+        let Some(adapter) = adapters.into_iter().next() else {
+            self.ctx
+                .logger
+                .error("Bluetooth adapter not found on this machine.");
+            self.ctx.set_lm_status("NO BLUETOOTH ADAPTER");
+            return Ok(());
+        };
+
+        let filter = third_party_ble_filter(&self.ctx.get_settings().monitors.mlm2pro);
+
+        // 1. Check already-known/paired peripherals first
+        // (a `BlueZ*` GAP name alone never short-circuits the scan; see `MatchStrength`).
+        if let Ok(Ok(known)) = tokio::time::timeout(BLE_GATT_TIMEOUT, adapter.peripherals()).await {
+            for (strength, p) in rank_known_peripherals(&filter, known).await {
+                if self.search_cancelled() {
+                    return Ok(());
+                }
+                if !strength.is_confident() {
+                    continue;
+                }
+                let name = peripheral_name(&p).await;
+                self.ctx
+                    .logger
+                    .info(format!("Bluetooth: Found known device: {name}"));
+                if self.connect_and_setup(p).await {
+                    return Ok(());
+                }
+            }
+        }
+
+        // 2. Scan with unfiltered ScanFilter for max cross-platform compatibility
+        self.ctx.logger.debug("Bluetooth: Scanning for devices...");
+        let mut events = tokio::time::timeout(BLE_GATT_TIMEOUT, adapter.events())
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out opening BLE adapter event stream"))??;
+        tokio::time::timeout(BLE_GATT_TIMEOUT, adapter.start_scan(ScanFilter::default()))
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out starting BLE scan"))??;
+
+        let mut candidates: ScanCandidates<Peripheral> =
+            ScanCandidates::new(tokio::time::Instant::now(), Duration::from_secs(12));
+
+        while !candidates.is_done(tokio::time::Instant::now()) {
+            if self.search_cancelled() {
+                break;
+            }
+            tokio::select! {
+                ev = events.next() => {
+                    match ev {
+                        Some(CentralEvent::DeviceDiscovered(id))
+                        | Some(CentralEvent::DeviceUpdated(id)) => {
+                            if let Ok(Ok(p)) = tokio::time::timeout(BLE_GATT_TIMEOUT, adapter.peripheral(&id)).await {
+                                if let Ok(Ok(Some(props))) = tokio::time::timeout(BLE_GATT_TIMEOUT, p.properties()).await {
+                                    let p_id = p.id().to_string();
+                                    if let Some(strength) = filter.classify(&props, &p_id) {
+                                        candidates.offer(tokio::time::Instant::now(), strength, p);
+                                    }
+                                }
+                            }
+                        }
+                        None => break,
+                        _ => {}
+                    }
+                }
+                _ = sleep(Duration::from_millis(250)) => {}
+            }
+        }
+
+        let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, adapter.stop_scan()).await;
+
+        if self.search_cancelled() {
+            return Ok(());
+        }
+
+        if let Some((strength, p)) = candidates.into_best() {
+            let name = peripheral_name(&p).await;
+            if let Ok(Ok(Some(props))) =
+                tokio::time::timeout(BLE_GATT_TIMEOUT, p.properties()).await
+            {
+                if let Some(rssi) = props.rssi {
+                    self.ctx.set_lm_rssi(rssi);
+                }
+            }
+            self.ctx
+                .logger
+                .info(format!("Bluetooth: Found device: {name} ({strength:?})"));
+            let _ = self.connect_and_setup(p).await;
+        } else {
+            self.ctx
+                .logger
+                .info("Bluetooth: No matching MLM2PRO device found.");
+        }
+
+        Ok(())
+    }
+
+    async fn connect_and_setup(&self, p: Peripheral) -> bool {
+        let attempts = self.connection_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if attempts > 5 {
+            self.ctx
+                .logger
+                .error("Bluetooth Manager: Failed to connect after 5 attempts.");
+            self.ctx.set_lm_status("NOT CONNECTED");
+            self.tear_down_link().await;
+            self.connection_attempts.store(0, Ordering::SeqCst);
+            return false;
+        }
+
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.search_cancelled() {
+            return false;
+        }
+
+        self.setting_up.store(true, Ordering::SeqCst);
+        let _setting_up_guard = FlagGuard::new(&self.setting_up);
+
+        // Invalidate any prior connection generation and stop old tasks before connecting.
+        let conn_gen = self.connection_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.abort_connection_tasks();
+        let prev_p = self.peripheral.lock().await.take();
+        *self.chars.lock().await = None;
+        self.is_armed.store(false, Ordering::SeqCst);
+        if let Some(old_p) = prev_p {
+            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, old_p.disconnect()).await;
+        }
+
+        let name = peripheral_name(&p).await;
+        self.ctx
+            .set_lm_status(format!("ATTEMPTING TO CONNECT: {name}"));
+        self.ctx
+            .logger
+            .info(format!("Attempting to connect to {name}"));
+
+        let code_expire = self
+            .ctx
+            .get_settings()
+            .monitors
+            .mlm2pro
+            .web_api
+            .web_api_expire_date;
+        if code_expire > 0 && code_expire < Utc::now().timestamp() {
+            self.ctx
+                .set_lm_status("SEARCHING, 3RD PARTY TOKEN MAY HAVE EXPIRED");
+            self.ctx.logger.warn(
+                "The saved 3rd party token has expired. If connecting fails, refresh it in the Rapsodo app.",
+            );
+        }
+
+        let connected = tokio::select! {
+            result = tokio::time::timeout(BLE_CONNECT_TIMEOUT, p.connect()) => result,
+            () = self.until_search_cancelled() => {
+                self.drop_cancelled_link(&p).await;
+                return false;
+            }
+        };
+        match connected {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.ctx
+                    .logger
+                    .error(format!("Error connecting to device {name}: {e}"));
+                self.ctx.set_lm_status("NOT CONNECTED");
+                return false;
+            }
+            Err(_) => {
+                self.ctx
+                    .logger
+                    .error(format!("Timed out connecting to device {name}"));
+                let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+                self.ctx.set_lm_status("NOT CONNECTED");
+                return false;
+            }
+        }
+
+        self.ctx.set_lm_status("SETTING UP CONNECTION");
+        match tokio::time::timeout(BLE_DISCOVER_TIMEOUT, p.discover_services()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.ctx
+                    .logger
+                    .error(format!("Error discovering GATT services on {name}: {e}"));
+                let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+                self.ctx.set_lm_status("NOT CONNECTED");
+                return false;
+            }
+            Err(_) => {
+                self.ctx
+                    .logger
+                    .error(format!("Timed out discovering GATT services on {name}"));
+                let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+                self.ctx.set_lm_status("NOT CONNECTED");
+                return false;
+            }
+        }
+
+        if self.search_cancelled() {
+            self.drop_cancelled_link(&p).await;
+            return false;
+        }
+
+        let chars = extract_characteristics(&p);
+        let missing = third_party_ble_filter(&self.ctx.get_settings().monitors.mlm2pro)
+            .missing_characteristics(p.characteristics().into_iter().map(|c| c.uuid));
+        if !missing.is_empty() {
+            self.ctx.logger.debug(format!(
+                "Bluetooth: characteristics not offered by the device: {missing:?}"
+            ));
+        }
+        if chars.write_response.is_none() || chars.handshake_request.is_none() {
+            self.ctx
+                .logger
+                .error("Required MLM2PRO GATT characteristics not found on device.");
+            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+            self.ctx.set_lm_status("NOT CONNECTED");
+            return false;
+        }
+
+        *self.peripheral.lock().await = Some(p.clone());
+        *self.chars.lock().await = Some(chars.clone());
+
+        if !self.subscribe_all(&p, &chars).await {
+            self.ctx.set_lm_status("NOT CONNECTED");
+            self.ctx
+                .logger
+                .error("Failed to setup device subscriptions.");
+            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+            *self.peripheral.lock().await = None;
+            *self.chars.lock().await = None;
+            return false;
+        }
+
+        self.ctx.set_lm_status("CONNECTED");
+        self.ctx.logger.info("CONNECTED to device. sending handshake");
+        self.connection_attempts.store(0, Ordering::SeqCst);
+
+        self.last_heartbeat_ms
+            .store(self.now_mono_ms(), Ordering::SeqCst);
+        self.spawn_notification_loop(p.clone(), conn_gen);
+
+        let handshake_bytes = build_handshake_request(&APP_SEED);
+        self.ctx.logger.debug(format!(
+            "### DEVICE: HANDSHAKE Request ({}B, redacted)",
+            handshake_bytes.len()
+        ));
+        self.ctx.set_lm_status("SETTING UP CONNECTION");
+
+        let handshake_ok = if let Some(handshake_char) = &chars.handshake_request {
+            self.write_characteristic(&p, handshake_char, &handshake_bytes)
+                .await
+                .is_ok()
+        } else {
+            false
+        };
+
+        if !handshake_ok {
+            self.ctx.logger.error("Failed to send handshake request.");
+            self.connection_gen.fetch_add(1, Ordering::SeqCst);
+            self.abort_connection_tasks();
+            *self.peripheral.lock().await = None;
+            *self.chars.lock().await = None;
+            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+            self.ctx.set_lm_status("NOT CONNECTED");
+            return false;
+        }
+
+        self.ctx.logger.debug("Handshake request sent.");
+        self.start_heartbeat(conn_gen);
+        true
+    }
+
+    /// The user disconnected while `p` was still being connected.
+    async fn drop_cancelled_link(&self, p: &Peripheral) {
+        self.ctx
+            .logger
+            .info("Bluetooth: connection attempt cancelled by a disconnect");
+        let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+    }
+
+    async fn subscribe_all(&self, p: &Peripheral, chars: &DeviceChars) -> bool {
+        let notify_list = [
+            ("Events", &chars.events),
+            ("Heartbeat", &chars.heartbeat),
+            ("Measurement", &chars.measurement),
+            ("WriteResponse", &chars.write_response),
+        ];
+
+        for (label, c_opt) in notify_list {
+            let Some(c) = c_opt else {
+                self.ctx
+                    .logger
+                    .error(format!("Characteristic missing for {label}"));
+                return false;
+            };
+            match tokio::time::timeout(BLE_GATT_TIMEOUT, p.subscribe(c)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    self.ctx
+                        .logger
+                        .error(format!("Failed to subscribe to {label} ({}): {e}", c.uuid));
+                    return false;
+                }
+                Err(_) => {
+                    self.ctx
+                        .logger
+                        .error(format!("Timed out subscribing to {label} ({})", c.uuid));
+                    return false;
+                }
+            }
+            self.ctx.logger.debug(format!(
+                "Subscribed to notifications for characteristic {}",
+                c.uuid
+            ));
+        }
+        true
+    }
+
+    pub async fn resubscribe(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let p_opt = self.peripheral.lock().await.clone();
+        let c_opt = self.chars.lock().await.clone();
+        let (Some(p), Some(chars)) = (p_opt, c_opt) else {
+            return;
+        };
+        self.ctx.set_lm_status("CONNECTED, NOT READY");
+        self.unsubscribe_all(&p, &chars).await;
+        if self.subscribe_all(&p, &chars).await {
+            self.ctx.set_lm_status("CONNECTED");
+        }
+    }
+
+    async fn unsubscribe_all(&self, p: &Peripheral, chars: &DeviceChars) {
+        for c in [
+            &chars.events,
+            &chars.heartbeat,
+            &chars.measurement,
+            &chars.write_response,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.unsubscribe(c)).await;
+        }
+        self.ctx
+            .logger
+            .debug("Successfully unsubscribed from all notifications.");
+    }
+
+    fn spawn_notification_loop(&self, p: Peripheral, conn_gen: u64) {
+        if let Some(prev) = self
+            .notif_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev.abort();
+        }
+        let mgr = self.clone();
+        let handle = tokio::spawn(async move {
+            let mut stream = match tokio::time::timeout(BLE_GATT_TIMEOUT, p.notifications()).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    mgr.ctx
+                        .logger
+                        .error(format!("Failed to open BLE notification stream: {e}"));
+                    return;
+                }
+                Err(_) => {
+                    mgr.ctx
+                        .logger
+                        .error("Timed out opening BLE notification stream.");
+                    return;
+                }
+            };
+
+            let (wr_tx, mut wr_rx) = mpsc::channel::<Vec<u8>>(WRITE_RESPONSE_QUEUE_CAPACITY);
+            let wr_mgr = mgr.clone();
+            tokio::spawn(async move {
+                while let Some(data) = wr_rx.recv().await {
+                    if wr_mgr.connection_gen.load(Ordering::SeqCst) != conn_gen {
+                        break;
+                    }
+                    wr_mgr.handle_write_response(&data, conn_gen).await;
+                }
+            });
+
+            while let Some(notif) = stream.next().await {
+                if mgr.connection_gen.load(Ordering::SeqCst) != conn_gen {
+                    break;
+                }
+                mgr.last_heartbeat_ms
+                    .store(mgr.now_mono_ms(), Ordering::SeqCst);
+                let uuid = notif.uuid;
+                let value = notif.value;
+
+                if uuid == HEARTBEAT_UUID {
+                    continue;
+                }
+
+                mgr.ctx.logger.trace(format!(
+                    "Notification received for {uuid}: {}",
+                    bytes_to_upper_hex(&value)
+                ));
+
+                if uuid == WRITE_RESPONSE_UUID {
+                    // Never block the notification loop on slow WebAPI fetches or
+                    // reconnects, and process responses sequentially via a single worker.
+                    if wr_tx.try_send(value).is_err() {
+                        mgr.ctx.logger.warn(
+                            "Bluetooth: Dropping WRITE_RESPONSE (handler queue full or closed)",
+                        );
+                    }
+                } else if uuid == EVENTS_UUID || uuid == MEASUREMENT_UUID {
+                    let is_event = uuid == EVENTS_UUID;
+                    if mgr.setting_up.load(Ordering::SeqCst) {
+                        mgr.ctx.logger.debug(format!(
+                            "Bluetooth: Dropping {} notification ({}B); connection setup in progress",
+                            if is_event { "EVENT" } else { "MEASUREMENT" },
+                            value.len()
+                        ));
+                    } else if is_event {
+                        mgr.handle_event_notification(&value).await;
+                    } else {
+                        mgr.handle_measurement_notification(&value).await;
+                    }
+                }
+            }
+
+            if !mgr.is_cleaning_up() && mgr.connection_gen.load(Ordering::SeqCst) == conn_gen {
+                let _lifecycle = mgr.lifecycle_lock.lock().await;
+                if !mgr.is_cleaning_up() && mgr.connection_gen.load(Ordering::SeqCst) == conn_gen {
+                    mgr.ctx
+                        .logger
+                        .info("BLE notification stream ended; device disconnected.");
+                    mgr.ctx.set_lm_status("DISCONNECTED");
+                    mgr.connection_gen.fetch_add(1, Ordering::SeqCst);
+                    if let Some(h) = mgr
+                        .heartbeat_abort
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        h.abort();
+                    }
+                    mgr.heartbeat_running.store(false, Ordering::SeqCst);
+                    *mgr.peripheral.lock().await = None;
+                    *mgr.chars.lock().await = None;
+                    mgr.is_armed.store(false, Ordering::SeqCst);
+                }
+            }
+        });
+        *self.notif_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.abort_handle());
+    }
+
+    async fn handle_write_response(&self, value: &[u8], conn_gen: u64) {
+        self.ctx
+            .logger
+            .debug(format!("### WRITE RESPONSE = {}", format_bytes_dec(value)));
+
+        if value.len() < 2 {
+            return;
+        }
+
+        let byte2 = value[0];
+
+        if value.len() > 2 && byte2 == 2 {
+            // A non-zero status (`[2, 1, ..]` = app code expired) needs no
+            // fetch, so it must not lose to an handshake task holding the slot.
+            if value[1] != 0 {
+                self.handle_handshake_rejection(value[1], conn_gen);
+                return;
+            }
+
+            // DEF-05: the handshake branch runs a slow WebAPI code fetch (up to
+            // 15 s) plus two CONFIG writes. Detach it so the sequential worker
+            // is not head-of-line blocked behind it and queued
+            // WRITE_RESPONSEs keep draining. The baseline spawned a task per
+            // response anyway.
+            //
+            // Dedup: at most ONE handshake task per connection generation. A
+            // repeated type-2 response while this generation's handshake is still
+            // in flight is skipped cleanly instead of racing a second
+            // `fetch_user_code` / interleaving double CONFIG writes. The slot
+            // is released when the owning task exits — via an RAII guard, so
+            // even an abort or panic cannot leave it permanently claimed (and
+            // a newer generation can take it over in the meantime).
+            if !self.claim_handshake_slot(conn_gen) {
+                self.ctx.logger.warn(format!(
+                    "Bluetooth: duplicate handshake WRITE_RESPONSE for connection generation {conn_gen}; handshake already in flight - skipping"
+                ));
+                return;
+            }
+            let owned = value.to_vec();
+            let mgr = self.clone();
+            // Created before the spawn: a task dropped before its first poll
+            // never runs its body, but does drop what it captured.
+            let slot_guard = HandshakeSlotGuard::new(&mgr, conn_gen);
+            tokio::spawn(async move {
+                let _slot_guard = slot_guard;
+                mgr.handle_handshake_write_response(&owned, conn_gen).await;
+            });
+            return;
+        }
+
+        if value.len() > 2 && byte2 != 1 {
+            if byte2 == 0 {
+                self.ctx
+                    .logger
+                    .debug("Device returned 0 (Configuration Accepted).");
+            } else {
+                self.ctx
+                    .logger
+                    .warn(format!("### Unknown WRITE RESPONSE type: {byte2}"));
+                if self.connection_gen.load(Ordering::SeqCst) == conn_gen {
+                    self.tear_down_link().await;
+                    self.discover_and_connect().await;
+                }
+                return;
+            }
+        }
+
+        self.ctx.set_lm_status("CONNECTED");
+        self.ctx
+            .logger
+            .debug("Connected, did not run InitialParameters");
+    }
+
+    /// Handshake WRITE_RESPONSE with a non-zero status byte: the device refused us.
+    fn handle_handshake_rejection(&self, status: u8, conn_gen: u64) {
+        if !self.is_current_gen(conn_gen) {
+            self.ctx.logger.debug(format!(
+                "Bluetooth: Ignoring handshake rejection for stale connection generation {conn_gen}."
+            ));
+            return;
+        }
+        self.ctx
+            .logger
+            .error(format!("Handshake failed (status {status}), returning"));
+        if status == 1 {
+            self.ctx
+                .set_lm_status("3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP");
+            self.ctx
+                .logger
+                .error("The 3rd party token has expired, refresh it in the Rapsodo app");
+        }
+    }
+
+    /// Slow handshake WRITE_RESPONSE branch (type byte `2`, status `0`), detached from the
+    /// sequential response worker (see DEF-05 in [`Self::handle_write_response`]).
+    ///
+    /// DEF-05: EVERY state/status/settings/snackbar/GATT-write mutation below
+    /// is generation-guarded via [`Self::is_current_gen`] so a stale detached
+    /// handshake task (superseded by a newer connection generation) can never
+    /// overwrite the newer connection's `lm_status`, WebAPI settings,
+    /// snackbars, or CONFIG writes. Callers must dedup via
+    /// [`Self::claim_handshake_slot`] so only one handshake task runs per generation.
+    async fn handle_handshake_write_response(&self, value: &[u8], conn_gen: u64) {
+        // Entry guard: a response that arrives after the generation moved on
+        // must not touch shared state at all (not even the user-id write).
+        if !self.is_current_gen(conn_gen) {
+            self.ctx.logger.debug(format!(
+                "Bluetooth: Ignoring handshake WRITE_RESPONSE for stale connection generation {conn_gen}."
+            ));
+            return;
+        }
+
+        self.ctx
+            .logger
+            .debug("Handshake requested: Running InitialParameters");
+        if value.len() < 6 {
+            self.ctx.logger.error(format!(
+                "Handshake response payload too short ({}B, expected >= 6B); returning",
+                value.len()
+            ));
+            return;
+        }
+
+        let user_id = i32::from_le_bytes([value[2], value[3], value[4], value[5]]);
+        if !self.is_current_gen(conn_gen) {
+            self.ctx.logger.debug(format!(
+                "Bluetooth: Ignoring handshake WRITE_RESPONSE for stale connection generation {conn_gen}."
+            ));
+            return;
+        }
+        self.ctx.update_settings(|s| {
+            s.monitors.mlm2pro.web_api.web_api_user_id = user_id;
+        });
+        self.ctx
+            .logger
+            .debug(format!("UserId Generated from device: {user_id}"));
+
+        let base_url = self.ctx.get_settings().monitors.mlm2pro.web_api.web_api_url;
+        let resp = fetch_user_code(&base_url, user_id, &self.ctx.logger).await;
+
+        if !self.is_current_gen(conn_gen) {
+            self.ctx
+                .logger
+                .debug("Bluetooth: Ignoring WebAPI handshake response for stale connection generation.");
+            return;
+        }
+
+        if let Some(r) = resp {
+            if r.success {
+                if let Some(user) = r.user {
+                    if let Some(code) = user
+                        .code
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .map(str::to_string)
+                    {
+                        // Guard before the settings/snackbar/CONFIG-write block:
+                        // the generation may have moved on during the fetch.
+                        if !self.is_current_gen(conn_gen) {
+                            self.ctx.logger.debug(
+                                "Bluetooth: Ignoring WebAPI handshake response for stale connection generation.",
+                            );
+                            return;
+                        }
+                        self.ctx.update_settings(|s| {
+                            s.monitors.mlm2pro.web_api.web_api_device_id = user.id;
+                            s.monitors.mlm2pro.web_api.web_api_code = code.clone();
+                            s.monitors.mlm2pro.web_api.web_api_expire_date = user.expire_date;
+                        });
+
+                        let now = Utc::now().timestamp();
+                        if let Some(dt) = DateTime::from_timestamp(user.expire_date, 0) {
+                            let local_str = dt
+                                .with_timezone(&Local)
+                                .format("%Y-%m-%d %I:%M:%S %p")
+                                .to_string();
+                            // DEF-05: snackbar emits are generation-guarded.
+                            let close_to_expiry =
+                                user.expire_date > now && user.expire_date < now + 10800;
+                            let expired = user.expire_date < now;
+                            if (close_to_expiry || expired) && self.is_current_gen(conn_gen) {
+                                let msg = if close_to_expiry {
+                                    format!("Your 3rd party token expires soon: {local_str}. Refresh it in the Rapsodo app.")
+                                } else {
+                                    format!("Your 3rd party token expired: {local_str}. Refresh it in the Rapsodo app.")
+                                };
+                                self.ctx.show_snackbar(msg, 10);
+                            }
+                        }
+
+                        self.ctx.logger.info(format!(
+                            "User ID: {}, Code: {}, Expire Date: {}",
+                            user.id,
+                            redact_value(&code),
+                            user.expire_date
+                        ));
+
+                        match build_initial_parameters(&code) {
+                            Ok(bytes) => {
+                                self.ctx.logger.debug(format!(
+                                    "InitialParameters returned ByteArray ({}B, redacted)",
+                                    bytes.len()
+                                ));
+                                // Guard the FIRST CONFIG write too: without it a
+                                // stale task could interleave writes on the new
+                                // connection's characteristic.
+                                let first_ok = if self.is_current_gen(conn_gen) {
+                                    self.write_config(&bytes).await
+                                } else {
+                                    false
+                                };
+                                sleep(Duration::from_millis(200)).await;
+                                let second_ok = if self.is_current_gen(conn_gen) {
+                                    self.write_config(&bytes).await
+                                } else {
+                                    false
+                                };
+                                if !first_ok && !second_ok && self.is_current_gen(conn_gen) {
+                                    self.ctx.logger.error(
+                                        "Bluetooth: Both InitialParameters CONFIG writes failed.",
+                                    );
+                                    self.ctx.set_lm_status("SETUP FAILED, DISCONNECT AND CONNECT AGAIN");
+                                } else if self.is_current_gen(conn_gen) {
+                                    sleep(Duration::from_millis(500)).await;
+                                }
+                            }
+                            Err(e) => {
+                                self.ctx
+                                    .logger
+                                    .error(format!("Failed to build initial parameters: {e}"));
+                                if self.is_current_gen(conn_gen) {
+                                    self.ctx.set_lm_status("3RD PARTY TOKEN ERROR, REFRESH IN RAPSODO APP");
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        if self.is_current_gen(conn_gen) {
+            self.ctx.logger.error("Failed to get a valid api response.");
+            self.ctx
+                .set_lm_status("3RD PARTY TOKEN CHECK FAILED, CHECK INTERNET");
+        }
+    }
+
+    async fn handle_event_notification(&self, value: &[u8]) {
+        let Ok(unscrambled) = unscramble(value, &APP_SEED) else {
+            self.ctx.logger.error("Unscramble failed for EVENT");
+            return;
+        };
+        if unscrambled.is_empty() {
+            self.ctx.logger.warn("Unscrambled EVENT is empty; ignoring");
+            return;
+        }
+        self.ctx
+            .logger
+            .debug(format!("### EVENT = {}", format_bytes_dec(&unscrambled)));
+
+        match unscrambled[0] {
+            0 => {
+                self.ctx.set_lm_status("CONNECTED, SHOT DETECTED");
+                self.ctx.logger.info("BluetoothManager: Shot happened!");
+            }
+            1 => {
+                self.ctx.set_lm_status("CONNECTED, PROCESSING SHOT");
+                self.ctx
+                    .logger
+                    .info("BluetoothManager: Device is processing shot!");
+            }
+            2 => {
+                self.ctx.set_lm_status("CONNECTED, READY");
+                self.ctx
+                    .logger
+                    .info("BluetoothManager: Device is ready for next shot!");
+            }
+            3 if unscrambled.len() > 1 => {
+                let battery = unscrambled[1];
+                self.ctx.set_lm_battery(battery);
+                self.ctx.logger.debug(format!("Battery Level: {battery}"));
+            }
+            5 if unscrambled.len() > 1 && unscrambled[1] == 1 => {
+                self.ctx.set_lm_status("CONNECTED, DISARMED");
+                self.ctx.logger.info("BluetoothManager: device disarmed");
+            }
+            // Answer to ARM. `2` (ready) follows and sets the status.
+            5 if unscrambled.len() > 1 && unscrambled[1] == 0 => {
+                self.ctx
+                    .logger
+                    .debug("BluetoothManager: device armed (no longer disarmed)");
+            }
+            code => {
+                self.ctx.logger.warn(format!(
+                    "Unknown or unhandled EVENT code {code}: {}",
+                    format_bytes_dec(&unscrambled)
+                ));
+            }
+        }
+    }
+
+    async fn handle_measurement_notification(&self, value: &[u8]) {
+        let Ok(unscrambled) = unscramble(value, &APP_SEED) else {
+            self.ctx.logger.error("Unscramble failed for MEASUREMENT");
+            return;
+        };
+        let hex_str = bytes_to_upper_hex(&unscrambled);
+        self.ctx
+            .logger
+            .debug(format!("### MEASUREMENT = {hex_str}"));
+        self.ctx.logger.debug(format!(
+            "### MEASUREMENT = {}",
+            format_bytes_dec(&unscrambled)
+        ));
+
+        match parse_measurement_bytes(&unscrambled) {
+            Ok(parsed) => {
+                let settings = self.ctx.get_settings();
+                let shot_num = self.ctx.next_shot_number();
+                let msg = OpenConnectApiMessage::new_shot(
+                    shot_num,
+                    settings.open_connect.pretend_sgo,
+                    BallData {
+                        speed: parsed.ball_speed,
+                        spin_axis: parsed.spin_axis,
+                        total_spin: parsed.total_spin,
+                        back_spin: parsed.back_spin,
+                        side_spin: parsed.side_spin,
+                        hla: parsed.hla,
+                        vla: parsed.vla,
+                    },
+                    Some(ClubData::from_speed(parsed.club_head_speed)),
+                    true,
+                );
+                match serde_json::to_string(&msg) {
+                    Ok(json) => self.ctx.logger.debug(format!("Measurement: {json}")),
+                    Err(e) => self
+                        .ctx
+                        .logger
+                        .error(format!("Failed to serialize measurement: {e}")),
+                }
+                self.ctx.send(BackendCommand::SendShot(msg));
+                self.ctx
+                    .logger
+                    .info(format!("Shot #{shot_num} forwarded (SendShot)"));
+            }
+            Err(e) => {
+                self.ctx
+                    .logger
+                    .error(format!("Measurement parse error: {e}"));
+            }
+        }
+    }
+
+    fn start_heartbeat(&self, conn_gen: u64) {
+        if let Some(prev) = self
+            .heartbeat_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev.abort();
+        }
+        self.heartbeat_running.store(true, Ordering::SeqCst);
+        self.last_heartbeat_ms
+            .store(self.now_mono_ms(), Ordering::SeqCst);
+
+        let mgr = self.clone();
+        let handle = tokio::spawn(async move {
+            sleep(Duration::from_secs(5)).await;
+            while mgr.heartbeat_running.load(Ordering::SeqCst)
+                && mgr.connection_gen.load(Ordering::SeqCst) == conn_gen
+            {
+                let p_opt = mgr.peripheral.lock().await.clone();
+                let c_opt = mgr.chars.lock().await.clone();
+                let (Some(p), Some(chars)) = (p_opt, c_opt) else {
+                    break;
+                };
+
+                let connected = tokio::time::timeout(BLE_GATT_TIMEOUT, p.is_connected())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
+                if !connected || mgr.connection_gen.load(Ordering::SeqCst) != conn_gen {
+                    break;
+                }
+
+                let now_ms = mgr.now_mono_ms();
+                let last_ms = mgr.last_heartbeat_ms.load(Ordering::SeqCst);
+                if now_ms.saturating_sub(last_ms) >= HEARTBEAT_WATCHDOG_SECS * 1000 {
+                    mgr.last_heartbeat_ms.store(now_ms, Ordering::SeqCst);
+                    let _ = mgr.subscribe_all(&p, &chars).await;
+                }
+
+                if let Some(hb) = &chars.heartbeat {
+                    let sent = mgr.write_characteristic(&p, hb, &[0x01]).await;
+                    if sent == WriteOutcome::LinkClosed {
+                        break;
+                    }
+                }
+                sleep(Duration::from_secs(2)).await;
+            }
+            if mgr.connection_gen.load(Ordering::SeqCst) == conn_gen {
+                mgr.heartbeat_running.store(false, Ordering::SeqCst);
+            }
+        });
+        *self
+            .heartbeat_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle.abort_handle());
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.is_armed.load(Ordering::SeqCst)
+    }
+
+    pub async fn arm_device(&self) {
+        if self.write_command(&CMD_ARM).await {
+            self.is_armed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub async fn disarm_device(&self) {
+        if self.write_command(&CMD_DISARM).await {
+            self.is_armed.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Disconnect and stay disconnected until [`Self::manual_connect`]: cancels
+    /// a running search and keeps the reconnect loop from starting another.
+    pub async fn disconnect(&self) {
+        self.user_disconnected.store(true, Ordering::SeqCst);
+        self.cancel_gen.fetch_add(1, Ordering::SeqCst);
+        self.ctx.set_lm_status("DISCONNECTING...");
+        self.tear_down_link().await;
+    }
+
+    /// Drop the current link. The reconnect loop may open a new one.
+    async fn tear_down_link(&self) {
+        let _cleaning_guard = CounterGuard::new(&self.cleaning_up);
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.connection_gen.fetch_add(1, Ordering::SeqCst);
+        self.abort_connection_tasks();
+        self.ctx.set_lm_status("DISCONNECTING...");
+        sleep(Duration::from_millis(250)).await;
+
+        if self.is_armed.load(Ordering::SeqCst) {
+            self.disarm_device().await;
+        }
+
+        let p_opt = self.peripheral.lock().await.take();
+        let c_opt = self.chars.lock().await.take();
+        self.is_armed.store(false, Ordering::SeqCst);
+
+        if let (Some(p), Some(chars)) = (p_opt, c_opt) {
+            let data = [0u8; 7];
+            if let Ok(enc) = scramble(&data, &APP_SEED) {
+                if let Some(cmd) = &chars.command {
+                    let _ = self.write_characteristic(&p, cmd, &enc).await;
+                }
+            }
+            self.unsubscribe_all(&p, &chars).await;
+            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+        }
+
+        self.ctx.set_lm_status("DISCONNECTED");
+        self.ctx
+            .logger
+            .info("Disconnected and cleaned up resources.");
+    }
+
+    async fn write_command(&self, data: &[u8]) -> bool {
+        self.ctx.logger.debug(format!(
+            "### BluetoothManager: Writing COMMAND = {}",
+            format_bytes_dec(data)
+        ));
+        let p_opt = self.peripheral.lock().await.clone();
+        let c_opt = self.chars.lock().await.clone();
+        if let (Some(p), Some(chars)) = (p_opt, c_opt) {
+            if let Some(cmd) = &chars.command {
+                if let Ok(enc) = scramble(data, &APP_SEED) {
+                    return self.write_characteristic(&p, cmd, &enc).await.is_ok();
+                }
+            }
+        }
+        false
+    }
+
+    async fn write_config(&self, data: &[u8]) -> bool {
+        self.ctx.logger.debug(format!(
+            "### BluetoothManager: Writing CONFIG ({}B, redacted)",
+            data.len()
+        ));
+        let p_opt = self.peripheral.lock().await.clone();
+        let c_opt = self.chars.lock().await.clone();
+        if let (Some(p), Some(chars)) = (p_opt, c_opt) {
+            if let Some(cfg) = &chars.configure {
+                if let Ok(enc) = scramble(data, &APP_SEED) {
+                    return self.write_characteristic(&p, cfg, &enc).await.is_ok();
+                }
+            }
+        }
+        false
+    }
+
+    async fn write_characteristic(
+        &self,
+        p: &Peripheral,
+        char_: &Characteristic,
+        data: &[u8],
+    ) -> WriteOutcome {
+        let conn_gen = self.connection_gen.load(Ordering::SeqCst);
+        // Without response, like the official Android app, where the device
+        // offers it.
+        let outcome = write_characteristic_with_fallback(
+            p,
+            char_,
+            data,
+            true,
+            BLE_GATT_TIMEOUT,
+            &self.ctx.logger,
+            "Bluetooth",
+        )
+        .await;
+        if outcome == WriteOutcome::LinkClosed {
+            // Not from here: the caller may hold the lifecycle lock, or be one of
+            // the tasks that end with the link.
+            let mgr = self.clone();
+            tokio::spawn(async move { mgr.drop_lost_link(conn_gen).await });
+        }
+        outcome
+    }
+
+    /// The device closed the connection `conn_gen`: clean up without writing to
+    /// it any more. This is no disconnect by the user, so the reconnect loop may
+    /// open a new one. Does nothing if the link was dropped already.
+    async fn drop_lost_link(&self, conn_gen: u64) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if !self.is_current_gen(conn_gen) {
+            return;
+        }
+        let peripheral = self.peripheral.lock().await.take();
+        let chars = self.chars.lock().await.take();
+        if peripheral.is_none() && chars.is_none() {
+            return;
+        }
+        self.connection_gen.fetch_add(1, Ordering::SeqCst);
+        self.abort_connection_tasks();
+        self.is_armed.store(false, Ordering::SeqCst);
+        self.ctx
+            .logger
+            .warn("Bluetooth: connection to the device lost; cleaning up");
+        self.ctx.set_lm_status("DISCONNECTED");
+        if let Some(p) = peripheral {
+            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+        }
+    }
+
+    pub async fn test_web_api(&self) {
+        self.ctx.set_lm_status("CHECKING 3RD PARTY TOKEN...");
+        let settings = self.ctx.get_settings();
+        let user_id = settings.monitors.mlm2pro.web_api.web_api_user_id;
+        if user_id == 0 {
+            self.ctx.set_lm_status("CONNECT TO YOUR MLM2PRO ONCE FIRST");
+            return;
+        }
+
+        self.ctx.logger.debug(format!(
+            "WebApiTest_Click: user code: {}",
+            redact_value(&settings.monitors.mlm2pro.web_api.web_api_code)
+        ));
+        self.ctx
+            .logger
+            .debug(format!("WebApiTest_Click: UserId: {user_id}"));
+
+        if let Some(resp) = fetch_user_code(
+            &settings.monitors.mlm2pro.web_api.web_api_url,
+            user_id,
+            &self.ctx.logger,
+        )
+        .await
+        {
+            if resp.success {
+                if let Some(user) = resp.user {
+                    let code = user.code.unwrap_or_default();
+                    if !code.trim().is_empty() {
+                        self.ctx.update_settings(|s| {
+                            s.monitors.mlm2pro.web_api.web_api_device_id = user.id;
+                            s.monitors.mlm2pro.web_api.web_api_code = code.clone();
+                            s.monitors.mlm2pro.web_api.web_api_expire_date = user.expire_date;
+                        });
+                    } else {
+                        self.ctx.logger.warn(
+                            "WebApiTest: API returned empty code; keeping existing cached code.",
+                        );
+                    }
+                    self.ctx.logger.info(format!(
+                        "User ID: {}, Code: {}, Expire Date: {}",
+                        user.id,
+                        redact_value(&code),
+                        user.expire_date
+                    ));
+                }
+                self.ctx.set_lm_status("3RD PARTY TOKEN CHECK SUCCESSFUL");
+                return;
+            }
+        }
+        self.ctx.set_lm_status("3RD PARTY TOKEN CHECK FAILED");
+        self.ctx.logger.error("Failed to get a valid response.");
+    }
+}
+
+fn extract_characteristics(p: &Peripheral) -> DeviceChars {
+    let mut chars = DeviceChars {
+        handshake_request: None,
+        command: None,
+        configure: None,
+        events: None,
+        heartbeat: None,
+        measurement: None,
+        write_response: None,
+    };
+
+    for c in p.characteristics() {
+        if c.uuid == HANDSHAKE_REQUEST_UUID {
+            chars.handshake_request = Some(c);
+        } else if c.uuid == COMMAND_UUID {
+            chars.command = Some(c);
+        } else if c.uuid == CONFIGURE_UUID {
+            chars.configure = Some(c);
+        } else if c.uuid == EVENTS_UUID {
+            chars.events = Some(c);
+        } else if c.uuid == HEARTBEAT_UUID {
+            chars.heartbeat = Some(c);
+        } else if c.uuid == MEASUREMENT_UUID {
+            chars.measurement = Some(c);
+        } else if c.uuid == WRITE_RESPONSE_UUID {
+            chars.write_response = Some(c);
+        }
+    }
+    chars
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_value_masks_sensitive_values() {
+        assert_eq!(redact_value(""), "<empty>");
+        let redacted = redact_value("live-value-12345");
+        assert_eq!(redacted, "<redacted len=16>");
+        assert!(!redacted.contains("tok_live"));
+    }
+
+    #[test]
+    fn arm_and_disarm_command_bytes_match_protocol() {
+        assert_eq!(CMD_ARM, [0x01, 0x0D, 0x00, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(CMD_DISARM, [0x01, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    fn test_manager(tag: &str) -> (BluetoothManager, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "mlm2pro-bluetooth-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        (BluetoothManager::new(ctx), dir)
+    }
+
+    /// The reconnect loop used to search again right after a disconnect.
+    #[tokio::test]
+    async fn nothing_connects_by_itself_after_a_user_disconnect() {
+        let (mgr, dir) = test_manager("stay");
+        assert!(mgr.may_auto_connect(true));
+        assert!(!mgr.may_auto_connect(false));
+
+        mgr.disconnect().await;
+        assert!(!mgr.may_auto_connect(true));
+        mgr.discover_and_connect().await;
+        assert_eq!(mgr.ctx.snapshot().lm_status, "DISCONNECTED");
+        assert!(!mgr.searching.load(Ordering::SeqCst));
+
+        // A link that was dropped for other reasons may come back.
+        mgr.set_user_disconnected(false);
+        mgr.tear_down_link().await;
+        assert!(mgr.may_auto_connect(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A write found the connection closed while the status still said CONNECTED.
+    #[tokio::test]
+    async fn a_lost_link_is_dropped_once_and_may_come_back() {
+        let (mgr, dir) = test_manager("lost");
+        let link_up = || async {
+            *mgr.chars.lock().await = Some(DeviceChars {
+                handshake_request: None,
+                command: None,
+                configure: None,
+                events: None,
+                heartbeat: None,
+                measurement: None,
+                write_response: None,
+            });
+            mgr.is_armed.store(true, Ordering::SeqCst);
+            mgr.heartbeat_running.store(true, Ordering::SeqCst);
+            mgr.ctx.set_lm_status("CONNECTED, READY");
+            mgr.connection_gen.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let lost = link_up().await;
+        mgr.drop_lost_link(lost).await;
+        assert_eq!(mgr.ctx.snapshot().lm_status, "DISCONNECTED");
+        assert!(mgr.chars.lock().await.is_none());
+        assert!(!mgr.is_armed() && !mgr.heartbeat_running.load(Ordering::SeqCst));
+        assert!(!mgr.is_current_gen(lost));
+        assert!(mgr.may_auto_connect(true), "the user did not disconnect");
+
+        // A late report about the old link leaves the new one alone.
+        let new = link_up().await;
+        mgr.drop_lost_link(lost).await;
+        assert_eq!(mgr.ctx.snapshot().lm_status, "CONNECTED, READY");
+        assert!(mgr.is_current_gen(new) && mgr.is_armed());
+
+        // The user's disconnect still counts when its own writes fail.
+        mgr.disconnect().await;
+        mgr.ctx.set_lm_status("as it was");
+        mgr.drop_lost_link(mgr.connection_gen.load(Ordering::SeqCst)).await;
+        assert_eq!(mgr.ctx.snapshot().lm_status, "as it was");
+        assert!(!mgr.may_auto_connect(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `5, 0` answers ARM and is followed by `2`.
+    #[tokio::test]
+    async fn event_5_tells_disarmed_from_armed() {
+        let (mgr, dir) = test_manager("event5");
+        mgr.ctx.logger.set_level(crate::logger::LogLevel::Debug);
+        let event = |code: u8, value: u8| {
+            let mut plain = [0u8; 20];
+            (plain[0], plain[1]) = (code, value);
+            scramble(&plain, &APP_SEED).unwrap()
+        };
+        let status = || mgr.ctx.snapshot().lm_status;
+        mgr.handle_event_notification(&event(5, 1)).await;
+        assert_eq!(status(), "CONNECTED, DISARMED");
+        mgr.handle_event_notification(&event(5, 0)).await;
+        assert_eq!(status(), "CONNECTED, DISARMED", "ready comes with 2");
+        mgr.handle_event_notification(&event(2, 0)).await;
+        assert_eq!(status(), "CONNECTED, READY");
+        let log = || std::fs::read_to_string(dir.join("appLog.log")).unwrap();
+        assert!(log().contains("device armed"), "{}", log());
+        assert!(!log().contains("unhandled EVENT"), "{}", log());
+        mgr.handle_event_notification(&event(5, 9)).await;
+        assert!(log().contains("unhandled EVENT code 5"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Disconnect, then Connect before the old search has noticed.
+    #[tokio::test]
+    async fn a_disconnect_cancels_the_running_search_for_good() {
+        let (mgr, dir) = test_manager("cancel");
+        let begin_search = || {
+            let cancel_gen = mgr.cancel_gen.load(Ordering::SeqCst);
+            mgr.search_gen.store(cancel_gen, Ordering::SeqCst);
+        };
+        begin_search();
+        assert!(!mgr.search_cancelled());
+        mgr.disconnect().await;
+        tokio::time::timeout(Duration::from_secs(1), mgr.until_search_cancelled())
+            .await
+            .expect("cancelled");
+        mgr.set_user_disconnected(false);
+        assert!(mgr.search_cancelled(), "only a new search may go on");
+        begin_search();
+        assert!(!mgr.search_cancelled());
+
+        // Connect waits for the old search, and a later Disconnect wins.
+        mgr.searching.store(true, Ordering::SeqCst);
+        mgr.cancel_gen.fetch_add(1, Ordering::SeqCst);
+        let mut connect = Box::pin(mgr.manual_connect());
+        tokio::time::timeout(Duration::from_millis(150), &mut connect)
+            .await
+            .expect_err("waits");
+        mgr.disconnect().await;
+        tokio::time::timeout(Duration::from_secs(1), connect)
+            .await
+            .expect("given up");
+        assert_eq!(mgr.ctx.snapshot().lm_status, "DISCONNECTED");
+        assert!(!mgr.may_auto_connect(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DEF-05 regression: the WRITE_RESPONSE queue must stay bounded at 64
+    /// (matching the OpenConnect writer bound), not the drop-prone 16.
+    #[test]
+    fn write_response_queue_capacity_is_64() {
+        assert_eq!(WRITE_RESPONSE_QUEUE_CAPACITY, 64);
+    }
+
+    /// DEF-05 regression: an handshake WRITE_RESPONSE (type byte `2`) runs its slow
+    /// WebAPI code fetch on a *detached* task, so the sequential response
+    /// worker is not head-of-line blocked behind it. With the old inline
+    /// `await`, this call would block for the full fetch window and the 200 ms
+    /// guard below would fire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handshake_write_response_does_not_block_worker() {
+        // Isolated data dir — never touches user config.
+        let dir = std::env::temp_dir().join(format!(
+            "mlm2pro-def05-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Local endpoint that accepts the TLS connection but never responds,
+        // stalling `fetch_user_code` well past the assertion window.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock = tokio::spawn(async move {
+            if let Ok((held, _peer)) = listener.accept().await {
+                // Hold the connection ~700 ms without completing a handshake.
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                drop(held);
+            }
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.web_api.web_api_url = format!("https://127.0.0.1:{port}/");
+        });
+        let mgr = BluetoothManager::new(ctx.clone());
+        let conn_gen = mgr.connection_gen.load(Ordering::SeqCst);
+
+        // Handshake response: type=2, status=0, then a 4-byte LE user id (42).
+        let payload: Vec<u8> = vec![2, 0, 0x2a, 0x00, 0x00, 0x00];
+
+        // Dispatch must return immediately (detached fetch), not block.
+        let res = tokio::time::timeout(Duration::from_millis(200), async {
+            mgr.handle_write_response(&payload, conn_gen).await;
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "handshake WRITE_RESPONSE must not block the worker on the WebAPI fetch"
+        );
+
+        // Let the detached fetch finish (mock closes at ~700 ms) so the runtime
+        // does not tear down a task mid-I/O, then clean up.
+        let _ = tokio::time::timeout(Duration::from_millis(1500), mock).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Isolated temp data dir for manager tests (never touches user config).
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mlm2pro-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// DEF-05 regression: a stale-generation `handle_handshake_write_response` that
+    /// starts AFTER the connection generation moved on must not touch shared
+    /// state at all — no `lm_status`, no `web_api_user_id` settings write, no
+    /// snackbar, and not even a WebAPI fetch attempt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_handshake_entry_does_not_touch_state_or_fetch() {
+        let dir = temp_test_dir("def05-stale-entry");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+
+        // Mock that would stall a fetch if one were attempted (holds any
+        // accepted connection 400 ms and counts accepts).
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_mock = accepts.clone();
+        let mock = tokio::spawn(async move {
+            while let Ok((held, _)) = listener.accept().await {
+                accepts_mock.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(held);
+            }
+        });
+
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.web_api.web_api_url = format!("https://127.0.0.1:{port}/");
+        });
+        let mgr = BluetoothManager::new(ctx.clone());
+        let stale_gen = mgr.connection_gen.load(Ordering::SeqCst);
+
+        // A newer connection generation takes over and writes its own markers.
+        mgr.connection_gen.fetch_add(1, Ordering::SeqCst);
+        ctx.set_lm_status("NEWER-GEN-STATUS");
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.web_api.web_api_user_id = 999;
+        });
+        ctx.show_snackbar("NEWER-GEN-SNACKBAR", 5);
+
+        // Handshake response for the STALE generation (type=2, status=0, user 42).
+        let payload: Vec<u8> = vec![2, 0, 0x2a, 0x00, 0x00, 0x00];
+        mgr.handle_handshake_write_response(&payload, stale_gen).await;
+
+        // Give a (wrongly) unguarded task time to attempt the fetch.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            0,
+            "stale handshake must not even attempt the WebAPI fetch"
+        );
+        assert_eq!(ctx.snapshot().lm_status, "NEWER-GEN-STATUS");
+        assert_eq!(
+            ctx.get_settings().monitors.mlm2pro.web_api.web_api_user_id,
+            999
+        );
+        assert_eq!(
+            ctx.snapshot().snackbar.as_ref().map(|s| s.0.as_str()),
+            Some("NEWER-GEN-SNACKBAR")
+        );
+
+        mock.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DEF-05 regression: a stale-generation handshake task already in flight (slow
+    /// WebAPI fetch) must not overwrite `lm_status`, WebAPI settings, or
+    /// snackbars belonging to a newer connection generation when it completes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_handshake_completion_after_gen_bump_does_not_clobber_newer_state() {
+        let dir = temp_test_dir("def05-stale-complete");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+
+        // Mock: accepts one connection, signals readiness, holds ~600 ms, then
+        // drops it so the in-flight TLS fetch errors out deterministically.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(false);
+        let mock = tokio::spawn(async move {
+            if let Ok((held, _)) = listener.accept().await {
+                let _ = ready_tx.send(true);
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                drop(held);
+            }
+        });
+
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.web_api.web_api_url = format!("https://127.0.0.1:{port}/");
+        });
+        let mgr = BluetoothManager::new(ctx.clone());
+        let conn_gen = mgr.connection_gen.load(Ordering::SeqCst);
+
+        let payload: Vec<u8> = vec![2, 0, 0x2a, 0x00, 0x00, 0x00];
+        let task = {
+            let mgr = mgr.clone();
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                mgr.handle_handshake_write_response(&payload, conn_gen).await;
+            })
+        };
+
+        // Wait until the fetch is actually in flight (mock accepted).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !*ready_rx.borrow_and_update() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fetch must reach the mock");
+
+        // Newer connection generation takes over and writes its own markers.
+        mgr.connection_gen.fetch_add(1, Ordering::SeqCst);
+        ctx.set_lm_status("NEWER-GEN-STATUS");
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.web_api.web_api_code = "NEWER-GEN-CODE".to_string();
+        });
+        ctx.show_snackbar("NEWER-GEN-SNACKBAR", 5);
+
+        // Let the stale task finish (mock drops at ~600 ms; fetch errors out).
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("stale handshake task must finish")
+            .unwrap();
+
+        let snap = ctx.snapshot();
+        assert_eq!(
+            snap.lm_status, "NEWER-GEN-STATUS",
+            "stale handshake completion must not overwrite lm_status"
+        );
+        assert_eq!(
+            ctx.get_settings().monitors.mlm2pro.web_api.web_api_code,
+            "NEWER-GEN-CODE"
+        );
+        assert_eq!(
+            snap.snackbar.as_ref().map(|s| s.0.as_str()),
+            Some("NEWER-GEN-SNACKBAR")
+        );
+
+        let _ = mock.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DEF-05 regression: repeated type-2 WRITE_RESPONSEs on the SAME
+    /// connection generation must not launch concurrent handshake tasks (racing
+    /// `fetch_user_code` / interleaved CONFIG writes). The second response is
+    /// skipped while the first handshake is in flight; the slot is released when
+    /// the owning task exits so a later response can fetch again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_type2_responses_do_not_launch_concurrent_handshake() {
+        let dir = temp_test_dir("def05-dedup");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+
+        // Mock counts accepted connections; holds each ~500 ms so the fetch
+        // stays in flight across both dispatches.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_mock = accepts.clone();
+        let mock = tokio::spawn(async move {
+            while let Ok((held, _)) = listener.accept().await {
+                accepts_mock.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                drop(held);
+            }
+        });
+
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.web_api.web_api_url = format!("https://127.0.0.1:{port}/");
+        });
+        let mgr = BluetoothManager::new(ctx.clone());
+        let conn_gen = mgr.connection_gen.load(Ordering::SeqCst);
+        let payload: Vec<u8> = vec![2, 0, 0x2a, 0x00, 0x00, 0x00];
+
+        // Two type-2 responses on the SAME generation, back to back.
+        mgr.handle_write_response(&payload, conn_gen).await;
+        mgr.handle_write_response(&payload, conn_gen).await;
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "duplicate type-2 response must not launch a concurrent handshake fetch"
+        );
+
+        // Wait for the first handshake task to finish (mock drops at ~500 ms) so
+        // the slot is released, then a NEW response must be able to fetch.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        mgr.handle_write_response(&payload, conn_gen).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "handshake slot must be released when the owning task exits"
+        );
+
+        mock.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DEF-05 polish: the RAII slot guard held by the detached handshake task
+    /// releases the per-generation handshake slot on drop — normal exit, abort, and
+    /// panic unwind all run `Drop` — so a generation's slot can never stay
+    /// permanently claimed. A stale generation's guard must not release a slot
+    /// a newer generation has taken over.
+    #[test]
+    fn handshake_slot_guard_releases_slot_on_drop() {
+        let dir = temp_test_dir("def05-slot-guard");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let mgr = BluetoothManager::new(ctx);
+
+        let gen = mgr.connection_gen.load(Ordering::SeqCst);
+        assert!(mgr.claim_handshake_slot(gen), "first claim must succeed");
+
+        // Guard drop (what abort/panic unwind does to the task) releases it.
+        {
+            let _slot_guard = HandshakeSlotGuard::new(&mgr, gen);
+        }
+        assert_eq!(
+            mgr.handshake_inflight_gen.load(Ordering::SeqCst),
+            HANDSHAKE_SLOT_IDLE,
+            "guard drop must release the handshake slot"
+        );
+        assert!(
+            mgr.claim_handshake_slot(gen),
+            "slot must be claimable again after guard drop"
+        );
+
+        // A newer generation takes the slot over; dropping the STALE
+        // generation's guard must not release the newer owner's slot.
+        let newer_gen = gen + 1;
+        assert!(mgr.claim_handshake_slot(newer_gen), "newer gen takes over");
+        {
+            let _stale_guard = HandshakeSlotGuard::new(&mgr, gen);
+        }
+        assert_eq!(
+            mgr.handshake_inflight_gen.load(Ordering::SeqCst),
+            newer_gen,
+            "stale guard must not release a newer generation's slot"
+        );
+        mgr.release_handshake_slot(newer_gen);
+        assert_eq!(mgr.handshake_inflight_gen.load(Ordering::SeqCst), HANDSHAKE_SLOT_IDLE);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M1: `[2, 1, ..]` must surface "3RD PARTY TOKEN EXPIRED" even while a handshake task
+    /// of the same connection holds the slot, and must leave that slot alone.
+    #[tokio::test]
+    async fn code_expired_is_reported_while_handshake_is_in_flight() {
+        let dir = temp_test_dir("m1-expired");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let mgr = BluetoothManager::new(ctx.clone());
+        let gen = mgr.connection_gen.load(Ordering::SeqCst);
+        assert!(mgr.claim_handshake_slot(gen));
+
+        mgr.handle_write_response(&[2, 1, 0, 0, 0, 0], gen).await;
+        assert_eq!(
+            ctx.snapshot().lm_status,
+            "3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP"
+        );
+        assert_eq!(mgr.handshake_inflight_gen.load(Ordering::SeqCst), gen);
+
+        // A rejection from a superseded connection says nothing about this one.
+        mgr.connection_gen.fetch_add(1, Ordering::SeqCst);
+        ctx.set_lm_status("NEWER-GEN-STATUS");
+        mgr.handle_write_response(&[2, 1, 0, 0, 0, 0], gen).await;
+        assert_eq!(ctx.snapshot().lm_status, "NEWER-GEN-STATUS");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// I1: an handshake task dropped before its first poll still frees the slot. On a
+    /// current-thread runtime the spawned task cannot run until we yield, so
+    /// shutting the runtime down drops it unpolled.
+    #[test]
+    fn handshake_slot_is_released_when_the_task_is_never_polled() {
+        let dir = temp_test_dir("i1-unpolled");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let mgr = BluetoothManager::new(ctx);
+        let gen = mgr.connection_gen.load(Ordering::SeqCst);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(mgr.handle_write_response(&[2, 0, 0x2a, 0, 0, 0], gen));
+        assert_eq!(mgr.handshake_inflight_gen.load(Ordering::SeqCst), gen);
+        drop(rt);
+        assert_eq!(mgr.handshake_inflight_gen.load(Ordering::SeqCst), HANDSHAKE_SLOT_IDLE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
