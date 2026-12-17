@@ -1224,8 +1224,9 @@ mod tests {
     fn pump_without_ffmpeg_reports_missing_instead_of_panicking() {
         let mut pump = FramePump::default();
         let res = pump.start_live_with("rtsp://192.0.2.99/live", 16, 16, 5, RtspTransport::Tcp);
-        if let Err(e) = res {
-            assert!(e.contains("FFmpeg"));
+        // Only fails where ffmpeg is missing, as on the CI runners.
+        if res.is_err() {
+            assert_eq!(pump.status(), PumpStatus::FfmpegMissing);
         }
         pump.stop();
         assert!(!pump.is_running());
