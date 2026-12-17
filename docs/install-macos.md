@@ -1,12 +1,12 @@
 # Installing on macOS
 
-This guide covers downloading the right Mac version, getting past Apple's "cannot be opened" warning, allowing Bluetooth and Camera access, and installing the optional FFmpeg video tool.
+This guide covers downloading the right Mac version, getting past Apple's "cannot be opened" warning and allowing Bluetooth and Camera access. FFmpeg, which the app needs for video, comes with the app.
 
 ## What You Need
 
 - **A Mac with Bluetooth** (every modern Mac has it).
 - **Your MLM2PRO, charged and powered on.**
-- **Optional: FFmpeg**, only for the alignment camera and shot video replays.
+- **FFmpeg**, used by the alignment camera and shot video replays, comes with the app: nothing to install.
 
 ## Step 1: Find Out Which Mac You Have
 
@@ -85,40 +85,14 @@ The first time the app uses them, macOS asks for permission:
 
 > **Note:** Bluetooth pairing in macOS System Settings is **not** needed. The app finds the MLM2PRO by itself in both connection modes.
 
-## Step 6: Install FFmpeg (Optional, for Video)
+## Step 6: FFmpeg for Video (comes with the app)
 
-**FFmpeg** is a free video tool. The app uses it for the live **Alignment** camera and **shot video replays**. Everything else works without it.
+**FFmpeg** is a free video tool. The app uses it for the live **Alignment** camera and **shot video replays**. The Mac app **bundles its own FFmpeg** next to the app program, signed with the app, so there is **nothing to install**: both work out of the box.
 
-When you open an app from Finder, macOS gives it a very short search path, so the app also checks the standard Homebrew and MacPorts folders on its own: `/opt/homebrew/bin` (Apple Silicon Homebrew), `/usr/local/bin` (Intel Homebrew), and `/opt/local/bin` (MacPorts).
+**Fallback, only if the bundled one is ever missing** (an incomplete copy, say): when you open an app from Finder, macOS gives it a very short search path, so the app also checks the standard Homebrew and MacPorts folders on its own: `/opt/homebrew/bin` (Apple Silicon Homebrew), `/usr/local/bin` (Intel Homebrew), and `/opt/local/bin` (MacPorts). Put an FFmpeg into one of them:
 
-**Option A: Homebrew (recommended)**
-
-Homebrew is a free, popular tool for installing programs on a Mac.
-
-1. Open **Terminal**.
-2. Check whether Homebrew is already installed:
-
-```bash
-brew --version
-```
-
-3. If you see **command not found**, install Homebrew by following the one-line instructions at [brew.sh](https://brew.sh). Read the end of its output: on Apple Silicon it shows two or three extra **"Next steps"** commands to add Homebrew to your PATH. Run those too.
-4. Install FFmpeg:
-
-```bash
-brew install ffmpeg
-```
-
-5. This can take a few minutes. When it finishes, check it:
-
-```bash
-ffmpeg -version
-```
-
-**Option B: Manual download**
-
-1. Download a ready-made macOS FFmpeg build (a single `ffmpeg` file) from a trusted source linked on [ffmpeg.org/download.html](https://ffmpeg.org/download.html). Make sure it matches your Mac type (Apple Silicon or Intel).
-2. Copy it into `/usr/local/bin` so the app can find it:
+1. **Homebrew:** in **Terminal**, `brew install ffmpeg` (install Homebrew first from [brew.sh](https://brew.sh) if `brew --version` says command not found).
+2. **Or a manual download:** a ready-made macOS FFmpeg build (a single `ffmpeg` file) from a trusted source linked on [ffmpeg.org/download.html](https://ffmpeg.org/download.html), matching your Mac type, copied to `/usr/local/bin`:
 
 ```bash
 sudo mkdir -p /usr/local/bin
@@ -127,11 +101,9 @@ sudo chmod +x /usr/local/bin/ffmpeg
 xattr -d com.apple.quarantine /usr/local/bin/ffmpeg
 ```
 
-3. Check it with `ffmpeg -version`.
+3. Check with `ffmpeg -version`.
 
-> **Why not inside the .app?** Adding files inside **MLM2PRO-BT-APP.app** breaks its signature and can trigger the "damaged" warning again. `/usr/local/bin` is the safe spot.
-
-**Last step:** **Quit and reopen MLM2PRO-BT-APP** after installing FFmpeg.
+**Last step:** nothing to do for the bundled FFmpeg. Only after installing a fallback one: **quit and reopen MLM2PRO-BT-APP**.
 
 ## Optional: Connect the MLM2PRO by USB Cable
 

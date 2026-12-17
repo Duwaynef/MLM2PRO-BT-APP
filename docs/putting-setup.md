@@ -36,9 +36,8 @@ Most people should use **Built-in Putting**.
 **Step 1: Turn putting on**
 
 1. Open **Settings** -> **Putting**.
-2. Tick **Enable Putting**.
+2. Tick **Enable Putting** — it saves as soon as you tick it.
 3. Make sure **Use Built-in Putting** is ticked.
-4. Click **Save Settings**.
 
 The **Putting** card on the **Home** page should now say **Enabled** with the status **CONNECTED, READY**. If it does not, click **Connect** on that card.
 
@@ -148,7 +147,7 @@ Use this only if you already rely on the standalone tracker.
    - **Only Run When Putter Is Selected:** Starts the external app only when you pick the putter.
    - **Hide External App Console Window**, **Auto-Hide Camera Window**, **Keep Camera Window on Top**, **Hide External App Logs**.
    - **Extra Startup Options (External App):** Extra command-line options passed to ball_tracking.exe.
-6. Click **Save Settings**.
+6. If you typed into any of the boxes, click **Save** next to it.
 
 The external app sends putts to this app on **Putting Port 8888** (shown read-only). This app listens on all network interfaces, so ball_tracking.exe can even run on another PC on your network as long as your firewall allows TCP port 8888.
 

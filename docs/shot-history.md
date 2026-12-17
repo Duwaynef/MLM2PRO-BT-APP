@@ -70,7 +70,7 @@ In **Settings** -> **Launch Monitor**, set **Shot Export Folder**:
 - **A full path** (for example `D:\Golf\Exports` or `/home/me/Golf`): that exact folder.
 - **A short name** (for example `MyExports`): a folder with that name inside the data folder.
 
-Click **Save Settings** after changing it. The folder is created for you if it does not exist.
+Click **Save** next to **Shot Export Folder** after changing it. The folder is created for you if it does not exist.
 
 > **Tip:** In your spreadsheet, filter by **Club** and use an average formula on **BallSpeed** or **SpinRate** to build quick per-club stats for your session.
 

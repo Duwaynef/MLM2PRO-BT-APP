@@ -2,7 +2,7 @@
 
 This page explains the two ways MLM2PRO-BT-APP can talk to your Rapsodo MLM2PRO, how to set each one up step by step, and how to keep the connection rock solid.
 
-You choose the mode in **Settings** -> **Launch Monitor** -> **Connection Mode**. Remember to click **Save Settings** at the bottom of the Settings page after changing it.
+You choose the mode in **Settings** -> **Launch Monitor** -> **Connection Mode**. It is saved as soon as you pick it. While the unit is connected or connecting, the app first asks **Switch now?** because the switch disconnects it; while it is not, the switch happens at once.
 
 ## The Two Modes in Plain English
 
@@ -50,9 +50,7 @@ You choose the mode in **Settings** -> **Launch Monitor** -> **Connection Mode**
 **Step 3: Pick the mode in the app**
 
 1. Open **Settings** -> **Launch Monitor**.
-2. Set **Connection Mode** to **Bluetooth Only (3rd-Party)**.
-3. Leave **Auto-Connect Launch Monitor** checked so it connects on its own.
-4. Click **Save Settings**.
+2. Set **Connection Mode** to **Bluetooth Only (3rd-Party)**; it saves at once.
 
 **Step 4: Connect and play**
 
@@ -75,16 +73,14 @@ In this mode the app uses Bluetooth to wake the MLM2PRO and hand it your Wi-Fi d
 **Step 1: Pick the mode**
 
 1. Open **Settings** -> **Launch Monitor**.
-2. Set **Connection Mode** to **Wi-Fi + Bluetooth (Full Features)**.
-3. Click **Save Settings**.
+2. Set **Connection Mode** to **Wi-Fi + Bluetooth (Full Features)**; it saves at once.
 
 **Step 2: Enter your Wi-Fi details**
 
 1. Go to **Settings** -> **Wi-Fi Setup**.
-2. Type your **Wi-Fi Network Name** (also called the SSID), or click **Scan Networks** and choose yours from **Nearby Networks**.
-3. Type your **Wi-Fi Password**. Tick **Show** to double-check it. The password is stored encrypted on your computer.
-4. Pick a **Tracking Mode**: **Indoor**, **Outdoor**, **Practice**, or **Range**, to match where you are hitting.
-5. Click **Save Settings**.
+2. Type your **Wi-Fi Network Name** (also called the SSID), or click **Scan Networks** and choose yours from **Nearby Networks**. A **Scan** fills the box; click **Save** next to it to keep it.
+3. Type your **Wi-Fi Password** and click **Save** next to it. Tick **Show** to double-check it. The password is stored encrypted on your computer.
+4. Pick a **Tracking Mode**: **Indoor** or **Outdoor**, to match where you are hitting; it saves at once. (Files from older apps that hold the unit's Practice or Range codes load without a warning and show Indoor.)
 
 You can also skip this: as long as no Wi-Fi is set up, **Connect** on the **Home** page opens a **Wi-Fi Setup** window. Choose **Home Wi-Fi** (click **Scan for Networks** and pick yours, or type its name, then enter the password) or **Hotspot** (see **Direct Connect** below), and click **Save & Connect**. With Home Wi-Fi this also turns on **Automatically Send Wi-Fi Settings on Connect**, so step 3 is done for you.
 
@@ -121,7 +117,7 @@ Use Direct Connect where there is no suitable Wi-Fi network, or where you do not
 
 **Step by step**
 
-1. Open **Settings** -> **Wi-Fi Setup**, set **Wi-Fi Mode** to **Direct Connect (MLM2PRO Hotspot)** and click **Save Settings**. The app reconnects and the unit's hotspot appears in the **MLM2PRO Hotspot** panel.
+1. Open **Settings** -> **Wi-Fi Setup** and set **Wi-Fi Mode** to **Direct Connect (MLM2PRO Hotspot)**. The switch rebuilds the session, so while the unit is connected the app asks **Switch now?** first. It then reconnects and the unit's hotspot appears in the **MLM2PRO Hotspot** panel.
 2. If the computer did not join by itself (it tries for about a minute or two), join it manually from your operating system's Wi-Fi list using the **Hotspot Name** and **Hotspot Password** shown there (each has a **Copy** button). The app notices and connects. The unit keeps the same hotspot until it is restarted or switched back.
 3. Once the computer is on the hotspot the status line reads **CONNECTED** as usual, and **IP Address** shows `192.168.35.1`.
 
@@ -140,7 +136,7 @@ The app can also work with **Square Golf** launch monitors over Bluetooth. This 
 
 1. Close the **Square Golf** app on your phone. The unit only accepts one connection at a time.
 2. Turn the unit on. Do **not** pair it in your computer's Bluetooth settings.
-3. In **Settings** -> **Launch Monitor**, set **Launch Monitor** to **Square Golf (Home / Omni)**, and click **Save Settings**. The app switches over within a few seconds; there is no need to restart it.
+3. In **Settings** -> **Launch Monitor**, set **Launch Monitor** to **Square Golf (Home / Omni)**. The app switches over within a few seconds — it asks **Switch now?** first while the unit is connected; there is no need to restart it.
 4. On the **Home** page, click **Connect** if it does not connect by itself, then load into a round or the range.
 
 The **Square Golf** card on the **Home** page shows what the unit sees: **No Ball**, **Move Ball** (orange) or **Ball Ready** (green). The **Ball Position** button at the top opens the position window at any time; opened that way, it stays open until you close it. The window starts near the bottom right corner of your main screen, or the screen and corner you pick in the settings, and remembers where you move it and how large you make it. The light square is the hitting area, 15 x 15 cm (6 x 6 in) on a Home and 25 x 25 cm (10 x 10 in) on an Omni. The ball can lie anywhere inside it.
@@ -176,7 +172,7 @@ The **MLM2XPRO** is its own entry in the **Launch Monitor** list, separate from 
 
 1. Close the Rapsodo app on your phone.
 2. Turn the unit on.
-3. In **Settings** -> **Launch Monitor**, set **Launch Monitor** to **Rapsodo MLM2XPRO**, and click **Save Settings**.
+3. In **Settings** -> **Launch Monitor**, set **Launch Monitor** to **Rapsodo MLM2XPRO**; it saves at once.
 4. On the **Home** page, click **Connect** if it does not connect by itself.
 
 The **MLM2XPRO** section on the Settings page sets the ball, session type, air pressure, temperature and sleep times. If your unit is not found, enter part of its Bluetooth name under **Extra Device Name**.
@@ -191,6 +187,7 @@ These live in **Settings** -> **Launch Monitor**:
 
 - **Auto-Connect Launch Monitor:** Connects as soon as the app opens and keeps trying in the background. Leave this on.
 - **Wake Launch Monitor Automatically:** Wakes the unit if it has gone to sleep.
+- **Ball:** The ball you play, which is what the unit reports your shots for. The default is **Callaway RPT (came with the MLM2PRO)**, the ball the unit ships with; change it only when you play a different one, because the unit corrects spin and flight per ball. It applies in Wi-Fi and USB mode as soon as you save, and over Bluetooth from the next connection on.
 - **Reconnect Wait Time:** How many seconds to wait between reconnect attempts after the connection drops (default **10 s**).
 - **Auto-Disarm Between Shots (Not for Driving Range):** Lets the simulator disarm the unit between shots. Leave this **off** on driving ranges, where shots come quickly one after another.
 - **Device Name:** Read-only. Shows the unit the app last connected to.

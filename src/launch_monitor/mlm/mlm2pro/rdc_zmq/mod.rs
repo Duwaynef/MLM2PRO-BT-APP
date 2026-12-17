@@ -383,6 +383,12 @@ impl RdcZmqClient {
         }
     }
 
+    /// The ball the user plays, as the unit knows it.
+    fn ball_type(&self) -> i32 {
+        let settings = self.ctx.get_settings();
+        settings.monitors.mlm2pro.ball_type.wire_id()
+    }
+
     /// Queue a user session sync (`SetSessionInfo` 10008) — the FW 4.x
     /// counterpart of the legacy `MLMSessionInfo` (4003) sync (§8.9).
     pub fn sync_session_info(
@@ -398,8 +404,7 @@ impl RdcZmqClient {
         match self.sender() {
             Some(tx) => {
                 let _ = tx.send(RdcOutbound::SessionInfo(SessionInfoParams {
-                    // BT_Premium — the bridge has no ball context.
-                    ball_type: 0,
+                    ball_type: self.ball_type(),
                     session_type,
                     barometer,
                     temperature,

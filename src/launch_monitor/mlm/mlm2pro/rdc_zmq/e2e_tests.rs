@@ -1173,4 +1173,127 @@ async fn tc_e2e09_session_stays_disarmed_until_asked_to_arm() {
         h.client.disconnect_and_wait(Duration::from_secs(30)).await;
         h.cleanup();
     }
+
+}
+
+/// The ball the user plays rides in every `SetSessionInfo` (`10008`), and
+/// only the ball or the hand put a new one on the wire: the monitor's
+/// [`SessionSyncGate`](crate::launch_monitor::mlm2pro::monitor::SessionSyncGate)
+/// decides that, in `settings_changed` -> `sync_player_info` ->
+/// `sync_session_info`, which is what this drives against the real worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tc_e2e13_session_info_carries_the_ball() {
+    use crate::launch_monitor::mlm2pro::monitor::SessionSyncGate;
+    use crate::launch_monitor::mlm2pro::settings::BallType;
+    use crate::launch_monitor::mlm2pro::rdc_zmq::{DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C};
+
+    let h = Harness::new("ball", ScriptOpts::default()).await;
+    h.connect().await;
+    wait_until(Instant::now() + Duration::from_secs(15), || {
+        (h.log().count(10002) >= 1).then_some(())
+    })
+    .await;
+    let first = h
+        .log()
+        .first_with(10008)
+        .expect("SetSessionInfo at session start")
+        .clone();
+    assert_eq!(
+        first["Data"]["BallType"].as_i64(),
+        Some(BallType::default().wire_id() as i64),
+        "session start carries the default ball: {first}"
+    );
+
+    // The session's first sync always goes, whatever the settings say.
+    let mut gate = SessionSyncGate::default();
+    assert!(gate.should_sync(BallType::default(), "RH"));
+    h.client
+        .sync_session_info(0, DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C, 1);
+    wait_until(Instant::now() + Duration::from_secs(10), || {
+        (h.log().count(10008) >= 2).then_some(())
+    })
+    .await;
+
+    // A settings change unrelated to the ball or the hand sends nothing.
+    h.client.ctx.update_settings(|s| s.putting.putting_port = 1234);
+    assert!(!gate.should_sync(BallType::default(), "RH"));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        h.log().count(10008),
+        2,
+        "an unrelated change put no SetSessionInfo on the wire"
+    );
+
+    // A ball change reaches the unit through exactly one SetSessionInfo.
+    h.client.ctx.update_settings(|s| {
+        s.monitors.mlm2pro.ball_type = BallType::Premium
+    });
+    assert!(gate.should_sync(BallType::Premium, "RH"));
+    h.client
+        .sync_session_info(0, DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C, 1);
+    wait_until(Instant::now() + Duration::from_secs(10), || {
+        (h.log().count(10008) >= 3).then_some(())
+    })
+    .await;
+    let second = h
+        .log()
+        .commands
+        .iter()
+        .rev()
+        .find(|(id, _)| *id == 10008)
+        .map(|(_, v)| v)
+        .expect("second SetSessionInfo")
+        .clone();
+    assert_eq!(
+        second["Data"]["BallType"].as_i64(),
+        Some(BallType::Premium.wire_id() as i64),
+        "a ball saved during the session reaches the unit: {second}"
+    );
+    h.client.disconnect_and_wait(Duration::from_secs(30)).await;
+    h.cleanup();
+}
+
+/// A ball change made while the session is still being set up — the worker
+/// not [`ChainStage::Ready`](crate::launch_monitor::mlm2pro::rdc_zmq::ChainStage::Ready)
+/// yet — is not marked sent and lost: the sync is stashed and goes out,
+/// newest, when the session completes, so the unit ends up with the ball the
+/// user picked (A.17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tc_e2e14_ball_change_during_setup_reaches_the_unit() {
+    use crate::launch_monitor::mlm2pro::monitor::SessionSyncGate;
+    use crate::launch_monitor::mlm2pro::settings::BallType;
+    use crate::launch_monitor::mlm2pro::rdc_zmq::{
+        DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C,
+    };
+
+    let h = Harness::new("ball-setup", ScriptOpts::default()).await;
+    h.connect().await;
+    // The change lands while the chain is still starting, not Ready yet.
+    h.client.ctx.update_settings(|s| {
+        s.monitors.mlm2pro.ball_type = BallType::Premium
+    });
+    let mut gate = SessionSyncGate::default();
+    assert!(gate.should_sync(BallType::Premium, "RH"));
+    h.client
+        .sync_session_info(0, DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C, 1);
+    // The session completes and the stashed sync goes out with the new ball.
+    wait_until(Instant::now() + Duration::from_secs(15), || {
+        (h.log().count(10008) >= 2).then_some(())
+    })
+    .await;
+    let last = h
+        .log()
+        .commands
+        .iter()
+        .rev()
+        .find(|(id, _)| *id == 10008)
+        .map(|(_, v)| v.clone())
+        .expect("SetSessionInfo");
+    assert_eq!(
+        last["Data"]["BallType"].as_i64(),
+        Some(BallType::Premium.wire_id() as i64),
+        "the unit ends up with the newest ball: {last}"
+    );
+    h.client.disconnect_and_wait(Duration::from_secs(30)).await;
+    h.cleanup();
 }

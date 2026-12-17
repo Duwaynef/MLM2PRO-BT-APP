@@ -1,7 +1,7 @@
 //! A local clip's properties and all its frames, so that scrubbing can show any
 //! of them at once instead of waiting for a decoder to seek.
 
-use super::ffmpeg::{file_args, find_ffmpeg_for_host};
+use super::ffmpeg::{file_args, find_ffmpeg_for_host, hwaccel_failed, mark_hwaccel_failed};
 use super::Frame;
 use std::io::Read;
 use std::path::Path;
@@ -107,12 +107,27 @@ impl Drop for ClipFrames {
 impl ClipFrames {
     /// `wake` is called whenever there is something new to show.
     pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Self {
+        Self::open_with(path, wake, None)
+    }
+
+    /// Test hook: read the clip with this `ffmpeg` instead of the host's.
+    #[cfg(test)]
+    pub(crate) fn open_with_ffmpeg(
+        path: &Path,
+        wake: impl Fn() + Send + 'static,
+        exe: &Path,
+    ) -> Self {
+        Self::open_with(path, wake, Some(exe))
+    }
+
+    fn open_with(path: &Path, wake: impl Fn() + Send + 'static, exe: Option<&Path>) -> Self {
         let shared = Arc::new(Shared::default());
         let (path, thread_shared) = (path.to_path_buf(), shared.clone());
+        let exe = exe.map(|p| p.to_path_buf());
         let spawned = std::thread::Builder::new()
             .name("clip-frames".into())
             .spawn(move || {
-                load(&path, &thread_shared, &wake);
+                load(&path, &thread_shared, &wake, exe.as_deref());
                 let mut state = thread_shared.lock();
                 (state.probed, state.done) = (true, true);
                 drop(state);
@@ -177,8 +192,8 @@ impl ClipFrames {
     }
 }
 
-fn load(path: &Path, shared: &Shared, wake: &impl Fn()) {
-    let Some(exe) = find_ffmpeg_for_host() else {
+fn load(path: &Path, shared: &Shared, wake: &impl Fn(), exe_override: Option<&Path>) {
+    let Some(exe) = exe_override.map(Path::to_path_buf).or_else(find_ffmpeg_for_host) else {
         return;
     };
     let command = || {
@@ -216,37 +231,68 @@ fn load(path: &Path, shared: &Shared, wake: &impl Fn()) {
     shared.probed.notify_all();
     wake();
 
-    let child = command()
-        .args(file_args(
-            &path.to_string_lossy(),
-            0.0,
-            width,
-            height,
-            info.fps,
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else { return };
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut seq = 0;
-        while !shared.stop.load(Ordering::SeqCst) {
-            let mut rgb = vec![0; frame_len];
-            if stdout.read_exact(&mut rgb).is_err() {
-                break;
-            }
-            seq += 1;
-            shared.lock().frames.push(Arc::new(Frame {
+    // The first attempt asks for hardware decoding unless it already failed
+    // in this run of the app; a file whose decoder starts and then fails is
+    // read once more without it, from where the frames stopped.
+    let mut offset = 0.0;
+    let mut hwaccel = !hwaccel_failed();
+    // The attempt running now is the retry without -hwaccel.
+    let mut was_retry = false;
+    let mut seq = 0u64;
+    loop {
+        let child = command()
+            .args(file_args(
+                &path.to_string_lossy(),
+                offset,
                 width,
                 height,
-                rgb,
-                seq,
-            }));
+                info.fps,
+                hwaccel,
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else { return };
+        if let Some(mut stdout) = child.stdout.take() {
+            while !shared.stop.load(Ordering::SeqCst) {
+                let mut rgb = vec![0; frame_len];
+                if stdout.read_exact(&mut rgb).is_err() {
+                    break;
+                }
+                seq += 1;
+                shared.lock().frames.push(Arc::new(Frame {
+                    width,
+                    height,
+                    rgb,
+                    seq,
+                }));
+            }
         }
+        // The child ended by itself: reap it for its status instead of killing
+        // it. A stopped clip kills it, as before.
+        let exit = if shared.stop.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            child.wait().ok();
+            None
+        } else {
+            super::pump::reap_child(&mut child)
+        };
+        let failed = exit.is_some_and(|status| !status.success());
+        // The failure is remembered for the rest of the run only once the
+        // retry ended well: a broken file stays broken and must not switch
+        // hardware decoding off for every other file.
+        if was_retry && exit.is_some_and(|status| status.success()) {
+            mark_hwaccel_failed();
+        }
+        if shared.stop.load(Ordering::SeqCst) || !failed || !hwaccel {
+            break;
+        }
+        hwaccel = false;
+        was_retry = true;
+        // Continue where the frames stopped: no frame twice, none missing.
+        offset = seq as f64 / info.fps as f64;
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -356,5 +402,66 @@ At least one output file must be specified";
         wait_done(&clip);
         assert!(clip.frame(0).is_none() && !clip.is_sharp(1));
         assert_eq!(clip.duration(), None);
+    }
+
+    /// A clip whose hardware decode fails mid-read is read once more without
+    /// it, from where the frames stopped: no frame twice, none missing (C).
+    #[test]
+    #[cfg(unix)]
+    fn clip_retries_without_hwaccel_from_where_frames_stopped() {
+        use crate::video::ffmpeg::{lock_for_tests, reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
+        let _hw = lock_for_tests();
+        reset_hwaccel_failed_for_tests();
+        let dir = std::env::temp_dir().join(format!("mlm2pro-clip-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = stub_ffmpeg_script(&dir, "stub", 3, 6, 1, 0, false, &dir.join("log.txt"));
+        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), || {}, &stub);
+        let info = clip.wait_info().expect("probed");
+        assert_eq!((info.width, info.height, info.fps), (2, 2, 10));
+        wait_done(&clip);
+        let first: Vec<u8> = (0..9)
+            .map(|i| clip.frame(i).expect("frame").rgb[0])
+            .collect();
+        assert_eq!(
+            first,
+            [b'A'; 3].into_iter().chain([b'B'; 6]).collect::<Vec<u8>>(),
+            "the frames continue where they stopped"
+        );
+        assert_eq!(clip.frame(99).expect("past the end").rgb[0], b'B');
+        assert!((clip.duration().unwrap() - 0.9).abs() < 1e-9);
+        let text = std::fs::read_to_string(dir.join("log.txt")).unwrap();
+        // The probe call is not a frame call.
+        let calls: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("pipe:1"))
+            .collect();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[1].contains("-ss 0.300"), "{calls:?}");
+        // The retry ended well, so the failure is remembered.
+        assert!(crate::video::ffmpeg::hwaccel_failed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A broken file (the retry without -hwaccel fails too) is not remembered:
+    /// the next clip still asks for hardware decoding.
+    #[test]
+    #[cfg(unix)]
+    fn a_broken_clip_does_not_remember_the_hwaccel_failure() {
+        use crate::video::ffmpeg::{lock_for_tests, reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
+        let _hw = lock_for_tests();
+        reset_hwaccel_failed_for_tests();
+        let dir = std::env::temp_dir().join(format!("mlm2pro-clip-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = stub_ffmpeg_script(&dir, "stub", 0, 0, 1, 1, false, &dir.join("log.txt"));
+        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), || {}, &stub);
+        clip.wait_info().expect("probed");
+        wait_done(&clip);
+        assert!(
+            !crate::video::ffmpeg::hwaccel_failed(),
+            "a broken file must not switch hardware decoding off"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

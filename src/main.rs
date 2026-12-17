@@ -287,8 +287,8 @@ fn main() -> eframe::Result<()> {
     let backend_handle =
         runtime.spawn(backend::run(ctx.clone(), cmd_rx, BackendOptions::default()));
 
-    let viewport = ui::theme::viewport_builder()
-        .with_inner_size([1280.0, 720.0])
+    let viewport = ui::main_window_memory(&ctx)
+        .configure(ui::theme::viewport_builder(), 1.0)
         .with_min_inner_size(ui::MIN_MAIN_SIZE);
 
     #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]

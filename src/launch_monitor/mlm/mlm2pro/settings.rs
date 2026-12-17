@@ -20,6 +20,8 @@ pub struct Mlm2ProSettings {
         deserialize_with = "deserialize_null_default"
     )]
     pub known_bluetooth_ids: Vec<String>,
+    /// Told to the unit in every connection mode.
+    pub ball_type: BallType,
     #[serde(flatten)]
     pub native_wifi: NativeWifiSettings,
     #[serde(flatten)]
@@ -35,6 +37,7 @@ impl Default for Mlm2ProSettings {
             bluetooth_device_name: "MLM2-".to_string(),
             auto_wake: true,
             known_bluetooth_ids: Vec::new(),
+            ball_type: BallType::default(),
             native_wifi: NativeWifiSettings::default(),
             web_api: WebApiSettings::default(),
             usb: UsbSettings::default(),
@@ -53,6 +56,7 @@ impl Mlm2ProSettings {
         // LaunchMonitor (preserve bluetooth_device_name & known_bluetooth_ids)
         self.connection_mode = draft.connection_mode;
         self.auto_wake = draft.auto_wake;
+        self.ball_type = draft.ball_type;
         // Native Wi-Fi (preserve link_cache)
         self.native_wifi.wifi_mode = draft.native_wifi.wifi_mode;
         self.native_wifi.wifi_ssid = draft.native_wifi.wifi_ssid.clone();
@@ -113,6 +117,55 @@ impl Mlm2ProSettings {
     }
 }
 
+/// The ball in play, as in the official app. The default is the Callaway RPT
+/// ball that comes with the unit.
+///
+/// With `Premium` the unit has only ever reported a spin axis of 0 over Wi-Fi
+/// and USB. The marked balls are expected to change that, which is yet to be
+/// confirmed on hardware: over Bluetooth, where it does report one, the app has
+/// always configured the Callaway ball.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BallType {
+    Premium,
+    Range,
+    #[default]
+    ChromeSoftX,
+    ProV1,
+    ProV1x,
+}
+
+impl BallType {
+    pub const ALL: [Self; 5] = [
+        Self::ChromeSoftX,
+        Self::ProV1,
+        Self::ProV1x,
+        Self::Premium,
+        Self::Range,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Premium => "Premium (no markings)",
+            Self::Range => "Range Ball",
+            Self::ChromeSoftX => "Callaway RPT (came with the MLM2PRO)",
+            Self::ProV1 => "Titleist Pro V1 (RCT)",
+            Self::ProV1x => "Titleist Pro V1x (RCT)",
+        }
+    }
+
+    /// `BallType` of `SetSessionInfo`, and the second byte of the Bluetooth
+    /// configuration.
+    pub fn wire_id(self) -> i32 {
+        match self {
+            Self::Premium => 0,
+            Self::Range => 1,
+            Self::ChromeSoftX => 2,
+            Self::ProV1 => 3,
+            Self::ProV1x => 4,
+        }
+    }
+}
+
 /// Account for the 3rd-party Bluetooth handshake, maintained by the driver.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
@@ -135,6 +188,19 @@ impl Default for WebApiSettings {
             web_api_expire_date: 0,
             web_api_device_id: 0,
         }
+    }
+}
+
+/// The Tracking Mode the app offers and sends: `Outdoor` (1) stays as it is;
+/// everything else — the unit's dry-swing and putting codes, and the values
+/// of files written by older apps — is Indoor (0). The menu and the wire both
+/// go through this, so an old file keeps loading and the unit is never told a
+/// mode the app does not offer. The stored key is not rewritten.
+pub fn tracking_mode(value: i32) -> i32 {
+    if value == 1 {
+        1
+    } else {
+        0
     }
 }
 
@@ -232,4 +298,31 @@ impl<'de> Deserialize<'de> for UsbBridge {
 pub struct UsbSettings {
     /// Which bridge provides the USB network link on macOS.
     pub usb_bridge: UsbBridge,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The offered Tracking Mode: Outdoor stays, every other stored code —
+    /// the unit's dry-swing and putting codes and the values of old files —
+    /// is Indoor.
+    #[test]
+    fn tracking_mode_maps_everything_but_outdoor_to_indoor() {
+        for (stored, expected) in [(0, 0), (1, 1), (2, 0), (3, 0), (-1, 0), (42, 0)] {
+            assert_eq!(tracking_mode(stored), expected, "stored {stored}");
+        }
+    }
+
+    /// A file that still holds Practice or Range loads without a warning and
+    /// shows Indoor: the stored value stays as it is, only the offer maps it.
+    #[test]
+    fn old_tracking_modes_load_and_show_indoor() {
+        for stored in [2, 3] {
+            let json = serde_json::json!({ "AlgoMode": stored });
+            let settings: NativeWifiSettings = serde_json::from_value(json).unwrap();
+            assert_eq!(settings.algo_mode, stored, "the stored value is kept");
+            assert_eq!(tracking_mode(settings.algo_mode), 0);
+        }
+    }
 }

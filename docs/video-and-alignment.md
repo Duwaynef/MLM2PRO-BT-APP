@@ -2,7 +2,7 @@
 
 In **Wi-Fi + Bluetooth (Full Features)** mode, the MLM2PRO's own cameras become available inside this app. You can use them to **line up and level** the unit before you play, and to **watch slow-motion replays** of every shot.
 
-> **Requirements:** These features need **Wi-Fi + Bluetooth (Full Features)** mode (see [Connecting Your Launch Monitor](launch-monitor.md)) and the free **FFmpeg** video tool. The Windows and Linux releases bundle an LGPL FFmpeg build next to the app; on macOS install it from your package manager (see the install guide for [Windows](install-windows.md), [macOS](install-macos.md), or [Linux](install-linux.md)). In **Bluetooth Only** mode there is no video.
+> **Requirements:** These features need **Wi-Fi + Bluetooth (Full Features)** mode (see [Connecting Your Launch Monitor](launch-monitor.md)) and the free **FFmpeg** video tool. Every release bundles an LGPL FFmpeg build next to the app, macOS included (see the install guide for [Windows](install-windows.md), [macOS](install-macos.md), or [Linux](install-linux.md)); a package-manager FFmpeg works as a fallback. In **Bluetooth Only** mode there is no video.
 
 ## The Two Camera Views
 
@@ -67,11 +67,14 @@ In **Settings** -> **Video & Alignment**:
 | **Require Alignment Before Session** | Opens Alignment before each Wi-Fi session (see above; default on). Applies immediately. |
 | **Automatically Download Shot Videos** | Saves each shot's clips so you can replay them. |
 | **Open Shot Replay After Each Shot** | Opens the Shot Replay window and plays the video by itself when it arrives (default on). |
+| **New Shots: Show in** | Where a new shot plays: the full **Shot Replay Window**, or the **Video Popup**, which is just the video above your simulator and closes by itself. |
+| **Wait for Both Videos** | The second video arrives a few seconds after the first. On: both start together. Off (default): the first plays right away, then both. |
+| **Shot Replay Window: Videos** | Video 1, video 2 or both. Also remembers what you choose in the window. |
+| **Video Popup** | Which videos it shows, side by side or top and bottom, how long it stays, and its screen, position and size. **Place and Resize by Hand...** lets you drag it where you want it. |
 | **Keep Alignment Level Sensor Active** | Keeps the level readout from pausing while you align. |
 | **Load Previous Shots on Startup** | Lists the shots of earlier sessions when the app starts (see [Shot History](shot-history.md)). |
 | **Save Each Session in Its Own Folder** | One folder per session instead of one per shot. |
-| **Video Frame Rate** | Live video frame rate, 5 to 30 fps (default **15**). Lower it if video feels sluggish. |
-| **Video Resolution** | Size the live video is decoded at (default **640 x 360**). Lower it on older computers. |
+| **Reduce Live Video Quality (Slow Computers)** | Decodes the live alignment cameras smaller and less often than the unit sends (at most 640 x 360 and 15 fps, same picture). Shot replays are not affected. Off by default. |
 
 Shots and their videos are **never deleted automatically** — only an explicit delete (Clear All with "Delete ... From Disk", or a session's **Delete...**) removes them.
 
@@ -83,9 +86,9 @@ Shot videos live in the **shots** folder inside the app's data folder, together 
 shots/
   session-20261215-170151/               (date and time the app was opened)
     shots.csv                            (the numbers of all shots)
-    shot-001734567890-12.json            (one shot: time stamp + shot number)
-    shot-001734567890-12_angle_1.mp4     (Down-The-Line swing clip)
-    shot-001734567890-12_angle_2.mp4     (Impact Vision clip, if there is one)
+    shot-20261215-170312-12.json         (one shot: date, time and shot number)
+    shot-20261215-170312-12_angle_1.mp4  (Down-The-Line swing clip)
+    shot-20261215-170312-12_angle_2.mp4  (Impact Vision clip, if there is one)
 ```
 
 With **Save Each Session in Its Own Folder** off, each shot has its own folder instead.
@@ -96,7 +99,7 @@ The exact location is shown at the bottom of **Settings** -> **Video & Alignment
 
 The MLM2PRO streams live video and stores clips in formats that need decoding. The app runs **FFmpeg** in the background to turn them into pictures it can draw, and to assemble the Impact Vision clip from the unit's high-speed frames. Nothing is uploaded anywhere; it all happens on your computer.
 
-The Windows and Linux releases ship an **LGPL FFmpeg build** (`ffmpeg.exe` / `ffmpeg`) next to the app, with its license and attribution in **FFMPEG-LICENSE.txt**. When encoding (putt replays, Impact Vision clips), the app prefers your graphics card's encoder and otherwise uses the LGPL-compatible **OpenH264** software encoder, falling back to **libx264** only when that is unavailable — so the bundled build works out of the box.
+Every release ships an **LGPL FFmpeg build** (`ffmpeg.exe` / `ffmpeg`) next to the app, macOS included and signed with it, with its license and attribution in **FFMPEG-LICENSE.txt**. When encoding (putt replays, Impact Vision clips), the app prefers your graphics card's encoder and otherwise uses the LGPL-compatible **OpenH264** software encoder, falling back to **libx264** only when that is unavailable — so the bundled build works out of the box.
 
 The app looks for FFmpeg in this order:
 
@@ -106,9 +109,10 @@ The app looks for FFmpeg in this order:
 
 ## Fixing Video Problems
 
-- **Video tiles say "ffmpeg missing" or "ffmpeg not found":** On Windows and Linux the release bundles FFmpeg next to the app — make sure you extracted the whole zip/tar and that **ffmpeg.exe** / **ffmpeg** is still beside the program. On macOS install FFmpeg (see your install guide), then **quit and reopen the app**. Check it in a terminal with `ffmpeg -version`.
+- **"Shot videos need FFmpeg" instead of the replay:** FFmpeg was not found. Follow the steps shown there for your system; the videos appear by themselves once it is installed.
+- **Video tiles say "ffmpeg missing" or "ffmpeg not found":** Every release bundles FFmpeg next to the app — make sure you extracted the whole zip/tar and that **ffmpeg.exe** / **ffmpeg** is still beside the program. Only when it really is missing, install a fallback from your install guide, then **quit and reopen the app**. Check it in a terminal with `ffmpeg -version`.
 - **Stuck on "Connecting…" or "No picture right now":** Make sure the MLM2PRO card shows **CONNECTED**. Close the Alignment window and open it again. Check that your computer's firewall is not blocking the app on your home network.
-- **Choppy or laggy video:** Lower **Video Frame Rate** and **Video Resolution**, and keep the computer close to your Wi-Fi router.
+- **Choppy or laggy video:** Turn on **Reduce Live Video Quality (Slow Computers)** in **Settings** -> **Video & Alignment**, and keep the computer close to your Wi-Fi router.
 - **No Replay clips:** Make sure **Automatically Download Shot Videos** is ticked and you are in Wi-Fi mode. Clips appear a few seconds after the shot.
 
 More help: [Troubleshooting](troubleshooting.md#video-and-ffmpeg).

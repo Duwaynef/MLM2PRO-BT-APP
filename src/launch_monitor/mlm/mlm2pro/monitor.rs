@@ -9,6 +9,7 @@ use crate::launch_monitor::mlm2pro::alignment::{CAMERA_GS, CAMERA_RS};
 use crate::launch_monitor::mlm2pro::bluetooth::BluetoothManager;
 use crate::launch_monitor::mlm2pro::file_transfer::ZmqClipSource;
 use crate::launch_monitor::mlm2pro::native_ble::NativeWifiManager;
+use crate::launch_monitor::mlm2pro::settings::BallType;
 use crate::launch_monitor::mlm2pro::ui::Mlm2ProPanel;
 use crate::launch_monitor::mlm2pro::{
     ConnectionMode, Mlm2ProContext, Mlm2ProView, WifiMode, LM_STATUS_CONNECTED,
@@ -127,6 +128,40 @@ pub struct Mlm2ProMonitor {
     /// The user's last word was Disconnect, not Connect. Survives a switch of
     /// the mode, which disconnects as well.
     user_disconnected: Arc<AtomicBool>,
+    /// What the unit was told last, so that a settings change unrelated to
+    /// the ball or the hand puts nothing on the wire.
+    sync_gate: Arc<Mutex<SessionSyncGate>>,
+}
+
+/// Whether a session sync (`SetSessionInfo` 10008 and the club) is needed:
+/// only when the ball or the hand changed since the last one sent for this
+/// session. The first sync of a session always goes; a new session is told
+/// everything again after [`SessionSyncGate::reset`].
+#[derive(Default)]
+pub struct SessionSyncGate {
+    last: Option<(BallType, String)>,
+}
+
+impl SessionSyncGate {
+    /// Whether to send now for this ball and hand, and remember them.
+    pub fn should_sync(&mut self, ball: BallType, handed: &str) -> bool {
+        let now = (ball, handed.to_string());
+        if self.last.as_ref() == Some(&now) {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+
+    /// Remember what was sent, without deciding.
+    pub fn record(&mut self, ball: BallType, handed: &str) {
+        self.last = Some((ball, handed.to_string()));
+    }
+
+    /// Forget the session: the next sync goes whatever it carries.
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
 }
 
 impl Mlm2ProMonitor {
@@ -146,6 +181,7 @@ impl Mlm2ProMonitor {
             wifi_mode: Arc::new(Mutex::new(wifi_mode)),
             teardown: Arc::new(AsyncMutex::new(())),
             user_disconnected: Arc::new(AtomicBool::new(false)),
+            sync_gate: Arc::new(Mutex::new(SessionSyncGate::default())),
             ctx,
         }
     }
@@ -166,6 +202,11 @@ impl Mlm2ProMonitor {
 
     /// Tear the active mode's link down.
     async fn tear_down(&self) {
+        // A new session has to be told the ball and the hand again.
+        self.sync_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
         let mode = self.mode();
         let _teardown = self.teardown.lock().await;
         match mode {
@@ -430,7 +471,20 @@ impl LaunchMonitor for Mlm2ProMonitor {
                 this.tear_down().await;
                 this.resume_connection(settings.launch_monitor.auto_start_launch_monitor);
             } else if matches!(new, ConnectionMode::NativeWifi | ConnectionMode::Usb) {
-                this.sync_player(&this.ctx.current_club(), &this.ctx.current_handed());
+                // Right-handed until a simulator tells, as when the session
+                // starts. Without a hand, a new ball would not be sent.
+                let handed = this.ctx.current_handed();
+                let handed = if handed.is_empty() { "RH" } else { &handed };
+                // Only the ball and the hand reach the unit through here; a
+                // settings change unrelated to them must not put bytes on the
+                // wire. The first sync of the session always goes.
+                let send = {
+                    let mut gate = this.sync_gate.lock().unwrap_or_else(|e| e.into_inner());
+                    gate.should_sync(settings.monitors.mlm2pro.ball_type, handed)
+                };
+                if send {
+                    this.sync_player(&this.ctx.current_club(), handed);
+                }
                 if !settings.video.alignment_gate_enabled && this.ctx.take_awaiting_alignment() {
                     this.ctx
                         .logger
@@ -443,6 +497,12 @@ impl LaunchMonitor for Mlm2ProMonitor {
     }
 
     fn sync_player(&self, club: &str, handed: &str) {
+        // Whatever goes out now is what the unit was told last.
+        let ball = self.ctx.get_settings().monitors.mlm2pro.ball_type;
+        self.sync_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(ball, handed);
         if matches!(self.mode(), ConnectionMode::NativeWifi | ConnectionMode::Usb) {
             self.native_wifi.sync_player_info(club, handed);
         }

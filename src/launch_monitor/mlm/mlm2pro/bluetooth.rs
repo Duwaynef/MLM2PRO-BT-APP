@@ -61,6 +61,25 @@ const WRITE_RESPONSE_QUEUE_CAPACITY: usize = 64;
 /// (`fetch_add(1) + 1`), so `u64::MAX` can never collide with a real one.
 const HANDSHAKE_SLOT_IDLE: u64 = u64::MAX;
 
+/// Status line and log entry for a refused handshake. The unit gives one reason
+/// for all: an expired authorization, and, as seen on FW 4.1.19, a USB cable to a
+/// computer, with which it accepted nobody until it was unplugged.
+fn refusal_text(usb_connected: bool) -> (&'static str, &'static str) {
+    if usb_connected {
+        (
+            "UNPLUG THE USB CABLE TO USE BLUETOOTH",
+            "The MLM2PRO refused the connection. It is connected by USB, which can block \
+             Bluetooth: unplug the cable and connect again",
+        )
+    } else {
+        (
+            "3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP",
+            "The MLM2PRO refused the connection. Refresh the 3rd party authorization in the \
+             Rapsodo app, and unplug its USB cable if there is one, then connect again",
+        )
+    }
+}
+
 struct FlagGuard(Arc<AtomicBool>);
 
 impl FlagGuard {
@@ -938,7 +957,7 @@ impl BluetoothManager {
             // A non-zero status (`[2, 1, ..]` = app code expired) needs no
             // fetch, so it must not lose to an handshake task holding the slot.
             if value[1] != 0 {
-                self.handle_handshake_rejection(value[1], conn_gen);
+                self.handle_handshake_rejection(value[1], conn_gen).await;
                 return;
             }
 
@@ -996,8 +1015,10 @@ impl BluetoothManager {
             .debug("Connected, did not run InitialParameters");
     }
 
-    /// Handshake WRITE_RESPONSE with a non-zero status byte: the device refused us.
-    fn handle_handshake_rejection(&self, status: u8, conn_gen: u64) {
+    /// Handshake WRITE_RESPONSE with a non-zero status byte: the device refused
+    /// us. Let go of it, so that the Rapsodo app can connect, and do not try
+    /// again until the user asks for it.
+    async fn handle_handshake_rejection(&self, status: u8, conn_gen: u64) {
         if !self.is_current_gen(conn_gen) {
             self.ctx.logger.debug(format!(
                 "Bluetooth: Ignoring handshake rejection for stale connection generation {conn_gen}."
@@ -1007,13 +1028,23 @@ impl BluetoothManager {
         self.ctx
             .logger
             .error(format!("Handshake failed (status {status}), returning"));
-        if status == 1 {
-            self.ctx
-                .set_lm_status("3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP");
-            self.ctx
-                .logger
-                .error("The 3rd party token has expired, refresh it in the Rapsodo app");
+        if status != 1 {
+            return;
         }
+        let usb = crate::launch_monitor::mlm2pro::usb::detect_usb_device_ip().is_some();
+        let (text, hint) = refusal_text(usb);
+        self.ctx.logger.error(hint);
+        self.user_disconnected.store(true, Ordering::SeqCst);
+        // On its own task: it ends the one this runs on.
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            mgr.tear_down_link().await;
+            // Unless the user is connecting again already.
+            if mgr.user_disconnected.load(Ordering::SeqCst) {
+                mgr.ctx.set_lm_status(text);
+            }
+        });
+        self.ctx.set_lm_status(text);
     }
 
     /// Slow handshake WRITE_RESPONSE branch (type byte `2`, status `0`), detached from the
@@ -1120,7 +1151,8 @@ impl BluetoothManager {
                             user.expire_date
                         ));
 
-                        match build_initial_parameters(&code) {
+                        let ball = self.ctx.get_settings().monitors.mlm2pro.ball_type;
+                        match build_initial_parameters(&code, ball) {
                             Ok(bytes) => {
                                 self.ctx.logger.debug(format!(
                                     "InitialParameters returned ByteArray ({}B, redacted)",
@@ -2064,11 +2096,15 @@ mod tests {
         assert!(mgr.claim_handshake_slot(gen));
 
         mgr.handle_write_response(&[2, 1, 0, 0, 0, 0], gen).await;
-        assert_eq!(
-            ctx.snapshot().lm_status,
-            "3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP"
-        );
+        // A unit may be plugged into the computer that runs the tests.
+        let usb = crate::launch_monitor::mlm2pro::usb::detect_usb_device_ip().is_some();
+        assert_eq!(ctx.snapshot().lm_status, refusal_text(usb).0);
         assert_eq!(mgr.handshake_inflight_gen.load(Ordering::SeqCst), gen);
+        assert!(!mgr.may_auto_connect(true), "only when the user asks");
+        // The link is let go of, and the reason stays.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(ctx.snapshot().lm_status, refusal_text(usb).0);
+        let gen = mgr.connection_gen.load(Ordering::SeqCst);
 
         // A rejection from a superseded connection says nothing about this one.
         mgr.connection_gen.fetch_add(1, Ordering::SeqCst);

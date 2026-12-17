@@ -30,7 +30,10 @@ use crate::launch_monitor::sgo::settings::SgoSettings;
 use crate::launch_monitor::LaunchMonitorKind;
 use crate::logger::LogLevel;
 use crate::transform;
-use crate::settings_upgrade::{upgrade, version, CURRENT_VERSION};
+use crate::settings_upgrade::{upgrade, version, VERSION_KEY, CURRENT_VERSION};
+use crate::ui::replay_player::ReplayAngle;
+use crate::ui::window_place::{SavedPlace, WindowGeometry};
+use std::sync::{Arc, OnceLock};
 
 const MIN_UI_SCALE_PERCENT: u32 = 70;
 const MAX_UI_SCALE_PERCENT: u32 = 200;
@@ -163,6 +166,8 @@ pub struct ApplicationSettings {
     /// Offer preview/test builds as updates, not only stable releases.
     #[serde(default)]
     pub check_preview_updates: bool,
+    /// Where the user left the main window.
+    pub main_window: WindowGeometry,
 }
 
 fn default_ui_scale() -> u32 {
@@ -189,6 +194,7 @@ impl Default for ApplicationSettings {
             log_level: LogLevel::Info,
             ui_scale_percent: default_ui_scale(),
             check_preview_updates: false,
+            main_window: WindowGeometry::default(),
         }
     }
 }
@@ -376,12 +382,9 @@ pub struct VideoSettings {
     /// Fetch each shot's video over `ZMQFileTransfer` as soon as `9012`
     /// `MLMFileReady` arrives.
     pub auto_download_shot_videos: bool,
-    /// Decode frame rate handed to the `ffmpeg` subprocess.
-    pub video_fps: u32,
-    /// Decode width handed to the `ffmpeg` subprocess.
-    pub video_width: u32,
-    /// Decode height handed to the `ffmpeg` subprocess.
-    pub video_height: u32,
+    /// Decode the live camera pictures smaller and less often, for slow
+    /// computers. Shot replays are not affected.
+    pub reduce_live_video: bool,
     /// List the shots of earlier sessions when the app starts.
     pub auto_load_shot_history: bool,
     /// Store new shots in one folder per session instead of one per shot.
@@ -397,6 +400,40 @@ pub struct VideoSettings {
     /// centre line) over the video tiles. Toggled from the Video window's
     /// "Alignment overlay" checkbox; default on.
     pub alignment_overlay_enabled: bool,
+    /// The videos the Shot Replay window shows: the user's last choice there.
+    pub replay_view: ReplayAngle,
+    /// Where the user left the Shot Replay window.
+    pub replay_window: WindowGeometry,
+    /// Show the popup after a shot instead of the Shot Replay window.
+    pub replay_as_popup: bool,
+    /// Start the videos of a new shot together, instead of showing the first one
+    /// as soon as it is there.
+    pub replay_wait_for_both: bool,
+    /// The videos the popup shows, and how.
+    pub popup_view: ReplayAngle,
+    pub popup_layout: ReplayLayout,
+    /// How long the popup stays after the video has ended.
+    pub popup_linger_secs: u32,
+    pub popup_window: SavedPlace,
+}
+
+/// How two videos share a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReplayLayout {
+    #[default]
+    SideBySide,
+    Stacked,
+}
+
+impl ReplayLayout {
+    pub const ALL: [Self; 2] = [Self::SideBySide, Self::Stacked];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SideBySide => "Side by Side",
+            Self::Stacked => "Top and Bottom",
+        }
+    }
 }
 
 impl Default for VideoSettings {
@@ -404,14 +441,20 @@ impl Default for VideoSettings {
         Self {
             alignment_gate_enabled: true,
             auto_download_shot_videos: true,
-            video_fps: 15,
-            video_width: 640,
-            video_height: 360,
+            reduce_live_video: false,
             auto_load_shot_history: true,
             group_shots_by_session: true,
             auto_open_shot_replay: true,
             auto_resume_tilt_stream: true,
             alignment_overlay_enabled: true,
+            replay_view: ReplayAngle::default(),
+            replay_window: WindowGeometry::default(),
+            replay_as_popup: false,
+            replay_wait_for_both: false,
+            popup_view: ReplayAngle::default(),
+            popup_layout: ReplayLayout::default(),
+            popup_linger_secs: 3,
+            popup_window: SavedPlace::default(),
         }
     }
 }
@@ -550,6 +593,214 @@ fn section<T: Default + DeserializeOwned>(
         usable
     });
     serde_json::from_value(Value::Object(values)).unwrap_or_default()
+}
+
+/// The settings as the document that holds them: the PascalCase sections,
+/// without the version key.
+pub fn settings_document(settings: &AppSettings) -> Value {
+    serde_json::to_value(settings).expect("settings serialize")
+}
+
+/// The value at a JSON pointer such as `"/Video/ReplayAsPopup"` or
+/// `"/Monitors/Mlm2Pro/BallType"`.
+pub fn read_path<'a>(json: &'a Value, pointer: &str) -> Option<&'a Value> {
+    json.pointer(pointer)
+}
+
+/// A copy of `settings` with the value at `pointer` replaced, read back the
+/// same way a file is: through [`parse`], so a value the schema cannot use
+/// gets its default instead of breaking the rest. `None` when the path does
+/// not exist or the value did not come back unchanged.
+pub fn write_path(settings: &AppSettings, pointer: &str, value: &Value) -> Option<AppSettings> {
+    let mut document = settings_document(settings);
+    // The version of the layout this document is in, so [`upgrade`] is a
+    // no-op: an unversioned document counts as version 0 and would reset
+    // values like the alignment gate.
+    document
+        .as_object_mut()
+        .expect("settings are an object")
+        .insert(VERSION_KEY.to_string(), CURRENT_VERSION.into());
+    let target = document.pointer_mut(pointer)?;
+    *target = value.clone();
+    let parsed = parse(document.as_object()?.clone());
+    if !parsed.ignored.is_empty() {
+        return None;
+    }
+    // A theme, model and the like fall back silently; make sure it took.
+    if settings_document(&parsed.settings).pointer(pointer)? != value {
+        return None;
+    }
+    Some(parsed.settings)
+}
+
+/// The JSON of the live and the default settings, each serialized once per
+/// settings Arc, so a page of rows never serializes on every frame.
+#[derive(Default)]
+pub struct SettingsJsonCache {
+    arc: Option<Arc<AppSettings>>,
+    live: Option<Value>,
+}
+
+static DEFAULT_JSON: OnceLock<Value> = OnceLock::new();
+
+impl SettingsJsonCache {
+    /// The live settings' JSON, recomputed only when the Arc is a new one.
+    pub fn live(&mut self, settings: &Arc<AppSettings>) -> &Value {
+        let stale = self
+            .arc
+            .as_ref()
+            .is_none_or(|seen| !Arc::ptr_eq(seen, settings));
+        if stale {
+            self.live = Some(settings_document(settings));
+            self.arc = Some(Arc::clone(settings));
+        }
+        self.live.as_ref().expect("just computed")
+    }
+
+    /// The default settings' JSON, computed once.
+    pub fn defaults() -> &'static Value {
+        DEFAULT_JSON.get_or_init(|| settings_document(&AppSettings::default()))
+    }
+}
+
+/// Paths the Undo bar never covers: the window places, the link data and
+/// everything the drivers or windows write, and the switches that disconnect
+/// the unit on purpose.
+const UNDO_IGNORED: [&str; 17] = [
+    "/ApplicationSettings/MainWindow",
+    "/Video/ReplayWindow",
+    "/Monitors/SquareGolf/BallWindow",
+    "/Monitors/SquareGolf/AlignmentWindow",
+    "/Monitors/SquareGolf/TargetAngle",
+    "/Monitors/Mlm2Pro/KmsCache",
+    "/Monitors/Mlm2Pro/WebApiUrl",
+    "/Monitors/Mlm2Pro/WebApiToken",
+    "/Monitors/Mlm2Pro/WebApiUserId",
+    "/Monitors/Mlm2Pro/WebApiExpireDate",
+    "/Monitors/Mlm2Pro/WebApiDeviceId",
+    "/Monitors/Mlm2Pro/BluetoothDeviceName",
+    "/Monitors/Mlm2Pro/KnownBluetoothIDs",
+    "/Putting/NativePutting",
+    "/Monitors/ActiveMonitor",
+    "/Monitors/Mlm2Pro/ConnectionMode",
+    // A switch: undoing it would disconnect the unit without asking.
+    "/Monitors/Mlm2Pro/WifiMode",
+];
+
+/// Whether the Undo bar ignores this path, itself or one of its children.
+fn undo_ignored(path: &str) -> bool {
+    UNDO_IGNORED
+        .iter()
+        .any(|ignored| path == *ignored || path.starts_with(&format!("{ignored}/")))
+}
+
+/// What `after` changed against `before`, as `(pointer, value before)` pairs
+/// for the Undo bar. An array counts as one value; ignored paths never appear.
+pub fn undo_diff(before: &Value, after: &Value) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    diff_into(String::new(), before, after, &mut out);
+    out
+}
+
+fn diff_into(path: String, before: &Value, after: &Value, out: &mut Vec<(String, Value)>) {
+    if undo_ignored(&path) {
+        return;
+    }
+    match (before, after) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (key, av) in a {
+                let child = if path.is_empty() {
+                    format!("/{key}")
+                } else {
+                    format!("{path}/{key}")
+                };
+                match b.get(key) {
+                    Some(bv) => diff_into(child, av, bv, out),
+                    None => out.push((child, av.clone())),
+                }
+            }
+        }
+        (a, b) if a != b => out.push((path, before.clone())),
+        _ => {}
+    }
+}
+
+/// The name the Settings page gives a setting, for the Undo bar.
+pub fn setting_label(pointer: &str) -> String {
+    let name = match pointer {
+        "/ApplicationSettings/Theme" => "Color Theme",
+        "/ApplicationSettings/DarkTheme" => "Dark Mode",
+        "/ApplicationSettings/HighContrast" => "High Contrast",
+        "/ApplicationSettings/UiScalePercent" => "App Zoom",
+        "/ApplicationSettings/LogLevel" => "Log Level",
+        "/ApplicationSettings/RotateLogOnStartup" => "Clear Log File on Startup",
+        "/ApplicationSettings/BackupLogOnRotate" => "Keep Backup of Previous Log File",
+        "/OpenConnect/AutoStartGsPro" => "Launch Simulator Automatically",
+        "/OpenConnect/SkipGsProLauncher" => "Skip Simulator Launcher",
+        "/OpenConnect/GsProIp" => "Simulator IP Address",
+        "/OpenConnect/GsProPort" => "Simulator Port",
+        "/OpenConnect/GsProExe" => "Simulator Program Path",
+        "/OpenConnect/EnableApiRelay" => "Enable Connector Relay",
+        "/OpenConnect/ApiRelayPort" => "Connector Relay Port",
+        "/OpenConnect/SplitPackets" => "OpenConnect Split Packets",
+        "/LaunchMonitor/AutoStartLaunchMonitor" => "Auto-Connect Launch Monitor",
+        "/LaunchMonitor/AutoDisarm" => "Auto-Disarm Between Shots",
+        "/LaunchMonitor/ReconnectInterval" => "Reconnect Wait Time",
+        "/LaunchMonitor/CustomExportPath" => "Shot Export Folder",
+        "/Monitors/Mlm2Pro/AutoWake" => "Wake Launch Monitor Automatically",
+        "/Monitors/Mlm2Pro/BallType" => "Ball",
+        "/Monitors/Mlm2Pro/AutoProvisionWifi" => "Automatically Send Wi-Fi Settings",
+        "/Monitors/Mlm2Pro/WifiSsid" => "Wi-Fi Network Name",
+        "/Monitors/Mlm2Pro/WifiPassword" => "Wi-Fi Password",
+        "/Monitors/SquareGolf/SpinSource" => "Spin",
+        "/Monitors/SquareGolf/SendClubSelection" => "Send Selected Club to Launch Monitor",
+        "/Monitors/SquareGolf/DiscardShotsWithoutSpin" => "Ignore Full Shots Without Spin",
+        "/Monitors/SquareGolf/ShowBallPosition" => "Show Ball Position While Placing the Ball",
+        "/Monitors/Mlm2xPro/BallType" => "Ball",
+        "/Monitors/Mlm2xPro/SessionType" => "Session Type",
+        "/Monitors/Mlm2xPro/SendClubSelection" => "Send Selected Club to Launch Monitor",
+        "/Monitors/Mlm2xPro/DeviceNameFilter" => "Extra Device Name",
+        "/Monitors/Mlm2xPro/Barometer" => "Air Pressure",
+        "/Monitors/Mlm2xPro/Temperature" => "Temperature",
+        "/Monitors/Mlm2xPro/SleepSeconds" => "Sleep After",
+        "/Monitors/Mlm2xPro/TurnOffSeconds" => "Switch Off After",
+        "/Putting/PuttingEnabled" => "Enable Putting",
+        "/Putting/UseNativePutting" => "Use Built-in Putting",
+        "/Putting/OnlyLaunchWhenPutting" => "Open and Close Putting Window With the Putter",
+        "/Putting/HideConsoleWindow" => "Hide External App Console Window",
+        "/Putting/AutoHidePuttingWhenAutoLaunchDisabled" => "Auto-Hide Camera Window",
+        "/Putting/KeepPuttingCamOnTop" => "Keep Camera Window on Top",
+        "/Putting/HideExeLogs" => "Hide External App Logs",
+        "/Putting/BallColor" => "Ball Color",
+        "/Putting/ExePath" => "External Putting App Path",
+        "/Putting/AdditionalExeArgs" => "Extra Startup Options (External App)",
+        "/Video/AlignmentGateEnabled" => "Require Alignment Before Session",
+        "/Video/AutoResumeTiltStream" => "Keep Alignment Level Sensor Active",
+        "/Video/AutoDownloadShotVideos" => "Automatically Download Shot Videos",
+        "/Video/AutoOpenShotReplay" => "Open Shot Replay After Each Shot",
+        "/Video/AutoLoadShotHistory" => "Load Previous Shots on Startup",
+        "/Video/GroupShotsBySession" => "Save Each Session in Its Own Folder",
+        "/Video/ReduceLiveVideo" => "Reduce Live Video Quality",
+        "/Video/ReplayAsPopup" => "Show New Shots In",
+        "/Video/ReplayWaitForBoth" => "Wait for Both Videos",
+        "/Video/ReplayView" => "Shot Replay Videos",
+        "/Video/PopupView" => "Video Popup Videos",
+        "/Video/PopupLayout" => "Popup Arrangement",
+        "/Video/PopupLingerSecs" => "Popup Closes After",
+        _ => {
+            // Fall back to the last key, spaced out: "BallWindow" -> "Ball Window".
+            let key = pointer.rsplit('/').next().unwrap_or(pointer);
+            let mut out = String::new();
+            for (i, c) in key.char_indices() {
+                if i > 0 && c.is_uppercase() {
+                    out.push(' ');
+                }
+                out.extend(c.to_uppercase());
+            }
+            return out;
+        }
+    };
+    name.to_string()
 }
 
 pub const CODED_PREFIX: &str = "enc:";
@@ -853,6 +1104,145 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<()> {
     let json = serde_json::to_string_pretty(&file).context("failed to serialize settings")?;
     write_file_atomic(path, json.as_bytes(), true).context("failed to write Settings.json")?;
     Ok(())
+}
+
+
+/// An `AppSettings` where **every** field differs from its default, for the
+/// UI tests that draw the page with everything changed. Uses only reserved
+/// documentation-range placeholders (TEST-NET IPs, `.invalid` domains) —
+/// never real LAN IPs, MACs, or link data.
+#[cfg(test)]
+pub(crate) mod distinctive {
+    use super::*;
+    use crate::launch_monitor::mlm2pro::settings::{
+        BallType as Mlm2ProBall, LinkProfile, UsbBridge,
+    };
+    use crate::launch_monitor::mlm2pro::{ConnectionMode, WifiMode};
+    use crate::launch_monitor::mlm2xpro::settings::{BallType, SessionType};
+    use crate::launch_monitor::sgo::settings::{ModelSelection, SpinSource};
+    use crate::launch_monitor::LaunchMonitorKind;
+    use crate::putting_tracker::NativePuttingConfig;
+
+    pub fn settings() -> AppSettings {
+        let mut s = AppSettings::default();
+
+        s.application_settings.dark_theme = false;
+        s.application_settings.theme = AppTheme::Nordic;
+        s.application_settings.high_contrast = true;
+        s.application_settings.debug_console = true;
+        s.application_settings.log_level = LogLevel::Trace;
+        s.application_settings.rotate_log_on_startup = false;
+        s.application_settings.backup_log_on_rotate = true;
+        s.application_settings.ui_scale_percent = 137;
+        s.application_settings.check_preview_updates = true;
+
+        s.open_connect.auto_start_gs_pro = true;
+        s.open_connect.skip_gs_pro_launcher = true;
+        s.open_connect.gs_pro_ip = "192.0.2.55".to_string(); // TEST-NET-1
+        s.open_connect.gs_pro_port = 1921;
+        s.open_connect.gs_pro_exe = "distinctive-gspro.exe".to_string();
+        s.open_connect.enable_api_relay = true;
+        s.open_connect.api_relay_port = 1951;
+        s.open_connect.pretend_sgo = true;
+        s.open_connect.split_packets = false;
+
+        s.monitors.mlm2pro.web_api.web_api_url = "https://webapi.distinctive.invalid/".to_string();
+        s.monitors.mlm2pro.web_api.web_api_code = "distinctive-code".to_string();
+        s.monitors.mlm2pro.web_api.web_api_user_id = 4242;
+        s.monitors.mlm2pro.web_api.web_api_expire_date = 9_999_999;
+        s.monitors.mlm2pro.web_api.web_api_device_id = 7777;
+
+        s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        s.launch_monitor.auto_start_launch_monitor = false;
+        s.monitors.mlm2pro.bluetooth_device_name = "DistinctiveName".to_string();
+        s.launch_monitor.reconnect_interval = 99;
+        s.monitors.mlm2pro.auto_wake = false;
+        s.launch_monitor.auto_disarm = true;
+        s.launch_monitor.custom_export_path = "DistinctiveExport".to_string();
+        s.monitors.mlm2pro.known_bluetooth_ids = vec!["distinctive-id-1".to_string()];
+
+        s.monitors.mlm2pro.native_wifi.wifi_mode = WifiMode::DirectAp;
+        s.monitors.mlm2pro.native_wifi.wifi_ssid = "DistinctiveSSID".to_string();
+        s.monitors.mlm2pro.native_wifi.wifi_phrase = "DistinctivePass".to_string();
+        s.monitors.mlm2pro.native_wifi.algo_mode = 42;
+        s.monitors.mlm2pro.native_wifi.auto_provision_wifi = true;
+        s.monitors.mlm2pro.usb.usb_bridge = UsbBridge::BuiltIn;
+        s.monitors.mlm2pro.ball_type = Mlm2ProBall::ProV1;
+        let mut cache = std::collections::BTreeMap::new();
+        cache.insert(
+            "distinctive-serial".to_string(),
+            LinkProfile {
+                comm_seed: "distinctive-comm-key".to_string(),
+                exchange_blob: "distinctive-dh".to_string(),
+                session_seed_a: "distinctive-session-key".to_string(),
+                session_seed_b: "distinctive-session-value".to_string(),
+                coap_sent: true,
+                last_known_ip: "192.0.2.99".to_string(),
+            },
+        );
+        s.monitors.mlm2pro.native_wifi.link_cache = cache;
+
+        s.monitors.active_monitor = LaunchMonitorKind::Sgo;
+        s.monitors.sgo.model = ModelSelection::Omni;
+        s.monitors.sgo.spin_source = SpinSource::Calculated;
+        s.monitors.sgo.send_club_selection = false;
+        s.monitors.sgo.discard_shots_without_spin = true;
+        s.monitors.sgo.show_ball_position = false;
+        s.monitors.sgo.ball_window.position = Some([10.0, 20.0]);
+        s.monitors.sgo.alignment_window.scale = 2.0;
+        s.monitors.sgo.target_angle = 1.5;
+
+        s.monitors.mlm2xpro.device_name_filter = "DistinctiveXpro".to_string();
+        s.monitors.mlm2xpro.ball_type = BallType::Range;
+        s.monitors.mlm2xpro.session_type = SessionType::DrivingRange;
+        s.monitors.mlm2xpro.barometer = 990.0;
+        s.monitors.mlm2xpro.temperature = 5.0;
+        s.monitors.mlm2xpro.send_club_selection = false;
+        s.monitors.mlm2xpro.sleep_seconds = 600;
+        s.monitors.mlm2xpro.turn_off_seconds = 900;
+
+        s.putting.putting_enabled = true;
+        s.putting.auto_start_putting = false;
+        s.putting.hide_console_window = false;
+        s.putting.putting_port = 9888;
+        s.putting.launch_ball_tracker = false;
+        s.putting.only_launch_when_putting = false;
+        s.putting.auto_hide_putting_when_auto_launch_disabled = false;
+        s.putting.keep_putting_cam_on_top = false;
+        s.putting.webcam_index = 3;
+        s.putting.ball_color = "orange".to_string();
+        s.putting.cam_preview_width = 640;
+        s.putting.exe_path = "distinctive-exe".to_string();
+        s.putting.additional_exe_args = "--distinctive".to_string();
+        s.putting.hide_exe_logs = false;
+        s.putting.use_native_putting = false;
+        let np = NativePuttingConfig {
+            camera_index: 99,
+            color_preset: "magenta".to_string(),
+            ..Default::default()
+        };
+        s.putting.native_putting = np;
+
+        s.video.alignment_gate_enabled = false;
+        s.video.auto_download_shot_videos = false;
+        s.video.reduce_live_video = true;
+        s.video.auto_open_shot_replay = false;
+        s.video.auto_load_shot_history = false;
+        s.video.group_shots_by_session = false;
+        s.video.auto_resume_tilt_stream = false;
+        s.video.alignment_overlay_enabled = false;
+        s.video.replay_view = ReplayAngle::Angle1;
+        s.video.replay_window.maximized = true;
+        s.video.replay_as_popup = true;
+        s.video.replay_wait_for_both = true;
+        s.video.popup_view = ReplayAngle::Angle2;
+        s.video.popup_layout = ReplayLayout::Stacked;
+        s.video.popup_linger_secs = 9;
+        s.video.popup_window.scale = 2.0;
+        s.application_settings.main_window.maximized = true;
+
+        s
+    }
 }
 
 #[cfg(test)]
@@ -1411,7 +1801,8 @@ mod tests {
         );
         assert!(legacy.video.auto_open_shot_replay);
         assert!(legacy.video.auto_resume_tilt_stream);
-        assert_eq!(legacy.video.video_fps, 24);
+        // VideoFps is retired like KeepAllShots: dropped, defaults apply.
+        assert!(!legacy.video.reduce_live_video);
         assert!(legacy.video.alignment_gate_enabled);
     }
 
@@ -1628,9 +2019,7 @@ mod tests {
             "Video": {
                 "AlignmentGateEnabled": true,
                 "AutoDownloadShotVideos": false,
-                "VideoFps": 24,
-                "VideoWidth": 1280,
-                "VideoHeight": 720,
+                "ReduceLiveVideo": true,
                 "KeepAllShots": false,
                 "MaxShotsToKeep": 12,
                 "AutoResumeTiltStream": false,
@@ -1646,6 +2035,9 @@ mod tests {
     fn flat_fixture_changes_every_setting() {
         const ADDED_LATER: &[&str] = &[
             "/ApplicationSettings/CheckPreviewUpdates",
+            "/ApplicationSettings/MainWindow",
+            "/Video/Replay",
+            "/Video/Popup",
             "/Monitors/ActiveMonitor",
             "/Monitors/SquareGolf",
             "/Monitors/Mlm2xPro",
@@ -1663,6 +2055,7 @@ mod tests {
             // Off does not survive the upgrade, and on is the default.
             "/Video/AlignmentGateEnabled",
             "/Monitors/Mlm2Pro/WifiMode",
+            "/Monitors/Mlm2Pro/BallType",
             // Added after version 0: the USB bridge choice defaults to TetherKit.
             "/Monitors/Mlm2Pro/UsbBridge",
             "/OpenConnect/SplitPackets",
@@ -1732,6 +2125,7 @@ mod tests {
                 log_level: LogLevel::Debug,
                 ui_scale_percent: 120,
                 check_preview_updates: false,
+                main_window: WindowGeometry::default(),
             }
         );
         assert_eq!(
@@ -1801,14 +2195,13 @@ mod tests {
             VideoSettings {
                 alignment_gate_enabled: true,
                 auto_download_shot_videos: false,
-                video_fps: 24,
-                video_width: 1280,
-                video_height: 720,
+                reduce_live_video: true,
                 auto_load_shot_history: true,
                 group_shots_by_session: true,
                 auto_open_shot_replay: true,
                 auto_resume_tilt_stream: false,
                 alignment_overlay_enabled: false,
+                ..VideoSettings::default()
             }
         );
         assert_eq!(
@@ -1828,6 +2221,7 @@ mod tests {
                 bluetooth_device_name: "MLM2-TEST".into(),
                 auto_wake: false,
                 known_bluetooth_ids: vec!["test-id-1".into(), "test-id-2".into()],
+                ball_type: Default::default(),
                 native_wifi: NativeWifiSettings {
                     wifi_mode: WifiMode::LocalNetwork,
                     wifi_ssid: "SimNet".into(),
@@ -1971,7 +2365,7 @@ mod tests {
         assert!(warning.contains("Monitors.ActiveMonitor"), "{warning}");
         assert_eq!(loaded.monitors.active_monitor, LaunchMonitorKind::Mlm2Pro);
         assert_eq!(loaded.monitors.mlm2pro.native_wifi.algo_mode, 2);
-        assert_eq!(loaded.video.video_fps, 24);
+        assert!(loaded.video.reduce_live_video);
         assert!(!fs::read_to_string(&path).unwrap().contains("Later"));
         assert_eq!(siblings(&path, ".before-upgrade-").len(), 1);
         assert_eq!(
@@ -2207,6 +2601,262 @@ mod tests {
 
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).expect("restore ro dir");
         let _ = fs::remove_dir(&ro_dir);
+        cleanup(&path);
+    }
+
+    /// Every JSON path the Settings page reads or writes: the restore
+    /// buttons, the typed boxes and the window-place groups, with a value
+    /// that is valid and differs from the default.
+    fn page_paths() -> Vec<(&'static str, Value)> {
+        let default = settings_document(&AppSettings::default());
+        let place = |pointer: &str| {
+            let mut value = default.pointer(pointer).unwrap().clone();
+            value["Scale"] = (1.75_f64).into();
+            value
+        };
+        vec![
+            // Application.
+            ("/ApplicationSettings/Theme", "Nordic".into()),
+            ("/ApplicationSettings/DarkTheme", false.into()),
+            ("/ApplicationSettings/HighContrast", true.into()),
+            ("/ApplicationSettings/UiScalePercent", (101_u32).into()),
+            // Debug.
+            ("/ApplicationSettings/LogLevel", "Trace".into()),
+            (
+                "/ApplicationSettings/RotateLogOnStartup",
+                false.into(),
+            ),
+            (
+                "/ApplicationSettings/BackupLogOnRotate",
+                true.into(),
+            ),
+            // Simulator.
+            ("/OpenConnect/AutoStartGsPro", true.into()),
+            ("/OpenConnect/SkipGsProLauncher", true.into()),
+            ("/OpenConnect/SplitPackets", false.into()),
+            ("/OpenConnect/EnableApiRelay", true.into()),
+            ("/OpenConnect/GsProIp", "192.0.2.55".into()),
+            ("/OpenConnect/GsProPort", (922_u16).into()),
+            ("/OpenConnect/ApiRelayPort", (952_u16).into()),
+            ("/OpenConnect/GsProExe", "typed.exe".into()),
+            // Launch monitor.
+            ("/LaunchMonitor/AutoStartLaunchMonitor", false.into()),
+            ("/LaunchMonitor/AutoDisarm", true.into()),
+            ("/LaunchMonitor/ReconnectInterval", (11_u64).into()),
+            ("/LaunchMonitor/CustomExportPath", "Mine".into()),
+            // MLM2PRO.
+            ("/Monitors/Mlm2Pro/AutoWake", false.into()),
+            ("/Monitors/Mlm2Pro/BallType", "ProV1".into()),
+            ("/Monitors/Mlm2Pro/AutoProvisionWifi", true.into()),
+            ("/Monitors/Mlm2Pro/WifiSsid", "HomeNet".into()),
+            ("/Monitors/Mlm2Pro/WifiPassword", "typed-pass".into()),
+            // Square Golf.
+            ("/Monitors/SquareGolf/SpinSource", "Calculated".into()),
+            (
+                "/Monitors/SquareGolf/SendClubSelection",
+                false.into(),
+            ),
+            (
+                "/Monitors/SquareGolf/DiscardShotsWithoutSpin",
+                true.into(),
+            ),
+            (
+                "/Monitors/SquareGolf/ShowBallPosition",
+                false.into(),
+            ),
+            ("/Monitors/SquareGolf/BallWindow", place("/Monitors/SquareGolf/BallWindow")),
+            (
+                "/Monitors/SquareGolf/AlignmentWindow",
+                place("/Monitors/SquareGolf/AlignmentWindow"),
+            ),
+            // MLM2XPRO.
+            ("/Monitors/Mlm2xPro/BallType", "Range".into()),
+            ("/Monitors/Mlm2xPro/SessionType", "DrivingRange".into()),
+            (
+                "/Monitors/Mlm2xPro/SendClubSelection",
+                false.into(),
+            ),
+            ("/Monitors/Mlm2xPro/DeviceNameFilter", "mine".into()),
+            ("/Monitors/Mlm2xPro/Barometer", (1014.25_f64).into()),
+            ("/Monitors/Mlm2xPro/Temperature", (22.0_f64).into()),
+            ("/Monitors/Mlm2xPro/SleepSeconds", (1_u32).into()),
+            ("/Monitors/Mlm2xPro/TurnOffSeconds", (1_u32).into()),
+            // Putting.
+            ("/Putting/PuttingEnabled", true.into()),
+            ("/Putting/UseNativePutting", false.into()),
+            ("/Putting/OnlyLaunchWhenPutting", false.into()),
+            ("/Putting/HideConsoleWindow", false.into()),
+            (
+                "/Putting/AutoHidePuttingWhenAutoLaunchDisabled",
+                false.into(),
+            ),
+            ("/Putting/KeepPuttingCamOnTop", false.into()),
+            ("/Putting/HideExeLogs", false.into()),
+            ("/Putting/BallColor", "orange".into()),
+            ("/Putting/ExePath", "tracker.exe".into()),
+            ("/Putting/AdditionalExeArgs", "--fast".into()),
+            // Video, alignment, replay and popup.
+            ("/Video/AlignmentGateEnabled", false.into()),
+            ("/Video/AutoResumeTiltStream", false.into()),
+            ("/Video/AutoDownloadShotVideos", false.into()),
+            ("/Video/AutoOpenShotReplay", false.into()),
+            ("/Video/AutoLoadShotHistory", false.into()),
+            ("/Video/GroupShotsBySession", false.into()),
+            ("/Video/ReduceLiveVideo", true.into()),
+            ("/Video/ReplayAsPopup", true.into()),
+            ("/Video/ReplayWaitForBoth", true.into()),
+            ("/Video/ReplayView", "Angle1".into()),
+            ("/Video/PopupView", "Angle2".into()),
+            ("/Video/PopupLayout", "Stacked".into()),
+            ("/Video/PopupLingerSecs", (4_u32).into()),
+            ("/Video/PopupWindow", place("/Video/PopupWindow")),
+        ]
+    }
+
+    /// Leaf paths where `before` and `after` differ, without the Undo bar's
+    /// ignore list: the test must see every change.
+    fn differences(before: &Value, after: &Value, path: &str, out: &mut Vec<String>) {
+        match (before, after) {
+            (Value::Object(a), Value::Object(b)) => {
+                for (key, av) in a {
+                    differences(
+                        av,
+                        b.get(key).unwrap_or(&Value::Null),
+                        &format!("{path}/{key}"),
+                        out,
+                    );
+                }
+            }
+            (a, b) if a != b => out.push(path.to_string()),
+            _ => {}
+        }
+    }
+
+    /// Every path the page uses round-trips through serialization and
+    /// [`parse`]: the value comes back, and nothing else changes.
+    #[test]
+    fn every_page_path_round_trips_alone() {
+        let default = AppSettings::default();
+        let before = settings_document(&default);
+        for (pointer, value) in page_paths() {
+            assert!(
+                read_path(&before, pointer).is_some(),
+                "{pointer}: not a path of the settings"
+            );
+            let after = write_path(&default, pointer, &value)
+                .unwrap_or_else(|| panic!("{pointer}: write_path refused {value}"));
+            let after_json = settings_document(&after);
+            assert_eq!(
+                read_path(&after_json, pointer),
+                Some(&value),
+                "{pointer}: value did not come back"
+            );
+            let mut changed = Vec::new();
+            differences(&before, &after_json, "", &mut changed);
+            let outside: Vec<_> = changed
+                .iter()
+                .filter(|path| !path.starts_with(pointer))
+                .cloned()
+                .collect();
+            assert!(outside.is_empty(), "{pointer} also changed {outside:?}");
+        }
+    }
+
+    /// The cache serializes once per settings Arc, and the defaults once.
+    #[test]
+    fn json_cache_follows_the_settings_arc() {
+        let mut cache = SettingsJsonCache::default();
+        let first = Arc::new(AppSettings::default());
+        let live: *const Value = cache.live(&first);
+        assert_eq!(unsafe { &*live }, SettingsJsonCache::defaults());
+        // The same Arc: the very same value, not serialized again.
+        assert_eq!(cache.live(&first) as *const Value, live);
+
+        let mut changed = (*first).clone();
+        changed.application_settings.ui_scale_percent = 137;
+        let second = Arc::new(changed);
+        assert_ne!(cache.live(&second), SettingsJsonCache::defaults());
+        // ... and back to the first Arc.
+        assert_eq!(cache.live(&first), SettingsJsonCache::defaults());
+    }
+
+    /// The Undo diff skips window places, link data and the switches, and
+    /// counts an array as one value.
+    #[test]
+    fn undo_diff_skips_what_the_drivers_and_windows_write() {
+        let mut before = AppSettings::default();
+        before.video.popup_linger_secs = 9;
+        before.monitors.mlm2pro.native_wifi.link_cache.insert(
+            "SERIAL".into(),
+            LinkProfile {
+                comm_seed: "x".into(),
+                ..LinkProfile::default()
+            },
+        );
+        before.monitors.sgo.ball_window.scale = 2.0;
+        before.monitors.active_monitor = LaunchMonitorKind::Sgo;
+        let mut after = before.clone();
+        after.video.popup_linger_secs = 3;
+        after.monitors.mlm2pro.native_wifi.link_cache.insert(
+            "SERIAL".into(),
+            LinkProfile {
+                comm_seed: "y".into(),
+                ..LinkProfile::default()
+            },
+        );
+        after.monitors.sgo.ball_window.scale = 1.0;
+        after.monitors.active_monitor = LaunchMonitorKind::Mlm2Pro;
+        after.monitors.mlm2pro.known_bluetooth_ids = vec!["id".into()];
+
+        let diff = undo_diff(
+            &settings_document(&before),
+            &settings_document(&after),
+        );
+        let paths: Vec<_> = diff.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["/Video/PopupLingerSecs"]);
+        assert_eq!(diff[0].1, serde_json::json!(9));
+    }
+
+    /// The Undo bar ignores the Wi-Fi mode switch — undoing it would
+    /// disconnect the unit without asking — and covers the popup's place,
+    /// which the page and its restore button set (A.10).
+    #[test]
+    fn undo_ignores_the_wifi_mode_switch_and_covers_the_popup_place() {
+        let mut before = settings_document(&AppSettings::default());
+        before["Monitors"]["Mlm2Pro"]["WifiMode"] = serde_json::json!("DirectAp");
+        before["Video"]["PopupWindow"]["Scale"] = serde_json::json!(2.0);
+        let after = settings_document(&AppSettings::default());
+        let diff = undo_diff(&before, &after);
+        let paths: Vec<&str> = diff.iter().map(|(path, _)| path.as_str()).collect();
+        assert!(
+            paths.iter().any(|p| p.starts_with("/Video/PopupWindow")),
+            "the popup's place is undoable: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.starts_with("/Monitors/Mlm2Pro/WifiMode")),
+            "the switch stays out of the Undo bar: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn ball_defaults_to_the_bundled_callaway_and_a_saved_choice_survives() {
+        // No BallType key at all: the ball the unit came with.
+        let settings = read(r#"{"Monitors":{"Mlm2Pro":{"ConnectionMode":"Usb"}}}"#);
+        assert_eq!(
+            settings.monitors.mlm2pro.ball_type,
+            crate::launch_monitor::mlm2pro::settings::BallType::ChromeSoftX
+        );
+
+        // A saved other choice survives a restart.
+        let path = temp_settings_path("ball");
+        let mut saved = AppSettings::default();
+        saved.monitors.mlm2pro.ball_type = crate::launch_monitor::mlm2pro::settings::BallType::ProV1;
+        save_settings(&path, &saved).expect("save");
+        let back = load_settings(&path);
+        assert_eq!(
+            back.monitors.mlm2pro.ball_type,
+            crate::launch_monitor::mlm2pro::settings::BallType::ProV1
+        );
         cleanup(&path);
     }
 }

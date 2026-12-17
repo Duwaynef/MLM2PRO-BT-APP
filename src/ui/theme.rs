@@ -495,6 +495,46 @@ pub fn draw_power_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::C
     );
 }
 
+/// Draws a round-arrow "restore" glyph centered in `rect`, like
+/// [`draw_power_icon`]: the egui font has no such glyph. A counter-clockwise
+/// arrow: the arc leaves a gap of about 60 degrees at the top right, and a
+/// filled arrow head closes it, pointing along the circle.
+pub fn draw_restore_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let c = rect.center();
+    // A ~16 px glyph, centred on `rect`.
+    let r = 6.0;
+    let stroke = egui::Stroke::new(1.5_f32, color);
+    // The arc, from just past the gap around to just before it, counter
+    // clockwise (the angle decreases: the y axis points down).
+    let gap = std::f32::consts::FRAC_PI_3;
+    let gap_center = -std::f32::consts::FRAC_PI_4;
+    let start = gap_center + gap * 0.5;
+    let end = start - (std::f32::consts::TAU - gap);
+    const STEPS: usize = 28;
+    let mut prev = egui::pos2(c.x + r * start.cos(), c.y + r * start.sin());
+    for i in 1..=STEPS {
+        let a = start + (end - start) * (i as f32 / STEPS as f32);
+        let cur = egui::pos2(c.x + r * a.cos(), c.y + r * a.sin());
+        painter.line_segment([prev, cur], stroke);
+        prev = cur;
+    }
+    // The filled head at the end of the arc, pointing where the circle runs
+    // on to: along the tangent of the decreasing angle.
+    let dir = egui::vec2(end.sin(), -end.cos());
+    let across = egui::vec2(-dir.y, dir.x);
+    let tip_at = egui::pos2(c.x + r * end.cos(), c.y + r * end.sin());
+    let head = r * 0.85;
+    let half = r * 0.55;
+    let tip = tip_at + dir * head * 0.55;
+    let base_l = tip_at - dir * head * 0.45 + across * half;
+    let base_r = tip_at - dir * head * 0.45 - across * half;
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, base_l, base_r],
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
 /// Draws a "panel layout" glyph for the global panels collapse toggle.
 pub fn draw_panels_icon(
     painter: &egui::Painter,
@@ -579,6 +619,33 @@ pub fn section_title(ui: &mut egui::Ui, text: &str) -> egui::Response {
         ui.add(egui::Label::new(egui::RichText::new(text).size(18.0).strong()).truncate())
     })
     .inner
+}
+
+/// A value the user has to type into another program (the OS Wi-Fi joiner, a
+/// terminal): a wrapping monospace line with a Copy button, so a long hotspot
+/// name or password is never cut off.
+pub fn copyable_field(ui: &mut egui::Ui, label: &str, value: &str) {
+    let palette = Palette::of(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.label(format!("{label}:"));
+        if ui
+            .button("Copy")
+            .on_hover_text("Copy to clipboard")
+            .clicked()
+        {
+            ui.ctx().copy_text(value.to_string());
+        }
+    });
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(value)
+                .monospace()
+                .size(14.0)
+                .color(palette.strong),
+        )
+        .wrap(),
+    );
+    ui.add_space(2.0);
 }
 
 pub fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {

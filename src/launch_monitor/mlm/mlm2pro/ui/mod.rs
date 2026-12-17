@@ -12,11 +12,11 @@ mod wifi_prompt;
 use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView};
 use crate::launch_monitor::{
     ConnectionSlot, LaunchMonitorKind, MonitorAction, MonitorCommand, MonitorSettingsSection,
-    MonitorUiContext, MonitorUiPanel, SectionPlacement,
+    MonitorUiContext, MonitorUiPanel, SectionPlacement, SectionState,
 };
 use crate::settings::AppSettings;
-use crate::state::SharedContext;
-use alignment_window::{AlignmentWindowState, VideoTab, WindowOutcome};
+use crate::state::{SharedContext, UiState};
+use alignment_window::{set_alignment_gate, AlignmentWindowState, VideoTab, WindowOutcome};
 use debug_tool::DebugTool;
 use eframe::egui;
 use usb_bridge_prompt::UsbBridgePrompt;
@@ -32,10 +32,12 @@ const SECTIONS: [MonitorSettingsSection; 2] = [
     MonitorSettingsSection {
         title: "Wi-Fi Setup",
         placement: SectionPlacement::AfterLaunchMonitor,
+        restore: &["/Monitors/Mlm2Pro/AutoProvisionWifi"],
     },
     MonitorSettingsSection {
         title: "Third-Party Authorization",
         placement: SectionPlacement::AfterVideo,
+        restore: &[],
     },
 ];
 
@@ -56,9 +58,29 @@ pub struct Mlm2ProPanel {
     usb_bridge_prompt: Option<UsbBridgePrompt>,
     /// The USB bridge window saved a choice the Settings page does not know yet.
     usb_bridge_saved: bool,
+    /// The connection mode the Settings page last showed, so the bridge
+    /// window opens when the mode becomes USB, whichever way it got there.
+    last_mode: Option<ConnectionMode>,
 }
 
 impl Mlm2ProPanel {
+    /// Open the USB bridge choice when the mode becomes USB, whichever way it
+    /// got there: the Settings menu or a confirmed switch.
+    fn sync_usb_bridge_prompt(&mut self, ui: &mut egui::Ui, mode: ConnectionMode) {
+        let Some(last) = self.last_mode else {
+            // The first look records the mode without opening anything.
+            self.last_mode = Some(mode);
+            return;
+        };
+        self.last_mode = Some(mode);
+        if last != mode
+            && usb_bridge_prompt::should_open_prompt(true, mode, usb_bridge_prompt::bridge_needed())
+        {
+            self.usb_bridge_prompt.get_or_insert_default();
+            crate::ui::theme::focus_window(ui.ctx(), usb_bridge_prompt::viewport_id());
+        }
+    }
+
     /// Close the Alignment viewport, stop its ffmpeg decoders and tell the
     /// device to stop pushing RTSP streams. `start_session` then arms the device.
     fn close_alignment(&mut self, ctx: &SharedContext, start_session: bool) {
@@ -118,6 +140,27 @@ impl MonitorUiPanel for Mlm2ProPanel {
         }
     }
 
+    fn settings_side_effect(
+        &mut self,
+        ctx: &SharedContext,
+        path: &str,
+        value: &serde_json::Value,
+        ui_state: &UiState,
+    ) {
+        if path != "/Video/AlignmentGateEnabled" {
+            return;
+        }
+        let Some(enabled) = value.as_bool() else {
+            return;
+        };
+        // The same effect as the checkbox on the Settings page: the gate may
+        // release a session that waits for its alignment.
+        let closed = set_alignment_gate(ctx, &mut self.alignment, ui_state, enabled);
+        if closed {
+            self.close_alignment(ctx, false);
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) {
         self.tab_button(
             ui,
@@ -174,45 +217,56 @@ impl MonitorUiPanel for Mlm2ProPanel {
     fn connection_mode(
         &mut self,
         ui: &mut egui::Ui,
-        _cx: &MonitorUiContext<'_>,
+        cx: &MonitorUiContext<'_>,
         draft: &mut AppSettings,
+        edit: &mut SectionState<'_>,
     ) -> bool {
-        let edited = settings_sections::connection_mode(ui, &mut draft.monitors.mlm2pro);
-        // On macOS the USB link needs a user-space bridge: editing the mode to
-        // USB opens the choice window; the button in the USB settings section
-        // reopens it later.
-        if usb_bridge_prompt::should_open_prompt(
-            edited,
-            draft.monitors.mlm2pro.connection_mode,
-            usb_bridge_prompt::bridge_needed(),
-        ) {
-            self.usb_bridge_prompt.get_or_insert_default();
-            crate::ui::theme::focus_window(ui.ctx(), usb_bridge_prompt::viewport_id());
-        }
+        let edited =
+            settings_sections::connection_mode(ui, cx, &mut draft.monitors.mlm2pro, edit);
+        // On macOS the USB link needs a user-space bridge: the mode becoming
+        // USB opens the choice window, whichever way it got there.
+        self.sync_usb_bridge_prompt(ui, draft.monitors.mlm2pro.connection_mode);
         edited
+    }
+
+    fn connection_restore(&self) -> &'static [&'static str] {
+        &["/Monitors/Mlm2Pro/AutoWake", "/Monitors/Mlm2Pro/BallType"]
+    }
+
+    fn connection_mode_hint(&self, draft: &AppSettings) -> Option<&'static str> {
+        Some(draft.monitors.mlm2pro.connection_mode.hint())
     }
 
     fn connection_options(
         &mut self,
         slot: ConnectionSlot,
         ui: &mut egui::Ui,
+        cx: &MonitorUiContext<'_>,
         draft: &mut AppSettings,
+        edit: &mut SectionState<'_>,
     ) -> bool {
-        settings_sections::connection_options(slot, ui, &mut draft.monitors.mlm2pro)
+        settings_sections::connection_options(slot, ui, cx, draft, edit)
     }
 
     fn video_settings(
         &mut self,
         ui: &mut egui::Ui,
         cx: &MonitorUiContext<'_>,
-        _draft: &mut AppSettings,
+        draft: &mut AppSettings,
+        edit: &mut SectionState<'_>,
     ) -> bool {
-        self.alignment_settings(ui, cx);
+        self.alignment_settings(ui, cx, draft, edit);
         false
     }
 
-    fn video_options(&mut self, ui: &mut egui::Ui, draft: &mut AppSettings) -> bool {
-        settings_sections::level_sensor_option(ui, &mut draft.video)
+    fn video_options(
+        &mut self,
+        ui: &mut egui::Ui,
+        cx: &MonitorUiContext<'_>,
+        draft: &mut AppSettings,
+        edit: &mut SectionState<'_>,
+    ) -> bool {
+        settings_sections::level_sensor_option(ui, cx, draft, edit)
     }
 
     fn settings_sections(&self) -> &'static [MonitorSettingsSection] {
@@ -225,9 +279,10 @@ impl MonitorUiPanel for Mlm2ProPanel {
         ui: &mut egui::Ui,
         cx: &MonitorUiContext<'_>,
         draft: &mut AppSettings,
+        edit: &mut SectionState<'_>,
     ) -> bool {
         match index {
-            0 => self.wifi_setup(ui, cx, &mut draft.monitors.mlm2pro),
+            0 => self.wifi_setup(ui, cx, draft, edit),
             _ => {
                 self.third_party_handshake(ui, cx);
                 false

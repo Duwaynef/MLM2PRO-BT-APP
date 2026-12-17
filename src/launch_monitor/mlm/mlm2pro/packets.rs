@@ -4,6 +4,7 @@
 //! are re-exported here for the MLM2PRO protocol code.
 
 pub use crate::launch_monitor::mlm::format::*;
+use crate::launch_monitor::mlm2pro::settings::BallType;
 use anyhow::{anyhow, Result};
 
 pub const HANDSHAKE_TYPE_BYTES: [u8; 2] = [0, 1];
@@ -45,13 +46,16 @@ pub fn temperature_bytes(temp_c: f64) -> [u8; 2] {
     ((clamped * 100.0) as i32 as i16).to_le_bytes()
 }
 
-pub fn build_initial_parameters(code: &str) -> Result<Vec<u8>> {
+/// What the unit is configured with: version, ball, flight (0 = limited, 1 =
+/// outdoors), air pressure, temperature and the user's code. See "Write
+/// Configuration" in `mlm2pro.md`.
+pub fn build_initial_parameters(code: &str, ball: BallType) -> Result<Vec<u8>> {
     let trimmed = code.trim();
     let code_val: i64 = trimmed
         .parse()
         .map_err(|e| anyhow!("invalid numeric code (len={}): {e}", trimmed.len()))?;
     let mut out = Vec::with_capacity(18);
-    out.extend_from_slice(&[1, 2, 0, 0]);
+    out.extend_from_slice(&[1, ball.wire_id() as u8, 0, 0]);
     out.extend_from_slice(&air_pressure_bytes(0.0));
     out.extend_from_slice(&temperature_bytes(15.0));
     out.extend_from_slice(&code_val.to_le_bytes());
@@ -83,7 +87,12 @@ mod tests {
         let t = temperature_bytes(15.0);
         assert_eq!(t, 1500_i16.to_le_bytes());
 
-        let params = build_initial_parameters("12345678").unwrap();
+        for (ball, id) in [(BallType::Premium, 0), (BallType::Range, 1), (BallType::ProV1, 3)] {
+            let params = build_initial_parameters("12345678", ball).unwrap();
+            assert_eq!(params[..4], [1, id, 0, 0], "{ball:?}");
+        }
+        // The default is what the C# app always sent.
+        let params = build_initial_parameters("12345678", BallType::default()).unwrap();
         assert_eq!(params.len(), 18);
         assert_eq!(&params[0..4], &[1, 2, 0, 0]);
         assert_eq!(&params[4..6], &p);
@@ -94,7 +103,8 @@ mod tests {
 
     #[test]
     fn invalid_code_error_never_leaks_input() {
-        let err = build_initial_parameters("super-bad-code-xxxxxxx").unwrap_err();
+        let bad = "super-bad-code-xxxxxxx";
+        let err = build_initial_parameters(bad, BallType::default()).unwrap_err();
         let msg = err.to_string();
         assert!(!msg.contains("super-bad-code-xxxxxxx"), "leaked: {msg}");
         assert!(msg.contains("len=22"), "missing len: {msg}");

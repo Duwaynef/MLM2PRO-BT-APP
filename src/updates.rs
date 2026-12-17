@@ -501,7 +501,8 @@ fn install(
     extract_zip(archive, &unpacked)?;
     #[cfg(not(windows))]
     extract_tar_gz(archive, &unpacked)?;
-    install_files(installation, &unpacked, logger)?;
+    let has_ffmpeg = crate::video::find_ffmpeg_for_host().is_some();
+    install_files(installation, &unpacked, has_ffmpeg, logger)?;
     Ok(Command::new(&installation.target))
 }
 
@@ -576,11 +577,15 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     folders.iter().find_map(|folder| find_file(folder, name))
 }
 
-/// Replace the program, and the FFmpeg that came with it.
+/// Replace the program, and the FFmpeg that came with it if that is another one
+/// now. `has_ffmpeg`: there is one the app can use, wherever it is.
+///
+/// On macOS both are in the `.app`, which is replaced as a whole.
 #[cfg(not(target_os = "macos"))]
 fn install_files(
     installation: &Installation,
     unpacked: &Path,
+    has_ffmpeg: bool,
     logger: &AppLogger,
 ) -> Result<(), String> {
     let (exe_name, ffmpeg_name) = if cfg!(windows) {
@@ -596,14 +601,47 @@ fn install_files(
     // On Linux the app may have been copied to a folder like `~/.local/bin`. An
     // FFmpeg there is the user's, and a new one would hide that of the system.
     let ffmpeg = installation.dir.join(ffmpeg_name);
-    let ours = installation.dir.join("FFMPEG-LICENSE.txt").is_file() && ffmpeg.is_file();
-    if let Some(new_ffmpeg) = find_file(unpacked, ffmpeg_name).filter(|_| cfg!(windows) || ours) {
-        // The new version works with the previous one as well.
-        if let Err(e) = replace_file(&new_ffmpeg, &ffmpeg) {
-            logger.warn(format!("{} was not updated: {e}", ffmpeg.display()));
+    let ours = installation.dir.join(FFMPEG_NOTICES[0]).is_file();
+    // Versions from before it was bundled, or somebody deleted it.
+    let missing = !has_ffmpeg && !ffmpeg.is_file();
+    let wanted = cfg!(windows) || ours || missing;
+    let Some(new_ffmpeg) = find_file(unpacked, ffmpeg_name).filter(|_| wanted) else {
+        return Ok(());
+    };
+    if same_content(&new_ffmpeg, &ffmpeg) {
+        logger.info("FFmpeg is up to date");
+        return Ok(());
+    }
+    // The new version works with the previous one as well.
+    if let Err(e) = replace_file(&new_ffmpeg, &ffmpeg) {
+        logger.warn(format!("{} was not updated: {e}", ffmpeg.display()));
+        return Ok(());
+    }
+    logger.info("FFmpeg was updated");
+    // They also mark it as ours for the next update.
+    for name in FFMPEG_NOTICES {
+        if let Some(notice) = find_file(unpacked, name) {
+            if let Err(e) = fs::copy(&notice, installation.dir.join(name)) {
+                logger.warn(format!("{name} was not updated: {e}"));
+            }
         }
     }
     Ok(())
+}
+
+/// What comes with the bundled FFmpeg.
+#[cfg(not(target_os = "macos"))]
+const FFMPEG_NOTICES: [&str; 2] = ["FFMPEG-LICENSE.txt", "FFMPEG-COPYING.txt"];
+
+#[cfg(not(target_os = "macos"))]
+fn same_content(a: &Path, b: &Path) -> bool {
+    let hash = |path: &Path| -> std::io::Result<[u8; 32]> {
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+        Ok(hasher.finalize().into())
+    };
+    let size = |path: &Path| fs::metadata(path).map(|m| m.len()).ok();
+    size(a).is_some() && size(a) == size(b) && matches!((hash(a), hash(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Move `new` to `target`, even if that is a running program.
@@ -1078,6 +1116,25 @@ mod tests {
         update(files).unwrap();
         assert_eq!(fs::read(&ffmpeg).unwrap(), b"new");
         assert_eq!(fs::read(dir.join("Settings.json")).unwrap(), b"mine");
+
+        // Added where there is none at all, but not next to the system's.
+        let bare = dir.join("bare");
+        let unpacked = dir.join("unpacked");
+        for (name, text) in [("mlm2pro-bt-app", "v3"), ("ffmpeg", "ff"), ("FFMPEG-LICENSE.txt", "l")] {
+            fs::create_dir_all(&unpacked).unwrap();
+            fs::write(unpacked.join(name), text).unwrap();
+        }
+        fs::create_dir_all(&bare).unwrap();
+        let installation = Installation::of_file(bare.join("my-app")).unwrap();
+        install_files(&installation, &unpacked, true, &logger(&dir)).unwrap();
+        assert!(!bare.join("ffmpeg").exists());
+        fs::write(unpacked.join("mlm2pro-bt-app"), "v4").unwrap();
+        install_files(&installation, &unpacked, false, &logger(&dir)).unwrap();
+        assert_eq!(fs::read(bare.join("ffmpeg")).unwrap(), b"ff");
+        assert!(bare.join("FFMPEG-LICENSE.txt").is_file(), "ours from now on");
+        // The same one again is left alone.
+        assert!(same_content(&bare.join("ffmpeg"), &bare.join("ffmpeg")));
+        assert!(!same_content(&bare.join("ffmpeg"), &installation.target));
         let _ = fs::remove_dir_all(&dir);
     }
 

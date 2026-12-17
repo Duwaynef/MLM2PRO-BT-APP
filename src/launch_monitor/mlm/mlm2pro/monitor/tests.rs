@@ -247,6 +247,10 @@ async fn status_reports_the_link_per_mode() {
             "3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP",
             MonitorLinkState::Disconnected,
         ),
+        (
+            "UNPLUG THE USB CABLE TO USE BLUETOOTH",
+            MonitorLinkState::Disconnected,
+        ),
         ("CONNECTED, READY", MonitorLinkState::Connected),
     ] {
         ble.ctx.set_lm_status(text);
@@ -353,6 +357,35 @@ async fn a_user_disconnect_outlives_a_mode_switch_until_connect() {
         drop(f.monitor.connect());
         assert!(!driver.user_disconnected.load(Ordering::SeqCst));
     }
+}
+
+/// The session sync only goes when the ball or the hand changed since the
+/// last one sent for this session; the first one always goes, and a new
+/// session is told everything again.
+#[test]
+fn session_sync_gate_only_sends_changed_ball_or_hand() {
+    use crate::launch_monitor::mlm2pro::settings::BallType;
+    let mut gate = SessionSyncGate::default();
+    let ball = BallType::default();
+
+    // The first sync of a session always goes.
+    assert!(gate.should_sync(ball, "RH"));
+    // An unrelated settings change does not.
+    assert!(!gate.should_sync(ball, "RH"));
+    // A ball change goes exactly once.
+    assert!(gate.should_sync(BallType::Premium, "RH"));
+    assert!(!gate.should_sync(BallType::Premium, "RH"));
+    // A hand change goes once.
+    assert!(gate.should_sync(BallType::Premium, "LH"));
+    assert!(!gate.should_sync(BallType::Premium, "LH"));
+
+    // What went out by another route counts as sent.
+    gate.record(BallType::Premium, "LH");
+    assert!(!gate.should_sync(BallType::Premium, "LH"));
+
+    // A new session is told everything again.
+    gate.reset();
+    assert!(gate.should_sync(BallType::Premium, "LH"));
 }
 
 /// Without a Disconnect before it, the switch itself suppresses nothing.

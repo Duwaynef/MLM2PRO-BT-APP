@@ -77,17 +77,17 @@ pub fn upload_texture(
 }
 
 /// Paint a replay tile into an explicit fixed-size rect, centring the frame
-/// with its aspect ratio preserved.
+/// with its aspect ratio preserved. It can be clicked.
 pub fn paint_tile(
     ui: &mut egui::Ui,
     tex: &Option<egui::TextureHandle>,
     pump: &FramePump,
     max_size: egui::Vec2,
     idle: bool,
-) {
-    let (rect, _) = ui.allocate_exact_size(
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
         egui::vec2(max_size.x.max(1.0), max_size.y.max(1.0)),
-        egui::Sense::hover(),
+        egui::Sense::click(),
     );
     ui.painter()
         .rect_filled(rect, 6.0, egui::Color32::from_gray(28));
@@ -101,7 +101,7 @@ pub fn paint_tile(
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
-            return;
+            return response;
         }
     }
     let text = if idle {
@@ -116,6 +116,7 @@ pub fn paint_tile(
         egui::FontId::proportional(15.0),
         egui::Color32::GRAY,
     );
+    response
 }
 
 #[cfg(test)]

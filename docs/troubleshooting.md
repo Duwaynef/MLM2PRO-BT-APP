@@ -48,7 +48,7 @@ Most problems have a quick fix. Find your symptom below and work through the ste
 
 **It stays on "WI-FI SETUP NEEDED, OPEN SETTINGS"**
 
-The app reached the MLM2PRO over Bluetooth but has not given it your Wi-Fi details. Go to **Settings** -> **Wi-Fi Setup**, enter your **Wi-Fi Network Name** and **Wi-Fi Password**, click **Save Settings**, then click **Send Wi-Fi to MLM2PRO**.
+The app reached the MLM2PRO over Bluetooth but has not given it your Wi-Fi details. Go to **Settings** -> **Wi-Fi Setup**, enter your **Wi-Fi Network Name** and **Wi-Fi Password** (click **Save** next to each box), then click **Send Wi-Fi to MLM2PRO**.
 
 **It never gets past "JOINING WI-FI..."**
 
@@ -76,7 +76,7 @@ The first time you connect a unit in Wi-Fi mode, your computer needs internet ac
 3. Same computer? **Simulator IP Address** should be **127.0.0.1**.
 4. Another computer? Use that computer's IP address (see [Simulator Setup](simulator-setup.md)) and make sure both are on the same network.
 5. Allow the simulator through the **firewall** on the simulator computer (inbound TCP on its port).
-6. Click **Save Settings**, then **Connect** on the **Simulator Software** card.
+6. Click **Save** next to the address and port if you changed them, then **Connect** on the **Simulator Software** card.
 
 **Connected, but shots do not show up in the simulator**
 
@@ -122,7 +122,7 @@ Set **External Putting App Path** to the full location of **ball_tracking.exe**,
 
 **Video says "ffmpeg missing" or "ffmpeg not found"**
 
-Install FFmpeg (see [Windows](install-windows.md), [macOS](install-macos.md), or [Linux](install-linux.md)) and then **quit and reopen the app**. Confirm it is installed by running `ffmpeg -version` in a terminal.
+Every release bundles FFmpeg next to the app: make sure you extracted the whole archive and that **ffmpeg.exe** / **ffmpeg** is still beside the program. Only when it really is missing, install one (see [Windows](install-windows.md), [macOS](install-macos.md), or [Linux](install-linux.md)) and then **quit and reopen the app**. Confirm it is found by running `ffmpeg -version` in a terminal.
 
 **macOS: installed with Homebrew but still "not found"**
 
@@ -134,7 +134,7 @@ Video only works in **Wi-Fi + Bluetooth (Full Features)** mode. In **Bluetooth O
 
 **Video is stalled or choppy**
 
-Close and reopen the **Alignment** window, lower **Video Frame Rate** and **Video Resolution** in **Settings** -> **Video & Alignment**, and improve your Wi-Fi signal.
+Close and reopen the **Alignment** window, turn on **Reduce Live Video Quality (Slow Computers)** in **Settings** -> **Video & Alignment**, and improve your Wi-Fi signal.
 
 ## macOS: "App is damaged" or "cannot be opened"
 

@@ -5,6 +5,7 @@ use crate::shot_store::StoredShot;
 use crate::state::{SharedContext, UiState};
 use crate::ui::replay_player::{ReplayAngle, ReplayPlayer};
 use crate::ui::theme;
+use crate::ui::window_place::WindowMemory;
 use eframe::egui;
 use std::time::Instant;
 
@@ -21,12 +22,15 @@ pub struct ShotReplayWindowState {
 }
 
 impl ShotReplayWindowState {
-    /// Open the window for one stored shot.
-    pub fn open(shot: &StoredShot) -> Self {
+    /// Open the window for one stored shot, with the videos of `view` if it has
+    /// them.
+    pub fn open(shot: &StoredShot, view: ReplayAngle) -> Self {
+        let mut player = ReplayPlayer::new(shot.clip_fps, view);
+        player.prefer(view, shot);
         Self {
             shot_id: shot.id.clone(),
             title: format!("MLM2PRO — Shot Replay · {}", shot.id),
-            player: ReplayPlayer::new(shot.clip_fps, ReplayAngle::for_shot(shot)),
+            player,
             requested: Instant::now(),
             drawn: false,
         }
@@ -60,13 +64,16 @@ pub fn replay_viewport_id() -> egui::ViewportId {
 }
 
 /// Render the replay window as a separate native OS viewport. Returns `false`
-/// when the user closed it.
+/// when the user closed it. `memory` outlives the shots shown in the window
+/// while it stays open.
 pub fn render(
     ctx: &SharedContext,
     state: &mut ShotReplayWindowState,
+    memory: &mut Option<WindowMemory>,
     ui_state: &UiState,
     egui_ctx: &egui::Context,
 ) -> bool {
+    const MIN_SIZE: [f32; 2] = [640.0, 500.0];
     let scale_percent = ui_state
         .settings
         .application_settings
@@ -78,17 +85,31 @@ pub fn render(
             .info(format!("Shot Replay: opening {}", state.shot_id));
     }
 
-    let still_open = theme::show_secondary_window(
-        egui_ctx,
-        replay_viewport_id(),
-        title,
-        [1080.0, 720.0],
-        [640.0, 500.0],
-        scale_percent,
-        |vp_ctx, ui| {
-            render_body(ctx, state, ui_state, vp_ctx, ui);
-        },
-    );
+    let window = memory.get_or_insert_with(|| {
+        let saved = ui_state.settings.video.replay_window.clone();
+        WindowMemory::open(Some(egui_ctx), saved, [1080.0, 720.0], MIN_SIZE)
+    });
+    let save = |changed: Option<_>| {
+        if let Some(geometry) = changed {
+            ctx.update_settings(|s| s.video.replay_window = geometry);
+        }
+    };
+    let builder = window
+        .configure(theme::viewport_builder(), egui_ctx.zoom_factor())
+        .with_title(title)
+        .with_min_inner_size(MIN_SIZE);
+    let id = replay_viewport_id();
+    let still_open = theme::show_window(egui_ctx, id, builder, scale_percent, |vp_ctx, ui| {
+        save(window.track(vp_ctx));
+        render_body(ctx, state, ui_state, vp_ctx, ui);
+    });
+    if !still_open {
+        save(window.close());
+        *memory = None;
+    }
+    if let Some(angle) = state.player.take_picked() {
+        ctx.update_settings(|s| s.video.replay_view = angle);
+    }
     if first && still_open {
         ctx.logger.info(format!(
             "Shot Replay: {} is on screen, {} ms after it was asked for",
@@ -181,19 +202,22 @@ mod tests {
     #[test]
     fn open_caches_title_and_picks_angle_from_clip_count() {
         let one = sample_shot("shot-0001-1", 1);
-        let st1 = ShotReplayWindowState::open(&one);
+        let both = ReplayAngle::SideBySide;
+        let st1 = ShotReplayWindowState::open(&one, both);
         assert_eq!(st1.title, "MLM2PRO — Shot Replay · shot-0001-1");
         assert_eq!(st1.player.angle, ReplayAngle::Angle1);
 
         let two = sample_shot("shot-0002-2", 2);
-        let st2 = ShotReplayWindowState::open(&two);
+        let st2 = ShotReplayWindowState::open(&two, both);
         assert_eq!(st2.title, "MLM2PRO — Shot Replay · shot-0002-2");
         assert_eq!(st2.player.angle, ReplayAngle::SideBySide);
+        let only = ShotReplayWindowState::open(&two, ReplayAngle::Angle2);
+        assert_eq!(only.player.angle, ReplayAngle::Angle2, "as chosen");
 
         // The swing video failed or is still on its way: show what there is.
         let mut impact = sample_shot("shot-0003-3", 2);
         impact.angle1 = None;
-        let st3 = ShotReplayWindowState::open(&impact);
+        let st3 = ShotReplayWindowState::open(&impact, both);
         assert_eq!(st3.player.angle, ReplayAngle::Angle2);
         assert!(!ReplayAngle::Angle1.available(&impact));
         assert!(!ReplayAngle::SideBySide.available(&impact));

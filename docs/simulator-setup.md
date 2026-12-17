@@ -2,7 +2,7 @@
 
 MLM2PRO-BT-APP sends your shots to golf simulator software using **OpenConnect**, the shot-data "language" that GSPro made popular and that several other simulators also understand. This page explains how to connect to GSPro, Infinite Tees, Muni Golf, or a custom simulator, whether it runs on the same computer or another one.
 
-All of these settings are in **Settings** -> **Simulator**. Click **Save Settings** at the bottom of the page after making changes.
+All of these settings are in **Settings** -> **Simulator**. Checkboxes and presets save as soon as you change them; the address and port boxes have their own **Save** button.
 
 ## The Quick Way: Presets
 
@@ -14,7 +14,7 @@ At the top of the **Simulator** section are three **Presets** buttons. Each one 
 | **Infinite Tees** | **999** | |
 | **Muni Golf** | **9210** | |
 
-After clicking a preset, click **Save Settings**.
+After clicking a preset, the settings are saved at once.
 
 > **What is a port?** Think of the IP address as a building's street address and the port as the apartment number. The simulator "listens" at one specific port, and this app has to knock on the right door.
 
@@ -27,7 +27,7 @@ This is the most common setup.
    - **Infinite Tees** or **Muni Golf:** Open the simulator and choose its OpenConnect / GSPro-compatible launch monitor option if it has one.
 2. In MLM2PRO-BT-APP, open **Settings** -> **Simulator** and click the matching **preset**.
 3. Leave **Simulator IP Address** set to **127.0.0.1**. That special address means "this same computer".
-4. Click **Save Settings**.
+4. If you typed an address or port, click **Save** next to them.
 5. Go to the **Home** page and click **Connect** on the **Simulator Software** card.
 
 The card's status changes to **CONNECTED**. After each shot it briefly shows **CONNECTED, SHOT SENT!**
@@ -46,7 +46,7 @@ You can run this app on one computer (near the launch monitor) and the simulator
 
 1. In **Settings** -> **Simulator**, type that address into **Simulator IP Address** (for example `192.168.1.50`).
 2. Check that **Simulator Port** matches your simulator (921 for GSPro, 999 for Infinite Tees, 9210 for Muni Golf).
-3. Click **Save Settings**, then **Connect** on the **Home** page.
+3. Click **Save** next to them, then **Connect** on the **Home** page.
 
 **Allow it through the firewall**
 
@@ -107,7 +107,7 @@ Any program that accepts GSPro-style OpenConnect shot data over TCP should work:
 
 1. Find the IP address and port the program listens on (check its documentation).
 2. Type them into **Simulator IP Address** and **Simulator Port**.
-3. Click **Save Settings**, then **Connect**.
+3. Click **Save** next to them, then **Connect**.
 
 ## Simulator Software Card Status Messages
 

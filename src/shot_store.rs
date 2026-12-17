@@ -222,18 +222,15 @@ pub fn replace_session_csv_row(
     Ok(true)
 }
 
-/// Build a filesystem-safe shot id: `shot-<unix-secs>-<shot_number>`.
+/// Build a filesystem-safe shot id: `shot-<date>-<time>-<shot_number>`, local
+/// time like the sessions, such as `shot-20261216-200719-1`. Nothing reads it
+/// back: older versions used seconds since 1970, and those shots keep their ids.
 ///
 /// Device/user supplied text never reaches the path directly — only the
-/// sanitized result is used (no separators, no `..`, no control chars). The
-/// timestamp is zero-padded to a fixed width so ids sort chronologically
-/// as plain strings.
+/// sanitized result is used (no separators, no `..`, no control chars).
 pub fn new_shot_id(shot_number: i32, at: SystemTime) -> String {
-    let secs = at
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    sanitize_shot_id(&format!("shot-{secs:012}-{}", shot_number.max(0)))
+    let time = DateTime::<Local>::from(at).format("%Y%m%d-%H%M%S");
+    sanitize_shot_id(&format!("shot-{time}-{}", shot_number.max(0)))
 }
 
 /// Allocate a shot id guaranteed not to collide with an existing shot of either
@@ -324,7 +321,7 @@ pub fn load_shots(shots: &Path) -> Vec<StoredShot> {
 }
 
 /// Newest-first ordering: `created_at` descending, ties broken by id
-/// descending (ids embed a zero-padded timestamp + shot number).
+/// descending.
 pub fn sort_shots_newest_first(shots: &mut [StoredShot]) {
     shots.sort_by(|a, b| {
         b.created_at
@@ -715,8 +712,9 @@ mod tests {
     fn shot_ids_are_filesystem_safe() {
         let at = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_123);
         let id = new_shot_id(7, at);
-        // Fixed-width zero-padded timestamp: ids sort chronologically.
-        assert_eq!(id, "shot-001700000123-7");
+        let time = DateTime::<Local>::from(at).format("%Y%m%d-%H%M%S");
+        assert_eq!(id, format!("shot-{time}-7"));
+        assert!(id.starts_with("shot-202311"), "{id}");
         assert!(!id.contains('/') && !id.contains('\\') && !id.contains(".."));
 
         assert_eq!(sanitize_shot_id("../../etc/passwd"), "_.._etc_passwd");

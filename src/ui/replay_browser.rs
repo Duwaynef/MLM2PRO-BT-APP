@@ -3,6 +3,7 @@
 
 use crate::shot_store::StoredShot;
 use crate::state::UiState;
+use crate::ui::ffmpeg_notice;
 use crate::ui::replay_player::{ReplayAngle, ReplayPlayer};
 use eframe::egui;
 use std::path::Path;
@@ -15,6 +16,11 @@ pub struct ReplayBrowser {
 }
 
 impl ReplayBrowser {
+    /// See [`ReplayPlayer::take_picked`].
+    pub fn take_picked(&mut self) -> Option<ReplayAngle> {
+        self.player.take_picked()
+    }
+
     pub fn pause(&mut self) {
         self.player.pause();
     }
@@ -36,6 +42,11 @@ impl ReplayBrowser {
             ui.add_space(8.0);
             ui.label(egui::RichText::new("No shot replays yet.").strong());
             storage_location(ui, shots_dir);
+            // Better known before the first shot than after it.
+            if self.player.ffmpeg_missing() {
+                ui.separator();
+                ffmpeg_notice::show(ui);
+            }
             return;
         }
 
@@ -49,8 +60,9 @@ impl ReplayBrowser {
         if needs_default {
             let first = candidates[0];
             self.shot = Some(first.id.clone());
+            let preferred = ui_state.settings.video.replay_view;
+            self.player.prefer(preferred, first);
             self.player.configure_for_shot(first);
-            self.player.angle = ReplayAngle::for_shot(first);
         }
         let selected = self.shot.as_deref();
         let current = candidates
@@ -61,13 +73,8 @@ impl ReplayBrowser {
 
         let shot = candidates[picked];
         if picked != current {
-            // Keep the angle that was chosen, unless there was no choice.
-            let choose = candidates[current].video_count() < 2;
             self.shot = Some(shot.id.clone());
             self.player.configure_for_shot(shot);
-            if choose {
-                self.player.angle = ReplayAngle::for_shot(shot);
-            }
             self.player.restart_from_zero(shot, shots_dir);
         }
         self.player.show(ui, shot, shots_dir, "inline_replay");
@@ -244,6 +251,21 @@ mod tests {
         // The shown shot was deleted.
         state.shot_store = vec![stored(1, 2)].into();
         has(&draw(&mut browser, &state, None), &["111.0", "1 of 1"]);
+
+        // Without FFmpeg: the numbers and how to get it, instead of the controls.
+        let notice = "Shot videos need FFmpeg";
+        browser.player.set_ffmpeg_missing(true);
+        let texts = draw(&mut browser, &state, None);
+        has(&texts, &["111.0", notice]);
+        assert!(!texts.iter().any(|t| t == "Play"), "{texts:?}");
+        browser.player.set_ffmpeg_missing(false);
+        let texts = draw(&mut browser, &state, None);
+        has(&texts, &["Play"]);
+        assert!(!texts.iter().any(|t| t == notice), "{texts:?}");
+        // Also before there is any shot.
+        state.shot_store = Vec::new().into();
+        browser.player.set_ffmpeg_missing(true);
+        has(&draw(&mut browser, &state, None), &["No shot replays yet.", notice]);
         browser.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }

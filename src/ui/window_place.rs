@@ -17,6 +17,14 @@ const TITLE_BAR: f32 = 32.0;
 /// is the user's doing.
 const SETTLE_SECS: f64 = 1.0;
 const MAX_CORRECTIONS: u32 = 5;
+/// Between two of them. A window that plays a video is drawn so often that all
+/// would be over before the window manager has even shown it.
+const CORRECTION_SECS: f64 = 0.15;
+
+/// Whether it is time for correction number `done + 1`.
+fn may_correct(done: u32, since_opened: f64) -> bool {
+    done < MAX_CORRECTIONS && since_opened >= f64::from(done) * CORRECTION_SECS
+}
 /// A window that rests this long was put there.
 const REST_SECS: f64 = 0.5;
 const MIN_MOVE: f32 = 8.0;
@@ -209,6 +217,8 @@ struct Monitor {
 /// One showing of a window that stays on top, from opening to closing.
 pub struct PlacedWindow {
     title: &'static str,
+    /// Without title bar and frame.
+    borderless: bool,
     /// Whether it takes the keyboard when it opens.
     active: bool,
     /// Still to be shown, after it was told not to take the keyboard.
@@ -243,13 +253,40 @@ impl PlacedWindow {
         default_size: [f32; 2],
         min_size: [f32; 2],
     ) -> Self {
+        Self::open_with(ctx, title, active, saved, default_size, min_size, false)
+    }
+
+    /// A window that is nothing but its content.
+    pub fn open_borderless(
+        ctx: &egui::Context,
+        title: &'static str,
+        active: bool,
+        saved: SavedPlace,
+        default_size: [f32; 2],
+        min_size: [f32; 2],
+    ) -> Self {
+        Self::open_with(ctx, title, active, saved, default_size, min_size, true)
+    }
+
+    fn open_with(
+        ctx: &egui::Context,
+        title: &'static str,
+        active: bool,
+        saved: SavedPlace,
+        default_size: [f32; 2],
+        min_size: [f32; 2],
+        borderless: bool,
+    ) -> Self {
         let native = ctx.native_pixels_per_point().unwrap_or(1.0);
         let zoom = ctx.zoom_factor();
-        let (position, size) = place(&monitors(), &saved, default_size, min_size, |m| {
+        let title_bar = if borderless { 0.0 } else { TITLE_BAR };
+        let monitors = monitors();
+        let (position, size) = place(&monitors, &saved, default_size, min_size, title_bar, |m| {
             units_per_point(zoom, m.scale.unwrap_or(native))
         });
         Self {
             title,
+            borderless,
             active,
             hidden: !active && uses_x11(),
             saved,
@@ -276,6 +313,7 @@ impl PlacedWindow {
             .with_title(self.title)
             .with_inner_size(self.size)
             .with_always_on_top()
+            .with_decorations(!self.borderless)
             .with_active(self.active);
         if !self.active && uses_x11() {
             // `track` shows it.
@@ -320,7 +358,8 @@ impl PlacedWindow {
             if let (Some(at), Some(wanted)) = (position, self.position) {
                 let off = at - wanted;
                 self.reported_offset = title_bar_offset(off, units);
-                if (off - self.reported_offset).length() > 2.0 && self.corrections < MAX_CORRECTIONS
+                if (off - self.reported_offset).length() > 2.0
+                    && may_correct(self.corrections, now - self.opened_at)
                 {
                     self.corrections += 1;
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(wanted / units));
@@ -393,6 +432,193 @@ impl PlacedWindow {
     }
 }
 
+/// Where the user left a normal window.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct WindowGeometry {
+    /// Top left corner including the title bar, in desktop units. `None` until
+    /// the window was open once, or if the desktop does not tell.
+    pub position: Option<[f32; 2]>,
+    /// Content size in points, without the app's own zoom.
+    pub size: Option<[f32; 2]>,
+    /// `position` and `size` are then those it goes back to.
+    pub maximized: bool,
+}
+
+impl WindowGeometry {
+    fn is_like(&self, other: &Self) -> bool {
+        let near = |a: Option<[f32; 2]>, b: Option<[f32; 2]>, limit: f32| match (a, b) {
+            (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]) <= limit,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.maximized == other.maximized
+            && near(self.position, other.position, MIN_MOVE)
+            && near(self.size, other.size, MIN_RESIZE)
+    }
+}
+
+/// Opens a normal window where the user left it, and notices when that changes.
+pub struct WindowMemory {
+    saved: WindowGeometry,
+    /// Where it opens, unless that is up to the desktop.
+    position: Option<egui::Pos2>,
+    builder_position: Option<egui::Pos2>,
+    size: egui::Vec2,
+    /// Still to be done, once it is on the right screen.
+    maximize: bool,
+    /// Since when the window manager has been placing it.
+    settling_since: Option<f64>,
+    corrections: u32,
+    /// As in [`PlacedWindow`].
+    reported_offset: egui::Vec2,
+    /// The latest change, and since when.
+    changed: Option<(WindowGeometry, f64)>,
+}
+
+impl WindowMemory {
+    /// `ctx` is `None` for the first window, before there is one.
+    pub fn open(
+        ctx: Option<&egui::Context>,
+        saved: WindowGeometry,
+        default_size: [f32; 2],
+        min_size: [f32; 2],
+    ) -> Self {
+        let native = ctx.and_then(|ctx| ctx.native_pixels_per_point());
+        let native = native.unwrap_or(1.0);
+        let wanted = SavedPlace {
+            corner: Corner::Center,
+            position: saved.position,
+            size: saved.size,
+            ..SavedPlace::default()
+        };
+        let (position, size) = place(
+            &monitors(),
+            &wanted,
+            default_size,
+            min_size,
+            TITLE_BAR,
+            |m| units_per_point(1.0, m.scale.unwrap_or(native)),
+        );
+        // Never opened before: the desktop knows best.
+        let position = position.filter(|_| saved.position.is_some());
+        Self {
+            position,
+            builder_position: position.map(|p| p / units_per_point(1.0, native)),
+            size,
+            maximize: saved.maximized,
+            saved,
+            settling_since: None,
+            corrections: 0,
+            reported_offset: egui::Vec2::ZERO,
+            changed: None,
+        }
+    }
+
+    /// `zoom` is that of the app when the window is created.
+    pub fn configure(&self, builder: egui::ViewportBuilder, zoom: f32) -> egui::ViewportBuilder {
+        let builder = builder.with_inner_size(self.size / zoom);
+        match self.builder_position {
+            Some(position) => builder.with_position(position / zoom),
+            None => builder,
+        }
+    }
+
+    /// Call every frame from inside the window. Returns what to save when the
+    /// user has changed it.
+    pub fn track(&mut self, ctx: &egui::Context) -> Option<WindowGeometry> {
+        let (now, info) = ctx.input(|i| (i.time, i.viewport().clone()));
+        if info.minimized == Some(true) || info.fullscreen == Some(true) {
+            return None;
+        }
+        let zoom = ctx.zoom_factor();
+        let units = units_per_point(zoom, info.native_pixels_per_point.unwrap_or(1.0));
+        let outer = info.outer_rect.map(|rect| rect * units);
+        let maximized = info.maximized == Some(true);
+        let since = *self.settling_since.get_or_insert(now);
+        if now - since < SETTLE_SECS {
+            if let (Some(at), Some(wanted), false) = (outer, self.position, maximized) {
+                let off = at.min - wanted;
+                self.reported_offset = title_bar_offset(off, units);
+                if (off - self.reported_offset).length() > 2.0
+                    && may_correct(self.corrections, now - since)
+                {
+                    self.corrections += 1;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(wanted / units));
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return None;
+        }
+        if std::mem::take(&mut self.maximize) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            self.settling_since = Some(now);
+            return None;
+        }
+        let current = if maximized {
+            self.maximized_on(outer)
+        } else {
+            let size = ctx.screen_rect().size() * zoom;
+            let position = outer.map(|rect| rect.min - self.reported_offset);
+            WindowGeometry {
+                position: position
+                    .map(|p| [p.x.round(), p.y.round()])
+                    .or(self.saved.position),
+                size: Some([size.x.round(), size.y.round()]),
+                maximized: false,
+            }
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(
+            if self.changed.is_some() { 250 } else { 1000 },
+        ));
+        let saved = self.observe(current, now);
+        if info.close_requested() {
+            return self.close().or(saved);
+        }
+        saved
+    }
+
+    /// What to remember while the window fills the screen it is on.
+    fn maximized_on(&self, outer: Option<egui::Rect>) -> WindowGeometry {
+        let normal = self.saved.position;
+        let elsewhere = outer.filter(|screen| {
+            normal.is_none_or(|[x, y]| !screen.expand(40.0).contains(egui::pos2(x, y)))
+        });
+        WindowGeometry {
+            position: elsewhere
+                .map(|screen| [screen.min.x + 60.0, screen.min.y + 60.0])
+                .or(normal),
+            size: self.saved.size,
+            maximized: true,
+        }
+    }
+
+    fn observe(&mut self, current: WindowGeometry, now: f64) -> Option<WindowGeometry> {
+        if current.is_like(&self.saved) {
+            self.changed = None;
+            return None;
+        }
+        match &self.changed {
+            Some((latest, since)) if latest.is_like(&current) => {
+                if now - since < REST_SECS {
+                    return None;
+                }
+                self.close()
+            }
+            _ => {
+                self.changed = Some((current, now));
+                None
+            }
+        }
+    }
+
+    /// The window closes: a change that was still waiting to be saved.
+    pub fn close(&mut self) -> Option<WindowGeometry> {
+        let (geometry, _) = self.changed.take()?;
+        self.saved = geometry.clone();
+        Some(geometry)
+    }
+}
+
 /// `off` if it looks like the size of a window frame, otherwise zero.
 fn title_bar_offset(off: egui::Vec2, units: f32) -> egui::Vec2 {
     let is_frame = cfg!(not(any(windows, target_os = "macos")))
@@ -419,6 +645,7 @@ fn place(
     saved: &SavedPlace,
     default_size: [f32; 2],
     min_size: [f32; 2],
+    title_bar: f32,
     units: impl Fn(&Monitor) -> f32,
 ) -> (Option<egui::Pos2>, egui::Vec2) {
     let size = saved.size.filter(|s| s.iter().all(|v| v.is_finite()));
@@ -427,7 +654,7 @@ fn place(
     let Some(primary) = monitors.iter().find(|m| m.primary).or(monitors.first()) else {
         return (None, size);
     };
-    let outer = |size: egui::Vec2, monitor| (size + egui::vec2(0.0, TITLE_BAR)) * units(monitor);
+    let outer = |size: egui::Vec2, monitor| (size + egui::vec2(0.0, title_bar)) * units(monitor);
 
     if let Some([x, y]) = saved.position {
         let corner = egui::pos2(x, y);
@@ -443,7 +670,7 @@ fn place(
     let screen = chosen.unwrap_or(primary);
     let margin = screen.rect.size() * EDGE_MARGIN;
     let largest = (screen.rect.size() - 2.0 * margin) / units(screen);
-    let size = size.min((largest - egui::vec2(0.0, TITLE_BAR)).max(min_size.into()));
+    let size = size.min((largest - egui::vec2(0.0, title_bar)).max(min_size.into()));
     let area = screen.rect.shrink2(margin);
     let corner = saved.corner.place(area, outer(size, screen));
     (Some(corner.max(screen.rect.min)), size)
@@ -622,7 +849,78 @@ mod tests {
     }
 
     fn placed(monitors: &[Monitor], saved: SavedPlace) -> (Option<egui::Pos2>, egui::Vec2) {
-        place(monitors, &saved, DEFAULT, MIN, |_| 1.5)
+        place(monitors, &saved, DEFAULT, MIN, TITLE_BAR, |_| 1.5)
+    }
+
+    fn memory(saved: WindowGeometry) -> WindowMemory {
+        WindowMemory {
+            maximize: saved.maximized,
+            saved,
+            position: None,
+            builder_position: None,
+            size: egui::vec2(800.0, 600.0),
+            settling_since: None,
+            corrections: 0,
+            reported_offset: egui::Vec2::ZERO,
+            changed: None,
+        }
+    }
+
+    #[test]
+    fn corrections_are_spread_over_the_time_to_settle() {
+        // Drawn at 120 fps.
+        let mut sent = Vec::new();
+        for frame in 0..120 {
+            let at = f64::from(frame) / 120.0;
+            if may_correct(sent.len() as u32, at) {
+                sent.push(at);
+            }
+        }
+        assert_eq!(sent.len(), 5);
+        assert!(sent[4] >= 0.6 && sent[4] < SETTLE_SECS, "{sent:?}");
+    }
+
+    #[test]
+    fn a_window_is_remembered_where_it_rests() {
+        let mut window = memory(WindowGeometry::default());
+        let at = |x: f32, w: f32| WindowGeometry {
+            position: Some([x, 20.0]),
+            size: Some([w, 500.0]),
+            maximized: false,
+        };
+        // Where the desktop put it is remembered, too.
+        assert_eq!(window.observe(at(10.0, 800.0), 1.0), None);
+        assert_eq!(window.observe(at(10.0, 800.0), 1.6), Some(at(10.0, 800.0)));
+        assert_eq!(window.observe(at(12.0, 801.0), 3.0), None, "rounding");
+        for step in 0..5 {
+            let moving = at(100.0 + 50.0 * step as f32, 800.0);
+            assert_eq!(window.observe(moving, 4.0 + 0.1 * f64::from(step)), None);
+        }
+        assert!(window.observe(at(300.0, 900.0), 5.0).is_none());
+        assert_eq!(window.close(), Some(at(300.0, 900.0)), "closed right after");
+        assert_eq!(window.close(), None);
+    }
+
+    /// Maximized, the window keeps the place it goes back to.
+    #[test]
+    fn maximizing_keeps_the_normal_place() {
+        let normal = WindowGeometry {
+            position: Some([100.0, 100.0]),
+            size: Some([800.0, 600.0]),
+            maximized: false,
+        };
+        let window = memory(normal.clone());
+        let screen = |x: f32| {
+            egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(1920.0, 1080.0))
+        };
+        let maximized = window.maximized_on(Some(screen(0.0)));
+        assert!(maximized.maximized);
+        assert_eq!(maximized.position, normal.position);
+        assert_eq!(maximized.size, normal.size);
+        // Dragged to the other monitor and maximized there at once.
+        let other = window.maximized_on(Some(screen(1920.0)));
+        assert!(screen(1920.0).contains(other.position.unwrap().into()));
+        assert_eq!(window.maximized_on(None).position, normal.position);
     }
 
     #[test]
@@ -817,6 +1115,7 @@ mod tests {
         let size = egui::vec2(300.0, 350.0);
         let mut window = PlacedWindow {
             title: "",
+            borderless: false,
             active: true,
             hidden: false,
             saved: SavedPlace::default(),

@@ -1,14 +1,46 @@
 //! Hook through which a driver adds its own UI to the generic app shell.
 
 use super::{LaunchMonitorKind, MonitorCommand};
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, SettingsJsonCache};
 use crate::state::{SharedContext, UiState};
+use crate::ui::form::{TextEdits, UndoRecord};
 use eframe::egui;
 
 /// Read-only app state for one frame; commands go through `ctx`.
 pub struct MonitorUiContext<'a> {
     pub ctx: &'a SharedContext,
     pub state: &'a UiState,
+}
+
+/// A menu pick that would disconnect the unit, waiting for confirmation.
+#[derive(Clone, PartialEq)]
+pub struct SwitchPick {
+    /// The JSON path of the setting the menu changes.
+    pub path: &'static str,
+    /// The value the user picked.
+    pub value: serde_json::Value,
+}
+
+/// Whether the unit is connected or connecting, so switching now would
+/// disconnect it. `false` while the backend is not running.
+pub fn unit_is_up(ctx: &SharedContext) -> bool {
+    ctx.monitor_status()
+        .map(|status| status.link != super::MonitorLinkState::Disconnected)
+        .unwrap_or(false)
+}
+
+/// The Settings page's editing state, for the hooks that draw its sections.
+/// The shell owns all of it; a hook borrows it for one frame.
+pub struct SectionState<'a> {
+    /// The texts being edited on the Settings page.
+    pub edits: &'a mut TextEdits,
+    /// The undo log, for changes a section applies itself.
+    pub undo: &'a mut Option<UndoRecord>,
+    /// The live and default settings' JSON, cached per settings Arc.
+    pub json: &'a mut SettingsJsonCache,
+    /// A menu pick that would disconnect the unit. The hook fills it in, the
+    /// shell asks before applying it.
+    pub pending_switch: &'a mut Option<SwitchPick>,
 }
 
 /// A device-specific button on the Home page.
@@ -23,6 +55,9 @@ pub struct MonitorAction {
 pub struct MonitorSettingsSection {
     pub title: &'static str,
     pub placement: SectionPlacement,
+    /// The section's settings that have a restore button, as JSON paths: the
+    /// shell counts them for the "N changed" in the section title.
+    pub restore: &'static [&'static str],
 }
 
 /// Where the Settings page lists a [`MonitorSettingsSection`].
@@ -85,7 +120,27 @@ pub trait MonitorUiPanel {
         _ui: &mut egui::Ui,
         _cx: &MonitorUiContext<'_>,
         _draft: &mut AppSettings,
+        _edit: &mut SectionState<'_>,
     ) -> bool {
+        false
+    }
+
+    /// The "Launch Monitor" section's settings that have a restore button,
+    /// beyond the generic ones, as JSON paths: the shell counts them for the
+    /// "N changed" in the section title.
+    fn connection_restore(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The hint under the connection mode row, drawn at full width below the
+    /// two-column row; `None` draws nothing.
+    fn connection_mode_hint(&self, _draft: &AppSettings) -> Option<&'static str> {
+        None
+    }
+
+    /// Whether the driver's connection mode row already shows the reconnect
+    /// wait time, so the generic row is left out.
+    fn connection_mode_shows_reconnect(&self) -> bool {
         false
     }
 
@@ -95,7 +150,9 @@ pub trait MonitorUiPanel {
         &mut self,
         _slot: ConnectionSlot,
         _ui: &mut egui::Ui,
+        _cx: &MonitorUiContext<'_>,
         _draft: &mut AppSettings,
+        _edit: &mut SectionState<'_>,
     ) -> bool {
         false
     }
@@ -106,6 +163,7 @@ pub trait MonitorUiPanel {
         _ui: &mut egui::Ui,
         _cx: &MonitorUiContext<'_>,
         _draft: &mut AppSettings,
+        _edit: &mut SectionState<'_>,
     ) -> bool {
         false
     }
@@ -116,13 +174,20 @@ pub trait MonitorUiPanel {
         _ui: &mut egui::Ui,
         _cx: &MonitorUiContext<'_>,
         _draft: &mut AppSettings,
+        _edit: &mut SectionState<'_>,
     ) -> bool {
         false
     }
 
     /// Extra rows among the generic video settings, below the shot video
     /// download option.
-    fn video_options(&mut self, _ui: &mut egui::Ui, _draft: &mut AppSettings) -> bool {
+    fn video_options(
+        &mut self,
+        _ui: &mut egui::Ui,
+        _cx: &MonitorUiContext<'_>,
+        _draft: &mut AppSettings,
+        _edit: &mut SectionState<'_>,
+    ) -> bool {
         false
     }
 
@@ -138,6 +203,7 @@ pub trait MonitorUiPanel {
         _ui: &mut egui::Ui,
         _cx: &MonitorUiContext<'_>,
         _draft: &mut AppSettings,
+        _edit: &mut SectionState<'_>,
     ) -> bool {
         false
     }
@@ -158,4 +224,16 @@ pub trait MonitorUiPanel {
     /// The app is exiting or another monitor takes over: stop decoders and the
     /// like.
     fn on_exit(&mut self) {}
+
+    /// What a settings change does beyond the settings themselves, after the
+    /// value is written: the alignment gate, for instance, holds a waiting
+    /// session. `value` is the new value at `path`.
+    fn settings_side_effect(
+        &mut self,
+        _ctx: &SharedContext,
+        _path: &str,
+        _value: &serde_json::Value,
+        _ui_state: &UiState,
+    ) {
+    }
 }

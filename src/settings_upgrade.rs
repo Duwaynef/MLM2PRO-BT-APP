@@ -393,11 +393,11 @@ mod tests {
             let file = json!({
                 "SettingsVersion": version,
                 "LaunchMonitor": {},
-                "Video": { "AlignmentGateEnabled": gate, "VideoFps": 24 }
+                "Video": { "AlignmentGateEnabled": gate, "ReduceLiveVideo": true }
             });
             std::fs::write(&path, file.to_string()).unwrap();
             let (settings, warning) = load_settings_with_warning(&path);
-            assert_eq!((settings.video.video_fps, warning), (24, None));
+            assert_eq!((settings.video.reduce_live_video, warning), (true, None));
             settings.video.alignment_gate_enabled
         };
         assert!(AppSettings::default().video.alignment_gate_enabled);

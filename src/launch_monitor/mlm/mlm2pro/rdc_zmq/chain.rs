@@ -510,7 +510,7 @@ impl RdcZmqClient {
         let number = self.next_command_number();
         let handedness = map_gspro_handed_to_mlm(&self.ctx.current_handed());
         let params = SessionInfoParams {
-            ball_type: 0,
+            ball_type: self.ball_type(),
             session_type: 0,
             barometer: DEFAULT_BAROMETER_HPA,
             temperature: DEFAULT_TEMPERATURE_C,

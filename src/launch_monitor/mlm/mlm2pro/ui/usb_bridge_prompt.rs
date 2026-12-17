@@ -10,12 +10,11 @@
 //!
 //! [TetherKit]: https://github.com/XiaoMiku01/TetherKit
 
-use super::settings_sections::copyable_field;
 use crate::launch_monitor::mlm2pro::settings::UsbBridge;
 use crate::launch_monitor::mlm2pro::{usb, ConnectionMode};
 use crate::launch_monitor::MonitorUiContext;
 use crate::state::SharedContext;
-use crate::ui::theme;
+use crate::ui::theme::{self, copyable_field};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 

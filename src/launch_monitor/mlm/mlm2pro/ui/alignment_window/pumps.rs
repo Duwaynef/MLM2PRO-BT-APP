@@ -4,7 +4,7 @@
 use super::AlignmentWindowState;
 use crate::launch_monitor::mlm2pro::alignment::{
     fallback_rtsp_url, rewrite_stream_url, CameraStreamInfo, CAMERA_GS, CAMERA_RS, GS_SENSOR_H,
-    GS_SENSOR_W, RS_SENSOR_H, RS_SENSOR_W,
+    GS_SENSOR_W,
 };
 use crate::launch_monitor::mlm2pro::Mlm2ProView;
 use crate::launch_monitor::MonitorCommand;
@@ -108,37 +108,57 @@ pub(super) fn camera_stopped_at(ui_state: &UiState, camera_id: u8) -> Option<Ins
         .flatten()
 }
 
-/// Decode geometry for one camera stream: an aspect-fit of the stream's true
-/// aspect inside the configured bounds.
+/// Decode size and rate for one camera: what the unit sends, or — with
+/// `reduce` — the same aspect inside 640x360 at most 15 fps. Never larger
+/// than the stream itself and always in even dimensions, which the decoders
+/// require.
 ///
 /// GS exception: the FW 4.1.19 `9000 MLMRTSPStreamStarted` envelope reports
 /// the GS geometry swapped (`Width:640, Height:480`) while the actual HEVC
 /// frames are `480x640` portrait. Trusting the envelope would squash the feed
-/// into the wrong aspect, so the GS decode aspect comes from the sensor
-/// constants; the RS envelope (`768x720` = 1536x1440 aspect) agrees with the
-/// wire and is used as-is.
+/// into the wrong aspect, so the GS decode size comes from the sensor
+/// constants; the RS envelope (`768x720`, the `1536x1440` sensor aspect)
+/// agrees with the wire and is used as-is, with `768x720` when no event
+/// arrived yet. The frame rate is the event's when sane (1..=60), else the
+/// rate the unit is known to send: 20 for Shot Vision, 5 for Impact Vision.
 pub(super) fn stream_dims(
     camera_id: u8,
     info: Option<&CameraStreamInfo>,
-    max_w: u32,
-    max_h: u32,
-) -> (u32, u32) {
-    let aspect = match camera_id {
-        CAMERA_GS => GS_SENSOR_W as f32 / GS_SENSOR_H as f32,
+    reduce: bool,
+) -> (u32, u32, u32) {
+    let (sent_w, sent_h, sent_fps) = match camera_id {
+        CAMERA_GS => (GS_SENSOR_W as u32, GS_SENSOR_H as u32, info.map_or(0, |i| i.fps)),
         _ => match info {
-            Some(i) if i.width > 0 && i.height > 0 => i.width as f32 / i.height as f32,
-            _ => RS_SENSOR_W as f32 / RS_SENSOR_H as f32,
+            Some(i) if i.width > 0 && i.height > 0 => (i.width, i.height, i.fps),
+            _ => (768, 720, 0),
         },
     };
-    let (w, h) = if (max_w as f32) / (max_h as f32) > aspect {
-        (max_h as f32 * aspect, max_h as f32)
+    let fps = if (1..=60).contains(&sent_fps) {
+        sent_fps
+    } else if camera_id == CAMERA_GS {
+        5
     } else {
-        (max_w as f32, max_w as f32 / aspect)
+        20
+    };
+    if !reduce {
+        return (even(sent_w as f32).max(16), even(sent_h as f32).max(16), fps);
+    }
+    let aspect = sent_w as f32 / sent_h as f32;
+    let (w, h) = if 640.0 / 360.0 > aspect {
+        (360.0 * aspect, 360.0)
+    } else {
+        (640.0, 640.0 / aspect)
     };
     (
-        w.round().clamp(16.0, max_w as f32) as u32,
-        h.round().clamp(16.0, max_h as f32) as u32,
+        even(w).min(even(sent_w as f32)).max(16),
+        even(h).min(even(sent_h as f32)).max(16),
+        fps.min(15),
     )
+}
+
+/// H264 and friends want even dimensions.
+fn even(v: f32) -> u32 {
+    (v.round() as u32) / 2 * 2
 }
 
 /// Tile header for one camera reporting live decoder state, negotiated
@@ -223,6 +243,9 @@ struct CameraPumpSync<'a> {
     udp_tried: &'a mut bool,
     tex: &'a mut Option<egui::TextureHandle>,
     size: &'a mut [usize; 2],
+    /// The size and rate the running pump was started with, so a change of
+    /// decode quality restarts it. `(0, 0, 0)` while nothing is running.
+    started: &'a mut (u32, u32, u32),
 }
 
 fn sync_one_camera(
@@ -240,6 +263,11 @@ fn sync_one_camera(
     }
 
     if let Some(url) = url {
+        let want = (dims.0, dims.1, fps);
+        if cam.pump.is_running() && *cam.started != want {
+            // Decode quality changed: restart at the new size and rate.
+            cam.pump.stop();
+        }
         if !cam.pump.is_running() {
             if cam.gate.allow(now) {
                 *cam.was_failed = false;
@@ -254,6 +282,7 @@ fn sync_one_camera(
                         .pump
                         .start_live_with(&url, dims.0, dims.1, fps, RtspTransport::Tcp);
                 }
+                *cam.started = want;
             }
         } else if cam.pump.produced() > 0 {
             cam.gate.reset();
@@ -265,6 +294,7 @@ fn sync_one_camera(
         *cam.udp_tried = false;
         *cam.tex = None;
         *cam.size = [0, 0];
+        *cam.started = (0, 0, 0);
     }
 
     // Backoff bookkeeping: one `note_failure` per Failed episode (edge detected).
@@ -284,10 +314,7 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
     state.pump_gs.fail_if_silent_start(now);
 
     let ip = ui_state.mlm2pro().native_wifi_ip.as_str();
-    let cfg = &ui_state.settings.video;
-    let max_w = cfg.video_width.clamp(64, 1920);
-    let max_h = cfg.video_height.clamp(64, 1080);
-    let fps = cfg.video_fps.clamp(5, 30);
+    let reduce = ui_state.settings.video.reduce_live_video;
 
     let rs = camera_stream(ui_state, CAMERA_RS);
     let gs = camera_stream(ui_state, CAMERA_GS);
@@ -307,8 +334,8 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
         camera_stopped_at(ui_state, CAMERA_GS),
     );
 
-    let rs_dims = stream_dims(CAMERA_RS, rs, max_w, max_h);
-    let gs_dims = stream_dims(CAMERA_GS, gs, max_w, max_h);
+    let (rs_w, rs_h, rs_fps) = stream_dims(CAMERA_RS, rs, reduce);
+    let (gs_w, gs_h, gs_fps) = stream_dims(CAMERA_GS, gs, reduce);
 
     sync_one_camera(
         CameraPumpSync {
@@ -319,10 +346,11 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
             udp_tried: &mut state.rs_udp_tried,
             tex: &mut state.tex_rs,
             size: &mut state.size_rs,
+            started: &mut state.rs_started,
         },
         rs_url,
-        rs_dims,
-        fps,
+        (rs_w, rs_h),
+        rs_fps,
         now,
     );
 
@@ -335,10 +363,11 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
             udp_tried: &mut state.gs_udp_tried,
             tex: &mut state.tex_gs,
             size: &mut state.size_gs,
+            started: &mut state.gs_started,
         },
         gs_url,
-        gs_dims,
-        fps,
+        (gs_w, gs_h),
+        gs_fps,
         now,
     );
 }
@@ -489,7 +518,8 @@ mod tests {
     }
 
     #[test]
-    fn gs_decode_geometry_follows_the_sensor_aspect_not_the_swapped_envelope() {
+    fn full_quality_decodes_exactly_what_the_unit_sends() {
+        // GS: the FW 4.1.19 envelope swaps the geometry; the sensor size wins.
         let swapped = CameraStreamInfo {
             camera_id: CAMERA_GS,
             fps: 5,
@@ -497,13 +527,10 @@ mod tests {
             height: 480,
             url: "rtsp://192.0.2.1:1554/rapsodo/impact".to_string(),
         };
-        let (w, h) = stream_dims(CAMERA_GS, Some(&swapped), 640, 360);
-        let aspect = w as f32 / h as f32;
-        assert!(
-            (aspect - 480.0 / 640.0).abs() < 0.01,
-            "portrait aspect kept: {w}x{h}"
-        );
-        assert!(h <= 360 && w <= 640);
+        assert_eq!(stream_dims(CAMERA_GS, Some(&swapped), false), (480, 640, 5));
+        // No usable event yet: the known sizes and rates.
+        assert_eq!(stream_dims(CAMERA_RS, None, false), (768, 720, 20));
+        assert_eq!(stream_dims(CAMERA_GS, None, false), (480, 640, 5));
         let rs = CameraStreamInfo {
             camera_id: CAMERA_RS,
             fps: 20,
@@ -511,7 +538,53 @@ mod tests {
             height: 720,
             url: "rtsp://192.0.2.1:554/rapsodo/live".to_string(),
         };
-        assert_eq!(stream_dims(CAMERA_RS, Some(&rs), 640, 360), (384, 360));
+        assert_eq!(stream_dims(CAMERA_RS, Some(&rs), false), (768, 720, 20));
+        // A nonsense event rate falls back to the rate the unit is known for.
+        let odd = CameraStreamInfo {
+            fps: 0,
+            width: 100,
+            height: 100,
+            ..rs.clone()
+        };
+        assert_eq!(stream_dims(CAMERA_RS, Some(&odd), false), (100, 100, 20));
+        // Odd dimensions are rounded to even.
+        let odd_dims = CameraStreamInfo {
+            fps: 30,
+            width: 769,
+            height: 721,
+            ..rs.clone()
+        };
+        assert_eq!(stream_dims(CAMERA_RS, Some(&odd_dims), false), (768, 720, 30));
+    }
+
+    #[test]
+    fn reduced_quality_keeps_the_aspect_inside_640x360_at_most_15_fps() {
+        let rs = CameraStreamInfo {
+            camera_id: CAMERA_RS,
+            fps: 20,
+            width: 768,
+            height: 720,
+            url: "rtsp://192.0.2.1:554/rapsodo/live".to_string(),
+        };
+        assert_eq!(stream_dims(CAMERA_RS, Some(&rs), true), (384, 360, 15));
+        let gs = CameraStreamInfo {
+            camera_id: CAMERA_GS,
+            fps: 5,
+            width: 640,
+            height: 480,
+            url: "rtsp://192.0.2.1:1554/rapsodo/impact".to_string(),
+        };
+        assert_eq!(stream_dims(CAMERA_GS, Some(&gs), true), (270, 360, 5));
+        // Never larger than the stream, even when it is smaller than the box.
+        let small = CameraStreamInfo {
+            fps: 30,
+            width: 320,
+            height: 240,
+            ..rs.clone()
+        };
+        assert_eq!(stream_dims(CAMERA_RS, Some(&small), true), (320, 240, 15));
+        // No event yet: the same fallback aspect, reduced.
+        assert_eq!(stream_dims(CAMERA_RS, None, true), (384, 360, 15));
     }
 
     #[test]

@@ -121,6 +121,9 @@ pub struct AlignmentWindowState {
     pub(super) tex_gs: Option<egui::TextureHandle>,
     pub(super) size_rs: [usize; 2],
     pub(super) size_gs: [usize; 2],
+    /// Size and rate each live decoder was started with; a change restarts it.
+    pub(super) rs_started: (u32, u32, u32),
+    pub(super) gs_started: (u32, u32, u32),
 
     /// Content of the Shot Replays tab.
     replay: ReplayBrowser,
@@ -157,6 +160,8 @@ impl Default for AlignmentWindowState {
             tex_gs: None,
             size_rs: [0, 0],
             size_gs: [0, 0],
+            rs_started: (0, 0, 0),
+            gs_started: (0, 0, 0),
             replay: ReplayBrowser::default(),
         }
     }
@@ -482,6 +487,9 @@ fn render_inner(
         VideoTab::Replay => {
             let shots_dir = ctx.shots_dir();
             state.replay.ui(ui, ui_state, &shots_dir);
+            if let Some(angle) = state.replay.take_picked() {
+                ctx.update_settings(|s| s.video.replay_view = angle);
+            }
         }
     }
 

@@ -23,11 +23,11 @@ Other connector ----+
 
 1. Open **Settings** -> **Simulator**.
 2. (Optional) Choose a **Connector Relay Port**. The default is **951**.
-3. Tick **Enable Connector Relay**. It starts **immediately**, no need to click Save.
+3. Tick **Enable Connector Relay**. It starts **immediately**.
 4. Look just below the checkbox:
    - **Relay running on port 951** (green): it is working.
    - **Relay not running: ...** (red): it could not open the port. The message says why.
-5. Click **Save Settings** if you changed the port so it is remembered next time.
+5. If you changed the port, click **Save** next to **Connector Relay Port** so it is remembered next time.
 
 Make sure MLM2PRO-BT-APP itself is connected to your simulator (the **Simulator Software** card on the **Home** page says **CONNECTED**). The relay forwards through that connection.
 

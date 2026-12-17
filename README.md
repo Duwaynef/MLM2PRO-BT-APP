@@ -24,8 +24,8 @@ Run into a bug? Please [open an issue on GitHub](https://github.com/Duwaynef/MLM
 
 1. **Download** the right file for your computer from the [Releases page](https://github.com/Duwaynef/MLM2PRO-BT-APP/releases). See the install guide for your system below.
 2. **Open the app.** Your settings file is created for you automatically.
-3. **Pick how to connect your MLM2PRO** in **Settings** -> **Launch Monitor** -> **Connection Mode**, then click **Save Settings**. Not sure which one? Read [Connecting Your Launch Monitor](docs/launch-monitor.md).
-4. **Pick your simulator.** In **Settings** -> **Simulator**, click the **GSPro**, **Infinite Tees**, or **Muni Golf** preset, then click **Save Settings**.
+3. **Pick how to connect your MLM2PRO** in **Settings** -> **Launch Monitor** -> **Connection Mode** — it saves as soon as you pick it. Not sure which one? Read [Connecting Your Launch Monitor](docs/launch-monitor.md).
+4. **Pick your simulator.** In **Settings** -> **Simulator**, click the **GSPro**, **Infinite Tees**, or **Muni Golf** preset; it saves at once.
 5. **Start your simulator**, then click **Connect** on the **Simulator Software** card on the **Home** page.
 6. **Hit a shot!** Your numbers show up under **Last Shot** and in the **Shot Data** table, and they are sent to your simulator.
 

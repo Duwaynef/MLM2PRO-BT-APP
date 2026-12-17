@@ -1,14 +1,16 @@
 //! The MLM2XPRO part of the Settings page.
 
 use super::protocol::Tilt;
-use super::settings::{BallType, Mlm2xProSettings, SessionType};
+use super::settings::{BallType, SessionType};
 use super::state::{ConnectedUnit, Mlm2xProState};
 use crate::launch_monitor::{
     LaunchMonitorKind, MonitorSettingsSection, MonitorUiContext, MonitorUiPanel, SectionPlacement,
+    SectionState,
 };
 use crate::settings::AppSettings;
-use crate::ui::form::two_columns;
-use crate::ui::theme;
+use crate::ui::form::{
+    self, check_row, combo, note, restore_in, setting_row, two_columns, valid_any, TextSection,
+};
 use eframe::egui;
 
 #[derive(Default)]
@@ -17,6 +19,16 @@ pub struct Mlm2xProPanel;
 const SECTIONS: &[MonitorSettingsSection] = &[MonitorSettingsSection {
     title: "MLM2XPRO",
     placement: SectionPlacement::AfterLaunchMonitor,
+    restore: &[
+        "/Monitors/Mlm2xPro/BallType",
+        "/Monitors/Mlm2xPro/SessionType",
+        "/Monitors/Mlm2xPro/SendClubSelection",
+        "/Monitors/Mlm2xPro/DeviceNameFilter",
+        "/Monitors/Mlm2xPro/Barometer",
+        "/Monitors/Mlm2xPro/Temperature",
+        "/Monitors/Mlm2xPro/SleepSeconds",
+        "/Monitors/Mlm2xPro/TurnOffSeconds",
+    ],
 }];
 
 impl MonitorUiPanel for Mlm2xProPanel {
@@ -28,12 +40,54 @@ impl MonitorUiPanel for Mlm2xProPanel {
         SECTIONS
     }
 
+    fn connection_restore(&self) -> &'static [&'static str] {
+        &["/Monitors/Mlm2xPro/SendClubSelection"]
+    }
+
+    /// The reconnect wait time sits next to the monitor choice, where the
+    /// other monitors show their connection mode.
+    fn connection_mode(
+        &mut self,
+        ui: &mut egui::Ui,
+        cx: &MonitorUiContext<'_>,
+        draft: &mut AppSettings,
+        edit: &mut SectionState<'_>,
+    ) -> bool {
+        let mut dirty = false;
+        let (_, slot) = setting_row(ui, "Reconnect Wait Time:", |ui| {
+            form::u64_drag(
+                ui,
+                &mut draft.launch_monitor.reconnect_interval,
+                1..=3600,
+                " s",
+                &mut dirty,
+            );
+        });
+        restore_in(
+            ui,
+            slot,
+            cx.ctx,
+            &cx.state.settings,
+            edit.json,
+            draft,
+            edit.undo,
+            &["/LaunchMonitor/ReconnectInterval"],
+            " s",
+        );
+        dirty
+    }
+
+    fn connection_mode_shows_reconnect(&self) -> bool {
+        true
+    }
+
     fn settings_section(
         &mut self,
         _index: usize,
         ui: &mut egui::Ui,
         cx: &MonitorUiContext<'_>,
         draft: &mut AppSettings,
+        edit: &mut SectionState<'_>,
     ) -> bool {
         ui.weak("Experimental: not yet tested with an MLM2XPRO. Bluetooth only.");
         let state = cx.state.monitor_state.get::<Mlm2xProState>();
@@ -41,10 +95,9 @@ impl MonitorUiPanel for Mlm2xProPanel {
             connected_unit(ui, unit);
         }
         ui.add_space(6.0);
-        let draft = &mut draft.monitors.mlm2xpro;
-        let before = draft.clone();
-        options(ui, draft);
-        *draft != before
+        let before = draft.monitors.mlm2xpro.clone();
+        options(ui, cx, draft, edit);
+        draft.monitors.mlm2xpro != before
     }
 }
 
@@ -81,58 +134,188 @@ fn connected_unit(ui: &mut egui::Ui, unit: &ConnectedUnit) {
     ui.weak(parts.join(", "));
 }
 
-fn options(ui: &mut egui::Ui, draft: &mut Mlm2xProSettings) {
-    two_columns(ui, |left, right| {
-        left.horizontal(|ui| {
-            ui.label("Ball:");
-            egui::ComboBox::from_id_salt("mlm2xpro_ball")
-                .selected_text(draft.ball_type.label())
-                .show_ui(ui, |ui| {
+fn options(
+    ui: &mut egui::Ui,
+    cx: &MonitorUiContext<'_>,
+    draft: &mut AppSettings,
+    edit: &mut SectionState<'_>,
+) {
+    let mut saved = false;
+    let mut payload = (draft, edit);
+    two_columns(
+        ui,
+        &mut payload,
+        |left, p| {
+            let (draft, edit) = p;
+            let ball_label = draft.monitors.mlm2xpro.ball_type.label().to_string();
+            let (_, slot) = setting_row(left, "Ball:", |ui| {
+                combo(ui, "mlm2xpro_ball", &ball_label, form::MENU_WIDTH, |ui| {
                     for ball in BallType::ALL {
-                        ui.selectable_value(&mut draft.ball_type, ball, ball.label());
+                        ui.selectable_value(
+                            &mut draft.monitors.mlm2xpro.ball_type,
+                            ball,
+                            ball.label(),
+                        );
                     }
                 });
-        });
-        left.horizontal(|ui| {
-            ui.label("Session Type:");
-            egui::ComboBox::from_id_salt("mlm2xpro_session")
-                .selected_text(draft.session_type.label())
-                .show_ui(ui, |ui| {
+            });
+            restore_in(
+                left,
+                slot,
+                cx.ctx,
+                &cx.state.settings,
+                edit.json,
+                draft,
+                edit.undo,
+                &["/Monitors/Mlm2xPro/BallType"],
+                "",
+            );
+            let session_label = draft.monitors.mlm2xpro.session_type.label().to_string();
+            let (_, slot) = setting_row(left, "Session Type:", |ui| {
+                combo(ui, "mlm2xpro_session", &session_label, form::MENU_WIDTH, |ui| {
                     for kind in SessionType::ALL {
-                        ui.selectable_value(&mut draft.session_type, kind, kind.label());
+                        ui.selectable_value(
+                            &mut draft.monitors.mlm2xpro.session_type,
+                            kind,
+                            kind.label(),
+                        );
                     }
                 });
-        });
-        left.checkbox(
-            &mut draft.send_club_selection,
-            "Send Selected Club to Launch Monitor",
-        );
-        left.horizontal(|ui| {
-            ui.label("Extra Device Name:");
-            ui.add(theme::text_input(&mut draft.device_name_filter).desired_width(120.0))
-                .on_hover_text(
+            });
+            restore_in(
+                left,
+                slot,
+                cx.ctx,
+                &cx.state.settings,
+                edit.json,
+                draft,
+                edit.undo,
+                &["/Monitors/Mlm2xPro/SessionType"],
+                "",
+            );
+            let (_, slot) = check_row(left, |ui| {
+                ui.checkbox(
+                    &mut draft.monitors.mlm2xpro.send_club_selection,
+                    "Send Selected Club to Launch Monitor",
+                );
+            });
+            restore_in(
+                left,
+                slot,
+                cx.ctx,
+                &cx.state.settings,
+                edit.json,
+                draft,
+                edit.undo,
+                &["/Monitors/Mlm2xPro/SendClubSelection"],
+                "",
+            );
+            // A typed field with its own Save, like the rest of the page.
+            let device_name = draft.monitors.mlm2xpro.device_name_filter.clone();
+            edit.edits.field(
+                left,
+                "xpro_device_name",
+                "Extra Device Name",
+                TextSection::Monitor(0),
+                &device_name,
+                None,
+                "/Monitors/Mlm2xPro/DeviceNameFilter",
+                valid_any,
+                false,
+                false,
+                true,
+                None,
+                Some(
                     "Also connect to a Bluetooth device whose name contains this. Leave empty \
                      unless your unit is not found.",
+                ),
+                draft,
+                &mut saved,
+            );
+        },
+        |right, p| {
+            let (draft, edit) = p;
+            // The numbers: a typed number commits on Enter or leaving the box.
+            let (_, slot) = setting_row(right, "Air Pressure:", |ui| {
+                ui.add_sized(
+                    egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
+                    egui::DragValue::new(&mut draft.monitors.mlm2xpro.barometer)
+                        .suffix(" hPa")
+                        .update_while_editing(false),
                 );
-        });
-        number(right, "Air Pressure:", &mut draft.barometer, " hPa");
-        number(right, "Temperature:", &mut draft.temperature, " °C");
-        seconds(right, "Sleep After:", &mut draft.sleep_seconds);
-        seconds(right, "Switch Off After:", &mut draft.turn_off_seconds);
-        right.weak("Times are only sent when both are above zero.");
-    });
-}
-
-fn number(ui: &mut egui::Ui, label: &str, value: &mut f64, unit: &str) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::DragValue::new(value).suffix(unit));
-    });
-}
-
-fn seconds(ui: &mut egui::Ui, label: &str, value: &mut u32) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::DragValue::new(value).range(0..=60_000).suffix(" s"));
-    });
+            });
+            restore_in(
+                right,
+                slot,
+                cx.ctx,
+                &cx.state.settings,
+                edit.json,
+                draft,
+                edit.undo,
+                &["/Monitors/Mlm2xPro/Barometer"],
+                " hPa",
+            );
+            let (_, slot) = setting_row(right, "Temperature:", |ui| {
+                ui.add_sized(
+                    egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
+                    egui::DragValue::new(&mut draft.monitors.mlm2xpro.temperature)
+                        .suffix(" °C")
+                        .update_while_editing(false),
+                );
+            });
+            restore_in(
+                right,
+                slot,
+                cx.ctx,
+                &cx.state.settings,
+                edit.json,
+                draft,
+                edit.undo,
+                &["/Monitors/Mlm2xPro/Temperature"],
+                " °C",
+            );
+            let (_, slot) = setting_row(right, "Sleep After:", |ui| {
+                ui.add_sized(
+                    egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
+                    egui::DragValue::new(&mut draft.monitors.mlm2xpro.sleep_seconds)
+                        .range(0..=60_000)
+                        .suffix(" s")
+                        .update_while_editing(false),
+                );
+            });
+            restore_in(
+                right,
+                slot,
+                cx.ctx,
+                &cx.state.settings,
+                edit.json,
+                draft,
+                edit.undo,
+                &["/Monitors/Mlm2xPro/SleepSeconds"],
+                " s",
+            );
+            let (_, slot) = setting_row(right, "Switch Off After:", |ui| {
+                ui.add_sized(
+                    egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
+                    egui::DragValue::new(&mut draft.monitors.mlm2xpro.turn_off_seconds)
+                        .range(0..=60_000)
+                        .suffix(" s")
+                        .update_while_editing(false),
+                );
+            });
+            restore_in(
+                right,
+                slot,
+                cx.ctx,
+                &cx.state.settings,
+                edit.json,
+                draft,
+                edit.undo,
+                &["/Monitors/Mlm2xPro/TurnOffSeconds"],
+                " s",
+            );
+            note(right, "Times are only sent when both are above zero.");
+        },
+    );
+    let (_draft, _edit) = payload;
 }

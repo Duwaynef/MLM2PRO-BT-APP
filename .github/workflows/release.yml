@@ -158,8 +158,53 @@ jobs:
           cargo build --release --target x86_64-apple-darwin
 
       # LGPL FFmpeg bundled next to the app binary (the app looks there first).
-      # BtbN builds Windows and Linux only, so macOS ships nothing and finds
-      # FFmpeg on the user's PATH; see FFMPEG-LICENSE.txt.
+      # BtbN builds Windows and Linux only, so the one for macOS is built here;
+      # see FFMPEG-LICENSE.txt.
+      - name: Cache the macOS FFmpeg
+        if: runner.os == 'macOS'
+        id: ffmpeg_macos
+        uses: actions/cache@v4
+        with:
+          path: dist/ffmpeg-macos
+          key: ffmpeg-macos-${{ hashFiles('.github/scripts/build-ffmpeg-macos.sh', '.github/scripts/ffmpeg-macos.env') }}
+
+      - name: Build FFmpeg (macOS, LGPL static)
+        if: runner.os == 'macOS' && steps.ffmpeg_macos.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v nasm || brew install nasm
+          for arch in arm64 x86_64; do
+            bash .github/scripts/build-ffmpeg-macos.sh "${arch}" "dist/ffmpeg-macos/${arch}"
+          done
+
+      # With the very arguments the app uses. Rosetta runs the Intel one.
+      - name: Test the macOS FFmpeg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "FFmpeg test failed at: $BASH_COMMAND (exit $?)" >&2' ERR
+          arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+          for arch in arm64 x86_64; do
+            ffmpeg="dist/ffmpeg-macos/${arch}/ffmpeg"
+            run() { arch "-${arch}" "${ffmpeg}" -hide_banner -loglevel error "$@"; }
+            rm -rf ffmpeg-test && mkdir ffmpeg-test
+            run -f lavfi -i testsrc=s=640x480:r=3 -frames:v 6 ffmpeg-test/%02d.png
+            run -y -framerate 3 -i ffmpeg-test/%02d.png -c:v libopenh264 -b:v 4M -pix_fmt yuv420p \
+              -vf "transpose=3,scale=trunc(iw/2)*2:trunc(ih/2)*2" -movflags +faststart ffmpeg-test/clip.mp4
+            # Without `-hwaccel auto`: the CI Macs are VMs where VideoToolbox
+            # cannot decode. That it is built in is checked below.
+            run -i ffmpeg-test/clip.mp4 -frames:v 1 \
+              -vf "scale=320:240:force_original_aspect_ratio=decrease:flags=bicubic+accurate_rnd+full_chroma_int,pad=320:240:(ow-iw)/2:(oh-ih)/2,format=rgb24" \
+              -f rawvideo -pix_fmt rgb24 ffmpeg-test/frame.rgb
+            test "$(stat -f %z ffmpeg-test/frame.rgb)" -eq $((320 * 240 * 3))
+            all=$(arch "-${arch}" "${ffmpeg}" -hide_banner -protocols; arch "-${arch}" "${ffmpeg}" -hide_banner -demuxers; arch "-${arch}" "${ffmpeg}" -hide_banner -decoders; arch "-${arch}" "${ffmpeg}" -hide_banner -encoders)
+            for part in rtp rtsp hevc h264 mjpeg h264_videotoolbox hevc_videotoolbox; do grep -qw "${part}" <<< "${all}"; done
+            if arch "-${arch}" "${ffmpeg}" -hide_banner -version | grep -E 'enable-(gpl|nonfree)'; then exit 1; fi
+          done
+          rm -rf ffmpeg-test
+
       - name: Download bundled FFmpeg (Windows, LGPL static)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -255,6 +300,10 @@ jobs:
             cp "target/${target}/release/mlm2pro-bt-app" "${app_dir}/Contents/MacOS/mlm2pro-bt-app"
             # The built-in USB bridge; the app looks for it next to its own program.
             cp "target/${target}/release/mlm2pro-usb-bridge" "${app_dir}/Contents/MacOS/mlm2pro-usb-bridge"
+            local ffmpeg_dir="dist/ffmpeg-macos/${target/aarch64/arm64}"
+            ffmpeg_dir="${ffmpeg_dir%-apple-darwin}"
+            cp "${ffmpeg_dir}/ffmpeg" "${app_dir}/Contents/MacOS/ffmpeg"
+            cp FFMPEG-LICENSE.txt "${ffmpeg_dir}/FFMPEG-COPYING.txt" "${app_dir}/Contents/Resources/"
             cp "dist/AppIcon.icns" "${app_dir}/Contents/Resources/AppIcon.icns"
             cat > "${app_dir}/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -291,6 +340,7 @@ jobs:
             chmod +x "${app_dir}/Contents/MacOS/mlm2pro-bt-app" "${app_dir}/Contents/MacOS/mlm2pro-usb-bridge"
             xattr -cr "${app_dir}"
             # Nested programs have to be signed before the bundle.
+            codesign --force --sign - "${app_dir}/Contents/MacOS/ffmpeg"
             codesign --force --sign - "${app_dir}/Contents/MacOS/mlm2pro-usb-bridge"
             codesign --force --sign - "${app_dir}"
             test -f "${app_dir}/Contents/_CodeSignature/CodeResources"
@@ -304,6 +354,7 @@ jobs:
             tar -xzf "${artifact}.tar.gz" -C "${verify_dir}"
             test -f "${verify_dir}/MLM2PRO-BT-APP.app/Contents/_CodeSignature/CodeResources"
             test -x "${verify_dir}/MLM2PRO-BT-APP.app/Contents/MacOS/mlm2pro-usb-bridge"
+            test -x "${verify_dir}/MLM2PRO-BT-APP.app/Contents/MacOS/ffmpeg"
             codesign --display --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
             codesign --verify --deep --strict --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
             rm -rf "${verify_dir}"

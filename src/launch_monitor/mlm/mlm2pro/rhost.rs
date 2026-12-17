@@ -1,3 +1,4 @@
+use crate::launch_monitor::mlm2pro::settings::{tracking_mode, BallType};
 use crate::launch_monitor::mlm2pro::native_format::{
     native_unscramble_rhost_data, native_scramble_rhost_data,
 };
@@ -743,13 +744,8 @@ impl RHostClient {
         if !self.is_connected() {
             return;
         }
-        let payload = json!({
-            "AlgoMode": algo_mode,
-            "BallType": 0,
-            "Barometer": 1013.25,
-            "Temperature": 21.0,
-            "Handiness": map_gspro_handed_to_mlm(gspro_handed),
-        });
+        let ball = self.ctx.get_settings().monitors.mlm2pro.ball_type;
+        let payload = session_info_payload(algo_mode, ball, gspro_handed);
         self.send_command(CMD_MLM_SESSION_INFO, "MLMSessionInfo", Some(&payload));
     }
 
@@ -1027,11 +1023,39 @@ fn format_binary_frame(bytes: &[u8]) -> String {
     )
 }
 
+/// The `4003 MLMSessionInfo` payload: the Tracking Mode the app offers, not
+/// the stored code, so a file that still holds Practice, Range or anything
+/// else tells the unit Indoor.
+pub fn session_info_payload(algo_mode: i32, ball: BallType, gspro_handed: &str) -> Value {
+    json!({
+        "AlgoMode": tracking_mode(algo_mode),
+        "BallType": ball.wire_id(),
+        "Barometer": 1013.25,
+        "Temperature": 21.0,
+        "Handiness": map_gspro_handed_to_mlm(gspro_handed),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::launch_monitor::mlm2pro::native_format::derive_native_session_seed;
     use std::fs;
+
+    /// The 4003 carries the offered Tracking Mode: a stored Practice (3) or
+    /// Range (2) goes as Indoor (0), Outdoor (1) as itself.
+    #[test]
+    fn session_info_carries_the_offered_tracking_mode() {
+        let ball = BallType::default();
+        for (stored, expected) in [(0, 0), (1, 1), (2, 0), (3, 0), (-1, 0), (42, 0)] {
+            let payload = session_info_payload(stored, ball, "RH");
+            assert_eq!(
+                payload["AlgoMode"].as_i64(),
+                Some(expected as i64),
+                "stored {stored}"
+            );
+        }
+    }
 
     #[test]
     fn parse_arm_flag_accepts_bool_and_integer() {

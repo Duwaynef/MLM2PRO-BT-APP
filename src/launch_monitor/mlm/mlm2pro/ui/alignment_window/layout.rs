@@ -52,4 +52,20 @@ mod tests {
             "RS view overflows the stage -> pan/crop"
         );
     }
+
+    #[test]
+    fn reduced_and_full_rs_decodes_crop_to_the_same_image_rect() {
+        let tile = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        // The reduced (384x360) and full (768x720) RS decodes keep the sensor
+        // aspect, so both map onto the same aspect-locked image rect and the
+        // portrait crop does not move with the decode size.
+        let reduced = fit_aspect_inside(tile, 384.0 / 360.0);
+        let full = fit_aspect_inside(tile, 768.0 / 720.0);
+        assert_eq!(
+            reduced, full,
+            "the image rect does not depend on the decode size"
+        );
+        let img = rs_view_rect(tile, 967, 967);
+        assert!((img.aspect_ratio() - (RS_SENSOR_W as f32 / RS_SENSOR_H as f32)).abs() < 1e-3);
+    }
 }

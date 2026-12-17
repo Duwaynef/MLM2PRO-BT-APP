@@ -2,7 +2,7 @@ FFMPEG-LICENSE.txt — bundled FFmpeg license and attribution notice
 ===================================================================
 
 MLM2PRO-BT-APP can ship an FFmpeg binary next to its own executable. The
-Windows and Linux release archives bundle FFmpeg built as an **LGPL** variant
+release archives bundle FFmpeg built as an **LGPL** variant
 (no GPL-only or non-free components); the app uses it strictly as a separate
 subprocess (live camera decoding, shot-replay decoding, and encoding of the
 putt replay and Impact Vision clips), which keeps the app's own MIT license
@@ -19,9 +19,13 @@ What is bundled
   - Linux (x86_64): ffmpeg-master-latest-linux64-lgpl.tar.xz
   - The exact build's version, configuration and component licenses can be
     printed by the bundled binary itself:  ffmpeg -version
-  - macOS releases intentionally bundle nothing (BtbN builds are Windows and
-    Linux only); install FFmpeg from a package manager of your choice (the app
-    finds it on your PATH).
+* macOS: FFmpeg (LGPL v2.1 or later) with OpenH264, built by this project from
+  the unmodified source releases, inside the app at Contents/MacOS/ffmpeg:
+  - Sources:      https://ffmpeg.org/releases/ and
+                  https://github.com/cisco/openh264/releases
+  - Versions and build script: .github/scripts/ffmpeg-macos.env and
+    .github/scripts/build-ffmpeg-macos.sh in
+    https://github.com/Duwaynef/MLM2PRO-BT-APP
 
 Licenses
 --------

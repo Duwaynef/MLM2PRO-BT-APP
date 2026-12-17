@@ -110,6 +110,9 @@ pub struct RdcDrySwing {
     pub valid_dry_swing_params: Option<bool>,
 }
 
+/// `ClubDataEstType` of club data without any.
+const CLUB_NOT_SEEN: i64 = 3;
+
 /// How long a shot waits for its club data if both go out in one packet. The
 /// unit sends `9046` 2.0 to 2.5 s after `9044`.
 pub(super) const CLUB_MERGE_WAIT: Duration = Duration::from_millis(3500);
@@ -247,6 +250,8 @@ pub fn build_rdc_open_connect_shot(
         )
     };
 
+    // The unit could not see the club: all its values are -1.
+    let club = club.filter(|c| c.club_data_est_type != Some(CLUB_NOT_SEEN));
     let angle_of_attack = club
         .and_then(|c| c.attack_angle)
         .or(shot.attack_angle)

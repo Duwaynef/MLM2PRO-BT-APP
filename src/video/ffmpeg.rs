@@ -222,6 +222,94 @@ pub fn live_args(
     ]
 }
 
+/// Whether hardware decoding failed earlier in this run of the app: once it
+/// has, files are decoded without `-hwaccel` for the rest of the run.
+static HWACCEL_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `true` once hardware decoding has failed and must stay out.
+pub fn hwaccel_failed() -> bool {
+    HWACCEL_FAILED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Remember that hardware decoding failed for this run of the app.
+pub fn mark_hwaccel_failed() {
+    HWACCEL_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Test hook: forget a hardware-decode failure, so another test can try it.
+#[cfg(test)]
+pub fn reset_hwaccel_failed_for_tests() {
+    HWACCEL_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Test hook: a lock keeping the tests that watch the global failure flag
+/// from running while another one sets it.
+#[cfg(test)]
+pub fn lock_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test hook: a stub `ffmpeg` script. Probe calls (`-i` without `pipe:1`)
+/// answer with a clip description; frame calls write `hw` frames of 'A' and
+/// fail when asked for hardware decoding, or `plain` frames of 'B' and end
+/// well without it. `hw_sleep` pauses before the failure, so a stop can land
+/// during the retry window. Every call appends its arguments to `log`.
+#[cfg(all(test, unix))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stub_ffmpeg_script(
+    dir: &Path,
+    name: &str,
+    hw: u32,
+    plain: u32,
+    hw_exit: i32,
+    plain_exit: i32,
+    hw_sleep: bool,
+    log: &Path,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let pad: String = std::iter::repeat_n('A', 12).collect();
+    let pad_b: String = std::iter::repeat_n('B', 12).collect();
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> {log}\n\
+             case \" $* \" in\n\
+             *\" pipe:1 \"*) ;;\n\
+             *)\n\
+               echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+               echo \"  Stream #0:0: Video: h264, yuv420p, 2x2, 10 fps\" >&2\n\
+               exit 0\n\
+               ;;\n\
+             esac\n\
+             case \" $* \" in\n\
+             *\" -hwaccel \"*)\n\
+               i=0\n\
+               while [ $i -lt {hw} ]; do printf '{pad}'; i=$((i+1)); done\n\
+               {sleep}\n\
+               exit {hw_exit}\n\
+               ;;\n\
+             *)\n\
+               i=0\n\
+               while [ $i -lt {plain} ]; do printf '{pad_b}'; i=$((i+1)); done\n\
+               exit {plain_exit}\n\
+               ;;\n\
+             esac\n",
+            log = log.display(),
+            pad = pad,
+            pad_b = pad_b,
+            sleep = if hw_sleep { "sleep 2" } else { "" },
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
 /// The `ffmpeg` argument vector for a local file at a seek offset.
 ///
 /// No `-re`: replay pacing lives in the pump reader loop so
@@ -229,18 +317,30 @@ pub fn live_args(
 /// pin the child to the container's native rate and make slow motion impossible
 /// without dropping frames.
 ///
+/// `hwaccel` adds `-hwaccel auto`, the GPU decodes if it can, which 4K needs on
+/// slower computers; a machine whose GPU starts and then fails decodes again
+/// without it (the pump retries once, see [`super::FramePump::start_file`]).
+///
 /// The flags keep the color resolution of the clip, which the default converter
 /// throws away. Clips of another shape than `width`x`height` (4:3 webcams) get black bars
 /// instead of being stretched.
-pub fn file_args(path: &str, start_secs: f64, width: u32, height: u32, fps: u32) -> Vec<String> {
+pub fn file_args(
+    path: &str,
+    start_secs: f64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    hwaccel: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
-        // The GPU decodes if it can, which 4K needs on slower computers.
-        "-hwaccel".to_string(),
-        "auto".to_string(),
     ];
+    if hwaccel {
+        args.push("-hwaccel".to_string());
+        args.push("auto".to_string());
+    }
     if start_secs.is_finite() && start_secs > 0.0 {
         args.push("-ss".to_string());
         args.push(format!("{start_secs:.3}"));
@@ -352,8 +452,12 @@ mod tests {
 
     #[test]
     fn file_args_seek_without_re_so_the_pump_paces() {
-        let args = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10);
+        let args = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, true);
         assert_eq!(args[0], "-hide_banner");
+        // The GPU decodes if it can, until it has failed once.
+        assert!(args.windows(2).any(|w| w[0] == "-hwaccel" && w[1] == "auto"));
+        let without = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, false);
+        assert!(!without.windows(2).any(|w| w[0] == "-hwaccel"));
         let ss = args.windows(2).position(|w| w[0] == "-ss");
         assert!(ss.is_some(), "seek offset must be emitted");
         assert_eq!(args[ss.unwrap() + 1], "3.500");
@@ -376,11 +480,12 @@ mod tests {
 
     #[test]
     fn file_args_omits_seek_at_zero_or_non_finite() {
-        assert!(!file_args("/tmp/clip.mp4", 0.0, 160, 90, 10).contains(&"-ss".to_string()));
-        assert!(!file_args("/tmp/clip.mp4", -1.0, 160, 90, 10).contains(&"-ss".to_string()));
-        assert!(!file_args("/tmp/clip.mp4", f64::NAN, 160, 90, 10).contains(&"-ss".to_string()));
+        assert!(!file_args("/tmp/clip.mp4", 0.0, 160, 90, 10, true).contains(&"-ss".to_string()));
+        assert!(!file_args("/tmp/clip.mp4", -1.0, 160, 90, 10, true).contains(&"-ss".to_string()));
+        assert!(!file_args("/tmp/clip.mp4", f64::NAN, 160, 90, 10, true).contains(&"-ss".to_string()));
         assert!(
-            !file_args("/tmp/clip.mp4", f64::INFINITY, 160, 90, 10).contains(&"-ss".to_string())
+            !file_args("/tmp/clip.mp4", f64::INFINITY, 160, 90, 10, true)
+                .contains(&"-ss".to_string())
         );
     }
 

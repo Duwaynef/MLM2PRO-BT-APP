@@ -21,8 +21,8 @@ pub use device_state::MonitorStateSlot;
 pub use events::{ArmIntent, MonitorCommand, MonitorEvent, MonitorExtension, WifiJoinInput};
 pub use registry::{LaunchMonitorKind, MonitorDescriptor, MonitorRegistry};
 pub use ui_panel::{
-    ConnectionSlot, MonitorAction, MonitorSettingsSection, MonitorUiContext, MonitorUiPanel,
-    SectionPlacement,
+    unit_is_up, ConnectionSlot, MonitorAction, MonitorSettingsSection, MonitorUiContext,
+    MonitorUiPanel, SectionPlacement, SectionState, SwitchPick,
 };
 
 use crate::state::SharedContext;

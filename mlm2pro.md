@@ -478,8 +478,8 @@ So with that the first byte is always 0x01
 
 There don't seem to be a byte to tell the device the units of measurement that is done via the rapsodo app.
 
-Second byte seems to be The type of ball, 0x00 is range ball, 0x01 is premium ball, 0x02 is rapsodo ball
-and i am curious if this will be 0x03/04 for pro v1/v1x balls.
+Second byte seems to be The type of ball, 0x00 is premium ball, 0x01 is range ball, 0x02 is rapsodo ball
+and according to the app's ball list 0x03/0x04 are the Pro V1/V1x balls.
 
 This byte seems to be indoor vs outdoor flight, 0x00 is indoor, 0x01 is outdoor.
 
