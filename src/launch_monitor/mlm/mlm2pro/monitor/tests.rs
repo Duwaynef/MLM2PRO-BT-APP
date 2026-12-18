@@ -1,0 +1,406 @@
+use super::*;
+use crate::launch_monitor::{MonitorCommand, MonitorHandle, MonitorRegistry};
+use crate::open_connect::OpenConnectApiMessage;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct Fixture {
+    dir: PathBuf,
+    ctx: SharedContext,
+    monitor: MonitorHandle,
+    commands: UnboundedReceiver<BackendCommand>,
+    events: UnboundedReceiver<MonitorEvent>,
+}
+
+impl Fixture {
+    fn new(tag: &str, mode: ConnectionMode) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mlm2pro-monitor-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), cmd_tx);
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.connection_mode = mode;
+            s.launch_monitor.auto_start_launch_monitor = false;
+        });
+        while commands.try_recv().is_ok() {}
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let services = MonitorServices {
+            ctx: ctx.clone(),
+            event_tx,
+        };
+        let monitor = MonitorRegistry::with_defaults()
+            .create(LaunchMonitorKind::Mlm2Pro, services)
+            .expect("registered");
+        Self {
+            dir,
+            ctx,
+            monitor,
+            commands,
+            events,
+        }
+    }
+
+    fn driver(&self) -> &Mlm2ProMonitor {
+        self.monitor.downcast_ref().expect("concrete driver")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn recv<T>(rx: &mut UnboundedReceiver<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out")
+        .expect("channel open")
+}
+
+#[tokio::test]
+async fn manager_shots_become_events_and_other_commands_reach_the_backend() {
+    let mut f = Fixture::new("shots", ConnectionMode::ThirdPartyBle);
+    let manager_ctx = f.driver().manager_ctx.clone();
+
+    manager_ctx.send(BackendCommand::SendShot(Box::new(
+        OpenConnectApiMessage::random_test_shot(42, false),
+    )));
+    manager_ctx.send(BackendCommand::StartPutting);
+
+    match recv(&mut f.events).await {
+        MonitorEvent::Shot(msg) => assert_eq!(msg.shot_number, 42),
+        other => panic!("unexpected event {other:?}"),
+    }
+    let forwarded = recv(&mut f.commands).await;
+    assert!(
+        matches!(forwarded, BackendCommand::StartPutting),
+        "{forwarded:?}"
+    );
+    assert!(
+        f.commands.try_recv().is_err(),
+        "the shot must not arrive twice"
+    );
+}
+
+#[tokio::test]
+async fn capabilities_gate_commands_by_mode() {
+    let ble = Fixture::new("caps-ble", ConnectionMode::ThirdPartyBle);
+    assert!(!ble.monitor.capabilities().live_video);
+    assert!(ble.monitor.live_video().is_none());
+    for cmd in [
+        MonitorCommand::StartCameraStream { camera_id: 0 },
+        MonitorCommand::Extension(MonitorExtension::new("not for the MLM2PRO")),
+    ] {
+        assert!(ble.monitor.execute(cmd.clone()).is_err(), "{cmd:?}");
+    }
+    for cmd in [
+        MonitorCommand::StopAllCameraStreams,
+        MonitorCommand::ScanWifiNetworks,
+        Mlm2ProCommand::TestWebApi.into(),
+    ] {
+        assert!(ble.monitor.execute(cmd.clone()).is_ok(), "{cmd:?}");
+    }
+
+    let wifi = Fixture::new("caps-wifi", ConnectionMode::NativeWifi);
+    assert_eq!(wifi.monitor.live_video().unwrap().cameras().len(), 2);
+    assert!(wifi
+        .monitor
+        .execute(MonitorCommand::ScanWifiNetworks)
+        .is_ok());
+    assert!(wifi.monitor.shot_clips().is_none(), "no device address yet");
+    wifi.ctx.set_native_wifi_ip("192.0.2.44");
+    assert!(wifi.monitor.shot_clips().is_some());
+
+    // USB carries the same data-plane features, minus Wi-Fi provisioning.
+    let usb = Fixture::new("caps-usb", ConnectionMode::Usb);
+    assert!(!usb.monitor.capabilities().wifi_provisioning);
+    assert!(usb.monitor.capabilities().live_video);
+    assert!(usb.monitor.capabilities().alignment);
+    assert_eq!(usb.monitor.live_video().unwrap().cameras().len(), 2);
+    assert!(usb.monitor.shot_clips().is_none(), "no device address yet");
+    usb.ctx.set_native_wifi_ip("192.168.36.1");
+    assert!(usb.monitor.shot_clips().is_some());
+}
+
+#[tokio::test]
+async fn arm_intents_respect_the_alignment_hold() {
+    let f = Fixture::new("arm", ConnectionMode::NativeWifi);
+    f.ctx.begin_alignment_hold();
+    f.ctx.mark_user_disarmed();
+
+    f.monitor.arm(ArmIntent::Simulator).await;
+    assert!(f.ctx.awaiting_alignment());
+
+    f.ctx.mark_user_disarmed();
+    f.monitor.arm(ArmIntent::AlignmentPreview).await;
+    assert!(f.ctx.awaiting_alignment());
+    assert!(!f.ctx.snapshot().mlm2pro().user_disarmed);
+
+    // Bookkeeping happens at once, even if the device I/O is delayed.
+    f.ctx.mark_user_disarmed();
+    let io = f.monitor.arm(ArmIntent::User);
+    assert!(!f.ctx.awaiting_alignment());
+    assert!(!f.ctx.snapshot().mlm2pro().user_disarmed);
+    drop(io);
+
+    drop(f.monitor.disarm());
+    assert!(f.ctx.snapshot().mlm2pro().user_disarmed);
+}
+
+#[tokio::test]
+async fn settings_change_disconnects_before_switching_mode() {
+    let f = Fixture::new("switch", ConnectionMode::ThirdPartyBle);
+    f.ctx
+        .update_settings(|s| s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi);
+    assert!(
+        !f.monitor.capabilities().live_video,
+        "the old mode stays active until it was disconnected"
+    );
+    f.monitor.settings_changed().await;
+    assert!(f.monitor.capabilities().live_video);
+    assert_eq!(f.monitor.status().link, MonitorLinkState::Disconnected);
+}
+
+/// USB is a data-plane mode like Native Wi-Fi: switching to it tears the
+/// previous mode down and brings the full feature set up.
+#[tokio::test]
+async fn switching_to_usb_mode_rebuilds_the_session() {
+    let f = Fixture::new("switch-usb", ConnectionMode::ThirdPartyBle);
+    f.ctx
+        .update_settings(|s| s.monitors.mlm2pro.connection_mode = ConnectionMode::Usb);
+    assert!(
+        !f.monitor.capabilities().live_video,
+        "the old mode stays active until it was disconnected"
+    );
+    f.monitor.settings_changed().await;
+    assert!(f.monitor.capabilities().live_video);
+    assert!(!f.monitor.capabilities().wifi_provisioning);
+    assert_eq!(f.monitor.status().link, MonitorLinkState::Disconnected);
+    assert_eq!(f.monitor.status().text, "DISCONNECTED");
+}
+
+/// A mode switch must not overtake a user disconnect that is still running.
+#[tokio::test]
+async fn mode_switch_waits_for_a_running_teardown() {
+    let f = Fixture::new("teardown", ConnectionMode::NativeWifi);
+    let running = f.driver().teardown.clone().lock_owned().await;
+    f.ctx
+        .update_settings(|s| s.monitors.mlm2pro.connection_mode = ConnectionMode::ThirdPartyBle);
+    let mut switch = f.monitor.settings_changed();
+    tokio::time::timeout(Duration::from_millis(100), &mut switch)
+        .await
+        .expect_err("still waiting");
+    assert!(f.monitor.capabilities().live_video, "old mode until then");
+    drop(running);
+    switch.await;
+    assert!(!f.monitor.capabilities().live_video);
+}
+
+#[tokio::test]
+async fn wifi_mode_switch_rebuilds_the_native_session() {
+    let f = Fixture::new("wifi-mode", ConnectionMode::NativeWifi);
+    f.ctx.set_lm_status("CONNECTED, READY");
+    f.ctx.update_settings(|s| {
+        s.monitors.mlm2pro.native_wifi.wifi_mode = WifiMode::DirectAp;
+    });
+    f.monitor.settings_changed().await;
+    assert_eq!(
+        f.monitor.status().text,
+        "DISCONNECTED",
+        "the unit has to be asked again which network it joins"
+    );
+
+    // A save that changes nothing leaves the link alone.
+    f.ctx.set_lm_status("CONNECTED, READY");
+    f.monitor.settings_changed().await;
+    assert_eq!(f.monitor.status().text, "CONNECTED, READY");
+}
+
+#[tokio::test]
+async fn status_reports_the_link_per_mode() {
+    let ble = Fixture::new("status-ble", ConnectionMode::ThirdPartyBle);
+    for (text, link) in [
+        ("NOT CONNECTED", MonitorLinkState::Disconnected),
+        ("DISCONNECTED", MonitorLinkState::Disconnected),
+        ("LOOKING FOR DEVICES", MonitorLinkState::Connecting),
+        ("SEARCHING, 3RD PARTY TOKEN MAY HAVE EXPIRED", MonitorLinkState::Connecting),
+        ("CONNECTING: MLM2-X", MonitorLinkState::Connecting),
+        ("SETTING UP CONNECTION", MonitorLinkState::Connecting),
+        ("SENDING WI-FI DETAILS...", MonitorLinkState::Connecting),
+        ("JOINING WI-FI...", MonitorLinkState::Connecting),
+        ("CONNECTING OVER WI-FI...", MonitorLinkState::Connecting),
+        ("DIRECT CONNECT: STARTING HOTSPOT...", MonitorLinkState::Connecting),
+        ("DIRECT CONNECT: JOINING HOTSPOT...", MonitorLinkState::Connecting),
+        ("DIRECT CONNECT: PLEASE JOIN THE HOTSPOT", MonitorLinkState::Disconnected),
+        ("CONNECT TO YOUR MLM2PRO ONCE FIRST", MonitorLinkState::Disconnected),
+        ("CONNECTION FAILED, RETRYING", MonitorLinkState::Disconnected),
+        (
+            "3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP",
+            MonitorLinkState::Disconnected,
+        ),
+        (
+            "UNPLUG THE USB CABLE TO USE BLUETOOTH",
+            MonitorLinkState::Disconnected,
+        ),
+        ("CONNECTED, READY", MonitorLinkState::Connected),
+    ] {
+        ble.ctx.set_lm_status(text);
+        let status = ble.monitor.status();
+        assert_eq!(status.link, link, "{text}");
+        assert_eq!(status.text, text);
+        assert!(!status.armed);
+    }
+
+    let wifi = Fixture::new("status-wifi", ConnectionMode::NativeWifi);
+    wifi.ctx.set_lm_status("CONNECTED, READY");
+    wifi.ctx.set_native_rhost_connected(true);
+    wifi.ctx.set_native_armed(true);
+    let status = wifi.monitor.status();
+    assert_eq!(status.link, MonitorLinkState::Connected);
+    assert!(status.armed);
+
+    // USB rides the same data plane: the link follows the RDC connection.
+    let usb = Fixture::new("status-usb", ConnectionMode::Usb);
+    for (text, link) in [
+        ("DISCONNECTED", MonitorLinkState::Disconnected),
+        ("USB NOT DETECTED", MonitorLinkState::Disconnected),
+        ("LOOKING FOR USB DEVICE", MonitorLinkState::Connecting),
+        ("USB CONNECTION FAILED", MonitorLinkState::Disconnected),
+    ] {
+        usb.ctx.set_native_rhost_connected(false);
+        usb.ctx.set_lm_status(text);
+        assert_eq!(usb.monitor.status().link, link, "{text}");
+    }
+    usb.ctx.set_lm_status("CONNECTED, READY");
+    usb.ctx.set_native_rhost_connected(true);
+    usb.ctx.set_native_armed(true);
+    let status = usb.monitor.status();
+    assert_eq!(status.link, MonitorLinkState::Connected);
+    assert!(status.armed);
+}
+
+/// The GUI can draw before the backend has created the driver, so the context
+/// must know the capabilities from the start.
+#[tokio::test]
+async fn capabilities_are_known_before_the_driver_exists() {
+    for (tag, mode) in [
+        ("caps-ble", ConnectionMode::ThirdPartyBle),
+        ("caps-wifi", ConnectionMode::NativeWifi),
+    ] {
+        let f = Fixture::new(tag, mode);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let restarted = SharedContext::new_in_dir(f.dir.clone(), tx);
+        assert!(restarted.monitor_status().is_none(), "no driver yet");
+        let seeded = restarted.snapshot().monitor_capabilities;
+        assert_eq!(seeded, *f.monitor.capabilities());
+        assert!(seeded.wifi_provisioning);
+    }
+}
+
+#[tokio::test]
+async fn a_monitor_that_was_shut_down_never_connects_again() {
+    for mode in [
+        ConnectionMode::ThirdPartyBle,
+        ConnectionMode::NativeWifi,
+        ConnectionMode::Usb,
+    ] {
+        let f = Fixture::new("retired", mode);
+        tokio::time::timeout(Duration::from_secs(10), f.monitor.shutdown())
+            .await
+            .expect("nothing to wait for");
+        // The reconnect loop would run again with these settings.
+        f.ctx
+            .update_settings(|s| s.launch_monitor.auto_start_launch_monitor = true);
+        f.ctx.set_lm_status("SOMEONE ELSE");
+        f.monitor.connect().await;
+        assert_eq!(f.ctx.snapshot().lm_status, "SOMEONE ELSE", "{mode:?}");
+    }
+}
+
+/// Auto-Connect is for links that get lost. After Disconnect the unit is left
+/// alone until Connect, also if the user changes the mode meanwhile.
+#[tokio::test]
+async fn a_user_disconnect_outlives_a_mode_switch_until_connect() {
+    use ConnectionMode::{NativeWifi, ThirdPartyBle};
+    for (from, to) in [(ThirdPartyBle, NativeWifi), (NativeWifi, ThirdPartyBle)] {
+        let f = Fixture::new("stay", from);
+        let driver = f.driver();
+        let suppressed = || {
+            [
+                !driver.bluetooth.may_auto_connect(true),
+                driver.native_wifi.is_user_disconnected(),
+            ]
+        };
+        f.monitor.disconnect().await;
+        assert_eq!(f.monitor.status().text, "DISCONNECTED");
+        assert_eq!(suppressed(), [from == ThirdPartyBle, from == NativeWifi]);
+
+        f.ctx.update_settings(|s| {
+            s.launch_monitor.auto_start_launch_monitor = true;
+            s.monitors.mlm2pro.connection_mode = to;
+        });
+        f.monitor.settings_changed().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(f.monitor.status().text, "DISCONNECTED", "{from:?}");
+        assert_eq!(suppressed(), [true, true]);
+
+        // Bookkeeping only: nobody runs the connection attempt.
+        drop(f.monitor.connect());
+        assert!(!driver.user_disconnected.load(Ordering::SeqCst));
+    }
+}
+
+/// The session sync only goes when the ball or the hand changed since the
+/// last one sent for this session; the first one always goes, and a new
+/// session is told everything again.
+#[test]
+fn session_sync_gate_only_sends_changed_ball_or_hand() {
+    use crate::launch_monitor::mlm2pro::settings::BallType;
+    let mut gate = SessionSyncGate::default();
+    let ball = BallType::default();
+
+    // The first sync of a session always goes.
+    assert!(gate.should_sync(ball, "RH"));
+    // An unrelated settings change does not.
+    assert!(!gate.should_sync(ball, "RH"));
+    // A ball change goes exactly once.
+    assert!(gate.should_sync(BallType::Premium, "RH"));
+    assert!(!gate.should_sync(BallType::Premium, "RH"));
+    // A hand change goes once.
+    assert!(gate.should_sync(BallType::Premium, "LH"));
+    assert!(!gate.should_sync(BallType::Premium, "LH"));
+
+    // What went out by another route counts as sent.
+    gate.record(BallType::Premium, "LH");
+    assert!(!gate.should_sync(BallType::Premium, "LH"));
+
+    // A new session is told everything again.
+    gate.reset();
+    assert!(gate.should_sync(BallType::Premium, "LH"));
+}
+
+/// Without a Disconnect before it, the switch itself suppresses nothing.
+#[tokio::test]
+async fn a_mode_switch_leaves_auto_connect_working() {
+    let f = Fixture::new("resume", ConnectionMode::ThirdPartyBle);
+    for mode in [
+        ConnectionMode::NativeWifi,
+        ConnectionMode::Usb,
+        ConnectionMode::ThirdPartyBle,
+    ] {
+        f.ctx
+            .update_settings(|s| s.monitors.mlm2pro.connection_mode = mode);
+        f.monitor.settings_changed().await;
+        assert!(f.driver().bluetooth.may_auto_connect(true));
+        assert!(!f.driver().native_wifi.is_user_disconnected());
+    }
+}

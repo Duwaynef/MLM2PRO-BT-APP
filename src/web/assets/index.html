@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no, maximum-scale=1">
+  <meta name="theme-color" content="#151920">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="MLM2PRO">
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="apple-touch-icon" href="/icon.png">
+  <link rel="stylesheet" href="/app.css">
+  <title>MLM2PRO</title>
+</head>
+<body>
+  <!-- Visible without any JavaScript: while the page's own script has not
+       run yet (or never will, because something stopped it) this line says
+       what the page is doing. app.js hides it once the pairing form, the
+       app or the lost banner is up, and its error handlers write a short
+       message into it when a script fails. -->
+  <p id="boot" class="banner boot" role="status">Connecting to MLM2PRO-BT-APP…</p>
+
+  <main id="pair" class="screen pair-screen" hidden>
+    <section class="card pair-card" aria-labelledby="pair-title">
+      <h1 id="pair-title">MLM2PRO</h1>
+      <p class="lead">Enter the pairing code from the desktop app.</p>
+      <label class="field-label" for="pair-code">Pairing code</label>
+      <input id="pair-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="12345678">
+      <button id="pair-button" class="button primary" type="button">Pair this device</button>
+      <p id="pair-message" class="message" role="status"></p>
+    </section>
+  </main>
+
+  <div id="lost" class="banner lost" role="alert" hidden>
+    <strong>Connection lost.</strong>
+    <span id="lost-detail">Reconnecting…</span>
+    <button id="lost-retry" class="button" type="button">Retry</button>
+  </div>
+
+  <main id="app" class="screen" hidden>
+    <nav class="tabs" role="tablist" aria-label="Pages">
+      <button id="tab-home" class="tab selected" role="tab" aria-selected="true" type="button">Home</button>
+      <button id="tab-shots" class="tab" role="tab" aria-selected="false" type="button">Shots</button>
+      <button id="tab-settings" class="tab" role="tab" aria-selected="false" type="button">Settings</button>
+    </nav>
+
+    <section id="page-home" class="page">
+      <div class="grid">
+        <article class="card" aria-labelledby="sim-title">
+          <div class="card-head">
+            <h2 id="sim-title">Simulator</h2>
+            <span id="sim-name" class="weak"></span>
+            <div class="pills">
+              <span id="sim-tournament" class="pill" hidden></span>
+              <span id="sim-relay" class="pill warn" hidden>Relay unverified</span>
+              <span class="pill" id="sim-club-pill">Club —</span>
+              <span class="pill" id="sim-hand-pill">Hand —</span>
+            </div>
+          </div>
+          <div id="sim-banner" class="status-banner">NOT CONNECTED</div>
+          <div class="button-row small">
+            <button id="sim-connect" class="button primary" type="button">Connect</button>
+            <button id="sim-cancel" class="button" type="button">Cancel</button>
+            <button id="sim-disconnect" class="button" type="button">Disconnect</button>
+          </div>
+          <div id="sim-choices" class="choices" hidden></div>
+        </article>
+
+        <article class="card" aria-labelledby="monitor-title">
+          <div class="card-head">
+            <h2 id="monitor-title">Launch monitor</h2>
+            <div class="pills">
+              <span id="monitor-armed" class="pill">NOT ARMED</span>
+              <span class="pill" id="monitor-battery-pill">Batt —</span>
+              <span class="pill charge" id="monitor-charge-pill" hidden title=""><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M13 2 4.5 13.5h5L9 22l8.5-11.5h-5L13 2z" fill="currentColor"/></svg></span>
+              <span class="pill" id="monitor-signal-pill">Sig —</span>
+            </div>
+          </div>
+          <div id="monitor-banner" class="status-banner">NOT CONNECTED</div>
+          <div class="button-row small">
+            <button id="monitor-connect" class="button primary" type="button">Connect</button>
+            <button id="monitor-disconnect" class="button" type="button">Disconnect</button>
+            <button id="monitor-arm" class="button ok" type="button">ARM</button>
+            <button id="monitor-disarm" class="button" type="button">DISARM</button>
+          </div>
+        </article>
+      </div>
+
+      <article class="card last-shot" aria-labelledby="last-title">
+        <div class="card-head">
+          <h2 id="last-title">Last Shot</h2>
+          <span id="last-club" class="weak"></span>
+          <div id="last-videos" class="button-row video-row"></div>
+        </div>
+        <div id="last-metrics" class="metrics"></div>
+      </article>
+
+      <article class="card" id="home-recent-card" aria-labelledby="home-recent-title">
+        <h2 id="home-recent-title">Recent shots</h2>
+        <div id="home-shot-list" class="shot-list"></div>
+      </article>
+    </section>
+
+    <section id="page-shots" class="page" hidden>
+      <article class="card" aria-labelledby="shots-title">
+        <h2 id="shots-title">Recent shots</h2>
+        <div id="shot-list" class="shot-list"></div>
+      </article>
+    </section>
+
+    <section id="page-settings" class="page" hidden>
+      <article class="card" aria-labelledby="settings-title">
+        <h2 id="settings-title">Settings</h2>
+        <div id="settings-form"></div>
+        <p id="settings-message" class="message" role="status"></p>
+      </article>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <div id="video-modal" class="modal video-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="video-title">
+      <h2 id="video-title" class="video-title">Shot Vision</h2>
+      <button id="video-close" class="video-x" type="button" aria-label="Close">✕</button>
+      <video id="video" playsinline muted preload="metadata"></video>
+      <div id="video-bottom" class="video-bottom">
+        <div class="video-scrub">
+          <input id="video-frame" type="range" min="0" max="0" step="1" value="0" aria-label="Frame">
+          <span class="frame-num" id="video-frame-number">0</span>
+        </div>
+        <div class="video-controls">
+          <button id="video-play" class="button primary" type="button">Play</button>
+          <div class="speeds" role="group" aria-label="Playback speed">
+            <button class="button speed" data-speed="0.25" type="button">0.25×</button>
+            <button class="button speed" data-speed="0.5" type="button">0.5×</button>
+            <button class="button speed selected" data-speed="1" type="button">1×</button>
+          </div>
+          <button id="video-loop" class="button selected" type="button">Loop</button>
+          <div id="video-angles" class="button-row video-angles"></div>
+        </div>
+        <p id="video-message" class="message" role="status" hidden></p>
+      </div>
+    </div>
+  </div>
+
+  <script src="/boot-error.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

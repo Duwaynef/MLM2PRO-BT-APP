@@ -1,0 +1,717 @@
+//! `ffmpeg` binary discovery and CLI argument builders for live RTSP and file
+//! replay decoding.
+
+use std::path::{Path, PathBuf};
+
+/// Executable filename(s) probed when locating `ffmpeg`.
+const FFMPEG_BIN_NAMES: &[&str] = if cfg!(windows) {
+    &["ffmpeg.exe"]
+} else {
+    &["ffmpeg"]
+};
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_ffmpeg_in_dir(dir: &Path) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    for name in FFMPEG_BIN_NAMES {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Standard OS fallback directories searched if `ffmpeg` is neither next to
+/// the app executable nor on `PATH`.
+///
+/// * **macOS**: GUI `.app` bundles launched from Finder only receive
+///   `/usr/bin:/bin:/usr/sbin:/sbin` in `PATH`, so Homebrew (`/opt/homebrew/bin`,
+///   `/usr/local/bin`) and MacPorts (`/opt/local/bin`) are checked explicitly.
+/// * **Windows**: checks WinGet links, Scoop shims, Chocolatey, and standard
+///   `C:\ffmpeg\bin` / `C:\Program Files\ffmpeg\bin` so a newly installed
+///   `ffmpeg` works even before a shell/Explorer `PATH` refresh.
+/// * **Linux / other Unix**: checks `/usr/local/bin` and `/usr/bin` in case a
+///   desktop launcher provides a minimal `PATH`.
+pub fn default_ffmpeg_fallback_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/local/bin"),
+        ]
+    }
+    #[cfg(windows)]
+    {
+        let mut dirs = Vec::new();
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(
+                PathBuf::from(local_app_data)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links"),
+            );
+        }
+        if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+            dirs.push(PathBuf::from(user_profile).join("scoop").join("shims"));
+        }
+        dirs.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
+        dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
+        dirs.push(PathBuf::from(r"C:\Program Files\ffmpeg\bin"));
+        dirs
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")]
+    }
+}
+
+/// Locate an `ffmpeg` executable in precedence order:
+/// 1. `exe_dir` (alongside the application binary),
+/// 2. every entry in `path_env` using OS-native `std::env::split_paths`
+///    (`;` + quote handling on Windows, `:` on Unix),
+/// 3. `fallback_dirs` (OS-specific standard install directories).
+///
+/// Pure so every tier can be unit tested without mutating the real environment.
+pub fn resolve_ffmpeg<S: AsRef<std::ffi::OsStr>>(
+    exe_dir: Option<&Path>,
+    path_env: Option<S>,
+    fallback_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        if let Some(found) = find_ffmpeg_in_dir(dir) {
+            return Some(found);
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths.as_ref()) {
+            if let Some(found) = find_ffmpeg_in_dir(&dir) {
+                return Some(found);
+            }
+        }
+    }
+    for dir in fallback_dirs {
+        if let Some(found) = find_ffmpeg_in_dir(dir) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Locate `ffmpeg` on the current host (app directory -> `PATH` -> OS fallbacks).
+pub(crate) fn find_ffmpeg_for_host() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let fallbacks = default_ffmpeg_fallback_dirs();
+    resolve_ffmpeg(exe_dir.as_deref(), std::env::var_os("PATH"), &fallbacks)
+}
+
+/// Start `ffmpeg` once for nothing. Windows scans a new program when it is first
+/// started, which took 12 s after an update; better now than when the first
+/// picture is wanted. Blocks meanwhile.
+pub fn warm_up(logger: &crate::logger::AppLogger) {
+    let Some(exe) = find_ffmpeg_for_host() else {
+        logger.warn("ffmpeg not found: no camera pictures and shot videos");
+        return;
+    };
+    let started = std::time::Instant::now();
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("-version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let ms = || started.elapsed().as_millis();
+    match cmd.status() {
+        Ok(status) if status.success() => logger.info(format!("ffmpeg is ready after {} ms", ms())),
+        Ok(status) => logger.warn(format!("ffmpeg does not work: {status}, after {} ms", ms())),
+        Err(e) => logger.warn(format!("ffmpeg does not start: {e}, after {} ms", ms())),
+    }
+}
+
+/// RTP transport for a live RTSP input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtspTransport {
+    /// `-rtsp_transport tcp` — interleaved RTP; the default because UDP over
+    /// Wi-Fi reorders and the device's server is happy with TCP.
+    Tcp,
+    /// `-rtsp_transport udp` — fallback when TCP stalls (some FW builds only
+    /// answer UDP after the first TCP attempt fails).
+    Udp,
+}
+
+impl RtspTransport {
+    /// The `-rtsp_transport` value for `ffmpeg`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RtspTransport::Tcp => "tcp",
+            RtspTransport::Udp => "udp",
+        }
+    }
+
+    /// The other transport — [`super::FramePump::switch_to_fallback_transport`]
+    /// restarts a failed TCP pump on UDP (and vice versa).
+    pub fn fallback(self) -> Self {
+        match self {
+            RtspTransport::Tcp => RtspTransport::Udp,
+            RtspTransport::Udp => RtspTransport::Tcp,
+        }
+    }
+}
+
+/// The `ffmpeg` argument vector for a live RTSP input.
+///
+/// `-rtsp_transport <tcp|udp>` keeps the interleaved RTP ordered (TCP) or
+/// works around a TCP-refusing server (UDP fallback); `scale`+`fps` do the
+/// decode-side downscale so the pipe only ever carries what we display.
+///
+/// **No `-rw_timeout`**: ffmpeg 9.x rejects it as an unknown option
+/// (`Option rw_timeout not found`) and the child dies before decoding a
+/// single frame. Silent streams are bounded pump-side by
+/// [`super::START_TIMEOUT`] instead.
+pub fn live_args(
+    url: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    transport: RtspTransport,
+) -> Vec<String> {
+    vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-rtsp_transport".to_string(),
+        transport.as_str().to_string(),
+        "-i".to_string(),
+        url.to_string(),
+        "-vf".to_string(),
+        format!("scale={width}:{height}"),
+        "-r".to_string(),
+        fps.to_string(),
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-pix_fmt".to_string(),
+        "rgb24".to_string(),
+        "pipe:1".to_string(),
+    ]
+}
+
+/// Whether hardware decoding failed earlier in this run of the app: once it
+/// has, files are decoded without `-hwaccel` for the rest of the run.
+static HWACCEL_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `true` once hardware decoding has failed and must stay out.
+pub fn hwaccel_failed() -> bool {
+    HWACCEL_FAILED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Remember that hardware decoding failed for this run of the app.
+pub fn mark_hwaccel_failed() {
+    HWACCEL_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Test hook: forget a hardware-decode failure, so another test can try it.
+#[cfg(test)]
+pub fn reset_hwaccel_failed_for_tests() {
+    HWACCEL_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Test hook: a lock keeping the tests that watch the global failure flag
+/// from running while another one sets it.
+#[cfg(test)]
+pub fn lock_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test hook: a stub `ffmpeg` script. Probe calls (`-i` without `pipe:1`)
+/// answer with a clip description; frame calls write `hw` frames of 'A' and
+/// fail when asked for hardware decoding, or `plain` frames of 'B' and end
+/// well without it. `hw_sleep` pauses before the failure, so a stop can land
+/// during the retry window. Every call appends its arguments to `log`.
+#[cfg(all(test, unix))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stub_ffmpeg_script(
+    dir: &Path,
+    name: &str,
+    hw: u32,
+    plain: u32,
+    hw_exit: i32,
+    plain_exit: i32,
+    hw_sleep: bool,
+    log: &Path,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let pad: String = std::iter::repeat_n('A', 12).collect();
+    let pad_b: String = std::iter::repeat_n('B', 12).collect();
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> {log}\n\
+             case \" $* \" in\n\
+             *\" pipe:1 \"*) ;;\n\
+             *)\n\
+               echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+               echo \"  Stream #0:0: Video: h264, yuv420p, 2x2, 10 fps\" >&2\n\
+               exit 0\n\
+               ;;\n\
+             esac\n\
+             case \" $* \" in\n\
+             *\" -hwaccel \"*)\n\
+               i=0\n\
+               while [ $i -lt {hw} ]; do printf '{pad}'; i=$((i+1)); done\n\
+               {sleep}\n\
+               exit {hw_exit}\n\
+               ;;\n\
+             *)\n\
+               i=0\n\
+               while [ $i -lt {plain} ]; do printf '{pad_b}'; i=$((i+1)); done\n\
+               exit {plain_exit}\n\
+               ;;\n\
+             esac\n",
+            log = log.display(),
+            pad = pad,
+            pad_b = pad_b,
+            sleep = if hw_sleep { "sleep 2" } else { "" },
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+/// The `ffmpeg` argument vector for a local file at a seek offset.
+///
+/// No `-re`: replay pacing lives in the pump reader loop so
+/// [`super::FramePump::set_speed`] can play at 0.1x…1.0x exactly — `-re` would
+/// pin the child to the container's native rate and make slow motion impossible
+/// without dropping frames.
+///
+/// `hwaccel` adds `-hwaccel auto`, the GPU decodes if it can, which 4K needs on
+/// slower computers; a machine whose GPU starts and then fails decodes again
+/// without it (the pump retries once, see [`super::FramePump::start_file`]).
+///
+/// The flags keep the color resolution of the clip, which the default converter
+/// throws away. Clips of another shape than `width`x`height` (4:3 webcams) get black bars
+/// instead of being stretched.
+pub fn file_args(
+    path: &str,
+    start_secs: f64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    hwaccel: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+    ];
+    if hwaccel {
+        args.push("-hwaccel".to_string());
+        args.push("auto".to_string());
+    }
+    if start_secs.is_finite() && start_secs > 0.0 {
+        args.push("-ss".to_string());
+        args.push(format!("{start_secs:.3}"));
+    }
+    args.push("-i".to_string());
+    args.push(path.to_string());
+    args.push("-vf".to_string());
+    args.push(format!(
+        "scale={width}:{height}:force_original_aspect_ratio=decrease\
+         :flags=bicubic+accurate_rnd+full_chroma_int,\
+         pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=rgb24"
+    ));
+    args.push("-r".to_string());
+    args.push(fps.to_string());
+    args.push("-f".to_string());
+    args.push("rawvideo".to_string());
+    args.push("-pix_fmt".to_string());
+    args.push("rgb24".to_string());
+    args.push("pipe:1".to_string());
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn find_ffmpeg<S: AsRef<std::ffi::OsStr>>(path_env: Option<S>) -> Option<PathBuf> {
+        resolve_ffmpeg(None, path_env, &[])
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_ffmpeg_test_root(tag: &str) -> TempDirGuard {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "mlm2pro_ffmpeg_{tag}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp test root");
+        TempDirGuard(root)
+    }
+
+    fn write_stub_executable(path: &Path, content: &[u8]) {
+        std::fs::write(path, content).expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).expect("chmod +x");
+        }
+    }
+
+    #[test]
+    fn live_args_target_rtsp_transport_and_raw_rgb24() {
+        let args = live_args(
+            "rtsp://192.0.2.10:554/rapsodo/live",
+            320,
+            180,
+            12,
+            RtspTransport::Tcp,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("-rtsp_transport tcp"), "{joined}");
+        assert!(
+            joined.contains("-i rtsp://192.0.2.10:554/rapsodo/live"),
+            "{joined}"
+        );
+        assert!(joined.contains("scale=320:180"), "{joined}");
+        assert!(joined.contains("-r 12"), "{joined}");
+        assert!(joined.ends_with("-pix_fmt rgb24 pipe:1"), "{joined}");
+        // The URL must be a single argv element, never shell-split.
+        assert!(args.contains(&"rtsp://192.0.2.10:554/rapsodo/live".to_string()));
+        // ffmpeg 9.x rejects `-rw_timeout` as an unknown option on RTSP inputs.
+        assert!(
+            !joined.contains("rw_timeout"),
+            "the pump must not pass -rw_timeout: {joined}"
+        );
+
+        // The UDP fallback differs only in the transport value.
+        let udp = live_args(
+            "rtsp://192.0.2.10:554/rapsodo/live",
+            320,
+            180,
+            12,
+            RtspTransport::Udp,
+        );
+        assert!(udp.join(" ").contains("-rtsp_transport udp"));
+        assert!(!udp.join(" ").contains("rw_timeout"));
+    }
+
+    #[test]
+    fn rtsp_transport_fallback_flips() {
+        assert_eq!(RtspTransport::Tcp.fallback(), RtspTransport::Udp);
+        assert_eq!(RtspTransport::Udp.fallback(), RtspTransport::Tcp);
+        assert_eq!(RtspTransport::Tcp.as_str(), "tcp");
+        assert_eq!(RtspTransport::Udp.as_str(), "udp");
+    }
+
+    #[test]
+    fn file_args_seek_without_re_so_the_pump_paces() {
+        let args = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, true);
+        assert_eq!(args[0], "-hide_banner");
+        // The GPU decodes if it can, until it has failed once.
+        assert!(args.windows(2).any(|w| w[0] == "-hwaccel" && w[1] == "auto"));
+        let without = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, false);
+        assert!(!without.windows(2).any(|w| w[0] == "-hwaccel"));
+        let ss = args.windows(2).position(|w| w[0] == "-ss");
+        assert!(ss.is_some(), "seek offset must be emitted");
+        assert_eq!(args[ss.unwrap() + 1], "3.500");
+        assert!(
+            args.contains(
+                &"scale=160:90:force_original_aspect_ratio=decrease\
+                  :flags=bicubic+accurate_rnd+full_chroma_int,\
+                  pad=160:90:(ow-iw)/2:(oh-ih)/2,format=rgb24"
+                    .to_string()
+            ),
+            "{args:?}"
+        );
+        // No `-re`: pump-paced replay is what makes 0.1x…1.0x possible.
+        assert!(!args.contains(&"-re".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-i" && w[1] == "/tmp/clip.mp4"));
+        assert!(args.ends_with(&["rgb24".to_string(), "pipe:1".to_string()]));
+    }
+
+    #[test]
+    fn file_args_omits_seek_at_zero_or_non_finite() {
+        assert!(!file_args("/tmp/clip.mp4", 0.0, 160, 90, 10, true).contains(&"-ss".to_string()));
+        assert!(!file_args("/tmp/clip.mp4", -1.0, 160, 90, 10, true).contains(&"-ss".to_string()));
+        assert!(!file_args("/tmp/clip.mp4", f64::NAN, 160, 90, 10, true).contains(&"-ss".to_string()));
+        assert!(
+            !file_args("/tmp/clip.mp4", f64::INFINITY, 160, 90, 10, true)
+                .contains(&"-ss".to_string())
+        );
+    }
+
+    #[test]
+    fn find_ffmpeg_scans_path_entries_in_order() {
+        let root = make_ffmpeg_test_root("order");
+        let bin_name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+
+        let empty = root.0.join("empty");
+        let with_subdir = root.0.join("has_subdir");
+        let first = root.0.join("first dir");
+        let second = root.0.join("second");
+        std::fs::create_dir_all(&empty).expect("empty dir");
+        std::fs::create_dir_all(with_subdir.join(bin_name)).expect("subdir named like binary");
+        std::fs::create_dir_all(&first).expect("first dir");
+        std::fs::create_dir_all(&second).expect("second dir");
+
+        let first_exe = first.join(bin_name);
+        let second_exe = second.join(bin_name);
+        write_stub_executable(&first_exe, b"#!/bin/sh\n");
+        write_stub_executable(&second_exe, b"#!/bin/sh\n");
+
+        // Multi-entry PATH using OS-native separator (`;` on Windows with drive
+        // letters like `C:\...`, `:` on Unix): skips empty dir and directory
+        // named `ffmpeg`, and prefers the earlier matching entry.
+        let joined =
+            std::env::join_paths([&empty, &with_subdir, &first, &second]).expect("join_paths");
+        assert_eq!(
+            find_ffmpeg(Some(joined.as_os_str())),
+            Some(first_exe.clone())
+        );
+        assert_eq!(
+            find_ffmpeg(Some(joined.to_str().expect("utf8 path"))),
+            Some(first_exe.clone())
+        );
+
+        // Single-entry lookup (including paths with spaces and Windows drive letters).
+        assert_eq!(
+            find_ffmpeg(Some(first.to_str().expect("utf8 path"))),
+            Some(first_exe)
+        );
+
+        // A directory with no binary (or only a matching subdirectory) must not match.
+        assert_eq!(find_ffmpeg(Some(empty.to_str().expect("utf8"))), None);
+        assert_eq!(find_ffmpeg(Some(with_subdir.to_str().expect("utf8"))), None);
+        assert_eq!(find_ffmpeg(Some("")), None);
+        assert_eq!(find_ffmpeg(None::<&str>), None);
+    }
+
+    #[test]
+    fn find_ffmpeg_skips_empty_path_segments() {
+        let root = make_ffmpeg_test_root("empty_segs");
+        let bin_name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let dir = root.0.join("bin");
+        std::fs::create_dir_all(&dir).expect("create bin dir");
+        let exe = dir.join(bin_name);
+        write_stub_executable(&exe, b"stub");
+
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let padded = format!("{sep}{sep}{}{sep}", dir.to_str().expect("utf8"));
+        assert_eq!(find_ffmpeg(Some(&padded)), Some(exe));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_ffmpeg_skips_non_executable_files_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_ffmpeg_test_root("non_exec");
+        let non_exec_dir = root.0.join("non_exec");
+        let exec_dir = root.0.join("exec");
+        std::fs::create_dir_all(&non_exec_dir).expect("non_exec dir");
+        std::fs::create_dir_all(&exec_dir).expect("exec dir");
+
+        let non_exec = non_exec_dir.join("ffmpeg");
+        std::fs::write(&non_exec, b"not executable").expect("write non-exec");
+        let mut perms = std::fs::metadata(&non_exec).expect("meta").permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&non_exec, perms).expect("chmod 644");
+
+        let exec_bin = exec_dir.join("ffmpeg");
+        write_stub_executable(&exec_bin, b"#!/bin/sh\n");
+
+        assert_eq!(find_ffmpeg(Some(non_exec_dir.as_os_str())), None);
+        let joined = std::env::join_paths([&non_exec_dir, &exec_dir]).expect("join_paths");
+        assert_eq!(find_ffmpeg(Some(joined.as_os_str())), Some(exec_bin));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_ffmpeg_handles_quoted_windows_path_entries() {
+        let root = make_ffmpeg_test_root("quoted_win");
+        let empty = root.0.join("empty dir");
+        let bin_dir = root.0.join("ffmpeg bin");
+        std::fs::create_dir_all(&empty).expect("empty dir");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let exe = bin_dir.join("ffmpeg.exe");
+        write_stub_executable(&exe, b"stub");
+
+        let path_env = format!(
+            "\"{}\";\"{}\"",
+            empty.to_str().expect("utf8"),
+            bin_dir.to_str().expect("utf8")
+        );
+        assert_eq!(find_ffmpeg(Some(&path_env)), Some(exe));
+    }
+
+    /// Static regression guard: `resolve_ffmpeg` must use `std::env::split_paths`
+    /// rather than splitting `PATH` on `:` (which breaks Windows drive letters
+    /// like `C:\...` and `;`-delimited PATH lists).
+    #[test]
+    fn find_ffmpeg_uses_os_native_split_paths() {
+        let src = include_str!("ffmpeg.rs");
+        let prod = src
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("non-test portion of ffmpeg.rs");
+        assert!(
+            prod.contains("std::env::split_paths"),
+            "ffmpeg.rs must use std::env::split_paths for cross-platform PATH parsing"
+        );
+        assert!(
+            !prod.contains(".split(':')"),
+            "hardcoded `.split(':')` breaks Windows PATH entries containing drive letters"
+        );
+        assert!(
+            !prod.contains(".split(\":\")"),
+            "hardcoded `.split(\":\")` breaks Windows PATH entries containing drive letters"
+        );
+    }
+
+    #[test]
+    fn resolve_ffmpeg_prefers_exe_dir_then_path_then_fallbacks() {
+        let root = make_ffmpeg_test_root("precedence");
+        let bin_name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+
+        let exe_dir = root.0.join("app_dir");
+        let empty_dir = root.0.join("empty");
+        let path_dir = root.0.join("path_bin");
+        let fallback_dir = root.0.join("fallback_bin");
+        let fallback2_dir = root.0.join("fallback2_bin");
+        for d in [
+            &exe_dir,
+            &empty_dir,
+            &path_dir,
+            &fallback_dir,
+            &fallback2_dir,
+        ] {
+            std::fs::create_dir_all(d).expect("create dir");
+        }
+
+        let exe_bin = exe_dir.join(bin_name);
+        let path_bin = path_dir.join(bin_name);
+        let fb_bin = fallback_dir.join(bin_name);
+        let fb2_bin = fallback2_dir.join(bin_name);
+        for f in [&exe_bin, &path_bin, &fb_bin, &fb2_bin] {
+            write_stub_executable(f, b"stub");
+        }
+
+        let fallbacks = vec![
+            empty_dir.clone(),
+            fallback_dir.clone(),
+            fallback2_dir.clone(),
+        ];
+
+        // 1. App directory wins over PATH and fallback directories.
+        assert_eq!(
+            resolve_ffmpeg(Some(&exe_dir), Some(path_dir.as_os_str()), &fallbacks),
+            Some(exe_bin)
+        );
+
+        // 2. When app directory has no binary, PATH wins over fallbacks.
+        assert_eq!(
+            resolve_ffmpeg(Some(&empty_dir), Some(path_dir.as_os_str()), &fallbacks),
+            Some(path_bin)
+        );
+
+        // 3. When neither app dir nor PATH has it (e.g. macOS Finder launch with
+        // minimal PATH), fallbacks are scanned in order.
+        assert_eq!(
+            resolve_ffmpeg(Some(&empty_dir), Some(empty_dir.as_os_str()), &fallbacks),
+            Some(fb_bin.clone())
+        );
+        assert_eq!(resolve_ffmpeg(None, None::<&str>, &fallbacks), Some(fb_bin));
+
+        // 4. Nothing anywhere -> None.
+        assert_eq!(
+            resolve_ffmpeg(
+                Some(&empty_dir),
+                Some(empty_dir.as_os_str()),
+                std::slice::from_ref(&empty_dir)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn default_ffmpeg_fallback_dirs_include_platform_locations() {
+        let dirs = default_ffmpeg_fallback_dirs();
+        assert!(!dirs.is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+            assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+        }
+        #[cfg(windows)]
+        {
+            assert!(dirs.contains(&PathBuf::from(r"C:\ProgramData\chocolatey\bin")));
+            assert!(dirs.contains(&PathBuf::from(r"C:\ffmpeg\bin")));
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+            assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+        }
+    }
+}

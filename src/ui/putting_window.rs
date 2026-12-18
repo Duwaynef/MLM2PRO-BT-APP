@@ -1,0 +1,463 @@
+//! Native Rust putting tracker window (separate native OS viewport).
+
+use crate::putting_tracker::{NativePuttingConfig, NativePuttingTracker, TrackerState};
+use crate::state::SharedContext;
+use crate::ui::ball_picker::BallPicker;
+use crate::ui::camera_controls::CameraControlsPanel;
+use crate::ui::putting_settings::{self, PanelInput, START_ZONE, TRACK_ZONE};
+use crate::ui::theme;
+use eframe::egui;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+type CameraScanSlot = Arc<Mutex<Option<Vec<(u32, String)>>>>;
+
+pub struct PuttingWindowState {
+    /// Draft config (what the UI edits).
+    pub draft: NativePuttingConfig,
+    /// Persistent preview texture handle.
+    pub texture: Option<egui::TextureHandle>,
+    pub last_tex_size: [usize; 2],
+    /// Monotonic frame sequence last uploaded to GPU (avoids redundant uploads).
+    pub last_frame_seq: u64,
+    /// Available cameras (lazily enumerated off the UI thread).
+    pub cameras: Vec<(u32, String)>,
+    pub cameras_loaded: bool,
+    camera_scan_result: CameraScanSlot,
+    camera_scanning: bool,
+    /// Auto px/m calibration toggle (`pixels_per_meter <= 0.0` means auto).
+    pub calib_auto: bool,
+    /// Whether the right-side settings panel is visible.
+    pub settings_visible: bool,
+    pub camera_controls: CameraControlsPanel,
+    pub ball_picker: BallPicker,
+}
+
+impl PuttingWindowState {
+    pub fn new(draft: NativePuttingConfig) -> Self {
+        let calib_auto = draft.pixels_per_meter <= 0.0;
+        Self {
+            draft,
+            texture: None,
+            last_tex_size: [0, 0],
+            last_frame_seq: 0,
+            cameras: Vec::new(),
+            cameras_loaded: false,
+            camera_scan_result: Arc::new(Mutex::new(None)),
+            camera_scanning: false,
+            calib_auto,
+            settings_visible: true,
+            camera_controls: CameraControlsPanel::default(),
+            ball_picker: BallPicker::default(),
+        }
+    }
+}
+
+impl Default for PuttingWindowState {
+    fn default() -> Self {
+        Self::new(NativePuttingConfig::default())
+    }
+}
+
+/// Viewport ID of the native putting tracker window (used to focus it from the toolbar).
+pub fn putting_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("putting_tracker_window")
+}
+
+/// Renders the separate putting-tracker viewport. Returns `false` when the
+/// user closed the window (caller should clear `show_putting_window`).
+pub fn render(
+    app_ctx: &SharedContext,
+    tracker: &Arc<NativePuttingTracker>,
+    state: &mut PuttingWindowState,
+    scale_percent: u32,
+    egui_ctx: &egui::Context,
+) -> bool {
+    theme::show_secondary_window(
+        egui_ctx,
+        putting_viewport_id(),
+        "MLM2PRO Putting Tracker",
+        [1180.0, 720.0],
+        [640.0, 400.0],
+        scale_percent,
+        |vp_ctx, ui| {
+            render_inner(app_ctx, tracker, state, vp_ctx, ui);
+        },
+    )
+}
+
+/// Start the camera with the settings of the window, unless it runs already.
+pub fn start_camera(
+    app_ctx: &SharedContext,
+    tracker: &Arc<NativePuttingTracker>,
+    state: &PuttingWindowState,
+) {
+    if tracker.is_running() {
+        return;
+    }
+    let ctx = app_ctx.clone();
+    let tracker_for_cb = Arc::clone(tracker);
+    let on_shot: crate::putting_tracker::ShotCallback = Arc::new(move |putt| {
+        ctx.send(crate::state::BackendCommand::SubmitNativePutt {
+            putt,
+            bypass_club_check: tracker_for_cb.bypass_club_check(),
+        });
+    });
+    tracker.start(state.draft.clone(), on_shot);
+}
+
+fn start_camera_scan(state: &mut PuttingWindowState, repaint_ctx: &egui::Context) {
+    if state.camera_scanning {
+        return;
+    }
+    state.camera_scanning = true;
+    let slot = Arc::clone(&state.camera_scan_result);
+    let ctx = repaint_ctx.clone();
+    let res = std::thread::Builder::new()
+        .name("putting-cam-scan".into())
+        .spawn(move || {
+            let list = NativePuttingTracker::list_cameras();
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
+            ctx.request_repaint();
+        });
+    if res.is_err() {
+        state.camera_scanning = false;
+        state.cameras_loaded = true;
+    }
+}
+
+fn render_inner(
+    app_ctx: &SharedContext,
+    tracker: &Arc<NativePuttingTracker>,
+    state: &mut PuttingWindowState,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+) {
+    // Poll async camera enumeration result without blocking the UI thread.
+    if state.camera_scanning {
+        let finished = state
+            .camera_scan_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(list) = finished {
+            state.cameras = list;
+            state.cameras_loaded = true;
+            state.camera_scanning = false;
+        }
+    } else if !state.cameras_loaded {
+        start_camera_scan(state, ctx);
+    }
+
+    let mut snap = tracker.snapshot();
+    // Already while the camera is being opened.
+    snap.running |= tracker.is_running();
+    if snap.running {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    let running = snap.running;
+    state.camera_controls.sync(app_ctx, &mut state.draft, &snap);
+    let mut cfg_changed = false;
+    let mut start_clicked = false;
+    let mut stop_clicked = false;
+    let mut refresh_cameras = false;
+
+    // ------------------------------------------------------------------
+    // Right settings panel (collapsible via the HUD toggle)
+    // ------------------------------------------------------------------
+    if state.settings_visible {
+        let frame = egui::Frame::new()
+            .fill(theme::panel_fill(ctx))
+            .inner_margin(egui::Margin::symmetric(10, 2));
+        let out = egui::SidePanel::right("putting_cfg_panel")
+            .resizable(true)
+            .default_width(400.0)
+            .width_range(340.0..=560.0)
+            .frame(frame)
+            .show_inside(ui, |ui| {
+                let input = PanelInput {
+                    ctx: app_ctx,
+                    cfg: &mut state.draft,
+                    controls: &mut state.camera_controls,
+                    calib_auto: &mut state.calib_auto,
+                    ball_picker: &mut state.ball_picker,
+                    snap: &snap,
+                    cameras: (!state.camera_scanning).then_some(&state.cameras[..]),
+                };
+                putting_settings::show(ui, input)
+            })
+            .inner;
+        cfg_changed = out.changed;
+        refresh_cameras = out.refresh_cameras;
+        if out.save {
+            let draft = state.draft.clone();
+            app_ctx.update_settings(|s| s.putting.native_putting = draft);
+            app_ctx.show_snackbar("Putting tracker settings saved.", 2);
+        }
+        if out.revert {
+            let saved = app_ctx.get_settings().putting.native_putting;
+            state.camera_controls.revert(&state.draft, &saved);
+            state.calib_auto = saved.pixels_per_meter <= 0.0;
+            state.draft = saved;
+            state.ball_picker = BallPicker::default();
+            cfg_changed = true;
+        }
+    }
+
+    if refresh_cameras {
+        start_camera_scan(state, ctx);
+    }
+
+    // ------------------------------------------------------------------
+    // Left/main pane: bottom HUD + preview
+    // ------------------------------------------------------------------
+    let hud_h = 46.0;
+    egui::TopBottomPanel::bottom("putting_hud")
+        .exact_height(hud_h)
+        .show_inside(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                if running {
+                    if ui
+                        .add_sized(egui::vec2(130.0, 34.0), egui::Button::new("Stop Camera"))
+                        .clicked()
+                    {
+                        stop_clicked = true;
+                    }
+                } else if ui
+                    .add_sized(egui::vec2(130.0, 34.0), egui::Button::new("Start Camera"))
+                    .clicked()
+                {
+                    start_clicked = true;
+                }
+
+                ui.separator();
+                ui.label(state_badge(&snap.state, running));
+
+                if let Some((speed, hla)) = snap.last_putt {
+                    ui.separator();
+                    ui.monospace(format!("Last: {speed:.1} mph  {hla:+.1}°"));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_label = if state.settings_visible {
+                        "Hide Settings >>"
+                    } else {
+                        "<< Show Settings"
+                    };
+                    if ui
+                        .add_sized(egui::vec2(164.0, 34.0), egui::Button::new(toggle_label))
+                        .clicked()
+                    {
+                        state.settings_visible = !state.settings_visible;
+                    }
+                    if let Some(r) = snap.detected_ball.as_ref().map(|b| b.radius_px) {
+                        ui.monospace(format!("r = {r:.1} px"));
+                    }
+                    ui.monospace(format!("{:.0} fps", snap.fps));
+                });
+            });
+        });
+
+    // Preview area
+    let response = ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
+    let rect = response.rect;
+
+    let w = snap.width as usize;
+    let h = snap.height as usize;
+    let expected_len = w.saturating_mul(h).saturating_mul(4);
+
+    if w == 0 || h == 0 || snap.rgba.len() != expected_len {
+        ui.painter()
+            .rect_filled(rect, 0.0, egui::Color32::from_rgb(24, 24, 26));
+        let msg = if let Some(err) = &snap.error {
+            err.as_str()
+        } else if running {
+            "Starting camera..."
+        } else {
+            "Camera stopped -- press Start Camera"
+        };
+        let text = ui.painter().layout(
+            msg.to_string(),
+            egui::FontId::proportional(20.0),
+            egui::Color32::GRAY,
+            (rect.width() - 40.0).max(100.0),
+        );
+        let at = rect.center() - text.size() / 2.0;
+        ui.painter_at(rect).galley(at, text, egui::Color32::GRAY);
+    } else {
+        // Upload to GPU only when a new frame sequence or dimension arrives.
+        let needs_upload = state.texture.is_none()
+            || state.last_tex_size != [w, h]
+            || snap.frame_seq != state.last_frame_seq;
+        if needs_upload {
+            let color_image =
+                egui::ColorImage::from_rgba_unmultiplied([w, h], snap.rgba.as_slice());
+            match &mut state.texture {
+                Some(tex) if state.last_tex_size == [w, h] => {
+                    tex.set(color_image, tex_tuning());
+                }
+                slot => {
+                    *slot = Some(ctx.load_texture("putting_preview", color_image, tex_tuning()));
+                    state.last_tex_size = [w, h];
+                }
+            }
+            state.last_frame_seq = snap.frame_seq;
+        }
+
+        if let Some(tex) = state.texture.as_ref() {
+            // Contain-fit rect preserving aspect ratio.
+            let scale = (rect.width() / w as f32).min(rect.height() / h as f32);
+            let disp_w = w as f32 * scale;
+            let disp_h = h as f32 * scale;
+            let to_disp = egui::Pos2 {
+                x: rect.center().x - disp_w / 2.0,
+                y: rect.center().y - disp_h / 2.0,
+            };
+            let map_x = |x: f32| to_disp.x + x * scale;
+            let map_y = |y: f32| to_disp.y + y * scale;
+            // Ball and trail are measured in a smaller picture than the preview.
+            let tracked = disp_h / snap.tracking_size.1.max(1.0);
+            let map_tracked =
+                |x: f32, y: f32| egui::pos2(to_disp.x + x * tracked, to_disp.y + y * tracked);
+
+            ui.painter().image(
+                tex.id(),
+                egui::Rect::from_min_size(to_disp, egui::vec2(disp_w, disp_h)),
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+
+            // Overlays
+            let painter = ui.painter_at(rect);
+            let roi_y0 = map_y(cfg_frac(state.draft.roi_y_min) * h as f32);
+            let roi_y1 = map_y(cfg_frac(state.draft.roi_y_max) * h as f32);
+
+            // Track zone (cyan) & start zone (green)
+            let tz_x0 = map_x(cfg_frac(state.draft.track_zone_x_min) * w as f32);
+            let tz_x1 = map_x(cfg_frac(state.draft.track_zone_x_max) * w as f32);
+            painter.rect_stroke(
+                egui::Rect::from_two_pos(egui::pos2(tz_x0, roi_y0), egui::pos2(tz_x1, roi_y1)),
+                0.0,
+                egui::Stroke::new(1.5_f32, TRACK_ZONE),
+                egui::StrokeKind::Inside,
+            );
+            let sz_x0 = map_x(cfg_frac(state.draft.start_zone_x_min) * w as f32);
+            let sz_x1 = map_x(cfg_frac(state.draft.start_zone_x_max) * w as f32);
+            painter.rect_filled(
+                egui::Rect::from_two_pos(egui::pos2(sz_x0, roi_y0), egui::pos2(sz_x1, roi_y1)),
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(60, 220, 60, 28),
+            );
+            painter.rect_stroke(
+                egui::Rect::from_two_pos(egui::pos2(sz_x0, roi_y0), egui::pos2(sz_x1, roi_y1)),
+                0.0,
+                egui::Stroke::new(1.5_f32, START_ZONE),
+                egui::StrokeKind::Inside,
+            );
+
+            // Trail
+            if snap.trail.len() >= 2 {
+                let pts: Vec<egui::Pos2> = snap
+                    .trail
+                    .iter()
+                    .map(|(x, y)| map_tracked(*x, *y))
+                    .collect();
+                painter.add(egui::Shape::dashed_line(
+                    &pts,
+                    egui::Stroke::new(2.0_f32, egui::Color32::YELLOW),
+                    6.0_f32,
+                    4.0_f32,
+                ));
+            }
+
+            // Detected ball
+            if let Some(ball) = snap.detected_ball {
+                let c = map_tracked(ball.cx, ball.cy);
+                painter.circle_stroke(
+                    c,
+                    (ball.radius_px * tracked).max(4.0),
+                    egui::Stroke::new(2.0_f32, egui::Color32::GREEN),
+                );
+                let r = (ball.radius_px * tracked).max(6.0) + 3.0;
+                painter.line_segment(
+                    [egui::pos2(c.x - r, c.y), egui::pos2(c.x + r, c.y)],
+                    egui::Stroke::new(1.0_f32, egui::Color32::RED),
+                );
+                painter.line_segment(
+                    [egui::pos2(c.x, c.y - r), egui::pos2(c.x, c.y + r)],
+                    egui::Stroke::new(1.0_f32, egui::Color32::RED),
+                );
+            }
+
+            // Something like a ball: say why it does not count.
+            if let Some(blob) = &snap.ignored_ball {
+                let c = map_tracked(blob.cx, blob.cy);
+                let r = (blob.radius_px * tracked).max(6.0) + 3.0;
+                painter.circle_stroke(c, r, egui::Stroke::new(2.0_f32, IGNORED));
+                let text = painter.layout_no_wrap(
+                    format!("Ignored, {}", blob.reason),
+                    egui::FontId::proportional(15.0),
+                    IGNORED,
+                );
+                let x = (c.x - text.size().x / 2.0)
+                    .min(to_disp.x + disp_w - text.size().x - 8.0)
+                    .max(to_disp.x + 8.0);
+                let at = egui::pos2(x, c.y + r + 6.0);
+                let back = egui::Rect::from_min_size(at, text.size()).expand(4.0);
+                painter.rect_filled(back, 4.0, egui::Color32::from_black_alpha(190));
+                painter.galley(at, text, IGNORED);
+            }
+
+            // Error banner
+            if let Some(err) = &snap.error {
+                painter.text(
+                    egui::pos2(to_disp.x + 8.0, to_disp.y + 34.0),
+                    egui::Align2::LEFT_TOP,
+                    err,
+                    egui::FontId::proportional(16.0),
+                    egui::Color32::from_rgb(255, 90, 90),
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Act on buttons (after panels, to avoid borrow conflicts)
+    // ------------------------------------------------------------------
+    if start_clicked {
+        start_camera(app_ctx, tracker, state);
+    }
+    if stop_clicked {
+        tracker.stop_nonblocking();
+        state.camera_controls.close();
+    }
+    if cfg_changed && tracker.is_running() {
+        tracker.update_config(state.draft.clone());
+    }
+}
+
+/// Color of a blob that does not count as ball.
+const IGNORED: egui::Color32 = egui::Color32::from_rgb(255, 190, 70);
+
+fn tex_tuning() -> egui::TextureOptions {
+    egui::TextureOptions::LINEAR
+}
+
+fn state_badge(state: &TrackerState, running: bool) -> &'static str {
+    if !running {
+        "IDLE"
+    } else {
+        match state {
+            TrackerState::Idle => "IDLE",
+            TrackerState::WaitingForBall => "WAITING FOR BALL",
+            TrackerState::Armed => "ARMED",
+            TrackerState::Tracking => "TRACKING",
+            TrackerState::Cooldown => "COOLDOWN",
+        }
+    }
+}
+
+/// Config fractions are stored as f32 in 0..=1; clamp defensively for drawing.
+fn cfg_frac(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
+}

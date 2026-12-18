@@ -1,0 +1,440 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [mlm2pro-linux, master]
+    tags:
+      - 'v*'
+      # Preview builds: preview-<major>-<minor>-<patch>-<build>. Never with
+      # dots, or the old Windows app (1.x) offers them as updates.
+      - 'preview-*'
+  pull_request:
+    branches: [mlm2pro-linux, master]
+  workflow_dispatch:
+
+# A newer branch push replaces the older run, so two runs never pick the same
+# preview number. Tag runs are never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Tag to build and release as: the pushed tag, or the next preview of the
+  # version in Cargo.toml for a push to mlm2pro-linux.
+  resolve-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      create_tag: ${{ steps.resolve.outputs.create_tag }}
+    steps:
+      - name: Checkout repository with all tags
+        if: github.event_name == 'push' && github.ref == 'refs/heads/mlm2pro-linux'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve the release tag
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag=
+          should_release=false
+          is_prerelease=false
+          create_tag=false
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+            [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "${release_tag}" =~ ^preview-[0-9]+-[0-9]+-[0-9]+-[0-9]+$ ]] \
+              || { echo "::error::${release_tag} is neither v1.2.3 nor preview-1-2-3-4"; exit 1; }
+            should_release=true
+            if [[ "${release_tag}" == preview-* ]]; then is_prerelease=true; fi
+          elif [[ "${GITHUB_EVENT_NAME}" == push && "${GITHUB_REF}" == refs/heads/mlm2pro-linux ]]; then
+            tagged=$(git tag --points-at HEAD --list 'v*' 'preview-*')
+            if [[ -z "${tagged}" ]]; then
+              version=$(awk '/^\[/ { package = /^\[package\]/ } package && /^version[ \t]*=/ { split($0, part, "\""); print part[2]; exit }' Cargo.toml)
+              [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+                || { echo "::error::No M.m.p version in the [package] section of Cargo.toml"; exit 1; }
+              prefix="preview-${version//./-}-"
+              max=0
+              while read -r tag; do
+                number="${tag#"${prefix}"}"
+                if [[ "${number}" =~ ^[0-9]+$ ]] && (( 10#${number} > max )); then
+                  max=$((10#${number}))
+                fi
+              done < <(git tag --list "${prefix}*")
+              release_tag="${prefix}$((max + 1))"
+              should_release=true
+              is_prerelease=true
+              create_tag=true
+            fi
+          fi
+
+          {
+            echo "release_tag=${release_tag}"
+            echo "should_release=${should_release}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "create_tag=${create_tag}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    needs: resolve-tag
+    env:
+      RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+            artifact_name: mlm2pro-bt-app-linux-x86_64
+            archive_ext: tar.gz
+            cache_key: linux-x86_64
+          - os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            artifact_name: mlm2pro-bt-app-windows-x86_64
+            archive_ext: zip
+            cache_key: windows-x86_64
+          - os: macos-latest
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
+            cache_key: macos-universal
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libdbus-1-dev \
+            pkg-config \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libv4l-dev \
+            libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cache_key }}
+
+      - name: Run unit tests (Linux / Windows)
+        if: runner.os != 'macOS'
+        run: cargo test --target ${{ matrix.targets }}
+
+      - name: Run unit tests (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --target aarch64-apple-darwin
+
+      - name: Build release binary (Linux / Windows)
+        if: runner.os != 'macOS'
+        env:
+          MLM2PRO_RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: cargo build --release --target ${{ matrix.targets }}
+
+      - name: Build release binaries (macOS arm64 + x86_64)
+        if: runner.os == 'macOS'
+        env:
+          MLM2PRO_RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      # LGPL FFmpeg bundled next to the app binary (the app looks there first).
+      # BtbN builds Windows and Linux only, so the one for macOS is built here;
+      # see FFMPEG-LICENSE.txt.
+      - name: Cache the macOS FFmpeg
+        if: runner.os == 'macOS'
+        id: ffmpeg_macos
+        uses: actions/cache@v4
+        with:
+          path: dist/ffmpeg-macos
+          key: ffmpeg-macos-${{ hashFiles('.github/scripts/build-ffmpeg-macos.sh', '.github/scripts/ffmpeg-macos.env') }}
+
+      - name: Build FFmpeg (macOS, LGPL static)
+        if: runner.os == 'macOS' && steps.ffmpeg_macos.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v nasm || brew install nasm
+          for arch in arm64 x86_64; do
+            bash .github/scripts/build-ffmpeg-macos.sh "${arch}" "dist/ffmpeg-macos/${arch}"
+          done
+
+      # With the very arguments the app uses. Rosetta runs the Intel one.
+      - name: Test the macOS FFmpeg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "FFmpeg test failed at: $BASH_COMMAND (exit $?)" >&2' ERR
+          arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+          for arch in arm64 x86_64; do
+            ffmpeg="dist/ffmpeg-macos/${arch}/ffmpeg"
+            run() { arch "-${arch}" "${ffmpeg}" -hide_banner -loglevel error "$@"; }
+            rm -rf ffmpeg-test && mkdir ffmpeg-test
+            run -f lavfi -i testsrc=s=640x480:r=3 -frames:v 6 ffmpeg-test/%02d.png
+            run -y -framerate 3 -i ffmpeg-test/%02d.png -c:v libopenh264 -b:v 4M -pix_fmt yuv420p \
+              -vf "transpose=3,scale=trunc(iw/2)*2:trunc(ih/2)*2" -movflags +faststart ffmpeg-test/clip.mp4
+            # Without `-hwaccel auto`: the CI Macs are VMs where VideoToolbox
+            # cannot decode. That it is built in is checked below.
+            run -i ffmpeg-test/clip.mp4 -frames:v 1 \
+              -vf "scale=320:240:force_original_aspect_ratio=decrease:flags=bicubic+accurate_rnd+full_chroma_int,pad=320:240:(ow-iw)/2:(oh-ih)/2,format=rgb24" \
+              -f rawvideo -pix_fmt rgb24 ffmpeg-test/frame.rgb
+            test "$(stat -f %z ffmpeg-test/frame.rgb)" -eq $((320 * 240 * 3))
+            all=$(arch "-${arch}" "${ffmpeg}" -hide_banner -protocols; arch "-${arch}" "${ffmpeg}" -hide_banner -demuxers; arch "-${arch}" "${ffmpeg}" -hide_banner -decoders; arch "-${arch}" "${ffmpeg}" -hide_banner -encoders)
+            for part in rtp rtsp hevc h264 mjpeg h264_videotoolbox hevc_videotoolbox; do grep -qw "${part}" <<< "${all}"; done
+            if arch "-${arch}" "${ffmpeg}" -hide_banner -version | grep -E 'enable-(gpl|nonfree)'; then exit 1; fi
+          done
+          rm -rf ffmpeg-test
+
+      - name: Download bundled FFmpeg (Windows, LGPL static)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip" -OutFile ffmpeg-lgpl.zip
+          Expand-Archive -Path ffmpeg-lgpl.zip -DestinationPath ffmpeg-lgpl -Force
+          $ffmpeg = Get-ChildItem -Path ffmpeg-lgpl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $ffmpeg) { throw "ffmpeg.exe not found in the BtbN LGPL archive" }
+          New-Item -ItemType Directory -Force -Path dist/ffmpeg-bundle | Out-Null
+          Copy-Item $ffmpeg.FullName dist/ffmpeg-bundle/ffmpeg.exe
+          $license = Get-ChildItem -Path ffmpeg-lgpl -Recurse -Filter LICENSE.txt | Select-Object -First 1
+          if (-not $license) { throw "LICENSE.txt not found in the BtbN LGPL archive" }
+          Copy-Item $license.FullName dist/ffmpeg-bundle/FFMPEG-COPYING.txt
+          $encoders = & dist/ffmpeg-bundle/ffmpeg.exe -hide_banner -encoders | Out-String
+          if ($encoders -notmatch 'libopenh264') { throw "the bundled ffmpeg has no libopenh264" }
+
+      - name: Download bundled FFmpeg (Linux x86_64, LGPL)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o ffmpeg-lgpl.tar.xz \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-lgpl.tar.xz"
+          mkdir -p ffmpeg-lgpl
+          tar -xJf ffmpeg-lgpl.tar.xz -C ffmpeg-lgpl
+          ffmpeg_bin=$(find ffmpeg-lgpl -type f -name ffmpeg | head -n 1)
+          test -n "$ffmpeg_bin"
+          mkdir -p dist/ffmpeg-bundle
+          install -m 755 "$ffmpeg_bin" dist/ffmpeg-bundle/ffmpeg
+          license=$(find ffmpeg-lgpl -type f -name LICENSE.txt | head -n 1)
+          test -n "$license"
+          install -m 644 "$license" dist/ffmpeg-bundle/FFMPEG-COPYING.txt
+          encoders=$(dist/ffmpeg-bundle/ffmpeg -hide_banner -encoders)
+          grep -q libopenh264 <<< "$encoders"
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist/${{ matrix.artifact_name }}
+          cp target/${{ matrix.targets }}/release/mlm2pro-bt-app dist/${{ matrix.artifact_name }}/
+          cp README.md LICENSE.txt FFMPEG-LICENSE.txt THIRD_PARTY_NOTICES.md dist/${{ matrix.artifact_name }}/
+          cp assets/mlm2pro-bt-app.png assets/mlm2pro-bt-app.desktop dist/${{ matrix.artifact_name }}/
+          cp dist/ffmpeg-bundle/ffmpeg dist/ffmpeg-bundle/FFMPEG-COPYING.txt dist/${{ matrix.artifact_name }}/
+          tar -czvf ${{ matrix.artifact_name }}.tar.gz -C dist ${{ matrix.artifact_name }}
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/${{ matrix.artifact_name }}
+          Copy-Item target/${{ matrix.targets }}/release/mlm2pro-bt-app.exe dist/${{ matrix.artifact_name }}/MLM2PRO-BT-APP.exe
+          Copy-Item README.md, LICENSE.txt, FFMPEG-LICENSE.txt, THIRD_PARTY_NOTICES.md dist/${{ matrix.artifact_name }}/
+          Copy-Item dist/ffmpeg-bundle/ffmpeg.exe, dist/ffmpeg-bundle/FFMPEG-COPYING.txt dist/${{ matrix.artifact_name }}/
+
+      - name: Package macOS .app bundles
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # AppIcon.icns from the 256x256 source (no upscaled 512px variants).
+          iconset="dist/AppIcon.iconset"
+          mkdir -p "${iconset}"
+          for size in 16 32 128 256; do
+            sips -z "${size}" "${size}" assets/mlm2pro-bt-app.png --out "${iconset}/icon_${size}x${size}.png"
+          done
+          for size in 16 32 128; do
+            double=$((size * 2))
+            sips -z "${double}" "${double}" assets/mlm2pro-bt-app.png --out "${iconset}/icon_${size}x${size}@2x.png"
+          done
+          iconutil -c icns "${iconset}" -o dist/AppIcon.icns
+
+          # v2.0.1 -> 2.0.1, preview-2-0-1-3 -> 2.0.1, no tag -> Cargo.toml.
+          if [[ "${RELEASE_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            bundle_version="${BASH_REMATCH[1]}"
+          elif [[ "${RELEASE_TAG}" =~ ^preview-([0-9]+)-([0-9]+)-([0-9]+)-[0-9]+$ ]]; then
+            bundle_version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+          else
+            bundle_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          fi
+          test -n "${bundle_version}"
+
+          package_macos() {
+            local target="$1"
+            local artifact="$2"
+            local stage="dist/${artifact}"
+            local app_dir="${stage}/MLM2PRO-BT-APP.app"
+
+            rm -rf "${stage}"
+            mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources"
+            cp "target/${target}/release/mlm2pro-bt-app" "${app_dir}/Contents/MacOS/mlm2pro-bt-app"
+            # The built-in USB bridge; the app looks for it next to its own program.
+            cp "target/${target}/release/mlm2pro-usb-bridge" "${app_dir}/Contents/MacOS/mlm2pro-usb-bridge"
+            local ffmpeg_dir="dist/ffmpeg-macos/${target/aarch64/arm64}"
+            ffmpeg_dir="${ffmpeg_dir%-apple-darwin}"
+            cp "${ffmpeg_dir}/ffmpeg" "${app_dir}/Contents/MacOS/ffmpeg"
+            cp FFMPEG-LICENSE.txt THIRD_PARTY_NOTICES.md "${ffmpeg_dir}/FFMPEG-COPYING.txt" "${app_dir}/Contents/Resources/"
+            cp "dist/AppIcon.icns" "${app_dir}/Contents/Resources/AppIcon.icns"
+            cat > "${app_dir}/Contents/Info.plist" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>mlm2pro-bt-app</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.mlm2pro.btapp</string>
+            <key>CFBundleName</key>
+            <string>MLM2PRO-BT-APP</string>
+            <key>CFBundleDisplayName</key>
+            <string>MLM2PRO Bluetooth Connector</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${bundle_version}</string>
+            <key>CFBundleVersion</key>
+            <string>${bundle_version}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSBluetoothAlwaysUsageDescription</key>
+            <string>MLM2PRO-BT-APP requires Bluetooth access to connect to your Rapsodo MLM2PRO launch monitor.</string>
+            <key>NSCameraUsageDescription</key>
+            <string>MLM2PRO-BT-APP requires camera access for optional webcam putting tracking.</string>
+            <key>NSLocalNetworkUsageDescription</key>
+            <string>MLM2PRO-BT-APP searches your local network for simulators you choose to connect to.</string>
+          </dict>
+          </plist>
+          EOF
+            chmod +x "${app_dir}/Contents/MacOS/mlm2pro-bt-app" "${app_dir}/Contents/MacOS/mlm2pro-usb-bridge"
+            xattr -cr "${app_dir}"
+            # Nested programs have to be signed before the bundle.
+            codesign --force --sign - "${app_dir}/Contents/MacOS/ffmpeg"
+            codesign --force --sign - "${app_dir}/Contents/MacOS/mlm2pro-usb-bridge"
+            codesign --force --sign - "${app_dir}"
+            test -f "${app_dir}/Contents/_CodeSignature/CodeResources"
+            test -f "${app_dir}/Contents/Resources/AppIcon.icns"
+            codesign --verify --deep --strict --verbose=2 "${app_dir}"
+            cp README.md LICENSE.txt "${stage}/"
+            COPYFILE_DISABLE=1 tar -czvf "${artifact}.tar.gz" -C "${stage}" MLM2PRO-BT-APP.app README.md LICENSE.txt
+            local verify_dir="dist/verify-${artifact}"
+            rm -rf "${verify_dir}"
+            mkdir -p "${verify_dir}"
+            tar -xzf "${artifact}.tar.gz" -C "${verify_dir}"
+            test -f "${verify_dir}/MLM2PRO-BT-APP.app/Contents/_CodeSignature/CodeResources"
+            test -x "${verify_dir}/MLM2PRO-BT-APP.app/Contents/MacOS/mlm2pro-usb-bridge"
+            test -x "${verify_dir}/MLM2PRO-BT-APP.app/Contents/MacOS/ffmpeg"
+            codesign --display --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
+            codesign --verify --deep --strict --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
+            rm -rf "${verify_dir}"
+          }
+
+          package_macos "aarch64-apple-darwin" "mlm2pro-bt-app-macos-arm64"
+          package_macos "x86_64-apple-darwin" "mlm2pro-bt-app-macos-x86_64"
+
+      - name: Upload artifact (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/${{ matrix.artifact_name }}
+
+      - name: Upload artifact (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+
+      - name: Upload macOS arm64 artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mlm2pro-bt-app-macos-arm64
+          path: mlm2pro-bt-app-macos-arm64.tar.gz
+
+      - name: Upload macOS x86_64 artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mlm2pro-bt-app-macos-x86_64
+          path: mlm2pro-bt-app-macos-x86_64.tar.gz
+
+  release:
+    needs: [resolve-tag, build]
+    if: needs.resolve-tag.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+    steps:
+      # First: a checkout empties the workspace.
+      - name: Checkout repository
+        if: needs.resolve-tag.outputs.create_tag == 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts-raw
+
+      - name: Prepare release assets
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          mv artifacts-raw/*/*.tar.gz artifacts/
+          (cd artifacts-raw/mlm2pro-bt-app-windows-x86_64 && zip -r ../../artifacts/mlm2pro-bt-app-windows-x86_64.zip .)
+          # The app refuses to install an update that is not listed here.
+          (cd artifacts && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+
+      # Pushed with GITHUB_TOKEN, so it does not start the workflow again.
+      - name: Create the preview tag
+        if: needs.resolve-tag.outputs.create_tag == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "${RELEASE_TAG}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${RELEASE_TAG}"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.release_tag }}
+          prerelease: ${{ needs.resolve-tag.outputs.is_prerelease == 'true' }}
+          files: artifacts/*
