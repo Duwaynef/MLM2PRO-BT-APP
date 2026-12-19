@@ -22,7 +22,7 @@ impl ReplayBrowser {
     }
 
     pub fn pause(&mut self) {
-        self.player.pause();
+        self.player.pause_hidden();
     }
 
     pub fn stop(&mut self) {

@@ -10,14 +10,17 @@
 //! The spin axis is a full line through the ball's centre: the end the ball
 //! curves to sits lower, and the curve's side carries its letter.
 //!
-//! The estimated ball flight — a dashed line labelled "Estimated" from the
-//! ball along the launch direction, bending to the side the spin axis points
-//! at — is hidden in preview 9: [`FLIGHT_LINE_ENABLED`] is off, so neither
-//! drawing carries it and no UI offers it, even with
-//! `Video.LastShotFlightLine: true` in a saved Settings.json. The drawing
-//! code stays parked below for preview 11, which must research and check the
-//! math against real reference trajectories before it is shown again. With
-//! the feature hidden every drawing is exactly what it was before.
+//! The estimated ball flight — a dashed line from the ball along the launch
+//! direction, bending to the side the spin axis points at — is opt-in:
+//! [`FLIGHT_LINE_ENABLED`] plus the saved `Video.LastShotFlightLine` (the
+//! Customize checkbox and the phone row), default off. It is an estimate,
+//! and the setting's text says so; the drawings never carry the word — a
+//! dashed, muted line next to the measured arrows is the only mark. The
+//! side view draws it at true proportions, one scale for both axes, cut at
+//! the frame edge; the top view starts it exactly along the drawn
+//! direction arrow and enlarges its sideways offset by the same factor as
+//! the arrow ([`ANGLE_ENLARGE`]), the card keeping its "angles enlarged"
+//! note. With the setting off the drawings are exactly what they were.
 use crate::measurement::ShotRecord;
 use crate::ui::last_shot_window::cards::{format_value, value_parts};
 use crate::ui::theme;
@@ -31,33 +34,21 @@ use eframe::egui;
 const ANGLE_ENLARGE: f64 = 3.0;
 const DRAWN_ANGLE_MAX: f64 = 75.0;
 
-/// The one compile-time switch of the estimated flight line feature: off in
-/// preview 9, because the math looked wrong — the fitted curve did not read
-/// next to the measured launch-angle arrows — and it was never checked
-/// against real reference trajectories. Nothing is drawn and nothing offers
-/// it while this is off, whatever `Video.LastShotFlightLine` says. Preview
-/// 10 flips it only after the math is researched and checked; the parked
-/// code is [`estimated_top`], [`top_curve_points`], [`flight_label`],
-/// [`small_picture`] and [`dashed_polyline`], the `flight` plumbing through
-/// [`render_area`] → [`render_drawings`] → [`draw_card`] → [`top_picture`],
-/// and the math in `crate::ball_flight`.
-const FLIGHT_LINE_ENABLED: bool = false;
+/// The one compile-time switch of the estimated flight line feature. It is
+/// on: the math is checked against all 23 TrackMan 2023 tour rows in
+/// `crate::ball_flight`'s tests, within the tolerances the tests pin. The
+/// saved setting still decides per user — [`flight_line_shown`].
+const FLIGHT_LINE_ENABLED: bool = true;
 
 /// Whether the Last Shot window draws the estimated flight line: the switch
-/// above and the saved setting, both. With the switch off this is always
-/// false — a saved `true` draws nothing.
+/// above and the saved setting, both.
 fn flight_line_shown(saved_setting: bool) -> bool {
     FLIGHT_LINE_ENABLED && saved_setting
 }
 
-/// The estimated flight line: the side spin (rpm) that bends the top view's
-/// line to its full lateral fraction, and that fraction of the forward room
-/// when the unit measured no side carry. A shot's side spin is
-/// sin(axis) * spin; the bend grows with it.
-const SIDE_SPIN_FULL: f64 = 6000.0;
-const TOP_BEND_FRACTION_MAX: f64 = 0.45;
-/// The points of the top view's estimated line.
-const FLIGHT_STEPS: usize = 24;
+/// The points of the top view's estimated line, resampled from the model's
+/// path so the dashes stay even on every shot.
+const FLIGHT_STEPS: usize = 32;
 
 /// The smallest card height a drawing stays useful at: below it the arrows
 /// collapse and the value sits on the lines.
@@ -357,8 +348,7 @@ pub fn last_drawing_rects() -> Vec<CardRects> {
 
 /// The drawings area of the window: the cards fill it by the plan.
 /// `flight_setting` is the saved `Video.LastShotFlightLine` value; whether a
-/// line is actually drawn is [`FLIGHT_LINE_ENABLED`]'s call — off in preview
-/// 9, so the drawings are exactly what they were, whatever the setting says.
+/// line is actually drawn is [`FLIGHT_LINE_ENABLED`]'s call as well.
 pub fn render_area(ui: &mut egui::Ui, s: &ShotRecord, rect: egui::Rect, flight_setting: bool) {
     #[cfg(test)]
     DRAW_RECTS.with(|r| r.borrow_mut().clear());
@@ -629,7 +619,7 @@ fn draw_card(ui: &mut egui::Ui, rect: egui::Rect, kind: DrawKind, s: &ShotRecord
         ui.painter().galley(n.min, note, palette.muted);
     }
     match kind {
-        DrawKind::Side => side_picture(ui, bands.picture, s),
+        DrawKind::Side => side_picture(ui, bands.picture, s, flight),
         DrawKind::Top => top_picture(
             ui,
             &bands,
@@ -645,11 +635,18 @@ fn draw_card(ui: &mut egui::Ui, rect: egui::Rect, kind: DrawKind, s: &ShotRecord
 }
 
 /// The launch angle from the side, in its picture band: the ground line, the
-/// ball, the dashed reference and the ray at the true angle. The estimated
-/// flight line is never drawn here — the side view stays exactly what it
-/// was, whatever the setting says.
-fn side_picture(ui: &egui::Ui, picture: egui::Rect, s: &ShotRecord) {
+/// ball, the dashed reference and the ray at the true angle — and, with the
+/// estimated line on, the flight itself at true proportions, one scale for
+/// both axes, starting at the ball along the arrow and cut at the frame
+/// edge. The arrow and the line share the true launch angle, so the line
+/// leaves the ball exactly along the arrow.
+fn side_picture(ui: &egui::Ui, picture: egui::Rect, s: &ShotRecord, flight: bool) {
     let palette = theme::Palette::of(ui.ctx());
+    if flight {
+        if let Some(pts) = side_flight_points(s, picture) {
+            dashed_polyline(ui.painter(), &pts, palette.muted);
+        }
+    }
     let g = side_geometry(picture, s.vla);
     ui.painter()
         .line(vec![g.ground.0, g.ground.1], egui::Stroke::new(2.0_f32, palette.muted));
@@ -664,10 +661,11 @@ fn side_picture(ui: &egui::Ui, picture: egui::Rect, s: &ShotRecord) {
 /// direction — enlarged like the measured arrows ([`ANGLE_ENLARGE`]), so it
 /// leaves the ball in line with the Direction arrow — and bending to the
 /// side the spin axis points at (right positive, the app's proven
-/// convention; the drivers' own signs are already in it). The bend grows
-/// with the side spin, sin(axis) * spin; a measured side carry fits the
-/// lateral reach — its magnitude only, its sign is undocumented. The line
-/// stops at the picture's edge: it never leaves the drawing.
+/// convention; the drivers' own signs are already in it). The bend is the
+/// trajectory model's own lateral movement, at the line's yards-to-px scale
+/// and enlarged by the same factor as the arrow, so the whole line reads
+/// against the enlarged drawing; the card keeps its "angles enlarged" note.
+/// The line stops at the picture's edge: it never leaves the drawing.
 fn estimated_top(
     painter: &egui::Painter,
     picture: egui::Rect,
@@ -680,18 +678,6 @@ fn estimated_top(
         return;
     };
     dashed_polyline(painter, &pts, palette.muted);
-    // The label beside the middle of the curve, clear of it; a picture too
-    // small for that takes the band under the ball instead.
-    let small = small_picture(picture);
-    let anchor = if small {
-        egui::pos2(ball.x, ball.y + 18.0)
-    } else {
-        let mid = (pts.len() / 2).min(pts.len() - 2);
-        let along = (pts[mid + 1] - pts[mid]).normalized();
-        let side = egui::vec2(-along.y, along.x);
-        pts[mid] + side * 14.0
-    };
-    flight_label(painter, picture, anchor, palette, small);
 }
 
 /// The top view's estimated line as screen points, or `None` when the shot
@@ -706,82 +692,121 @@ fn top_curve_points(
     if s.spin_rate <= 0.0 || !s.spin_rate.is_finite() {
         return None;
     }
-    let path = crate::ball_flight::flight_path(s.ball_speed, s.vla, s.spin_rate)?;
-    let fitted = crate::ball_flight::fit_flight_path(&path, s.carry, None);
-    let carry_yards = fitted.last()?.0;
-    if !carry_yards.is_finite() || carry_yards <= 0.0 {
-        return None;
-    }
-    // The lateral reach at the end of the line, in px: the measured side
-    // carry at the line's own yards-to-px scale — its magnitude only, its
-    // sign is undocumented — or, with none measured, the bend the side spin
-    // earns, capped to a fraction of the room.
-    let lat_end = match s.side_carry {
-        Some(sc) if sc != 0.0 => sc.abs() * vroom as f64 / carry_yards,
-        _ => {
-            let side_spin = (s.spin_axis.to_radians().sin() * s.spin_rate).abs();
-            (side_spin / SIDE_SPIN_FULL).min(1.0) * vroom as f64 * TOP_BEND_FRACTION_MAX
-        }
-    } as f32;
+    let flight = crate::ball_flight::flight(s.ball_speed, s.vla, s.spin_rate, s.spin_axis)?;
+    let (sampled, carry) = resample(&flight.path, s.carry)?;
     // The start: the launch direction, enlarged exactly like the arrows, so
     // the line leaves the ball in line with the Direction arrow.
     let start = enlarged_angle(s.hla);
     let (sin0, cos0) = start.to_radians().sin_cos();
     let dir = egui::vec2(sin0 as f32, -cos0 as f32);
     let perp = egui::vec2(cos0 as f32, sin0 as f32);
-    let sign = if s.spin_axis < 0.0 { -1.0 } else { 1.0 };
+    // One yards-to-px scale for the forward room; the sideways offset is the
+    // model's lateral at the same scale, enlarged by the arrow's factor. The
+    // model's lateral already carries the direction: right positive, the
+    // app's axis convention.
+    let fwd = vroom as f64 / carry;
+    let lat = fwd * ANGLE_ENLARGE;
+    let pts: Vec<egui::Pos2> = sampled
+        .iter()
+        .map(|&(x, _, z)| {
+            egui::pos2(
+                ball.x + (dir.x as f64 * x * fwd + perp.x as f64 * z * lat) as f32,
+                ball.y + (dir.y as f64 * x * fwd + perp.y as f64 * z * lat) as f32,
+            )
+        })
+        .collect();
     let inner = picture.shrink(4.0);
-    let mut pts = Vec::new();
-    for i in 0..=FLIGHT_STEPS {
-        let u = i as f32 / FLIGHT_STEPS as f32;
-        let p = egui::Pos2::new(
-            ball.x + dir.x * vroom * u + perp.x * sign * lat_end * u * u,
-            ball.y + dir.y * vroom * u + perp.y * sign * lat_end * u * u,
-        );
-        if !inner.contains(p) {
-            break;
-        }
-        pts.push(p);
-    }
-    (pts.len() >= 2).then_some(pts)
+    clip_to_rect(&pts, inner).filter(|p| p.len() >= 2)
 }
 
-/// A picture too small for the label's usual place: the label would sit on
-/// the arrows and the curve, so it goes where the drawing leaves the most
-/// room instead.
-fn small_picture(picture: egui::Rect) -> bool {
-    picture.height() < 90.0 || picture.width() < 130.0
+/// The side view's estimated line as screen points: the model's path on one
+/// uniform scale — the measured carry when the unit measured one, else the
+/// model's — over the room the launch arrow uses, never squeezed per-axis
+/// to the frame. A flight longer than the card is cut at the frame edge.
+fn side_flight_points(s: &ShotRecord, picture: egui::Rect) -> Option<Vec<egui::Pos2>> {
+    let flight = crate::ball_flight::flight(s.ball_speed, s.vla, s.spin_rate, s.spin_axis)?;
+    let (pts, carry) = resample(&flight.path, s.carry)?;
+    let ground_y = picture.max.y - 16.0;
+    let ball = egui::pos2(picture.min.x + 56.0, ground_y - 6.0);
+    let room = (picture.width() - 70.0).max(10.0);
+    let scale = room as f64 / carry;
+    let screen: Vec<egui::Pos2> = pts
+        .iter()
+        .map(|&(x, y, _)| {
+            egui::Pos2::new(
+                ball.x + (x * scale) as f32,
+                ball.y - (y * scale) as f32,
+            )
+        })
+        .collect();
+    let inner = picture.shrink(2.0);
+    clip_to_rect(&screen, inner)
 }
 
-/// The "Estimated" label of a flight line: muted small text near `anchor`,
-/// its rect kept inside the picture. `centred` centres it on the anchor;
-/// otherwise it hangs below the anchor, where the curve leaves the middle
-/// empty.
-fn flight_label(
-    painter: &egui::Painter,
-    picture: egui::Rect,
-    anchor: egui::Pos2,
-    palette: &theme::Palette,
-    centred: bool,
-) {
-    if !anchor.x.is_finite() || !anchor.y.is_finite() {
-        return;
+/// One point of the model's path: forward, up, sideways, in yards.
+type FlightPt = (f64, f64, f64);
+
+/// The model's path resampled to about [`FLIGHT_STEPS`] points, dashes even
+/// on every shot, with the carry the line is scaled to — the measured one
+/// when the unit measured a positive carry, else the model's — or `None`
+/// when the flight cannot be scaled.
+fn resample(path: &[FlightPt], measured: Option<f64>) -> Option<(Vec<FlightPt>, f64)> {
+    let end_x = path.last().map(|p| p.0)?;
+    if !end_x.is_finite() || end_x <= 0.0 {
+        return None;
     }
-    let galley = painter.layout_no_wrap(
-        "Estimated".to_string(),
-        egui::FontId::proportional(11.0),
-        palette.muted,
-    );
-    let size = galley.size();
-    let offset = if centred {
-        egui::vec2(-size.x / 2.0, -size.y / 2.0)
-    } else {
-        egui::vec2(-size.x / 2.0, 6.0)
+    let carry = match measured {
+        Some(c) if c.is_finite() && c > 0.0 => c,
+        _ => end_x,
     };
-    let mut pos = anchor + offset;
-    pos.x = pos.x.clamp(picture.min.x + 2.0, picture.max.x - size.x - 2.0);
-    pos.y = pos.y.clamp(picture.min.y + 2.0, picture.max.y - size.y - 2.0);
-    painter.galley(pos, galley, palette.muted);
+    let step = (path.len() / FLIGHT_STEPS).max(1);
+    let mut out: Vec<(f64, f64, f64)> = path.iter().step_by(step).copied().collect();
+    if out.last() != path.last() {
+        out.push(*path.last().unwrap());
+    }
+    Some((out, carry))
+}
+
+/// The polyline up to where it leaves `rect`: the point where the crossing
+/// segment meets the edge is kept and the rest dropped — a line cut at the
+/// frame edge, never shrunk to fit it.
+fn clip_to_rect(pts: &[egui::Pos2], rect: egui::Rect) -> Option<Vec<egui::Pos2>> {
+    let mut out: Vec<egui::Pos2> = Vec::new();
+    for &p in pts {
+        if rect.contains(p) {
+            out.push(p);
+            continue;
+        }
+        // The first point outside: keep the edge where the segment from the
+        // last inside point crosses it, then stop.
+        if let Some(&q) = out.last() {
+            out.push(exit_point(q, p, rect)?);
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Where the segment from `from` (inside) to `to` (outside) leaves `rect`.
+fn exit_point(from: egui::Pos2, to: egui::Pos2, rect: egui::Rect) -> Option<egui::Pos2> {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let mut t = 1.0_f32;
+    if dx > 0.0 {
+        t = t.min((rect.max.x - from.x) / dx);
+    }
+    if dx < 0.0 {
+        t = t.min((rect.min.x - from.x) / dx);
+    }
+    if dy > 0.0 {
+        t = t.min((rect.max.y - from.y) / dy);
+    }
+    if dy < 0.0 {
+        t = t.min((rect.min.y - from.y) / dy);
+    }
+    if !t.is_finite() || t < 0.0 {
+        return None;
+    }
+    Some(egui::Pos2::new(from.x + dx * t, from.y + dy * t))
 }
 
 /// A smooth line in dashes: the polyline walked by arc length, so a curve
@@ -1258,13 +1283,12 @@ mod tests {
         (picture, egui::pos2(100.0, 134.0))
     }
 
-    /// The top view's estimated line: it starts at the ball along the
-    /// (enlarged) launch direction, curves to the side the spin axis points
-    /// at — right positive, the app's convention — and never leaves the
-    /// picture. A measured side carry bends it further than the computed
-    /// bend alone.
+    /// The top view's estimated line: it starts at the ball exactly along
+    /// the drawn (enlarged) direction arrow, curves to the side the spin
+    /// axis points at — right positive, the app's convention — and never
+    /// leaves the picture.
     #[test]
-    fn the_top_line_curves_to_the_side_the_axis_points_at() {
+    fn the_top_line_starts_along_the_arrow_and_curves_to_the_axis_side() {
         let (picture, ball) = test_picture();
         let right = top_curve_points(&flying_shot(25.0), ball, picture, 120.0).unwrap();
         let left = top_curve_points(&flying_shot(-25.0), ball, picture, 120.0).unwrap();
@@ -1280,32 +1304,75 @@ mod tests {
         assert!(lx < ball.x, "a negative axis curves left: {lx}");
         assert!((rx - ball.x - (ball.x - lx)).abs() < 0.5, "mirrored");
         assert!((ry - ly).abs() < 0.5, "the same reach");
+        // The start runs exactly along the drawn arrow: a 10° direction is
+        // drawn at 30°, and the line leaves at the drawn angle.
+        let mut off = flying_shot(0.0);
+        off.hla = 10.0;
+        let pts = top_curve_points(&off, ball, picture, 120.0).unwrap();
+        let a = (pts[1] - pts[0]).normalized();
+        let drawn = 30.0_f64.to_radians();
+        let want = egui::vec2(drawn.sin() as f32, -(drawn.cos() as f32));
+        assert!(
+            (a - want).length() < 0.02,
+            "the line leaves along the arrow: {a:?} vs {want:?}"
+        );
         // Inside the picture, every point.
         let inner = picture.shrink(4.0);
-        for p in right.iter().chain(left.iter()) {
-            assert!(inner.contains(*p), "{p:?} leaves the picture");
+        for p in right.iter().chain(left.iter()).chain(pts.iter()) {
+            assert!(inner.expand(0.5).contains(*p), "{p:?} leaves the picture");
         }
-        // A measured side carry fits the lateral reach: with one, the bend
-        // is the measured one (here: bigger than the computed bend of the
-        // same shot).
-        let mut measured = flying_shot(25.0);
-        measured.side_carry = Some(60.0);
-        let fitted = top_curve_points(&measured, ball, picture, 120.0).unwrap();
-        let plain = top_curve_points(&flying_shot(25.0), ball, picture, 120.0).unwrap();
-        let reach = |pts: &Vec<egui::Pos2>| pts.last().unwrap().x - ball.x;
+    }
+
+    /// The side view's estimated line: one scale for both axes — true
+    /// proportions, never squeezed per-axis to the frame — leaving the ball
+    /// along the true launch angle, and cut at the frame edge when the
+    /// flight is longer than the card.
+    #[test]
+    fn the_side_line_is_true_scale_and_cut_at_the_frame() {
+        let picture = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(220.0, 140.0));
+        let shot = flying_shot(0.0);
+        let pts = side_flight_points(&shot, picture).unwrap();
+        // It starts at the ball the side drawing uses.
+        let ground_y = picture.max.y - 16.0;
+        let ball = egui::pos2(picture.min.x + 56.0, ground_y - 6.0);
+        assert_eq!(pts.first(), Some(&ball));
+        // One scale for both axes: a point's screen offsets are its model
+        // offsets times the same number (the room over the carry).
+        let flight =
+            crate::ball_flight::flight(shot.ball_speed, shot.vla, shot.spin_rate, shot.spin_axis)
+                .unwrap();
+        let (sampled, carry) = resample(&flight.path, None).unwrap();
+        let scale = (picture.width() - 70.0) as f64 / carry;
+        let mid = sampled.len() / 3;
+        let (x, y, _) = sampled[mid];
+        let expect = egui::pos2(ball.x + (x * scale) as f32, ball.y - (y * scale) as f32);
         assert!(
-            reach(&fitted) > reach(&plain),
-            "the measured side carry bends further: {} vs {}",
-            reach(&fitted),
-            reach(&plain)
+            (expect - pts[mid]).length() < 0.5,
+            "not one scale: {:?} vs {expect:?}",
+            pts[mid]
         );
-        // The sign of the side carry is undocumented: a negative one is
-        // read as its magnitude, the direction stays the axis'.
-        measured.side_carry = Some(-60.0);
-        assert_eq!(
-            top_curve_points(&measured, ball, picture, 120.0).unwrap(),
-            fitted,
-            "the side carry's sign never flips the curve"
+        // The first segment leaves along the true launch angle, the same
+        // angle as the arrow.
+        let a = (pts[1] - pts[0]).normalized();
+        let (sin, cos) = shot.vla.to_radians().sin_cos();
+        let want = egui::vec2(cos as f32, -(sin as f32));
+        assert!(
+            (a - want).length() < 0.02,
+            "the line leaves along the arrow: {a:?} vs {want:?}"
+        );
+        // A measured carry shorter than the model's makes the line run past
+        // the card: it is cut at the edge, not squeezed into it.
+        let mut short = flying_shot(0.0);
+        short.carry = Some(60.0);
+        let cut = side_flight_points(&short, picture).unwrap();
+        let inner = picture.shrink(2.0);
+        for p in &cut {
+            assert!(inner.expand(0.5).contains(*p), "{p:?} leaves");
+        }
+        assert!(
+            cut.last().unwrap().x > picture.max.x - 10.0,
+            "cut at the right edge: {:?}",
+            cut.last()
         );
     }
 
@@ -1331,17 +1398,11 @@ mod tests {
         assert!(top_curve_points(&shot, ball, picture, 120.0).is_some());
     }
 
-    /// Preview 9 hides the whole feature: even a saved Settings.json with
-    /// `Video.LastShotFlightLine: true` draws nothing — the switch, not the
-    /// setting, decides. `FLIGHT_LINE_ENABLED` is off; preview 11 flips it
-    /// only after the math is researched and checked against real reference
-    /// trajectories. Until then the gate answers false either way.
+    /// The switch is on, so the saved setting decides: a saved `true` draws
+    /// the estimated line, a saved `false` (the default) draws nothing.
     #[test]
-    fn the_hidden_flight_line_draws_nothing_even_when_the_saved_setting_is_true() {
-        assert!(
-            !flight_line_shown(true),
-            "a saved true draws nothing while the switch is off"
-        );
+    fn the_saved_setting_decides_when_the_switch_is_on() {
+        assert!(flight_line_shown(true), "a saved true draws the line");
         assert!(!flight_line_shown(false));
     }
 }

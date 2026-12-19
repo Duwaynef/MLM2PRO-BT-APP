@@ -248,6 +248,25 @@ pub fn panel(
                 }
             });
             ui.add_space(6.0);
+            // The estimated flight line's switch, beside it: the same
+            // setting is the phone page's row.
+            let mut flight_line = ctx.get_settings().video.last_shot_flight_line;
+            crate::ui::metric_picker::row(ui, |ui| {
+                if ui
+                    .checkbox(&mut flight_line, "Estimated Flight Line")
+                    .on_hover_text(
+                        "Draw the estimated ball flight line in the Last Shot window's \
+                         drawings: a dashed line from the ball along the launch direction, \
+                         bending to the side the spin axis points at. An estimate, never a \
+                         measured value; with it off the drawings show only what was \
+                         measured.",
+                    )
+                    .changed()
+                {
+                    ctx.update_settings(|s| s.video.last_shot_flight_line = flight_line);
+                }
+            });
+            ui.add_space(6.0);
             ui.weak("Arrangement");
             ui.add_space(2.0);
             let mut picked = None;

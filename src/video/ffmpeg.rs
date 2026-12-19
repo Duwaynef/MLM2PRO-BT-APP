@@ -378,16 +378,15 @@ pub(crate) fn stub_ffmpeg_script(
 
 /// The `ffmpeg` argument vector for a local file at a seek offset.
 ///
-/// No `-re`: replay pacing lives in the pump reader loop so
-/// [`super::FramePump::set_speed`] can play at 0.1x…1.0x exactly — `-re` would
-/// pin the child to the container's native rate and make slow motion impossible
-/// without dropping frames.
+/// No `-re`: the clip is read as fast as it decodes into the shared reading
+/// ([`super::ClipFrames`]); playback pacing belongs to each window's clock,
+/// so `-re` would only slow the first frame down.
 ///
 /// `hwaccel` asks for the platform's hardware decoder by name (see
 /// [`hwaccel_name`]) — never the probing `auto`, whose start-up costs seconds
 /// — which 4K needs on slower computers; a machine whose GPU starts and then
-/// fails decodes again without it (the pump retries once, see
-/// [`super::FramePump::start_file`]).
+/// fails decodes again without it (the clip reading retries once, see
+/// [`super::ClipFrames`]).
 ///
 /// The flags keep the color resolution of the clip, which the default converter
 /// throws away. Clips of another shape than `width`x`height` (4:3 webcams) get black bars
@@ -513,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn file_args_seek_without_re_so_the_pump_paces() {
+    fn file_args_seek_without_re() {
         let args = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, true);
         assert_eq!(args[0], "-hide_banner");
         // The platform's decoder by name, never the probing `auto`, until a
@@ -546,7 +545,8 @@ mod tests {
             ),
             "{args:?}"
         );
-        // No `-re`: pump-paced replay is what makes 0.1x…1.0x possible.
+        // No `-re`: the reading decodes as fast as it can; pacing is the
+        // windows' own.
         assert!(!args.contains(&"-re".to_string()));
         assert!(args
             .windows(2)

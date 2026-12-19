@@ -3763,8 +3763,8 @@ mod tests {
         "Video.LastShotWindow",
         // Edited in the Last Shot window itself, like its place.
         "Video.LastShotLayout",
-        // Hidden with the flight line feature (preview 9): the key stays in
-        // the file, nothing edits it until the feature returns.
+        // Edited in the Last Shot window's Customize panel and on the phone
+        // page, like the window's arrangement above.
         "Video.LastShotFlightLine",
         // The hardware detection's stored result: written by the app itself,
         // with the context it was measured in; the page only offers the

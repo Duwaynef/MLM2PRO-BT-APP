@@ -1068,14 +1068,15 @@ pub struct VideoSettings {
     /// The checkbox sits at the top of the window's Customize panel; the
     /// area itself is picked among the four places there too.
     pub optimizer_enabled: bool,
-    /// The estimated ball flight line in the Last Shot window's top
-    /// (Direction) drawing: a dashed line labelled "Estimated" from the ball
-    /// along the launch direction, bending to the side the spin axis points
-    /// at. The feature is hidden in preview 9 — `drawings::FLIGHT_LINE_ENABLED`
-    /// is off, so this key draws nothing and no UI offers it; the key stays
-    /// so a saved Settings.json keeps its value until the feature returns in
-    /// preview 11. An estimate, never a measured value: no tile, no
-    /// MetricId, and nothing it changes is sent anywhere.
+    /// The estimated ball flight line in the Last Shot window's drawings: a
+    /// dashed line from the ball along the launch direction, bending to the
+    /// side the spin axis points at, checked against the TrackMan 2023 tour
+    /// averages in `crate::ball_flight`'s tests. Off by default. The line is
+    /// an estimate and the setting's text is where it says so — the drawings
+    /// never carry the word. The checkbox sits in the Last Shot window's
+    /// Customize panel and the phone page's Video section. An estimate, never
+    /// a measured value: no tile, no MetricId, and nothing it changes is sent
+    /// anywhere.
     pub last_shot_flight_line: bool,
     /// The videos the Shot Replay window shows: the user's last choice there.
     pub replay_view: ReplayAngle,

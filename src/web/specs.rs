@@ -2050,6 +2050,21 @@ fn build() -> Vec<Spec> {
              below decide which area shows it.",
         ),
         spec(
+            "lastShotFlightLine",
+            "/Video/LastShotFlightLine",
+            "Estimated Flight Line",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "The estimated ball flight line in the Last Shot window's drawings: a \
+             dashed line from the ball along the launch direction, bending to the side \
+             the spin axis points at. An estimate, never a measured value; the word is \
+             said here, never on the drawing. The window's Customize carries the same \
+             checkbox.",
+        ),
+        spec(
             "lastShotVideo",
             "/Video/LastShotVideo",
             "Video:",
@@ -2441,11 +2456,6 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // The Last Shot window's divider ratios: stored from dragging them.
     ("/Video/LastShotLayout/Splits/0", R_DRIVER),
     ("/Video/LastShotLayout/Splits/1", R_DRIVER),
-    // Hidden with the estimated flight line feature (preview 9): the one
-    // compile-time switch is off, nothing draws or edits the line, and the
-    // key stays (default off) until the feature returns in preview 11 — no
-    // editor anywhere in the meantime, the app only carries it.
-    ("/Video/LastShotFlightLine", R_DRIVER),
     // The hardware detection's stored result: written by the app itself,
     // with the context it was measured in; the two rows above are the
     // Auto/Software choices the page does offer.

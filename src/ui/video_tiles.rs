@@ -2,7 +2,7 @@
 //! layout math, aspect-preserving rect fitting, texture upload, tile painting.
 
 use crate::ui::theme;
-use crate::video::{Frame, FramePump};
+use crate::video::{Frame, PumpStatus};
 use eframe::egui;
 
 /// Gap between the two Dual View tiles, in points.
@@ -158,11 +158,12 @@ pub fn upload_texture(
 }
 
 /// Paint a replay tile into an explicit fixed-size rect, centring the frame
-/// with its aspect ratio preserved. It can be clicked.
+/// with its aspect ratio preserved. It can be clicked. `status` is what the
+/// clip's reading is doing, shown until there is a picture.
 pub fn paint_tile(
     ui: &mut egui::Ui,
     tex: &Option<egui::TextureHandle>,
-    pump: &FramePump,
+    status: &PumpStatus,
     max_size: egui::Vec2,
     idle: bool,
 ) -> egui::Response {
@@ -188,14 +189,14 @@ pub fn paint_tile(
         }
     }
     let text = if idle {
-        "Press Play"
+        "Press Play".to_string()
     } else {
-        &pump.status().label()
+        status.label()
     };
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
-        text,
+        &text,
         egui::FontId::proportional(15.0),
         palette.muted,
     );

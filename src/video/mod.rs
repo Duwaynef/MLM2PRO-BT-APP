@@ -8,39 +8,39 @@
 //! Where the video comes from is up to the launch monitor driver, through
 //! [`LiveVideoSource`] (RTSP) and [`ShotClipSource`] (post-shot downloads).
 //!
-//! Two pump flavours share one frame queue:
+//! Two readers, one per kind of stream:
 //!
-//! * [`FramePump::start_live_with`] — RTSP from the URL the driver
-//!   reports in [`LiveStreamInfo`]. TCP interleaved RTP first, with a UDP fallback transport when the device's
-//!   RTSP server refuses or stalls TCP, plus a start timeout so a dead stream
-//!   surfaces as an error instead of a black rectangle forever.
-//! * [`FramePump::start_file`] — a downloaded shot video. Decoding is
-//!   **pump-paced**: the reader loop waits on a condition variable between
-//!   frames ([`FramePump::set_speed`] scales the interval), which makes
-//!   0.1x…1.0x playback speeds and pause exact without `libav` timestamps.
-//!   Seeking kills the child and restarts it at the new offset (`-ss`).
+//! * [`FramePump::start_live_with`] — the live RTSP alignment feed, from the
+//!   URL the driver reports in [`LiveStreamInfo`]. TCP interleaved RTP first,
+//!   with a UDP fallback transport when the device's RTSP server refuses or
+//!   stalls TCP, plus a start timeout so a dead stream surfaces as an error
+//!   instead of a black rectangle forever.
+//! * [`ClipFrames`] — a downloaded shot video: the **one reading of the
+//!   file**, shared by every window that shows it. It fills all the clip's
+//!   frames in memory — playback and scrubbing alike draw from it, so a
+//!   shot's videos cost one `ffmpeg` child between them, not one per window.
+//!   Its watchdog bounds a decoder that starts silent or goes quiet mid-read.
 //!
-//! [`ClipFrames`] holds all frames of a downloaded clip, for scrubbing.
+//! And one one-shot: [`SharpFrame`] decodes the single full-resolution frame
+//! a paused, stopped, stepped or scrubbed window shows when the clip is too
+//! large for the store to hold at full resolution.
 
 mod clip;
 mod ffmpeg;
 pub mod hardware;
 mod pump;
+mod sharp;
 mod source;
 mod timeline;
 
 use std::time::Duration;
 
-/// Default decode frame rate for both live and replay pumps.
+/// Default decode frame rate for the live pump.
 pub const DEFAULT_FPS: u32 = 15;
-/// Decode width of clips whose own size is unknown.
-pub const DEFAULT_WIDTH: u32 = 640;
-/// Decode height of clips whose own size is unknown.
-pub const DEFAULT_HEIGHT: u32 = 360;
 /// Frames buffered between the decoder and the UI. Overflow drops the oldest
 /// so a slow UI can never make the displayed video fall further behind.
 pub const FRAME_QUEUE_CAP: usize = 4;
-/// How long a pump may produce nothing before the UI reports it as stalled.
+/// How long a reader may produce nothing before it is reported as stalled.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(6);
 /// A decoder that connects but delivers no frame within this window is
 /// reported as failed instead of hanging in "Starting decoder…" forever
@@ -105,7 +105,7 @@ pub(crate) use clip::{
 pub(crate) use ffmpeg::lock_for_tests;
 #[cfg(all(test, unix))]
 pub(crate) use ffmpeg::{reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
-pub use clip::{known_dims, remember_dims, ClipFrames, ClipInfo};
+pub use clip::{known_dims, remember_dims, ClipFrames, ClipInfo, ClipReading};
 pub(crate) use ffmpeg::{find_ffmpeg_for_host, warm_up};
 #[allow(unused_imports)]
 pub use ffmpeg::{
@@ -113,6 +113,7 @@ pub use ffmpeg::{
 };
 #[allow(unused_imports)]
 pub use pump::{kill_all_live_pumps, Frame, FramePump, FrameQueue, PumpStatus};
+pub use sharp::SharpFrame;
 pub use source::{
     CameraSpec, LiveStreamInfo, LiveVideoSource, ShotClipAnnouncement, ShotClipDownload,
     ShotClipSource, VideoFuture,

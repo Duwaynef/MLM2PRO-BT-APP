@@ -7,10 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::ffmpeg::{
-    file_args, find_ffmpeg_for_host, hwaccel_failed, hwaccel_name, live_args,
-    mark_hwaccel_failed, RtspTransport,
-};
+use super::ffmpeg::{find_ffmpeg_for_host, live_args, RtspTransport};
 use super::{FRAME_QUEUE_CAP, stall_timeout, start_timeout};
 #[cfg(test)]
 use super::{STALL_TIMEOUT, START_TIMEOUT};
@@ -69,7 +66,7 @@ pub enum PumpStatus {
     Failed(String),
     /// Nothing new for [`STALL_TIMEOUT`].
     Stalled,
-    /// A file clip decoded to its end.
+    /// The stream ended.
     Finished,
     /// Stopped by the user / disconnect.
     Stopped,
@@ -87,7 +84,7 @@ impl PumpStatus {
             // The reason is technical and goes to the log, see `log_problem`.
             PumpStatus::Failed(_) => "The video could not be shown".to_string(),
             PumpStatus::Stalled => "No picture right now".to_string(),
-            PumpStatus::Finished => "End of clip".to_string(),
+            PumpStatus::Finished => "Stream ended".to_string(),
             PumpStatus::Stopped => "Stopped".to_string(),
         }
     }
@@ -176,13 +173,15 @@ impl FrameQueue {
         Some(latest)
     }
 
-    /// Take the oldest buffered frame (FIFO), preserving frame order for
-    /// paced file replay.
+    /// Take the oldest buffered frame (FIFO). Used by tests; the live pump
+    /// shows the newest frame (`pop_latest`).
+    #[allow(dead_code)]
     pub fn pop_front(&mut self) -> Option<Frame> {
         self.frames.pop_front()
     }
 
     /// Frames currently buffered.
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.frames.len()
     }
@@ -194,6 +193,7 @@ impl FrameQueue {
     }
 
     /// Frames discarded because the UI could not keep up.
+    #[allow(dead_code)]
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -250,15 +250,6 @@ struct PumpInner {
     /// Monotonic generation tag for the active run; prevents a stopping reader
     /// thread from mutating state belonging to a restarted run.
     run_id: u64,
-    /// `true` for live RTSP pumps (uses `pop_latest` and registers in
-    /// `LIVE_RUNS`); `false` for local file replay pumps (FIFO `pop_front`).
-    is_live: bool,
-    /// Seconds between emitted frames while pacing a file (`None` = live).
-    frame_interval: Option<Duration>,
-    /// Effective clip frame rate for replay pacing (`set_speed` rescales
-    /// [`Self::frame_interval`] from it).
-    pace_fps: f64,
-    paused: bool,
     /// Synchronized stop flag for the active run (paired with `Condvar`
     /// notifications so stop/restart wakes immediately).
     stop: bool,
@@ -283,17 +274,6 @@ pub struct FramePump {
     /// live pump can be restarted on the fallback RTSP transport.
     last_live: Option<(String, u32, u32, u32)>,
     transport: RtspTransport,
-    /// Test hook: the `ffmpeg` the pump runs instead of the one on the host.
-    #[cfg(test)]
-    test_ffmpeg: Option<std::path::PathBuf>,
-}
-
-/// What a file pump retries with: the file and the frame rate to turn the
-/// frames already shown into a seek offset.
-struct RetryFile {
-    path: String,
-    start_secs: f64,
-    fps: u32,
 }
 
 impl Default for FramePump {
@@ -307,10 +287,6 @@ impl Default for FramePump {
                 spawned_at: None,
                 produced: 0,
                 run_id: 0,
-                is_live: true,
-                frame_interval: None,
-                pace_fps: 0.0,
-                paused: false,
                 stop: false,
             })),
             cvar: Arc::new(Condvar::new()),
@@ -319,8 +295,6 @@ impl Default for FramePump {
             child_slot: Arc::new(Mutex::new(None)),
             last_live: None,
             transport: RtspTransport::Tcp,
-            #[cfg(test)]
-            test_ffmpeg: None,
         }
     }
 }
@@ -344,19 +318,13 @@ impl FramePump {
     ) -> Result<(), String> {
         self.transport = transport;
         self.last_live = Some((url.to_string(), width, height, fps));
-        {
-            let mut guard = lock(&self.inner);
-            guard.frame_interval = None;
-            guard.pace_fps = 0.0;
-            guard.is_live = true;
-        }
         let args = live_args(url, width, height, fps, transport);
-        self.spawn(args, width, height, true, None)
+        self.spawn(args, width, height)
     }
 
     /// Restart the last live pump on the other RTSP transport (TCP ↔ UDP).
-    /// Returns `false` when there is no live pump to retry (e.g. a file
-    /// replay) — callers only invoke this after a failed live start.
+    /// Returns `false` when there is no live pump to retry — callers only
+    /// invoke this after a failed live start.
     pub fn switch_to_fallback_transport(&mut self) -> bool {
         let Some((url, width, height, fps)) = self.last_live.clone() else {
             return false;
@@ -366,86 +334,7 @@ impl FramePump {
             .is_ok()
     }
 
-    /// Start decoding a local file from `start_secs`, paced at `fps`.
-    ///
-    /// Hardware decoding is left out once it has failed in this run of the
-    /// app; a file whose decoder starts and then fails is retried once without
-    /// it, from where the frames stopped.
-    pub fn start_file(
-        &mut self,
-        path: &str,
-        start_secs: f64,
-        width: u32,
-        height: u32,
-        fps: u32,
-    ) -> Result<(), String> {
-        let args = file_args(path, start_secs, width, height, fps, !hwaccel_failed());
-        self.last_live = None;
-        {
-            let mut guard = lock(&self.inner);
-            guard.frame_interval = (fps > 0).then(|| Duration::from_secs_f64(1.0 / fps as f64));
-            guard.pace_fps = fps as f64;
-            guard.paused = false;
-            guard.is_live = false;
-        }
-        self.spawn(
-            args,
-            width,
-            height,
-            false,
-            Some(RetryFile {
-                path: path.to_string(),
-                start_secs,
-                fps,
-            }),
-        )
-    }
-
-    /// Test hook: run this `ffmpeg` instead of the one on the host.
-    #[cfg(test)]
-    pub(crate) fn set_ffmpeg_for_tests(&mut self, exe: std::path::PathBuf) {
-        self.test_ffmpeg = Some(exe);
-    }
-
-    /// Set the replay speed (0.1x … 1.0x and beyond). Takes effect on the
-    /// next frame; no restart needed. Ignores non-finite values.
-    pub fn set_speed(&self, speed: f64) {
-        if !speed.is_finite() {
-            return;
-        }
-        let speed = speed.clamp(0.05, 8.0);
-        let mut guard = lock(&self.inner);
-        if guard.pace_fps.is_finite() && guard.pace_fps > 0.0 {
-            guard.frame_interval = Some(Duration::from_secs_f64(1.0 / (guard.pace_fps * speed)));
-            self.cvar.notify_all();
-        }
-    }
-
-    /// Pause / resume the reader. While paused no frames are read, so the
-    /// child back-pressures on the full pipe and the replay position freezes.
-    pub fn set_paused(&self, paused: bool) {
-        let mut guard = lock(&self.inner);
-        guard.paused = paused;
-        if !paused {
-            // Avoid a false stall flash immediately after resuming a long pause.
-            guard.last_frame = Instant::now();
-        }
-        self.cvar.notify_all();
-    }
-
-    /// `true` while the reader is gated by [`FramePump::set_paused`].
-    pub fn is_paused(&self) -> bool {
-        lock(&self.inner).paused
-    }
-
-    fn spawn(
-        &mut self,
-        args: Vec<String>,
-        width: u32,
-        height: u32,
-        is_live: bool,
-        retry: Option<RetryFile>,
-    ) -> Result<(), String> {
+    fn spawn(&mut self, args: Vec<String>, width: u32, height: u32) -> Result<(), String> {
         if width == 0 || height == 0 {
             let msg = "invalid frame dimensions (width and height must be non-zero)".to_string();
             log_problem(&msg);
@@ -459,11 +348,7 @@ impl FramePump {
             return Err(msg);
         };
 
-        #[cfg(test)]
-        let test_exe = self.test_ffmpeg.clone();
-        #[cfg(not(test))]
-        let test_exe: Option<std::path::PathBuf> = None;
-        let exe = test_exe.or_else(find_ffmpeg_for_host);
+        let exe = find_ffmpeg_for_host();
         let Some(exe) = exe else {
             // Surface the missing tool in the UI instead of failing silently.
             let mut guard = lock(&self.inner);
@@ -473,25 +358,8 @@ impl FramePump {
                     .to_string(),
             );
         };
-        // Whether the first attempt asks for hardware decoding, so a failed
-        // one knows it is worth retrying without it. A platform that names no
-        // decoder has nothing to retry from.
-        let hwaccel_used = !is_live
-            && retry.is_some()
-            && !hwaccel_failed()
-            && hwaccel_name().is_some();
-        let retry_at = retry.as_ref().map(|file| (file.start_secs, file.fps));
 
-        // The reader thread starts the child: once for the given arguments,
-        // and once more without `-hwaccel` when a file's hardware decode
-        // failed, at the offset below.
-        let launch = move |offset: Option<f64>| -> std::io::Result<Child> {
-            let args: Vec<String> = match (&retry, offset) {
-                (Some(file), Some(offset)) => {
-                    file_args(&file.path, offset, width, height, file.fps, false)
-                }
-                _ => args.clone(),
-            };
+        let launch = move || -> std::io::Result<Child> {
             let mut cmd = StdCommand::new(&exe);
             cmd.args(&args)
                 .stdout(Stdio::piped())
@@ -505,14 +373,7 @@ impl FramePump {
             cmd.spawn()
         };
 
-        self.run(
-            launch,
-            frame_len,
-            (width, height),
-            is_live,
-            retry_at,
-            hwaccel_used,
-        )
+        self.run(launch, frame_len, (width, height))
     }
 
     /// Read frames from the child that `launch` starts. It is called on the
@@ -520,12 +381,9 @@ impl FramePump {
     /// held up the UI for 12 s after an update.
     fn run(
         &mut self,
-        launch: impl Fn(Option<f64>) -> std::io::Result<Child> + Send + 'static,
+        launch: impl Fn() -> std::io::Result<Child> + Send + 'static,
         frame_len: usize,
         (width, height): (u32, u32),
-        is_live: bool,
-        retry_at: Option<(f64, u32)>,
-        hwaccel_used: bool,
     ) -> Result<(), String> {
         self.stop_inner();
 
@@ -544,325 +402,175 @@ impl FramePump {
             guard.run_id = guard.run_id.wrapping_add(1);
             let id = guard.run_id;
             guard.stop = false;
-            guard.is_live = is_live;
             guard.queue.clear();
             guard.status = PumpStatus::Starting;
             guard.produced = 0;
             guard.last_frame = Instant::now();
             guard.spawned_at = None;
-            guard.paused = false;
             id
         };
 
-        // Only register live RTSP pumps in the global kill registry so a
-        // device disconnect kills active RTSP sessions immediately without
-        // disturbing local file replay windows.
-        if is_live {
-            register_pump_run(PumpRun {
-                run_id: my_run_id,
-                stop: stop.clone(),
-                child: child_slot.clone(),
-                inner: inner.clone(),
-                cvar: cvar.clone(),
-            });
-        }
+        // The live pump is in the global kill registry: a device disconnect
+        // kills the active RTSP session immediately.
+        register_pump_run(PumpRun {
+            run_id: my_run_id,
+            stop: stop.clone(),
+            child: child_slot.clone(),
+            inner: inner.clone(),
+            cvar: cvar.clone(),
+        });
 
         let slot_for_err = child_slot.clone();
         let handle = std::thread::Builder::new()
             .name("mlm2pro-frame-pump".to_string())
             .spawn(move || {
                 let mut seq: u64 = 0;
-                // The last attempt's end: read once the retries are settled.
-                let eof: bool;
-                let read_err: Option<std::io::Error>;
-                let mut err_tail = String::new();
-                // The offset a retry starts at; `None` until one is wanted.
-                let mut attempt_offset: Option<f64> = None;
-                let mut retried = false;
-                // The attempt running now is the retry without -hwaccel.
-                let mut attempt_is_retry = false;
-                loop {
-                    let launched = launch(attempt_offset).and_then(|mut child| match child.stdout.take() {
-                        Some(stdout) => Ok((child, stdout)),
-                        None => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            Err(std::io::Error::other("no stdout pipe"))
-                        }
-                    });
-                    let (mut child, stdout) = match launched {
-                        Ok(launched) => launched,
-                        Err(e) => {
-                            if is_live {
-                                unregister_pump_run(&child_slot);
-                            }
-                            let status = PumpStatus::Failed(format!("failed to spawn ffmpeg: {e}"));
-                            set_status_for_run(&inner, my_run_id, status);
-                            return;
-                        }
-                    };
-                    let stderr = child.stderr.take();
-                    // Park the child in the run's slot: `stop_inner` kills it through
-                    // here when the reader is blocked on a stalled pipe. If it was
-                    // called before, the loop below ends at once and kills the child.
-                    *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-                    {
-                        let mut guard = lock(&inner);
-                        if guard.run_id == my_run_id {
-                            guard.spawned_at = Some(Instant::now());
-                        }
+                let launched = launch().and_then(|mut child| match child.stdout.take() {
+                    Some(stdout) => Ok((child, stdout)),
+                    None => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        Err(std::io::Error::other("no stdout pipe"))
                     }
+                });
+                let (mut child, stdout) = match launched {
+                    Ok(launched) => launched,
+                    Err(e) => {
+                        unregister_pump_run(&child_slot);
+                        let status = PumpStatus::Failed(format!("failed to spawn ffmpeg: {e}"));
+                        set_status_for_run(&inner, my_run_id, status);
+                        return;
+                    }
+                };
+                let stderr = child.stderr.take();
+                // Park the child in the run's slot: `stop_inner` kills it through
+                // here when the reader is blocked on a stalled pipe. If it was
+                // called before, the read below ends at once and kills the child.
+                *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                {
+                    let mut guard = lock(&inner);
+                    if guard.run_id == my_run_id {
+                        guard.spawned_at = Some(Instant::now());
+                    }
+                }
 
-                    // Drain stderr concurrently for the entire lifetime of the
-                    // child so noisy RTSP/HEVC logs can never fill the pipe buffer
-                    // and deadlock `ffmpeg`.
-                    let stderr_handle = stderr.and_then(|mut err| {
-                        std::thread::Builder::new()
-                            .name("mlm2pro-ffmpeg-stderr".to_string())
-                            .spawn(move || drain_stderr_ring(&mut err, STDERR_RING_CAP))
-                            .ok()
-                    });
+                // Drain stderr concurrently for the entire lifetime of the
+                // child so noisy RTSP/HEVC logs can never fill the pipe buffer
+                // and deadlock `ffmpeg`.
+                let stderr_handle = stderr.and_then(|mut err| {
+                    std::thread::Builder::new()
+                        .name("mlm2pro-ffmpeg-stderr".to_string())
+                        .spawn(move || drain_stderr_ring(&mut err, STDERR_RING_CAP))
+                        .ok()
+                });
 
-                    let mut reader = std::io::BufReader::new(stdout);
-                    let mut buf = vec![0u8; frame_len];
-                    let mut attempt_eof = false;
-                    let mut next_deadline: Option<Instant> = None;
-                    let mut attempt_read_err: Option<std::io::Error> = None;
-
-                    loop {
-                        if stop.load(Ordering::SeqCst) {
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut buf = vec![0u8; frame_len];
+                let mut eof = false;
+                let mut read_err: Option<std::io::Error> = None;
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    // Allocate only when no recycled buffer was available from
+                    // the previous iteration (single allocation, no clone).
+                    if buf.len() != frame_len {
+                        buf = vec![0u8; frame_len];
+                    }
+                    match reader.read_exact(&mut buf) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            eof = true;
                             break;
                         }
-                        // Pause gate: wait on the condition variable instead of
-                        // polling so resume and stop wake immediately.
-                        {
-                            let mut guard = lock(&inner);
-                            let mut was_paused = false;
-                            while guard.run_id == my_run_id
-                                && !guard.stop
-                                && !stop.load(Ordering::SeqCst)
-                                && guard.paused
-                            {
-                                was_paused = true;
-                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                            }
-                            if guard.run_id != my_run_id || guard.stop || stop.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            if was_paused {
-                                next_deadline = None;
-                            }
-                        }
-
-                        // Allocate only when no recycled buffer was available from
-                        // the previous iteration (single allocation, no clone).
-                        if buf.len() != frame_len {
-                            buf = vec![0u8; frame_len];
-                        }
-
-                        match reader.read_exact(&mut buf) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                                attempt_eof = true;
-                                break;
-                            }
-                            Err(e) => {
-                                // Decided at the end of the attempt: a file may
-                                // still be retried without hardware decoding.
-                                attempt_read_err = Some(e);
-                                break;
-                            }
-                        }
-
-                        seq += 1;
-
-                        {
-                            let mut guard = lock(&inner);
-                            if guard.run_id != my_run_id || guard.stop || stop.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            // Move `buf` into the frame without cloning, swapping
-                            // in a recycled buffer if the queue has one.
-                            let recycled = guard.queue.take_recycled(frame_len).unwrap_or_default();
-                            let frame_rgb = std::mem::replace(&mut buf, recycled);
-                            let frame = Frame {
-                                width,
-                                height,
-                                rgb: frame_rgb,
-                                seq,
-                            };
-                            guard.queue.push(frame);
-                            guard.produced = seq;
-                            guard.last_frame = Instant::now();
-                            if !matches!(guard.status, PumpStatus::Running) {
-                                guard.status = PumpStatus::Running;
-                            }
-
-                            // Pace file replay using monotonic deadlines on the
-                            // condition variable so stop, pause, and speed changes
-                            // take effect immediately.
-                            if let Some(iv) = guard.frame_interval {
-                                let now = Instant::now();
-                                let base = next_deadline
-                                    .filter(|&d| d > now.checked_sub(iv).unwrap_or(now))
-                                    .unwrap_or(now);
-                                loop {
-                                    if guard.run_id != my_run_id
-                                        || guard.stop
-                                        || stop.load(Ordering::SeqCst)
-                                    {
-                                        break;
-                                    }
-                                    if guard.paused {
-                                        next_deadline = None;
-                                        break;
-                                    }
-                                    let Some(cur_iv) = guard.frame_interval else {
-                                        next_deadline = None;
-                                        break;
-                                    };
-                                    let deadline = base + cur_iv;
-                                    let now = Instant::now();
-                                    let Some(remaining) = deadline.checked_duration_since(now) else {
-                                        next_deadline = Some(deadline);
-                                        break;
-                                    };
-                                    if remaining.is_zero() {
-                                        next_deadline = Some(deadline);
-                                        break;
-                                    }
-                                    let (g, wait_res) = cvar
-                                        .wait_timeout(guard, remaining)
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    guard = g;
-                                    if wait_res.timed_out() {
-                                        next_deadline = Some(deadline);
-                                        break;
-                                    }
-                                }
-                                if guard.run_id != my_run_id
-                                    || guard.stop
-                                    || stop.load(Ordering::SeqCst)
-                                {
-                                    break;
-                                }
-                            } else {
-                                next_deadline = None;
-                            }
+                        Err(e) => {
+                            read_err = Some(e);
+                            break;
                         }
                     }
-
-                    // Close stdout before terminating the child.
-                    drop(reader);
-
-                    // Reap the child BEFORE joining the stderr drainer thread so
-                    // its stderr write end is guaranteed to close. Not while
-                    // holding the slot: `stop_inner` locks it on the UI thread,
-                    // which must not wait for a child that is slow to die.
-                    //
-                    // A child that ended by itself (EOF or a broken pipe) is
-                    // waited for, not killed: its exit status says whether the
-                    // file is worth a retry. A child that is somehow still alive
-                    // gets a short wait and then the kill, so this never hangs.
-                    let child = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    let exit = match child {
-                        Some(mut c) => {
-                            if stop.load(Ordering::SeqCst) {
-                                let _ = c.kill();
-                                c.wait().ok();
-                                None
-                            } else {
-                                reap_child(&mut c)
-                            }
-                        }
-                        None => None,
+                    seq += 1;
+                    let mut guard = lock(&inner);
+                    if guard.run_id != my_run_id || guard.stop || stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    // Move `buf` into the frame without cloning, swapping
+                    // in a recycled buffer if the queue has one.
+                    let recycled = guard.queue.take_recycled(frame_len).unwrap_or_default();
+                    let frame_rgb = std::mem::replace(&mut buf, recycled);
+                    let frame = Frame {
+                        width,
+                        height,
+                        rgb: frame_rgb,
+                        seq,
                     };
-
-                    let tail = stderr_handle
-                        .and_then(|h| h.join().ok())
-                        .unwrap_or_default();
-                    if !tail.is_empty() {
-                        err_tail = tail;
+                    guard.queue.push(frame);
+                    guard.produced = seq;
+                    guard.last_frame = Instant::now();
+                    if !matches!(guard.status, PumpStatus::Running) {
+                        guard.status = PumpStatus::Running;
                     }
+                }
 
-                    // A file whose hardware decode started and then failed is
-                    // retried once without `-hwaccel`, from where the frames
-                    // stopped.
-                    if !stop.load(Ordering::SeqCst)
-                        && !is_live
-                        && !retried
-                        && hwaccel_used
-                        && exit.is_some_and(|status| !status.success())
-                    {
-                        retried = true;
-                        attempt_is_retry = true;
-                        let resume = retry_at
-                            .map(|(start, fps)| start + seq as f64 / fps as f64)
-                            .unwrap_or(0.0);
-                        log_problem(&format!(
-                            "ffmpeg hardware decode failed ({exit:?}); \
-                             retrying the file without -hwaccel from {resume:.3}s"
-                        ));
-                        attempt_offset = Some(resume);
-                        continue;
+                // Close stdout before terminating the child.
+                drop(reader);
+
+                // Reap the child BEFORE joining the stderr drainer thread so
+                // its stderr write end is guaranteed to close. Not while
+                // holding the slot: `stop_inner` locks it on the UI thread,
+                // which must not wait for a child that is slow to die. A child
+                // that is somehow still alive gets a short wait and then the
+                // kill, so this never hangs.
+                let child = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(mut c) = child {
+                    if stop.load(Ordering::SeqCst) {
+                        let _ = c.kill();
+                        c.wait().ok();
+                    } else {
+                        reap_child(&mut c);
                     }
+                }
 
-                    // The failure is remembered for the rest of the run only once
-                    // the retry ended well: a broken file stays broken and must
-                    // not switch hardware decoding off for every other file.
-                    if attempt_is_retry && exit.is_some_and(|status| status.success()) {
-                        mark_hwaccel_failed();
-                        crate::video::hardware::note_runtime_failure(
-                            crate::video::hardware::Job::Decode,
-                        );
-                    }
+                let err_tail = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
 
-                    eof = attempt_eof;
-                    read_err = attempt_read_err;
+                unregister_pump_run(&child_slot);
 
-                    if is_live {
-                        unregister_pump_run(&child_slot);
-                    }
-
-                    // Only update shared pump status if this run is still active.
-                    if !stop.load(Ordering::SeqCst) {
-                        let ffmpeg_errors = err_tail.trim().to_string();
-                        let mut problem = (!ffmpeg_errors.is_empty()).then_some(ffmpeg_errors);
-                        let mut guard = lock(&inner);
-                        if guard.run_id == my_run_id && !guard.stop {
-                            if let Some(e) = read_err {
-                                // The child died mid-stream: an error, not an end.
-                                let msg = e.to_string();
-                                guard.status = PumpStatus::Failed(msg.clone());
-                                problem = Some(msg);
-                            } else if seq > 0 && eof {
-                                // A file clip decoded to its end — not an error.
-                                guard.status = PumpStatus::Finished;
-                            } else if matches!(guard.status, PumpStatus::Starting) {
-                                // The child died before producing a single frame.
-                                let msg = if err_tail.is_empty() {
-                                    let msg = "ffmpeg exited without producing frames".to_string();
-                                    problem = Some(msg.clone());
-                                    msg
-                                } else {
-                                    err_tail
-                                };
-                                guard.status = PumpStatus::Failed(msg);
-                            }
-                        }
-                        drop(guard);
-                        if let Some(problem) = problem {
-                            log_problem(&problem);
+                // Only update shared pump status if this run is still active.
+                if !stop.load(Ordering::SeqCst) {
+                    let ffmpeg_errors = err_tail.trim().to_string();
+                    let mut problem = (!ffmpeg_errors.is_empty()).then_some(ffmpeg_errors);
+                    let mut guard = lock(&inner);
+                    if guard.run_id == my_run_id && !guard.stop {
+                        if let Some(e) = read_err {
+                            // The child died mid-stream: an error, not an end.
+                            let msg = e.to_string();
+                            guard.status = PumpStatus::Failed(msg.clone());
+                            problem = Some(msg);
+                        } else if seq > 0 && eof {
+                            // The stream ended — not an error.
+                            guard.status = PumpStatus::Finished;
+                        } else if matches!(guard.status, PumpStatus::Starting) {
+                            // The child died before producing a single frame.
+                            let msg = if err_tail.is_empty() {
+                                let msg = "ffmpeg exited without producing frames".to_string();
+                                problem = Some(msg.clone());
+                                msg
+                            } else {
+                                err_tail
+                            };
+                            guard.status = PumpStatus::Failed(msg);
                         }
                     }
-                    break;
+                    drop(guard);
+                    if let Some(problem) = problem {
+                        log_problem(&problem);
+                    }
                 }
             })
             .map_err(|e| {
                 // The reader thread never ran, so there is no child either.
-                if is_live {
-                    unregister_pump_run(&slot_for_err);
-                }
+                unregister_pump_run(&slot_for_err);
                 let msg = format!("failed to start the frame pump thread: {e}");
                 set_status_for_run(&self.inner, my_run_id, PumpStatus::Failed(msg.clone()));
                 msg
@@ -877,15 +585,14 @@ impl FramePump {
         self.stop_inner();
         let mut guard = lock(&self.inner);
         guard.queue.clear();
-        guard.paused = false;
         guard.produced = 0;
         guard.status = PumpStatus::Stopped;
     }
 
     /// Signal + kill the child without touching the user-visible status.
     /// Killing unblocks a reader that is waiting on a stalled pipe, and
-    /// notifying the condition variable wakes any paused/paced reader
-    /// immediately so it exits and reaps the child. Called on the UI thread, also
+    /// notifying the condition variable wakes it immediately so it exits
+    /// and reaps the child. Called on the UI thread, also
     /// by `Drop`: never waits for the child or the reader, and nobody may hold
     /// the locks it takes while waiting for something.
     fn stop_inner(&mut self) {
@@ -935,63 +642,27 @@ impl FramePump {
         log_problem(&msg);
     }
 
-    /// End the pump as failed right now: the child is killed, the buffered
-    /// frames dropped and the reason reported. Used once a retry is spent and
-    /// the picture is not coming back, so playback ends cleanly instead of
-    /// freezing on a silent decoder.
-    pub fn fail_now(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
-        self.stop_inner();
-        let mut guard = lock(&self.inner);
-        guard.queue.clear();
-        guard.status = PumpStatus::Failed(msg.clone());
-        drop(guard);
-        log_problem(&msg);
-    }
-
-    /// Current status, downgraded to [`PumpStatus::Stalled`] when an unpaused
-    /// decoder has gone quiet past the stall threshold (at least
-    /// [`STALL_TIMEOUT`] or 3× the active replay frame interval).
+    /// Current status, downgraded to [`PumpStatus::Stalled`] when the decoder
+    /// has gone quiet past the stall threshold.
     pub fn status(&self) -> PumpStatus {
         let guard = lock(&self.inner);
-        if matches!(guard.status, PumpStatus::Running) && !guard.paused {
-            let threshold =
-                stall_timeout().max(guard.frame_interval.unwrap_or_default().saturating_mul(3));
-            if guard.last_frame.elapsed() > threshold {
-                return PumpStatus::Stalled;
-            }
+        if matches!(guard.status, PumpStatus::Running)
+            && guard.last_frame.elapsed() > stall_timeout()
+        {
+            return PumpStatus::Stalled;
         }
         guard.status.clone()
     }
 
-    /// Next frame to display: newest buffered frame (dropping older ones) for
-    /// live RTSP pumps, or oldest buffered frame (FIFO) for paced file replay.
+    /// Next frame to display: the newest buffered one (older ones dropped),
+    /// so a slow UI never makes the live video fall further behind.
     pub fn next_frame(&self) -> Option<Frame> {
-        let mut guard = lock(&self.inner);
-        if guard.is_live {
-            guard.queue.pop_latest()
-        } else {
-            guard.queue.pop_front()
-        }
-    }
-
-    /// Next frame in FIFO order for paced local file replay.
-    #[allow(dead_code)]
-    pub fn next_replay_frame(&self) -> Option<Frame> {
-        let mut guard = lock(&self.inner);
-        guard.queue.pop_front()
+        lock(&self.inner).queue.pop_latest()
     }
 
     /// Frames produced since the pump started.
     pub fn produced(&self) -> u64 {
         lock(&self.inner).produced
-    }
-
-    /// `(buffered, dropped)` — surfaced in the window's status line so a
-    /// starved decoder is visible instead of looking like a freeze.
-    pub fn buffered(&self) -> (usize, u64) {
-        let guard = lock(&self.inner);
-        (guard.queue.len(), guard.queue.dropped())
     }
 
     pub fn is_running(&self) -> bool {
@@ -1011,8 +682,7 @@ impl FramePump {
 // The `ffmpeg` children of live RTSP pumps hold open RTSP TCP sessions to the
 // MLM2PRO (`:554`/`:1554`). The backend calls [`kill_all_live_pumps`] at the
 // start of the disconnect/shutdown sequence from any thread so active RTSP
-// sessions close before ordered device teardown begins. Local file replay
-// pumps are intentionally excluded from this registry.
+// sessions close before ordered device teardown begins.
 
 /// One running live pump episode: everything needed to stop its `ffmpeg` child
 /// from outside the [`FramePump`] that spawned it.
@@ -1080,7 +750,6 @@ pub fn kill_all_live_pumps() -> usize {
                 inner.stop = true;
                 inner.queue.clear();
                 inner.produced = 0;
-                inner.paused = false;
                 inner.status = PumpStatus::Stopped;
             }
         }
@@ -1118,8 +787,6 @@ fn log_problem(reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use crate::video::ffmpeg::stub_ffmpeg_script;
 
     #[test]
     fn frame_byte_len_matches_rgb24_and_handles_overflow() {
@@ -1247,7 +914,7 @@ mod tests {
         assert!(matches!(pump.status(), PumpStatus::Failed(_)));
 
         let err2 = pump
-            .start_file("/tmp/clip.mp4", 0.0, 16, 0, 10)
+            .start_live_with("rtsp://127.0.0.1:1/live", 16, 0, 10, RtspTransport::Tcp)
             .expect_err("zero height must be rejected");
         assert!(err2.contains("non-zero"), "{err2}");
         assert!(matches!(pump.status(), PumpStatus::Failed(_)));
@@ -1282,7 +949,7 @@ mod tests {
     #[test]
     fn a_slow_launch_neither_blocks_nor_counts_as_silent() {
         let slow = |gate: std::sync::mpsc::Receiver<()>| {
-            move |_offset: Option<f64>| {
+            move || {
                 let _ = gate.recv();
                 let mut cmd = StdCommand::new(if cfg!(windows) { "ping" } else { "sleep" });
                 let args: &[&str] = if cfg!(windows) { &["-n", "31", "127.0.0.1"] } else { &["30"] };
@@ -1301,7 +968,7 @@ mod tests {
         // Returns although the launch has not.
         let mut pump = FramePump::default();
         let (open, gate) = std::sync::mpsc::channel();
-        pump.run(slow(gate), 12, (2, 2), false, None, false).unwrap();
+        pump.run(slow(gate), 12, (2, 2)).unwrap();
         pump.fail_if_silent_start(later());
         assert_eq!(pump.status(), PumpStatus::Starting, "still launching");
         open.send(()).unwrap();
@@ -1311,7 +978,7 @@ mod tests {
 
         // Stopped meanwhile: the child must not outlive its launch.
         let (open, gate) = std::sync::mpsc::channel();
-        pump.run(slow(gate), 12, (2, 2), false, None, false).unwrap();
+        pump.run(slow(gate), 12, (2, 2)).unwrap();
         let slot = pump.child_slot.clone();
         pump.stop();
         open.send(()).unwrap();
@@ -1326,7 +993,7 @@ mod tests {
         assert!(PumpStatus::FfmpegMissing.label().contains("FFmpeg"));
         let failed = PumpStatus::Failed("boom".into()).label();
         assert!(!failed.contains("boom"), "only for the log: {failed}");
-        assert!(PumpStatus::Finished.label().contains("clip"));
+        assert!(PumpStatus::Finished.label().contains("Stream"));
         assert!(PumpStatus::Running.is_live());
         assert!(PumpStatus::Starting.is_live());
         assert!(!PumpStatus::Stopped.is_live());
@@ -1335,62 +1002,19 @@ mod tests {
     }
 
     #[test]
-    fn status_respects_pause_and_slow_replay_interval() {
+    fn a_live_pump_past_the_stall_bound_reports_stalled() {
         let pump = FramePump::default();
         {
             let mut guard = lock(&pump.inner);
             guard.status = PumpStatus::Running;
             guard.last_frame = Instant::now() - STALL_TIMEOUT - Duration::from_secs(1);
-            guard.paused = true;
-            guard.frame_interval = None;
-        }
-        // Paused pumps must never report Stalled.
-        assert_eq!(pump.status(), PumpStatus::Running);
-
-        // Unpaused slow replay: 3x frame interval (9s) exceeds elapsed (7s).
-        {
-            let mut guard = lock(&pump.inner);
-            guard.paused = false;
-            guard.frame_interval = Some(Duration::from_secs(3));
-        }
-        assert_eq!(pump.status(), PumpStatus::Running);
-
-        // Unpaused live pump past STALL_TIMEOUT reports Stalled.
-        {
-            let mut guard = lock(&pump.inner);
-            guard.frame_interval = None;
         }
         assert_eq!(pump.status(), PumpStatus::Stalled);
-    }
-
-    /// A failed pump is ended now: the queue is emptied and it is not running,
-    /// so a spent retry lets the playback finish cleanly.
-    #[test]
-    fn fail_now_ends_the_pump_and_empties_its_queue() {
-        let mut pump = FramePump::default();
-        pump.fail_now("gone");
-        assert!(
-            matches!(pump.status(), PumpStatus::Failed(msg) if msg.contains("gone")),
-            "{:?}",
-            pump.status()
-        );
-        assert_eq!(pump.buffered().0, 0, "the queue is emptied");
-        assert!(!pump.is_running(), "the pump is not running any more");
-    }
-
-    #[test]
-    fn set_speed_ignores_non_finite_values() {
-        let pump = FramePump::default();
         {
             let mut guard = lock(&pump.inner);
-            guard.pace_fps = 15.0;
-            guard.frame_interval = Some(Duration::from_secs_f64(1.0 / 15.0));
+            guard.last_frame = Instant::now();
         }
-        let before = lock(&pump.inner).frame_interval;
-        pump.set_speed(f64::NAN);
-        pump.set_speed(f64::INFINITY);
-        pump.set_speed(f64::NEG_INFINITY);
-        assert_eq!(lock(&pump.inner).frame_interval, before);
+        assert_eq!(pump.status(), PumpStatus::Running);
     }
 
     #[test]
@@ -1422,7 +1046,9 @@ mod tests {
     #[test]
     fn pump_reports_stopped_after_stop() {
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 5);
+        // A dead address: the child either dies or stays silent; stopping
+        // ends the pump either way.
+        let _ = pump.start_live_with("rtsp://127.0.0.1:1/live", 16, 16, 5, RtspTransport::Tcp);
         pump.stop();
         assert_eq!(pump.status(), PumpStatus::Stopped);
         assert_eq!(pump.produced(), 0);
@@ -1435,43 +1061,11 @@ mod tests {
         // work from any bare thread.
         let handle = std::thread::spawn(|| {
             let mut pump = FramePump::default();
-            let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 10);
+            let _ = pump.start_live_with("rtsp://127.0.0.1:1/live", 16, 16, 10, RtspTransport::Tcp);
             pump.stop();
             assert_eq!(pump.status(), PumpStatus::Stopped);
         });
         handle.join().expect("pump thread must not panic");
-    }
-
-    #[test]
-    fn pump_speed_and_pause_state_round_trip() {
-        let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 2.0, 16, 16, 20);
-        // Speed + pause bookkeeping survives a (here failing) spawn.
-        assert!(!pump.is_paused());
-        pump.set_speed(0.5);
-        pump.set_paused(true);
-        assert!(pump.is_paused());
-        pump.set_paused(false);
-        assert!(!pump.is_paused());
-        pump.stop();
-        assert_eq!(pump.status(), PumpStatus::Stopped);
-        // stop() also clears the pause gate.
-        assert!(!pump.is_paused());
-    }
-
-    #[test]
-    fn start_live_clears_previous_file_pacing() {
-        let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 30);
-        assert!(lock(&pump.inner).frame_interval.is_some());
-        let _ = pump.start_live_with("rtsp://127.0.0.1:1/live", 16, 16, 15, RtspTransport::Tcp);
-        {
-            let guard = lock(&pump.inner);
-            assert!(guard.frame_interval.is_none());
-            assert_eq!(guard.pace_fps, 0.0);
-            assert!(guard.is_live);
-        }
-        pump.stop();
     }
 
     // -- Live-pump registry --------------------------------------------------
@@ -1521,10 +1115,6 @@ mod tests {
             spawned_at: Some(now),
             produced: 3,
             run_id: 1,
-            is_live: true,
-            frame_interval: None,
-            pace_fps: 0.0,
-            paused: false,
             stop: false,
         }))
     }
@@ -1633,153 +1223,31 @@ mod tests {
     }
 
     #[test]
-    fn file_pump_does_not_register_in_live_runs() {
+    #[cfg(unix)]
+    fn a_live_pump_registers_for_the_kill_registry() {
         let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 10);
+        // A gated launch keeps the child from starting (and ending) while the
+        // registration is checked: a real start could unregister again at once.
+        let (open, gate) = std::sync::mpsc::channel();
+        let slow = move || {
+            let _ = gate.recv();
+            StdCommand::new("sleep")
+                .args(["30"])
+                .stdout(Stdio::piped())
+                .spawn()
+        };
+        pump.run(slow, 12, (2, 2)).unwrap();
         let registered = live_runs()
             .lock()
             .map(|r| r.iter().any(|e| Arc::ptr_eq(&e.child, &pump.child_slot)))
             .unwrap_or(false);
         assert!(
-            !registered,
-            "local file replay pump must not register in LIVE_RUNS"
+            registered,
+            "a disconnect must be able to kill the live pump"
         );
+        open.send(()).unwrap();
         pump.stop();
     }
 
-    /// Frames as they come out, in order, until the pump ends and the queue
-    /// is empty.
-    #[cfg(unix)]
-    fn drain_patterns(pump: &FramePump, deadline: Instant) -> Vec<u8> {
-        let mut patterns = Vec::new();
-        let mut done = false;
-        while Instant::now() < deadline && !done {
-            while let Some(frame) = pump.next_frame() {
-                patterns.push(frame.rgb[0]);
-            }
-            done = matches!(
-                pump.status(),
-                PumpStatus::Finished | PumpStatus::Failed(_)
-            );
-            if !done {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        while let Some(frame) = pump.next_frame() {
-            patterns.push(frame.rgb[0]);
-        }
-        patterns
-    }
-
-    /// A file whose hardware decode starts and fails is retried once without
-    /// `-hwaccel` from where the frames stopped; the failure is remembered
-    /// only once the retry ended well, a broken file is not remembered, and a
-    /// stop during the retry window kills the child (C).
-    #[test]
-    #[cfg(unix)]
-    fn file_pump_retries_without_hwaccel_and_remembers() {
-        let _hw = crate::video::ffmpeg::lock_for_tests();
-        // The retry mechanism is the platform's, whatever this one decodes:
-        // force a hardware decoder so the mechanism runs here too.
-        let _platform = crate::video::ffmpeg::force_hwaccel_platform_for_tests(Some("d3d11va"));
-        let guard = crate::testdirs::TempDirGuard::new("pump-retry");
-        let dir = guard.path().to_path_buf();
-
-        // A hardware decode that fails before any frame: the retry starts over.
-        crate::video::ffmpeg::reset_hwaccel_failed_for_tests();
-        let log = dir.join("log1.txt");
-        let mut pump = FramePump::default();
-        pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub1", 0, 6, 1, 0, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
-        let patterns = drain_patterns(&pump, Instant::now() + Duration::from_secs(10));
-        assert_eq!(patterns, vec![b'B'; 6], "the retry's frames, in order");
-        let text = std::fs::read_to_string(&log).unwrap();
-        let calls: Vec<&str> = text.lines().collect();
-        assert_eq!(calls.len(), 2, "one retry: {calls:?}");
-        assert!(calls[0].contains("-hwaccel"), "{calls:?}");
-        assert!(!calls[1].contains("-hwaccel"), "{calls:?}");
-        // The retry ended well: the failure is remembered from now on.
-        assert!(crate::video::ffmpeg::hwaccel_failed());
-
-        // A hardware decode that fails after some frames: the retry continues
-        // at start + frames / fps, with no frame twice and none missing.
-        crate::video::ffmpeg::reset_hwaccel_failed_for_tests();
-        let log = dir.join("log2.txt");
-        let mut pump = FramePump::default();
-        pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub2", 3, 6, 1, 0, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
-        let patterns = drain_patterns(&pump, Instant::now() + Duration::from_secs(10));
-        assert_eq!(
-            patterns,
-            [b'A'; 3].into_iter().chain([b'B'; 6]).collect::<Vec<u8>>(),
-            "the frames continue where they stopped"
-        );
-        let text = std::fs::read_to_string(&log).unwrap();
-        let calls: Vec<&str> = text.lines().collect();
-        assert_eq!(calls.len(), 2, "{calls:?}");
-        assert!(
-            calls[1].contains("-ss 0.300"),
-            "the retry continues at 3 frames / 10 fps: {calls:?}"
-        );
-
-        // A really broken file still ends failed, after exactly one retry,
-        // and its failure is NOT remembered: the next file asks for hardware
-        // decoding again.
-        crate::video::ffmpeg::reset_hwaccel_failed_for_tests();
-        let log = dir.join("log3.txt");
-        let mut pump = FramePump::default();
-        pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub3", 0, 0, 1, 1, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
-        let until = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            let status = pump.status();
-            if matches!(status, PumpStatus::Failed(_)) {
-                break status;
-            }
-            assert!(Instant::now() < until, "never fails: {status:?}");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert!(matches!(status, PumpStatus::Failed(_)), "{status:?}");
-        let text = std::fs::read_to_string(&log).unwrap();
-        let calls: Vec<&str> = text.lines().collect();
-        assert_eq!(calls.len(), 2, "one retry, then the old status: {calls:?}");
-        assert!(
-            !crate::video::ffmpeg::hwaccel_failed(),
-            "a broken file must not switch hardware decoding off"
-        );
-        let log = dir.join("log4.txt");
-        let mut pump = FramePump::default();
-        pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub4", 0, 9, 1, 0, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
-        let patterns = drain_patterns(&pump, Instant::now() + Duration::from_secs(10));
-        assert_eq!(patterns, vec![b'B'; 9]);
-        let text = std::fs::read_to_string(&log).unwrap();
-        let calls: Vec<&str> = text.lines().collect();
-        assert_eq!(calls.len(), 2, "the next file tries hardware again: {calls:?}");
-        assert!(calls[0].contains("-hwaccel"), "{calls:?}");
-
-        // A stop during the retry window kills the child and stops the pump.
-        crate::video::ffmpeg::reset_hwaccel_failed_for_tests();
-        let log = dir.join("log5.txt");
-        let mut pump = FramePump::default();
-        pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub5", 3, 6, 1, 0, true, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
-        let until = Instant::now() + Duration::from_secs(5);
-        while pump.produced() < 3 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(pump.produced() >= 3, "the first frames arrive");
-        pump.stop();
-        assert!(
-            matches!(pump.status(), PumpStatus::Stopped),
-            "{:?}",
-            pump.status()
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        let text = std::fs::read_to_string(&log).unwrap();
-        let calls: Vec<&str> = text.lines().collect();
-        assert_eq!(calls.len(), 1, "the retry never started: {calls:?}");
-        // The guard removes the folder, pass or fail.
-    }
 }
