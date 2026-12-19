@@ -434,6 +434,18 @@ pub fn render(
             render_inner(ctx, state, ui_state, vp_ctx, ui);
         },
     );
+    if still_open {
+        // The Customize popup is its own opaque window over this one.
+        if let Some(stats) = crate::ui::replay_stats::show_customize_window(
+            egui_ctx,
+            egui::ViewportId::from_hash_of("mlm2pro_replay_stats_customize_alignment"),
+            &ui_state.settings.video.replay_stats,
+            state.replay.stats_controls_mut(),
+            scale_percent,
+        ) {
+            ctx.update_settings(|s| s.video.replay_stats = stats);
+        }
+    }
     let close_requested = std::mem::take(&mut state.close_requested);
     if std::mem::take(&mut state.start_requested) {
         WindowOutcome::SessionStarted
@@ -473,34 +485,56 @@ fn render_inner(
     }
 
     // --- top tab bar --------------------------------------------------------
-    ui.horizontal(|ui| {
-        if ui
-            .button("Close")
-            .on_hover_text("Close (stops all camera streams)")
-            .clicked()
-        {
-            vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let tabs = [
-                (VideoTab::Replay, "Shot Replays"),
-                (VideoTab::Alignment, "Alignment"),
-            ];
-            for (tab, label) in tabs {
-                let active = state.tab == tab;
-                let hover = match tab {
-                    VideoTab::Alignment => "Line up and level your launch monitor before hitting",
-                    VideoTab::Replay => "Watch saved shot videos",
-                };
-                if theme::pill_tab_button(ui, label, active, 32.0)
-                    .on_hover_text(hover)
-                    .clicked()
-                {
-                    state.show_tab(tab);
-                }
+    // The stats controls sit in this bar, just left of the tabs, and only on
+    // the Shot Replays page; the tabs are right-anchored, so they never move
+    // between pages. The "+N" is measured at the band's full width, the same
+    // width the browser's band packs at.
+    let stats_overflow =
+        crate::ui::replay_stats::overflow(ui, &ui_state.settings.video.replay_stats);
+    // The row is the toolbar's own height on both tabs, so the tabs and
+    // everything below them never move between pages.
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::TOOLBAR_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            if ui
+                .button("Close")
+                .on_hover_text("Close (stops all camera streams)")
+                .clicked()
+            {
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-        });
-    });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let tabs = [
+                    (VideoTab::Replay, "Shot Replays"),
+                    (VideoTab::Alignment, "Alignment"),
+                ];
+                for (tab, label) in tabs {
+                    let active = state.tab == tab;
+                    let hover = match tab {
+                        VideoTab::Alignment => "Line up and level your launch monitor before hitting",
+                        VideoTab::Replay => "Watch saved shot videos",
+                    };
+                    if theme::pill_tab_button(ui, label, active, 32.0)
+                        .on_hover_text(hover)
+                        .clicked()
+                    {
+                        state.show_tab(tab);
+                    }
+                }
+                if state.tab == VideoTab::Replay {
+                    if let Some(stats) = crate::ui::replay_stats::render_controls(
+                        ui,
+                        &ui_state.settings.video.replay_stats,
+                        state.replay.stats_controls_mut(),
+                        stats_overflow,
+                    ) {
+                        ctx.update_settings(|s| s.video.replay_stats = stats);
+                    }
+                }
+            });
+        },
+    );
     ui.separator();
 
     match state.tab {
@@ -518,9 +552,6 @@ fn render_inner(
             }
             if let Some(lossless) = state.replay.take_picked_lossless() {
                 ctx.update_settings(|s| s.video.lossless_compression = lossless);
-            }
-            if let Some(stats) = state.replay.take_picked_stats() {
-                ctx.update_settings(|s| s.video.replay_stats = stats);
             }
         }
     }

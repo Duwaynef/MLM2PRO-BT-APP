@@ -13,6 +13,9 @@ pub struct ReplayBrowser {
     /// Id of the selected shot.
     shot: Option<String>,
     player: ReplayPlayer,
+    /// The stats band's own state: its Customize popup and its drag, held
+    /// here so the host window's top bar and the band share one popup.
+    stats_controls: crate::ui::replay_stats::StatsControls,
 }
 
 impl ReplayBrowser {
@@ -31,9 +34,9 @@ impl ReplayBrowser {
         self.player.take_picked_lossless()
     }
 
-    /// See [`ReplayPlayer::take_picked_stats`].
-    pub fn take_picked_stats(&mut self) -> Option<crate::settings::ReplayStatsSettings> {
-        self.player.take_picked_stats()
+    /// The stats band's state, for the host window's top-bar controls.
+    pub fn stats_controls_mut(&mut self) -> &mut crate::ui::replay_stats::StatsControls {
+        &mut self.stats_controls
     }
 
     pub fn pause(&mut self) {

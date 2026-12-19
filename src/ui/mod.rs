@@ -29,7 +29,7 @@ mod putting_settings;
 mod putting_window;
 pub mod replay_player;
 mod replay_popup;
-mod replay_stats;
+pub(crate) mod replay_stats;
 mod replay_window;
 mod sessions;
 pub(crate) mod shot_metrics;
@@ -1533,6 +1533,16 @@ fn load_kofi_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 }
 
 
+/// The shape of the bars icon the Home cards' state button and the replay
+/// windows' stats size toggle draw: three bars, one bar, or a bar with the
+/// dot under it. One drawing, shared by both buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarsIcon {
+    ThreeBars,
+    OneBar,
+    BarWithDot,
+}
+
 /// The toolbar icon of the Home cards' state: three bars drawn, one bar
 /// collapsed, or the cards up in the bar itself.
 fn draw_cards_state_icon(
@@ -1540,6 +1550,27 @@ fn draw_cards_state_icon(
     rect: egui::Rect,
     color: egui::Color32,
     state: crate::settings::HomeCardsState,
+) {
+    draw_cards_icon(
+        painter,
+        rect,
+        color,
+        match state {
+            crate::settings::HomeCardsState::Expanded => BarsIcon::ThreeBars,
+            crate::settings::HomeCardsState::Collapsed => BarsIcon::OneBar,
+            crate::settings::HomeCardsState::TopBar => BarsIcon::BarWithDot,
+        },
+    );
+}
+
+/// [`BarsIcon`] drawn in a toolbar button's rect: the bars centred, the dot
+/// under the top bar. The same drawing the Home cards' state button uses,
+/// for every button that shows it.
+pub(crate) fn draw_cards_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: egui::Color32,
+    icon: BarsIcon,
 ) {
     let w = rect.width() * 0.6;
     let x = rect.center().x - w / 2.0;
@@ -1550,16 +1581,16 @@ fn draw_cards_state_icon(
             color,
         );
     };
-    match state {
-        crate::settings::HomeCardsState::Expanded => {
+    match icon {
+        BarsIcon::ThreeBars => {
             bar(rect.center().y - 7.0, 3.0);
             bar(rect.center().y - 1.5, 3.0);
             bar(rect.center().y + 4.0, 3.0);
         }
-        crate::settings::HomeCardsState::Collapsed => {
+        BarsIcon::OneBar => {
             bar(rect.center().y - 1.5, 3.0);
         }
-        crate::settings::HomeCardsState::TopBar => {
+        BarsIcon::BarWithDot => {
             bar(rect.min.y + 7.0, 3.0);
             painter.circle_filled(rect.center() + egui::vec2(0.0, 4.0), 2.0, color);
         }

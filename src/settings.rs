@@ -1107,34 +1107,54 @@ impl PreloadMode {
 }
 
 /// The size of the replay windows' stats band: how much room one value
-/// takes there. Compact is about half a card high with label and value side
-/// by side, Comfortable a full card, Expanded full cards on as many rows as
-/// the list needs.
+/// takes there. Slim is about half a card high with label and value side by
+/// side, Compact a full card, Expanded full cards on as many rows as the
+/// list needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum ReplayStatsSize {
     /// One row of about half-height cards: label and value side by side.
-    Compact,
+    Slim,
     /// One row of full cards: the label over the value.
     #[default]
-    Comfortable,
+    Compact,
     /// Full cards on as many rows as the turned-on list needs.
     Expanded,
 }
 
 impl ReplayStatsSize {
     pub const ALL: [ReplayStatsSize; 3] = [
+        ReplayStatsSize::Slim,
         ReplayStatsSize::Compact,
-        ReplayStatsSize::Comfortable,
         ReplayStatsSize::Expanded,
     ];
 
-    /// The name the size drop-down shows.
+    /// The name the size toggle's hover shows.
     pub fn label(self) -> &'static str {
         match self {
+            ReplayStatsSize::Slim => "Slim",
             ReplayStatsSize::Compact => "Compact",
-            ReplayStatsSize::Comfortable => "Comfortable",
             ReplayStatsSize::Expanded => "Expanded",
+        }
+    }
+
+    /// What the next click of the toggle makes: the cards button's own
+    /// order — Expanded -> Compact -> Slim -> Expanded.
+    pub fn next(self) -> Self {
+        match self {
+            ReplayStatsSize::Expanded => ReplayStatsSize::Compact,
+            ReplayStatsSize::Compact => ReplayStatsSize::Slim,
+            ReplayStatsSize::Slim => ReplayStatsSize::Expanded,
+        }
+    }
+
+    /// The bars icon the size toggle draws: the Home cards' state button's
+    /// own drawing — three bars, one bar, or the bar with the dot.
+    pub fn icon(self) -> crate::ui::BarsIcon {
+        match self {
+            ReplayStatsSize::Expanded => crate::ui::BarsIcon::ThreeBars,
+            ReplayStatsSize::Compact => crate::ui::BarsIcon::OneBar,
+            ReplayStatsSize::Slim => crate::ui::BarsIcon::BarWithDot,
         }
     }
 }
@@ -1195,7 +1215,7 @@ impl Default for ReplayStatsSettings {
                 .map(|id| ReplayStat::Metric(*id)),
         );
         Self {
-            size: ReplayStatsSize::Comfortable,
+            size: ReplayStatsSize::Compact,
             stats,
         }
     }

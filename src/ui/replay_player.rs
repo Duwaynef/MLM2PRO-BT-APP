@@ -243,11 +243,6 @@ pub(crate) struct ReplayPlayer {
     /// The lossless choice the user has just made, see
     /// [`Self::take_picked_lossless`].
     picked_lossless: Option<bool>,
-    /// The stats band's own state: its Customize popup and its drag.
-    stats_controls: crate::ui::replay_stats::StatsControls,
-    /// The stats band choice the user has just made — the size or the list —
-    /// see [`Self::take_picked_stats`].
-    picked_stats: Option<crate::settings::ReplayStatsSettings>,
     /// The slot of a clip that arrived while the shot is playing and whose
     /// pump is to start in its own pane, as soon as its properties are read.
     pending_join: Option<u8>,
@@ -318,8 +313,6 @@ impl ReplayPlayer {
             lossless: false,
             picked_preload: None,
             picked_lossless: None,
-            stats_controls: crate::ui::replay_stats::StatsControls::default(),
-            picked_stats: None,
             pending_join: None,
             pending_join_since: None,
             stall_restarts: [0, 0],
@@ -402,12 +395,6 @@ impl ReplayPlayer {
     /// The lossless choice the check box has just made, for the window to save.
     pub(crate) fn take_picked_lossless(&mut self) -> Option<bool> {
         self.picked_lossless.take()
-    }
-
-    /// The stats band choice the band has just made — the size, the list or
-    /// a reset — for the window to save.
-    pub(crate) fn take_picked_stats(&mut self) -> Option<crate::settings::ReplayStatsSettings> {
-        self.picked_stats.take()
     }
 
     /// Played to the end, with nothing more to come.
@@ -549,13 +536,7 @@ impl ReplayPlayer {
             let play = self.play_when_ready || self.playing;
             self.close();
             self.play_when_ready = play;
-            crate::ui::replay_stats::render_band(
-                ui,
-                shot,
-                stats,
-                &mut self.stats_controls,
-                &mut self.picked_stats,
-            );
+            crate::ui::replay_stats::render_band(ui, shot, stats);
             ui.separator();
             ffmpeg_notice::show(ui);
             return;
@@ -566,13 +547,7 @@ impl ReplayPlayer {
         // (open_clips), so a lost file shows as a missing picture, not as a
         // silently switched mode.
         self.tick(ui.ctx(), shot, shots_dir);
-        crate::ui::replay_stats::render_band(
-            ui,
-            shot,
-            stats,
-            &mut self.stats_controls,
-            &mut self.picked_stats,
-        );
+        crate::ui::replay_stats::render_band(ui, shot, stats);
         ui.add_space(6.0);
         self.render_angle_bar(ui, shot, shots_dir, id_prefix);
         ui.separator();
@@ -2735,13 +2710,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    rects = crate::ui::replay_stats::render_band(
-                        ui,
-                        &shot,
-                        &stats,
-                        &mut crate::ui::replay_stats::StatsControls::default(),
-                        &mut None,
-                    );
+                    rects = crate::ui::replay_stats::render_band(ui, &shot, &stats);
                 });
             });
             assert_eq!(rects.len(), expected, "every metric at {width}px");
@@ -2792,7 +2761,7 @@ mod tests {
     #[test]
     fn the_stats_band_takes_the_same_space_for_every_shot() {
         use crate::settings::{ReplayStatsSettings, ReplayStatsSize};
-        use crate::ui::replay_stats::{render_band, StatsControls};
+        use crate::ui::replay_stats::render_band;
         let full = every_value_shot("band-full", 0);
         let few = sample_shot("band-few", 0);
         // The whole default list: every measured value is turned on.
@@ -2807,8 +2776,6 @@ mod tests {
             shot: &StoredShot,
             stats: &ReplayStatsSettings,
         ) -> (Vec<egui::Rect>, egui::Rect) {
-            let mut controls = StatsControls::default();
-            let mut picked = None;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
@@ -2820,7 +2787,7 @@ mod tests {
             let mut probe = egui::Rect::NOTHING;
             let _full = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    rects = render_band(ui, shot, stats, &mut controls, &mut picked);
+                    rects = render_band(ui, shot, stats);
                     probe = ui
                         .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover())
                         .0;
@@ -2873,7 +2840,7 @@ mod tests {
     #[test]
     fn the_stats_band_draws_exactly_the_turned_on_stats() {
         use crate::settings::{ReplayStat, ReplayStatsSettings, ReplayStatsSize};
-        use crate::ui::replay_stats::{render_band, StatsControls};
+        use crate::ui::replay_stats::render_band;
         let full = every_value_shot("band-order", 0);
         let stats = ReplayStatsSettings::default();
         let ctx = egui::Context::default();
@@ -2883,8 +2850,6 @@ mod tests {
             shot: &StoredShot,
             stats: &ReplayStatsSettings,
         ) -> usize {
-            let mut controls = StatsControls::default();
-            let mut picked = None;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
@@ -2895,7 +2860,7 @@ mod tests {
             let mut n = 0;
             let _full = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    n = render_band(ui, shot, stats, &mut controls, &mut picked).len();
+                    n = render_band(ui, shot, stats).len();
                 });
             });
             n
@@ -2903,7 +2868,7 @@ mod tests {
         // The default Comfortable row only holds the first cards at this
         // width: the overflow is what the "+N" counts, and the two single-row
         // sizes never draw more than one row.
-        for size in [ReplayStatsSize::Compact, ReplayStatsSize::Comfortable] {
+        for size in [ReplayStatsSize::Slim, ReplayStatsSize::Compact] {
             let narrow = count(
                 &ctx,
                 660.0,
@@ -2929,7 +2894,7 @@ mod tests {
         // Turned down to the two rows that are not measurements: two cards,
         // whatever the shot carries.
         let only_two = ReplayStatsSettings {
-            size: ReplayStatsSize::Comfortable,
+            size: ReplayStatsSize::Compact,
             stats: vec![ReplayStat::Result, ReplayStat::Club],
         };
         assert_eq!(count(&ctx, 660.0, &full, &only_two), 2);
@@ -2937,7 +2902,7 @@ mod tests {
         // The user's order is the card order: reverse the two, the cards
         // reverse with them (same two rects, swapped ends).
         let swapped = ReplayStatsSettings {
-            size: ReplayStatsSize::Comfortable,
+            size: ReplayStatsSize::Compact,
             stats: vec![ReplayStat::Club, ReplayStat::Result],
         };
         assert_eq!(count(&ctx, 660.0, &full, &swapped), 2);
@@ -2950,7 +2915,7 @@ mod tests {
     #[test]
     fn the_videos_never_move_when_the_shot_has_many_or_few_values() {
         use crate::settings::ReplayStatsSettings;
-        use crate::ui::replay_stats::{render_band, StatsControls};
+        use crate::ui::replay_stats::render_band;
         let full = every_value_shot("shift-full", 0);
         let few = sample_shot("shift-few", 0);
         let ctx = egui::Context::default();
@@ -2963,8 +2928,6 @@ mod tests {
             shot: &StoredShot,
             stats: &ReplayStatsSettings,
         ) -> f32 {
-            let mut controls = StatsControls::default();
-            let mut picked = None;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
@@ -2975,7 +2938,7 @@ mod tests {
             let mut y = 0.0;
             let _full = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = render_band(ui, shot, stats, &mut controls, &mut picked);
+                    let _ = render_band(ui, shot, stats);
                     y = ui.cursor().min.y;
                 });
             });

@@ -16,6 +16,9 @@ pub struct ShotReplayWindowState {
     /// Cached viewport title so we don't format every frame.
     title: String,
     player: ReplayPlayer,
+    /// The stats band's own state: its Customize popup and its drag, held
+    /// here so the window's top bar and the band share one popup.
+    stats_controls: crate::ui::replay_stats::StatsControls,
     /// When it was asked for, and whether it was drawn since.
     requested: Instant,
     drawn: bool,
@@ -31,6 +34,7 @@ impl ShotReplayWindowState {
             shot_id: shot.id.clone(),
             title: format!("MLM2PRO — Shot Replay · {}", shot.id),
             player,
+            stats_controls: crate::ui::replay_stats::StatsControls::default(),
             requested: Instant::now(),
             drawn: false,
         }
@@ -116,8 +120,17 @@ pub fn render(
     if let Some(lossless) = state.player.take_picked_lossless() {
         ctx.update_settings(|s| s.video.lossless_compression = lossless);
     }
-    if let Some(stats) = state.player.take_picked_stats() {
-        ctx.update_settings(|s| s.video.replay_stats = stats);
+    if still_open {
+        // The Customize popup is its own opaque window over this one.
+        if let Some(stats) = crate::ui::replay_stats::show_customize_window(
+            egui_ctx,
+            egui::ViewportId::from_hash_of("mlm2pro_replay_stats_customize_replay"),
+            &ui_state.settings.video.replay_stats,
+            &mut state.stats_controls,
+            scale_percent,
+        ) {
+            ctx.update_settings(|s| s.video.replay_stats = stats);
+        }
     }
     if first && still_open {
         ctx.logger.info(format!(
@@ -153,18 +166,40 @@ fn render_body(
     let shots_dir = ctx.shots_dir();
 
     // --- header -------------------------------------------------------------
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(format!("Shot replay · {}", shot.id))
-                .strong()
-                .size(18.0),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Close").clicked() {
-                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
-    });
+    // The stats controls live in this top bar, right-aligned just left of
+    // Close; the title gives up width before they do (truncated, never
+    // pushed). The "+N" is measured at the band's full width, the same
+    // width the band below packs at.
+    let overflow =
+        crate::ui::replay_stats::overflow(ui, &ui_state.settings.video.replay_stats);
+    // The row is the toolbar's own height on every page and size, so the
+    // title, the controls and everything below them never move.
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::TOOLBAR_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let row_w = ui.available_width();
+            let title_max = (row_w - 360.0).max(60.0);
+            let title = crate::ui::video_tiles::truncate_label(
+                &format!("Shot replay · {}", shot.id),
+                title_max,
+            );
+            ui.label(egui::RichText::new(title).strong().size(18.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if let Some(stats) = crate::ui::replay_stats::render_controls(
+                    ui,
+                    &ui_state.settings.video.replay_stats,
+                    &mut state.stats_controls,
+                    overflow,
+                ) {
+                    ctx.update_settings(|s| s.video.replay_stats = stats);
+                }
+            });
+        },
+    );
     ui.separator();
 
     state.player.preload = ui_state.settings.video.preload_mode;
