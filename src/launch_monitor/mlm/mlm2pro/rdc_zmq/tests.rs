@@ -1362,6 +1362,9 @@ fn session_and_club_info_stashed_before_ready_and_club_dr_maps_to_d() {
     assert_eq!(map_gspro_club_to_mlm(" dr "), "D");
     assert_eq!(map_gspro_club_to_mlm("7i"), "7I");
     assert_eq!(map_gspro_club_to_mlm("PW"), "PW");
+    // The putter never goes to the unit: it rides as the driver.
+    assert_eq!(map_gspro_club_to_mlm("PT"), "D");
+    assert_eq!(map_gspro_club_to_mlm("pt"), "D");
 }
 
 #[test]
@@ -2053,6 +2056,25 @@ async fn late_club_data_updates_the_record_not_the_simulator() {
         .unwrap()
         .recent_club
         .is_none());
+    let _ = std::fs::remove_dir_all(&client.ctx.data_dir);
+}
+
+/// The simulator has PT selected: the unit was told the driver and echoes
+/// the driver back, but the shot is stored as the putter the simulator
+/// selected — the wire mapping never touches the app's own club, and no
+/// driver-to-putter back-map is invented for it.
+#[tokio::test]
+async fn a_putt_selected_shot_stays_pt_even_when_the_unit_echoes_driver() {
+    let (_guard, client, mut rx) = shot_client("putt-echo", false, false);
+    client.ctx.set_gspro_club("PT");
+    let mut chain = RdcChain::new();
+    // The unit's shot event carries the club it was told: the driver.
+    let mut event = ball_event(60.0);
+    event["Data"]["ClubType"] = json!("D");
+    client.handle_shot_parameters(&mut chain, &event);
+    let shot = next_shot(&mut rx).expect("sent without waiting");
+    let record = crate::open_connect::shot_record_from_msg(&shot, &client.ctx, "Success");
+    assert_eq!(record.club, "PT");
     let _ = std::fs::remove_dir_all(&client.ctx.data_dir);
 }
 

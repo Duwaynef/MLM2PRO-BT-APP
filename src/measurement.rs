@@ -131,10 +131,14 @@ pub fn calculate_smash_factor(ball_speed: f64, club_head_speed: f64) -> f64 {
 }
 
 /// Map a GSPro club code to the MLM wire club code (trimmed uppercase;
-/// driver shorthand `"DR"` and empty strings default to `"D"`).
+/// driver shorthand `"DR"`, empty strings and the putter `"PT"` all
+/// default to `"D"`). The unit never gets a putter code: the app keeps
+/// PT as the putter on its own side (putting start, badges, filters and
+/// the stored club come from the simulator's selection, never from the
+/// unit's echo), and only the code that goes to the unit changes.
 pub fn map_gspro_club_to_mlm(club: &str) -> String {
     let trimmed = club.trim().to_uppercase();
-    if trimmed.is_empty() || trimmed == "DR" {
+    if trimmed.is_empty() || trimmed == "DR" || trimmed == "PT" {
         "D".to_string()
     } else {
         trimmed
@@ -388,6 +392,11 @@ mod tests {
         assert_eq!(map_gspro_club_to_mlm("PW"), "PW");
         assert_eq!(map_gspro_club_to_mlm("P"), "P");
         assert_eq!(map_gspro_club_to_mlm("_7I"), "_7I");
+        // The putter never goes to the unit: it rides as the driver. The
+        // app's own PT handling (putting, badges, stored club) is separate.
+        assert_eq!(map_gspro_club_to_mlm("PT"), "D");
+        assert_eq!(map_gspro_club_to_mlm("pt"), "D");
+        assert_eq!(map_gspro_club_to_mlm(" Pt "), "D");
 
         assert_eq!(map_gspro_handed_to_mlm("LEFT"), 0);
         assert_eq!(map_gspro_handed_to_mlm("LH"), 0);
