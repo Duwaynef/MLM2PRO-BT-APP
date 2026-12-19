@@ -488,6 +488,7 @@ fn summarize(shots: &Path, id: String, stored: &[StoredShot]) -> (i64, SessionSu
 /// `2` = Impact Vision); `None` fills the first free slot. One shot's `9012`
 /// swing video and `9002` Impact Vision clip carry the two angles; a clip
 /// whose slot is already taken is ignored (`Ok(None)`), never overwritten.
+///
 pub fn attach_shot_video(
     shots: &Path,
     stored: &mut StoredShot,
@@ -793,6 +794,83 @@ mod tests {
         assert_eq!(loaded[0].shot, newer.shot);
         assert!((loaded[0].shot.ball_speed - 163.2).abs() < f64::EPSILON);
         assert_eq!(loaded[0].clip_fps, DEFAULT_CLIP_FPS);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The measured flight path is stored with the shot and comes back; a
+    /// shot without one writes no key at all, and a file from before the key
+    /// existed loads as "no measured path" — old shots and other monitors
+    /// read exactly as before.
+    #[test]
+    fn the_measured_flight_path_is_stored_and_old_files_load_without_it() {
+        let (_keep, dir) = temp_shots_dir("flight-path");
+        let shots = shots_dir(&dir);
+
+        let mut with_path = sample_shot(1, 10);
+        with_path.shot.flight_path = Some(crate::flight_path::FlightPath {
+            x: [0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            y: [0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            z: [2.35, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            duration_secs: 1.375,
+        });
+        let without = sample_shot(2, 900);
+        save_shot(&shots, &with_path).expect("save with path");
+        save_shot(&shots, &without).expect("save without");
+
+        let loaded = load_shots(&shots);
+        assert_eq!(loaded.len(), 2);
+        // Newest first: the shot without a path is the newer one.
+        assert_eq!(loaded[0].shot.flight_path, None);
+        assert_eq!(loaded[1].shot.flight_path, with_path.shot.flight_path);
+
+        // The file of a shot without a path carries no key; the one with it
+        // carries the full path.
+        let plain_json =
+            std::fs::read_to_string(shots.join(&without.id).join(SHOT_META_FILE)).unwrap();
+        assert!(!plain_json.contains("flight_path"), "{plain_json}");
+        let path_json =
+            std::fs::read_to_string(shots.join(&with_path.id).join(SHOT_META_FILE)).unwrap();
+        assert!(path_json.contains("\"flight_path\""), "{path_json}");
+
+        // A hand-written file from before the key existed: it loads, and the
+        // shot reads as having no measured path.
+        let legacy_dir = shots.join("shot-20200101-000000-3");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy = serde_json::json!({
+            "id": "shot-20200101-000000-3",
+            "created_at": 1_577_836_800_i64,
+            "shot": {
+                "shot_number": 3,
+                "result": "Good",
+                "club": "7I",
+                "smash_factor": 1.2,
+                "club_speed": 90.0,
+                "ball_speed": 108.0,
+                "spin_axis": 5.0,
+                "spin_rate": 2900.0,
+                "hla": -1.0,
+                "vla": 15.0,
+                "back_spin": 2890.0,
+                "side_spin": 253.0,
+            },
+            "clip_fps": 40,
+            "angle1": null,
+            "angle2": null,
+            "session": "",
+            "video": "none",
+        });
+        std::fs::write(
+            legacy_dir.join(SHOT_META_FILE),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let all = load_shots(&shots);
+        let legacy = all
+            .iter()
+            .find(|s| s.id == "shot-20200101-000000-3")
+            .expect("the old file loads");
+        assert_eq!(legacy.shot.flight_path, None);
 
         std::fs::remove_dir_all(&dir).ok();
     }

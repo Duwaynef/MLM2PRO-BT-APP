@@ -7,6 +7,7 @@ mod ball_flight;
 mod ble;
 mod crash;
 mod external;
+mod flight_path;
 mod launch_monitor;
 mod log_export;
 mod logger;

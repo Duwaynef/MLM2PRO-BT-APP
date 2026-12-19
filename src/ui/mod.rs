@@ -2790,6 +2790,7 @@ mod tests {
             dynamic_loft: Some(11.8),
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
+            flight_path: None,
         };
         let stored =
             crate::shot_store::StoredShot::new("shot-probe".into(), std::time::UNIX_EPOCH, max);
@@ -2875,6 +2876,7 @@ mod tests {
             dynamic_loft: Some(11.8),
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
+            flight_path: None,
         };
         let stored = crate::shot_store::StoredShot::new(
             "shot-gaps".into(),
@@ -2967,6 +2969,7 @@ mod tests {
             dynamic_loft: Some(11.8),
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
+            flight_path: None,
         };
         let stored =
             crate::shot_store::StoredShot::new("shot-bands".into(), std::time::UNIX_EPOCH, max);
@@ -3085,6 +3088,7 @@ mod tests {
             dynamic_loft: Some(11.8),
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
+            flight_path: None,
         };
         let stored = crate::shot_store::StoredShot::new(
             "shot-pad".into(),
@@ -3156,6 +3160,7 @@ mod tests {
             dynamic_loft: Some(11.8),
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
+            flight_path: None,
         };
         let stored =
             crate::shot_store::StoredShot::new("shot-home".into(), std::time::UNIX_EPOCH, max);
@@ -4586,6 +4591,7 @@ mod tests {
             descent_angle: Some(42.0),
             impact_horizontal: Some(0.5),
             impact_vertical: Some(-0.5),
+            flight_path: None,
         };
         let mut test = WindowTest::new("maxvalues");
         let mut stored =

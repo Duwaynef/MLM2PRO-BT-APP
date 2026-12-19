@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::launch_monitor::mlm2pro::{file_transfer, riff, settings::BallType};
+use crate::flight_path::FlightPath;
 use crate::logger::LogLevel;
 use crate::measurement::{round1, some_if_measured, M_TO_YD, MS_TO_MPH};
 use crate::open_connect::{
@@ -374,6 +375,14 @@ pub fn build_rdc_open_connect_shot(
         side_carry: some_if_measured(shot.side_carry).map(|m| round1(m * M_TO_YD)),
         apex: some_if_measured(shot.apex).map(|m| round1(m * M_TO_YD)),
         descent_angle: some_if_measured(shot.decent_angle).map(round1),
+        // The unit's measured flight trace, when this shot carries one: the
+        // polynomials and the valid duration it sent with the shot. Without
+        // them (or with anything malformed) there is no measured path and
+        // the app draws what it drew before.
+        flight_path: shot
+            .trace_poly_coeffs_xyz
+            .as_ref()
+            .and_then(|coeffs| FlightPath::from_wire(coeffs, shot.trace_last_time)),
     };
 
     OpenConnectApiMessage::new_shot(

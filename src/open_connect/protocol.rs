@@ -97,6 +97,12 @@ pub struct LmShotExtras {
     pub side_carry: Option<f64>,
     pub apex: Option<f64>,
     pub descent_angle: Option<f64>,
+    /// The unit's measured flight path for this shot, when it sent one with
+    /// the shot (`TracePolyCoeffsXYZ` + `TraceLastTime`): the Last Shot
+    /// window's flight line draws it instead of its estimate. `None` for
+    /// shots without one — older files, other monitors, a unit that sent no
+    /// trace.
+    pub flight_path: Option<crate::flight_path::FlightPath>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -729,6 +735,7 @@ pub fn shot_record_from_msg(
         side_carry: msg.lm_extras.side_carry,
         apex: msg.lm_extras.apex,
         descent_angle: msg.lm_extras.descent_angle,
+        flight_path: msg.lm_extras.flight_path,
         face_angle: msg.club_data.as_ref().and_then(|c| c.face_to_target),
         dynamic_loft: msg.club_data.as_ref().and_then(|c| c.loft),
         impact_horizontal: msg.club_data.as_ref().and_then(|c| c.impact_horizontal),

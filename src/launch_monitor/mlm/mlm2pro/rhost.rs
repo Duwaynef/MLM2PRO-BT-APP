@@ -377,6 +377,8 @@ pub fn build_open_connect_shot(
         side_carry: some_if_measured(shot.side_carry).map(|m| round1(m * M_TO_YD)),
         apex: some_if_measured(shot.apex).map(|m| round1(m * M_TO_YD)),
         descent_angle: some_if_measured(shot.decent_angle).map(round1),
+        // This path's shots carry no flight trace: no measured path.
+        flight_path: None,
     };
 
     OpenConnectApiMessage::new_shot(

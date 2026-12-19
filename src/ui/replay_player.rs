@@ -3392,6 +3392,7 @@ mod tests {
             dynamic_loft: Some(11.8),
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
+            flight_path: None,
         };
         shot
     }

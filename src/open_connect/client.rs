@@ -5009,6 +5009,12 @@ mod tests {
             side_carry: Some(4.0),
             apex: Some(88.0),
             descent_angle: Some(41.0),
+            flight_path: Some(crate::flight_path::FlightPath {
+                x: [0.1; 7],
+                y: [0.2; 7],
+                z: [0.3; 7],
+                duration_secs: 1.5,
+            }),
         });
         let record = shot_record_from_msg(&msg, &ctx, "Good");
         assert_eq!(record.carry, Some(240.0));
@@ -5016,6 +5022,8 @@ mod tests {
         assert_eq!(record.side_carry, Some(4.0));
         assert_eq!(record.apex, Some(88.0));
         assert_eq!(record.descent_angle, Some(41.0));
+        // The measured flight path rides along into the stored record too.
+        assert!(record.flight_path.is_some());
         assert_eq!(record.face_angle, Some(-0.8));
         assert_eq!(record.dynamic_loft, Some(24.7));
         assert_eq!(record.impact_horizontal, Some(0.25));
