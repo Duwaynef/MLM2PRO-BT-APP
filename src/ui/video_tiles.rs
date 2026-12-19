@@ -21,7 +21,7 @@ pub enum PackMode {
 }
 
 /// The two clips packed into `area` with the least waste: equal heights and
-/// widths proportional to the real aspects side by side, or equal widths and
+/// widths proportional to their aspects side by side, or equal widths and
 /// heights proportional stacked. The block is centred in `area`; a clip whose
 /// texture is not known yet counts as 16:9. The gap is between the tiles.
 pub fn pack_two(
@@ -174,6 +174,16 @@ pub fn paint_tile(
     // theme and contrast level paints the tile the way the page does.
     let palette = theme::Palette::of(ui.ctx());
     ui.painter().rect_filled(rect, 6.0, palette.surface);
+    if tex.as_ref().is_none_or(|t| t.size()[0] == 0 || t.size()[1] == 0) {
+        // An empty or still-loading tile keeps a soft, theme-aware frame:
+        // the space it holds reads as video space before the first picture.
+        ui.painter().rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
+    }
     if let Some(t) = tex.as_ref() {
         let [tw, th] = t.size();
         if tw > 0 && th > 0 {

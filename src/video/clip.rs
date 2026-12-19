@@ -105,6 +105,20 @@ pub fn known_dims(slot: u8) -> Option<(u32, u32)> {
         .flatten()
 }
 
+/// The sizes the two cameras are built to record: the Shot Vision camera
+/// (slot 1, the swing) 1536x1440, the Impact Vision camera (slot 2) 480x640.
+pub const DEFAULT_SLOT_DIMS: [(u32, u32); 2] = [(1536, 1440), (480, 640)];
+
+/// The size to lay a slot's (1 or 2) video out with before its clip is read:
+/// what the slot's earlier clips measured this run, else the built-in
+/// [`DEFAULT_SLOT_DIMS`]. Always a usable size, so every video layout has its
+/// final rectangles and orientation from the first frame it is drawn — a clip
+/// that arrives later lands in the space already reserved for it.
+pub fn preset_dims(slot: u8) -> (u32, u32) {
+    let idx = (slot.saturating_sub(1) as usize).min(1);
+    known_dims(slot).unwrap_or(DEFAULT_SLOT_DIMS[idx])
+}
+
 /// Test hook: whether the players' automatic remembering is paused, so a
 /// test of the cache itself is not written under by a playback running at
 /// the same time.
@@ -176,6 +190,39 @@ pub struct DimsFreezeGuard {
 
 #[cfg(test)]
 impl Drop for DimsFreezeGuard {
+    fn drop(&mut self) {
+        DIMS_FROZEN.store(false, Ordering::SeqCst);
+        let mut slots = SLOT_DIMS.lock().unwrap_or_else(|e| e.into_inner());
+        slots[0] = self.prev[0];
+        slots[1] = self.prev[1];
+    }
+}
+
+/// Test hook: put both slots into a first run's state — nothing remembered,
+/// and nothing can be remembered until the guard drops — so a test can pin
+/// the layout of an app that has just started. The guard restores the
+/// previous sizes and recording.
+#[cfg(test)]
+pub fn first_run_dims_for_tests() -> DimsFirstRunGuard {
+    let prev = {
+        let slots = SLOT_DIMS.lock().unwrap_or_else(|e| e.into_inner());
+        [slots[0], slots[1]]
+    };
+    DIMS_FROZEN.store(true, Ordering::SeqCst);
+    let mut slots = SLOT_DIMS.lock().unwrap_or_else(|e| e.into_inner());
+    slots[0] = None;
+    slots[1] = None;
+    DimsFirstRunGuard { prev }
+}
+
+/// See [`first_run_dims_for_tests`].
+#[cfg(test)]
+pub struct DimsFirstRunGuard {
+    prev: [Option<(u32, u32)>; 2],
+}
+
+#[cfg(test)]
+impl Drop for DimsFirstRunGuard {
     fn drop(&mut self) {
         DIMS_FROZEN.store(false, Ordering::SeqCst);
         let mut slots = SLOT_DIMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -804,6 +851,34 @@ At least one output file must be specified";
         remember_dims(2, 0, 7);
         assert_eq!(known_dims(1), Some((4321, 1234)));
         assert_ne!(known_dims(2), Some((0, 7)), "an unusable size is ignored");
+    }
+
+    /// The size a layout is built from before any clip is read: the built-in
+    /// ones on a first run — the cameras' own — then what the slot's clips
+    /// measured. The first-run state forgets and blocks recording until the
+    /// guard drops.
+    #[test]
+    fn preset_dims_is_the_builtin_until_a_clip_measures() {
+        let _dims = dims_test_lock_for_tests();
+        assert_eq!(
+            DEFAULT_SLOT_DIMS,
+            [(1536, 1440), (480, 640)],
+            "the built-in sizes are the two cameras' own"
+        );
+        let first_run = first_run_dims_for_tests();
+        assert_eq!(preset_dims(1), DEFAULT_SLOT_DIMS[0]);
+        assert_eq!(preset_dims(2), DEFAULT_SLOT_DIMS[1]);
+        // Nothing can be remembered in a first run's state...
+        remember_dims(1, 1920, 1080);
+        assert_eq!(preset_dims(1), DEFAULT_SLOT_DIMS[0]);
+        drop(first_run);
+        // ...and once the run has measured a slot, layouts take what it
+        // measured (the freeze pins the sizes and blocks other writes, as
+        // every dims test holds the lock above).
+        let frozen = freeze_dims_for_tests([(1920, 1080), (720, 480)]);
+        assert_eq!(preset_dims(1), (1920, 1080));
+        assert_eq!(preset_dims(2), (720, 480));
+        drop(frozen);
     }
 
     /// While the clip is held, the probe still runs but no frame is read:

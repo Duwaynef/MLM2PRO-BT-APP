@@ -94,8 +94,8 @@ impl Drop for TimeoutsGuard {
 pub(crate) use clip::tests as clip_tests;
 #[cfg(test)]
 pub(crate) use clip::{
-    dims_recording_paused_for_tests, dims_test_lock_for_tests, freeze_dims_for_tests,
-    pause_dims_recording_for_tests,
+    dims_recording_paused_for_tests, dims_test_lock_for_tests, first_run_dims_for_tests,
+    freeze_dims_for_tests, pause_dims_recording_for_tests,
 };
 /// Test hooks of the private `ffmpeg` module, for tests outside `video/`.
 /// The failure-flag lock is platform-neutral and some tests on every surface
@@ -105,7 +105,7 @@ pub(crate) use clip::{
 pub(crate) use ffmpeg::lock_for_tests;
 #[cfg(all(test, unix))]
 pub(crate) use ffmpeg::{reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
-pub use clip::{known_dims, remember_dims, ClipFrames, ClipInfo};
+pub use clip::{preset_dims, remember_dims, ClipFrames, ClipInfo};
 pub(crate) use ffmpeg::{find_ffmpeg_for_host, warm_up};
 #[allow(unused_imports)]
 pub use ffmpeg::{

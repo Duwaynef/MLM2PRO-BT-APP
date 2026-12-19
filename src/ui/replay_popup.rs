@@ -205,8 +205,9 @@ impl ReplayPopup {
             ui.painter().rect_filled(area, 0.0, egui::Color32::BLACK);
             if let Some(shot) = &shot {
                 let dir = ctx.shots_dir();
+                // The popup carries no borders: the video fills its window.
                 self.player
-                    .show_bare(&mut ui, area, shot, &dir, settings.popup_layout);
+                    .show_bare(&mut ui, area, shot, &dir, settings.popup_layout, false);
             }
             done = if adjusting {
                 self.adjust_controls(&mut ui, area, ctx, &mut window)

@@ -273,10 +273,12 @@ pub(crate) struct ReplayPlayer {
     reached_eof: bool,
     /// Last repaint stamp while actively running — drives [`ReplayTimeline::advance`].
     last_tick: Option<Instant>,
-    /// Height of the transport rows on the last frame (space kept free under
-    /// the video).
-    transport_h: f32,
     ffmpeg: FfmpegCheck,
+    /// Test hook: the tile rectangles the last [`Self::render_tiles`] or
+    /// [`Self::show_bare`] call laid out, in pane order — the layout must be
+    /// identical before a clip arrives and after it lands.
+    #[cfg(test)]
+    tile_rects_for_tests: Vec<egui::Rect>,
 }
 
 impl Default for ReplayPlayer {
@@ -313,8 +315,9 @@ impl ReplayPlayer {
             tile_px: egui::Vec2::ZERO,
             reached_eof: false,
             last_tick: None,
-            transport_h: DEFAULT_TRANSPORT_H,
             ffmpeg: FfmpegCheck::default(),
+            #[cfg(test)]
+            tile_rects_for_tests: Vec::new(),
         }
     }
 
@@ -381,6 +384,12 @@ impl ReplayPlayer {
     }
 
     /// Only the video, filling `area`, for [`crate::ui::replay_popup`].
+    /// Only the video, filling `area`, for the Last Shot window and the shot
+    /// popup. `borders` marks the space an empty or still-loading pane holds
+    /// with a soft, theme-aware frame (and says "No video" when the shot has
+    /// none): the Last Shot window asks for it, the popup has no borders.
+    /// The layout is the slots' preset space — final from the first frame,
+    /// whatever the clips' real sizes turn out to be.
     pub(crate) fn show_bare(
         &mut self,
         ui: &mut egui::Ui,
@@ -388,6 +397,7 @@ impl ReplayPlayer {
         shot: &StoredShot,
         shots_dir: &Path,
         layout: ReplayLayout,
+        borders: bool,
     ) {
         self.show_new_clips(shot, shots_dir);
         // The angle stays what the user or the record picked; the pumps
@@ -397,9 +407,10 @@ impl ReplayPlayer {
         self.tick(ui.ctx(), shot, shots_dir);
         let both = self.angle == ReplayAngle::SideBySide;
         let [a, b] = if both {
-            // Pack by the real clip aspects, so the bars are as small as the
-            // window allows; Automatic picks the orientation by the window's
-            // shape, the stored picks stay what they say.
+            // Pack by the slots' preset aspects, so the bars are as small as
+            // the window allows and the pack never changes when a clip
+            // arrives; Automatic picks the orientation by the window's shape,
+            // the stored picks stay what they say.
             let aspects = self.dual_aspects();
             let mode = match layout {
                 ReplayLayout::Automatic => pick_pack_mode(area, aspects[0], aspects[1]),
@@ -411,6 +422,13 @@ impl ReplayPlayer {
             [area, area]
         };
         self.tile_px = a.size() * ui.ctx().pixels_per_point();
+        #[cfg(test)]
+        {
+            self.tile_rects_for_tests = if both { vec![a, b] } else { vec![a] };
+        }
+        // The shot's own video state: a clip attached or still expected makes
+        // an empty pane a loading one; nothing at all makes it "No video".
+        let has_video = shot.video_count() > 0 || shot.video == VideoFlag::Expected;
         let playing = self.playing;
         let tiles = [
             (&mut self.tile_a, &self.pump_a, a, "popup_a"),
@@ -418,7 +436,29 @@ impl ReplayPlayer {
         ];
         for (tile, pump, rect, id) in tiles.into_iter().take(if both { 2 } else { 1 }) {
             tile.next_picture(ui.ctx(), id, pump, playing);
-            let Some(tex) = &tile.tex else { continue };
+            let Some(tex) = &tile.tex else {
+                if borders {
+                    // The soft frame reads as held video space while the pane
+                    // has no picture yet, in the theme's own colours.
+                    let palette = theme::Palette::of(ui.ctx());
+                    ui.painter().rect_stroke(
+                        rect,
+                        6.0,
+                        egui::Stroke::new(1.0_f32, palette.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    if !has_video {
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "No video",
+                            egui::FontId::proportional(15.0),
+                            palette.muted,
+                        );
+                    }
+                }
+                continue;
+            };
             let [w, h] = tex.size();
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
             let rect = fit_aspect_inside(rect, w as f32 / h.max(1) as f32);
@@ -500,8 +540,13 @@ impl ReplayPlayer {
         }
         // A single video choice is that video, whatever else arrives: the
         // other clip does not switch the view, and a missing pick stays the
-        // no-video state until its own clip is there.
-        let angle = if self.preferred == ReplayAngle::SideBySide {
+        // no-video state until its own clip is there. Both videos stay laid
+        // out while the record can still deliver the missing clip — a clip
+        // that arrives late joins its own pane instead of moving the layout
+        // — and only fall back to what is there once nothing more is coming.
+        let angle = if self.preferred == ReplayAngle::SideBySide
+            && shot.video != VideoFlag::Expected
+        {
             self.preferred.or_available(shot, Some(shots_dir))
         } else {
             self.preferred
@@ -1176,42 +1221,23 @@ impl ReplayPlayer {
         });
     }
 
-    /// The real aspect of each tile: what its clip measured — the clip's own
-    /// properties once it is open, else this run's memory of the slot's
-    /// earlier clips — or its texture once there is one. NaN until none is
-    /// known, so the packers fall back to 16:9.
+    /// The shape (width / height) each pane is laid out with: the slot's
+    /// preset size — what the slot's earlier clips measured, else the built-in
+    /// default ([`crate::video::preset_dims`]) — never a clip that is still on
+    /// its way. The layout is therefore final from the first frame the window
+    /// is drawn, and a clip that arrives later lands in the space already
+    /// reserved for it instead of moving it.
     pub(crate) fn dual_aspects(&self) -> [f32; 2] {
         let slots = self.slots_for_angle();
-        let aspect =
-            |slot: Option<u8>,
-             clip: &Option<ClipFrames>,
-             tex: &Option<egui::TextureHandle>| {
-                if let Some(info) = clip.as_ref().and_then(ClipFrames::info) {
-                    if info.height > 0 {
-                        return info.width as f32 / info.height as f32;
-                    }
-                }
-                if let Some((w, h)) = slot.and_then(crate::video::known_dims) {
-                    if h > 0 {
-                        return w as f32 / h as f32;
-                    }
-                }
-                match tex {
-                    Some(t) => {
-                        let [w, h] = t.size();
-                        if h > 0 {
-                            w as f32 / h as f32
-                        } else {
-                            f32::NAN
-                        }
-                    }
-                    None => f32::NAN,
-                }
-            };
-        [
-            aspect(slots[0], &self.clip_a, &self.tile_a.tex),
-            aspect(slots[1], &self.clip_b, &self.tile_b.tex),
-        ]
+        let aspect = |slot: Option<u8>| match slot {
+            Some(slot) => {
+                let (w, h) = crate::video::preset_dims(slot);
+                w as f32 / h as f32
+            }
+            // The unused pane of a single view: no shape of its own.
+            None => f32::NAN,
+        };
+        [aspect(slots[0]), aspect(slots[1])]
     }
 
     /// Remember what the clips measured, so a window can size itself to them
@@ -1239,9 +1265,10 @@ impl ReplayPlayer {
         !self.playing && self.tile_a.tex.is_none() && self.tile_b.tex.is_none()
     }
 
-    /// The shape (width / height) of everything [`Self::show_bare`] shows, once
-    /// the pictures are known. Automatic arranges two videos as they fit best
-    /// into a window of size `base`.
+    /// The shape (width / height) everything [`Self::show_bare`] shows, from
+    /// the slots' preset sizes — final from the first frame, so the popup
+    /// window takes its shape once and keeps it. Automatic arranges two
+    /// videos as they fit best into a window of size `base`.
     pub(crate) fn content_aspect(&self, layout: ReplayLayout, base: egui::Vec2) -> Option<f32> {
         let [a, b] = self.dual_aspects();
         if self.angle != ReplayAngle::SideBySide {
@@ -1261,7 +1288,7 @@ impl ReplayPlayer {
     }
 
     /// Single or side-by-side video tiles filling the available width, packed
-    /// by the real clip aspects, leaving room below for
+    /// by the slots' preset aspects, leaving room below for
     /// [`Self::render_transport`]. Returns whether a video was clicked.
     pub(crate) fn render_tiles(&mut self, ui: &mut egui::Ui, id_prefix: &str) -> bool {
         let mut clicked = false;
@@ -1269,15 +1296,18 @@ impl ReplayPlayer {
         // Both panes whenever the angle shows both, even while the second
         // clip is still on its way: the layout is laid out from the start.
         let two_up = self.angle == ReplayAngle::SideBySide;
-        // The video gives way, so that the controls below stay in the window.
+        // The video gives way to a fixed band for the controls below, so the
+        // tiles' space is final from the first frame and the transport never
+        // moves them (it is drawn within the same band).
         let spacing = ui.spacing().item_spacing.y;
-        let avail_h = (frame.y - self.transport_h - spacing).max(DUAL_TILE_MIN_H);
+        let avail_h = (frame.y - DEFAULT_TRANSPORT_H - spacing).max(DUAL_TILE_MIN_H);
         let tiles = if two_up { 2.0 } else { 1.0 };
         self.tile_px = egui::vec2(frame.x / tiles, avail_h) * ui.ctx().pixels_per_point();
         if two_up {
             let id_a = format!("{id_prefix}_angle1");
             let id_b = format!("{id_prefix}_angle2");
-            // Pack the two clips by their real aspects: equal heights and
+            // Pack the two clips by their slots' preset aspects: equal heights
+            // and
             // proportional widths side by side, or equal widths and
             // proportional heights stacked, whichever fills the room better.
             let area =
@@ -1286,6 +1316,10 @@ impl ReplayPlayer {
             let mode = pick_pack_mode(area, aspects[0], aspects[1]);
             let [ra, rb] = pack_two(area, aspects[0], aspects[1], DUAL_VIEW_GAP, mode);
             self.tile_px = ra.size() * ui.ctx().pixels_per_point();
+            #[cfg(test)]
+            {
+                self.tile_rects_for_tests = vec![ra, rb];
+            }
             if mode == PackMode::SideBySide {
                 let gap = (rb.min.x - ra.max.x).max(0.0);
                 ui.horizontal(|ui| {
@@ -1358,6 +1392,14 @@ impl ReplayPlayer {
                 ReplayAngle::Angle1.label()
             };
             let id_a = format!("{id_prefix}_angle1");
+            #[cfg(test)]
+            {
+                self.tile_rects_for_tests =
+                    vec![egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(frame.x.max(200.0), avail_h),
+                    )];
+            }
             clicked = replay_tile_ui(
                 ui,
                 &id_a,
@@ -1374,16 +1416,15 @@ impl ReplayPlayer {
     /// The phone player's transport: the slim scrubber across the video's
     /// width, then the round Play / Pause, the frame steps, the speeds as one
     /// segmented pill, the round loop toggle and the readout — whose frame
-    /// number is the only one on screen.
-    /// Records its own height so [`Self::render_tiles`] leaves exactly enough
-    /// room for it.
+    /// number is the only one on screen. It is drawn within the fixed band
+    /// [`Self::render_tiles`] reserves ([`DEFAULT_TRANSPORT_H`]), so the
+    /// controls never move the video's space.
     pub(crate) fn render_transport(
         &mut self,
         ui: &mut egui::Ui,
         shot: &StoredShot,
         shots_dir: &Path,
     ) {
-        let top = ui.cursor().min.y;
         let _ = self.render_seek_bar(ui, shot, shots_dir);
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -1480,12 +1521,6 @@ impl ReplayPlayer {
             );
             ui.label(egui::RichText::new(self.timeline.frame_label()).weak());
         });
-        let height = (ui.cursor().min.y - top).max(0.0);
-        if (height - self.transport_h).abs() > 0.5 {
-            // The video still has the size for the old one.
-            ui.ctx().request_repaint();
-        }
-        self.transport_h = height;
     }
 
     /// The phone player's slim scrubber: a thin track with the played part
@@ -2867,5 +2902,242 @@ mod tests {
         drop(replay_window);
         std::thread::sleep(Duration::from_millis(500));
         encode("windows closed");
+    }
+
+    /// The video space is preset and held: every window lays its tiles out
+    /// from the slots' preset sizes — the built-in ones on a first run, the
+    /// shapes earlier clips measured after — and the rectangles are identical
+    /// before a clip arrives, after the first and after the second, in every
+    /// angle, at several window sizes, through both views: the tiled one the
+    /// replay window and the browser draw and the bare one the Last Shot
+    /// window and the popup draw. A single choice reserves just that one.
+    #[test]
+    fn the_video_space_never_moves_when_a_clip_arrives() {
+        let _dims = crate::video::dims_test_lock_for_tests();
+        let temp_guard = crate::testdirs::TempDirGuard::new("player-preset-space");
+        let dir = temp_guard.path().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The whole matrix for one remembered-state: every size, every angle,
+        // both views, each drawn before the first clip and after each arrival.
+        let matrix = |dir: &Path, tag: &str| -> Vec<(ReplayAngle, Vec<egui::Rect>)> {
+            let mut out = Vec::new();
+            for &(width, height) in &[(1280.0f32, 720.0f32), (900.0, 1400.0), (1920.0, 1080.0)] {
+                for preferred in ReplayAngle::ALL {
+                    let mut shot = sample_shot(&format!("preset-{tag}-{preferred:?}"), 0);
+                    // The record still expects the clips: the window opens
+                    // with the layout the choice asks for, before any file.
+                    shot.video = VideoFlag::Expected;
+                    let mut player = ReplayPlayer::new(40, preferred);
+                    player.prefer(preferred, &shot);
+                    player.configure_for_shot(&shot);
+                    assert_eq!(player.angle, preferred, "the opening layout");
+                    let mk_input = || egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, height),
+                        )),
+                        ..Default::default()
+                    };
+                    let draw_tiled = |player: &mut ReplayPlayer| -> Vec<egui::Rect> {
+                        let ctx = egui::Context::default();
+                        let mut rects = Vec::new();
+                        let _ = ctx.run(mk_input(), |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                player.render_tiles(ui, "preset");
+                            });
+                            rects = player.tile_rects_for_tests.clone();
+                        });
+                        rects
+                    };
+                    let draw_bare =
+                        |player: &mut ReplayPlayer, shot: &StoredShot, layout: ReplayLayout| {
+                            let ctx = egui::Context::default();
+                            let mut rects = Vec::new();
+                            let _ = ctx.run(mk_input(), |ctx| {
+                                egui::CentralPanel::default().show(ctx, |ui| {
+                                    let area = ui.available_rect_before_wrap();
+                                    player.show_bare(ui, area, shot, dir, layout, true);
+                                });
+                                rects = player.tile_rects_for_tests.clone();
+                            });
+                            rects
+                        };
+                    let layouts = [
+                        ReplayLayout::Automatic,
+                        ReplayLayout::SideBySide,
+                        ReplayLayout::Stacked,
+                    ];
+
+                    // Before any clip: the layout is already final.
+                    let tiled = draw_tiled(&mut player);
+                    let bare: Vec<Vec<egui::Rect>> =
+                        layouts.iter().map(|l| draw_bare(&mut player, &shot, *l)).collect();
+
+                    // The first clip arrives, then the second: nothing moves.
+                    for slot in [1u8, 2] {
+                        let file = dir.join(format!("clip{slot}-{tag}-{preferred:?}.mp4"));
+                        std::fs::write(&file, b"clip").unwrap();
+                        crate::shot_store::attach_shot_video(dir, &mut shot, 25, &file, Some(slot))
+                            .unwrap();
+                        player.show_new_clips(&shot, dir);
+                        assert_eq!(
+                            player.angle, preferred,
+                            "{width}x{height} {preferred:?} {tag}: a clip arriving switched the view"
+                        );
+                        assert_eq!(
+                            draw_tiled(&mut player), tiled,
+                            "{width}x{height} {preferred:?} {tag}: the tiles moved when clip {slot} arrived"
+                        );
+                        for (i, l) in layouts.iter().enumerate() {
+                            assert_eq!(
+                                draw_bare(&mut player, &shot, *l), bare[i],
+                                "{width}x{height} {preferred:?} {tag} {l:?}: the bare panes moved when clip {slot} arrived"
+                            );
+                        }
+                    }
+                    out.push((preferred, tiled));
+                }
+            }
+            out
+        };
+
+        // A first run of the app: nothing remembered, the built-in sizes.
+        let first_run = crate::video::first_run_dims_for_tests();
+        let fresh = matrix(&dir, "fresh");
+        drop(first_run);
+        // A later run: the shapes earlier clips measured.
+        let frozen = crate::video::freeze_dims_for_tests([(1920, 1080), (720, 480)]);
+        let remembered = matrix(&dir, "remembered");
+        drop(frozen);
+
+        // The preset sizes are what the layout is built from: the two runs
+        // lay the both-videos view out differently...
+        let side = |runs: &[(ReplayAngle, Vec<egui::Rect>)]| {
+            runs.iter()
+                .find(|(a, _)| *a == ReplayAngle::SideBySide)
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default()
+        };
+        assert_ne!(
+            side(&fresh), side(&remembered),
+            "the remembered sizes did not reach the layout"
+        );
+        // ...and a single choice reserves just the one video: one rectangle.
+        assert_eq!(
+            fresh
+                .iter()
+                .find(|(a, _)| *a == ReplayAngle::Angle1)
+                .map(|(_, r)| r.len())
+                .unwrap_or(0),
+            1,
+            "a single choice reserves one tile"
+        );
+    }
+
+    /// The transport is drawn within the band the tiles reserve: at every
+    /// window width its rows fit [`DEFAULT_TRANSPORT_H`], so the fixed space
+    /// is enough and the video never gives or takes room for it.
+    #[test]
+    fn the_transport_fits_the_space_the_tiles_reserve() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("player-transport-fit");
+        let dir = temp_guard.path().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = sample_shot("transport-fit", 1);
+        for width in [800.0f32, 1100.0, 1280.0, 1920.0, 2560.0, 3840.0] {
+            let mut player = ReplayPlayer::new(40, ReplayAngle::SideBySide);
+            player.prefer(ReplayAngle::SideBySide, &shot);
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut used = 0.0;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    player.render_tiles(ui, "fit");
+                    let top = ui.cursor().min.y;
+                    player.render_transport(ui, &shot, &dir);
+                    used = (ui.cursor().min.y - top).max(0.0);
+                });
+            });
+            assert!(
+                used <= DEFAULT_TRANSPORT_H + 0.5,
+                "{width} pt wide: the transport needs {used} pt, the tiles reserve {DEFAULT_TRANSPORT_H}"
+            );
+        }
+    }
+
+    /// The bare view — the Last Shot window and the shot popup: where it is
+    /// asked for, every empty pane keeps a soft frame and a shot with no
+    /// video reads "No video" in it; the popup asks for no borders at all.
+    #[test]
+    fn the_bare_view_frames_empty_space_only_where_asked() {
+        let _dims = crate::video::dims_test_lock_for_tests();
+        let _first = crate::video::first_run_dims_for_tests();
+        let temp_guard = crate::testdirs::TempDirGuard::new("player-bare-borders");
+        let dir = temp_guard.path().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A shot with no video at all: the area is held, nothing plays.
+        let shot = sample_shot("bare-borders", 0);
+
+        // What the run paints: framed outlines (a transparent-filled
+        // rectangle with a stroke) and whether "No video" is among them.
+        let painted = |borders: bool| -> (usize, bool) {
+            let mut player = ReplayPlayer::new(40, ReplayAngle::SideBySide);
+            player.prefer(ReplayAngle::SideBySide, &shot);
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let area = ui.available_rect_before_wrap();
+                    player.show_bare(ui, area, &shot, &dir, ReplayLayout::Automatic, borders);
+                });
+            });
+            fn walk(shape: &egui::Shape, frames: &mut usize, no_video: &mut bool) {
+                match shape {
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|s| walk(s, frames, no_video))
+                    }
+                    egui::Shape::Rect(r) if r.fill == egui::Color32::TRANSPARENT => {
+                        if r.stroke.width > 0.0 {
+                            *frames += 1;
+                        }
+                    }
+                    egui::Shape::Text(t) if t.galley.text().contains("No video") => {
+                        *no_video = true;
+                    }
+                    _ => {}
+                }
+            }
+            let mut frames = 0;
+            let mut no_video = false;
+            for shape in &output.shapes {
+                walk(&shape.shape, &mut frames, &mut no_video);
+            }
+            (frames, no_video)
+        };
+
+        // The Last Shot window asks for the frames: the one empty pane of the
+        // no-video state keeps its frame and says "No video".
+        let (frames, no_video) = painted(true);
+        assert_eq!(frames, 1, "the empty pane keeps a frame");
+        assert!(no_video, "a shot with no video reads it");
+        // The popup asks for no borders: the same space, nothing drawn on it.
+        let (frames, no_video) = painted(false);
+        assert_eq!(frames, 0, "the popup has no borders");
+        assert!(!no_video);
     }
 }

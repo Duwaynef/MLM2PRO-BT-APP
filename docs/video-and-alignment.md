@@ -44,6 +44,8 @@ When **Automatically Download Shot Videos** is ticked (it is by default), the ap
 
 With **Open Shot Replay After Each Shot** ticked (default), the **Shot Replay** window opens by itself and plays as soon as a shot's video arrives. The swing video usually comes first; the impact video joins it side by side in the same window as soon as it has arrived, and both play from the start if the swing video was already over.
 
+The video space is preset and held: every video window lays its tiles out from the first frame — from the sizes the two cameras record (or the sizes earlier clips of each angle measured), not from a clip that is still on its way — so nothing shifts when a clip arrives. An empty pane keeps a soft frame while it loads, and the **Last Shot** window holds its video area even for a shot with no video, which reads **No video** in the empty frame.
+
 **From the Shot Data table**
 
 1. On the **Home** page, find the shot in **Shot Data**.

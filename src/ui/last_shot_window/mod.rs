@@ -23,7 +23,7 @@ mod layout;
 pub(crate) mod optimizer;
 
 use crate::settings::{LastShotArea, ReplayLayout, VideoSettings};
-use crate::shot_store::{StoredShot, VideoFlag};
+use crate::shot_store::StoredShot;
 use crate::state::{SharedContext, UiState};
 use crate::ui::replay_player::ReplayPlayer;
 use crate::ui::theme;
@@ -214,15 +214,11 @@ fn render_body(
     let tiles = crate::ui::shot_metrics::tiles(s);
     let ffmpeg_missing =
         ui_state.settings.video.last_shot_show_videos && state.player.ffmpeg_missing();
-    // An area with nothing to show gives its space to the others; the video
-    // space follows the existing setting, and while a video is still being
-    // prepared the space stays reserved — the shot has the clip, or still
-    // expects one — so the layout does not jump back and forth when the clip
-    // arrives.
-    let video_present = video_area_present(
-        ui_state.settings.video.last_shot_show_videos,
-        shot,
-    );
+    // An area with nothing to show gives its space to the others. The video
+    // area holds its space whenever the videos are on — even when this shot
+    // has no video, whose frame then reads "No video" — so the layout never
+    // shifts when a clip arrives or a video-less shot is shown.
+    let video_present = video_area_present(ui_state.settings.video.last_shot_show_videos);
     let drawings_present = s.ball_speed > 0.0
         || s.club_path.is_some()
         || s.face_angle.is_some()
@@ -411,11 +407,14 @@ fn render_body(
     }
 }
 
-/// Whether the Last Shot window shows the shot's videos: the setting is on,
-/// and the shot has a clip or still expects one — the area is reserved from
-/// the start, so the layout does not reflow when the clip arrives.
-fn video_area_present(show_videos: bool, shot: &StoredShot) -> bool {
-    show_videos && (shot.video_count() > 0 || shot.video == VideoFlag::Expected)
+/// Whether the Last Shot window holds the video area's space: whenever the
+/// videos are on — the shot may have no video at all, or one that will never
+/// come, and the area is held either way, its frame reading "No video" — so
+/// the layout never reflows when a clip arrives or a video-less shot is
+/// shown. With the videos off the area gives its space to the others, as it
+/// always has.
+fn video_area_present(show_videos: bool) -> bool {
+    show_videos
 }
 
 /// The shot's videos in `rect`, looping as the settings ask.
@@ -437,6 +436,9 @@ fn show_videos_here(
         shot,
         &shots_dir,
         layout,
+        // The held space reads as video space: a soft frame while a pane
+        // has no picture, and "No video" when the shot has none at all.
+        true,
     );
     // Loop: the setting's plays, endless when it says 0.
     if state.player.has_ended() && loop_again(&mut state.plays_left) {
@@ -740,36 +742,15 @@ mod tests {
         assert_eq!(state.shown.as_deref(), Some("shot-2"));
     }
 
-    /// The video area is reserved from the start — the shot has the clip, or
-    /// still expects one — so the layout does not reflow when the clip
-    /// arrives; a shot that will never bring one gives its space back.
+    /// The video area is held from the first frame whenever the videos are
+    /// on — a shot with no video at all keeps its space, the frame reading
+    /// "No video" — so the layout never reflows when a clip arrives; with
+    /// the setting off the space is given back to the others.
     #[test]
     fn the_video_area_is_reserved_from_the_start() {
-        let shot = |angles: usize, video: VideoFlag| {
-            let mut s = StoredShot::new(
-                "shot-1".into(),
-                std::time::UNIX_EPOCH,
-                crate::measurement::ShotRecord::default(),
-            );
-            if angles >= 1 {
-                s.angle1 = Some("angle_1.mp4".into());
-            }
-            if angles >= 2 {
-                s.angle2 = Some("angle_2.mp4".into());
-            }
-            s.video = video;
-            s
-        };
-        // Reserved while the clip is on its way, before it has arrived.
-        assert!(video_area_present(true, &shot(0, VideoFlag::Expected)));
-        assert!(video_area_present(true, &shot(1, VideoFlag::Expected)));
-        // And once it is there.
-        assert!(video_area_present(true, &shot(1, VideoFlag::None)));
-        assert!(video_area_present(true, &shot(2, VideoFlag::None)));
-        // The setting off: never.
-        assert!(!video_area_present(false, &shot(2, VideoFlag::Expected)));
-        // Nothing coming: the space is given back.
-        assert!(!video_area_present(true, &shot(0, VideoFlag::None)));
-        assert!(!video_area_present(true, &shot(0, VideoFlag::Failed)));
+        // On: always held, whatever the shot's video state is.
+        assert!(video_area_present(true));
+        // The setting off: the space goes to the other areas.
+        assert!(!video_area_present(false));
     }
 }

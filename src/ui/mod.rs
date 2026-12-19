@@ -2420,6 +2420,9 @@ mod tests {
         rect: egui::Rect,
         clip: egui::Rect,
         fill: egui::Color32,
+        /// True when the shape is a stroke (a frame) rather than a fill —
+        /// the soft border an empty or loading video tile keeps.
+        stroke: bool,
     }
 
     impl Framed {
@@ -2433,6 +2436,8 @@ mod tests {
                         rect: rect.rect,
                         clip,
                         fill: rect.fill,
+                        stroke: rect.fill == egui::Color32::TRANSPARENT
+                            && rect.stroke.width > 0.0,
                     }),
                     _ => {}
                 }
@@ -3529,6 +3534,142 @@ mod tests {
     }
 
     /// From the smallest to a large screen and back, in all proportions.
+    /// The Last Shot window holds the video space whenever the videos are on:
+    /// a shot with no video at all keeps the area — its frame reads "No
+    /// video" — and the held space is the very one a shot with videos lays
+    /// out, so nothing moves between the two, at every window size. With the
+    /// videos off the space goes to the other areas and the frame is gone.
+    #[test]
+    fn the_last_shot_window_holds_the_video_space_without_videos() {
+        // The layout is built from the slots' preset sizes: pin them to the
+        // built-in ones for the whole run, so no other test's recording
+        // lands inside it.
+        let _dims = crate::video::dims_test_lock_for_tests();
+        let _first = crate::video::first_run_dims_for_tests();
+        let mut test = WindowTest::with_shots("holds-video");
+        // A shot with the same numbers as the stored ones — so the layout is
+        // the same — and no video at all.
+        let no_video_shot = |number: i32| {
+            crate::shot_store::StoredShot::new(
+                format!("shot-{number:02}"),
+                std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + number as u64),
+                crate::measurement::ShotRecord {
+                    shot_number: number,
+                    result: "Good".into(),
+                    club: "7I".into(),
+                    smash_factor: 1.38,
+                    club_speed: 103.25,
+                    ball_speed: 163.25,
+                    spin_axis: -12.5,
+                    spin_rate: 10500.0,
+                    hla: -10.5,
+                    vla: 18.5,
+                    back_spin: 10400.0,
+                    side_spin: -1200.0,
+                    attack_angle: Some(-10.5),
+                    club_path: Some(-10.5),
+                    ..Default::default()
+                },
+            )
+        };
+        // The window's title names the shot it shows, and a title stays in
+        // the record of drawn windows once it was drawn: read the one the
+        // window shows now.
+        let title = |number: i32| format!("Last Shot · shot-{number:02}");
+        let framed = |test: &WindowTest, t: &str| -> Vec<Framed> {
+            let screen = test.screen.borrow();
+            let (_, _, frames) = screen
+                .windows
+                .iter()
+                .find(|(name, _)| name.contains(t))
+                .map(|(_, found)| found)
+                .unwrap_or_else(|| panic!("no {t} window"));
+            frames.clone()
+        };
+        // The video frames: the strokes big enough to be a video pane (the
+        // Customize panel's fields stroke far smaller ones).
+        let video_frames = |test: &WindowTest, t: &str| -> Vec<egui::Rect> {
+            framed(test, t)
+                .into_iter()
+                .filter(|f| f.stroke)
+                .map(|f| f.rect)
+                .filter(|r| r.width() > 100.0 && r.height() > 100.0)
+                .collect()
+        };
+        let cards = || -> Vec<egui::Rect> {
+            crate::ui::last_shot_window::cards::last_card_rects()
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect()
+        };
+        let has_no_video_text = |test: &WindowTest, t: &str| -> bool {
+            let (_, drawn) = test.window(t);
+            drawn.iter().any(|d| d.text == "No video")
+        };
+
+        let mut number = 16;
+        for (w, h) in [(1280.0f32, 720.0f32), (1920.0, 1080.0)] {
+            // A shot with no video at all takes over: the area is held and
+            // its frame reads "No video" — the single pane of the no-video
+            // state fills the video area, so its frame is the area itself.
+            let shot = no_video_shot(number);
+            let t = title(number);
+            number += 1;
+            crate::shot_store::save_shot(&test.ctx.shots_dir(), &shot).unwrap();
+            test.ctx.load_shot_store();
+            test.ctx.refresh_sessions();
+            test.resize(w, h);
+            let frames = video_frames(&test, &t);
+            assert_eq!(frames.len(), 1, "{w}x{h}: the empty frame is not one");
+            let area = frames[0];
+            assert!(has_no_video_text(&test, &t), "{w}x{h}: the empty frame does not read it");
+            let cards_novideo = cards();
+
+            // The next shot — videos on the record, their files not there —
+            // gets the very same space: the layout resolves identically (the
+            // cards sit exactly where they did) and both panes pack inside
+            // the held area.
+            let mut with_videos = no_video_shot(number);
+            let t2 = title(number);
+            number += 1;
+            with_videos.angle1 = Some("angle_1.mp4".into());
+            with_videos.angle2 = Some("angle_2.mp4".into());
+            crate::shot_store::save_shot(&test.ctx.shots_dir(), &with_videos).unwrap();
+            test.ctx.load_shot_store();
+            test.ctx.refresh_sessions();
+            test.resize(w, h);
+            assert_eq!(
+                cards(), cards_novideo,
+                "{w}x{h}: the layout moved between the two shots"
+            );
+            assert!(!has_no_video_text(&test, &t2), "{w}x{h}: a shot with videos");
+            let panes = video_frames(&test, &t2);
+            assert!(!panes.is_empty(), "{w}x{h}: no framed video space");
+            // The pack fills the area to the pixel, so allow the half point
+            // of a float edge.
+            let held = area.expand(0.5);
+            for p in &panes {
+                assert!(
+                    held.contains_rect(*p),
+                    "{w}x{h}: a pane left the held space: {p:?} outside {area:?}"
+                );
+            }
+
+            // The videos off: the space goes to the other areas, the frame
+            // is gone with it.
+            test.ctx
+                .update_settings(|s| s.video.last_shot_show_videos = false);
+            test.resize(w, h);
+            assert!(!has_no_video_text(&test, &t2), "{w}x{h}: videos off, frame still there");
+            assert!(
+                video_frames(&test, &t2).is_empty(),
+                "{w}x{h}: videos off, the video space still framed"
+            );
+            test.ctx
+                .update_settings(|s| s.video.last_shot_show_videos = true);
+        }
+    }
+
     const SIZES: [(f32, f32); 9] = [
         (1280.0, 720.0),
         (2560.0, 1400.0),
