@@ -8,6 +8,7 @@ mod ble;
 mod crash;
 mod external;
 mod flight_path;
+mod impact_overlay;
 mod launch_monitor;
 mod log_export;
 mod logger;

@@ -516,6 +516,9 @@ mod tests {
             impact_horizontal: Some(0.25),
             impact_vertical: Some(-0.5),
             flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         }
     }
 

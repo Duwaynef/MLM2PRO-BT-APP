@@ -1055,6 +1055,9 @@ mod tests {
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
             flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         };
         let tiles = crate::ui::shot_metrics::tiles(&max);
         assert_eq!(tiles.len(), 20);

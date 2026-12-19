@@ -173,7 +173,7 @@ impl StoredShot {
     }
 
     /// Directory the files of this shot are in.
-    fn dir(&self, shots: &Path) -> PathBuf {
+    pub(crate) fn dir(&self, shots: &Path) -> PathBuf {
         shot_dir(
             shots,
             if self.grouped {

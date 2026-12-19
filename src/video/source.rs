@@ -36,7 +36,7 @@ pub struct ShotClipAnnouncement {
 }
 
 /// A clip that was completely downloaded.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ShotClipDownload {
     pub path: PathBuf,
     pub bytes: u64,
@@ -55,6 +55,11 @@ pub struct ShotClipDownload {
     /// `None` when the announcement carried none, or the clip is not the
     /// swing video, or the source cannot say which frame is the impact.
     pub impact_frame: Option<u32>,
+    /// The shot's Impact Vision extras read from the same RIFF zip (the
+    /// quality flags, and once stored, the per-frame detections): written
+    /// beside the shot's clips, never into the mp4. `None` when the zip
+    /// carried no readable data.
+    pub overlay: Option<crate::impact_overlay::ImpactOverlay>,
 }
 
 /// Live video control. Starting and stopping are requests: the outcome shows up

@@ -1331,6 +1331,20 @@ pub struct VideoSettings {
     /// a measured value: no tile, no MetricId, and nothing it changes is sent
     /// anywhere.
     pub last_shot_flight_line: bool,
+    /// The shot quality badge over the replay and Last Shot videos: a small
+    /// card with the club data's provenance (measured or estimated), the
+    /// number of club readings and the unit's clear warning flags. Off by
+    /// default; shots without the data show nothing.
+    pub show_quality_badge: bool,
+    /// The ball tracer over the Impact Vision video: the detected ball
+    /// positions of the shot's Impact Vision frames, drawn as a trail that
+    /// grows with playback. Off by default; shots without the data show
+    /// nothing.
+    pub show_ball_tracer: bool,
+    /// The clubhead overlay over the Impact Vision video: the clubhead
+    /// contour and keypoints of the shot's Impact Vision frames. Off by
+    /// default; shots without the data show nothing.
+    pub show_clubhead_overlay: bool,
     /// The videos the Shot Replay window shows: the user's last choice there.
     pub replay_view: ReplayAngle,
     /// Where the user left the Shot Replay window.
@@ -1696,6 +1710,9 @@ impl Default for VideoSettings {
             lossless_compression: false,
             optimizer_enabled: false,
             last_shot_flight_line: false,
+            show_quality_badge: false,
+            show_ball_tracer: false,
+            show_clubhead_overlay: false,
             alignment_gate_enabled: true,
             auto_download_shot_videos: true,
             reduce_live_video: false,
@@ -1722,6 +1739,17 @@ impl Default for VideoSettings {
             decode_hardware: HwAccelChoice::default(),
             encode_hardware: HwAccelChoice::default(),
             hw_detection: None,
+        }
+    }
+}
+
+impl VideoSettings {
+    /// The three overlay toggles as the replay player takes them.
+    pub fn overlay_toggles(&self) -> crate::impact_overlay::Toggles {
+        crate::impact_overlay::Toggles {
+            badge: self.show_quality_badge,
+            ball_tracer: self.show_ball_tracer,
+            clubhead: self.show_clubhead_overlay,
         }
     }
 }
@@ -2827,6 +2855,9 @@ pub(crate) mod distinctive {
         };
         s.video.last_shot_layout = layout;
         s.video.last_shot_flight_line = true;
+        s.video.show_quality_badge = true;
+        s.video.show_ball_tracer = true;
+        s.video.show_clubhead_overlay = true;
         s.monitors.mlm2pro.auto_wake = false;
         s.launch_monitor.custom_export_path = "DistinctiveExport".to_string();
         s.monitors.mlm2pro.known_bluetooth_ids = vec!["distinctive-id-1".to_string()];
@@ -4446,6 +4477,11 @@ mod tests {
             // Added after version 0: the Last Shot window's estimated
             // flight line, off until the user picks it on.
             "/Video/LastShotFlightLine",
+            // Added after version 0: the three video overlays, off until
+            // the user picks them on.
+            "/Video/ShowQualityBadge",
+            "/Video/ShowBallTracer",
+            "/Video/ShowClubheadOverlay",
             // Added after version 0: the opt-in tablet page.
             "/Web/Enabled",
             "/Web/Port",

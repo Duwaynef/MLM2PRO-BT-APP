@@ -218,7 +218,14 @@ async fn both_videos_of_a_shot_arrive_although_the_unit_serves_one_client() {
         assert_eq!(clip.angle, Some(angle), "in the order they were announced");
         // As the backend does it.
         let attached =
-            ctx.attach_shot_video(clip.shot_id.as_deref(), clip.fps, &clip.path, clip.angle, clip.impact_frame);
+            ctx.attach_shot_video(
+                clip.shot_id.as_deref(),
+                clip.fps,
+                &clip.path,
+                clip.angle,
+                clip.impact_frame,
+                clip.overlay.as_ref(),
+            );
         let shot = ctx.snapshot().shot_store[0].clone();
         assert_eq!(attached.as_ref(), Some(&shot.id));
         assert_eq!(shot.video_count(), angle as usize);

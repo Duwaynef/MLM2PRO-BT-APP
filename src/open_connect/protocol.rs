@@ -51,6 +51,22 @@ pub struct ClubData {
     pub impact_horizontal: Option<f64>,
     #[serde(skip, default)]
     pub impact_vertical: Option<f64>,
+    /// The unit's `ClubDataEstType` for the club values: 0 is club data the
+    /// unit measured from its observations, 3 is a club it never saw, and
+    /// anything else stays an estimate. In process only — never serialized,
+    /// and it goes to no simulator: the quality badge reads it off the
+    /// stored shot.
+    #[serde(skip, default)]
+    pub est_type: Option<i64>,
+    /// How many GS club observations the club data was measured from (the
+    /// unit's `ClubDataNumGsObs`), in process only — never serialized.
+    #[serde(skip, default)]
+    pub num_gs_obs: Option<i64>,
+    /// The club fit's projection error (the unit's `ClubDataProjError`). Its
+    /// unit is unknown, so nothing displays it; it is stored with the shot
+    /// and never serialized or sent.
+    #[serde(skip, default)]
+    pub proj_error: Option<f64>,
 }
 
 impl ClubData {
@@ -63,6 +79,9 @@ impl ClubData {
             loft: None,
             impact_horizontal: None,
             impact_vertical: None,
+            est_type: None,
+            num_gs_obs: None,
+            proj_error: None,
         }
     }
 }
@@ -740,6 +759,11 @@ pub fn shot_record_from_msg(
         dynamic_loft: msg.club_data.as_ref().and_then(|c| c.loft),
         impact_horizontal: msg.club_data.as_ref().and_then(|c| c.impact_horizontal),
         impact_vertical: msg.club_data.as_ref().and_then(|c| c.impact_vertical),
+        // The club data's provenance and quality, carried in process only;
+        // the quality badge reads them off the stored shot.
+        club_est_type: msg.club_data.as_ref().and_then(|c| c.est_type),
+        club_num_gs_obs: msg.club_data.as_ref().and_then(|c| c.num_gs_obs),
+        club_proj_error: msg.club_data.as_ref().and_then(|c| c.proj_error),
     }
 }
 

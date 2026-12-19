@@ -28,6 +28,7 @@ mod network_search;
 mod panel;
 mod putting_settings;
 mod putting_window;
+mod quality_badge;
 pub mod replay_player;
 mod replay_popup;
 pub(crate) mod replay_stats;
@@ -2586,7 +2587,7 @@ mod tests {
             ctx.drain_shot_store();
             return;
         };
-        ctx.attach_shot_video(Some(&shot_id), 25, &swing, Some(1), None);
+        ctx.attach_shot_video(Some(&shot_id), 25, &swing, Some(1), None, None);
 
         // The wait runs out quickly, so the give-up path is reached in-test.
         let _wait = shorten_video_wait_for_tests(Duration::from_millis(10));
@@ -2617,7 +2618,7 @@ mod tests {
             ctx.drain_shot_store();
             return;
         };
-        ctx.attach_shot_video(Some(&shot_id), 3, &impact, Some(2), None);
+        ctx.attach_shot_video(Some(&shot_id), 3, &impact, Some(2), None, None);
         prompt(&mut app);
         assert!(app.show_shot_replay, "the clip that came opens the window");
         assert_eq!(
@@ -2802,6 +2803,9 @@ mod tests {
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
             flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         };
         let stored =
             crate::shot_store::StoredShot::new("shot-probe".into(), std::time::UNIX_EPOCH, max);
@@ -2888,6 +2892,9 @@ mod tests {
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
             flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         };
         let stored = crate::shot_store::StoredShot::new(
             "shot-gaps".into(),
@@ -2981,6 +2988,9 @@ mod tests {
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
             flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         };
         let stored =
             crate::shot_store::StoredShot::new("shot-bands".into(), std::time::UNIX_EPOCH, max);
@@ -3100,6 +3110,9 @@ mod tests {
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
             flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         };
         let stored = crate::shot_store::StoredShot::new(
             "shot-pad".into(),
@@ -3172,6 +3185,9 @@ mod tests {
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
             flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         };
         let stored =
             crate::shot_store::StoredShot::new("shot-home".into(), std::time::UNIX_EPOCH, max);
@@ -4668,6 +4684,9 @@ mod tests {
             impact_horizontal: Some(0.5),
             impact_vertical: Some(-0.5),
             flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         };
         let mut test = WindowTest::new("maxvalues");
         let mut stored =

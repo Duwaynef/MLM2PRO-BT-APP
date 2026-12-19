@@ -3268,6 +3268,8 @@ fn session_ready_respects_arm_and_disarm_requests_made_while_connecting() {
             club_path: Some(1.7),
             club_data_est_type: Some(0),
             club_speed: Some(42.0),
+            club_data_num_gs_obs: None,
+            club_data_proj_error: None,
         };
         let msg = build_rdc_open_connect_shot(
             1, false, &shot, Some(&club0), BallType::ChromeSoftX, ClubSource::Event,
@@ -3323,4 +3325,57 @@ fn session_ready_respects_arm_and_disarm_requests_made_while_connecting() {
             1, false, &no_club_speed, None, BallType::ChromeSoftX, ClubSource::Shot,
         );
         assert_eq!(msg.provenance.club_speed, Provenance::Missing);
+    }
+
+    /// The quality of the `9046` club reading — the estimation type, the
+    /// number of GS observations, the projection error — rides with the
+    /// shot's process-only club data for the quality badge, and never
+    /// appears in the simulator's JSON.
+    #[test]
+    fn club_data_quality_rides_with_the_shot_never_with_the_simulator() {
+        use crate::launch_monitor::mlm2pro::rdc_zmq::shots::ClubSource;
+        use crate::launch_monitor::mlm2pro::settings::BallType;
+
+        let shot: RdcShotParameters = serde_json::from_value(json!({
+            "BallSpeed": 60.0, "ClubSpeed": 40.0, "LaunchAngle": 12.0,
+            "LaunchDirection": 0.0, "SpinRate": 2500.0, "SpinAxis": 0.0
+        }))
+        .unwrap();
+        // A payload like the unit's `9046`: the two quality fields ride along.
+        let club: RdcClubData = serde_json::from_value(json!({
+            "AttackAngle": -4.5,
+            "ClubPath": 1.7,
+            "ClubDataEstType": 0,
+            "ClubDataNumGsObs": 7.0,
+            "ClubDataProjError": 4.03,
+            "ClubSpeed": 42.0
+        }))
+        .unwrap();
+        assert_eq!(club.club_data_est_type, Some(0));
+        assert_eq!(club.club_data_num_gs_obs, Some(7.0));
+        assert_eq!(club.club_data_proj_error, Some(4.03));
+
+        let msg = build_rdc_open_connect_shot(
+            1, false, &shot, Some(&club), BallType::ChromeSoftX, ClubSource::Event,
+        );
+        let cd = msg.club_data.as_ref().expect("club data");
+        assert_eq!(cd.est_type, Some(0));
+        assert_eq!(cd.num_gs_obs, Some(7));
+        assert_eq!(cd.proj_error, Some(4.03));
+        // The simulator's JSON is byte for byte what it was before.
+        let json = msg.to_json().unwrap();
+        assert!(!json.contains("NumGsObs"), "{json}");
+        assert!(!json.contains("ProjError"), "{json}");
+        assert!(!json.contains("EstType"), "{json}");
+
+        // A club the unit never saw (est 3) still carries its provenance:
+        // the badge reads it as an estimate.
+        let club3: RdcClubData = serde_json::from_value(json!({
+            "ClubDataEstType": 3
+        }))
+        .unwrap();
+        let msg = build_rdc_open_connect_shot(
+            1, false, &shot, Some(&club3), BallType::ChromeSoftX, ClubSource::Event,
+        );
+        assert_eq!(msg.club_data.as_ref().and_then(|c| c.est_type), Some(3));
     }

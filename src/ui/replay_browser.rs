@@ -136,6 +136,8 @@ impl ReplayBrowser {
         if self.compare_with.is_some() && !self.player.comparing() {
             self.compare_with = None;
         }
+        self.player
+            .set_overlays(ui_state.settings.video.overlay_toggles());
         self.player.show(
             ui,
             shot,

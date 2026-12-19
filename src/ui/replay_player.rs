@@ -28,9 +28,12 @@
 //! playback, dual-angle sync, paused stepping, click-seeking, and EOF restart
 //! behave identically.
 
+use crate::impact_overlay::{ImpactOverlay, Toggles};
+use crate::launch_monitor::mlm2pro::riff;
 use crate::settings::{PreloadMode, ReplayLayout};
 use crate::shot_store::{self, StoredShot, VideoFlag};
 use crate::ui::ffmpeg_notice::{self, FfmpegCheck};
+use crate::ui::quality_badge;
 use crate::ui::theme;
 use crate::ui::video_tiles::{
     combined_aspect, fit_aspect_inside, pack_two, paint_tile, pick_pack_mode, upload_texture,
@@ -409,6 +412,17 @@ pub(crate) struct ReplayPlayer {
     reached_eof: bool,
     /// Last repaint stamp while actively running — drives [`ReplayTimeline::advance`].
     last_tick: Option<Instant>,
+    /// The three overlay toggles, folded from the settings by the window
+    /// before every draw ([`Self::set_overlays`]); all off shows exactly what
+    /// the app showed before the overlays existed.
+    overlays_on: Toggles,
+    /// The shot A side car of the shot's Impact extras (the quality badge's
+    /// flags), loaded once per open shot pair in [`Self::open_clips`]; `None`
+    /// for a shot without one.
+    overlay_a: Option<std::sync::Arc<ImpactOverlay>>,
+    /// The compared shot's side car while comparing, else shot A's: the
+    /// side car of the shot tile B belongs to.
+    overlay_b: Option<std::sync::Arc<ImpactOverlay>>,
     ffmpeg: FfmpegCheck,
     /// Test hook: the tile rectangles the last [`Self::render_tiles`] or
     /// [`Self::show_bare`] call laid out, in pane order — the layout must be
@@ -459,6 +473,9 @@ impl ReplayPlayer {
             tile_px: egui::Vec2::ZERO,
             reached_eof: false,
             last_tick: None,
+            overlays_on: Toggles::default(),
+            overlay_a: None,
+            overlay_b: None,
             ffmpeg: FfmpegCheck::default(),
             #[cfg(test)]
             tile_rects_for_tests: Vec::new(),
@@ -468,6 +485,52 @@ impl ReplayPlayer {
     /// No video can be played on this computer, see [`ffmpeg_notice`].
     pub(crate) fn ffmpeg_missing(&mut self) -> bool {
         self.ffmpeg.missing()
+    }
+
+    /// The three overlay toggles, folded from the settings by the window
+    /// before every draw. Toggling a setting applies to the shots already
+    /// saved at once: the overlays are drawn from the shot's stored data at
+    /// display time, never baked into the clips.
+    pub(crate) fn set_overlays(&mut self, toggles: Toggles) {
+        self.overlays_on = toggles;
+    }
+
+    /// The Impact Vision overlay data for one tile: the shot's side car and
+    /// the clip frame index at the playhead — when that tile shows the
+    /// Impact clip, a toggle is on and the shot carries the data. The frame
+    /// index comes from the tile's own clip's rate (the Impact clip is 3 fps
+    /// whatever the timeline runs at), the very mapping the paused stills
+    /// use, so the trail follows play, scrubbing and stepping alike.
+    fn tile_impact(&self, idx: usize) -> Option<(std::sync::Arc<ImpactOverlay>, usize)> {
+        let slot: Option<u8> = match &self.compare {
+            Some(_) => Some(self.compare_slot()),
+            None => self.slots_for_angle()[idx],
+        };
+        if slot != Some(2) || !(self.overlays_on.ball_tracer || self.overlays_on.clubhead) {
+            return None;
+        }
+        let overlay = if idx == 0 {
+            self.overlay_a.clone()?
+        } else {
+            self.overlay_b.clone()?
+        };
+        if overlay.frames.is_empty() {
+            return None;
+        }
+        let clip = if idx == 0 { &self.clip_a } else { &self.clip_b };
+        let fps = clip
+            .as_ref()
+            .and_then(ClipFrames::info)
+            .map_or(riff::IMPACT_VIDEO_FPS as f64, |info| info.fps as f64)
+            .max(1.0);
+        let secs = match &self.compare {
+            Some(_) => {
+                let t_a = self.timeline.position + self.compare_zero();
+                if idx == 0 { t_a } else { self.compare_b_time(t_a) }
+            }
+            None => self.timeline.position,
+        };
+        Some((overlay, frame_at(secs, fps)))
     }
 
     /// Play the shot without being asked to, and again from the start if its
@@ -802,11 +865,18 @@ impl ReplayPlayer {
         // an empty pane a loading one; nothing at all makes it "No video".
         let has_video = shot.video_count() > 0 || shot.video == VideoFlag::Expected;
         let playing = self.playing;
+        // The Impact Vision overlays' data per tile, computed up front: the
+        // panes below borrow the player's tiles mutably while they draw.
+        let impact = [self.tile_impact(0), self.tile_impact(1)];
         let tiles = [
             (&mut self.tile_a, &self.pump_a, a, "popup_a"),
             (&mut self.tile_b, &self.pump_b, b, "popup_b"),
         ];
-        for (tile, pump, rect, id) in tiles.into_iter().take(if both { 2 } else { 1 }) {
+        for (index, (tile, pump, rect, id)) in tiles
+            .into_iter()
+            .take(if both { 2 } else { 1 })
+            .enumerate()
+        {
             tile.next_picture(ui.ctx(), id, pump, playing);
             // The picture fills the pane's whole space: no label band above
             // it, in any window.
@@ -842,6 +912,23 @@ impl ReplayPlayer {
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
             let rect = fit_aspect_inside(video_rect, w as f32 / h.max(1) as f32);
             ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
+            // The quality badge over the first tile's pane: painted over the
+            // picture, never laid out, so it moves nothing; only once the
+            // tile carries a picture, and only with lines the shot carries.
+            if index == 0 && self.overlays_on.badge && has_picture {
+                let lines = quality_badge::lines(&shot.shot, self.overlay_a.as_deref());
+                quality_badge::draw(ui.painter(), ui.ctx(), video_rect, &lines);
+            }
+            // The Impact Vision overlays over the picture itself.
+            if let Some((overlay, frame)) = &impact[index] {
+                crate::impact_overlay::draw_tile(
+                    ui.painter(),
+                    rect,
+                    overlay,
+                    *frame,
+                    self.overlays_on,
+                );
+            }
         }
         self.play_if_ready(shot, shots_dir);
         if self.needs_repaint() {
@@ -894,7 +981,7 @@ impl ReplayPlayer {
         ui.add_space(6.0);
         self.render_angle_bar(ui, shot, shots_dir, id_prefix);
         ui.separator();
-        if self.render_tiles(ui, id_prefix) {
+        if self.render_tiles(ui, id_prefix, shot) {
             self.toggle_play(shot, shots_dir);
         }
         self.render_transport(ui, shot, shots_dir);
@@ -985,6 +1072,10 @@ impl ReplayPlayer {
         self.stop();
         self.tile_a.clear_texture();
         self.tile_b.clear_texture();
+        // The new shot's own extras load with its clips in `open_clips`;
+        // until then it carries none, never the previous shot's.
+        self.overlay_a = None;
+        self.overlay_b = None;
         let speed = self.timeline.speed;
         self.timeline = ReplayTimeline::new(NOMINAL_CLIP_SECS, shot.clip_fps.max(1) as f64);
         self.timeline.set_speed(speed);
@@ -1125,6 +1216,16 @@ impl ReplayPlayer {
         let [(_, path_a), (_, path_b)] = targets;
         (self.clip_a, self.clip_b) = (open(path_a), open(path_b));
         self.clips_of = Some(wanted);
+        // The shots' Impact extras, loaded once per open shot pair: the
+        // quality badge's warning flags come from here (the tracers will).
+        // Tile B belongs to the compared shot while comparing, and to this
+        // shot otherwise; a shot without a side car carries `None`, and
+        // shows nothing extra.
+        self.overlay_a = crate::impact_overlay::load(shots_dir, shot);
+        self.overlay_b = match &self.compare {
+            Some(c) => crate::impact_overlay::load(shots_dir, &c.shot),
+            None => self.overlay_a.clone(),
+        };
         // A clip opened while the shot plays is held from its first frame:
         // the pump shows it, and the cache must not decode the same file a
         // second time at once.
@@ -2002,13 +2103,24 @@ impl ReplayPlayer {
     /// Single or side-by-side video tiles filling the available width, packed
     /// by the slots' preset aspects, leaving room below for
     /// [`Self::render_transport`]. Returns whether a video was clicked.
-    pub(crate) fn render_tiles(&mut self, ui: &mut egui::Ui, id_prefix: &str) -> bool {
+    pub(crate) fn render_tiles(&mut self, ui: &mut egui::Ui, id_prefix: &str, shot: &StoredShot) -> bool {
         let mut clicked = false;
         let frame = ui.available_size();
         // Both panes whenever the angle shows both or the two shots are
         // compared, even while a clip is still on its way: the layout is
         // laid out from the start.
         let two_up = self.angle == ReplayAngle::SideBySide || self.compare.is_some();
+        // The quality badge's lines, measured once for the first tile: the
+        // badge is painted over that tile's picture, never laid out.
+        let badge = if self.overlays_on.badge {
+            Some(quality_badge::lines(&shot.shot, self.overlay_a.as_deref()))
+        } else {
+            None
+        };
+        // The Impact Vision overlays' data per tile, computed up front: the
+        // tiles below borrow the player mutably while they draw.
+        let impact = [self.tile_impact(0), self.tile_impact(1)];
+        let toggles = self.overlays_on;
         // The video gives way to a fixed band for the controls below, so the
         // tiles' space is final from the first frame and the transport never
         // moves them (it is drawn within the same band).
@@ -2050,7 +2162,12 @@ impl ReplayPlayer {
                             &self.pump_a,
                             self.playing,
                             size_a,
-                            self.tile_empty[0],
+                            TileExtras {
+                                missing: self.tile_empty[0],
+                                badge: badge.as_deref(),
+                                impact: impact[0].clone(),
+                                toggles,
+                            },
                         );
                     });
                     ui.add_space(gap);
@@ -2062,7 +2179,12 @@ impl ReplayPlayer {
                             &self.pump_b,
                             self.playing,
                             size_b,
-                            self.tile_empty[1],
+                            TileExtras {
+                                missing: self.tile_empty[1],
+                                badge: None,
+                                impact: impact[1].clone(),
+                                toggles,
+                            },
                         );
                     });
                 });
@@ -2081,7 +2203,12 @@ impl ReplayPlayer {
                             &self.pump_a,
                             self.playing,
                             size_a,
-                            self.tile_empty[0],
+                            TileExtras {
+                                missing: self.tile_empty[0],
+                                badge: badge.as_deref(),
+                                impact: impact[0].clone(),
+                                toggles,
+                            },
                         );
                     });
                     ui.add_space(gap);
@@ -2093,7 +2220,12 @@ impl ReplayPlayer {
                             &self.pump_b,
                             self.playing,
                             size_b,
-                            self.tile_empty[1],
+                            TileExtras {
+                                missing: self.tile_empty[1],
+                                badge: None,
+                                impact: impact[1].clone(),
+                                toggles,
+                            },
                         );
                     });
                 });
@@ -2115,7 +2247,12 @@ impl ReplayPlayer {
                 &self.pump_a,
                 self.playing,
                 egui::vec2(frame.x.max(200.0), avail_h),
-                self.tile_empty[0],
+                TileExtras {
+                    missing: self.tile_empty[0],
+                    badge: badge.as_deref(),
+                    impact: impact[0].clone(),
+                    toggles,
+                },
             );
         }
         clicked
@@ -2541,10 +2678,24 @@ pub(crate) fn render_compare_button(
     pick
 }
 
+/// What one tile's drawing needs beyond the pump: whether its clip is
+/// missing, the quality badge's lines (the first tile only), and the Impact
+/// Vision overlays (the tile showing the Impact clip).
+struct TileExtras<'a> {
+    /// The clip is not on disk: the tile reads "No video".
+    missing: bool,
+    /// The quality badge's lines, painted over the tile's picture, never
+    /// laid out.
+    badge: Option<&'a [quality_badge::BadgeLine]>,
+    /// The shot's side car and the clip frame index at the playhead.
+    impact: Option<(std::sync::Arc<ImpactOverlay>, usize)>,
+    /// The three overlay toggles.
+    toggles: Toggles,
+}
+
 /// One replay tile: drains FIFO frames while playing OR awaiting a paused
 /// seek/step preview frame (auto-pausing right after displaying that 1 frame).
-/// `missing` is the compared side whose clip is not on disk: its tile reads
-/// "No video". Returns whether the video was clicked.
+/// Returns whether the video was clicked.
 fn replay_tile_ui(
     ui: &mut egui::Ui,
     id: &str,
@@ -2552,7 +2703,7 @@ fn replay_tile_ui(
     pump: &FramePump,
     playing: bool,
     max_size: egui::Vec2,
-    missing: bool,
+    extras: TileExtras<'_>,
 ) -> bool {
     let mut clicked = false;
     ui.push_id(id, |ui| {
@@ -2562,7 +2713,41 @@ fn replay_tile_ui(
                 let area = ui.available_size();
                 tile.next_picture(ui.ctx(), id, pump, playing);
                 let idle = !playing && !tile.preview_pending && pump.produced() == 0;
-                clicked = paint_tile(ui, &tile.tex, pump, area, idle, missing).clicked();
+                let resp = paint_tile(ui, &tile.tex, pump, area, idle, extras.missing);
+                clicked = resp.clicked();
+                let has_picture = tile
+                    .tex
+                    .as_ref()
+                    .is_some_and(|t| t.size()[0] > 0 && t.size()[1] > 0);
+                if !has_picture {
+                    return;
+                }
+                // The picture's own rect inside the tile: the overlays are
+                // mapped to the video, which the tile letterboxes.
+                let picture = match tile.tex.as_ref() {
+                    Some(t) => {
+                        let [tw, th] = t.size();
+                        fit_aspect_inside(resp.rect, tw as f32 / th.max(1) as f32)
+                    }
+                    None => resp.rect,
+                };
+                // The badge over the tile's pane: only with lines the shot
+                // carries.
+                if let Some(lines) = &extras.badge {
+                    if !lines.is_empty() {
+                        quality_badge::draw(ui.painter(), ui.ctx(), resp.rect, lines);
+                    }
+                }
+                // The Impact Vision overlays over the picture itself.
+                if let Some((overlay, frame)) = &extras.impact {
+                    crate::impact_overlay::draw_tile(
+                        ui.painter(),
+                        picture,
+                        overlay,
+                        *frame,
+                        extras.toggles,
+                    );
+                }
             });
     });
     clicked
@@ -2796,7 +2981,7 @@ mod tests {
             let _ = egui_ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let before = ui.cursor().min.y;
-                    player.render_tiles(ui, "test_replay");
+                    player.render_tiles(ui, "test_replay", &shot);
                     let video = egui::Rect::from_min_max(
                         egui::pos2(ui.min_rect().min.x, before),
                         egui::pos2(ui.min_rect().max.x, ui.cursor().min.y),
@@ -3486,6 +3671,9 @@ mod tests {
             impact_horizontal: Some(0.42),
             impact_vertical: Some(-0.31),
             flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         };
         shot
     }
@@ -3938,17 +4126,18 @@ mod tests {
                         )),
                         ..Default::default()
                     };
-                    let draw_tiled = |player: &mut ReplayPlayer| -> Vec<egui::Rect> {
-                        let ctx = egui::Context::default();
-                        let mut rects = Vec::new();
-                        let _ = ctx.run(mk_input(), |ctx| {
-                            egui::CentralPanel::default().show(ctx, |ui| {
-                                player.render_tiles(ui, "preset");
+                    let draw_tiled =
+                        |player: &mut ReplayPlayer, shot: &StoredShot| -> Vec<egui::Rect> {
+                            let ctx = egui::Context::default();
+                            let mut rects = Vec::new();
+                            let _ = ctx.run(mk_input(), |ctx| {
+                                egui::CentralPanel::default().show(ctx, |ui| {
+                                    player.render_tiles(ui, "preset", shot);
+                                });
+                                rects = player.tile_rects_for_tests.clone();
                             });
-                            rects = player.tile_rects_for_tests.clone();
-                        });
-                        rects
-                    };
+                            rects
+                        };
                     let draw_bare =
                         |player: &mut ReplayPlayer, shot: &StoredShot, layout: ReplayLayout| {
                             let ctx = egui::Context::default();
@@ -3969,7 +4158,7 @@ mod tests {
                     ];
 
                     // Before any clip: the layout is already final.
-                    let tiled = draw_tiled(&mut player);
+                    let tiled = draw_tiled(&mut player, &shot);
                     let bare: Vec<Vec<egui::Rect>> =
                         layouts.iter().map(|l| draw_bare(&mut player, &shot, *l)).collect();
 
@@ -3978,7 +4167,7 @@ mod tests {
                     // loaded.
                     shot.video = VideoFlag::Expected;
                     assert_eq!(
-                        draw_tiled(&mut player), tiled,
+                        draw_tiled(&mut player, &shot), tiled,
                         "{width}x{height} {preferred:?} {tag}: loading moved the tiles"
                     );
                     for (i, l) in layouts.iter().enumerate() {
@@ -4000,7 +4189,7 @@ mod tests {
                             "{width}x{height} {preferred:?} {tag}: a clip arriving switched the view"
                         );
                         assert_eq!(
-                            draw_tiled(&mut player), tiled,
+                            draw_tiled(&mut player, &shot), tiled,
                             "{width}x{height} {preferred:?} {tag}: the tiles moved when clip {slot} arrived"
                         );
                         for (i, l) in layouts.iter().enumerate() {
@@ -4100,7 +4289,7 @@ mod tests {
             let mut used = 0.0;
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    player.render_tiles(ui, "fit");
+                    player.render_tiles(ui, "fit", &shot);
                     let top = ui.cursor().min.y;
                     player.render_transport(ui, &shot, &dir);
                     used = (ui.cursor().min.y - top).max(0.0);
