@@ -268,6 +268,37 @@ pub fn table_name(id: MetricId) -> &'static str {
     }
 }
 
+/// The shot's own number for one measured value, as the Shot Data table
+/// reads it: `None` is "not measured" — the value stays absent and never
+/// becomes 0. The values the unit always reports (the speeds, the spin and
+/// the launch angles) are there even when the unit measured nothing: the
+/// table shows their 0, so a filter reads their 0 too.
+pub fn value(id: MetricId, shot: &ShotRecord) -> Option<f64> {
+    let measured = |v: f64| Some(v);
+    match id {
+        MetricId::BallSpeed => measured(shot.ball_speed),
+        MetricId::ClubSpeed => measured(shot.club_speed),
+        MetricId::Smash => measured(shot.smash_factor),
+        MetricId::SpinAxis => measured(shot.spin_axis),
+        MetricId::SpinRate => measured(shot.spin_rate),
+        MetricId::LaunchH => measured(shot.hla),
+        MetricId::LaunchV => measured(shot.vla),
+        MetricId::BackSpin => measured(shot.back_spin),
+        MetricId::SideSpin => measured(shot.side_spin),
+        MetricId::Attack => shot.attack_angle,
+        MetricId::ClubPath => shot.club_path,
+        MetricId::Carry => shot.carry,
+        MetricId::Total => shot.total,
+        MetricId::SideCarry => shot.side_carry,
+        MetricId::Apex => shot.apex,
+        MetricId::Descent => shot.descent_angle,
+        MetricId::FaceAngle => shot.face_angle,
+        MetricId::DynamicLoft => shot.dynamic_loft,
+        MetricId::ImpactH => shot.impact_horizontal,
+        MetricId::ImpactV => shot.impact_vertical,
+    }
+}
+
 /// Every measured value of the shot, in display order. A value the unit did
 /// not measure gets no tile: `None` stays absent, and 0 speeds and spin
 /// rates are not measurements. The spin axis and the launch angles appear
