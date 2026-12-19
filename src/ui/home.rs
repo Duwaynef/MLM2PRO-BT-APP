@@ -676,17 +676,39 @@ fn render_hero_metrics(
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(egui::Id::new("home_last_shot_open"), !open));
             }
-            theme::section_title(ui, "Last Shot");
+            // The title itself is the second way to open or close the panel,
+            // like the chevron: the same accent bar and the same text, and
+            // the pointer with a soft highlight under it so it reads
+            // clickable. The window opens from the top bar's Shot Window
+            // button instead, beside the other window buttons.
+            let (bar, _) =
+                ui.allocate_exact_size(egui::vec2(3.5, 18.0), egui::Sense::hover());
+            ui.painter().rect_filled(
+                bar,
+                2.0,
+                theme::Palette::of(ui.ctx()).accent,
+            );
+            ui.add_space(2.0);
+            // The hover highlight is last frame's hover, so it paints under
+            // the text: the accent takes over the title under the pointer.
+            let hover_id = egui::Id::new("last_shot_title_hovered");
+            let mut rich = egui::RichText::new("Last Shot").size(18.0).strong();
             if ui
-                .button("Open in window")
-                .on_hover_text(
-                    "Open the Last Shot window: the newest shot's numbers big \
-                     enough to read from the hitting position, drawings of what \
-                     the unit measured, and the shot's videos.",
-                )
+                .ctx()
+                .data(|d| d.get_temp::<bool>(hover_id))
+                .unwrap_or(false)
+            {
+                rich = rich.color(theme::Palette::of(ui.ctx()).accent);
+            }
+            let title = ui.add(egui::Button::new(rich).frame(false));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(hover_id, title.hovered()));
+            if title
+                .on_hover_text(if open { "Collapse" } else { "Expand" })
                 .clicked()
             {
-                app.open_last_shot_window(ui.ctx());
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new("home_last_shot_open"), !open));
             }
             if ui
                 .button("Customize")

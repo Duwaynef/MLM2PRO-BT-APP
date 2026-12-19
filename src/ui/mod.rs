@@ -485,7 +485,7 @@ impl AppShell {
         theme::focus_window(egui_ctx, replay_window::replay_viewport_id());
     }
 
-    /// Open the Last Shot window (Home's "Open in window" button). It follows
+    /// Open the Last Shot window (the top bar's "Shot Window" button). It follows
     /// the newest shot; opening it again while it is open raises it.
     pub fn open_last_shot_window(&mut self, egui_ctx: &egui::Context) {
         if self.last_shot_state.is_none() {
@@ -1209,6 +1209,27 @@ impl eframe::App for AppShell {
                                         .clicked()
                                     {
                                         self.open_putting_window(egui_ctx);
+                                    }
+
+                                    // The Last Shot window's button, where the
+                                    // other window buttons live: same pill, same
+                                    // hover, same always-enabled condition the
+                                    // panel's old button had.
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Shot Window").strong(),
+                                            )
+                                            .corner_radius(14.0),
+                                        )
+                                        .on_hover_text(
+                                            "Open the Last Shot window: the newest shot's numbers big \
+                                             enough to read from the hitting position, drawings of what \
+                                             the unit measured, and the shot's videos.",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.open_last_shot_window(egui_ctx);
                                     }
 
                                     let cx = MonitorUiContext {
@@ -3165,6 +3186,89 @@ mod tests {
                     .data(|d| d.get_temp::<bool>(egui::Id::new("home_last_shot_open")));
                 assert_eq!(kept, Some(!start_open), "the panel's flag was overwritten");
                 test.ctx.update_settings(|s| s.home_panels.cards_state = state);
+            }
+        }
+    }
+
+    /// The Last Shot window's button lives in the top bar beside the other
+    /// window buttons — on every page they are, and in one toolbar row at
+    /// the minimum window in every cards state — and the panel's title is
+    /// the second toggle for the panel, like the chevron.
+    #[test]
+    fn the_shot_window_button_and_the_panel_title_toggle() {
+        let mut test = WindowTest::new("shot-window-button");
+        let click_at = |test: &mut WindowTest, pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            test.frame(vec![button(true)]);
+            test.frame(vec![button(false)]);
+            test.frame(Vec::new());
+        };
+        let screen = |test: &WindowTest| -> Vec<(String, egui::Rect)> {
+            let s = test.screen.borrow();
+            let (_, drawn, _) = &s.windows[MAIN];
+            drawn
+                .iter()
+                .map(|d| (d.text.clone(), d.rect))
+                .collect()
+        };
+        let at = |test: &WindowTest, needle: &str| -> egui::Rect {
+            screen(test)
+                .into_iter()
+                .find(|(t, _)| t == needle)
+                .map(|(_, r)| r)
+                .unwrap_or_else(|| panic!("no \"{needle}\" drawn"))
+        };
+        let has = |test: &WindowTest, needle: &str| -> bool {
+            screen(test).iter().any(|(t, _)| t == needle)
+        };
+        test.resize(1280.0, 720.0);
+        // Home: the top bar carries the window button beside the others and
+        // the panel no longer carries its own.
+        assert!(has(&test, "Shot Window"), "the top bar carries Shot Window");
+        assert!(has(&test, "Putting Cam"), "beside the other window buttons");
+        assert!(
+            !has(&test, "Open in window"),
+            "the panel's old button is gone"
+        );
+        // The panel's title toggles it, like the chevron.
+        let before = if has(&test, "v") { "v" } else { "^" };
+        let pos = at(&test, "Last Shot").center();
+        click_at(&mut test, pos);
+        let after = if before == "v" { "^" } else { "v" };
+        assert!(
+            has(&test, after),
+            "the title does not toggle the panel: {before} stayed"
+        );
+        { let pos = at(&test, "Last Shot").center(); click_at(&mut test, pos); }
+        assert!(has(&test, before), "the title toggles back");
+        // Every page the other window buttons are on carries it too.
+        { let pos = at(&test, "Settings").center(); click_at(&mut test, pos); }
+        assert!(has(&test, "Shot Window"), "the Settings page carries it");
+        { let pos = at(&test, "Help").center(); click_at(&mut test, pos); }
+        assert!(has(&test, "Shot Window"), "the Help page carries it");
+        { let pos = at(&test, "Home").center(); click_at(&mut test, pos); }
+        // The minimum window in every cards state: one toolbar row, nothing
+        // pushed out of it.
+        test.resize(960.0, 560.0);
+        for state in crate::settings::HomeCardsState::ALL {
+            test.ctx.update_settings(|s| s.home_panels.cards_state = state);
+            test.resize(960.0, 560.0);
+            let bar = screen(&test);
+            for needle in ["Shot Window", "Putting Cam", "Home"] {
+                let (_, r) = bar
+                    .iter()
+                    .find(|(t, _)| t == needle)
+                    .unwrap_or_else(|| panic!("no \"{needle}\" in {state:?}"));
+                assert!(
+                    r.min.y >= 0.0 && r.max.y <= 54.0 && r.max.x <= 960.0,
+                    "{needle} left the one toolbar row in {state:?}: {r:?}"
+                );
             }
         }
     }
