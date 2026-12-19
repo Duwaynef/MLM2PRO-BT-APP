@@ -3606,7 +3606,7 @@ mod tests {
             let (_, drawn) = test.window(t);
             drawn.iter().filter(|d| d.text == "No video").count()
         };
-        let labels = |test: &WindowTest, t: &str| -> Vec<String> {
+        let no_labels = |test: &WindowTest, t: &str| -> Vec<String> {
             let (_, drawn) = test.window(t);
             ["Shot Vision", "Impact Vision"]
                 .iter()
@@ -3639,9 +3639,9 @@ mod tests {
                 "{w}x{h}: every pane reads it"
             );
             assert_eq!(
-                labels(&test, &t),
-                vec!["Shot Vision".to_string(), "Impact Vision".to_string()],
-                "{w}x{h}: the panes carry the replay window's labels"
+                no_labels(&test, &t),
+                Vec::<String>::new(),
+                "{w}x{h}: a label text above the shot video"
             );
             let cards_novideo = cards();
 
@@ -3668,9 +3668,9 @@ mod tests {
                 "{w}x{h}: a shot with videos reads no-video"
             );
             assert_eq!(
-                labels(&test, &t2),
-                vec!["Shot Vision".to_string(), "Impact Vision".to_string()],
-                "{w}x{h}: the panes carry the replay window's labels"
+                no_labels(&test, &t2),
+                Vec::<String>::new(),
+                "{w}x{h}: a label text above the shot video"
             );
             // The very same rectangles the no-video shot held: the layout is
             // identical between shots with and without video.

@@ -336,8 +336,9 @@ mod tests {
                     "{label:?} {rect:?} at {size:?}"
                 );
             }
-            // "Impact Vision" is a segment and above its video.
-            assert_eq!(found, 5, "at {size:?}");
+            // "Impact Vision" is the segment only: no label text above the
+            // video any more.
+            assert_eq!(found, 4, "at {size:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

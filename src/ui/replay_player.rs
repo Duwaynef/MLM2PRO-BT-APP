@@ -25,9 +25,8 @@ use crate::ui::ffmpeg_notice::{self, FfmpegCheck};
 use crate::ui::shot_metrics::{self, ShotMetric};
 use crate::ui::theme;
 use crate::ui::video_tiles::{
-    combined_aspect, fit_aspect_inside, pack_two, paint_tile, pick_pack_mode, truncate_label,
-    upload_texture, DUAL_TILE_MIN_H, DUAL_VIEW_GAP, PackMode,
-    TILE_HEADER_H,
+    combined_aspect, fit_aspect_inside, pack_two, paint_tile, pick_pack_mode, upload_texture,
+    DUAL_TILE_MIN_H, DUAL_VIEW_GAP, PackMode,
 };
 use crate::video::{
     ClipFrames, ClipInfo, FramePump, PumpStatus, ReplayTimeline, DEFAULT_HEIGHT, DEFAULT_WIDTH,
@@ -389,12 +388,12 @@ impl ReplayPlayer {
     /// Only the video, filling `area`, for [`crate::ui::replay_popup`].
     /// Only the video, filling `area`, for the Last Shot window and the shot
     /// popup. `framed` is the held-space styling the Last Shot window asks
-    /// for and the popup does not: every pane keeps the replay window's tile
-    /// label inside its own reserved space, an empty or still-loading pane
-    /// keeps a soft frame, and a shot with no video reads "No video" in
-    /// every pane — the very rectangles a loading or a loaded shot lays out.
-    /// The layout is the slots' preset space — final from the first frame,
-    /// whatever the clips' real sizes turn out to be.
+    /// for and the popup does not: an empty or still-loading pane keeps a
+    /// soft frame, and a shot with no video reads "No video" in every pane —
+    /// the very rectangles a loading or a loaded shot lays out. No label
+    /// above any pane: the picture gets the whole space. The layout is the
+    /// slots' preset space — final from the first frame, whatever the clips'
+    /// real sizes turn out to be.
     pub(crate) fn show_bare(
         &mut self,
         ui: &mut egui::Ui,
@@ -435,66 +434,37 @@ impl ReplayPlayer {
         // an empty pane a loading one; nothing at all makes it "No video".
         let has_video = shot.video_count() > 0 || shot.video == VideoFlag::Expected;
         let playing = self.playing;
-        // The label each pane carries, as the replay window's tiles do.
-        let labels = [ReplayAngle::Angle1.label(), ReplayAngle::Angle2.label()];
-        let slots = self.slots_for_angle();
         let tiles = [
             (&mut self.tile_a, &self.pump_a, a, "popup_a"),
             (&mut self.tile_b, &self.pump_b, b, "popup_b"),
         ];
-        for (i, (tile, pump, rect, id)) in tiles
-            .into_iter()
-            .enumerate()
-            .take(if both { 2 } else { 1 })
-        {
+        for (tile, pump, rect, id) in tiles.into_iter().take(if both { 2 } else { 1 }) {
             tile.next_picture(ui.ctx(), id, pump, playing);
-            // The tile's label band sits inside the pane's own reserved
-            // space, as in the replay window: nothing shifts when a picture
-            // lands. The picture keeps the room below the band.
-            let video_rect = if framed {
-                egui::Rect::from_min_max(
-                    egui::pos2(rect.min.x, rect.min.y + TILE_HEADER_H),
-                    rect.max,
-                )
-            } else {
-                rect
-            };
+            // The picture fills the pane's whole space: no label band above
+            // it, in any window.
+            let video_rect = rect;
             let has_picture = tile
                 .tex
                 .as_ref()
                 .is_some_and(|t| t.size()[0] > 0 && t.size()[1] > 0);
-            if framed {
+            if framed && !has_picture {
                 let palette = theme::Palette::of(ui.ctx());
-                let label = match slots[i] {
-                    Some(1) => labels[0],
-                    Some(2) => labels[1],
-                    _ => "",
-                };
-                ui.painter().text(
-                    egui::pos2(rect.min.x + 2.0, rect.min.y + TILE_HEADER_H / 2.0),
-                    egui::Align2::LEFT_CENTER,
-                    truncate_label(label, rect.width() - 8.0),
-                    egui::FontId::proportional(14.0),
-                    ui.ctx().style().visuals.strong_text_color(),
+                // The soft frame reads as held video space while the pane
+                // has no picture yet, in the theme's own colours.
+                ui.painter().rect_stroke(
+                    rect,
+                    6.0,
+                    egui::Stroke::new(1.0_f32, palette.border),
+                    egui::StrokeKind::Inside,
                 );
-                if !has_picture {
-                    // The soft frame reads as held video space while the pane
-                    // has no picture yet, in the theme's own colours.
-                    ui.painter().rect_stroke(
-                        rect,
-                        6.0,
-                        egui::Stroke::new(1.0_f32, palette.border),
-                        egui::StrokeKind::Inside,
+                if !has_video {
+                    ui.painter().text(
+                        video_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "No video",
+                        egui::FontId::proportional(15.0),
+                        palette.muted,
                     );
-                    if !has_video {
-                        ui.painter().text(
-                            video_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "No video",
-                            egui::FontId::proportional(15.0),
-                            palette.muted,
-                        );
-                    }
                 }
             }
             let Some(tex) = &tile.tex else {
@@ -1377,7 +1347,6 @@ impl ReplayPlayer {
                             &mut self.tile_a,
                             &self.pump_a,
                             self.playing,
-                            ReplayAngle::Angle1.label(),
                             size_a,
                         );
                     });
@@ -1389,7 +1358,6 @@ impl ReplayPlayer {
                             &mut self.tile_b,
                             &self.pump_b,
                             self.playing,
-                            ReplayAngle::Angle2.label(),
                             size_b,
                         );
                     });
@@ -1408,7 +1376,6 @@ impl ReplayPlayer {
                             &mut self.tile_a,
                             &self.pump_a,
                             self.playing,
-                            ReplayAngle::Angle1.label(),
                             size_a,
                         );
                     });
@@ -1420,18 +1387,12 @@ impl ReplayPlayer {
                             &mut self.tile_b,
                             &self.pump_b,
                             self.playing,
-                            ReplayAngle::Angle2.label(),
                             size_b,
                         );
                     });
                 });
             }
         } else {
-            let label = if self.angle == ReplayAngle::Angle2 {
-                ReplayAngle::Angle2.label()
-            } else {
-                ReplayAngle::Angle1.label()
-            };
             let id_a = format!("{id_prefix}_angle1");
             #[cfg(test)]
             {
@@ -1447,7 +1408,6 @@ impl ReplayPlayer {
                 &mut self.tile_a,
                 &self.pump_a,
                 self.playing,
-                label,
                 egui::vec2(frame.x.max(200.0), avail_h),
             );
         }
@@ -1849,24 +1809,13 @@ fn replay_tile_ui(
     tile: &mut ReplayTile,
     pump: &FramePump,
     playing: bool,
-    label: &str,
     max_size: egui::Vec2,
 ) -> bool {
     let mut clicked = false;
     ui.push_id(id, |ui| {
         let _ =
             ui.allocate_ui_with_layout(max_size, egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                let (header_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(max_size.x.max(1.0), TILE_HEADER_H),
-                    egui::Sense::hover(),
-                );
-                ui.painter().text(
-                    header_rect.left_center() + egui::vec2(2.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    truncate_label(label, max_size.x - 8.0),
-                    egui::FontId::proportional(14.0),
-                    ui.ctx().style().visuals.strong_text_color(),
-                );
+                // No label band: the picture gets the tile's whole space.
                 let area = ui.available_size();
                 tile.next_picture(ui.ctx(), id, pump, playing);
                 let idle = !playing && !tile.preview_pending && pump.produced() == 0;

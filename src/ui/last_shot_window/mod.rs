@@ -436,9 +436,10 @@ fn show_videos_here(
         shot,
         &shots_dir,
         layout,
-        // The held space reads as video space: the tile labels, a soft frame
-        // while a pane has no picture, and "No video" in every pane when the
-        // shot has none at all — the same rectangles loading and loaded lay.
+        // The held space reads as video space: a soft frame while a pane
+        // has no picture, and "No video" in every pane when the shot has
+        // none at all — the same rectangles loading and loaded lay. No
+        // label above any pane: the picture gets the whole space.
         true,
     );
     // Loop: the setting's plays, endless when it says 0.
