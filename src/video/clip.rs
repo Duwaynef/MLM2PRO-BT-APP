@@ -1,12 +1,13 @@
 //! A local clip's properties and all its frames, so that scrubbing can show any
 //! of them at once instead of waiting for a decoder to seek.
 
-use super::ffmpeg::{file_args, find_ffmpeg_for_host, hwaccel_failed, mark_hwaccel_failed};
+use super::ffmpeg::{file_args, find_ffmpeg_for_host, hwaccel_failed, hwaccel_name, mark_hwaccel_failed};
 use super::Frame;
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -69,6 +70,120 @@ fn cache_size(info: &ClipInfo) -> (u32, u32) {
     (scaled(info.width), scaled(info.height))
 }
 
+/// The sizes the clips of each angle slot measured in this run of the app.
+/// A window that opens for a shot takes its shape before the first frame is
+/// decoded, from what the slot's earlier clips measured; the real sizes are
+/// remembered here when they are read, so they differ from the defaults the
+/// first clip of a slot is shown with.
+static SLOT_DIMS: Mutex<[Option<(u32, u32)>; 2]> = Mutex::new([None, None]);
+
+/// Remember what a clip of this angle slot (1 or 2) measured.
+pub fn remember_dims(slot: u8, width: u32, height: u32) {
+    // A window-drawing test freezes the sizes for its whole run; a
+    // recording landing inside it would compare two different shapes.
+    #[cfg(test)]
+    if DIMS_FROZEN.load(Ordering::SeqCst) {
+        return;
+    }
+    if slot == 0 || slot > 2 || width == 0 || height == 0 {
+        return;
+    }
+    let mut dims = SLOT_DIMS.lock().unwrap_or_else(|e| e.into_inner());
+    dims[slot as usize - 1] = Some((width, height));
+}
+
+/// What a clip of this angle slot (1 or 2) measured this run, if any.
+pub fn known_dims(slot: u8) -> Option<(u32, u32)> {
+    if slot == 0 || slot > 2 {
+        return None;
+    }
+    SLOT_DIMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(slot as usize - 1)
+        .copied()
+        .flatten()
+}
+
+/// Test hook: whether the players' automatic remembering is paused, so a
+/// test of the cache itself is not written under by a playback running at
+/// the same time.
+#[cfg(test)]
+static DIMS_RECORDER_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: whether [`pause_dims_recording_for_tests`] is in effect.
+#[cfg(test)]
+pub fn dims_recording_paused_for_tests() -> bool {
+    DIMS_RECORDER_PAUSED.load(Ordering::SeqCst)
+}
+
+/// Test hook: pause the players' automatic remembering of clip sizes for as
+/// long as the returned guard lives, and read or write the cache directly.
+#[cfg(test)]
+pub fn pause_dims_recording_for_tests() -> DimsRecordingGuard {
+    DIMS_RECORDER_PAUSED.store(true, Ordering::SeqCst);
+    DimsRecordingGuard
+}
+
+/// See [`pause_dims_recording_for_tests`].
+#[cfg(test)]
+pub struct DimsRecordingGuard;
+
+#[cfg(test)]
+impl Drop for DimsRecordingGuard {
+    fn drop(&mut self) {
+        DIMS_RECORDER_PAUSED.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+static DIMS_FROZEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+static DIMS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Test hook: the lock every test that writes the remembered clip sizes
+/// holds. A window-drawing test pins the sizes for its whole run; the
+/// writing tests wait instead of landing a write inside those draws —
+/// which is how the resize test once compared two different shapes.
+#[cfg(test)]
+pub fn dims_test_lock_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    DIMS_TEST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test hook: pin both slots' remembered sizes and make every
+/// [`remember_dims`] a no-op until the guard drops, so a test that compares
+/// two drawn windows cannot be separated from them by another test's
+/// recording. The guard restores the previous sizes.
+#[cfg(test)]
+pub fn freeze_dims_for_tests(dims: [(u32, u32); 2]) -> DimsFreezeGuard {
+    let prev = {
+        let slots = SLOT_DIMS.lock().unwrap_or_else(|e| e.into_inner());
+        [slots[0], slots[1]]
+    };
+    DIMS_FROZEN.store(true, Ordering::SeqCst);
+    let mut slots = SLOT_DIMS.lock().unwrap_or_else(|e| e.into_inner());
+    slots[0] = Some(dims[0]);
+    slots[1] = Some(dims[1]);
+    DimsFreezeGuard { prev }
+}
+
+/// See [`freeze_dims_for_tests`].
+#[cfg(test)]
+pub struct DimsFreezeGuard {
+    prev: [Option<(u32, u32)>; 2],
+}
+
+#[cfg(test)]
+impl Drop for DimsFreezeGuard {
+    fn drop(&mut self) {
+        DIMS_FROZEN.store(false, Ordering::SeqCst);
+        let mut slots = SLOT_DIMS.lock().unwrap_or_else(|e| e.into_inner());
+        slots[0] = self.prev[0];
+        slots[1] = self.prev[1];
+    }
+}
+
 #[derive(Default)]
 struct State {
     info: Option<ClipInfo>,
@@ -80,37 +195,151 @@ struct State {
     done: bool,
 }
 
+/// The clips being read now, by file. Every window that shows a shot clip
+/// shares the one reading of it: one `ffmpeg` per file feeds every player's
+/// cache, so the popup, the Last Shot window and the replay window on the
+/// same shot cost one decode between them, not one each.
+static REGISTRY: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<Shared>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One holder's wake callback, with the id to give it up by.
+type Waker = (usize, Box<dyn Fn() + Send>);
+
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     probed: Condvar,
+    /// Woken when the display pumps take or release the file, or the clip is
+    /// stopped.
+    decoded: Condvar,
     stop: AtomicBool,
+    /// The `ffmpeg` this clip's reading is running now, while it is running:
+    /// dropping the clip kills it, so a hung decoder cannot outlive its
+    /// readers. A reading held by the pumps lets it go (killed and reaped)
+    /// and takes it back when they are done, so the file costs no process
+    /// while nothing shows it.
+    child: Mutex<Option<std::process::Child>>,
+    /// How many [`ClipFrames`] handles hold this reading open. The last one
+    /// to let go stops it.
+    holders: AtomicUsize,
+    /// How many of those handles have a display pump showing the file: the
+    /// reading is held while this is above zero, so the file is not decoded
+    /// twice at once.
+    pumpers: AtomicUsize,
+    /// The wake callbacks of every holder, called when there is something
+    /// new to show.
+    wakers: Mutex<Vec<Waker>>,
+    next_waker: AtomicUsize,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn child(&self) -> MutexGuard<'_, Option<std::process::Child>> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Register a holder's wake callback; the handle id comes back, to give
+    /// the callback up with when the handle is dropped.
+    fn add_waker(&self, wake: impl Fn() + Send + 'static) -> usize {
+        let id = self.next_waker.fetch_add(1, Ordering::SeqCst);
+        self.wakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Box::new(wake)));
+        id
+    }
+
+    fn remove_waker(&self, id: usize) {
+        self.wakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(waker, _)| *waker != id);
+    }
+
+    /// Call every holder's wake callback. Held under no other lock: a
+    /// callback only asks its window to repaint.
+    fn notify_wakers(&self) {
+        let wakers = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, wake) in wakers.iter() {
+            wake();
+        }
+    }
 }
 
 /// A clip that is being read, or was read, into memory in the background.
+/// Handles for the same file share the one reading; the last handle to be
+/// dropped stops it.
 pub struct ClipFrames {
     shared: Arc<Shared>,
+    /// The file this handle stands for in the registry, for handles opened
+    /// through [`ClipFrames::open`]; `None` for the test hook's own reading.
+    key: Option<PathBuf>,
+    /// This handle's wake callback in the shared reading, while it has one.
+    waker: Option<usize>,
+    /// Whether this handle has a display pump showing the file, which holds
+    /// the reading. Tracked per handle so every handle can set the state
+    /// without undoing another's.
+    pumping: AtomicBool,
 }
 
 impl Drop for ClipFrames {
     fn drop(&mut self) {
+        if let Some(id) = self.waker.take() {
+            self.shared.remove_waker(id);
+        }
+        if self.pumping.swap(false, Ordering::SeqCst) {
+            self.shared.pumpers.fetch_sub(1, Ordering::SeqCst);
+            self.shared.decoded.notify_all();
+        }
+        let last = match self.key.take() {
+            Some(key) => {
+                let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                let holders = self.shared.holders.fetch_sub(1, Ordering::SeqCst);
+                if holders == 1 {
+                    registry.remove(&key);
+                    true
+                } else {
+                    false
+                }
+            }
+            // The test hook's reading has this handle alone.
+            None => true,
+        };
+        if !last {
+            // Another window still shows the file: its reading goes on.
+            return;
+        }
         self.shared.stop.store(true, Ordering::SeqCst);
+        // A reader hung on a silent pipe or a hold must not outlive the last
+        // clip holder: killing the child unblocks its pipe, and the notify
+        // wakes it from the hold so it ends and reaps the child.
+        let killed = if let Some(c) = self.shared.child().as_mut() {
+            let _ = c.kill();
+            true
+        } else {
+            false
+        };
+        if killed {
+            crate::crash::log_info("Video: stopped a clip reader that was still reading");
+        }
+        self.shared.decoded.notify_all();
     }
 }
 
 impl ClipFrames {
-    /// `wake` is called whenever there is something new to show.
+    /// `wake` is called whenever there is something new to show. Handles for
+    /// the same file share the one reading: the file is decoded once, for
+    /// every window that shows it, and the reading ends with the last handle.
     pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Self {
-        Self::open_with(path, wake, None)
+        Self::open_inner(path, wake, None)
     }
 
     /// Test hook: read the clip with this `ffmpeg` instead of the host's.
+    /// The reading is this hook's alone — never the registry's, so tests with
+    /// the same stand-in path stay apart.
     #[cfg(test)]
     pub(crate) fn open_with_ffmpeg(
         path: &Path,
@@ -120,25 +349,87 @@ impl ClipFrames {
         Self::open_with(path, wake, Some(exe))
     }
 
+    /// Test hook: a registered reading — shared with every other handle of
+    /// the same file — that reads with this `ffmpeg` instead of the host's.
+    #[cfg(test)]
+    pub(crate) fn open_shared_with_ffmpeg(
+        path: &Path,
+        wake: impl Fn() + Send + 'static,
+        exe: &Path,
+    ) -> Self {
+        Self::open_inner(path, wake, Some(exe))
+    }
+
+    fn open_inner(
+        path: &Path,
+        wake: impl Fn() + Send + 'static,
+        exe: Option<&Path>,
+    ) -> Self {
+        let key = path.to_path_buf();
+        let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = match registry.get(&key) {
+            Some(shared) => shared.clone(),
+            None => {
+                let shared = Arc::new(Shared::default());
+                let (thread_shared, thread_path) = (shared.clone(), key.clone());
+                let exe = exe.map(|p| p.to_path_buf());
+                let spawned = std::thread::Builder::new()
+                    .name("clip-frames".into())
+                    .spawn(move || {
+                        load(&thread_path, &thread_shared, exe.as_deref());
+                        let mut state = thread_shared.lock();
+                        (state.probed, state.done) = (true, true);
+                        drop(state);
+                        thread_shared.probed.notify_all();
+                        thread_shared.notify_wakers();
+                    });
+                if spawned.is_err() {
+                    let mut state = shared.lock();
+                    (state.probed, state.done) = (true, true);
+                }
+                registry.insert(key.clone(), shared.clone());
+                shared
+            }
+        };
+        shared.holders.fetch_add(1, Ordering::SeqCst);
+        drop(registry);
+        let waker = shared.add_waker(wake);
+        Self {
+            shared,
+            key: Some(key),
+            waker: Some(waker),
+            pumping: AtomicBool::new(false),
+        }
+    }
+
+    /// The unregistered reading the test hook's stubs get: this handle
+    /// alone, so tests on the same stand-in path stay apart.
+    #[cfg(test)]
     fn open_with(path: &Path, wake: impl Fn() + Send + 'static, exe: Option<&Path>) -> Self {
         let shared = Arc::new(Shared::default());
-        let (path, thread_shared) = (path.to_path_buf(), shared.clone());
+        let waker = shared.add_waker(wake);
+        let (thread_shared, thread_path) = (shared.clone(), path.to_path_buf());
         let exe = exe.map(|p| p.to_path_buf());
         let spawned = std::thread::Builder::new()
             .name("clip-frames".into())
             .spawn(move || {
-                load(&path, &thread_shared, &wake, exe.as_deref());
+                load(&thread_path, &thread_shared, exe.as_deref());
                 let mut state = thread_shared.lock();
                 (state.probed, state.done) = (true, true);
                 drop(state);
                 thread_shared.probed.notify_all();
-                wake();
+                thread_shared.notify_wakers();
             });
         if spawned.is_err() {
             let mut state = shared.lock();
             (state.probed, state.done) = (true, true);
         }
-        Self { shared }
+        Self {
+            shared,
+            key: None,
+            waker: Some(waker),
+            pumping: AtomicBool::new(false),
+        }
     }
 
     /// Properties of the clip, once known.
@@ -190,9 +481,33 @@ impl ClipFrames {
             .is_some_and(|info| state.width >= width.min(info.width));
         enough && !(state.done && state.frames.is_empty())
     }
+
+    /// Test hook: how many frames are read so far.
+    #[cfg(test)]
+    pub fn frames_read(&self) -> usize {
+        self.shared.lock().frames.len()
+    }
+
+    /// Hold or release the reading of frames; the probe runs either way.
+    /// While a display pump shows the clip, its cache is held so the same
+    /// file is not decoded twice at once; releasing reads on from where the
+    /// frames stopped. Every handle tracks what it asked for, so one window
+    /// letting go never releases another window's hold.
+    pub fn set_decoding(&self, decoding: bool) {
+        let pumping = !decoding;
+        if self.pumping.swap(pumping, Ordering::SeqCst) == pumping {
+            return;
+        }
+        if pumping {
+            self.shared.pumpers.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.shared.pumpers.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.shared.decoded.notify_all();
+    }
 }
 
-fn load(path: &Path, shared: &Shared, wake: &impl Fn(), exe_override: Option<&Path>) {
+fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
     let Some(exe) = exe_override.map(Path::to_path_buf).or_else(find_ffmpeg_for_host) else {
         return;
     };
@@ -207,15 +522,25 @@ fn load(path: &Path, shared: &Shared, wake: &impl Fn(), exe_override: Option<&Pa
         }
         cmd
     };
+    // The probe runs as a child of its own, registered so dropping the clip
+    // kills a probe that hangs instead of leaking the child and the thread.
     let probe = command()
         .args(["-hide_banner", "-i"])
         .arg(path)
         .stdin(Stdio::null())
-        .output();
-    let Some(info) = probe
-        .ok()
-        .and_then(|out| parse_clip_info(&String::from_utf8_lossy(&out.stderr)))
-    else {
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+    let Ok(mut probe) = probe else { return };
+    let Some(mut stderr) = probe.stderr.take() else {
+        return;
+    };
+    *shared.child() = Some(probe);
+    let mut text = String::new();
+    let _ = stderr.read_to_string(&mut text);
+    let mut probe = shared.child().take().expect("the probe is registered");
+    let _ = probe.wait();
+    let Some(info) = parse_clip_info(&text) else {
         return;
     };
     let (width, height) = cache_size(&info);
@@ -229,17 +554,28 @@ fn load(path: &Path, shared: &Shared, wake: &impl Fn(), exe_override: Option<&Pa
         state.probed = true;
     }
     shared.probed.notify_all();
-    wake();
+    shared.notify_wakers();
 
-    // The first attempt asks for hardware decoding unless it already failed
-    // in this run of the app; a file whose decoder starts and then fails is
-    // read once more without it, from where the frames stopped.
+    // The first attempt asks for hardware decoding unless the platform has
+    // no decoder to name, or it already failed in this run of the app; a file
+    // whose decoder starts and then fails is read once more without it, from
+    // where the frames stopped.
     let mut offset = 0.0;
-    let mut hwaccel = !hwaccel_failed();
+    let mut hwaccel = hwaccel_name().is_some() && !hwaccel_failed();
     // The attempt running now is the retry without -hwaccel.
     let mut was_retry = false;
     let mut seq = 0u64;
-    loop {
+    'attempt: loop {
+        // Wait until no display pump shows the file: the same file is not
+        // decoded twice at once, and a clip opened while its shot plays costs
+        // no process until the playback is done.
+        while shared.pumpers.load(Ordering::SeqCst) > 0 && !shared.stop.load(Ordering::SeqCst) {
+            let mut state = shared.lock();
+            state = shared.decoded.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
         let child = command()
             .args(file_args(
                 &path.to_string_lossy(),
@@ -254,8 +590,30 @@ fn load(path: &Path, shared: &Shared, wake: &impl Fn(), exe_override: Option<&Pa
             .stderr(Stdio::null())
             .spawn();
         let Ok(mut child) = child else { return };
-        if let Some(mut stdout) = child.stdout.take() {
+        // Registered while it reads, so dropping the clip kills a child hung
+        // on a pipe; the reading goes on from here when it is released.
+        let stdout = child.stdout.take();
+        *shared.child() = Some(child);
+        // Set when a pump took the file mid-read: the child was let go, so
+        // there is no status to reap and no retry to decide — the reading
+        // simply starts again from where the frames stopped.
+        let mut released = false;
+        if let Some(mut stdout) = stdout {
             while !shared.stop.load(Ordering::SeqCst) {
+                if shared.pumpers.load(Ordering::SeqCst) > 0 {
+                    // A display pump took the file. Let this child go —
+                    // killed and reaped, so the file costs no process while
+                    // it is not being read — and remember where the frames
+                    // stopped: the reading goes on from there when the pump
+                    // is done, and the frames already read stay in the cache.
+                    if let Some(mut child) = shared.child().take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    offset = seq as f64 / info.fps as f64;
+                    released = true;
+                    break;
+                }
                 let mut rgb = vec![0; frame_len];
                 if stdout.read_exact(&mut rgb).is_err() {
                     break;
@@ -269,14 +627,24 @@ fn load(path: &Path, shared: &Shared, wake: &impl Fn(), exe_override: Option<&Pa
                 }));
             }
         }
-        // The child ended by itself: reap it for its status instead of killing
-        // it. A stopped clip kills it, as before.
-        let exit = if shared.stop.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            child.wait().ok();
-            None
-        } else {
-            super::pump::reap_child(&mut child)
+        if released {
+            continue 'attempt;
+        }
+        // The child ended by itself: reap it for its status instead of
+        // killing it. A stopped clip kills it, as before — the kill may
+        // already have come from the drop; killing twice is harmless. A
+        // child let go above was killed and reaped there: nothing to take.
+        let exit = match shared.child().take() {
+            Some(mut child) => {
+                if shared.stop.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    child.wait().ok();
+                    None
+                } else {
+                    super::pump::reap_child(&mut child)
+                }
+            }
+            None => None,
         };
         let failed = exit.is_some_and(|status| !status.success());
         // The failure is remembered for the rest of the run only once the
@@ -284,6 +652,7 @@ fn load(path: &Path, shared: &Shared, wake: &impl Fn(), exe_override: Option<&Pa
         // hardware decoding off for every other file.
         if was_retry && exit.is_some_and(|status| status.success()) {
             mark_hwaccel_failed();
+            crate::video::hardware::note_runtime_failure(crate::video::hardware::Job::Decode);
         }
         if shared.stop.load(Ordering::SeqCst) || !failed || !hwaccel {
             break;
@@ -299,6 +668,9 @@ fn load(path: &Path, shared: &Shared, wake: &impl Fn(), exe_override: Option<&Pa
 pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
+    // Every test that reads the clock drives a Unix-only stub pump.
+    #[cfg(unix)]
+    use std::time::Instant;
 
     const PUTT: &str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'angle_1.mp4':
   Duration: 00:00:02.64, start: 0.000000, bitrate: 7181 kb/s
@@ -414,14 +786,339 @@ At least one output file must be specified";
         assert_eq!(clip.duration(), None);
     }
 
+    /// The size each slot's clip measured is remembered for the run, so a
+    /// window can take its shape before the first frame is decoded. Only
+    /// the two slots exist, and an unusable size is not remembered.
+    #[test]
+    fn clip_sizes_are_remembered_per_slot() {
+        // A playback running at the same time must not write under this test,
+        // and a window-drawing test's frozen run must not swallow this one's
+        // writes — the dims test lock keeps the two apart.
+        let _dims = dims_test_lock_for_tests();
+        let _pause = pause_dims_recording_for_tests();
+        remember_dims(0, 10, 10);
+        remember_dims(3, 10, 10);
+        assert_eq!(known_dims(0), None);
+        assert_eq!(known_dims(3), None);
+        remember_dims(1, 4321, 1234);
+        remember_dims(2, 0, 7);
+        assert_eq!(known_dims(1), Some((4321, 1234)));
+        assert_ne!(known_dims(2), Some((0, 7)), "an unusable size is ignored");
+    }
+
+    /// While the clip is held, the probe still runs but no frame is read:
+    /// the display pump shows the clip, so the cache does not decode the
+    /// same file a second time at once. Releasing reads on to the end.
+    #[test]
+    #[cfg(unix)]
+    fn the_cache_is_held_while_the_pump_shows_the_clip() {
+        use crate::video::ffmpeg::{lock_for_tests, stub_ffmpeg_script};
+        let _hw = lock_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("clip-hold");
+        let dir = guard.path().to_path_buf();
+        let stub = stub_ffmpeg_script(&dir, "stub", 0, 150, 0, 0, false, &dir.join("log.txt"));
+        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), || {}, &stub);
+        // Held from the start, as a playing shot holds it.
+        clip.set_decoding(false);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(clip.is_probed(), "the probe runs while held");
+        assert_eq!(clip.frames_read(), 0, "no frame is read while held");
+        clip.set_decoding(true);
+        wait_done(&clip);
+        assert_eq!(clip.frames_read(), 150, "released: every frame is read");
+    }
+
+    /// A clip whose hardware decode fails mid-read is read once more without
+    /// it, from where the frames stopped: no frame twice, none missing (C).
+    #[test]
+    #[cfg(unix)]
+    fn dropping_the_clip_kills_a_reader_that_is_still_reading() {
+        use crate::video::ffmpeg::lock_for_tests;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+        let _hw = lock_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("clip-kill");
+        let dir = guard.path().to_path_buf();
+        // A reader that starts, announces itself and then hangs: the pipe
+        // branch never delivers a frame.
+        let stub = dir.join("stub");
+        let pid_file = dir.join("pid");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n\
+                 case \" $* \" in\n\
+                 *\" pipe:1 \"*)\n\
+                 echo $$ > {pid}\n\
+                 exec sleep 60\n\
+                 ;;\n\
+                 *)\n\
+                 echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+                 echo \"  Stream #0:0: Video: h264, yuv420p, 2x2, 10 fps\" >&2\n\
+                 ;;\n\
+                 esac\n",
+                pid = pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), || {}, &stub);
+        let alive = |pid: u32| {
+            std::process::Command::new("kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if !text.trim().is_empty() {
+                    break text.trim().parse::<u32>().unwrap();
+                }
+            }
+            assert!(Instant::now() < until, "the reader never started");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(alive(pid), "the reader should be hanging");
+        drop(clip);
+        for _ in 0..100 {
+            if !alive(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the hung child outlived the clip");
+    }
+
+    /// A stub `ffmpeg` whose decode branch appends its own pid to `pid_file`
+    /// and then hangs: every decode child the reading spawns is counted.
+    #[cfg(unix)]
+    fn sharing_stub(dir: &std::path::Path, frames: bool) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = dir.join("stub");
+        let pid_file = dir.join("pid");
+        let frame_branch = if frames {
+            // Frames keep flowing, as a real decoder's do: the reader can
+            // only let the child go between frames.
+            "while true; do printf 'AAAAAAAAAAAA'; sleep 0.05; done\n                 "
+        } else {
+            ""
+        };
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n\
+                 case \" $* \" in\n\
+                 *\" pipe:1 \"*)\n\
+                 echo $$ >> {pid}\n\
+                 {frames}exec sleep 60\n\
+                 ;;\n\
+                 *)\n\
+                 echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+                 echo \"  Stream #0:0: Video: h264, yuv420p, 2x2, 10 fps\" >&2\n\
+                 ;;\n\
+                 esac\n",
+                pid = pid_file.display(),
+                frames = frame_branch,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stub
+    }
+
+    /// The pids the stub has spawned so far, oldest first.
+    #[cfg(unix)]
+    fn stub_pids(dir: &std::path::Path) -> Vec<u32> {
+        std::fs::read_to_string(dir.join("pid"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    }
+
+    /// Whether a process with this pid is running.
+    #[cfg(unix)]
+    fn pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Two windows on the same file share the one reading: one `ffmpeg`
+    /// decode serves both handles, the reading goes on while either lives,
+    /// and the last handle to let go stops it.
+    #[test]
+    #[cfg(unix)]
+    fn two_handles_share_one_reading_of_the_file() {
+        use crate::video::lock_for_tests;
+        let _hw = lock_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("clip-shared");
+        let dir = guard.path().to_path_buf();
+        let stub = sharing_stub(&dir, false);
+        let path = dir.join("shot.mp4");
+        std::fs::write(&path, b"clip").unwrap();
+        let a = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let b = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let until = Instant::now() + Duration::from_secs(5);
+        let pids = loop {
+            let pids = stub_pids(&dir);
+            if !pids.is_empty() || Instant::now() > until {
+                break pids;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            pids.len(),
+            1,
+            "the two handles spawned {} decodes",
+            pids.len()
+        );
+        assert!(pid_alive(pids[0]), "the shared decode is running");
+        assert!(a.is_probed() || b.is_probed(), "the clip is probed");
+        // One handle lets go: the other still shows the file, the reading
+        // goes on.
+        drop(a);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            pid_alive(pids[0]),
+            "the reading ended with the first handle"
+        );
+        // The last one lets go: the reading ends and the child is killed.
+        drop(b);
+        for _ in 0..100 {
+            if !pid_alive(pids[0]) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the shared decode outlived the last handle");
+    }
+
+    /// A reading held by a display pump costs no process: the child is let
+    /// go while any window's pump shows the file, and the reading goes on
+    /// from where the frames stopped when every pump is done. One window
+    /// letting go never releases another window's hold.
+    #[test]
+    #[cfg(unix)]
+    fn a_held_reading_costs_no_process_and_goes_on_from_where_it_stopped() {
+        use crate::video::lock_for_tests;
+        let _hw = lock_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("clip-held");
+        let dir = guard.path().to_path_buf();
+        let stub = sharing_stub(&dir, true);
+        let path = dir.join("shot.mp4");
+        std::fs::write(&path, b"clip").unwrap();
+        let a = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let b = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let until = Instant::now() + Duration::from_secs(5);
+        while a.frames_read() < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(a.frames_read() >= 2, "the first frames were read");
+        let first = stub_pids(&dir);
+        assert_eq!(first.len(), 1, "one decode so far");
+        // A's pump takes the file: between frames the child is let go, and
+        // the frames stop where it stopped.
+        a.set_decoding(false);
+        for _ in 0..100 {
+            if !pid_alive(first[0]) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pid_alive(first[0]), "the held reading kept its child");
+        let held = a.frames_read();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(a.frames_read(), held, "the held reading went on anyway");
+        // B's pump takes it too, then A lets go: B still holds, so the
+        // reading stays released.
+        b.set_decoding(false);
+        a.set_decoding(true);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            stub_pids(&dir).len(),
+            1,
+            "the reading restarted under B's hold"
+        );
+        // B lets go: the reading goes on from where the frames stopped.
+        b.set_decoding(true);
+        let until = Instant::now() + Duration::from_secs(5);
+        while a.frames_read() < held + 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            a.frames_read() >= held + 2,
+            "the reading did not go on from where it stopped"
+        );
+        assert_eq!(
+            stub_pids(&dir).len(),
+            2,
+            "a new child took the reading over"
+        );
+        drop(a);
+        drop(b);
+    }
+
+    /// After the last handle has let go, the next window on the file gets a
+    /// fresh reading: the old child is gone and a new one runs.
+    #[test]
+    #[cfg(unix)]
+    fn a_new_window_on_the_file_gets_a_fresh_reading() {
+        use crate::video::lock_for_tests;
+        let _hw = lock_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("clip-fresh");
+        let dir = guard.path().to_path_buf();
+        let stub = sharing_stub(&dir, false);
+        let path = dir.join("shot.mp4");
+        std::fs::write(&path, b"clip").unwrap();
+        let a = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let until = Instant::now() + Duration::from_secs(5);
+        while stub_pids(&dir).is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let first = stub_pids(&dir);
+        assert_eq!(first.len(), 1);
+        drop(a);
+        for _ in 0..100 {
+            if !pid_alive(first[0]) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !pid_alive(first[0]),
+            "the old reading outlived its last handle"
+        );
+        let b = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let until = Instant::now() + Duration::from_secs(5);
+        while stub_pids(&dir).len() < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pids = stub_pids(&dir);
+        assert_eq!(pids.len(), 2, "the new window did not start a fresh reading");
+        assert_ne!(pids[0], pids[1], "the fresh reading reused the old child");
+        assert!(pid_alive(pids[1]), "the fresh reading is not running");
+        drop(b);
+    }
+
     /// A clip whose hardware decode fails mid-read is read once more without
     /// it, from where the frames stopped: no frame twice, none missing (C).
     #[test]
     #[cfg(unix)]
     fn clip_retries_without_hwaccel_from_where_frames_stopped() {
-        use crate::video::ffmpeg::{lock_for_tests, reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
+        use crate::video::ffmpeg::{
+            force_hwaccel_platform_for_tests, lock_for_tests, reset_hwaccel_failed_for_tests,
+            stub_ffmpeg_script,
+        };
         let _hw = lock_for_tests();
         reset_hwaccel_failed_for_tests();
+        // The retry mechanism is the platform's, whatever this one decodes:
+        // force a hardware decoder so the mechanism runs here too.
+        let _platform = force_hwaccel_platform_for_tests(Some("d3d11va"));
         let guard = crate::testdirs::TempDirGuard::new("clip-retry");
         let dir = guard.path().to_path_buf();
         let stub = stub_ffmpeg_script(&dir, "stub", 3, 6, 1, 0, false, &dir.join("log.txt"));
@@ -457,9 +1154,13 @@ At least one output file must be specified";
     #[test]
     #[cfg(unix)]
     fn a_broken_clip_does_not_remember_the_hwaccel_failure() {
-        use crate::video::ffmpeg::{lock_for_tests, reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
+        use crate::video::ffmpeg::{
+            force_hwaccel_platform_for_tests, lock_for_tests, reset_hwaccel_failed_for_tests,
+            stub_ffmpeg_script,
+        };
         let _hw = lock_for_tests();
         reset_hwaccel_failed_for_tests();
+        let _platform = force_hwaccel_platform_for_tests(Some("d3d11va"));
         let guard = crate::testdirs::TempDirGuard::new("clip-broken");
         let dir = guard.path().to_path_buf();
         let stub = stub_ffmpeg_script(&dir, "stub", 0, 0, 1, 1, false, &dir.join("log.txt"));

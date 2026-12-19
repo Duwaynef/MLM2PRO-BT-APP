@@ -112,15 +112,17 @@ pub fn render(app: &mut AppShell, egui_ctx: &egui::Context, ui_state: &UiState) 
         .resizable(true)
         .show(egui_ctx, |ui| {
             if tournament_on {
+                let palette = theme::Palette::of(ui.ctx());
                 ui.colored_label(
-                    theme::Palette::of(ui.ctx()).readable(theme::DANGER),
+                    palette.readable(palette.error),
                     "Test shots are off in Tournament Mode. Turn it off in Settings, \
                      Simulator section.",
                 );
                 ui.add_space(6.0);
             } else if pureplay {
+                let palette = theme::Palette::of(ui.ctx());
                 ui.colored_label(
-                    theme::Palette::of(ui.ctx()).readable(theme::DANGER),
+                    palette.readable(palette.error),
                     "Test shots are not sent to Pureplay.",
                 );
                 ui.add_space(6.0);

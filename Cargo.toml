@@ -21,6 +21,17 @@ http-body-util = "0.1"
 qrcode = { version = "0.15", default-features = false }
 # Constant-time session-token comparison.
 subtle = "2"
+# TLS for the phone page on the same port as HTTP (ITEM I): rustls on ring
+# (the provider reqwest already uses; no OpenSSL, no aws-lc, no cmake) and
+# rcgen on ring for the self-made certificate.
+# The crate's default provider is aws-lc; this app pins ring on both crates.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# default-features off: the crate's default is the aws-lc provider, and this
+# app pins ring (no aws-lc, no cmake, no OpenSSL).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# Certificate validity windows (`src/web/cert.rs`), same major as rcgen uses.
+time = "0.3"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

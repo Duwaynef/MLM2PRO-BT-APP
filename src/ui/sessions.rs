@@ -234,7 +234,8 @@ fn confirm_delete(
             format_bytes(session.bytes)
         ));
         if ctx.is_current_session(&session.id) {
-            let color = theme::Palette::of(ui.ctx()).readable(theme::WARN);
+            let palette = theme::Palette::of(ui.ctx());
+            let color = palette.readable(palette.warning);
             ui.colored_label(color, "This is the session you are playing now.");
         }
         ui.add_space(10.0);
@@ -291,7 +292,8 @@ mod tests {
     /// Clicks through the window like a user would.
     #[test]
     fn deleting_takes_a_confirmation() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-sessions-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("sessions");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let app_ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let session = |id: &str, shots| SessionSummary {

@@ -71,8 +71,21 @@ pub(super) fn render_camera_tiles(
         pump.status(),
         PumpStatus::Failed(_) | PumpStatus::FfmpegMissing
     );
-    let header = (error.is_some() || pump_bad)
-        .then(|| stream_label(camera_stream(ui_state, camera), pump, error, name));
+    // While the unit is armed the device refuses the camera stream: the
+    // view is stopped and the tile says so, instead of retrying the
+    // refused stream. Disarm brings the view back on its own.
+    let armed_paused = state
+        .paused_armed
+        .get(camera as usize)
+        .copied()
+        .unwrap_or(false);
+    let header = (error.is_some() || pump_bad || armed_paused).then(|| {
+        if armed_paused {
+            format!("{name} · Camera paused while the unit is armed")
+        } else {
+            stream_label(camera_stream(ui_state, camera), pump, error, name)
+        }
+    });
     let overlay = tile_overlay_ctx(
         layout,
         ui_state.mlm2pro().ball_position.as_ref(),

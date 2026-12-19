@@ -1,6 +1,7 @@
 //! Side panel of the putting window: everything about the camera, the tracking
 //! and the replays.
 
+use crate::putting_tracker::calib::{auto_pixels_per_meter, CalibMode, CalibState, CalibUnit};
 use crate::putting_tracker::{
     choose_mode, suggested_radius, CameraMode, NativePuttingConfig, PuttingReplayQuality,
     TrackerSnapshot,
@@ -35,6 +36,8 @@ pub struct PanelInput<'a> {
     pub cfg: &'a mut NativePuttingConfig,
     pub controls: &'a mut CameraControlsPanel,
     pub calib_auto: &'a mut bool,
+    /// The guided-calibration state; the window owns it, the panel drives it.
+    pub calib: &'a mut CalibState,
     pub ball_picker: &'a mut BallPicker,
     pub snap: &'a TrackerSnapshot,
     /// Index and name of each camera, `None` while they are looked for.
@@ -155,7 +158,7 @@ fn sections(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutput) {
     panel::group(ui, "Tracking");
     ball_detection(ui, input);
     zones(ui, input.cfg);
-    speed(ui, input.cfg, input.calib_auto);
+    speed(ui, input.cfg, input.calib_auto, input.calib, input.ctx, input.snap);
 
     panel::group(ui, "Recording");
     replay(ui, input.cfg, input.snap);
@@ -360,7 +363,14 @@ fn edge(ui: &mut egui::Ui, label: &str, value: &mut f32) {
     }
 }
 
-fn speed(ui: &mut egui::Ui, cfg: &mut NativePuttingConfig, calib_auto: &mut bool) {
+fn speed(
+    ui: &mut egui::Ui,
+    cfg: &mut NativePuttingConfig,
+    calib_auto: &mut bool,
+    calib: &mut CalibState,
+    ctx: &SharedContext,
+    snap: &TrackerSnapshot,
+) {
     let direction = |right_to_left: bool| {
         if right_to_left {
             "Right to Left"
@@ -405,17 +415,140 @@ fn speed(ui: &mut egui::Ui, cfg: &mut NativePuttingConfig, calib_auto: &mut bool
                     ui.add_sized(size, value);
                 });
         }
-        let mut multiplier = f64::from(cfg.speed_multiplier);
+        // Guided calibration: two marks in the picture and the real distance
+        // between them. The marks are clicked in the window (the picture is
+        // there); every control lives here.
+        ui.add_space(2.0);
+        match calib.mode {
+            CalibMode::Off => {
+                let ready = snap.running;
+                let button = ui
+                    .add_enabled(ready, egui::Button::new("Calibrate from Two Marks..."))
+                    .on_hover_text(if ready {
+                        "Click two marks a known distance apart in the picture; \
+                         the app works out the scale from them"
+                    } else {
+                        "Start the camera first"
+                    });
+                if button.clicked() {
+                    calib.begin();
+                }
+            }
+            CalibMode::PickA => {
+                ui.weak("Click the first mark in the picture.");
+                if ui.small_button("Cancel").clicked() {
+                    calib.reset();
+                }
+            }
+            CalibMode::PickB => {
+                ui.weak("Click the second mark in the picture.");
+                if ui.small_button("Cancel").clicked() {
+                    calib.reset();
+                }
+            }
+            CalibMode::Enter => {
+                ui.weak("Marks set — enter the real distance between them:");
+                Row::new("Real Distance").show(ui, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut calib.distance)
+                            .range(1.0..=1000.0)
+                            .speed(1.0)
+                            .suffix(calib.unit.label()),
+                    );
+                });
+                Row::new("Distance Unit").combo(ui, "calib_unit_combo", calib.unit.label(), |ui| {
+                    for unit in [CalibUnit::Cm, CalibUnit::Inch] {
+                        if ui.selectable_label(calib.unit == unit, unit.label()).clicked() {
+                            calib.unit = unit;
+                        }
+                    }
+                });
+                match (calib.mark_distance_px(), calib.pixels_per_meter()) {
+                    (Some(px), Some(ppm)) => {
+                        ui.label(format!(
+                            "{px:.0} px = {:.1} {} → {ppm:.0} px/m",
+                            calib.distance,
+                            calib.unit.label()
+                        ));
+                        let auto = snap
+                            .detected_ball
+                            .as_ref()
+                            .and_then(|b| auto_pixels_per_meter(b.radius_px));
+                        match auto {
+                            Some(a) => ui.weak(format!(
+                                "Automatic calibration would give {a:.0} px/m (from the ball)."
+                            )),
+                            None => ui.weak("Automatic calibration needs a detected ball."),
+                        };
+                        // The cross-check: the marks and the ball-size scale
+                        // should agree; more than 15% apart means one of the
+                        // two is off, so say so before the marks are applied.
+                        if let Some(a) = auto {
+                            let off = (ppm - a).abs() / a;
+                            if off > 0.15 {
+                                ui.colored_label(
+                                    theme::warn(ui.ctx()),
+                                    format!(
+                                        "Warning: the marks give {ppm:.0} px/m but the automatic \
+                                         value would give {a:.0} px/m — they differ by {:.0}%. \
+                                         Check the marks or the entered distance.",
+                                        off * 100.0
+                                    ),
+                                );
+                            }
+                        }
+                        if ui.button("Apply").clicked() {
+                            cfg.pixels_per_meter = ppm;
+                            *calib_auto = false;
+                            calib.mode = CalibMode::Off;
+                            ctx.update_settings(|s| s.putting.native_putting = cfg.clone());
+                            ctx.show_snackbar(format!("Putting scale: {ppm:.0} px/m."), 3);
+                        }
+                    }
+                    _ => {
+                        ui.weak("The marks are too close together — click them again.");
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        calib.reset();
+                    }
+                    if ui.button("Back to Automatic").clicked() {
+                        cfg.pixels_per_meter = 0.0;
+                        *calib_auto = true;
+                        calib.reset();
+                        ctx.update_settings(|s| s.putting.native_putting = cfg.clone());
+                        ctx.show_snackbar("Back to automatic calibration.", 3);
+                    }
+                });
+            }
+        }
+        // While a Pureplay simulator is active the multiplier is locked to
+        // 1.0: the field shows the effective value greyed out, and the
+        // tracker uses 1.0 whatever the saved value is, so the speed counts
+        // as measured and the putt is sent. The saved value is never
+        // overwritten — it comes back for every other simulator.
+        let pureplay = ctx.pureplay_simulator_active();
+        let mut multiplier = f64::from(cfg.effective_speed_multiplier(pureplay));
         let scale = Scale {
             decimals: 2,
             suffix: " x",
             ..Scale::new(0.5..=2.0, 0.01)
         };
-        if Row::new("Speed Multiplier")
-            .hover("Raise it if putts come up short in the simulator, lower it if they run long")
-            .slider(ui, &mut multiplier, &scale)
-        {
-            cfg.speed_multiplier = multiplier as f32;
+        if pureplay {
+            Row::new("Speed Multiplier")
+                .hover("Raise it if putts come up short in the simulator, lower it if they run long")
+                .enabled(false)
+                .slider(ui, &mut multiplier, &scale);
+            ui.weak(crate::web::specs::PUREPLAY_LOCK_NOTE);
+        } else {
+            if Row::new("Speed Multiplier")
+                .hover("Raise it if putts come up short in the simulator, lower it if they run long")
+                .slider(ui, &mut multiplier, &scale)
+            {
+                cfg.speed_multiplier = multiplier as f32;
+            }
+            ui.weak("Pureplay (OpenConnect) and recorded Pureplay rounds only take putts at 1.0.");
         }
         Row::new("Allow Test Putts Without Putter")
             .hover("Sends putts to the simulator whatever club is selected")
@@ -542,7 +675,7 @@ fn ball_size(ui: &mut egui::Ui, cfg: &mut NativePuttingConfig, seen: Option<Seen
     let mut measured = egui::RichText::new(measured);
     if wrong_size {
         let palette = theme::Palette::of(ui.ctx());
-        measured = measured.color(palette.readable(theme::WARN));
+        measured = measured.color(palette.readable(palette.warning));
     }
     for (label, text, hover) in [
         (
@@ -693,7 +826,8 @@ mod tests {
     /// Right edge of everything painted in the panel, with all sections open.
     #[test]
     fn nothing_sticks_out_of_the_panel() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-panel-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("panel");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let app_ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let ctx = egui::Context::default();
@@ -703,6 +837,7 @@ mod tests {
             ..NativePuttingConfig::default()
         };
         let mut controls = CameraControlsPanel::default();
+        let mut calib_state = CalibState::new();
         let snap = TrackerSnapshot {
             mode: Some(MODES[2]),
             modes: std::sync::Arc::new(MODES.to_vec()),
@@ -745,6 +880,7 @@ mod tests {
                                 cfg: &mut cfg,
                                 controls: &mut controls,
                                 calib_auto: &mut false,
+                                calib: &mut calib_state,
                                 ball_picker: &mut picker,
                                 snap: &snap,
                                 cameras: Some(&cameras),
@@ -772,7 +908,8 @@ mod tests {
     /// to hand the drag over to the next box.
     #[test]
     fn dragging_a_number_changes_no_other() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-drag-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("drag");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let app_ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let ctx = egui::Context::default();
@@ -781,6 +918,7 @@ mod tests {
         cfg.add_ball("Mine").unwrap();
         let before = cfg.clone();
         let mut controls = CameraControlsPanel::default();
+        let mut calib_state = CalibState::new();
         let mut picker = BallPicker::default();
         // Returns where the smallest radius is.
         let mut draw = |cfg: &mut NativePuttingConfig, events: Vec<egui::Event>| {
@@ -799,6 +937,7 @@ mod tests {
                         cfg: &mut *cfg,
                         controls: &mut controls,
                         calib_auto: &mut true,
+                        calib: &mut calib_state,
                         ball_picker: &mut picker,
                         snap: &TrackerSnapshot::default(),
                         cameras: Some(&[]),
@@ -899,12 +1038,14 @@ mod tests {
     #[test]
     fn warnings_do_not_move_the_settings() {
         use crate::putting_tracker::IgnoredBall;
-        let dir = std::env::temp_dir().join(format!("mlm2pro-jump-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("jump");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let app_ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let ctx = egui::Context::default();
         let mut cfg = NativePuttingConfig::default();
         let mut controls = CameraControlsPanel::default();
+        let mut calib_state = CalibState::new();
         let mut time = 0.0;
         // All texts, and how far down the last section is.
         let mut draw = |snap: &TrackerSnapshot| {
@@ -926,6 +1067,7 @@ mod tests {
                             cfg: &mut cfg,
                             controls: &mut controls,
                             calib_auto: &mut true,
+                        calib: &mut calib_state,
                             ball_picker: &mut BallPicker::default(),
                             snap,
                             cameras: Some(&[]),

@@ -105,6 +105,7 @@ fn detect() -> Option<String> {
 }
 
 /// `nmcli -t -f TYPE,NAME dev`: the first connected `wifi:` row.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_nmcli(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let (kind, name) = line.split_once(':')?;
@@ -114,7 +115,7 @@ pub fn parse_nmcli(text: &str) -> Option<String> {
 }
 
 /// `networksetup -getairportnetwork en0`: "Current Wi-Fi Network: NAME".
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_networksetup(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         line.trim()
@@ -126,7 +127,7 @@ pub fn parse_networksetup(text: &str) -> Option<String> {
 
 /// `netsh wlan show interfaces`: the "SSID" row, best effort on any locale
 /// that keeps the key in ASCII.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "windows", test))]
 pub fn parse_netsh(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let (key, value) = line.split_once(':')?;

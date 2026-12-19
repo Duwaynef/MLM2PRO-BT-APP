@@ -8,6 +8,7 @@
 mod balls;
 mod camera;
 mod capture;
+pub mod calib;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod controls;
 mod replay;
@@ -203,6 +204,20 @@ impl Default for NativePuttingConfig {
 }
 
 impl NativePuttingConfig {
+    /// The speed multiplier the built-in tracker actually uses: **1.0 while a
+    /// Pureplay simulator is active** — there the measured speed is the one
+    /// that goes out and the putt counts as measured — and the user's saved
+    /// value otherwise. The saved value is never overwritten by the lock; it
+    /// comes back for every other simulator. One helper for both the tracker
+    /// (state_machine.rs) and the settings UI.
+    pub fn effective_speed_multiplier(&self, pureplay_active: bool) -> f32 {
+        if pureplay_active {
+            1.0
+        } else {
+            self.speed_multiplier
+        }
+    }
+
     /// Everything the camera has to be reopened for.
     fn camera_settings(&self) -> (u32, u32, u32, u32, bool) {
         (

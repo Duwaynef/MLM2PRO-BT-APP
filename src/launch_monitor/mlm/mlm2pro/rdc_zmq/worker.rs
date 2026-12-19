@@ -16,14 +16,15 @@ use crate::measurement::map_gspro_club_to_mlm;
 
 use super::camera::CameraState;
 use super::chain::{
-    apply_power_off_event, apply_sleep_event, cancel_arm_retry, session_sync_ready,
-    HandshakeRepairFuture, ChainStage, RdcChain,
+    apply_cancel_rearm, apply_power_off_event, apply_sleep_event, cancel_arm_retry,
+    session_sync_ready, HandshakeRepairFuture, ChainStage, RdcChain,
 };
 use super::envelope::open_inbound_envelope;
 use super::protocol::{
     build_command_packet, build_time_payload, classify_rdc_event, preview, redact_value_to_string,
-    response_status_of, RdcEvent, RdcOutbound, CMD_NAME_SYNC_SYSTEM_TIME, CMD_SYNC_SYSTEM_TIME,
-    COMMAND_NUMBER_START, HANDSHAKE_TIMEOUT, HEARTBEAT_IVL, LOG_PREVIEW, RDC_SENTINEL_CONNECT,
+    replayed_event, response_status_of, RdcEvent, RdcOutbound, CMD_NAME_SYNC_SYSTEM_TIME,
+    CMD_SYNC_SYSTEM_TIME, COMMAND_NUMBER_START, HANDSHAKE_TIMEOUT, HEARTBEAT_IVL, LOG_PREVIEW,
+    RDC_SENTINEL_CONNECT,
 };
 use super::RdcZmqClient;
 
@@ -227,6 +228,13 @@ impl RdcZmqClient {
                             // that must not bring the re-arm after shots back.
                             chain.arm_requested = false;
                             client.push_disarm_packet(&mut chain, &mut outbox);
+                        }
+                        Some(RdcOutbound::CancelRearm) => {
+                            // Round end and the like: the unit stays disarmed
+                            // until the next arm request — a post-shot `2008`
+                            // must not bring it back, and no ARM is left queued
+                            // or retried.
+                            apply_cancel_rearm(&mut chain);
                         }
                         Some(RdcOutbound::StartCameraStream(camera_id)) => {
                             client.handle_start_camera_stream(
@@ -453,6 +461,20 @@ impl RdcZmqClient {
                 }
             }
 
+            // Events of an earlier session the unit replays into a new
+            // connection: until our own chain is Ready they must not touch
+            // status, armed state, shots or anything sent to the simulator.
+            if chain.stage != ChainStage::Ready {
+                if let Some(name) = replayed_event(&message, chain.stage) {
+                    chain.ignored_replay += 1;
+                    self.ctx.logger.trace(format!(
+                        "RDC: ignoring {name} from an earlier session (stage {:?})",
+                        chain.stage
+                    ));
+                    continue;
+                }
+            }
+
             match classify_rdc_event(&message) {
                 Some(RdcEvent::Ready) => {
                     if chain.stage == ChainStage::Idle {
@@ -496,6 +518,8 @@ impl RdcZmqClient {
                     chain.user_disarmed = false;
                     cancel_arm_retry(chain);
                     self.set_armed(true);
+                    // The unit confirmed the ARM: the warning is over.
+                    self.ctx.set_arm_unconfirmed(false);
                     self.ctx.set_lm_status("CONNECTED, READY");
                     self.log_event("DeviceArmed", &message);
                     self.flush_pending_cameras(cameras, &mut outbox);

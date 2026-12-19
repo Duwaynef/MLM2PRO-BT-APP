@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Standard regulation golf ball diameter in meters (used for auto calibration).
-const GOLF_BALL_DIAMETER_M: f32 = 0.04267;
+pub(crate) const GOLF_BALL_DIAMETER_M: f32 = 0.04267;
 /// m/s -> mph
 const MPS_TO_MPH: f32 = 2.23694;
 /// How long a ball may be out of sight where it should be seen.
@@ -195,6 +195,12 @@ pub struct PuttTrackerState {
     trail: VecDeque<(f32, f32)>,
     /// Why the last tracked putt was dropped, until taken for logging.
     rejection: Option<String>,
+    /// Whether a Pureplay simulator is active right now: the speed
+    /// multiplier is locked to 1.0 while it is (see
+    /// [`NativePuttingConfig::effective_speed_multiplier`]). The camera
+    /// thread keeps this in step with the app state, so a connect or a
+    /// disconnect changes the next putt's speed without a restart.
+    pureplay_active: bool,
 }
 
 impl Default for PuttTrackerState {
@@ -222,7 +228,16 @@ impl PuttTrackerState {
             last_putt: None,
             trail: VecDeque::new(),
             rejection: None,
+            pureplay_active: false,
         }
+    }
+
+    /// Sets whether a Pureplay simulator is active: while it is, the speed
+    /// multiplier the tracker uses is 1.0 whatever the saved value is, so
+    /// the speed counts as measured and the putt is sent. Callers keep this
+    /// in step with the app state (the putting window does, every frame).
+    pub fn set_pureplay_active(&mut self, active: bool) {
+        self.pureplay_active = active;
     }
 
     pub fn state(&self) -> TrackerState {
@@ -510,14 +525,17 @@ impl PuttTrackerState {
                 "forward travel {travel:.1} px below {min_travel:.1} px"
             ));
         }
-        // The measured speed before the multiplier; the one that goes out
-        // is this times the multiplier, never raised.
+        // The multiplier in force: 1.0 while a Pureplay simulator is active
+        // (the lock), the user's saved value otherwise. The measured speed
+        // before it; the one that goes out is this times the multiplier,
+        // never raised.
+        let multiplier = cfg.effective_speed_multiplier(self.pureplay_active);
         let raw_mph = distance / ppm / dt * MPS_TO_MPH;
         if ppm > 0.0 && raw_mph < MIN_RAW_SPEED_MPH {
             return self.reject(format!("speed {raw_mph:.2} mph too slow"));
         }
 
-        let speed = compute_ball_speed(distance, dt, ppm, cfg.speed_multiplier);
+        let speed = compute_ball_speed(distance, dt, ppm, multiplier);
         let hla = compute_hla(slope, cfg.flip_hla);
 
         // Reject invalid / zero-speed ghost putts.
@@ -533,15 +551,16 @@ impl PuttTrackerState {
         self.entered_track_zone = false;
         self.enter(TrackerState::Cooldown);
 
-        // The speed is the tracker's own measurement when no multiplier is
-        // set; a Pureplay recorded round requires that.
-        let speed_measured = (cfg.speed_multiplier - 1.0).abs() < 1e-6;
+        // The speed is the tracker's own measurement when the multiplier in
+        // force is 1.0 — whether that is the saved value or the Pureplay
+        // lock; a Pureplay recorded round requires that.
+        let speed_measured = (multiplier - 1.0).abs() < 1e-6;
 
         Some(PuttResult {
             ball_speed: speed,
             hla_deg: hla,
             raw_speed_mph: raw_mph,
-            speed_multiplier: cfg.speed_multiplier,
+            speed_multiplier: multiplier,
             ball_radius_px: radius,
             camera_fps: cfg.camera_fps,
             speed_measured,
@@ -860,6 +879,62 @@ mod tests {
             assert!(res.ball_speed > 10.0);
             assert!(res.hla_deg.abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn effective_multiplier_helper_locks_only_while_pureplay_is_active() {
+        let cfg = NativePuttingConfig {
+            speed_multiplier: 1.5,
+            ..NativePuttingConfig::default()
+        };
+        assert!((cfg.effective_speed_multiplier(true) - 1.0).abs() < f32::EPSILON);
+        assert!((cfg.effective_speed_multiplier(false) - 1.5).abs() < f32::EPSILON);
+        assert!(
+            (cfg.speed_multiplier - 1.5).abs() < f32::EPSILON,
+            "the lock never touches the saved value"
+        );
+    }
+
+    #[test]
+    fn pureplay_lock_uses_effective_multiplier_one() {
+        // The saved multiplier is 1.5. While a Pureplay simulator is active
+        // the tracker uses the effective 1.0: the speed is the measured one,
+        // it counts as measured (a Pureplay recorded round takes it), and the
+        // saved value comes back untouched for other simulators.
+        let mut cfg = manual_cfg();
+        cfg.pixels_per_meter = 1000.0;
+        cfg.speed_multiplier = 1.5;
+        let (w, h) = (640.0, 480.0);
+
+        let run = |pureplay: bool| {
+            let mut machine = PuttTrackerState::new();
+            machine.set_pureplay_active(pureplay);
+            arm_ball(&mut machine, 500.0, 240.0, 10.0, &cfg);
+            // A synthetic 33 ms frame, as the two-sample test above uses.
+            let mut now = Instant::now();
+            assert!(machine
+                .update_at(now, ball_at(350.0), w, h, &cfg)
+                .is_none());
+            now += Duration::from_millis(33);
+            machine
+                .update_at(now, ball_at(20.0), w, h, &cfg)
+                .expect("2-sample putt should complete")
+        };
+
+        let unlocked = run(false);
+        assert!((unlocked.speed_multiplier - 1.5).abs() < 1e-6);
+        assert!(!unlocked.speed_measured);
+        let locked = run(true);
+        assert!(
+            (locked.speed_multiplier - 1.0).abs() < 1e-6,
+            "the lock uses the effective 1.0"
+        );
+        assert!(locked.speed_measured, "at 1.0 the speed counts as measured");
+        // Same frames, same geometry: the locked speed is the measured one —
+        // the unlocked speed divided by the saved multiplier, never raised.
+        assert!((locked.ball_speed - unlocked.ball_speed / 1.5).abs() < 1e-3);
+        // The saved value is untouched by the lock.
+        assert!((cfg.speed_multiplier - 1.5).abs() < 1e-6);
     }
 
     #[test]

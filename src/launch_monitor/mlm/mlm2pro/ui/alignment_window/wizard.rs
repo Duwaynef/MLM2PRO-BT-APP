@@ -245,7 +245,7 @@ fn level_freshness(
                 .unwrap_or(0);
             ui.label(
                 egui::RichText::new(format!("Live · updated {age}s ago"))
-                    .color(palette.readable(theme::OK))
+                    .color(palette.readable(palette.good))
                     .size(13.0),
             );
         }
@@ -255,7 +255,7 @@ fn level_freshness(
             }
             ui.label(
                 egui::RichText::new("Level readout paused")
-                    .color(palette.readable(theme::WARN))
+                    .color(palette.readable(palette.warning))
                     .size(13.0),
             );
         }

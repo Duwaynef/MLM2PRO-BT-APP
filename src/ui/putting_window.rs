@@ -1,5 +1,6 @@
 //! Native Rust putting tracker window (separate native OS viewport).
 
+use crate::putting_tracker::calib::{display_to_tracking, CalibMode, CalibState};
 use crate::putting_tracker::{NativePuttingConfig, NativePuttingTracker, TrackerState};
 use crate::state::SharedContext;
 use crate::ui::ball_picker::BallPicker;
@@ -27,6 +28,10 @@ pub struct PuttingWindowState {
     camera_scanning: bool,
     /// Auto px/m calibration toggle (`pixels_per_meter <= 0.0` means auto).
     pub calib_auto: bool,
+    /// The guided-calibration state: marks in the picture, the entered
+    /// distance, the flow. The settings panel drives it; the window draws
+    /// the marks and takes the clicks.
+    pub calib: CalibState,
     /// Whether the right-side settings panel is visible.
     pub settings_visible: bool,
     pub camera_controls: CameraControlsPanel,
@@ -46,6 +51,7 @@ impl PuttingWindowState {
             camera_scan_result: Arc::new(Mutex::new(None)),
             camera_scanning: false,
             calib_auto,
+            calib: CalibState::new(),
             settings_visible: true,
             camera_controls: CameraControlsPanel::default(),
             ball_picker: BallPicker::default(),
@@ -103,6 +109,9 @@ pub fn start_camera(
             bypass_club_check: tracker_for_cb.bypass_club_check(),
         });
     });
+    // The session starts with the lock in force if a Pureplay simulator is
+    // already active; the window's render keeps it in step from here on.
+    tracker.set_pureplay_active(app_ctx.pureplay_simulator_active());
     tracker.start(state.draft.clone(), on_shot);
 }
 
@@ -133,6 +142,10 @@ fn render_inner(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
 ) {
+    // The Pureplay speed lock follows the app state live: the tracker reads
+    // this every frame, so connecting or disconnecting a Pureplay simulator
+    // changes the next putt's speed without a restart.
+    tracker.set_pureplay_active(app_ctx.pureplay_simulator_active());
     // Poll async camera enumeration result without blocking the UI thread.
     if state.camera_scanning {
         let finished = state
@@ -181,6 +194,7 @@ fn render_inner(
                     cfg: &mut state.draft,
                     controls: &mut state.camera_controls,
                     calib_auto: &mut state.calib_auto,
+                    calib: &mut state.calib,
                     ball_picker: &mut state.ball_picker,
                     snap: &snap,
                     cameras: (!state.camera_scanning).then_some(&state.cameras[..]),
@@ -200,6 +214,7 @@ fn render_inner(
             state.camera_controls.revert(&state.draft, &saved);
             state.calib_auto = saved.pixels_per_meter <= 0.0;
             state.draft = saved;
+            state.calib.reset();
             state.ball_picker = BallPicker::default();
             cfg_changed = true;
         }
@@ -258,13 +273,42 @@ fn render_inner(
             });
         });
 
-    // Preview area
-    let response = ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
+    // Preview area. While calibrating it takes clicks: a click lands in the
+    // tracking picture — the same pixel space the tracker measures in.
+    let calibrating = state.calib.mode != CalibMode::Off;
+    let response = ui.allocate_rect(
+        ui.available_rect_before_wrap(),
+        if calibrating {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
     let rect = response.rect;
 
     let w = snap.width as usize;
     let h = snap.height as usize;
     let expected_len = w.saturating_mul(h).saturating_mul(4);
+
+    if calibrating && response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let local = (pos.x - rect.min.x, pos.y - rect.min.y);
+            let tracking = (snap.tracking_size.0, snap.tracking_size.1);
+            if let Some(pt) = display_to_tracking(
+                local,
+                (rect.width(), rect.height()),
+                (w as f32, h as f32),
+                tracking,
+            ) {
+                state.calib.add_mark(pt, tracking);
+                // The distance controls live in the settings panel: make
+                // sure it is there when both marks are in.
+                if state.calib.mode == CalibMode::Enter && !state.settings_visible {
+                    state.settings_visible = true;
+                }
+            }
+        }
+    }
 
     if w == 0 || h == 0 || snap.rgba.len() != expected_len {
         ui.painter()
@@ -417,6 +461,63 @@ fn render_inner(
                     egui::FontId::proportional(16.0),
                     egui::Color32::from_rgb(255, 90, 90),
                 );
+            }
+
+            // Guided calibration: the marks, the line between them and its
+            // pixel distance, and what to do next. The marks live in the
+            // tracking picture; map_tracked puts them on screen.
+            if calibrating {
+                const CALIB: egui::Color32 = egui::Color32::from_rgb(255, 105, 180);
+                if let Some(a) = state.calib.mark_a {
+                    let ca = map_tracked(a.0, a.1);
+                    painter.circle_stroke(ca, 8.0, egui::Stroke::new(2.0_f32, CALIB));
+                    painter.line_segment(
+                        [egui::pos2(ca.x - 11.0, ca.y), egui::pos2(ca.x + 11.0, ca.y)],
+                        egui::Stroke::new(1.5_f32, CALIB),
+                    );
+                    painter.line_segment(
+                        [egui::pos2(ca.x, ca.y - 11.0), egui::pos2(ca.x, ca.y + 11.0)],
+                        egui::Stroke::new(1.5_f32, CALIB),
+                    );
+                }
+                if let (Some(a), Some(b)) = (state.calib.mark_a, state.calib.mark_b) {
+                    let ca = map_tracked(a.0, a.1);
+                    let cb = map_tracked(b.0, b.1);
+                    painter.line_segment([ca, cb], egui::Stroke::new(1.5_f32, CALIB));
+                    if let Some(px) = state.calib.mark_distance_px() {
+                        let mid = egui::pos2((ca.x + cb.x) / 2.0, (ca.y + cb.y) / 2.0);
+                        let text = painter.layout_no_wrap(
+                            format!("{px:.0} px"),
+                            egui::FontId::proportional(15.0),
+                            CALIB,
+                        );
+                        let at = mid - text.size() / 2.0;
+                        let back = egui::Rect::from_min_size(at, text.size()).expand(3.0);
+                        painter.rect_filled(back, 3.0, egui::Color32::from_black_alpha(190));
+                        painter.galley(at, text, CALIB);
+                    }
+                }
+                let hint = match state.calib.mode {
+                    CalibMode::PickA => Some("Click the first mark in the picture"),
+                    CalibMode::PickB => Some("Click the second mark in the picture"),
+                    CalibMode::Enter => {
+                        Some("Marks set — enter the real distance in the settings panel")
+                    }
+                    CalibMode::Off => None,
+                };
+                if let Some(hint) = hint {
+                    let text = painter.layout(
+                        hint.to_string(),
+                        egui::FontId::proportional(16.0),
+                        egui::Color32::WHITE,
+                        (disp_w - 24.0).max(120.0),
+                    );
+                    let at =
+                        egui::pos2(to_disp.x + (disp_w - text.size().x) / 2.0, to_disp.y + 8.0);
+                    let back = egui::Rect::from_min_size(at, text.size()).expand(5.0);
+                    painter.rect_filled(back, 4.0, egui::Color32::from_black_alpha(190));
+                    painter.galley(at, text, egui::Color32::WHITE);
+                }
             }
         }
     }

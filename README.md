@@ -54,6 +54,8 @@ Run into a bug? Please [open an issue on GitHub](https://github.com/Duwaynef/MLM
 - [Video Replays & Alignment](docs/video-and-alignment.md)
 - [Shot History, CSV Export & Your Files](docs/shot-history.md)
 - [Phone & Tablet Page](docs/tablet-page.md) (optional home-network control page)
+- [Update from the Phone](docs/update-from-phone.md) (ask the computer to update itself)
+- [Shot Optimizer](docs/shot-optimizer.md) (where your numbers sit against the references)
 
 **Reference**
 

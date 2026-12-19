@@ -45,34 +45,9 @@ pub(crate) fn common_rows(
         &["/Video/AutoDownloadShotVideos"],
         "",
     );
-
-    let (_, slot) = form::check_row(ui, |ui| {
-        if ui
-            .checkbox(
-                &mut draft.video.auto_open_shot_replay,
-                "Open Shot Replay After Each Shot",
-            )
-            .on_hover_text(
-                "Open the Shot Replay window automatically when a new shot video has been \
-                 downloaded, with Angle 1 (Down-The-Line) and Angle 2 (Impact) switches \
-                 when both exist.",
-            )
-            .changed()
-        {
-            dirty = true;
-        }
-    });
-    form::restore_in(
-        ui,
-        slot,
-        cx.ctx,
-        &cx.state.settings,
-        edit.json,
-        draft,
-        edit.undo,
-        &["/Video/AutoOpenShotReplay"],
-        "",
-    );
+    // The one "After Each Shot" choice lives on the Video page, next to the
+    // replay options; this section must not carry a second switch for the
+    // same keys.
     dirty
 }
 

@@ -25,6 +25,7 @@ tar -xzf mlm2pro-bt-app-linux-x86_64.tar.gz
    - **FFMPEG-LICENSE.txt** and **FFMPEG-COPYING.txt** (FFmpeg attribution notice and license text)
    - **mlm2pro-bt-app.desktop** and **mlm2pro-bt-app.png** (optional menu entry and icon)
    - **README.md** and **LICENSE.txt**
+   - **docs/** (the raw help files the in-app Help shows; the Help page can open this folder)
 
 4. Move that folder somewhere permanent, such as `~/Apps/` or your home folder.
 

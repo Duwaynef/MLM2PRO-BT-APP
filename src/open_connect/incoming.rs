@@ -1,21 +1,18 @@
 //! What the app does when a simulator says something: player info, arm, shot
-//! acknowledgement, and no-shot. Shared by the OpenConnect JSON path and the
-//! Pureplay session, so both drive the launch monitor the same way.
+//! acknowledgement, and the end of a round. Shared by the OpenConnect JSON
+//! path and the Pureplay session, so both drive the launch monitor the same
+//! way.
 //!
 //! The OpenConnect codes: 200 acknowledges the shot we sent, 201 carries the
-//! player (club, handedness, distance) and arms, 203 says no shot came.
+//! player (club, handedness, distance) and arms, 203 says the round ended.
 
 use crate::launch_monitor::{ArmIntent, MonitorCommand};
+use crate::status::PuttingBar;
 use crate::open_connect::protocol::{normalize_club_code, normalize_handed, PlayerInfo};
 use crate::state::{BackendCommand, SharedContext};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-/// A 203 disarms only if no shot went out for this long.
-pub const DISARM_AFTER_SHOT_GUARD: Duration = Duration::from_secs(20);
-/// ... and not right after an ARM either.
-pub const DISARM_AFTER_ARM_GUARD: Duration = Duration::from_secs(5);
+use std::time::Instant;
 
 pub struct Incoming<'a> {
     pub ctx: &'a SharedContext,
@@ -112,7 +109,7 @@ impl Incoming<'_> {
             if self.is_putting.swap(false, Ordering::SeqCst) {
                 self.ctx.send(BackendCommand::StopPutting);
                 if self.ctx.read_ui(|ui| ui.putting_wanted) {
-                    self.ctx.set_putting_status("CONNECTED, PUTTER NOT SELECTED");
+                    self.ctx.set_putting_bar(PuttingBar::PutterNotSelected);
                 }
             }
         }
@@ -134,37 +131,50 @@ impl Incoming<'_> {
             if let Ok(mut guard) = self.last_armed.lock() {
                 *guard = now;
             }
+            // The simulator holds the arm now: when its connection ends,
+            // the unit is disarmed after the grace period — unless a manual
+            // ARM takes over first.
+            self.ctx.set_simulator_armed(true);
             self.ctx.send(MonitorCommand::Arm(ArmIntent::Simulator));
         }
     }
 
-    /// Code 203: no shot came. Disarm when auto-disarm is on and enough time
-    /// has passed since the last shot and the last ARM.
-    pub fn no_shot(&self, now: Instant) {
+    /// Code 203: the simulator's round ended. The unit is disarmed then —
+    /// whoever armed it, the simulator or the user by hand. Both real
+    /// captures send 203 twice
+    /// about two seconds apart with 201s between and around them: the
+    /// doubled 203 sends no second disarm (the unit is already disarmed or
+    /// disarming), and a 201 between two 203s arms again, so the second
+    /// 203 disarms again.
+    pub fn round_ended(&self) {
         // Whatever 203 means to the simulator that sent it, the remembered
         // ready is stale: the round moved on.
         self.ctx.take_simulator_ready_dropped();
-        if !self.ctx.get_settings().launch_monitor.auto_disarm {
+        // The simulator's own armed bookkeeping goes with the round.
+        let sim_armed = self.is_device_armed.swap(false, Ordering::SeqCst);
+        // The round is over: any ARM still queued, retried or waiting for the
+        // unit's post-shot disarm is withdrawn, whatever the gate below says —
+        // the unit stays disarmed until the next 201 or a manual ARM. The
+        // shot ack can already have cleared `is_device_armed` while the unit
+        // reports disarmed mid-shot, and a doubled 203 finds both false: the
+        // post-shot re-arm on `2008` must not bring the unit back then.
+        self.ctx.send(MonitorCommand::CancelPendingArm);
+        // A doubled 203 sends nothing once the unit is disarmed: Bluetooth
+        // flips its flag as the disarm command writes; Native flips when
+        // the unit confirms. While the unit still reports armed — however
+        // it was armed — the disarm goes out.
+        let unit_armed = self.ctx.monitor_status().is_some_and(|s| s.armed);
+        if !round_end_disarms(sim_armed, unit_armed) {
             return;
         }
-        let since_shot = self
-            .last_shot
-            .lock()
-            .map(|g| now.saturating_duration_since(*g))
-            .unwrap_or(Duration::ZERO);
-        if since_shot >= DISARM_AFTER_SHOT_GUARD && self.is_device_armed.swap(false, Ordering::SeqCst)
-        {
-            self.ctx.logger.info("OpenConnectTCPClient: Sending disarm message");
-            let prev = self
-                .last_armed
-                .lock()
-                .map(|mut g| std::mem::replace(&mut *g, now))
-                .unwrap_or(now);
-            if now.saturating_duration_since(prev) > DISARM_AFTER_ARM_GUARD {
-                self.ctx.send(MonitorCommand::Disarm);
-            } else {
-                self.ctx.send(BackendCommand::MonitorDelayed(MonitorCommand::Disarm));
-            }
-        }
+        self.ctx.logger.info("Round ended: disarming the launch monitor.");
+        self.ctx.send(MonitorCommand::Disarm);
     }
+}
+
+/// Whether a round-ended (203) disarms: the simulator's own armed
+/// bookkeeping, or the unit reporting armed however it was armed. Both
+/// false means it is already disarmed — a doubled 203 sends nothing.
+pub fn round_end_disarms(sim_armed: bool, unit_armed: bool) -> bool {
+    sim_armed || unit_armed
 }

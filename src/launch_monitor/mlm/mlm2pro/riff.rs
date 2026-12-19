@@ -327,11 +327,18 @@ fn impact_video_args(encoder: &str, out: &Path) -> Vec<std::ffi::OsString> {
 
 /// Generate the Impact Vision mp4 from the extracted GS frames — the official
 /// app's command, retried with the next encoder when one is unavailable. `out`
-/// has to be absolute.
+/// has to be absolute. The hardware detection's answer for this job goes
+/// first, the software baseline stays the fallback, and a hardware failure is
+/// given up at once so the next run does not retry it.
 pub fn generate_impact_video(frames: &Path, out: &Path) -> Result<(), String> {
     let exe = crate::video::find_ffmpeg_for_host().ok_or("ffmpeg not found")?;
+    let hardware =
+        crate::video::hardware::encode_front(crate::video::hardware::Job::ImpactEncode);
+    let candidates = crate::video::hardware::encode_candidates(
+        crate::video::hardware::Job::ImpactEncode,
+    );
     let mut errors = Vec::new();
-    for encoder in ["libopenh264", "libx264"] {
+    for encoder in candidates {
         let mut cmd = std::process::Command::new(&exe);
         #[cfg(windows)]
         {
@@ -349,6 +356,11 @@ pub fn generate_impact_video(frames: &Path, out: &Path) -> Result<(), String> {
             .map_err(|e| format!("failed to spawn ffmpeg: {e}"))?;
         if output.status.success() {
             return Ok(());
+        }
+        if hardware == Some(encoder) {
+            crate::video::hardware::note_runtime_failure(
+                crate::video::hardware::Job::ImpactEncode,
+            );
         }
         errors.push(format!(
             "{encoder} ({}): {}",

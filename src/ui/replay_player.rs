@@ -1,10 +1,14 @@
 //! Shared 2-pump [`ReplayPlayer`] engine for persisted shot clips.
 //!
-//! * both video angles (Angle 1 / Angle 2 / Side by side), decoded from the
+//! * both video angles (Shot Vision / Impact Vision / both), decoded from the
 //!   `shots/<id>/angle_*.mp4` clips by `ffmpeg` subprocesses,
-//! * **Play / Pause**, a full-width VLC-style seek bar under the video,
-//!   frame-step `-1f` / `+1f` buttons for frame-by-frame scrubbing through
-//!   impact, and a **playback speed** control (0.1x / 0.25x / 0.5x / 1.0x).
+//! * the phone player's controls, in the theme's colours: a round
+//!   **Play / Pause** button, a slim seek bar with the played part filled and
+//!   a round handle (the whole row is the drag area); the frame number lives
+//!   in the readout at the row's end, frame-step `-1f` / `+1f` buttons for
+//!   frame-by-frame
+//!   scrubbing through impact, the speeds (0.1x / 0.25x / 0.5x / 1.0x) as one
+//!   segmented pill, and a round **loop** toggle.
 //!
 //! Playback comes from the pumps, in the clip's own resolution. Scrubbing and
 //! stepping show the frames [`ClipFrames`] holds in memory, so the picture
@@ -16,12 +20,13 @@
 //! behave identically.
 
 use crate::settings::ReplayLayout;
-use crate::shot_store::{self, StoredShot};
+use crate::shot_store::{self, StoredShot, VideoFlag};
 use crate::ui::ffmpeg_notice::{self, FfmpegCheck};
 use crate::ui::shot_metrics::{self, ShotMetric};
 use crate::ui::theme;
 use crate::ui::video_tiles::{
-    dual_tile_size, fit_aspect_inside, paint_tile, truncate_label, upload_texture, DUAL_TILE_MIN_H, DUAL_VIEW_GAP,
+    combined_aspect, fit_aspect_inside, pack_two, paint_tile, pick_pack_mode, truncate_label,
+    upload_texture, DUAL_TILE_MIN_H, DUAL_VIEW_GAP, PackMode,
     TILE_HEADER_H,
 };
 use crate::video::{
@@ -54,39 +59,61 @@ impl ReplayAngle {
         }
     }
 
-    /// This one, or what there is if `shot` does not have it.
-    pub fn or_available(self, shot: &StoredShot) -> Self {
-        if self.available(shot) {
+    /// This one, or what there is if `shot` does not have it. With a shots
+    /// directory the record's names are checked against the disk, so a clip
+    /// whose file is gone never counts.
+    pub fn or_available(self, shot: &StoredShot, shots: Option<&std::path::Path>) -> Self {
+        if self.available(shot, shots) {
             self
         } else {
-            Self::for_shot(shot)
+            Self::for_shot(shot, shots)
         }
     }
 
+    /// Whether this slot's clip exists: on disk when a directory is given,
+    /// by the record alone otherwise.
+    pub(crate) fn slot_present(shot: &StoredShot, shots: Option<&std::path::Path>, slot: u8) -> bool {
+        match shots {
+            Some(dir) => shot.clip_available(dir, slot),
+            None => {
+                let name = if slot == 1 { &shot.angle1 } else { &shot.angle2 };
+                name.is_some()
+            }
+        }
+    }
+
+    /// The name the phone player gives the angle, on the switch's segments
+    /// and above the tiles.
     pub fn label(self) -> &'static str {
         match self {
-            ReplayAngle::Angle1 => "Angle 1",
-            ReplayAngle::Angle2 => "Angle 2",
-            ReplayAngle::SideBySide => "Side by side",
+            ReplayAngle::Angle1 => "Shot Vision",
+            ReplayAngle::Angle2 => "Impact Vision",
+            ReplayAngle::SideBySide => "Both",
         }
     }
 
-    /// Shows every clip of `shot`.
-    pub fn for_shot(shot: &StoredShot) -> Self {
-        match (&shot.angle1, &shot.angle2) {
-            (Some(_), Some(_)) => Self::SideBySide,
-            (None, Some(_)) => Self::Angle2,
+    /// Shows every clip of `shot`. With a shots directory the record's names
+    /// are checked against the disk.
+    pub fn for_shot(shot: &StoredShot, shots: Option<&std::path::Path>) -> Self {
+        let one = Self::slot_present(shot, shots, 1);
+        let two = Self::slot_present(shot, shots, 2);
+        match (one, two) {
+            (true, true) => Self::SideBySide,
+            (false, true) => Self::Angle2,
             _ => Self::Angle1,
         }
     }
 
     /// Whether `shot` has the clips for this mode. Either one may be missing: the
-    /// Impact Vision clip can arrive first, or be the only one.
-    pub fn available(self, shot: &StoredShot) -> bool {
+    /// Impact Vision clip can arrive first, or be the only one — or its file may
+    /// be gone while the record still names it.
+    pub fn available(self, shot: &StoredShot, shots: Option<&std::path::Path>) -> bool {
         match self {
-            ReplayAngle::Angle1 => shot.angle1.is_some(),
-            ReplayAngle::Angle2 => shot.angle2.is_some(),
-            ReplayAngle::SideBySide => shot.angle1.is_some() && shot.angle2.is_some(),
+            ReplayAngle::Angle1 => Self::slot_present(shot, shots, 1),
+            ReplayAngle::Angle2 => Self::slot_present(shot, shots, 2),
+            ReplayAngle::SideBySide => {
+                Self::slot_present(shot, shots, 1) && Self::slot_present(shot, shots, 2)
+            }
         }
     }
 }
@@ -94,12 +121,61 @@ impl ReplayAngle {
 /// Length of the seek bar until the clip's own is known.
 pub const NOMINAL_CLIP_SECS: f64 = shot_store::DEFAULT_CLIP_SECS;
 
-/// Transport height assumed before the first frame measures it.
-const DEFAULT_TRANSPORT_H: f32 = 72.0;
+/// How long a clip that arrived mid-play may take to become readable before
+/// its join is given up on: the probe is a short `ffmpeg -i`, and a hang
+/// must not hold the pane's join forever.
+const PENDING_JOIN_WAIT: Duration = Duration::from_secs(10);
 
-/// How often to draw while [`ReplayPlayer::needs_repaint`]: fast enough for
-/// 60 fps clips, which would stutter otherwise.
-pub const REPAINT_INTERVAL: Duration = Duration::from_millis(8);
+/// Test hook: the pending-join wait a test shortened.
+#[cfg(test)]
+static PENDING_JOIN_WAIT_OVERRIDE: std::sync::Mutex<Option<Duration>> =
+    std::sync::Mutex::new(None);
+
+/// The pending-join wait: [`PENDING_JOIN_WAIT`], or what a test shortened it
+/// to.
+fn pending_join_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = *PENDING_JOIN_WAIT_OVERRIDE.lock().unwrap() {
+        return wait;
+    }
+    PENDING_JOIN_WAIT
+}
+
+/// Test hook: shortens [`PENDING_JOIN_WAIT`] for as long as the guard lives.
+#[cfg(test)]
+pub(crate) fn shorten_pending_join_for_tests(wait: Duration) -> PendingJoinGuard {
+    *PENDING_JOIN_WAIT_OVERRIDE.lock().unwrap() = Some(wait);
+    PendingJoinGuard
+}
+
+/// Restores [`PENDING_JOIN_WAIT`] on drop.
+#[cfg(test)]
+pub(crate) struct PendingJoinGuard;
+
+#[cfg(test)]
+impl Drop for PendingJoinGuard {
+    fn drop(&mut self) {
+        *PENDING_JOIN_WAIT_OVERRIDE.lock().unwrap() = None;
+    }
+}
+
+/// Transport height assumed before the first frame measures it.
+const DEFAULT_TRANSPORT_H: f32 = 84.0;
+
+/// Height of the scrub row: the slim track lives inside a generous drag area.
+const SCRUB_ROW_H: f32 = 28.0;
+/// Thickness of the scrubber's track and the round handle's radius.
+const TRACK_H: f32 = 6.0;
+const HANDLE_R: f32 = 9.0;
+/// Side of the round play and loop buttons.
+const ROUND_BTN: f32 = 36.0;
+
+/// The fastest repaint while [`ReplayPlayer::needs_repaint`]: used while a
+/// frame is still missing or a preview is pending, so it appears the moment
+/// the decoder delivers it. Playing draws at the clip's own frame interval
+/// ([`ReplayPlayer::repaint_after`]) instead — one frame per repaint, not
+/// several.
+const REPAINT_MIN: Duration = Duration::from_millis(8);
 
 /// How long the seek bar has to stand still for [`ReplayPlayer::sharpen`].
 const SHARPEN_AFTER: Duration = Duration::from_millis(120);
@@ -152,9 +228,19 @@ pub(crate) struct ReplayPlayer {
     preferred: ReplayAngle,
     /// The angle the user has just chosen, see [`Self::take_picked`].
     picked: Option<ReplayAngle>,
-    /// A clip arrived that is to be shown, too, once this run has ended.
-    joining: bool,
+    /// The slot of a clip that arrived while the shot is playing and whose
+    /// pump is to start in its own pane, as soon as its properties are read.
+    pending_join: Option<u8>,
+    /// When [`Self::pending_join`] was asked for: the probe is a short
+    /// `ffmpeg -i`, and a hang must not hold the join forever.
+    pending_join_since: Option<Instant>,
+    /// How often each pump has been restarted from its position after a
+    /// stall; past two the pump fails and the playback ends cleanly.
+    stall_restarts: [u8; 2],
     pub playing: bool,
+    /// The round loop toggle: at the end the clip starts over instead of
+    /// stopping (off, as it always was, until asked for).
+    looping: bool,
     /// Play each new clip of the shot by itself.
     autoplay: bool,
     /// Start playing as soon as the clip can be read.
@@ -205,8 +291,11 @@ impl ReplayPlayer {
             angle,
             preferred: ReplayAngle::default(),
             picked: None,
-            joining: false,
+            pending_join: None,
+            pending_join_since: None,
+            stall_restarts: [0, 0],
             playing: false,
+            looping: false,
             autoplay: false,
             play_when_ready: false,
             timeline: ReplayTimeline::new(NOMINAL_CLIP_SECS, fps.max(1) as f64),
@@ -241,10 +330,30 @@ impl ReplayPlayer {
         self.play_when_ready = true;
     }
 
-    /// Show `angle` of `shot`, and of those after it, as far as they have it.
+    /// The angle to open with. A single video choice is that video, or the
+    /// no-video state — never the other one, which the user did not ask to
+    /// see. Both videos stays what it is when the record still expects the
+    /// missing clip, so both panes are laid out from the start and a clip
+    /// that arrives late joins in its own pane instead of switching the view
+    /// mid-playback; otherwise it opens with what there is.
+    fn opening_angle(&self, wanted: ReplayAngle, shot: &StoredShot) -> ReplayAngle {
+        match wanted {
+            ReplayAngle::SideBySide => {
+                if shot.video == VideoFlag::Expected {
+                    ReplayAngle::SideBySide
+                } else {
+                    wanted.or_available(shot, None)
+                }
+            }
+            one => one,
+        }
+    }
+
+    /// Show `angle` of `shot`, and of those after it: both videos as far as
+    /// they are there, a single video only if the shot has that one.
     pub(crate) fn prefer(&mut self, angle: ReplayAngle, shot: &StoredShot) {
         self.preferred = angle;
-        self.angle = angle.or_available(shot);
+        self.angle = self.opening_angle(angle, shot);
     }
 
     /// The angle the user has chosen since the last call, to be remembered.
@@ -254,7 +363,21 @@ impl ReplayPlayer {
 
     /// Played to the end, with nothing more to come.
     pub(crate) fn has_ended(&self) -> bool {
-        self.reached_eof && !self.playing && !self.play_when_ready && !self.joining
+        self.reached_eof && !self.playing && !self.play_when_ready
+    }
+
+    /// The clip ran to its end (the popup waits for a clip the record still
+    /// expects once this is so).
+    pub(crate) fn reached_eof(&self) -> bool {
+        self.reached_eof
+    }
+
+    /// A decoder is producing frames or is about to: the popup's safety cap
+    /// never cuts this off, however long the popup has been open.
+    pub(crate) fn playing_frames(&self) -> bool {
+        self.playing
+            && (self.pump_a.status().is_live()
+                || (self.angle == ReplayAngle::SideBySide && self.pump_b.status().is_live()))
     }
 
     /// Only the video, filling `area`, for [`crate::ui::replay_popup`].
@@ -267,18 +390,25 @@ impl ReplayPlayer {
         layout: ReplayLayout,
     ) {
         self.show_new_clips(shot, shots_dir);
+        // The angle stays what the user or the record picked; the pumps
+        // themselves only ever open clips whose files are really there
+        // (open_clips), so a lost file shows as a missing picture, not as a
+        // silently switched mode.
         self.tick(ui.ctx(), shot, shots_dir);
         let both = self.angle == ReplayAngle::SideBySide;
-        let [a, b] = match layout {
-            _ if !both => [area, area],
-            ReplayLayout::SideBySide => {
-                let (a, b) = area.split_left_right_at_fraction(0.5);
-                [a, b]
-            }
-            ReplayLayout::Stacked => {
-                let (a, b) = area.split_top_bottom_at_fraction(0.5);
-                [a, b]
-            }
+        let [a, b] = if both {
+            // Pack by the real clip aspects, so the bars are as small as the
+            // window allows; Automatic picks the orientation by the window's
+            // shape, the stored picks stay what they say.
+            let aspects = self.dual_aspects();
+            let mode = match layout {
+                ReplayLayout::Automatic => pick_pack_mode(area, aspects[0], aspects[1]),
+                ReplayLayout::SideBySide => PackMode::SideBySide,
+                ReplayLayout::Stacked => PackMode::Stacked,
+            };
+            pack_two(area, aspects[0], aspects[1], DUAL_VIEW_GAP, mode)
+        } else {
+            [area, area]
         };
         self.tile_px = a.size() * ui.ctx().pixels_per_point();
         let playing = self.playing;
@@ -296,7 +426,7 @@ impl ReplayPlayer {
         }
         self.play_if_ready(shot, shots_dir);
         if self.needs_repaint() {
-            ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+            ui.ctx().request_repaint_after(self.repaint_after());
         }
     }
 
@@ -328,51 +458,81 @@ impl ReplayPlayer {
             return;
         }
         self.show_new_clips(shot, shots_dir);
+        // The angle stays what the user or the record picked; the pumps
+        // themselves only ever open clips whose files are really there
+        // (open_clips), so a lost file shows as a missing picture, not as a
+        // silently switched mode.
         self.tick(ui.ctx(), shot, shots_dir);
         render_metrics(ui, shot);
         ui.add_space(6.0);
         self.render_angle_bar(ui, shot, shots_dir);
         ui.separator();
-        if self.render_tiles(ui, shot, id_prefix) {
+        if self.render_tiles(ui, id_prefix) {
             self.toggle_play(shot, shots_dir);
         }
-        self.render_transport(ui, shot, shots_dir, id_prefix);
+        self.render_transport(ui, shot, shots_dir);
         // Now that the size of the video is known.
         self.play_if_ready(shot, shots_dir);
         // Only while playing or awaiting a paused preview frame.
         if self.needs_repaint() {
-            ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+            ui.ctx().request_repaint_after(self.repaint_after());
         }
     }
 
-    /// The clips of a shot arrive one after the other. Show the second one as
-    /// well, unless only the first is wanted: at the position of the first, or,
-    /// while a new shot plays by itself, after that has ended. Both then play
-    /// from the start, instead of the picture freezing halfway.
+    /// The clips of a shot arrive one after the other. The first play lays
+    /// both panes out from the start when the record still expects the second
+    /// clip ([`Self::opening_angle`]), so the one that arrives late starts in
+    /// its own pane — from its own start, without restarting or blanking the
+    /// clip that is playing. A clip that arrives while nothing plays is shown
+    /// at once, and one that arrives after the end replays the shot from the
+    /// start, as a new shot's autoplay does.
     fn show_new_clips(&mut self, shot: &StoredShot, shots_dir: &Path) {
-        let clips = [shot.angle1.is_some(), shot.angle2.is_some()];
+        let clips = [
+            shot.clip_available(shots_dir, 1),
+            shot.clip_available(shots_dir, 2),
+        ];
         let seen = self.seen.replace((shot.id.clone(), clips));
         let same = seen.as_ref().is_some_and(|(id, _)| *id == shot.id);
-        let arrived = same && seen.is_some_and(|(_, before)| before != clips);
-        self.joining = arrived || (same && self.joining);
-        if !self.joining || (self.autoplay && self.playing) {
+        let before = seen.as_ref().map(|(_, b)| *b).unwrap_or([false, false]);
+        let arrived = same && before != clips;
+        if !arrived {
             return;
         }
-        self.joining = false;
-        let angle = self.preferred.or_available(shot);
-        if self.angle == angle {
-            return;
-        }
-        self.angle = angle;
-        self.tile_a.clear_texture();
-        self.tile_b.clear_texture();
-        if self.playing {
-            self.start_pumps(shot, shots_dir);
+        // A single video choice is that video, whatever else arrives: the
+        // other clip does not switch the view, and a missing pick stays the
+        // no-video state until its own clip is there.
+        let angle = if self.preferred == ReplayAngle::SideBySide {
+            self.preferred.or_available(shot, Some(shots_dir))
         } else {
-            self.pump_a.stop();
-            self.pump_b.stop();
-            self.still_wanted = true;
+            self.preferred
+        };
+        if self.angle != angle {
+            self.angle = angle;
+            if !self.playing {
+                self.tile_a.clear_texture();
+                self.tile_b.clear_texture();
+                self.pump_a.stop();
+                self.pump_b.stop();
+                self.still_wanted = true;
+                self.play_when_ready |= self.autoplay && self.reached_eof;
+                return;
+            }
+            // Playing: the picture goes on and the panes re-pack around it;
+            // nothing is cleared and the running pump is not restarted.
+        }
+        if !self.playing {
+            // A clip that arrives after the end replays the shot from the
+            // start, as a new shot's autoplay does.
             self.play_when_ready |= self.autoplay && self.reached_eof;
+            return;
+        }
+        // Playing: the clip that just arrived starts in its own pane, from
+        // its own start, as soon as its properties are read.
+        if self.angle == ReplayAngle::SideBySide {
+            if let Some(slot) = (0..2).find(|&i| clips[i] && !before[i]) {
+                self.pending_join = Some(slot as u8 + 1);
+                self.pending_join_since = Some(Instant::now());
+            }
         }
     }
 
@@ -385,7 +545,7 @@ impl ReplayPlayer {
         let speed = self.timeline.speed;
         self.timeline = ReplayTimeline::new(NOMINAL_CLIP_SECS, shot.clip_fps.max(1) as f64);
         self.timeline.set_speed(speed);
-        self.angle = self.preferred.or_available(shot);
+        self.angle = self.opening_angle(self.preferred, shot);
     }
 
     /// Pause playback without tearing down decoders or losing the timeline position.
@@ -404,6 +564,9 @@ impl ReplayPlayer {
         self.pump_a.stop();
         self.pump_b.stop();
         self.playing = false;
+        self.pending_join = None;
+        self.pending_join_since = None;
+        self.stall_restarts = [0, 0];
         self.timeline.playing = false;
         self.tile_a.preview_pending = false;
         self.tile_b.preview_pending = false;
@@ -422,16 +585,42 @@ impl ReplayPlayer {
         (self.clip_a, self.clip_b, self.clips_of) = (None, None, None);
     }
 
-    /// Open the clips the current angle shows, unless they are.
-    fn open_clips(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: Option<&egui::Context>) {
-        let slots = match self.angle {
+    /// The clip slot each pump shows for the current angle.
+    fn slots_for_angle(&self) -> [Option<u8>; 2] {
+        match self.angle {
             ReplayAngle::Angle1 => [Some(1), None],
             ReplayAngle::Angle2 => [Some(2), None],
             ReplayAngle::SideBySide => [Some(1), Some(2)],
-        };
-        let stored = [&shot.angle1, &shot.angle2];
-        let slots = slots
-            .map(|slot: Option<u8>| slot.filter(|slot| stored[usize::from(slot - 1)].is_some()));
+        }
+    }
+
+    /// Whether every clip the current angle shows has ended: a pump that
+    /// finished (or can no longer produce frames) with nothing buffered, or a
+    /// slot whose clip file is not there. Side by side ends with the longer
+    /// clip; the one that finished first holds its last frame until then.
+    fn all_pumps_done(&self, shot: &StoredShot, shots_dir: &Path) -> bool {
+        let pumps = [&self.pump_a, &self.pump_b];
+        self.slots_for_angle()
+            .into_iter()
+            .zip(pumps)
+            .all(|(slot, pump)| {
+                let present =
+                    slot.is_some_and(|slot| shot.clip_available(shots_dir, slot));
+                !present
+                    || (matches!(
+                        pump.status(),
+                        PumpStatus::Finished
+                            | PumpStatus::Failed(_)
+                            | PumpStatus::FfmpegMissing
+                    ) && pump.buffered().0 == 0)
+            })
+    }
+
+    /// Open the clips the current angle shows, unless they are.
+    fn open_clips(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: Option<&egui::Context>) {
+        let slots = self.slots_for_angle().map(|slot: Option<u8>| {
+            slot.filter(|slot| shot_store::shot_video_path(shots_dir, shot, *slot).is_some())
+        });
         let wanted = (shot.id.clone(), slots);
         if self.clips_of.as_ref() == Some(&wanted) {
             return;
@@ -447,14 +636,22 @@ impl ReplayPlayer {
         };
         (self.clip_a, self.clip_b) = (open(slots[0]), open(slots[1]));
         self.clips_of = Some(wanted);
+        // A clip opened while the shot plays is held from its first frame:
+        // the pump shows it, and the cache must not decode the same file a
+        // second time at once.
+        let decoding = !self.playing && !self.play_when_ready;
+        for clip in [&self.clip_a, &self.clip_b].into_iter().flatten() {
+            clip.set_decoding(decoding);
+        }
     }
 
-    /// Give the timeline the clips' real length and frame rate. Side by side ends
-    /// with the shorter clip.
+    /// Give the timeline the clips' real length and frame rate. Side by side
+    /// plays both clips to the end, so the timeline runs to the longer clip;
+    /// the one that finished first holds its last frame until then.
     fn sync_timeline(&mut self) {
         let clips = [&self.clip_a, &self.clip_b].into_iter().flatten();
         let durations = clips.filter_map(ClipFrames::duration);
-        let Some(duration) = durations.reduce(f64::min) else {
+        let Some(duration) = durations.reduce(f64::max) else {
             return;
         };
         if let Some(info) = self.clip_a.as_ref().and_then(ClipFrames::info) {
@@ -562,6 +759,23 @@ impl ReplayPlayer {
             || (self.pump_b.is_running() && !self.pump_b.is_paused())
     }
 
+    /// How long to wait before the next repaint while [`Self::needs_repaint`]:
+    /// the clip's own frame interval while it plays or waits for a picture,
+    /// and the fast minimum while a frame is still missing, a preview is
+    /// pending or a sharpen is due — those appear the moment the decoder
+    /// delivers them, not one frame later.
+    fn repaint_after(&self) -> Duration {
+        if self.still_wanted
+            || self.sharpen_since.is_some()
+            || self.tile_a.preview_pending
+            || self.tile_b.preview_pending
+        {
+            return REPAINT_MIN;
+        }
+        let fps = self.timeline.fps.max(1.0);
+        Duration::from_secs_f64(1.0 / fps).max(REPAINT_MIN)
+    }
+
     /// Record EOF so playback pauses cleanly and the next Play restarts at `0.0`.
     fn mark_eof(&mut self) {
         self.playing = false;
@@ -574,8 +788,8 @@ impl ReplayPlayer {
         self.last_tick = None;
     }
 
-    /// Pure timeline advancement helper: advances only when playing AND
-    /// `pump_a` has delivered at least one frame (`PumpStatus::Running`).
+    /// Pure timeline advancement helper: advances only when playing AND a
+    /// pump of the angle has delivered at least one frame (`PumpStatus::Running`).
     fn advance_timeline_if_running(&mut self, dt: f64, pump_a_running: bool) -> bool {
         if !self.playing || !pump_a_running {
             return false;
@@ -608,11 +822,7 @@ impl ReplayPlayer {
         // A little early, so that rounding cannot skip the frame.
         let start = ((self.frame_index() as f64 - 0.25) / self.timeline.fps).max(0.0);
 
-        let slots: [Option<u8>; 2] = match self.angle {
-            ReplayAngle::Angle1 => [Some(1), None],
-            ReplayAngle::Angle2 => [Some(2), None],
-            ReplayAngle::SideBySide => [Some(1), Some(2)],
-        };
+        let slots = self.slots_for_angle();
         let pumps = [&mut self.pump_a, &mut self.pump_b];
         let mut started = [false; 2];
         for (i, pump) in pumps.into_iter().enumerate() {
@@ -646,8 +856,76 @@ impl ReplayPlayer {
             self.arm_paused_preview(started_a, started_b);
         }
 
+        // A full restart covers any clip that was waiting to join, and the
+        // stall restarts start over with the new run.
+        self.pending_join = None;
+        self.pending_join_since = None;
+        self.stall_restarts = [0, 0];
         self.reached_eof = false;
         self.last_tick = None;
+    }
+
+    /// Start the pump of a clip that arrived while the shot was playing, in
+    /// the pane the side-by-side layout gives its slot, from its own start:
+    /// the pump that is running is not touched, so the picture goes on. A
+    /// clip that cannot be read fails into the ended set, and the playback
+    /// ends with the clip that can.
+    /// The geometry a pump for `slot` starts with: what the clip measured,
+    /// else this run's defaults and the shot's rate.
+    fn pump_geometry(&self, shot: &StoredShot, slot: u8) -> (u32, u32, u32) {
+        (if slot == 1 { &self.clip_a } else { &self.clip_b })
+            .as_ref()
+            .and_then(ClipFrames::info)
+            .map_or(
+                (DEFAULT_WIDTH, DEFAULT_HEIGHT, shot.clip_fps.max(1)),
+                |info| {
+                    let (width, height) = self.decode_size(info);
+                    (width, height, info.fps)
+                },
+            )
+    }
+
+    fn start_join_pump(&mut self, shot: &StoredShot, shots_dir: &Path, slot: u8) {
+        let Some(path) = shot_store::shot_video_path(shots_dir, shot, slot) else {
+            return;
+        };
+        let running = if slot == 1 {
+            self.pump_a.is_running()
+        } else {
+            self.pump_b.is_running()
+        };
+        if running {
+            // Its pane is already showing a clip: the running picture is
+            // never blanked for a late one.
+            return;
+        }
+        let (width, height, fps) = self.pump_geometry(shot, slot);
+        let pump = if slot == 1 {
+            &mut self.pump_a
+        } else {
+            &mut self.pump_b
+        };
+        if pump
+            .start_file(&path.to_string_lossy(), 0.0, width, height, fps)
+            .is_err()
+        {
+            return;
+        }
+        pump.set_speed(self.timeline.speed);
+        if self.playing {
+            pump.set_paused(false);
+        }
+        self.stall_restarts[(slot - 1) as usize] = 0;
+        self.reached_eof = false;
+        self.last_tick = None;
+    }
+
+    /// The loop toggle sent the clip to its end: start it over and go on.
+    fn loop_from_start(&mut self, shot: &StoredShot, shots_dir: &Path) {
+        self.timeline.seek(0.0);
+        self.reached_eof = false;
+        self.last_tick = None;
+        self.start_pumps(shot, shots_dir);
     }
 
     /// Jump to `0.0` and start playing immediately.
@@ -681,7 +959,11 @@ impl ReplayPlayer {
             return;
         }
 
-        let need_b = self.angle == ReplayAngle::SideBySide && shot.video_count() >= 2;
+        // A clip waiting to join starts in its own pane from the tick; it
+        // must not trigger a full restart of the picture that is playing.
+        let need_b = self.angle == ReplayAngle::SideBySide
+            && shot.video_count() >= 2
+            && self.pending_join.is_none();
         if !self.pump_a.is_running() || (need_b && !self.pump_b.is_running()) {
             self.start_pumps(shot, shots_dir);
         } else {
@@ -695,34 +977,123 @@ impl ReplayPlayer {
     pub(crate) fn tick(&mut self, ctx: &egui::Context, shot: &StoredShot, shots_dir: &Path) {
         self.open_clips(shot, shots_dir, Some(ctx));
         self.sync_timeline();
+        self.remember_clip_dims();
+        // The cache reads only while no pump shows the clip: the same file
+        // is not decoded twice at once. The first play starts with the pump;
+        // the cache catches up when playback is paused or done.
+        let decoding = !self.playing && !self.play_when_ready;
+        for clip in [&self.clip_a, &self.clip_b].into_iter().flatten() {
+            clip.set_decoding(decoding);
+        }
+        // A clip that arrived while the shot plays starts in its own pane as
+        // soon as its properties are read; until then the running clip goes
+        // on, and the probe is a short `ffmpeg -i`, not a decode. A probe that
+        // hangs does not hold the join: the pane stays empty.
+        if let Some(since) = self.pending_join_since {
+            if since.elapsed() > pending_join_wait() {
+                self.pending_join = None;
+                self.pending_join_since = None;
+                crate::crash::log_info(&format!(
+                    "Shot replay: a clip did not become readable within {}s; its pane stays empty",
+                    pending_join_wait().as_secs()
+                ));
+            }
+        }
+        if let Some(slot) = self.pending_join {
+            let clip = if slot == 1 { &self.clip_a } else { &self.clip_b };
+            if clip.as_ref().is_some_and(ClipFrames::is_probed) {
+                self.pending_join = None;
+                self.pending_join_since = None;
+                self.start_join_pump(shot, shots_dir, slot);
+            }
+        }
+        // Silent starts and stalls: a decoder that starts silent fails, and a
+        // decoder that goes quiet mid-play is restarted from its position
+        // twice before it fails — the playback then ends with what played
+        // instead of freezing on a picture that is not coming.
+        if self.playing {
+            let now = Instant::now();
+            let slots = self.slots_for_angle();
+            for i in 0..2 {
+                let paused = if i == 0 {
+                    self.pump_a.is_paused()
+                } else {
+                    self.pump_b.is_paused()
+                };
+                if !paused {
+                    if i == 0 {
+                        self.pump_a.fail_if_silent_start(now);
+                    } else {
+                        self.pump_b.fail_if_silent_start(now);
+                    }
+                }
+                let Some(slot) = slots[i] else { continue };
+                let stalled = if i == 0 {
+                    matches!(self.pump_a.status(), PumpStatus::Stalled)
+                } else {
+                    matches!(self.pump_b.status(), PumpStatus::Stalled)
+                };
+                if !stalled || !shot.clip_available(shots_dir, slot) {
+                    continue;
+                }
+                if self.stall_restarts[i] < 2 {
+                    self.stall_restarts[i] += 1;
+                    let (width, height, fps) = self.pump_geometry(shot, slot);
+                    let position = self.timeline.position;
+                    let speed = self.timeline.speed;
+                    let Some(path) = shot_store::shot_video_path(shots_dir, shot, slot) else {
+                        continue;
+                    };
+                    let pump = if i == 0 {
+                        &mut self.pump_a
+                    } else {
+                        &mut self.pump_b
+                    };
+                    let _ = pump.start_file(&path.to_string_lossy(), position, width, height, fps);
+                    pump.set_speed(speed);
+                    pump.set_paused(false);
+                    crate::crash::log_info(&format!(
+                        "Shot replay: the picture went silent; restarted from {}s (attempt {} of 2)",
+                        position, self.stall_restarts[i]
+                    ));
+                } else {
+                    let pump = if i == 0 {
+                        &mut self.pump_a
+                    } else {
+                        &mut self.pump_b
+                    };
+                    pump.fail_now("the picture went silent and stayed silent");
+                }
+            }
+        }
         if self.still_wanted {
             self.show_still(ctx);
         }
         let now = Instant::now();
-        let pump_a_running = matches!(self.pump_a.status(), PumpStatus::Running);
-        let reached_end = if self.playing && pump_a_running {
+        // The clock runs while any clip of the angle is producing frames:
+        // side by side keeps going after the shorter one has ended.
+        let any_running = matches!(self.pump_a.status(), PumpStatus::Running)
+            || (self.angle == ReplayAngle::SideBySide
+                && matches!(self.pump_b.status(), PumpStatus::Running));
+        if self.playing && any_running {
             let dt = self
                 .last_tick
                 .map(|t| now.saturating_duration_since(t).as_secs_f64())
                 .unwrap_or(0.0);
             self.last_tick = Some(now);
-            self.advance_timeline_if_running(dt, true)
+            self.advance_timeline_if_running(dt, true);
         } else {
             // Do not advance while paused or while ffmpeg is still Starting.
             self.last_tick = None;
-            false
-        };
-        if reached_end {
-            self.mark_eof();
         }
-
-        let eof_a =
-            matches!(self.pump_a.status(), PumpStatus::Finished) && self.pump_a.buffered().0 == 0;
-        let eof_b = self.angle == ReplayAngle::SideBySide
-            && matches!(self.pump_b.status(), PumpStatus::Finished)
-            && self.pump_b.buffered().0 == 0;
-        if (eof_a || eof_b) && self.playing {
-            self.mark_eof();
+        // Playback ends when every clip of the angle has ended, not when the
+        // first one does; the finished one holds its last frame until then.
+        if self.playing && self.all_pumps_done(shot, shots_dir) {
+            if self.looping {
+                self.loop_from_start(shot, shots_dir);
+            } else {
+                self.mark_eof();
+            }
         }
 
         // If a paused preview seek landed past real clip EOF (or failed) with
@@ -750,45 +1121,50 @@ impl ReplayPlayer {
         }
     }
 
-    /// Angle selection bar (`Angle 1` / `Angle 2` / `Side by side`).
+    /// Angle switch: the phone player's full-rounded segment, `Shot Vision` /
+    /// `Impact Vision` / `Both`.
     pub(crate) fn render_angle_bar(
         &mut self,
         ui: &mut egui::Ui,
         shot: &StoredShot,
         shots_dir: &Path,
     ) {
+        let palette = theme::Palette::of(ui.ctx());
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Angle:").strong());
-            for angle in [
-                ReplayAngle::Angle1,
-                ReplayAngle::Angle2,
-                ReplayAngle::SideBySide,
-            ] {
-                let available = angle.available(shot);
-                let selected = self.angle == angle;
-                let resp = ui
-                    .add_enabled_ui(available, |ui| {
-                        theme::pill_tab_button(ui, angle.label(), selected, 30.0)
-                    })
-                    .inner;
-                let clicked = resp.clicked();
-                if !available {
-                    resp.on_disabled_hover_text(format!(
-                        "This shot has no clip for {}",
-                        angle.label()
-                    ));
+            let mut picked = None;
+            segmented_pill(ui, &palette, |ui| {
+                for angle in [
+                    ReplayAngle::Angle1,
+                    ReplayAngle::Angle2,
+                    ReplayAngle::SideBySide,
+                ] {
+                    let available = angle.available(shot, Some(shots_dir));
+                    let selected = self.angle == angle;
+                    let resp = ui
+                        .add_enabled_ui(available, |ui| {
+                            segment_button(ui, &palette, angle.label(), selected, 28.0)
+                        })
+                        .inner;
+                    let clicked = resp.clicked();
+                    if !available {
+                        resp.on_disabled_hover_text(format!(
+                            "This shot has no clip for {}",
+                            angle.label()
+                        ));
+                    }
+                    if clicked && !selected {
+                        picked = Some(angle);
+                    }
                 }
-                if clicked && self.angle != angle {
-                    self.angle = angle;
-                    self.preferred = angle;
-                    self.picked = Some(angle);
-                    self.joining = false;
-                    self.tile_a.clear_texture();
-                    self.tile_b.clear_texture();
-                    self.start_pumps(shot, shots_dir);
-                }
+            });
+            if let Some(angle) = picked {
+                self.angle = angle;
+                self.preferred = angle;
+                self.picked = Some(angle);
+                self.tile_a.clear_texture();
+                self.tile_b.clear_texture();
+                self.start_pumps(shot, shots_dir);
             }
-            ui.separator();
             ui.label(
                 egui::RichText::new(format!(
                     "{} clip(s) stored · {} fps",
@@ -800,60 +1176,186 @@ impl ReplayPlayer {
         });
     }
 
-    /// Single or side-by-side equal-width video tiles filling the available
-    /// width, leaving room below for [`Self::render_transport`]. Returns whether
-    /// a video was clicked.
-    pub(crate) fn render_tiles(
-        &mut self,
-        ui: &mut egui::Ui,
-        shot: &StoredShot,
-        id_prefix: &str,
-    ) -> bool {
+    /// The real aspect of each tile: what its clip measured — the clip's own
+    /// properties once it is open, else this run's memory of the slot's
+    /// earlier clips — or its texture once there is one. NaN until none is
+    /// known, so the packers fall back to 16:9.
+    pub(crate) fn dual_aspects(&self) -> [f32; 2] {
+        let slots = self.slots_for_angle();
+        let aspect =
+            |slot: Option<u8>,
+             clip: &Option<ClipFrames>,
+             tex: &Option<egui::TextureHandle>| {
+                if let Some(info) = clip.as_ref().and_then(ClipFrames::info) {
+                    if info.height > 0 {
+                        return info.width as f32 / info.height as f32;
+                    }
+                }
+                if let Some((w, h)) = slot.and_then(crate::video::known_dims) {
+                    if h > 0 {
+                        return w as f32 / h as f32;
+                    }
+                }
+                match tex {
+                    Some(t) => {
+                        let [w, h] = t.size();
+                        if h > 0 {
+                            w as f32 / h as f32
+                        } else {
+                            f32::NAN
+                        }
+                    }
+                    None => f32::NAN,
+                }
+            };
+        [
+            aspect(slots[0], &self.clip_a, &self.tile_a.tex),
+            aspect(slots[1], &self.clip_b, &self.tile_b.tex),
+        ]
+    }
+
+    /// Remember what the clips measured, so a window can size itself to them
+    /// before their first frame is decoded.
+    fn remember_clip_dims(&self) {
+        #[cfg(test)]
+        if crate::video::dims_recording_paused_for_tests() {
+            return;
+        }
+        let Some((_, slots)) = self.clips_of.as_ref() else {
+            return;
+        };
+        for (i, clip) in [&self.clip_a, &self.clip_b].into_iter().enumerate() {
+            if let (Some(info), Some(slot)) = (clip.as_ref().and_then(ClipFrames::info), slots[i])
+            {
+                crate::video::remember_dims(slot, info.width, info.height);
+            }
+        }
+    }
+
+    /// Whether the window may still take the shape of its content: only
+    /// before the first picture. Once a video is playing or has been shown,
+    /// the window keeps its size — it never resizes mid-playback.
+    pub(crate) fn may_take_shape(&self) -> bool {
+        !self.playing && self.tile_a.tex.is_none() && self.tile_b.tex.is_none()
+    }
+
+    /// The shape (width / height) of everything [`Self::show_bare`] shows, once
+    /// the pictures are known. Automatic arranges two videos as they fit best
+    /// into a window of size `base`.
+    pub(crate) fn content_aspect(&self, layout: ReplayLayout, base: egui::Vec2) -> Option<f32> {
+        let [a, b] = self.dual_aspects();
+        if self.angle != ReplayAngle::SideBySide {
+            return a.is_finite().then_some(a);
+        }
+        if !(a.is_finite() && b.is_finite()) {
+            return None;
+        }
+        let mode = match layout {
+            ReplayLayout::Automatic => {
+                pick_pack_mode(egui::Rect::from_min_size(egui::Pos2::ZERO, base), a, b)
+            }
+            ReplayLayout::SideBySide => PackMode::SideBySide,
+            ReplayLayout::Stacked => PackMode::Stacked,
+        };
+        Some(combined_aspect(mode, a, b))
+    }
+
+    /// Single or side-by-side video tiles filling the available width, packed
+    /// by the real clip aspects, leaving room below for
+    /// [`Self::render_transport`]. Returns whether a video was clicked.
+    pub(crate) fn render_tiles(&mut self, ui: &mut egui::Ui, id_prefix: &str) -> bool {
         let mut clicked = false;
         let frame = ui.available_size();
-        let two_up = self.angle == ReplayAngle::SideBySide && shot.video_count() >= 2;
+        // Both panes whenever the angle shows both, even while the second
+        // clip is still on its way: the layout is laid out from the start.
+        let two_up = self.angle == ReplayAngle::SideBySide;
         // The video gives way, so that the controls below stay in the window.
         let spacing = ui.spacing().item_spacing.y;
         let avail_h = (frame.y - self.transport_h - spacing).max(DUAL_TILE_MIN_H);
         let tiles = if two_up { 2.0 } else { 1.0 };
         self.tile_px = egui::vec2(frame.x / tiles, avail_h) * ui.ctx().pixels_per_point();
         if two_up {
-            let tile = dual_tile_size(egui::vec2(frame.x, avail_h), DUAL_VIEW_GAP);
             let id_a = format!("{id_prefix}_angle1");
             let id_b = format!("{id_prefix}_angle2");
-            ui.horizontal(|ui| {
-                // Only the explicit gap between the tiles, so the row is
-                // exactly as wide as the seek bar below it.
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.allocate_ui_with_layout(tile, egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                    clicked |= replay_tile_ui(
-                        ui,
-                        &id_a,
-                        &mut self.tile_a,
-                        &self.pump_a,
-                        self.playing,
-                        "Angle 1",
-                        tile,
-                    );
+            // Pack the two clips by their real aspects: equal heights and
+            // proportional widths side by side, or equal widths and
+            // proportional heights stacked, whichever fills the room better.
+            let area =
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(frame.x, avail_h));
+            let aspects = self.dual_aspects();
+            let mode = pick_pack_mode(area, aspects[0], aspects[1]);
+            let [ra, rb] = pack_two(area, aspects[0], aspects[1], DUAL_VIEW_GAP, mode);
+            self.tile_px = ra.size() * ui.ctx().pixels_per_point();
+            if mode == PackMode::SideBySide {
+                let gap = (rb.min.x - ra.max.x).max(0.0);
+                ui.horizontal(|ui| {
+                    // Only the explicit gap between the tiles.
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    // The pack centres the pair; the layout must keep that
+                    // centre instead of pinning the pair to the left edge.
+                    ui.add_space(ra.min.x.max(0.0));
+                    let (size_a, size_b) = (ra.size(), rb.size());
+                    ui.allocate_ui_with_layout(size_a, egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        clicked |= replay_tile_ui(
+                            ui,
+                            &id_a,
+                            &mut self.tile_a,
+                            &self.pump_a,
+                            self.playing,
+                            ReplayAngle::Angle1.label(),
+                            size_a,
+                        );
+                    });
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(size_b, egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        clicked |= replay_tile_ui(
+                            ui,
+                            &id_b,
+                            &mut self.tile_b,
+                            &self.pump_b,
+                            self.playing,
+                            ReplayAngle::Angle2.label(),
+                            size_b,
+                        );
+                    });
                 });
-                ui.add_space(DUAL_VIEW_GAP);
-                ui.allocate_ui_with_layout(tile, egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                    clicked |= replay_tile_ui(
-                        ui,
-                        &id_b,
-                        &mut self.tile_b,
-                        &self.pump_b,
-                        self.playing,
-                        "Angle 2",
-                        tile,
-                    );
+            } else {
+                let gap = (rb.min.y - ra.max.y).max(0.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    // As above: the pack's centre, not the top edge.
+                    ui.add_space(ra.min.y.max(0.0));
+                    let (size_a, size_b) = (ra.size(), rb.size());
+                    ui.allocate_ui_with_layout(size_a, egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        clicked |= replay_tile_ui(
+                            ui,
+                            &id_a,
+                            &mut self.tile_a,
+                            &self.pump_a,
+                            self.playing,
+                            ReplayAngle::Angle1.label(),
+                            size_a,
+                        );
+                    });
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(size_b, egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        clicked |= replay_tile_ui(
+                            ui,
+                            &id_b,
+                            &mut self.tile_b,
+                            &self.pump_b,
+                            self.playing,
+                            ReplayAngle::Angle2.label(),
+                            size_b,
+                        );
+                    });
                 });
-            });
+            }
         } else {
             let label = if self.angle == ReplayAngle::Angle2 {
-                "Angle 2"
+                ReplayAngle::Angle2.label()
             } else {
-                "Angle 1"
+                ReplayAngle::Angle1.label()
             };
             let id_a = format!("{id_prefix}_angle1");
             clicked = replay_tile_ui(
@@ -869,8 +1371,10 @@ impl ReplayPlayer {
         clicked
     }
 
-    /// VLC-style transport: a full-width seek bar directly under the video,
-    /// then Play/Pause, frame steps, speed and the `current / total` readout.
+    /// The phone player's transport: the slim scrubber across the video's
+    /// width, then the round Play / Pause, the frame steps, the speeds as one
+    /// segmented pill, the round loop toggle and the readout — whose frame
+    /// number is the only one on screen.
     /// Records its own height so [`Self::render_tiles`] leaves exactly enough
     /// room for it.
     pub(crate) fn render_transport(
@@ -878,19 +1382,27 @@ impl ReplayPlayer {
         ui: &mut egui::Ui,
         shot: &StoredShot,
         shots_dir: &Path,
-        id_salt: &str,
     ) {
         let top = ui.cursor().min.y;
         let _ = self.render_seek_bar(ui, shot, shots_dir);
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            let palette = theme::Palette::of(ui.ctx());
             let playing = self.scrubbing.unwrap_or(self.playing);
-            let play_btn = ui.add(
-                egui::Button::new(
-                    egui::RichText::new(if playing { "Pause" } else { "Play" }).strong(),
-                )
-                .min_size(egui::vec2(84.0, 30.0)),
+            // The round play / pause button.
+            let play = round_icon_button(
+                ui,
+                &palette,
+                true,
+                if playing {
+                    theme::draw_pause_icon
+                } else {
+                    theme::draw_play_icon
+                },
+                if playing { "Pause" } else { "Play" },
             );
-            if play_btn.clicked() {
+            if play.clicked() {
                 self.toggle_play(shot, shots_dir);
             }
 
@@ -926,23 +1438,39 @@ impl ReplayPlayer {
 
             ui.separator();
 
-            ui.label(egui::RichText::new("Speed:").strong());
-            let mut speed = self.timeline.speed;
-            egui::ComboBox::from_id_salt((id_salt, "replay_speed"))
-                .selected_text(format!("{speed:.2}x"))
-                .width(80.0)
-                .show_ui(ui, |ui| {
-                    for s in REPLAY_SPEEDS {
-                        if ui
-                            .selectable_value(&mut speed, s, format!("{s:.2}x"))
-                            .clicked()
-                        {
-                            self.timeline.set_speed(s);
-                            self.pump_a.set_speed(s);
-                            self.pump_b.set_speed(s);
-                        }
+            // The speeds as one segmented pill.
+            let mut picked = None;
+            let current = self.timeline.speed;
+            segmented_pill(ui, &palette, |ui| {
+                for s in REPLAY_SPEEDS {
+                    let resp = segment_button(ui, &palette, &speed_label(s), (s - current).abs() < 1e-9, 26.0);
+                    if resp.clicked() {
+                        picked = Some(s);
                     }
-                });
+                }
+            });
+            if let Some(s) = picked {
+                self.timeline.set_speed(s);
+                self.pump_a.set_speed(s);
+                self.pump_b.set_speed(s);
+            }
+
+            // The round loop toggle.
+            let looping = self.looping;
+            let loop_btn = round_icon_button(
+                ui,
+                &palette,
+                looping,
+                theme::draw_loop_icon,
+                if looping {
+                    "Looping: the clip starts over at the end"
+                } else {
+                    "Loop: play the clip again at the end"
+                },
+            );
+            if loop_btn.clicked() {
+                self.looping = !looping;
+            }
 
             ui.separator();
             ui.label(
@@ -960,39 +1488,67 @@ impl ReplayPlayer {
         self.transport_h = height;
     }
 
-    /// Seek bar spanning the full width of the video area. The picture follows it
-    /// while it is dragged; playback goes on when it is released.
+    /// The phone player's slim scrubber: a thin track with the played part
+    /// filled in the accent and the rest in the stripe, a round handle with a
+    /// ring around it, and the whole row a generous drag area. The bar spans
+    /// the video's full width; the frame number lives in the readout below
+    /// the transport, not beside the bar. The picture follows while it is
+    /// dragged; playback goes on when it is released.
     fn render_seek_bar(
         &mut self,
         ui: &mut egui::Ui,
         shot: &StoredShot,
         shots_dir: &Path,
     ) -> egui::Rect {
-        let mut pos = self.timeline.position;
-        let resp = ui
-            .scope(|ui| {
-                ui.spacing_mut().slider_width = ui.available_width().max(40.0);
-                ui.add(
-                    egui::Slider::new(&mut pos, 0.0..=self.timeline.duration.max(0.001))
-                        .show_value(false)
-                        .smart_aim(false)
-                        .trailing_fill(true),
-                )
-            })
-            .inner;
-        if resp.changed() {
-            self.scrub_to(pos, ui.ctx());
-        }
+        let palette = theme::Palette::of(ui.ctx());
+        let mut seek = egui::Rect::NOTHING;
+        let mut pressed = false;
+        ui.horizontal(|ui| {
+            let width = ui.available_width().max(40.0);
+            let (rect, resp) = ui.allocate_exact_size(
+                egui::vec2(width, SCRUB_ROW_H),
+                egui::Sense::click_and_drag(),
+            );
+            seek = rect;
+            pressed = resp.is_pointer_button_down_on();
+            let track =
+                egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), TRACK_H));
+            ui.painter().rect_filled(track, TRACK_H / 2.0, palette.stripe);
+            let duration = self.timeline.duration.max(0.001);
+            let frac = (self.timeline.position / duration).clamp(0.0, 1.0) as f32;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(track.min, egui::vec2(track.width() * frac, TRACK_H)),
+                TRACK_H / 2.0,
+                palette.accent,
+            );
+            let handle = egui::pos2(track.min.x + track.width() * frac, rect.center().y);
+            ui.painter().circle_stroke(
+                handle,
+                HANDLE_R,
+                egui::Stroke::new(3.0_f32, palette.on_accent),
+            );
+            ui.painter().circle_filled(handle, HANDLE_R - 1.5, palette.accent);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            // Drag or click moves the position; the picture follows at once.
+            if resp.dragged() || resp.drag_started() || resp.clicked() {
+                if let Some(at) = resp.interact_pointer_pos() {
+                    let f = ((at.x - track.min.x) / track.width()).clamp(0.0, 1.0);
+                    self.scrub_to(f as f64 * duration, ui.ctx());
+                }
+            }
+        });
         if self
             .sharpen_since
             .is_some_and(|t| t.elapsed() >= SHARPEN_AFTER)
         {
             self.sharpen(shot, shots_dir);
         }
-        if self.scrubbing.is_some() && !resp.is_pointer_button_down_on() {
+        if self.scrubbing.is_some() && !pressed {
             self.end_scrub(shot, shots_dir, ui.ctx());
         }
-        resp.rect
+        seek
     }
 
     fn scrub_to(&mut self, secs: f64, ctx: &egui::Context) {
@@ -1018,19 +1574,108 @@ impl ReplayPlayer {
     }
 }
 
+/// A fully rounded pill container around one row of [`segment_button`]s,
+/// like the phone player's speed and angle switches.
+fn segmented_pill(ui: &mut egui::Ui, palette: &theme::Palette, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(palette.panel)
+        .stroke(palette.border_stroke())
+        .corner_radius(999.0)
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                add(ui);
+            });
+        });
+}
+
+/// One fully rounded segment inside a [`segmented_pill`]: the picked one is
+/// filled with the accent and reads in the accent's own text, the others stay
+/// clear until hovered.
+fn segment_button(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    text: &str,
+    selected: bool,
+    min_height: f32,
+) -> egui::Response {
+    let font = egui::FontId::proportional(14.0);
+    let color = if selected {
+        palette.on_accent
+    } else {
+        palette.strong
+    };
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color));
+    let (width, height) = (galley.size().x, galley.size().y);
+    let size = egui::vec2((width + 28.0).max(56.0), (height + 12.0).max(min_height));
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            palette.accent
+        } else if response.hovered() {
+            palette.hover
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+        ui.painter()
+            .galley(rect.center() - egui::vec2(width / 2.0, height / 2.0), galley, color);
+    }
+    response
+}
+
+/// A round button with a drawn icon, like the phone player's play and loop
+/// buttons. `on` fills it with the accent and draws the icon in the accent's
+/// own text; off leaves the theme's button fill and a border, the icon in the
+/// strong text.
+fn round_icon_button(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    on: bool,
+    icon: fn(&egui::Painter, egui::Rect, egui::Color32),
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ROUND_BTN, ROUND_BTN), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if on { palette.accent } else { palette.button };
+        ui.painter().circle_filled(rect.center(), ROUND_BTN / 2.0, fill);
+        if !on {
+            let stroke = palette.border_stroke();
+            ui.painter()
+                .circle_stroke(rect.center(), ROUND_BTN / 2.0 - stroke.width / 2.0, stroke);
+        }
+        let icon_color = if on { palette.on_accent } else { palette.strong };
+        icon(ui.painter(), rect, icon_color);
+    }
+    response.on_hover_text(tooltip)
+}
+
+/// `0.25×` style speed labels without trailing zeroes, as the phone's pill.
+fn speed_label(s: f64) -> String {
+    let t = format!("{s:.2}");
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    format!("{t}×")
+}
+
 /// Impact and flight numbers of the shot: the same measured values,
 /// labelled and explained the same way, as Home's Last Shot and the Last
 /// Shot window show.
-fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) {
+/// The shot's numbers as compact tiles. Returns each tile's rect, so a test
+/// can hold the tiles inside the window at every size.
+fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) -> Vec<egui::Rect> {
     let s = &shot.shot;
     let mut metrics: Vec<ShotMetric> = vec![
         ShotMetric {
+            id: None,
             label: "Result",
             value: s.result.clone(),
             unit: "",
             hover: None,
         },
         ShotMetric {
+            id: None,
             label: "Club",
             value: s.club.clone(),
             unit: "",
@@ -1038,47 +1683,85 @@ fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) {
         },
     ];
     metrics.extend(shot_metrics::tiles(s));
-    // One row, or two if they would get too narrow. Tiles do not wrap by
-    // themselves: they would make the window's content wider than the window.
+    // One row per packing of the tiles at their measured widths: a fixed
+    // row of content-sized tiles ran past the window's edge in the small
+    // windows and its last labels were cut off. Packed greedily against the
+    // room there is, the tiles fall to a further row instead, at every
+    // width, and no metric is dropped to make the rows fit.
     const GAP: f32 = 8.0;
     const MIN_WIDTH: f32 = 84.0;
-    const MIN_TWO_ROWS: f32 = 74.0;
     let chrome = theme::tile_chrome(ui.ctx());
     let available = ui.available_width();
     let inner = |columns: usize| {
         let columns = columns as f32;
         ((available - GAP * (columns - 1.0)) / columns - chrome).floor()
     };
-    // In the smallest windows even two rows are too narrow for all of them.
-    if inner(metrics.len().div_ceil(2)) < MIN_TWO_ROWS {
-        metrics.retain(|metric| !["Result", "Back Spin"].contains(&metric.label));
-    }
     let one_row = inner(metrics.len()) >= MIN_WIDTH;
     let columns = if one_row {
         metrics.len()
     } else {
         metrics.len().div_ceil(2)
     };
-    for (row, row_metrics) in metrics.chunks(columns).enumerate() {
-        if row > 0 {
+    let floor = inner(columns).max(40.0);
+    // The width each tile will take: its floor, or its label and value at
+    // their fonts, whichever is wider. A few points of slack so rounding in
+    // the galley never pushes a tile over the edge.
+    let text_width = |text: &str, size: f32| -> f32 {
+        ui.fonts(|fonts| {
+            fonts
+                .layout(
+                    text.to_owned(),
+                    egui::FontId::proportional(size),
+                    egui::Color32::WHITE,
+                    f32::INFINITY,
+                )
+                .rect
+                .width()
+        })
+    };
+    let widths: Vec<f32> = metrics
+        .iter()
+        .map(|metric| {
+            let content = text_width(metric.label, 11.0)
+                .max(text_width(&metric.value, 16.0) + 3.0 + text_width(metric.unit, 11.0));
+            // The tile takes the floor or its content, whichever is wider,
+            // plus its margins and stroke.
+            (content + 10.0).max(floor) + chrome
+        })
+        .collect();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut row: Vec<usize> = Vec::new();
+    let mut row_w = 0.0;
+    for (index, width) in widths.iter().enumerate() {
+        if !row.is_empty() && row_w + GAP + width > available {
+            rows.push(std::mem::take(&mut row));
+            row_w = 0.0;
+        }
+        row_w += if row.is_empty() { *width } else { GAP + width };
+        row.push(index);
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    let mut rects = Vec::with_capacity(metrics.len());
+    for (row_index, row) in rows.iter().enumerate() {
+        if row_index > 0 {
             ui.add_space(6.0);
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
-            for metric in row_metrics {
-                let response = theme::metric_tile(
-                    ui,
-                    metric.label,
-                    &metric.value,
-                    metric.unit,
-                    inner(columns).max(40.0),
-                );
+            for index in row {
+                let metric = &metrics[*index];
+                let response =
+                    theme::metric_tile(ui, metric.label, &metric.value, metric.unit, floor, 1.0);
+                rects.push(response.rect);
                 if let Some(hover) = metric.hover {
                     response.on_hover_text(hover);
                 }
             }
         });
     }
+    rects
 }
 
 /// One replay tile: drains FIFO frames while playing OR awaiting a paused
@@ -1162,6 +1845,78 @@ mod tests {
         shot
     }
 
+    /// D1: a clip the record still names but the disk has lost is not
+    /// available, so the windows fall back to what is really there instead of
+    /// reserving half a picture for it.
+    #[test]
+    fn a_listed_clip_whose_file_is_gone_is_not_available() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("player-shots");
+        let dir = temp_guard.path().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gone")).unwrap();
+        std::fs::write(dir.join("gone").join("angle_1.mp4"), b"clip").unwrap();
+
+        let shot = sample_shot("gone", 2);
+        // By the record alone both angles look present...
+        assert!(ReplayAngle::SideBySide.available(&shot, None));
+        // ...on disk only one is, so the mode falls back to the single one.
+        assert!(!ReplayAngle::SideBySide.available(&shot, Some(&dir)));
+        assert!(ReplayAngle::Angle1.available(&shot, Some(&dir)));
+        assert!(!ReplayAngle::Angle2.available(&shot, Some(&dir)));
+        assert_eq!(ReplayAngle::for_shot(&shot, Some(&dir)), ReplayAngle::Angle1);
+        assert_eq!(
+            ReplayAngle::SideBySide.or_available(&shot, Some(&dir)),
+            ReplayAngle::Angle1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A single video choice never falls back to the other video: a shot
+    /// without the picked clip stays in the no-video state of that choice —
+    /// set, re-set, or with the other clip arriving late. Both videos still
+    /// show what there is, as far as it goes.
+    #[test]
+    fn a_single_choice_never_falls_back_to_the_other_video() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("single-choice");
+        let dir = temp_guard.path().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shot = sample_shot("single", 0);
+        let swing = dir.join("swing.mp4");
+        std::fs::write(&swing, b"clip").unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &swing, Some(1)).unwrap();
+
+        // Impact only, a shot with only the down-the-line clip: the view
+        // stays on the picked video's no-video state.
+        let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
+        player.prefer(ReplayAngle::Angle2, &shot);
+        assert_eq!(player.angle, ReplayAngle::Angle2);
+        player.configure_for_shot(&shot);
+        assert_eq!(player.angle, ReplayAngle::Angle2);
+
+        // The other clip arriving late does not switch the single view,
+        // and nothing waits to join it: that was it.
+        player.show_new_clips(&shot, &dir);
+        player.playing = true;
+        let impact = dir.join("impact.mp4");
+        std::fs::write(&impact, b"clip").unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2)).unwrap();
+        player.show_new_clips(&shot, &dir);
+        assert_eq!(player.angle, ReplayAngle::Angle2, "no switch, no join");
+        assert_eq!(player.pending_join, None);
+
+        // Both videos still show what there is, as far as it goes: a shot
+        // with one clip on disk, nothing expected, opens as the single one.
+        let mut one = sample_shot("single-1", 0);
+        let only = dir.join("only.mp4");
+        std::fs::write(&only, b"clip").unwrap();
+        shot_store::attach_shot_video(&dir, &mut one, 25, &only, Some(1)).unwrap();
+        let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
+        player.prefer(ReplayAngle::SideBySide, &one);
+        assert_eq!(player.angle, ReplayAngle::Angle1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn paused_preview_arms_repaint_and_clears_after_frame_display() {
         let mut player = ReplayPlayer::new(30, ReplayAngle::SideBySide);
@@ -1202,6 +1957,37 @@ mod tests {
         assert!((player.timeline.position - 1.0).abs() < 1e-9);
     }
 
+    /// The popup's safety cap never cuts off a video that is playing: a pump
+    /// producing frames (or about to) counts as playing, and a paused or
+    /// stopped one does not.
+    #[test]
+    #[cfg(unix)]
+    fn playing_frames_counts_a_pump_that_is_producing() {
+        use crate::video::{lock_for_tests, reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
+        let _hw = lock_for_tests();
+        reset_hwaccel_failed_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("player-frames");
+        let dir = guard.path().to_path_buf();
+        let stub = stub_ffmpeg_script(&dir, "stub", 3, 6, 1, 0, false, &dir.join("log.txt"));
+        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
+        assert!(!player.playing_frames(), "nothing started");
+        player.playing = true;
+        assert!(!player.playing_frames(), "no pump started yet");
+        player.pump_a.set_ffmpeg_for_tests(stub);
+        player
+            .pump_a
+            .start_file("/fake.mp4", 0.0, 2, 2, 10)
+            .expect("stub spawns");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !matches!(player.pump_a.status(), PumpStatus::Running) {
+            assert!(Instant::now() < until, "the pump never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(player.playing_frames(), "a pump producing frames is playing");
+        player.playing = false;
+        assert!(!player.playing_frames(), "paused is not playing");
+    }
+
     #[test]
     fn eof_before_nominal_duration_triggers_restart_from_zero() {
         let mut player = ReplayPlayer::new(30, ReplayAngle::Angle1);
@@ -1224,9 +2010,10 @@ mod tests {
     }
 
     #[test]
-    fn seek_bar_spans_the_full_video_width_right_under_it() {
+    fn the_scrub_sits_directly_under_the_video_and_spans_its_width() {
         let shot = sample_shot("shot-0003-3", 2);
-        let dir = std::env::temp_dir();
+        let temp_guard = crate::testdirs::TempDirGuard::new("player-tail");
+        let dir = temp_guard.path().to_path_buf();
         let egui_ctx = egui::Context::default();
         for angle in [ReplayAngle::Angle1, ReplayAngle::SideBySide] {
             let mut player = ReplayPlayer::new(30, angle);
@@ -1241,7 +2028,7 @@ mod tests {
             let _ = egui_ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let before = ui.cursor().min.y;
-                    player.render_tiles(ui, &shot, "test_replay");
+                    player.render_tiles(ui, "test_replay");
                     let video = egui::Rect::from_min_max(
                         egui::pos2(ui.min_rect().min.x, before),
                         egui::pos2(ui.min_rect().max.x, ui.cursor().min.y),
@@ -1252,8 +2039,9 @@ mod tests {
                 });
             });
             let (video, width, seek) = rects.unwrap();
+            // The scrubber takes the video's whole width: the frame number
+            // moved to the readout below the transport, not beside the bar.
             assert!((seek.width() - width).abs() < 0.5, "{angle:?}: {seek:?}");
-            assert!((seek.width() - video.width()).abs() < 0.5, "{angle:?}");
             assert!((seek.min.x - video.min.x).abs() < 0.5, "{angle:?}");
             assert!(seek.min.y >= video.max.y - 0.5, "below the video");
             assert!(seek.min.y - video.max.y < 12.0, "directly under it");
@@ -1263,7 +2051,10 @@ mod tests {
     /// The swing video opens the window, the impact video follows.
     #[test]
     fn a_second_clip_joins_the_first_once_it_arrives() {
-        let dir = std::env::temp_dir();
+        let temp_guard = crate::testdirs::TempDirGuard::new("join-clip");
+        let dir = temp_guard.path().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         for (first, second) in [(1, 2), (2, 1)] {
             let clip = |shot: &mut StoredShot, slot: i32| match slot {
                 1 => shot.angle1 = Some("angle_1.mp4".into()),
@@ -1271,12 +2062,21 @@ mod tests {
             };
             let mut shot = sample_shot("shot-0001-1", 0);
             clip(&mut shot, first);
-            let mut player = ReplayPlayer::new(40, ReplayAngle::for_shot(&shot));
+            let put = |shot: &StoredShot, root: &std::path::Path| {
+                for name in [&shot.angle1, &shot.angle2].into_iter().flatten() {
+                    let d = root.join(&shot.id);
+                    let _ = std::fs::create_dir_all(&d);
+                    let _ = std::fs::write(d.join(name), b"clip");
+                }
+            };
+            put(&shot, &dir);
+            let mut player = ReplayPlayer::new(40, ReplayAngle::for_shot(&shot, None));
             player.show_new_clips(&shot, &dir);
             assert_ne!(player.angle, ReplayAngle::SideBySide);
             player.timeline.seek(0.5);
 
             clip(&mut shot, second);
+            put(&shot, &dir);
             player.show_new_clips(&shot, &dir);
             assert_eq!(player.angle, ReplayAngle::SideBySide);
             assert!(player.still_wanted, "both get a picture");
@@ -1285,40 +2085,208 @@ mod tests {
             // From now on it is the user's choice, as it is for other shots.
             player.angle = ReplayAngle::Angle1;
             player.show_new_clips(&shot, &dir);
-            player.show_new_clips(&sample_shot("shot-0002-2", 2), &dir);
+            let two = sample_shot("shot-0002-2", 2);
+            put(&two, &dir);
+            player.show_new_clips(&two, &dir);
             assert_eq!(player.angle, ReplayAngle::Angle1);
         }
     }
 
-    /// A new shot plays its first clip to the end before both play together.
+    /// A decoder that starts and then goes silent: the pump is restarted from
+    /// its position twice and then fails, so the playback ends with what
+    /// played instead of freezing on a picture that is not coming.
     #[test]
-    fn a_late_clip_does_not_interrupt_the_first() {
-        let dir = std::env::temp_dir();
-        let one = sample_shot("shot-0001-1", 1);
-        let two = sample_shot("shot-0001-1", 2);
-        let start = |preferred| {
-            let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
-            player.prefer(preferred, &one);
-            player.autoplay();
-            player.play_when_ready = false;
-            player.show_new_clips(&one, &dir);
-            player.playing = true;
-            player.show_new_clips(&two, &dir);
-            assert_eq!(player.angle, ReplayAngle::Angle1);
-            player.show_new_clips(&two, &dir);
-            assert!(player.playing, "goes on");
-            player.mark_eof();
-            assert!(!player.has_ended(), "there is more to show");
-            player.show_new_clips(&two, &dir);
-            player
+    #[cfg(unix)]
+    fn a_silent_pump_is_restarted_twice_and_then_fails() {
+        use crate::video::lock_for_tests;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+        let _hw = lock_for_tests();
+        let _timeouts = crate::video::shorten_timeouts_for_tests(
+            Duration::from_millis(300),
+            Duration::from_secs(8),
+        );
+        let guard = crate::testdirs::TempDirGuard::new("player-stall");
+        let dir = guard.path().to_path_buf();
+        // A real clip so the cache measures it, and a stub that delivers two
+        // frames of that size and then hangs.
+        let Some(clip) = crate::video::clip_tests::sample_clip(&dir, "stall", "320x240", 20, 25)
+        else {
+            return;
         };
-        let player = start(ReplayAngle::SideBySide);
+        let stub = dir.join("stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+             *\" pipe:1 \"*)\n\
+             head -c 460800 /dev/zero\n\
+             exec sleep 60\n\
+             ;;\n\
+             *)\n\
+             echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+             echo \"  Stream #0:0: Video: h264, yuv420p, 320x240, 25 fps\" >&2\n\
+             ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut shot = sample_shot("stall", 0);
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip, Some(1)).unwrap();
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
+        player.pump_a.set_ffmpeg_for_tests(stub);
+        player.prefer(ReplayAngle::Angle1, &shot);
+        player.restart_from_zero(&shot, &dir);
+        assert!(player.playing);
+        let until = Instant::now() + Duration::from_secs(10);
+        while player.playing {
+            assert!(Instant::now() < until, "the playback never ended");
+            player.tick(&ctx, &shot, &dir);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(player.stall_restarts, [2, 0], "restarted twice, then not");
+        assert!(
+            matches!(player.pump_a.status(), PumpStatus::Failed(_)),
+            "{:?}",
+            player.pump_a.status()
+        );
+    }
+
+    /// A decoder that starts silent is failed instead of hanging the playback
+    /// in "Starting": the shot ends with what played.
+    #[test]
+    #[cfg(unix)]
+    fn a_decoder_that_starts_silent_fails_the_playback() {
+        use crate::video::lock_for_tests;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+        let _hw = lock_for_tests();
+        let _timeouts = crate::video::shorten_timeouts_for_tests(
+            Duration::from_secs(6),
+            Duration::from_millis(150),
+        );
+        let guard = crate::testdirs::TempDirGuard::new("player-silent");
+        let dir = guard.path().to_path_buf();
+        // A stub that never delivers a frame.
+        let stub = dir.join("stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+             *\" pipe:1 \"*)\n\
+             exec sleep 60\n\
+             ;;\n\
+             *)\n\
+             echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+             echo \"  Stream #0:0: Video: h264, yuv420p, 2x2, 10 fps\" >&2\n\
+             ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shot_dir = dir.join("silent");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
+        let mut shot = sample_shot("silent", 1);
+        shot.clip_fps = 10;
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
+        player.pump_a.set_ffmpeg_for_tests(stub);
+        player.prefer(ReplayAngle::Angle1, &shot);
+        player.restart_from_zero(&shot, &dir);
+        let until = Instant::now() + Duration::from_secs(5);
+        while player.playing {
+            assert!(Instant::now() < until, "the playback never ended");
+            player.tick(&ctx, &shot, &dir);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(player.stall_restarts, [0, 0], "a silent start is not a stall");
+        assert!(
+            matches!(player.pump_a.status(), PumpStatus::Failed(_)),
+            "{:?}",
+            player.pump_a.status()
+        );
+    }
+
+    /// A clip that arrived mid-play but never becomes readable does not hold
+    /// its join: the pane stays empty and the join is given up on.
+    #[test]
+    fn a_join_that_never_becomes_readable_is_given_up_on() {
+        let _wait = shorten_pending_join_for_tests(Duration::from_millis(10));
+        let guard = crate::testdirs::TempDirGuard::new("player-join");
+        let dir = guard.path().to_path_buf();
+        let shot = sample_shot("join", 1);
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(10, ReplayAngle::SideBySide);
+        player.pending_join = Some(2);
+        player.pending_join_since = Some(Instant::now());
+        player.playing = true;
+        player.tick(&ctx, &shot, &dir);
+        std::thread::sleep(Duration::from_millis(30));
+        player.tick(&ctx, &shot, &dir);
+        assert_eq!(player.pending_join, None, "the join is given up on");
+        assert_eq!(player.pending_join_since, None);
+    }
+
+    /// A new shot lays both panes out from the start when its second clip is
+    /// still expected; the clip that arrives while the first plays joins in
+    /// its own pane without interrupting it, and one that arrives after the
+    /// end replays both from the start. Only the first wanted: that was it.
+    #[test]
+    fn a_late_clip_joins_without_interrupting_the_first() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("late-clip");
+        let dir = temp_guard.path().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot_dir = dir.join("shot-0001-1");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        let mut one = sample_shot("shot-0001-1", 1);
+        one.video = VideoFlag::Expected;
+        let two = sample_shot("shot-0001-1", 2);
+        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
+
+        // The second clip is expected: both panes are laid out from the
+        // start, while only the first is on disk.
+        let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
+        player.prefer(ReplayAngle::SideBySide, &one);
+        assert_eq!(player.angle, ReplayAngle::SideBySide);
+        player.autoplay();
+        player.play_when_ready = false;
+        player.show_new_clips(&one, &dir);
+        player.playing = true;
+
+        // The clip arrives while the first plays: it joins in its own pane,
+        // and the first goes on — nothing is restarted or blanked.
+        std::fs::write(shot_dir.join("angle_2.mp4"), b"clip").unwrap();
+        player.show_new_clips(&two, &dir);
+        assert_eq!(player.angle, ReplayAngle::SideBySide);
+        assert!(player.playing, "the first clip goes on");
+        assert_eq!(player.pending_join, Some(2));
+
+        // A clip that arrives after the end replays both from the start.
+        std::fs::remove_file(shot_dir.join("angle_2.mp4")).unwrap();
+        let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
+        player.prefer(ReplayAngle::SideBySide, &one);
+        player.autoplay();
+        player.play_when_ready = false;
+        player.show_new_clips(&one, &dir);
+        player.playing = true;
+        player.mark_eof();
+        std::fs::write(shot_dir.join("angle_2.mp4"), b"clip").unwrap();
+        player.show_new_clips(&two, &dir);
         assert_eq!(player.angle, ReplayAngle::SideBySide);
         assert!(player.play_when_ready, "both from the start");
-        // Only the first is wanted: that was it.
-        let player = start(ReplayAngle::Angle1);
+
+        // Only the first is wanted: a second clip does not change that.
+        let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
+        player.prefer(ReplayAngle::Angle1, &one);
         assert_eq!(player.angle, ReplayAngle::Angle1);
-        assert!(player.has_ended());
+        player.show_new_clips(&one, &dir);
+        player.playing = true;
+        player.show_new_clips(&two, &dir);
+        assert_eq!(player.angle, ReplayAngle::Angle1);
+        assert_eq!(player.pending_join, None);
     }
 
     /// Side by side, the 3 fps Impact Vision clip has to show the same moment as
@@ -1339,7 +2307,8 @@ mod tests {
     #[test]
     fn picture_follows_the_seek_bar_while_it_is_dragged() {
         use crate::video::clip_tests::sample_clip;
-        let dir = std::env::temp_dir().join(format!("mlm2pro-scrub-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("scrub");
+        let dir = temp_guard.path().to_path_buf();
         // 4:3 like a webcam, and much shorter than the nominal length.
         let Some(clip) = sample_clip(&dir, "scrub", "320x240", 20, 25) else {
             let _ = std::fs::remove_dir_all(&dir);
@@ -1399,7 +2368,8 @@ mod tests {
     #[test]
     fn a_new_shot_plays_by_itself_and_again_with_its_second_clip() {
         use crate::video::clip_tests::sample_clip;
-        let dir = std::env::temp_dir().join(format!("mlm2pro-auto-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("auto");
+        let dir = temp_guard.path().to_path_buf();
         let (Some(swing), Some(impact)) = (
             sample_clip(&dir, "auto-swing", "320x240", 20, 25),
             sample_clip(&dir, "auto-impact", "240x320", 6, 3),
@@ -1428,7 +2398,7 @@ mod tests {
             assert!(player.reached_eof);
         };
 
-        let mut player = ReplayPlayer::new(40, ReplayAngle::for_shot(&shot));
+        let mut player = ReplayPlayer::new(40, ReplayAngle::for_shot(&shot, None));
         draw(&mut player, &shot);
         assert!(!player.playing && !player.play_when_ready, "only if asked to");
 
@@ -1445,6 +2415,175 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&swing);
         let _ = std::fs::remove_file(&impact);
+    }
+
+    /// Runs the real ffmpeg; skipped where it is missing. The clip that
+    /// arrives while the first plays starts in its own pane from its own
+    /// start, the first keeps playing beside it, and both play to the end.
+    #[test]
+    fn a_clip_that_arrives_late_starts_in_its_own_pane() {
+        use crate::video::clip_tests::sample_clip;
+        let temp_guard = crate::testdirs::TempDirGuard::new("late-join");
+        let dir = temp_guard.path().to_path_buf();
+        let (Some(swing), Some(impact)) = (
+            sample_clip(&dir, "join-swing", "320x240", 20, 25),
+            sample_clip(&dir, "join-impact", "240x320", 6, 3),
+        ) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let mut shot = sample_shot("shot-0001-1", 0);
+        shot.video = VideoFlag::Expected;
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &swing, Some(1)).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(25, ReplayAngle::Angle1);
+        // The second clip is expected: both panes from the start.
+        player.prefer(ReplayAngle::SideBySide, &shot);
+        assert_eq!(player.angle, ReplayAngle::SideBySide);
+        player.autoplay();
+        let draw = |player: &mut ReplayPlayer, shot: &StoredShot| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    player.show(ui, shot, &dir, "join");
+                });
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let until = Instant::now() + Duration::from_secs(20);
+        while !player.playing {
+            assert!(Instant::now() < until, "playback never started");
+            draw(&mut player, &shot);
+        }
+        // The second clip arrives while the first plays.
+        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2)).unwrap();
+        draw(&mut player, &shot);
+        assert!(player.playing, "the first clip goes on");
+        // Its pump starts in its own pane, from its own start...
+        let until = Instant::now() + Duration::from_secs(10);
+        while !player.pump_b.is_running() {
+            assert!(Instant::now() < until, "the late clip's pump never started");
+            assert!(
+                !matches!(player.pump_b.status(), PumpStatus::Failed(_)),
+                "{:?}",
+                player.pump_b.status()
+            );
+            draw(&mut player, &shot);
+        }
+        // ...and both play to the end: the longer one last, the shorter one
+        // holding its last frame.
+        let until = Instant::now() + Duration::from_secs(20);
+        while player.playing {
+            assert!(Instant::now() < until, "playback never ended");
+            draw(&mut player, &shot);
+        }
+        assert!(player.reached_eof);
+        assert!(player.tile_a.tex.is_some(), "the first clip's last frame stays");
+
+        player.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&swing);
+        let _ = std::fs::remove_file(&impact);
+    }
+
+    /// Runs the real ffmpeg; skipped where it is missing. Side by side ends
+    /// with the longer clip: the shorter one holds its last frame while the
+    /// longer plays on, and the timeline spans both of them.
+    #[test]
+    fn side_by_side_plays_both_clips_to_the_end() {
+        use crate::video::clip_tests::sample_clip;
+        let temp_guard = crate::testdirs::TempDirGuard::new("dual-end");
+        let dir = temp_guard.path().to_path_buf();
+        // 0.8 s of swing against 2.0 s of impact, like the real clips.
+        let (Some(swing), Some(impact)) = (
+            sample_clip(&dir, "dual-swing", "320x240", 20, 25),
+            sample_clip(&dir, "dual-impact", "240x320", 6, 3),
+        ) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let mut shot = sample_shot("shot-0001-1", 0);
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &swing, Some(1)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2)).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(25, ReplayAngle::SideBySide);
+        player.autoplay();
+        let draw = |player: &mut ReplayPlayer| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    player.show(ui, &shot, &dir, "dual");
+                });
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let until = Instant::now() + Duration::from_secs(20);
+        while !player.playing {
+            assert!(Instant::now() < until, "playback never started");
+            draw(&mut player);
+        }
+        // The shorter clip ends first, drained, and the playback goes on.
+        while !(matches!(player.pump_a.status(), PumpStatus::Finished)
+            && player.pump_a.buffered().0 == 0)
+        {
+            assert!(Instant::now() < until, "the swing clip never ended");
+            draw(&mut player);
+        }
+        assert!(player.playing, "the longer clip keeps playing");
+        // The timeline spans the longer clip, once both are measured.
+        assert!(
+            (player.timeline.duration - 2.0).abs() < 0.15,
+            "the timeline runs to the longer clip: {}",
+            player.timeline.duration
+        );
+        while player.playing {
+            assert!(Instant::now() < until, "playback never ended");
+            draw(&mut player);
+        }
+        assert!(player.reached_eof);
+        assert!(
+            player.tile_a.tex.is_some(),
+            "the finished clip holds its last frame"
+        );
+
+        player.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&swing);
+        let _ = std::fs::remove_file(&impact);
+    }
+
+    /// The content aspect comes from what the clips measured — the run's
+    /// memory of the slot's earlier clips, before their files are read — and
+    /// the window keeps its size once a video is playing or a picture was
+    /// shown: it never resizes mid-playback.
+    #[test]
+    fn the_window_shape_comes_from_the_measured_clip_sizes() {
+        // The dims test lock: the resize test pins the sizes for its whole
+        // run, and a write landing inside it would be frozen away — this
+        // test waits instead.
+        let _dims = crate::video::dims_test_lock_for_tests();
+        let _pause = crate::video::pause_dims_recording_for_tests();
+        crate::video::remember_dims(1, 1536, 1440);
+        crate::video::remember_dims(2, 480, 640);
+        let mut player = ReplayPlayer::new(40, ReplayAngle::SideBySide);
+        // Before any clip is open: the remembered sizes give the aspects.
+        let [a, b] = player.dual_aspects();
+        assert!((a - 1536.0 / 1440.0).abs() < 1e-6, "{a}");
+        assert!((b - 480.0 / 640.0).abs() < 1e-6, "{b}");
+        let aspect = player
+            .content_aspect(ReplayLayout::Automatic, egui::vec2(640.0, 360.0))
+            .expect("the remembered sizes shape the window");
+        assert!(aspect.is_finite() && aspect > 0.0);
+        assert!(player.may_take_shape(), "nothing shown yet");
+        player.playing = true;
+        assert!(!player.may_take_shape(), "playing keeps the size");
+        player.playing = false;
+        // A texture on a tile stands for a picture that was shown.
+        let ctx = egui::Context::default();
+        let image = egui::ColorImage::from_rgb([4, 4], &[255u8; 4 * 4 * 3]);
+        player.tile_a.tex =
+            Some(ctx.load_texture("shape-test-tile", image, egui::TextureOptions::LINEAR));
+        assert!(!player.may_take_shape(), "a shown picture keeps the size");
     }
 
     #[test]
@@ -1467,6 +2606,18 @@ mod tests {
         assert_eq!(player.decode_size(info(3840, 2160)), (3840, 2160));
     }
 
+    /// The angles carry the phone player's names and the speeds its pill.
+    #[test]
+    fn the_controls_read_like_the_phone_player() {
+        assert_eq!(ReplayAngle::Angle1.label(), "Shot Vision");
+        assert_eq!(ReplayAngle::Angle2.label(), "Impact Vision");
+        assert_eq!(ReplayAngle::SideBySide.label(), "Both");
+        assert_eq!(speed_label(0.1), "0.1×");
+        assert_eq!(speed_label(0.25), "0.25×");
+        assert_eq!(speed_label(0.5), "0.5×");
+        assert_eq!(speed_label(1.0), "1×");
+    }
+
     #[test]
     fn timeline_readout_is_current_over_total() {
         let mut player = ReplayPlayer::new(30, ReplayAngle::Angle1);
@@ -1479,5 +2630,242 @@ mod tests {
             })
         );
     }
-}
 
+    /// The metric tiles wrap inside the window at every size: a fixed row of
+    /// content-sized tiles ran past the window's edge in the small windows
+    /// and its last labels were cut off there.
+    #[test]
+    fn the_metric_tiles_never_run_past_the_window_at_the_smallest_size() {
+        let ctx = egui::Context::default();
+        let shot = sample_shot("metrics", 0);
+        let expected = 2 + crate::ui::shot_metrics::tiles(&shot.shot).len();
+        for width in [640.0, 960.0, 1280.0] {
+            let mut rects: Vec<egui::Rect> = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 500.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rects = render_metrics(ui, &shot);
+                });
+            });
+            assert_eq!(rects.len(), expected, "every metric at {width}px");
+            for rect in rects {
+                assert!(
+                    rect.min.x >= 0.0 && rect.max.x <= width,
+                    "a tile ran past the {width}px window: {rect:?}"
+                );
+            }
+        }
+    }
+
+    /// The `ffmpeg` children of this process: pid, resident memory in KiB
+    /// and CPU ticks (user + system). Measurement runs only.
+    #[cfg(unix)]
+    fn ffmpeg_children() -> Vec<(u32, u64, u64)> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return out;
+        };
+        let parent = std::process::id().to_string();
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_string_lossy().parse::<u32>().ok() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            // The command name comes first and may hold spaces and
+            // brackets: the fields after the closing bracket count, so
+            // state is field 0 here, the parent pid field 1, and utime
+            // and stime fields 11 and 12.
+            let Some((_, rest)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            if fields.get(1) != Some(&parent.as_str()) {
+                continue;
+            }
+            let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            if !cmdline.contains("ffmpeg") {
+                continue;
+            }
+            let rss = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find(|line| line.starts_with("VmRSS:"))
+                        .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
+                })
+                .unwrap_or(0);
+            let cpu = fields
+                .get(11)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                .saturating_add(
+                    fields
+                        .get(12)
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0),
+                );
+            out.push((pid, rss, cpu));
+        }
+        out
+    }
+
+    /// Ticks the players for `secs`, as the window's repaint loop would.
+    #[cfg(unix)]
+    fn tick_players(
+        players: &mut [&mut ReplayPlayer],
+        shot: &StoredShot,
+        dir: &std::path::Path,
+        ctx: &egui::Context,
+        secs: f64,
+    ) {
+        let until = Instant::now() + Duration::from_secs_f64(secs);
+        while Instant::now() < until {
+            for player in players.iter_mut() {
+                player.tick(ctx, shot, dir);
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    }
+
+    /// One measured phase: keep ticking the players for a second while the
+    /// children are sampled twice, then print what they cost.
+    #[cfg(unix)]
+    fn report_phase(
+        label: &str,
+        players: &mut [&mut ReplayPlayer],
+        shot: &StoredShot,
+        dir: &std::path::Path,
+        ctx: &egui::Context,
+    ) {
+        tick_players(players, shot, dir, ctx, 0.3);
+        let before = ffmpeg_children();
+        tick_players(players, shot, dir, ctx, 1.0);
+        let after = ffmpeg_children();
+        let rss: u64 = after.iter().map(|(_, rss, _)| rss).sum();
+        let cpu_before: u64 = before.iter().map(|(_, _, cpu)| cpu).sum();
+        let cpu_after: u64 = after.iter().map(|(_, _, cpu)| cpu).sum();
+        // 100 ticks per second per core on Linux.
+        let cpu_pct = (cpu_after.saturating_sub(cpu_before)) as f64;
+        eprintln!(
+            "{label:<30} processes: {}  memory: {:>7.1} MiB  cpu: {:>4.0}% of one core",
+            after.len(),
+            rss as f64 / 1024.0,
+            cpu_pct
+        );
+    }
+
+    /// Measures what showing one shot's videos costs while the windows show
+    /// it: how many `ffmpeg` processes run, the memory they hold and the
+    /// CPU they take — with every window still, one playing and all three
+    /// playing — and how much an impact-size encode slows down while the
+    /// decoders run. Run with `MLM2PRO_MEASURE_DIR` pointing at a `shots/`
+    /// folder (a copy of the garage shots); ignored by default so the suite
+    /// stays offline and hardware-free.
+    #[test]
+    #[ignore]
+    #[cfg(unix)]
+    fn measure_decode_cost_with_the_windows_open() {
+        let Some(dir) = std::env::var_os("MLM2PRO_MEASURE_DIR") else {
+            eprintln!("MLM2PRO_MEASURE_DIR is not set — nothing measured");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let shot = crate::shot_store::load_shots(&dir)
+            .into_iter()
+            .find(|shot| shot.angle1.is_some() && shot.angle2.is_some())
+            .expect("a shot with both videos in MLM2PRO_MEASURE_DIR");
+        let fps = shot.clip_fps.max(1);
+        eprintln!(
+            "measuring shot {} ({} @ {} fps)",
+            shot.id,
+            shot.angle1.as_deref().unwrap_or("?"),
+            fps
+        );
+
+        // Three players stand in for the three windows that can show the
+        // shot: the popup, the Last Shot window and the replay window.
+        let ctx = egui::Context::default();
+        let mut popup = ReplayPlayer::new(fps, ReplayAngle::Angle1);
+        let mut last_shot = ReplayPlayer::new(fps, ReplayAngle::Angle1);
+        let mut replay_window = ReplayPlayer::new(fps, ReplayAngle::Angle1);
+        for player in [&mut popup, &mut last_shot, &mut replay_window] {
+            player.prefer(ReplayAngle::Angle1, &shot);
+        }
+
+        report_phase(
+            "all three windows still",
+            &mut [&mut popup, &mut last_shot, &mut replay_window],
+            &shot,
+            &dir,
+            &ctx,
+        );
+
+        popup.restart_from_zero(&shot, &dir);
+        report_phase(
+            "popup playing, others still",
+            &mut [&mut popup, &mut last_shot, &mut replay_window],
+            &shot,
+            &dir,
+            &ctx,
+        );
+
+        last_shot.restart_from_zero(&shot, &dir);
+        report_phase(
+            "popup + Last Shot playing",
+            &mut [&mut popup, &mut last_shot, &mut replay_window],
+            &shot,
+            &dir,
+            &ctx,
+        );
+
+        replay_window.restart_from_zero(&shot, &dir);
+        report_phase(
+            "all three playing",
+            &mut [&mut popup, &mut last_shot, &mut replay_window],
+            &shot,
+            &dir,
+            &ctx,
+        );
+
+        // The encode-starvation case: an impact-size encode (30 frames at
+        // the clip's rate, 4 Mbit) while the decoders run, then again with
+        // every window closed. Three runs each: the first encode after a
+        // decode phase warms the page cache and the CPU clocks, and a single
+        // run in each state would read as an order effect, not a cost.
+        let clip = crate::shot_store::shot_video_path(&dir, &shot, 1).expect("the clip");
+        let encode = |label: &str| {
+            for run in 1..=3 {
+                let start = Instant::now();
+                let ok =
+                    std::process::Command::new(crate::video::find_ffmpeg_for_host().expect("ffmpeg"))
+                        .args(["-hide_banner", "-loglevel", "error", "-i"])
+                        .arg(&clip)
+                        .args(["-t", "0.75", "-an", "-c:v", "libx264", "-b:v", "4M", "-f", "null", "-"])
+                        .status()
+                        .is_ok_and(|status| status.success());
+                eprintln!(
+                    "{label:<30} impact encode {run}: {} in {:.2} s",
+                    if ok { "ok" } else { "FAILED" },
+                    start.elapsed().as_secs_f64()
+                );
+            }
+        };
+        encode("decoders running");
+        drop(popup);
+        drop(last_shot);
+        drop(replay_window);
+        std::thread::sleep(Duration::from_millis(500));
+        encode("windows closed");
+    }
+}

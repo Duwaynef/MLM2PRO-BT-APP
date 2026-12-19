@@ -99,6 +99,7 @@ If you see **WI-FI SETUP NEEDED, OPEN SETTINGS**, the app reached the unit by Bl
 
 - As long as **Require Alignment Before Session** is on (**Settings** -> **Video & Alignment**; it is by default), the **Alignment** window opens automatically so you can line up and level the unit. Click **Start Session** when you are ready: the unit stays disarmed until you press **ARM** or your simulator asks for it (a simulator ready that arrived while the window waited is honoured at Start Session). See [Video Replays & Alignment](video-and-alignment.md).
 - The unit connects **disarmed**. It gets ready when your simulator asks for it (as soon as you are in a round) or when you click **ARM**.
+- The card's status always follows the unit's confirmed state: it reads **READY** when the unit confirms an ARM — whether that confirmation arrives as the unit's own ack or as its periodic status broadcast, if the ack is ever lost — and back to **DISARMED** when the unit disarms. Pressing **ARM** while the Alignment window waits ends its *align* status at once, instead of leaving it until the ack.
 
 ## Direct Connect (MLM2PRO Hotspot)
 
@@ -132,7 +133,7 @@ Notes:
 
 ## Square Golf Home and Omni (Experimental)
 
-The app can also work with **Square Golf** launch monitors over Bluetooth. This support is new: the messages, including full shots, club data and alignment, have been checked against recordings from a real **Home**, but the app itself has not been confirmed on one yet, and the **Omni** is untested. Please compare the first shots with the numbers in the Square Golf app.
+The app can also work with **Square Golf** launch monitors over Bluetooth. This support is new and experimental: **shots and stick alignment have been confirmed on a real Home over Bluetooth** (Linux and Windows). The **Omni** is not tested yet; club data came back empty and is not confirmed, and spin modes and putts were not individually confirmed on hardware. Please compare the first shots with the numbers in the Square Golf app.
 
 1. Close the **Square Golf** app on your phone. The unit only accepts one connection at a time.
 2. Turn the unit on. Do **not** pair it in your computer's Bluetooth settings.
@@ -242,16 +243,17 @@ These live in **Settings** -> **Launch Monitor**:
 - **Wake Launch Monitor Automatically:** Wakes the unit if it has gone to sleep.
 - **Ball:** The ball you play, which is what the unit reports your shots for. The default is **Callaway RPT (came with the MLM2PRO)**, the ball the unit ships with; change it only when you play a different one, because the unit corrects spin and flight per ball. It applies in Wi-Fi and USB mode as soon as you save, and over Bluetooth from the next connection on.
 - **Reconnect Wait Time:** How many seconds to wait between reconnect attempts after the connection drops (default **10 s**).
-- **Auto-Disarm Between Shots (Not for Driving Range):** Lets the simulator disarm the unit between shots. Leave this **off** on driving ranges, where shots come quickly one after another.
 - **Device Name:** Read-only. Shows the unit the app last connected to.
 
-**Arming:** When your simulator is in a round and ready for a shot, the app automatically **arms** the MLM2PRO (green light). You can also use the **ARM** / **DISARM** buttons on the MLM2PRO card yourself.
+**Arming:** When your simulator is in a round and ready for a shot, the app automatically **arms** the MLM2PRO (green light). You can also use the **ARM** / **DISARM** buttons on the MLM2PRO card yourself. If the simulator's connection drops or the game closes, the app disarms the unit after a short grace period (10 seconds) — but only when the simulator had armed it; a manual **ARM** is never overridden, and a simulator that reconnects within the grace period keeps the arm. When a round ends (or the simulator is gone), any arm the driver still has queued, retried or waiting for the unit's own post-shot re-arm is withdrawn too: the unit stays disarmed until the next round or a manual **ARM**.
+
+If an **ARM** — yours or the simulator's — goes out and the unit does not confirm it within 10 seconds (a healthy unit answers in about a second), the app retries it, and if the unit still has not answered the status reads **ARM NOT CONFIRMED, RESTART THE MLM2PRO**: restart the unit. The warning is advice only — it never disconnects or re-arms anything by itself — and it clears as soon as the unit confirms an ARM, reports a disarm, the connection drops, or a new session starts.
 
 ## The MLM2PRO Card on the Home Page
 
 - **Status line:** What the connection is doing right now, such as **CONNECTED, READY**, **DEVICE SLEEPING**, or **DISCONNECTED**.
 - **Batt** and **Signal:** Battery level — a bolt on the pill means the unit is charging — and Bluetooth signal strength in dBm (closer to 0 is stronger; around -80 dBm or lower is weak).
-- **Connect / Disconnect, ARM / DISARM:** Manual controls. After **Disconnect** the app leaves the unit alone until you click **Connect** again, even with **Auto-Connect Launch Monitor** on.
+- **Connect / Disconnect, ARM / DISARM:** Manual controls. After **Disconnect** the app leaves the unit alone until you click **Connect** again, even with **Auto-Connect Launch Monitor** on. One exception: when the simulator had armed the unit, **Disconnect** disarms it at once; a manual **ARM** is never overridden.
 - **Check Token:** Checks your 3rd party token from the Rapsodo app (Bluetooth Only mode).
 - **Refresh:** Refreshes the shot data connection. Use it if the light is green but shots are not appearing.
 

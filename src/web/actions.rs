@@ -4,11 +4,13 @@
 //! state-based refusals.
 
 use crate::launch_monitor::{mlm2pro::ConnectionMode, ArmIntent, MonitorCommand};
+// The alignment gate's release goes through the same context functions the
+// desktop's `set_alignment_gate` calls.
+use crate::launch_monitor::mlm2pro::{Mlm2ProContext as _, Mlm2ProView as _};
 use crate::settings::{write_path, Simulator};
 use crate::state::{BackendCommand, SharedContext, SimulatorPhase};
-use crate::web::dto::WebName;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
@@ -21,10 +23,27 @@ pub enum Action {
     MonitorDisconnect,
     MonitorArm,
     MonitorDisarm,
-    SetSimulator { value: String },
-    SetAutoConnect { value: bool },
-    SetTournamentMode { value: bool },
-    SetMonitorField { key: String, value: ActionValue },
+    /// The Home page's putting card: the same commands the desktop's buttons
+    /// send.
+    PuttingConnect,
+    PuttingDisconnect,
+    PuttingAutoClose,
+    /// Start the already configured simulator program, as the desktop's
+    /// "Start Simulator" does.
+    StartSimulator,
+    /// One random test shot; refused with the desktop's own words while
+    /// Tournament Mode is on or a Pureplay simulator is connected.
+    TestShot,
+    /// The update card's "Check for updates": the same check the desktop's
+    /// menu button sends.
+    UpdateCheck,
+    /// The update card's "Update and restart": installs the update the page
+    /// saw. `version` is the tag the page showed; the backend refuses it when
+    /// what is available moved on (K1), and the refusals below keep a live
+    /// shot, download or putt out of the restart (K2).
+    UpdateInstall { version: String },
+    /// One write by the table's id, validated by the table's row.
+    SetSetting { id: String, value: ActionValue },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -35,6 +54,17 @@ pub struct ActionValue {
     pub bool: Option<bool>,
     #[serde(default)]
     pub number: Option<f64>,
+    /// Value-list rows: the whole list in order.
+    #[serde(default)]
+    pub list: Option<Vec<ListEntry>>,
+}
+
+/// One entry of a value-list write.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListEntry {
+    pub id: String,
+    #[serde(default)]
+    pub big: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,16 +74,16 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn bad(message: &'static str) -> Self {
+    pub(crate) fn bad(message: &'static str) -> Self {
         Self { status: 400, message }
     }
 
-    fn conflict(message: &'static str) -> Self {
+    pub(crate) fn conflict(message: &'static str) -> Self {
         Self { status: 409, message }
     }
 }
 
-pub fn apply(ctx: &SharedContext, action: Action) -> Result<(), Refusal> {
+pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Refusal> {
     match action {
         Action::SimulatorConnect => {
             let phase = ctx.read_ui(|ui| ui.simulator_link.phase);
@@ -127,140 +157,185 @@ pub fn apply(ctx: &SharedContext, action: Action) -> Result<(), Refusal> {
             ctx.send(MonitorCommand::Disarm);
             Ok(())
         }
-        Action::SetSimulator { value } => {
-            let simulator = Simulator::ALL
-                .into_iter()
-                .find(|candidate| candidate.name().eq_ignore_ascii_case(value.trim()));
-            let Some(simulator) = simulator else {
-                return Err(Refusal::bad("That simulator is not available here."));
-            };
-            if simulator == Simulator::Custom {
-                return Err(Refusal::bad(
-                    "A custom simulator address is set in the desktop app.",
+        Action::PuttingConnect => {
+            ctx.send(BackendCommand::PuttingEnable);
+            Ok(())
+        }
+        Action::PuttingDisconnect => {
+            ctx.send(BackendCommand::PuttingDisable);
+            Ok(())
+        }
+        Action::PuttingAutoClose => {
+            ctx.send(BackendCommand::PuttingToggleAutoClose);
+            Ok(())
+        }
+        Action::StartSimulator => {
+            ctx.send(BackendCommand::StartGsPro);
+            Ok(())
+        }
+        Action::TestShot => {
+            // The same refusals the desktop's greyed-out button carries, with
+            // the same words; the backend refuses them too.
+            let (tournament, pureplay) = ctx.read_ui(|ui| {
+                (ui.tournament.active(), ui.pureplay_simulator_active())
+            });
+            if tournament {
+                return Err(Refusal::conflict(crate::ui::home::TOURNAMENT_OFF_HINT));
+            }
+            if pureplay {
+                return Err(Refusal::conflict(crate::ui::home::PUREPLAY_OFF_HINT));
+            }
+            ctx.send(BackendCommand::SendTestShot);
+            Ok(())
+        }
+        Action::UpdateCheck => {
+            if !secure {
+                return Err(Refusal {
+                    status: 403,
+                    message: "Open this page over HTTPS to update.",
+                });
+            }
+            ctx.send(BackendCommand::CheckForUpdates);
+            Ok(())
+        }
+        Action::UpdateInstall { version } => {
+            if !secure {
+                return Err(Refusal {
+                    status: 403,
+                    message: "Open this page over HTTPS to update.",
+                });
+            }
+            // The refusals with reasons (K2). The version check and the
+            // one-at-a-time check run again in the backend; these answer the
+            // page with the reason while it can still show it.
+            let (busy, offered) = ctx.read_ui(|ui| {
+                (
+                    ui.update_install_state.is_busy(),
+                    ui.available_update
+                        .as_ref()
+                        .map(|update| (update.tag_name.clone(), update.can_self_update())),
+                )
+            });
+            if busy {
+                return Err(Refusal::conflict(
+                    "An update is already running on the computer.",
                 ));
             }
-            write_with(ctx, |settings| settings.apply_simulator(simulator));
+            let Some((tag, can_install)) = offered else {
+                return Err(Refusal::conflict(
+                    "No update is available right now. Check for updates again.",
+                ));
+            };
+            if !crate::updates::same_version(&tag, &version) {
+                return Err(Refusal::conflict(
+                    "The update available changed since the page loaded. Check for updates again.",
+                ));
+            }
+            if !can_install {
+                // K6: an installation that cannot replace itself (an old
+                // preview, or a release without the archive for this computer)
+                // is downloaded on the computer, never restarted from a phone.
+                return Err(Refusal::conflict(
+                    "This installation cannot replace itself; download the new version on the computer.",
+                ));
+            }
+            if ctx.shot_downloads_running() {
+                return Err(Refusal::conflict(
+                    "A shot video is still downloading; wait for it to finish.",
+                ));
+            }
+            if ctx.putt_in_progress() {
+                return Err(Refusal::conflict(
+                    "A putt is being tracked; wait for it to finish.",
+                ));
+            }
+            ctx.send(BackendCommand::PhoneInstallUpdate { version });
             Ok(())
         }
-        Action::SetAutoConnect { value } => {
-            write_path_value(ctx, "/OpenConnect/AutoConnect", json!(value))?;
-            Ok(())
-        }
-        Action::SetTournamentMode { value } => {
-            write_path_value(ctx, "/OpenConnect/TournamentMode", json!(value))?;
-            Ok(())
-        }
-        Action::SetMonitorField { key, value } => {
-            let key = key.trim();
-            let active = ctx.read_ui(|ui| ui.active_monitor);
-            match (active, key) {
-                (crate::launch_monitor::LaunchMonitorKind::Mlm2Pro, "mlm2pro_auto_wake") => {
-                    write_path_value(
-                        ctx,
-                        "/Monitors/Mlm2Pro/AutoWake",
-                        json!(bool_value(&value, "That switch is not a yes or no.")?),
-                    )?;
-                }
-                (crate::launch_monitor::LaunchMonitorKind::Mlm2Pro, "mlm2pro_ball") => {
-                    let text = text_value(&value)?;
-                    if !crate::launch_monitor::mlm2pro::settings::BallType::ALL
-                        .iter()
-                        .any(|ball| ball.name_for_web() == text)
-                    {
-                        return Err(Refusal::bad("That ball is not on this list."));
+        Action::SetSetting { id, value } => {
+            let spec = crate::web::specs::specs()
+                .iter()
+                .find(|spec| spec.id == id)
+                .ok_or_else(|| Refusal::bad("That setting is not on this page."))?;
+            // The HTTPS-only rows are decided by the real connection, not by
+            // a header or the page: over plain HTTP the write is refused
+            // with the reason the row itself shows (ITEM I).
+            if spec.secure && !secure {
+                return Err(Refusal {
+                    status: 403,
+                    message: "Open this page over HTTPS to change this.",
+                });
+            }
+            let (active, pureplay) = ctx.read_ui(|ui| {
+                (ui.active_monitor, ui.pureplay_simulator_active())
+            });
+            let settings = ctx.get_settings();
+            crate::web::specs::check(spec, &settings, active, pureplay)?;
+            let value = crate::web::specs::validate(spec, &value)?;
+            if spec.id == "simulator" {
+                // The simulator row carries the desktop's side effects (the
+                // choice's remembered path and port, or its defaults the
+                // first time), so it goes through `apply_simulator` exactly
+                // like the desktop's own menu. The remembered paths never
+                // go out over the page.
+                let name = value.as_str().unwrap_or("");
+                let simulator = Simulator::ALL
+                    .into_iter()
+                    .find(|candidate| candidate.name() == name)
+                    .ok_or_else(|| Refusal::bad("That simulator is not available here."))?;
+                write_with(ctx, |settings| settings.apply_simulator(simulator));
+            } else {
+                // Rows with a side effect on the desktop go through the same
+                // function the desktop's own control calls.
+                match spec.id {
+                    "nativeColorPreset" => {
+                        // The picker's own function: it sets the detection
+                        // values that go with the ball, not only the name.
+                        let name = value.as_str().unwrap_or("").to_string();
+                        write_with(ctx, |settings| {
+                            settings.putting.native_putting.choose_ball(&name);
+                        });
                     }
-                    write_path_value(ctx, "/Monitors/Mlm2Pro/BallType", json!(text))?;
-                }
-                (crate::launch_monitor::LaunchMonitorKind::Mlm2Pro, "mlm2pro_tracking") => {
-                    let text = text_value(&value)?;
-                    let mode = match text.as_str() {
-                        "Indoor" => 0,
-                        "Outdoor" => 1,
-                        _ => return Err(Refusal::bad("That tracking mode is not on this list.")),
-                    };
-                    let native = ctx.read_ui(|ui| {
-                        ui.settings.monitors.mlm2pro.connection_mode == ConnectionMode::NativeWifi
-                    });
-                    if !native {
-                        return Err(Refusal::conflict(
-                            "Tracking Mode is only offered for Native Wi-Fi.",
-                        ));
+                    "alignmentGate" => {
+                        // The context-level part of the desktop's
+                        // `set_alignment_gate`: turning the gate off releases
+                        // a session that waits for its alignment. The desktop
+                        // window reacts on its own side.
+                        if value.as_bool() == Some(false)
+                            && ctx.read_ui(|ui| ui.awaiting_alignment())
+                        {
+                            ctx.take_awaiting_alignment();
+                            ctx.set_lm_status(crate::launch_monitor::mlm2pro::LM_STATUS_CONNECTED);
+                        }
+                        write_path_value(ctx, spec.path, value)?;
                     }
-                    write_path_value(ctx, "/Monitors/Mlm2Pro/AlgoMode", json!(mode))?;
-                }
-                (crate::launch_monitor::LaunchMonitorKind::Mlm2xPro, "mlm2xpro_ball") => {
-                    let text = text_value(&value)?;
-                    if !crate::launch_monitor::mlm2xpro::settings::BallType::MENU_ORDER
-                        .iter()
-                        .any(|ball| ball.name_for_web() == text)
-                    {
-                        return Err(Refusal::bad("That ball is not on this list."));
+                    id if id.starts_with("lastShotPlace") => {
+                        // The layout's own rule — no area twice — as a refusal
+                        // with the reason instead of a silent fallback.
+                        let slot: usize = id["lastShotPlace".len()..].parse().unwrap_or(0);
+                        let settings = ctx.get_settings();
+                        let clash = settings
+                            .video
+                            .last_shot_layout
+                            .places
+                            .iter()
+                            .enumerate()
+                            .any(|(i, place)| {
+                                i != slot
+                                    && serde_json::to_value(place).ok().as_ref() == Some(&value)
+                            });
+                        if clash {
+                            return Err(Refusal::conflict(
+                                "That area already takes another slot.",
+                            ));
+                        }
+                        drop(settings);
+                        write_path_value(ctx, spec.path, value)?;
                     }
-                    write_path_value(ctx, "/Monitors/Mlm2xPro/BallType", json!(text))?;
-                }
-                (crate::launch_monitor::LaunchMonitorKind::Mlm2xPro, "mlm2xpro_send_club") => {
-                    write_path_value(
-                        ctx,
-                        "/Monitors/Mlm2xPro/SendClubSelection",
-                        json!(bool_value(&value, "That switch is not a yes or no.")?),
-                    )?;
-                }
-                (crate::launch_monitor::LaunchMonitorKind::Mlm2xPro, "mlm2xpro_barometer")
-                | (crate::launch_monitor::LaunchMonitorKind::Mlm2xPro, "mlm2xpro_temperature") => {
-                    let number = number_value(&value)?;
-                    let path = if key == "mlm2xpro_barometer" {
-                        "/Monitors/Mlm2xPro/Barometer"
-                    } else {
-                        "/Monitors/Mlm2xPro/Temperature"
-                    };
-                    write_path_value(ctx, path, json!(number))?;
-                }
-                (crate::launch_monitor::LaunchMonitorKind::Sgo, "sgo_model") => {
-                    let text = text_value(&value)?;
-                    if !crate::launch_monitor::sgo::settings::ModelSelection::ALL
-                        .iter()
-                        .any(|model| model.name_for_web() == text)
-                    {
-                        return Err(Refusal::bad("That model is not on this list."));
+                    _ => {
+                        write_path_value(ctx, spec.path, value)?;
                     }
-                    write_path_value(ctx, "/Monitors/SquareGolf/Model", json!(text))?;
                 }
-                (crate::launch_monitor::LaunchMonitorKind::Sgo, "sgo_spin") => {
-                    let text = text_value(&value)?;
-                    if !crate::launch_monitor::sgo::settings::SpinSource::ALL
-                        .iter()
-                        .any(|spin| spin.name_for_web() == text)
-                    {
-                        return Err(Refusal::bad("That spin source is not on this list."));
-                    }
-                    write_path_value(ctx, "/Monitors/SquareGolf/SpinSource", json!(text))?;
-                }
-                (crate::launch_monitor::LaunchMonitorKind::Sgo, "sgo_send_club") => {
-                    write_path_value(
-                        ctx,
-                        "/Monitors/SquareGolf/SendClubSelection",
-                        json!(bool_value(&value, "That switch is not a yes or no.")?),
-                    )?;
-                }
-                (crate::launch_monitor::LaunchMonitorKind::Sgo, "sgo_discard_without_spin") => {
-                    write_path_value(
-                        ctx,
-                        "/Monitors/SquareGolf/DiscardShotsWithoutSpin",
-                        json!(bool_value(&value, "That switch is not a yes or no.")?),
-                    )?;
-                }
-                (crate::launch_monitor::LaunchMonitorKind::Mlm2Pro, "rapsodo_model")
-                | (crate::launch_monitor::LaunchMonitorKind::Mlm2xPro, "rapsodo_model") => {
-                    let text = text_value(&value)?;
-                    if !crate::settings::RapsodoModel::ALL
-                        .iter()
-                        .any(|model| model.name_for_web() == text)
-                    {
-                        return Err(Refusal::bad("That model is not on this list."));
-                    }
-                    write_path_value(ctx, "/Monitors/RapsodoModel", json!(text))?;
-                }
-                _ => return Err(Refusal::bad("That setting is not offered here.")),
             }
             Ok(())
         }
@@ -269,6 +344,18 @@ pub fn apply(ctx: &SharedContext, action: Action) -> Result<(), Refusal> {
 
 fn write_with(ctx: &SharedContext, change: impl FnOnce(&mut crate::settings::AppSettings)) {
     ctx.update_settings(change);
+}
+
+/// The live value took the write: equal, or equal as a number (an f32 field
+/// stores 1.0 where the write sent 1, and vice versa).
+fn same_value(live: &Value, expected: &Value) -> bool {
+    if live == expected {
+        return true;
+    }
+    match (live.as_f64(), expected.as_f64()) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn write_path_value(
@@ -284,34 +371,17 @@ fn write_path_value(
         }
     });
     // `write_path` can refuse a value; read the live setting back so a refusal
-    // is reported instead of looking like a silent success.
+    // is reported instead of looking like a silent success. The comparison is
+    // by number: an f32 field stores 1.0 where the write sent 1.
     let expected = value.clone();
     let took = ctx.read_ui(|ui| {
         crate::settings::settings_document(&ui.settings)
             .pointer(path)
-            .is_some_and(|live| *live == expected)
+            .is_some_and(|live| same_value(live, &expected))
     });
     if took {
         Ok(())
     } else {
         Err(Refusal::bad("That setting could not be saved."))
-    }
-}
-
-fn text_value(value: &ActionValue) -> Result<String, Refusal> {
-    match &value.text {
-        Some(text) if text.len() <= 80 => Ok(text.trim().to_string()),
-        _ => Err(Refusal::bad("That value is not text this page accepts.")),
-    }
-}
-
-fn bool_value(value: &ActionValue, message: &'static str) -> Result<bool, Refusal> {
-    value.bool.ok_or_else(|| Refusal::bad(message))
-}
-
-fn number_value(value: &ActionValue) -> Result<f64, Refusal> {
-    match value.number {
-        Some(number) if number.is_finite() => Ok(number),
-        _ => Err(Refusal::bad("That number is not usable.")),
     }
 }

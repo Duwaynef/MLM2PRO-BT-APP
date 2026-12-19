@@ -271,6 +271,9 @@ async fn run_download(job: DownloadJob) {
         }
         Err(e) => {
             step.fail(format!("after {elapsed} ms: {e:#}"));
+            // The clip will not arrive after all: the shot reads as not
+            // received instead of waiting for ever.
+            ctx.mark_shot_video_failed_by_number(number);
         }
     }
 }

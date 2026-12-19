@@ -383,7 +383,14 @@ impl LaunchMonitor for Mlm2ProMonitor {
         match (intent, mode) {
             (ArmIntent::User, _) => {
                 self.ctx.clear_user_disarmed();
-                self.ctx.take_awaiting_alignment();
+                // The user's explicit ARM ends the alignment hold, so the
+                // status must stop saying ALIGN YOUR MLM2PRO right here:
+                // Start Session later finds no hold to take and would
+                // never rewrite the status. The unit confirms with its
+                // 2007, which reads READY.
+                if self.ctx.take_awaiting_alignment() {
+                    self.ctx.set_lm_status(LM_STATUS_CONNECTED);
+                }
             }
             (ArmIntent::Simulator, ConnectionMode::ThirdPartyBle)
             | (
@@ -417,6 +424,9 @@ impl LaunchMonitor for Mlm2ProMonitor {
 
     fn disarm(&self) -> MonitorFuture {
         self.ctx.mark_user_disarmed();
+        // A disarm the user asked for ends any ARM-unconfirmed warning:
+        // the next ARM starts a fresh sequence with its own ack window.
+        self.ctx.set_arm_unconfirmed(false);
         let this = self.clone();
         let mode = self.mode();
         Box::pin(async move {
@@ -425,6 +435,19 @@ impl LaunchMonitor for Mlm2ProMonitor {
                 ConnectionMode::NativeWifi | ConnectionMode::Usb => {
                     this.native_wifi.disarm_device()
                 }
+            }
+        })
+    }
+
+    /// Round end, simulator gone or user Disconnect ([`MonitorCommand::CancelPendingArm`]):
+    /// the post-shot re-arm on `2008` and any queued or retried ARM are
+    /// withdrawn, so the unit stays disarmed until the next arm request.
+    fn cancel_pending_arm(&self) -> MonitorFuture {
+        let this = self.clone();
+        let mode = self.mode();
+        Box::pin(async move {
+            if matches!(mode, ConnectionMode::NativeWifi | ConnectionMode::Usb) {
+                this.native_wifi.cancel_pending_rearm();
             }
         })
     }

@@ -100,7 +100,8 @@ mod tests {
 
     #[test]
     fn packs_logs_and_settings_only_on_request() {
-        let dir = std::env::temp_dir().join(format!("log-export-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("log-export");
+        let dir = temp_guard.path().to_path_buf();
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("logs/old")).unwrap();
         for name in [

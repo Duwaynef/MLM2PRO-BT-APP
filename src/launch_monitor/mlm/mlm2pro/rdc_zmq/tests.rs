@@ -13,11 +13,11 @@ use crate::state::{BackendCommand, SharedContext};
 
 use super::camera::{camera_slot, camera_start_plan, CameraStartPlan, CameraState};
 use super::chain::{
-    apply_device_state, apply_mlm_command_failed, apply_power_off_event, apply_session_started,
-    apply_sleep_event, arm_disposition, arm_retry_decision, handshake_repair_target,
-    can_fire_queued_arm, command_failed_effect, push_wakeup_if_asleep, rf1d_auto_rearm,
-    session_sync_ready, stage_timeout, ArmDisposition, HandshakePhase, ChainStage, CommandFailedEffect,
-    RdcChain,
+    apply_cancel_rearm, apply_device_state, apply_mlm_command_failed, apply_power_off_event,
+    apply_session_started, apply_sleep_event, arm_disposition, arm_retry_decision,
+    handshake_repair_target, can_fire_queued_arm, command_failed_effect, push_wakeup_if_asleep,
+    rf1d_auto_rearm, session_sync_ready, stage_timeout, ArmDisposition, HandshakePhase, ChainStage,
+    CommandFailedEffect, RdcChain,
 };
 use super::envelope::{
     comm_seed_from_b64, open_inbound_envelope, unscramble_rdc_payload, scramble_rdc_payload,
@@ -1301,6 +1301,36 @@ fn rf1d_auto_rearm_on_2008_after_shot_and_respects_user_disarm() {
     assert_eq!(apply_device_state(&mut chain, 9), None);
 }
 
+/// The round-ended cancel ([`RdcOutbound::CancelRearm`], sent by 203 and by
+/// the simulator-gone / Disconnect disarms): shot, 200, 203, then 2008 — the
+/// unit stays disarmed; the next arm request (201 or a manual ARM) arms it
+/// again, and a queued or retried ARM goes with the cancel.
+#[test]
+fn a_round_end_cancel_stops_the_post_shot_rearm_until_the_next_arm() {
+    let mut chain = RdcChain::new();
+    chain.stage = ChainStage::Ready;
+    chain.in_session = true;
+    chain.arm_requested = true; // as request_arm(session intent) leaves it
+    chain.pending_arm = true; // an ARM queued for Ready
+    chain.arm_attempts = 2; // and one being retried
+    chain.triggered = true; // the shot went through
+
+    apply_cancel_rearm(&mut chain);
+    assert!(!chain.arm_requested);
+    assert!(!chain.pending_arm);
+    assert_eq!(chain.arm_attempts, 0);
+
+    // The shot's post-shot `2008` no longer re-arms the unit.
+    let was_triggered = chain.triggered;
+    chain.triggered = false;
+    assert!(!rf1d_auto_rearm(was_triggered, &chain));
+
+    // The next 201 (or a manual ARM) is a fresh request: armed again.
+    chain.arm_requested = true;
+    chain.user_disarmed = false;
+    assert!(rf1d_auto_rearm(was_triggered, &chain));
+}
+
 #[test]
 fn session_and_club_info_stashed_before_ready_and_club_dr_maps_to_d() {
     for stage in [
@@ -2162,6 +2192,116 @@ fn handshake_correlated_reply_honours_missing_and_nonzero_status() {
     assert!(!chain.halt_disconnect);
 }
 
+/// A `9034` during APIAuthenticate with a repair still to come must not show
+/// "REQUEST FAILED, TRY AGAIN" — the steady setup text stays — while a
+/// failure at `CommSeed` or `Start` is final and shows it.
+#[test]
+fn command_failed_during_handshake_keeps_the_steady_status() {
+    let (_guard, client, _rx) = test_client();
+    let mut chain = RdcChain::new();
+    chain.stage = ChainStage::Handshake;
+    let mut cameras = CameraState::default();
+    client.ctx.set_lm_status("CONNECTED");
+
+    let failed = json!({
+        "EventID": 9034,
+        "EventName": "APIEvent::MLMCommandFailed",
+        "Data": { "CommandNumber": 3 },
+    });
+    let _ = inbound(&client, &mut chain, &mut cameras, failed.clone());
+    assert_eq!(
+        client.ctx.snapshot().lm_status,
+        "CONNECTED",
+        "a repair is still to come: no failure text yet"
+    );
+    assert!(chain.handshake_repair_needed);
+
+    // At CommSeed the same failure is final: the text appears and the chain
+    // halts.
+    chain.stage = ChainStage::CommSeed;
+    chain.handshake_repair_needed = false;
+    let _ = inbound(&client, &mut chain, &mut cameras, failed);
+    assert_eq!(client.ctx.snapshot().lm_status, "REQUEST FAILED, TRY AGAIN");
+    assert!(chain.halted);
+}
+
+/// Events of an earlier session the unit replays into a new connection must
+/// not touch live state until our own chain is Ready: the status stays at its
+/// one steady text, nothing arms, no shot is sent, a replayed `9041` does not
+/// complete the chain, and once Ready the same events work live again.
+#[test]
+fn replayed_earlier_session_events_wait_for_our_ready() {
+    let (_guard, client, mut cmd_rx) = test_client();
+    let mut chain = RdcChain::new();
+    client.start_chain(&mut chain);
+    let mut cameras = CameraState::default();
+    client.ctx.set_lm_status("CONNECTED");
+
+    // The order the unit replayed right after connecting (EventNumbers 77 to
+    // 297 in the capture), trimmed to one of each kind.
+    let replay = [
+        json!({ "EventID": 9041, "EventName": "APIEvent::SessionStarted", "EventNumber": 77 }),
+        json!({ "EventID": 2007, "EventName": "APIEvent::DeviceArmed", "EventNumber": 79 }),
+        json!({ "EventID": 9043, "EventName": "APIEvent::ShotTriggered", "EventNumber": 116 }),
+        json!({ "EventID": 9001, "EventName": "APIEvent::MLMRTSPStreamStopped", "EventNumber": 118, "Data": { "CameraId": 0 } }),
+        json!({ "EventID": 9044, "EventName": "APIEvent::ShotParameters", "EventNumber": 121 }),
+        json!({ "EventID": 2008, "EventName": "APIEvent::DeviceDisarmed", "EventNumber": 122 }),
+        json!({ "EventID": 2007, "EventName": "APIEvent::DeviceArmed", "EventNumber": 232 }),
+        json!({ "EventID": 9041, "EventName": "APIEvent::SessionStarted", "EventNumber": 270 }),
+        json!({ "EventID": 9042, "EventName": "APIEvent::SessionEnded", "EventNumber": 297 }),
+    ];
+    for event in &replay {
+        let ids = inbound(&client, &mut chain, &mut cameras, event.clone());
+        assert!(ids.is_empty(), "nothing goes to the simulator before Ready");
+        assert_eq!(
+            chain.stage,
+            ChainStage::CommSeed,
+            "a replayed 9041 does not advance or complete the chain"
+        );
+        assert!(!chain.in_session);
+    }
+    let snap = client.ctx.snapshot();
+    assert_eq!(
+        snap.lm_status, "CONNECTED",
+        "the status never flickers to READY or DISARMED"
+    );
+    assert!(!snap.mlm2pro().native_armed, "a replayed 2007 does not arm");
+    assert!(!chain.triggered, "a replayed shot does not trigger");
+    assert_eq!(chain.ignored_replay, replay.len() as u32);
+    assert!(cmd_rx.try_recv().is_err(), "no shot or command is sent");
+
+    // What the chain still needs during the window keeps working: 2006.
+    let params = json!({
+        "EventID": 2006,
+        "EventName": "APIEvent::DeviceParams",
+        "Data": { "FwVersion": "4.1.19", "Serial": "TESTSERIAL", "State": 0,
+                  "BatteryStatus": { "Percentage": 75, "IsCharging": 0 } },
+    });
+    let ids = inbound(&client, &mut chain, &mut cameras, params);
+    assert!(ids.is_empty());
+    assert_eq!(chain.device_serial.as_deref(), Some("TESTSERIAL"));
+    assert_eq!(chain.ignored_replay, replay.len() as u32);
+
+    // Our StartSession goes out; the live 9041 completes the chain and the
+    // summary line's counter is kept.
+    chain.stage = ChainStage::Start;
+    let ids = inbound(&client, &mut chain, &mut cameras, replay[0].clone());
+    assert!(ids.is_empty());
+    assert_eq!(chain.stage, ChainStage::Ready);
+    assert!(chain.in_session);
+
+    // After Ready the same events are live again.
+    let ids = inbound(&client, &mut chain, &mut cameras, replay[1].clone());
+    assert!(ids.is_empty());
+    let snap = client.ctx.snapshot();
+    assert!(snap.mlm2pro().native_armed, "a live 2007 arms");
+    assert_eq!(snap.lm_status, "CONNECTED, READY");
+    let ids = inbound(&client, &mut chain, &mut cameras, replay[5].clone());
+    assert!(ids.is_empty());
+    let snap = client.ctx.snapshot();
+    assert!(!snap.mlm2pro().native_armed, "a live 2008 disarms");
+}
+
 /// Fix 5: `ingest_camera_stopped` uses strict `u8::try_from` and clears
 /// `start_pending` for the stopped camera.
 #[test]
@@ -2684,6 +2824,120 @@ fn alignment_gate_holds_the_arm_and_prompts_once() {
     );
     assert!(!client.ctx.awaiting_alignment());
     assert!(client.is_armed());
+}
+
+/// The status follows the confirmed ARM state however it arrives: a `2007`
+/// lost on the wire is reconciled by `2006 DeviceParams State` exactly like
+/// the ack itself — once the session chain is complete and no alignment hold
+/// waits for the user.
+#[test]
+fn the_status_follows_the_armed_state_however_it_is_confirmed() {
+    let client = client_with_gate(true, false);
+    let mut chain = RdcChain::new();
+    chain.stage = ChainStage::Start;
+    let mut cameras = CameraState::default();
+
+    // Session ready behind the alignment gate: ALIGN until Start Session.
+    inbound(&client, &mut chain, &mut cameras, json!({ "EventID": 9041 }));
+    assert_eq!(chain.stage, ChainStage::Ready);
+    assert_eq!(
+        client.ctx.snapshot().lm_status,
+        crate::launch_monitor::mlm2pro::LM_STATUS_ALIGN_UNIT
+    );
+
+    // The unit arms itself but the `2007` is lost: `2006 State=4`
+    // reconciles the flag; the hold keeps the status until Start Session.
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2006, "Data": { "State": 4 } }),
+    );
+    assert!(client.is_armed());
+    assert_eq!(
+        client.ctx.snapshot().lm_status,
+        crate::launch_monitor::mlm2pro::LM_STATUS_ALIGN_UNIT,
+        "the hold waits for the user"
+    );
+
+    // Start Session: the hold drops, and the next `2006` reads READY.
+    assert!(client.ctx.take_awaiting_alignment());
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2006, "Data": { "State": 4 } }),
+    );
+    assert_eq!(client.ctx.snapshot().lm_status, "CONNECTED, READY");
+
+    // Disarmed again without a `2008`: the status follows down too.
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2006, "Data": { "State": 3 } }),
+    );
+    assert!(!client.is_armed());
+    assert_eq!(client.ctx.snapshot().lm_status, "CONNECTED, DISARMED");
+}
+
+/// An ARM the unit never answers: the ack window's expiry raises the restart
+/// warning — message only, the retry ladder unchanged, no command from the
+/// warning — and any confirmation, a new session or a disarm clears it. A
+/// busy reply is an answer, so it never raises the warning.
+#[test]
+fn an_unanswered_arm_warns_and_any_confirmation_clears_it() {
+    let client = client_with_gate(false, false);
+    let mut chain = RdcChain::new();
+    chain.stage = ChainStage::Ready;
+    let mut cameras = CameraState::default();
+    let mut outbox = Vec::new();
+
+    // The ARM goes out; its ack window opens. No warning yet.
+    client.request_arm(&mut chain, &mut outbox);
+    assert_eq!(command_ids(&outbox), [10004]);
+    assert!(!client.ctx.snapshot().arm_unconfirmed);
+
+    // Three windows expire without an answer: the warning goes up on the
+    // first expiry, and the ladder retries exactly as before it existed —
+    // the original ARM plus two retries, and nothing the warning added.
+    client.handle_arm_ack_timeout(&mut chain, &mut outbox);
+    assert!(client.ctx.snapshot().arm_unconfirmed, "the unit never answered");
+    assert_eq!(command_ids(&outbox), [10004; 2], "the ladder is unchanged");
+    client.handle_arm_ack_timeout(&mut chain, &mut outbox);
+    assert_eq!(command_ids(&outbox), [10004; 3]);
+    client.handle_arm_ack_timeout(&mut chain, &mut outbox);
+    assert!(client.ctx.snapshot().arm_unconfirmed);
+    assert_eq!(command_ids(&outbox), [10004; 3], "giving up sends nothing");
+
+    // `2007` clears the warning.
+    inbound(&client, &mut chain, &mut cameras, json!({ "EventID": 2007 }));
+    assert!(!client.ctx.snapshot().arm_unconfirmed);
+    assert!(client.is_armed());
+
+    // Raised again, then cleared by `2008`.
+    client.request_arm(&mut chain, &mut outbox);
+    client.handle_arm_ack_timeout(&mut chain, &mut outbox);
+    assert!(client.ctx.snapshot().arm_unconfirmed);
+    inbound(&client, &mut chain, &mut cameras, json!({ "EventID": 2008 }));
+    assert!(!client.ctx.snapshot().arm_unconfirmed);
+
+    // Raised again, then cleared by a new session (`9041`): the unit is
+    // answering again whatever happened before it.
+    client.request_arm(&mut chain, &mut outbox);
+    client.handle_arm_ack_timeout(&mut chain, &mut outbox);
+    assert!(client.ctx.snapshot().arm_unconfirmed);
+    inbound(&client, &mut chain, &mut cameras, json!({ "EventID": 9041 }));
+    assert!(!client.ctx.snapshot().arm_unconfirmed);
+
+    // A busy reply is an answer: no warning, the ladder just pauses.
+    let mut chain = RdcChain::new();
+    chain.stage = ChainStage::Ready;
+    let mut outbox = Vec::new();
+    client.request_arm(&mut chain, &mut outbox);
+    client.handle_arm_reply(&mut chain, Some(8));
+    client.handle_arm_ack_timeout(&mut chain, &mut outbox);
+    assert!(!client.ctx.snapshot().arm_unconfirmed, "busy is an answer");
 }
 
 /// `AlignmentGateEnabled = true`: neither a simulator `201` (early or late)

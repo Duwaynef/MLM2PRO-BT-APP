@@ -156,6 +156,14 @@ pub trait LaunchMonitor: Send + Sync + 'static {
 
     fn disarm(&self) -> MonitorFuture;
 
+    /// Withdraw an ARM that is still queued, still retried or waiting for
+    /// the device's post-shot re-arm ([`MonitorCommand::CancelPendingArm`]).
+    /// The unit stays disarmed until the next arm request. Drivers without a
+    /// re-arm path keep this no-op.
+    fn cancel_pending_arm(&self) -> MonitorFuture {
+        Box::pin(std::future::ready(()))
+    }
+
     /// Re-subscribe to device notifications.
     fn resubscribe(&self) -> MonitorFuture;
 
@@ -218,6 +226,7 @@ impl dyn LaunchMonitor {
             MonitorCommand::Disconnect => self.disconnect(),
             MonitorCommand::Arm(intent) => self.arm(intent),
             MonitorCommand::Disarm => self.disarm(),
+            MonitorCommand::CancelPendingArm => self.cancel_pending_arm(),
             MonitorCommand::Resubscribe => self.resubscribe(),
             MonitorCommand::SyncPlayer { club, handed } => {
                 // Comes with every simulator message, so not worth an error.

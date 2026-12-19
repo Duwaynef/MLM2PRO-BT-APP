@@ -225,6 +225,11 @@ pub struct NativePuttingTracker {
     handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     logger: Option<AppLogger>,
     on_replay: Option<ReplayCallback>,
+    /// Whether a Pureplay simulator is active right now; the camera thread
+    /// reads it every frame and the tracker locks the speed multiplier to
+    /// 1.0 while it is set (the putting window keeps it in step with the
+    /// app state, so a connect or disconnect takes effect at once).
+    pureplay_active: Arc<AtomicBool>,
 }
 
 impl Default for NativePuttingTracker {
@@ -249,6 +254,7 @@ impl NativePuttingTracker {
             handle: Arc::new(Mutex::new(None)),
             logger: None,
             on_replay: None,
+            pureplay_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -301,11 +307,12 @@ impl NativePuttingTracker {
         let snapshot = self.snapshot.clone();
         let logger = self.logger.clone();
         let on_replay = self.on_replay.clone();
+        let pureplay = self.pureplay_active.clone();
 
         let handle = std::thread::Builder::new()
             .name("putting-tracker".into())
             .spawn(move || {
-                capture_loop(gate, shared_cfg, snapshot, on_shot, on_replay, logger);
+                capture_loop(gate, shared_cfg, snapshot, on_shot, on_replay, logger, pureplay);
             });
         match handle {
             Ok(h) => *lock_unpoisoned(&self.handle) = Some(h),
@@ -323,6 +330,15 @@ impl NativePuttingTracker {
     pub fn update_config(&self, config: NativePuttingConfig) {
         let mut cfg = lock_unpoisoned(&self.shared_cfg);
         *cfg = config;
+    }
+
+    /// Sets whether a Pureplay simulator is active. The running camera
+    /// thread reads this every frame, so the speed multiplier the tracker
+    /// uses follows the app state live: 1.0 while set (the speed then
+    /// counts as measured), the saved value otherwise. The saved value is
+    /// never touched.
+    pub fn set_pureplay_active(&self, active: bool) {
+        self.pureplay_active.store(active, Ordering::SeqCst);
     }
 
     #[allow(dead_code)]
@@ -536,6 +552,7 @@ fn capture_loop(
     on_shot: ShotCallback,
     on_replay: Option<ReplayCallback>,
     logger: Option<AppLogger>,
+    pureplay: Arc<AtomicBool>,
 ) {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let workers = (cores / 2).clamp(2, 6);
@@ -556,6 +573,7 @@ fn capture_loop(
             on_shot,
             on_replay,
             logger,
+            &pureplay,
         );
     });
 
@@ -703,6 +721,7 @@ fn analyze(
 
 /// Takes the frames in the order of capture, follows the putt and keeps the
 /// replay buffer.
+#[allow(clippy::too_many_arguments)]
 fn track_frames(
     gate: &SessionGate,
     shared_cfg: &Mutex<NativePuttingConfig>,
@@ -711,6 +730,7 @@ fn track_frames(
     on_shot: ShotCallback,
     on_replay: Option<ReplayCallback>,
     logger: Option<AppLogger>,
+    pureplay: &Arc<AtomicBool>,
 ) {
     let mut machine = PuttTrackerState::new();
     let mut ring = FrameRingBuffer::default();
@@ -719,6 +739,11 @@ fn track_frames(
 
     while gate.active() {
         let cfg = lock_unpoisoned(shared_cfg).clone();
+        // The Pureplay lock follows the app state live: every frame takes
+        // the current answer, so the next putt uses the effective speed
+        // multiplier — 1.0 while a Pureplay simulator is active, the saved
+        // value otherwise — without a restart.
+        machine.set_pureplay_active(pureplay.load(Ordering::Relaxed));
         let replay_callback = on_replay.as_ref().filter(|_| cfg.save_replays);
         match replay_callback {
             // Checked here so that a failing camera cannot hold a clip back.

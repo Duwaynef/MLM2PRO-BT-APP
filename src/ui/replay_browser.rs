@@ -161,14 +161,28 @@ mod tests {
         shot
     }
 
+
+    /// Write the clip files a record lists, so a listed clip is really there.
+    fn put_clip_files(shots: &[crate::shot_store::StoredShot], root: &std::path::Path) {
+        for shot in shots {
+            for name in [&shot.angle1, &shot.angle2].into_iter().flatten() {
+                let dir = root.join(&shot.id);
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join(name), b"clip");
+            }
+        }
+    }
+
     /// The tab has what the window of a single shot has, for every shot.
     #[test]
     fn shots_are_browsed_with_their_numbers() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-browser-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("browser");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut state = SharedContext::new_in_dir(dir.clone(), tx).snapshot();
         // Newest first; 4 has no video, so it is skipped.
         state.shot_store = vec![stored(4, 0), stored(3, 1), stored(2, 2), stored(1, 2)].into();
+        put_clip_files(&state.shot_store, &dir);
         let ctx = egui::Context::default();
         let mut browser = ReplayBrowser::default();
         let draw = |browser: &mut ReplayBrowser, state: &UiState, click: Option<&str>| {
@@ -227,14 +241,14 @@ mod tests {
             &texts,
             &["Ball Speed", "113.0", "Spin Rate", "6500", "1 of 3"],
         );
-        has(&texts, &["Play", "-1f", "+1f", "Speed:", "Side by side"]);
+        has(&texts, &["-1f", "+1f", "Stop", "Both", "0.25×"]);
         assert_eq!(browser.player.angle, ReplayAngle::Angle1);
 
         // There is a second angle now, so both are shown.
         has(&draw(&mut browser, &state, Some("Older")), &["112.0"]);
         assert_eq!(browser.player.angle, ReplayAngle::SideBySide);
         // The user's own choice is kept.
-        draw(&mut browser, &state, Some("Angle 2"));
+        draw(&mut browser, &state, Some("Impact Vision"));
         let texts = draw(&mut browser, &state, Some("Older"));
         has(&texts, &["111.0", "3 of 3"]);
         assert_eq!(browser.player.angle, ReplayAngle::Angle2);
@@ -242,12 +256,14 @@ mod tests {
         has(&draw(&mut browser, &state, Some("Older")), &["111.0"]);
         has(&draw(&mut browser, &state, Some("Newer")), &["112.0"]);
 
-        // One clip only: no second angle to show.
-        draw(&mut browser, &state, Some("Angle 2"));
+        // One clip only: the Impact Vision choice stays on its own video —
+        // the shot does not have it, so the window shows that choice's
+        // no-video state instead of the video the user did not pick.
+        draw(&mut browser, &state, Some("Impact Vision"));
         draw(&mut browser, &state, Some("Newer"));
-        assert_eq!(browser.player.angle, ReplayAngle::Angle1);
-        draw(&mut browser, &state, Some("Angle 2"));
-        assert_eq!(browser.player.angle, ReplayAngle::Angle1);
+        assert_eq!(browser.player.angle, ReplayAngle::Angle2);
+        draw(&mut browser, &state, Some("Impact Vision"));
+        assert_eq!(browser.player.angle, ReplayAngle::Angle2);
 
         // The shown shot was deleted.
         state.shot_store = vec![stored(1, 2)].into();
@@ -258,10 +274,10 @@ mod tests {
         browser.player.set_ffmpeg_missing(true);
         let texts = draw(&mut browser, &state, None);
         has(&texts, &["111.0", notice]);
-        assert!(!texts.iter().any(|t| t == "Play"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "-1f"), "{texts:?}");
         browser.player.set_ffmpeg_missing(false);
         let texts = draw(&mut browser, &state, None);
-        has(&texts, &["Play"]);
+        has(&texts, &["-1f"]);
         assert!(!texts.iter().any(|t| t == notice), "{texts:?}");
         // Also before there is any shot.
         state.shot_store = Vec::new().into();
@@ -275,10 +291,12 @@ mod tests {
     /// and back: everything stays in the window.
     #[test]
     fn resizing_keeps_everything_in_the_window() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-browse-size-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("browse-size");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut state = SharedContext::new_in_dir(dir.clone(), tx).snapshot();
         state.shot_store = vec![stored(2, 2), stored(1, 2)].into();
+        put_clip_files(&state.shot_store, &dir);
         let ctx = egui::Context::default();
         let app = &state.settings.application_settings;
         crate::ui::theme::apply(&ctx, crate::ui::theme::theme_key(app));
@@ -312,13 +330,13 @@ mod tests {
                     continue;
                 };
                 let (label, rect) = (text.galley.text(), text.visual_bounding_rect());
-                found += usize::from(["Play", "Angle 2", "Launch V", "Speed:"].contains(&label));
+                found += usize::from(["-1f", "Impact Vision", "Launch V", "0.25×"].contains(&label));
                 assert!(
                     !rect.is_positive() || screen.contains_rect(rect),
                     "{label:?} {rect:?} at {size:?}"
                 );
             }
-            // "Angle 2" is a button and above its video.
+            // "Impact Vision" is a segment and above its video.
             assert_eq!(found, 5, "at {size:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -326,7 +344,8 @@ mod tests {
 
     #[test]
     fn inline_replay_resolves_clips_under_shots_dir_not_data_dir() {
-        let base = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("inline-replay-shots-dir");
+        let base = temp_guard.path().join(format!(
             "mlm2pro-inline-replay-shots-dir-{}",
             std::process::id()
         ));

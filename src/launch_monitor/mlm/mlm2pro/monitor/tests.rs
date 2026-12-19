@@ -7,6 +7,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 struct Fixture {
     dir: PathBuf,
+    /// Keeps the temp folder alive; its own Drop removes it.
+    #[allow(dead_code)]
+    temp_keep: crate::testdirs::TempDirGuard,
     ctx: SharedContext,
     monitor: MonitorHandle,
     commands: UnboundedReceiver<BackendCommand>,
@@ -15,14 +18,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str, mode: ConnectionMode) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "mlm2pro-monitor-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let temp_keep = crate::testdirs::TempDirGuard::new(&format!("monitor-{tag}"));
+        let dir = temp_keep.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), cmd_tx);
@@ -41,6 +38,7 @@ impl Fixture {
             .expect("registered");
         Self {
             dir,
+            temp_keep,
             ctx,
             monitor,
             commands,
@@ -136,24 +134,62 @@ async fn arm_intents_respect_the_alignment_hold() {
     let f = Fixture::new("arm", ConnectionMode::NativeWifi);
     f.ctx.begin_alignment_hold();
     f.ctx.mark_user_disarmed();
+    assert_eq!(
+        f.ctx.snapshot().lm_status,
+        crate::launch_monitor::mlm2pro::LM_STATUS_ALIGN_UNIT
+    );
 
     f.monitor.arm(ArmIntent::Simulator).await;
     assert!(f.ctx.awaiting_alignment());
+    assert_eq!(
+        f.ctx.snapshot().lm_status,
+        crate::launch_monitor::mlm2pro::LM_STATUS_ALIGN_UNIT,
+        "a simulator ARM keeps the hold and its status"
+    );
 
     f.ctx.mark_user_disarmed();
     f.monitor.arm(ArmIntent::AlignmentPreview).await;
     assert!(f.ctx.awaiting_alignment());
     assert!(!f.ctx.snapshot().mlm2pro().user_disarmed);
+    assert_eq!(
+        f.ctx.snapshot().lm_status,
+        crate::launch_monitor::mlm2pro::LM_STATUS_ALIGN_UNIT,
+        "a preview ARM keeps the hold and its status"
+    );
 
     // Bookkeeping happens at once, even if the device I/O is delayed.
     f.ctx.mark_user_disarmed();
     let io = f.monitor.arm(ArmIntent::User);
     assert!(!f.ctx.awaiting_alignment());
     assert!(!f.ctx.snapshot().mlm2pro().user_disarmed);
+    // The user ARM ended the hold: the status must stop saying ALIGN
+    // YOUR MLM2PRO here, because Start Session later finds no hold to
+    // take and would never rewrite it.
+    assert_eq!(
+        f.ctx.snapshot().lm_status,
+        crate::launch_monitor::mlm2pro::LM_STATUS_CONNECTED
+    );
     drop(io);
 
     drop(f.monitor.disarm());
     assert!(f.ctx.snapshot().mlm2pro().user_disarmed);
+}
+
+/// The ARM-unconfirmed warning clears on a disarm the user asked for and on
+/// a disconnect: both end the sequence that raised it.
+#[tokio::test]
+async fn disarm_and_disconnect_clear_the_arm_unconfirmed_warning() {
+    let f = Fixture::new("arm-warn", ConnectionMode::NativeWifi);
+
+    f.ctx.set_arm_unconfirmed(true);
+    assert!(f.ctx.snapshot().arm_unconfirmed);
+    drop(f.monitor.disarm());
+    assert!(!f.ctx.snapshot().arm_unconfirmed, "a disarm ends the warning");
+
+    f.ctx.set_native_rhost_connected(true);
+    f.ctx.set_arm_unconfirmed(true);
+    f.ctx.set_native_rhost_connected(false);
+    assert!(!f.ctx.snapshot().arm_unconfirmed, "a disconnect ends it too");
 }
 
 #[tokio::test]

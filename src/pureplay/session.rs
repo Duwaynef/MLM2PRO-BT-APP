@@ -636,8 +636,8 @@ pub async fn run(
                             // relay clients hear nothing from Pureplay.
                             incoming.shot_ack(now);
                         } else {
-                            // Like a 203: no shot came.
-                            incoming.no_shot(now);
+                            // Like a 203: the round ended.
+                            incoming.round_ended();
                         }
                     }
                 }

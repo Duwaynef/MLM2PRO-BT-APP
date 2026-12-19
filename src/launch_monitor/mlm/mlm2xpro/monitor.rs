@@ -1186,6 +1186,18 @@ impl LaunchMonitor for Mlm2xProMonitor {
         self.deferred_update()
     }
 
+    /// Round end, simulator gone or user Disconnect
+    /// ([`MonitorCommand::CancelPendingArm`]): the desired state stops
+    /// issuing an ARM and a retried one is dropped, so the unit stays
+    /// disarmed until the next arm request.
+    fn cancel_pending_arm(&self) -> MonitorFuture {
+        self.shared.set_armed(false);
+        if let Some(commands) = &self.shared.lock().commands {
+            let _ = commands.send(LinkCommand::CancelPendingArm);
+        }
+        self.deferred_update()
+    }
+
     fn resubscribe(&self) -> MonitorFuture {
         let shared = Arc::clone(&self.shared);
         Box::pin(async move {
@@ -1253,6 +1265,9 @@ mod tests {
 
     struct Fixture {
         dir: PathBuf,
+        /// Keeps the temp folder alive; its own Drop removes it.
+        #[allow(dead_code)]
+        temp_keep: crate::testdirs::TempDirGuard,
         ctx: SharedContext,
         monitor: Mlm2xProMonitor,
         events: UnboundedReceiver<MonitorEvent>,
@@ -1262,8 +1277,9 @@ mod tests {
         fn new() -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir =
-                std::env::temp_dir().join(format!("mlm2xpro-test-{}-{seq}", std::process::id()));
+            let temp_keep =
+                crate::testdirs::TempDirGuard::new(&format!("xpro-test-{seq}"));
+            let dir = temp_keep.path().to_path_buf();
             std::fs::create_dir_all(&dir).unwrap();
             let (cmd_tx, _) = mpsc::unbounded_channel();
             let ctx = SharedContext::new_in_dir(dir.clone(), cmd_tx);
@@ -1274,6 +1290,7 @@ mod tests {
             });
             Self {
                 dir,
+                temp_keep,
                 ctx,
                 monitor,
                 events,
@@ -1587,7 +1604,8 @@ mod tests {
         assert_eq!(json["Monitors"]["ActiveMonitor"], "Mlm2xPro");
         assert_eq!(json["Monitors"]["Mlm2xPro"]["BallType"], "Range");
 
-        let dir = std::env::temp_dir().join(format!("mlm2xpro-settings-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("mlm2xpro-settings");
+        let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
         SharedContext::new_in_dir(dir.clone(), tx.clone())

@@ -347,15 +347,14 @@ async fn run_coap_mock(socket: UdpSocket, log: Arc<Mutex<Vec<String>>>) {
     }
 }
 
-fn temp_dir(tag: &str) -> std::path::PathBuf {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "mlm2pro-rdc-e2e-{tag}-{}-{seq}",
-        std::process::id()
-    ));
+/// The guard and the path together: the guard removes the folder when the
+/// test drops it, panics included.
+fn temp_dir(tag: &str) -> (crate::testdirs::TempDirGuard, std::path::PathBuf) {
+    let temp_guard =
+        crate::testdirs::TempDirGuard::new(&format!("rdc-e2e-{tag}"));
+    let dir = temp_guard.path().to_path_buf();
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    (temp_guard, dir)
 }
 
 struct Harness {
@@ -367,11 +366,14 @@ struct Harness {
     dir: std::path::PathBuf,
     port: u16,
     server_seed_z85: String,
+    /// Keeps the temp folder alive — and removes it when the harness drops.
+    #[allow(dead_code)]
+    temp_keep: crate::testdirs::TempDirGuard,
 }
 
 impl Harness {
     async fn new(tag: &str, opts: ScriptOpts) -> Harness {
-        let dir = temp_dir(tag);
+        let (temp_keep, dir) = temp_dir(tag);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), cmd_tx).with_headless(opts.headless);
         ctx.update_settings(|s| s.video.alignment_gate_enabled = !opts.gate_off);
@@ -415,6 +417,7 @@ impl Harness {
             dir,
             port,
             server_seed_z85,
+            temp_keep,
         }
     }
 

@@ -254,10 +254,36 @@ fn sync_one_camera(
     dims: (u32, u32),
     fps: u32,
     now: Instant,
+    armed: bool,
+    paused: &mut bool,
 ) {
     // A new endpoint invalidates prior failure history AND allows a fresh UDP fallback.
     if url != *cam.last_url {
         *cam.last_url = url.clone();
+        cam.gate.reset();
+        *cam.udp_tried = false;
+    }
+
+    if armed {
+        // The device refuses the camera stream while armed: the view is
+        // stopped instead of retried — a refused rtsp would otherwise run
+        // its ffmpeg for tens of seconds, warning the whole way — and the
+        // tile says so. Disarm brings the view back if the window is open.
+        let showing = cam.pump.is_running() || url.is_some();
+        cam.pump.stop();
+        cam.gate.reset();
+        *cam.was_failed = false;
+        *cam.udp_tried = false;
+        *cam.tex = None;
+        *cam.size = [0, 0];
+        *cam.started = (0, 0, 0);
+        *paused = showing;
+        return;
+    }
+    if *paused {
+        // Disarmed with the window still open: the view comes back with a
+        // fresh start budget.
+        *paused = false;
         cam.gate.reset();
         *cam.udp_tried = false;
     }
@@ -315,6 +341,9 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
 
     let ip = ui_state.mlm2pro().native_wifi_ip.as_str();
     let reduce = ui_state.settings.video.reduce_live_video;
+    // While the unit is armed the device refuses the camera stream: the
+    // views stop instead of retrying it, and disarm brings them back.
+    let armed = ui_state.mlm2pro().native_armed;
 
     let rs = camera_stream(ui_state, CAMERA_RS);
     let gs = camera_stream(ui_state, CAMERA_GS);
@@ -352,6 +381,8 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
         (rs_w, rs_h),
         rs_fps,
         now,
+        armed,
+        &mut state.paused_armed[CAMERA_RS as usize],
     );
 
     sync_one_camera(
@@ -369,6 +400,8 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
         (gs_w, gs_h),
         gs_fps,
         now,
+        armed,
+        &mut state.paused_armed[CAMERA_GS as usize],
     );
 }
 

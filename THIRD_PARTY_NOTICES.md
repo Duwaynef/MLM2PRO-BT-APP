@@ -47,6 +47,23 @@ to the phone and tablet page on your home network.
 - The **Support on Ko-fi** button in the About window uses Ko-fi's own button
   image, provided by Ko-fi for supporters' links.
 
+## Colour palettes
+
+- **Glacier** — the app theme renamed from "Nordic" — uses the colours of the
+  Nord palette. The palette is MIT-licensed; the upstream repository
+  (https://github.com/nordtheme/nord) states, exactly:
+
+      MIT License (MIT)
+
+      Copyright (c) 2016-present Sven Greb <development@svengreb.de> (https://www.svengreb.de)
+
+  followed by the standard MIT permission and disclaimer text. The theme's hex
+  values are that palette's; "Glacier" is this project's own name and is not a
+  Nord or Arctic Ice Studio trademark.
+- The other themes (Default, Fairway, Sunset, Crimson, Midnight, Graphite,
+  Sand, Orchid) use colours authored for this project. None is copied from a
+  published palette, editor scheme or product theme.
+
 ## Pureplay Connect protocol specification
 
 Source: https://github.com/PureplayGolf/Pureplay-Connect

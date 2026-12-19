@@ -942,6 +942,11 @@ impl RdcZmqClient {
                         "FileTransfer: {file_name} download failed after {} ms: {e}",
                         started.elapsed().as_millis()
                     ));
+                    // The clip will not arrive after all: the shot reads as
+                    // not received instead of waiting for ever.
+                    if let Some(id) = shot_id.await {
+                        ctx.mark_shot_video_failed(&id);
+                    }
                 }
             }
         });
@@ -1020,6 +1025,9 @@ impl RdcZmqClient {
                         started.elapsed().as_millis()
                     ));
                     let _ = std::fs::remove_file(&zip_path);
+                    if let Some(id) = shot_id.await {
+                        ctx.mark_shot_video_failed(&id);
+                    }
                     return;
                 }
             };

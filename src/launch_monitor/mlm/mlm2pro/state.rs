@@ -138,6 +138,11 @@ pub trait Mlm2ProContext {
     fn clear_user_disarmed(&self);
     /// Mirror FW 4.x RDC ARM bookkeeping (`2007`/`2008`/`DeviceParams.State`).
     fn set_native_armed(&self, armed: bool);
+    /// Set or clear the ARM-unconfirmed warning: the driver's ARM ack window
+    /// expired without the unit answering. Both surfaces show it through the
+    /// shared status table; it clears on any confirmation, on disarm, on
+    /// disconnect or on a new session.
+    fn set_arm_unconfirmed(&self, unconfirmed: bool);
     /// Lightweight hot-path getter avoiding a full `UiState` snapshot.
     fn has_camera_stream(&self, camera_id: u8) -> bool;
     /// Record one camera's negotiated RTSP stream (`9000 MLMRTSPStreamStarted`).
@@ -211,6 +216,7 @@ impl Mlm2ProContext for SharedContext {
                 state.native_armed = false;
                 state.user_disarmed = false;
                 ui.remote_arm_held = false;
+                ui.arm_unconfirmed = false;
             }
         });
     }
@@ -231,6 +237,10 @@ impl Mlm2ProContext for SharedContext {
                 state.user_disarmed = false;
             }
         });
+    }
+
+    fn set_arm_unconfirmed(&self, unconfirmed: bool) {
+        self.update_ui(|ui| ui.arm_unconfirmed = unconfirmed);
     }
 
     fn has_camera_stream(&self, camera_id: u8) -> bool {

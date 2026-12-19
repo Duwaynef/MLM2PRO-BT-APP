@@ -224,6 +224,17 @@ impl RdcZmqClient {
         if let Some(state) = json_as_i64(data.get("State")) {
             if let Some(armed) = apply_device_state(chain, state) {
                 self.set_armed(armed);
+                // The status follows the confirmed ARM state however it
+                // arrives: a `2007` lost on the wire is reconciled here
+                // exactly like the ack itself, once the session chain is
+                // complete and no alignment hold waits for the user.
+                if chain.stage == ChainStage::Ready && !self.ctx.awaiting_alignment() {
+                    self.ctx.set_lm_status(if armed {
+                        "CONNECTED, READY"
+                    } else {
+                        "CONNECTED, DISARMED"
+                    });
+                }
             }
         }
 

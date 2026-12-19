@@ -570,6 +570,9 @@ impl LanConnection {
                 Event::Command(Some(super::link::LinkCommand::Update)) => {
                     self.session.set_desired(shared.desired());
                 }
+                Event::Command(Some(super::link::LinkCommand::CancelPendingArm)) => {
+                    self.session.cancel_pending_arm();
+                }
                 Event::Command(Some(super::link::LinkCommand::Stop(ack))) => {
                     self.teardown(trace).await;
                     let _ = ack.send(());

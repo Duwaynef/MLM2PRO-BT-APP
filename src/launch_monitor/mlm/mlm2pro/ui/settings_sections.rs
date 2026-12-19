@@ -476,7 +476,7 @@ impl Mlm2ProPanel {
                 note(right, &format!("Firmware: {fw_disp} | IP Address: {ip_disp}"));
                 setting_row(right, "", |ui| {
                     if device.native_rhost_connected {
-                        theme::pill(ui, "Wi-Fi Connected", theme::OK);
+                        theme::pill(ui, "Wi-Fi Connected", theme::good(ui.ctx()));
                     } else {
                         theme::pill(ui, "Wi-Fi Disconnected", theme::MUTED);
                     }
@@ -515,7 +515,7 @@ impl Mlm2ProPanel {
         ui.small(format!("Firmware: {fw_disp} | USB Link Address: {ip_disp}"));
         ui.horizontal_wrapped(|ui| {
             if device.native_rhost_connected {
-                theme::pill(ui, "USB Connected", theme::OK);
+                theme::pill(ui, "USB Connected", theme::good(ui.ctx()));
             } else {
                 theme::pill(ui, "USB Disconnected", theme::MUTED);
             }

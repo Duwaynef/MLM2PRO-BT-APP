@@ -309,6 +309,9 @@ pub enum RdcOutbound {
     ClubInfo { club: String },
     /// GAP-04: user `DisarmDevice` (10005) — marks `chain.user_disarmed`.
     Disarm,
+    /// Round end, simulator gone or user Disconnect: withdraw queued, retried
+    /// and post-shot re-arm intents without sending a packet.
+    CancelRearm,
     /// `StartCameraStream` (10009) — worker owns camera state + arm/disarm plan.
     StartCameraStream(u8),
     /// `StopCameraStream` (10010) for one camera id.
@@ -633,6 +636,26 @@ pub(super) fn classify_event_name(name: &str) -> ApiEventKind {
                 ApiEventKind::Other
             }
         }
+    }
+}
+
+/// Events an earlier session leaves queued in the unit: replayed into a new
+/// connection they are stale and must not touch live state before this chain
+/// is `Ready`. Returns the name for the trace line. A `9041 SessionStarted`
+/// only counts as stale while our `StartSession` has not gone out yet — at
+/// `Start` the live one is what confirms it.
+pub(super) fn replayed_event(message: &Value, stage: super::chain::ChainStage) -> Option<&'static str> {
+    match classify_rdc_event(message) {
+        Some(RdcEvent::DeviceArmed) => Some("2007 DeviceArmed"),
+        Some(RdcEvent::DeviceDisarmed) => Some("2008 DeviceDisarmed"),
+        Some(RdcEvent::SessionStarted) if stage != super::chain::ChainStage::Start => {
+            Some("9041 SessionStarted")
+        }
+        Some(RdcEvent::SessionEnded) => Some("9042 SessionEnded"),
+        Some(RdcEvent::ShotTriggered) => Some("9043 ShotTriggered"),
+        Some(RdcEvent::ShotParameters) => Some("9044 shot frame"),
+        Some(RdcEvent::RtspStreamStopped) => Some("9001 RTSP stop"),
+        _ => None,
     }
 }
 

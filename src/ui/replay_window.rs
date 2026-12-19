@@ -220,7 +220,7 @@ mod tests {
         impact.angle1 = None;
         let st3 = ShotReplayWindowState::open(&impact, both);
         assert_eq!(st3.player.angle, ReplayAngle::Angle2);
-        assert!(!ReplayAngle::Angle1.available(&impact));
-        assert!(!ReplayAngle::SideBySide.available(&impact));
+        assert!(!ReplayAngle::Angle1.available(&impact, None));
+        assert!(!ReplayAngle::SideBySide.available(&impact, None));
     }
 }

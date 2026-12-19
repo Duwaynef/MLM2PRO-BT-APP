@@ -107,7 +107,7 @@ The tracker needs to know how many pixels make up a meter so it can turn movemen
 
 - **Auto Calibration:** Leave it on. It uses the known size of a golf ball to work this out. This is the easiest option.
 - **Manual:** Turn it off and enter **Manual Scale** yourself if auto results seem off.
-- **Speed Multiplier:** If putts consistently come up short or long in the simulator, nudge this up or down a little. At **1.0** the speed is the camera's own measurement; at any other value it is sent as an estimate, and a Pureplay recorded round requires **1.0** (see [Tournament Play and Fair Play](fair-play.md)).
+- **Speed Multiplier:** If putts consistently come up short or long in the simulator, nudge this up or down a little. At **1.0** the speed is the camera's own measurement; at any other value it is sent as an estimate, and a Pureplay recorded round requires **1.0** (see [Tournament Play and Fair Play](fair-play.md)). While a **Pureplay simulator is active** the multiplier is **locked at 1.0** — the field shows it greyed out, the tracker measures every putt at 1.0 (so the speed counts as measured and the putt is sent), and your saved value is not overwritten: it comes back for every other simulator. Use calibration to adjust distance instead.
 
 **Step 8: Save and test**
 

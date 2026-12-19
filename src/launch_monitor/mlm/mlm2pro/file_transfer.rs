@@ -527,6 +527,22 @@ pub async fn download_file(
     dest: &Path,
     ports: TransferPorts,
 ) -> Result<u64, TransferError> {
+    // Counts as busy for as long as the transfer runs, so a phone-triggered
+    // update waits for shot videos instead of cutting one in half (K2).
+    ctx.shot_download_started();
+    let result = download_file_inner(ctx, log, ip, device_path, dest, ports).await;
+    ctx.shot_download_finished();
+    result
+}
+
+async fn download_file_inner(
+    ctx: &SharedContext,
+    log: Option<&dyn ChunkLog>,
+    ip: &str,
+    device_path: &str,
+    dest: &Path,
+    ports: TransferPorts,
+) -> Result<u64, TransferError> {
     let started = Instant::now();
     let plain = PlainChunkLog(&ctx.logger);
     let log = log.unwrap_or(&plain);
@@ -1063,7 +1079,8 @@ mod tests {
 
     #[test]
     fn temp_file_guard_cleans_up_unless_disarmed() {
-        let dir = std::env::temp_dir().join(format!("mlm2_ft_guard_{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("ft-guard");
+        let dir = temp_guard.path().to_path_buf();
         let _ = std::fs::create_dir_all(&dir);
 
         let doomed = temp_part_path(&dir.join("clip_a.mp4"));

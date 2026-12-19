@@ -250,6 +250,72 @@ pub fn lock_for_tests() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The hardware decoder this platform names explicitly, so `ffmpeg` never
+/// has to probe for one. `-hwaccel auto` walks every decoder it can find and
+/// costs about 1.7 s of start-up per process on the garage PC (impact clip
+/// first frame 44 ms software against 1774 ms with `auto`, swing 276 against
+/// 1729 ms), where the explicit `d3d11va` comes up in about 74 ms. macOS
+/// names `videotoolbox` the same way. On Linux the measured fastest reliable
+/// start on the development PC is the software decoder (first frame: swing
+/// 268-348 ms software against ~660 ms `cuda` and ~1020-1560 ms `auto`;
+/// impact 106-127 ms against ~500 and ~1300 ms), so Linux names no decoder
+/// and decodes in software. A decoder that starts and then fails is retried
+/// without one and remembered for the run ([`hwaccel_failed`]), whatever the
+/// platform names.
+pub fn hwaccel_name() -> Option<&'static str> {
+    #[cfg(test)]
+    {
+        if let Some(forced) = *HWACCEL_PLATFORM.lock().unwrap_or_else(|e| e.into_inner()) {
+            return forced;
+        }
+    }
+    // What detection measured decides first: the user's choice over the
+    // measured answer. Until something was measured, the platform's own
+    // default stands in, as before.
+    match crate::video::hardware::decode_accel() {
+        crate::video::hardware::DecodeAccel::Hardware(name) => return Some(name),
+        crate::video::hardware::DecodeAccel::Software => return None,
+        crate::video::hardware::DecodeAccel::Undetected => {}
+    }
+    #[cfg(windows)]
+    {
+        Some("d3d11va")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some("videotoolbox")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// The platform the tests forced [`hwaccel_name`] to answer, if any.
+#[cfg(test)]
+static HWACCEL_PLATFORM: std::sync::Mutex<Option<Option<&'static str>>> =
+    std::sync::Mutex::new(None);
+
+/// Test hook: force the platform's hardware decoder name (`None`: the
+/// platform has none), so the retry mechanism can be exercised on any
+/// platform. The returned guard restores the platform's own answer on drop.
+#[cfg(test)]
+pub fn force_hwaccel_platform_for_tests(name: Option<&'static str>) -> HwaccelPlatformGuard {
+    *HWACCEL_PLATFORM.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
+    HwaccelPlatformGuard
+}
+
+/// See [`force_hwaccel_platform_for_tests`].
+#[cfg(test)]
+pub struct HwaccelPlatformGuard;
+
+#[cfg(test)]
+impl Drop for HwaccelPlatformGuard {
+    fn drop(&mut self) {
+        *HWACCEL_PLATFORM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 /// Test hook: a stub `ffmpeg` script. Probe calls (`-i` without `pipe:1`)
 /// answer with a clip description; frame calls write `hw` frames of 'A' and
 /// fail when asked for hardware decoding, or `plain` frames of 'B' and end
@@ -317,9 +383,11 @@ pub(crate) fn stub_ffmpeg_script(
 /// pin the child to the container's native rate and make slow motion impossible
 /// without dropping frames.
 ///
-/// `hwaccel` adds `-hwaccel auto`, the GPU decodes if it can, which 4K needs on
-/// slower computers; a machine whose GPU starts and then fails decodes again
-/// without it (the pump retries once, see [`super::FramePump::start_file`]).
+/// `hwaccel` asks for the platform's hardware decoder by name (see
+/// [`hwaccel_name`]) — never the probing `auto`, whose start-up costs seconds
+/// — which 4K needs on slower computers; a machine whose GPU starts and then
+/// fails decodes again without it (the pump retries once, see
+/// [`super::FramePump::start_file`]).
 ///
 /// The flags keep the color resolution of the clip, which the default converter
 /// throws away. Clips of another shape than `width`x`height` (4:3 webcams) get black bars
@@ -338,8 +406,10 @@ pub fn file_args(
         "error".to_string(),
     ];
     if hwaccel {
-        args.push("-hwaccel".to_string());
-        args.push("auto".to_string());
+        if let Some(name) = hwaccel_name() {
+            args.push("-hwaccel".to_string());
+            args.push(name.to_string());
+        }
     }
     if start_secs.is_finite() && start_secs > 0.0 {
         args.push("-ss".to_string());
@@ -372,25 +442,17 @@ mod tests {
         resolve_ffmpeg(None, path_env, &[])
     }
 
-    struct TempDirGuard(PathBuf);
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    /// Keeps the shared guard — which removes the folder on drop, panic
+    /// included — alive for the test's whole duration; `.0` is the folder.
+    struct TempDirGuard(PathBuf, #[allow(dead_code)] crate::testdirs::TempDirGuard);
 
     fn make_ffmpeg_test_root(tag: &str) -> TempDirGuard {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "mlm2pro_ffmpeg_{tag}_{}_{}",
-            std::process::id(),
-            seq
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let shared = crate::testdirs::TempDirGuard::new(&format!("ffmpeg-{tag}-{seq}"));
+        let root = shared.path().to_path_buf();
         std::fs::create_dir_all(&root).expect("create temp test root");
-        TempDirGuard(root)
+        TempDirGuard(root, shared)
     }
 
     fn write_stub_executable(path: &Path, content: &[u8]) {
@@ -454,8 +516,22 @@ mod tests {
     fn file_args_seek_without_re_so_the_pump_paces() {
         let args = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, true);
         assert_eq!(args[0], "-hide_banner");
-        // The GPU decodes if it can, until it has failed once.
-        assert!(args.windows(2).any(|w| w[0] == "-hwaccel" && w[1] == "auto"));
+        // The platform's decoder by name, never the probing `auto`, until a
+        // hardware decode has failed once.
+        match hwaccel_name() {
+            Some(name) => assert!(
+                args.windows(2).any(|w| w[0] == "-hwaccel" && w[1] == name),
+                "{args:?}"
+            ),
+            None => assert!(
+                !args.windows(2).any(|w| w[0] == "-hwaccel"),
+                "the platform decodes in software, the measured fastest reliable start: {args:?}"
+            ),
+        }
+        assert!(
+            !args.windows(2).any(|w| w[1] == "auto"),
+            "the probing `auto` costs seconds of start-up: {args:?}"
+        );
         let without = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, false);
         assert!(!without.windows(2).any(|w| w[0] == "-hwaccel"));
         let ss = args.windows(2).position(|w| w[0] == "-ss");
@@ -487,6 +563,42 @@ mod tests {
             !file_args("/tmp/clip.mp4", f64::INFINITY, 160, 90, 10, true)
                 .contains(&"-ss".to_string())
         );
+    }
+
+    /// The platform names its decoder explicitly (or has none, and decodes in
+    /// software), and the test hook can force either answer.
+    #[test]
+    fn the_platform_decoder_is_named_without_probing() {
+        let _hw = lock_for_tests();
+        // Own the precondition under the lock: nothing measured and the
+        // choice Auto — whatever the global detection state holds from
+        // another test's settings.
+        let _state = crate::video::hardware::set_state_for_tests(
+            crate::settings::HwAccelChoice::Auto,
+            crate::settings::HwAccelChoice::Auto,
+            None,
+        );
+        #[cfg(windows)]
+        assert_eq!(hwaccel_name(), Some("d3d11va"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(hwaccel_name(), Some("videotoolbox"));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert_eq!(
+            hwaccel_name(),
+            None,
+            "the measured fastest reliable start here is the software decoder"
+        );
+        let forced = force_hwaccel_platform_for_tests(Some("forced-test-decoder"));
+        assert_eq!(hwaccel_name(), Some("forced-test-decoder"));
+        drop(forced);
+        assert_ne!(
+            hwaccel_name(),
+            Some("forced-test-decoder"),
+            "the guard restores the platform's own answer"
+        );
+        let none = force_hwaccel_platform_for_tests(None);
+        assert_eq!(hwaccel_name(), None);
+        drop(none);
     }
 
     #[test]

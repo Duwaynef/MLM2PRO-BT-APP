@@ -45,19 +45,37 @@ function toast(text) {
   toastTimer = setTimeout(() => { node.hidden = true; }, 4000);
 }
 
-function setTheme(theme) {
-  const names = {
-    accent: "--accent", onAccent: "--on-accent", surface: "--surface", panel: "--panel",
-    card: "--card", stripe: "--stripe", button: "--button", hover: "--hover",
-    border: "--border", text: "--text", strong: "--strong", muted: "--muted",
-    ok: "--ok", warn: "--warn", danger: "--danger",
-  };
-  for (const [key, cssName] of Object.entries(names)) {
-    if (theme[key]) document.documentElement.style.setProperty(cssName, theme[key]);
+// The two palette shapes the read model carries: the computer's own
+// (`theme`, long keys) and the device-look table's (`appearance`, tiny
+// keys — it holds 126 palettes). Both are applied through the same CSS
+// variables; every colour comes from Rust, the page only maps the keys.
+const LONG_PALETTE_KEYS = {
+  accent: "--accent", onAccent: "--on-accent", surface: "--surface", panel: "--panel",
+  card: "--card", stripe: "--stripe", button: "--button", hover: "--hover",
+  border: "--border", text: "--text", strong: "--strong", muted: "--muted",
+  ok: "--ok", warn: "--warn", danger: "--danger",
+};
+const SHORT_PALETTE_KEYS = {
+  ac: "--accent", oa: "--on-accent", su: "--surface", pa: "--panel",
+  ca: "--card", st: "--stripe", bu: "--button", ho: "--hover",
+  bo: "--border", te: "--text", sg: "--strong", mu: "--muted",
+  ok: "--ok", wn: "--warn", dg: "--danger",
+  okt: "--ok-text", wnt: "--warn-text", dgt: "--danger-text",
+};
+
+function applyPalette(palette, short, dark) {
+  const keys = short ? SHORT_PALETTE_KEYS : LONG_PALETTE_KEYS;
+  for (const [key, cssName] of Object.entries(keys)) {
+    if (palette[key]) document.documentElement.style.setProperty(cssName, palette[key]);
   }
-  document.documentElement.style.colorScheme = theme.dark ? "dark" : "light";
+  document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  const surface = short ? palette.su : palette.surface;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = theme.surface;
+  if (meta && surface) meta.content = surface;
+}
+
+function setTheme(theme) {
+  applyPalette(theme, false, theme.dark);
 }
 
 // ── One function decides every button's enabled state (items 7 and 15) ────
@@ -87,6 +105,19 @@ function applyEnabled() {
   setButton("monitor-disconnect", !on);
   setButton("monitor-arm", !on || !mon.connected || mon.armed);
   setButton("monitor-disarm", !on || !mon.connected || !mon.armed);
+  // The Home card's actions.
+  setButton("putting-connect", !on);
+  setButton("putting-disconnect", !on);
+  setButton("putting-autoclose", !on);
+  setButton("sim-start", !on);
+  // The test shot is hidden altogether while it is not allowed — Tournament
+  // Mode on or locked, or a Pureplay simulator connected — rather than the
+  // desktop's greyed button and reason line: no greyed button, no note, no
+  // empty gap in the button row (the card keeps its other buttons). The
+  // server still refuses the action with the desktop's own words if a stale
+  // page sends it, and the button comes back as soon as it is allowed.
+  const testShown = on && state.test_shot_allowed;
+  setButton("sim-test", !testShown, !testShown);
   const armed = $("monitor-armed");
   armed.textContent = mon.armed ? "ARMED" : "NOT ARMED";
   armed.className = `pill ${mon.armed ? "armed" : ""}`;
@@ -100,20 +131,24 @@ function applyEnabled() {
 
 // The same colour rules as the desktop status banners, including the
 // desktop's blue-grey for a connection in progress.
-function statusClass(text) {
-  const t = (text || "").toLowerCase();
-  if (t.includes("failed") || t.includes("error") || t.includes("expired")) return "danger";
-  if (t.includes("connecting") || t.includes("attempting") || t.includes("looking") || t.includes("searching")) return "connecting";
-  if (t.includes("disconnected") || t.includes("not connected")) return "warn";
-  if (t.includes("connected") || t.includes("success")) return "ok";
-  return "";
+// The colour comes from the server's tone key — the one table the desktop
+// banners paint from — never from re-reading the words on the banner.
+function toneClass(tone) {
+  if (tone === "good") return "ok";
+  if (tone === "warning") return "warn";
+  return "idle";
 }
 
 function setLive(next, detail) {
   live = next;
   $("lost").hidden = next;
   if (!next && detail) $("lost-detail").textContent = detail;
-  if (!next) pauseVideo();
+  if (!next) {
+    pauseVideo();
+    // A dead stream or an ended session closes an open card popup too: the
+    // card goes back to the page, whatever level is in force.
+    if (cardPopupSection) requestCloseCardPopup();
+  }
   hideBoot();
   applyEnabled();
 }
@@ -173,9 +208,127 @@ function showPage(name) {
     $(`tab-${tab}`).setAttribute("aria-selected", tab === name ? "true" : "false");
     $(`page-${tab}`).hidden = tab !== name;
   }
+  // The settings model loads when the page opens, not with every shot.
+  if (name === "settings") fetchSettings();
+}
+
+// ── HTTPS handoff ──────────────────────────────────────────────────────────
+
+// A plain-HTTP session can continue over HTTPS: the page asks the computer
+// for a one-time code and opens the same host on the secure scheme with it,
+// still signed in on this same device. The offer only appears when the
+// computer says the secure half is actually answering (state.https_available:
+// the connection choice is not HTTP-only and a certificate is in place).
+// The code is high-entropy, single use, lives at most a minute, and is bound
+// to this device and this address; it travels in the fragment, never in a
+// query string, and never reaches the log.
+function httpsHandoffAvailable() {
+  return location.protocol === "http:" && !!state && state.https_available === true;
+}
+
+// The button that starts the handoff, with the one-time certificate note
+// next to it when asked for: a self-signed certificate makes the phone warn
+// once before it trusts the computer, and the note says so where the tap is.
+function handoffRow(label, withNote) {
+  const wrap = element("div", "https-handoff");
+  const button = element("button", "button", label);
+  button.type = "button";
+  button.addEventListener("click", () => openOverHttps(button));
+  wrap.appendChild(button);
+  if (withNote) {
+    wrap.appendChild(element("div", "setting-note",
+      "Your phone may ask once about the computer's self-signed certificate: choose to continue."));
+  }
+  return wrap;
+}
+
+async function openOverHttps(button) {
+  if (button.disabled) return;
+  button.disabled = true;
+  let body = {};
+  try {
+    const response = await fetchWithTimeout("/api/handoff", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    }, 8000);
+    body = await response.json().catch(() => ({}));
+    if (response.ok && body.code) {
+      // The code rides in the fragment: the same host and port, the secure
+      // scheme, and the view the user was on, so the secure page opens where
+      // the plain page stood.
+      location.href = `https://${location.host}/#handoff-${body.code}-${page}`;
+      return;
+    }
+    toast(body.error || "The secure sign-in could not start.");
+  } catch {
+    toast("The computer could not be reached for the secure sign-in.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// The secure page's half: spend the fragment's code for a Secure session on
+// the same device record, then land on the view the link carried. An expired
+// or spent code lands on the normal pairing screen with a plain message.
+async function exchangeHandoff(code, view) {
+  let response;
+  try {
+    response = await fetchWithTimeout("/api/handoff", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    }, 8000);
+  } catch {
+    showPair(unreachableMessage());
+    return;
+  }
+  if (response.ok) {
+    const result = await fetchState();
+    if (result === "ok") {
+      openEvents();
+      showPage(view);
+      return;
+    }
+  }
+  const body = await response.json().catch(() => ({}));
+  showPair(body.error || "That link has expired or was already used. Pair this device again.");
 }
 
 // ── Server connection (item 6) ─────────────────────────────────────────────
+
+// The script this page is running. A computer restart may serve a different
+// one: the reconnect below would otherwise keep the old behaviour forever (a
+// page left open across a restart reconnects but never re-runs its own file).
+// One fresh load per change, never a loop: the sessionStorage mark stops a
+// second reload for the very script this page already took on.
+const RUNNING_SCRIPT = fetch("/app.js", { credentials: "same-origin" })
+  .then((response) => (response.ok ? response.text() : null))
+  .catch(() => null);
+
+async function reloadOnceForNewScript() {
+  const running = await RUNNING_SCRIPT;
+  const fresh = await fetch("/app.js", { credentials: "same-origin" })
+    .then((response) => (response.ok ? response.text() : null))
+    .catch(() => null);
+  if (!running || !fresh || running === fresh) return;
+  const key = "mlm2pro-script-reload";
+  let seen = null;
+  try {
+    seen = sessionStorage.getItem(key);
+  } catch {
+    seen = null;
+  }
+  if (seen === fresh) return;
+  try {
+    sessionStorage.setItem(key, fresh);
+  } catch {
+    // A full store must not block the reload.
+  }
+  location.reload();
+}
 
 async function fetchState() {
   const response = await fetchWithTimeout(
@@ -184,7 +337,9 @@ async function fetchState() {
     8000,
   );
   if (response.status === 401) {
-    showPair("Pair this device first.");
+    // The plain before-pairing state: no message. A message belongs to a
+    // refusal that really happened (an action's 401 keeps its own).
+    showPair("");
     return "pair";
   }
   if (!response.ok) throw new Error("state");
@@ -192,6 +347,9 @@ async function fetchState() {
   showApp();
   setLive(true);
   render();
+  // Boot and every reconnect pass through here: this is where a page left
+  // open across a restart learns its script is stale.
+  reloadOnceForNewScript();
   return "ok";
 }
 
@@ -203,7 +361,11 @@ function closeEvents() {
 
 function scheduleReconnect() {
   if (reconnectTimer) return;
-  const delay = backoff === 0 ? 500 : Math.min(backoff * 2, 15000);
+  // While a phone-triggered update runs, the computer goes away and comes
+  // back: probe again every two seconds (K5) instead of backing off to the
+  // quiet-page ceiling.
+  const ceiling = updatePending() ? 2000 : 15000;
+  const delay = backoff === 0 ? 500 : Math.min(backoff * 2, ceiling);
   backoff = delay;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -229,6 +391,7 @@ function openEvents() {
     setLive(true);
     render();
     startWatchdog();
+    if (settingsModel || page === "settings") fetchSettings();
   });
   source.addEventListener("patch", (event) => {
     if (!state) return;
@@ -238,6 +401,11 @@ function openEvents() {
     backoff = 0;
     setLive(true);
     render();
+    // The settings model reloads when the computer's settings move — a shot
+    // arriving does not move them.
+    if (patch.settings_rev !== undefined && (settingsModel || page === "settings")) {
+      fetchSettings();
+    }
   });
   // The server's heartbeat is a visible event: a quiet page (no state
   // changes for minutes) stays live instead of reconnecting on the
@@ -327,7 +495,7 @@ async function pair() {
       setMessage($("pair-message"), `Too many wrong codes. Try again in ${Math.max(1, seconds)} s.`);
     } else {
       const body = await response.json().catch(() => ({}));
-      setMessage($("pair-message"), body.error || "That code is not correct any more.");
+      setMessage($("pair-message"), body.error || "This code is wrong or has expired.");
     }
   } catch {
     setMessage($("pair-message"), unreachableMessage());
@@ -351,8 +519,12 @@ function action(payload) {
         toast(body.error || "That change was refused.");
         // A refused change must not leave the control on the refused value.
         lastSettings = "";
+        renderSettings.force = true;
         renderSettings();
       }
+      // Any write can move the settings (the Home card's Auto Close is one);
+      // the model reloads while the Settings page is open.
+      if (page === "settings") fetchSettings();
     })
     .catch(() => {
       setLive(false, "Reconnecting…");
@@ -370,26 +542,26 @@ function fmt(value, digits) {
 }
 
 const METRIC_FIELDS = [
-  ["Ball Speed", "ball_speed", 1, "mph"],
-  ["Club Speed", "club_speed", 1, "mph"],
-  ["Smash", "smash", 2, ""],
-  ["Carry (LM)", "carry", 0, "yd"],
-  ["Total (LM)", "total", 0, "yd"],
-  ["Side Carry (LM)", "side_carry", 0, "yd"],
-  ["Apex (LM)", "apex", 0, "yd"],
-  ["Spin Rate", "spin_rate", 0, "rpm"],
-  ["Spin Axis", "spin_axis", 1, "°"],
-  ["Launch H", "launch_horizontal", 1, "°"],
-  ["Launch V", "launch_vertical", 1, "°"],
-  ["Back Spin", "back_spin", 0, "rpm"],
-  ["Side Spin", "side_spin", 0, "rpm"],
-  ["Descent", "descent_angle", 1, "°"],
-  ["Attack", "attack_angle", 1, "°"],
-  ["Club Path", "club_path", 1, "°"],
-  ["Face", "face_angle", 1, "°"],
-  ["Loft", "dynamic_loft", 1, "°"],
-  ["Impact H", "impact_horizontal", 2, "in"],
-  ["Impact V", "impact_vertical", 2, "in"],
+  ["Ball Speed", "ball_speed", 1, "mph", "BallSpeed"],
+  ["Club Speed", "club_speed", 1, "mph", "ClubSpeed"],
+  ["Smash", "smash", 2, "", "Smash"],
+  ["Carry (LM)", "carry", 0, "yd", "Carry"],
+  ["Total (LM)", "total", 0, "yd", "Total"],
+  ["Side Carry (LM)", "side_carry", 0, "yd", "SideCarry"],
+  ["Apex (LM)", "apex", 0, "yd", "Apex"],
+  ["Spin Rate", "spin_rate", 0, "rpm", "SpinRate"],
+  ["Spin Axis", "spin_axis", 1, "°", "SpinAxis"],
+  ["Launch H", "launch_horizontal", 1, "°", "LaunchH"],
+  ["Launch V", "launch_vertical", 1, "°", "LaunchV"],
+  ["Back Spin", "back_spin", 0, "rpm", "BackSpin"],
+  ["Side Spin", "side_spin", 0, "rpm", "SideSpin"],
+  ["Descent", "descent_angle", 1, "°", "Descent"],
+  ["Attack", "attack_angle", 1, "°", "Attack"],
+  ["Club Path", "club_path", 1, "°", "ClubPath"],
+  ["Face", "face_angle", 1, "°", "FaceAngle"],
+  ["Loft", "dynamic_loft", 1, "°", "DynamicLoft"],
+  ["Impact H", "impact_horizontal", 2, "in", "ImpactH"],
+  ["Impact V", "impact_vertical", 2, "in", "ImpactV"],
 ];
 
 // The launch monitor's own values arrive as null when the unit did not
@@ -417,39 +589,48 @@ function metricText(key, raw, digits) {
 }
 
 let metricTiles = null;
+let metricTilesSig = "";
 function renderMetrics() {
   const host = $("last-metrics");
   const last = state.last_shot;
-  if (!metricTiles) {
+  // Which values show, in which order and how big is this device's own
+  // choice, stored beside its look; the computer's lists stay the
+  // computer's. A value the unit did not measure gets no tile at all — the
+  // grid closes up, like the desktop's Last Shot.
+  const pick = deviceDisplay().lastShot;
+  const sig = JSON.stringify(pick);
+  if (!metricTiles || sig !== metricTilesSig) {
+    metricTilesSig = sig;
     clear(host);
-    metricTiles = METRIC_FIELDS.map(([label]) => {
-      const tile = element("div", "metric");
+    metricTiles = pick.map((entry) => {
+      const field =
+        METRIC_FIELDS.find((f) => f[4] === entry.id) || METRIC_FIELDS[0];
+      const tile = element("div", entry.big ? "metric big" : "metric");
       const value = element("div", "metric-value", "—");
-      tile.appendChild(element("div", "metric-label", label));
+      tile.appendChild(element("div", "metric-label", field[0]));
       tile.appendChild(value);
       host.appendChild(tile);
-      return value;
+      return { tile, value, field };
     });
     if (!last) host.appendChild(element("p", "weak", "No shots yet. Connect and swing!"));
   }
   const empty = host.querySelector(".weak");
   if (!last) {
     if (!empty) host.appendChild(element("p", "weak", "No shots yet. Connect and swing!"));
-    for (const tile of metricTiles) tile.parentElement.hidden = true;
+    for (const t of metricTiles) t.tile.hidden = true;
     return;
   }
   if (empty) empty.remove();
-  // A value the unit did not measure gets no tile at all — the grid closes
-  // up, like the desktop's Last Shot. The full per-shot list may still
-  // show the unmeasured rows.
-  METRIC_FIELDS.forEach(([label, key, digits, unit], i) => {
+  pick.forEach((entry, i) => {
+    const [, key, digits, unit] = metricTiles[i].field;
     const raw = last.metrics[key];
-    const cell = metricTiles[i].parentElement;
+    const cell = metricTiles[i].tile;
+    const value = metricTiles[i].value;
     if (metricUnmeasured(key, raw)) {
       cell.hidden = true;
       // The tile is gone from the grid, but its node stays: never leave the
       // previous shot's number inside it.
-      metricTiles[i].textContent = "—";
+      value.textContent = "—";
       return;
     }
     cell.hidden = false;
@@ -459,13 +640,12 @@ function renderMetrics() {
     } else {
       text = metricText(key, raw, digits);
     }
-    const tile = metricTiles[i];
-    tile.textContent = "";
-    tile.appendChild(document.createTextNode(text));
+    value.textContent = "";
+    value.appendChild(document.createTextNode(text));
     if (unit) {
       const span = element("span", "metric-unit", unit);
       if (unit === "°") span.classList.add("deg");
-      tile.appendChild(span);
+      value.appendChild(span);
     }
   });
 }
@@ -562,15 +742,21 @@ function renderShots() {
   fitRecentList();
 }
 // Everything the unit measured for this shot, in the row's tap view: the
-// same fields and the same rules as the Last Shot tiles, so the page never
-// shows a different set in one place than in another.
+// fields in this device's own order (stored beside its look), the same
+// rules as the Last Shot tiles, so the page never shows a different set in
+// one place than in another.
 function fillShotDetails(row, shot) {
   if (row.details === null) return;
-  const sig = JSON.stringify(shot.metrics);
+  const table = deviceDisplay().table;
+  const sig = JSON.stringify([shot.metrics, table]);
   if (sig === row.detailSig) return;
   row.detailSig = sig;
   clear(row.details);
-  for (const [label, key, digits, unit] of METRIC_FIELDS) {
+  let shown = 0;
+  for (const id of table) {
+    const field = METRIC_FIELDS.find((f) => f[4] === id);
+    if (!field) continue;
+    const [label, key, digits, unit] = field;
     const raw = shot.metrics[key];
     if (metricUnmeasured(key, raw)) continue;
     const item = element("div", "detail-item");
@@ -580,6 +766,13 @@ function fillShotDetails(row, shot) {
       element("span", "detail-value", unit ? `${text} ${unit}` : text),
     );
     row.details.appendChild(item);
+    shown += 1;
+  }
+  // A shot the unit measured nothing for says so, instead of opening empty.
+  if (shown === 0) {
+    row.details.appendChild(
+      element("p", "weak", "No measured values for this shot."),
+    );
   }
 }
 
@@ -605,26 +798,27 @@ function renderShotList(list, shotRowCache) {
       main.appendChild(title);
       main.appendChild(sub);
       const videos = element("div", "shot-videos");
+      // The tap view exists from the first render and is filled with it:
+      // a past shot must never open empty because the fill only ran while
+      // the node did not exist yet.
+      const details = element("div", "shot-details");
+      details.hidden = true;
       row = {
         element: element("div", "shot-row"),
         title,
         sub,
         videos,
         videoSig: null,
-        details: null,
+        details,
         detailSig: null,
       };
       row.element.appendChild(main);
       row.element.appendChild(videos);
+      row.element.appendChild(details);
       // Tap the row for everything the unit measured; the video buttons
       // keep their own taps.
       row.element.addEventListener("click", (event) => {
         if (event.target.closest(".video-btn")) return;
-        if (row.details === null) {
-          row.details = element("div", "shot-details");
-          row.details.hidden = true;
-          row.element.appendChild(row.details);
-        }
         row.details.hidden = !row.details.hidden;
         row.element.classList.toggle("open", !row.details.hidden);
       });
@@ -642,7 +836,11 @@ function renderShotList(list, shotRowCache) {
     if (videoSig !== row.videoSig) {
       row.videoSig = videoSig;
       clear(row.videos);
-      for (const video of shot.videos) row.videos.appendChild(videoButton(shot.id, video));
+      // No video at all: no buttons; one clip: that button only.
+      for (const video of shot.videos.filter(playable)) {
+        row.videos.appendChild(videoButton(shot.id, video));
+      }
+      row.videos.hidden = row.videos.childElementCount === 0;
       equalVideoWidths(row.videos);
     }
   }
@@ -662,12 +860,13 @@ let choiceCache = new Map();
 function renderSimulator() {
   const sim = state.simulator;
   const banner = $("sim-banner");
-  // The desktop colours this banner from the status text alone.
+  // The words and the colour both come from the server's one table, the
+  // same the desktop banner shows.
   const text = sim.status || "NOT CONNECTED";
   banner.textContent = text;
   // One line with an ellipsis: the title carries the whole text on hover.
   banner.title = text;
-  banner.className = `status-banner ${statusClass(text)}`;
+  banner.className = `status-banner ${toneClass(sim.tone)}`;
   const tournament = $("sim-tournament");
   tournament.textContent = sim.tournament === "off" ? "" : sim.tournament === "on" ? "Tournament" : "Tournament round";
   tournament.className = `pill ${sim.tournament}`;
@@ -694,15 +893,17 @@ function renderSimulator() {
 
 function renderMonitor() {
   const mon = state.monitor;
-  $("monitor-title").textContent = mon.model || "Launch monitor";
+  // The name lives in a span inside the heading: the heading also carries
+  // the Compact level's arrow, and a plain textContent write would eat it.
+  $("monitor-title").querySelector(".card-name-text").textContent = mon.model || "Launch monitor";
   const banner = $("monitor-banner");
-  // The colour follows the text the banner shows, so the fallback word gets
-  // the desktop's colour for it too.
+  // The words and the colour both come from the server's one table, the
+  // same the desktop banner shows.
   const text = mon.status || "NOT CONNECTED";
   banner.textContent = text;
   // One line with an ellipsis: the title carries the whole text on hover.
   banner.title = text;
-  banner.className = `status-banner ${statusClass(text)}`;
+  banner.className = `status-banner ${toneClass(mon.tone)}`;
   $("monitor-battery-pill").textContent = `Batt ${mon.battery || "—"}`;
   // The bolt beside the battery while the unit charges, like the desktop
   // badge; its title says the charging state's own words.
@@ -717,6 +918,9 @@ function renderMonitor() {
 function renderLastShot() {
   const last = state.last_shot;
   $("last-club").textContent = last ? `${last.club || "?"} · #${last.number}` : "";
+  // An empty Home card is a one-line promise, not a tall empty box.
+  $("last-metrics").hidden = !last;
+  $("last-empty").hidden = !!last;
   renderMetrics();
   const lastVideos = $("last-videos");
   // The id is part of the signature: a new shot with the same video states
@@ -725,122 +929,1461 @@ function renderLastShot() {
   if (signature === renderLastShot.lastSignature) return;
   renderLastShot.lastSignature = signature;
   clear(lastVideos);
-  if (last) for (const video of last.videos) lastVideos.appendChild(videoButton(last.id, video));
+  // A shot without any video shows no video buttons at all; one clip, that
+  // button only. Downloading clips still show, on their way in.
+  if (last) {
+    for (const video of last.videos.filter(playable)) {
+      lastVideos.appendChild(videoButton(last.id, video));
+    }
+  }
+  lastVideos.hidden = lastVideos.childElementCount === 0;
   equalVideoWidths(lastVideos);
 }
 
-function settingRow(field) {
+// Ready, or on the way in: the two states a video button stands for.
+function playable(video) {
+  return video.status === "ready" || video.status === "downloading";
+}
+
+function settingRow(field, handoffNote) {
   const row = element("div", "setting-row");
   const label = element("label", "", field.label);
   let control;
+  // A locked row ("Set on the computer") or an HTTPS-only row over plain
+  // HTTP: shown with the reason, no value. The label stays: it names what
+  // the row is about.
+  if (field.value === null) {
+    control = element("div", "setting-locked", field.note || "Open this page over HTTPS to change this");
+    row.appendChild(label);
+    row.appendChild(control);
+    // A secure row met over plain HTTP: offer to continue over HTTPS, signed
+    // in on this same device, when the computer can answer on the secure
+    // side. The certificate note rides under the first such link only.
+    if (field.secure && httpsHandoffAvailable()) {
+      row.appendChild(handoffRow("Continue over HTTPS", handoffNote === true));
+    }
+    return row;
+  }
+  if (field.kind === "valuelist") {
+    row.classList.add("wide");
+    row.appendChild(label);
+    row.appendChild(valueListControl(field));
+    if (field.note) row.appendChild(element("div", "setting-note", field.note));
+    addReset(row, field);
+    return row;
+  }
+  if (field.kind === "text") {
+    control = element("input");
+    control.type = "text";
+    control.value = "";
+    if (field.write_only) control.placeholder = field.value ?? "";
+    control.addEventListener("change", () => {
+      const value = control.value;
+      if (value) {
+        confirmWrite(field, () => action({ action: "setSetting", id: field.id, value: { text: value } }));
+      }
+    });
+    control.id = `setting-${field.id}`;
+    label.htmlFor = control.id;
+    row.appendChild(label);
+    row.appendChild(control);
+    if (field.note) row.appendChild(element("div", "setting-note", field.note));
+    addReset(row, field);
+    return row;
+  }
   if (field.kind === "choice") {
     control = element("select");
     for (const option of field.options) {
       const node = element("option", "", option.label);
       node.value = option.value;
-      node.selected = option.value === field.value.text;
+      node.selected = option.value === field.value;
       control.appendChild(node);
     }
     control.addEventListener("change", () => {
-      action({ action: "setMonitorField", key: field.key, value: { text: control.value } });
+      const value = control.value;
+      confirmWrite(field, () => action({ action: "setSetting", id: field.id, value: { text: value } }));
     });
   } else if (field.kind === "bool") {
+    row.classList.add("check");
     const wrap = element("div", "check-row");
     control = element("input");
     control.type = "checkbox";
-    control.checked = field.value.bool;
+    control.id = `setting-${field.id}`;
+    control.checked = field.value === true;
     const text = element("span", "", field.label);
     label.remove();
     wrap.appendChild(control);
     wrap.appendChild(text);
     control.addEventListener("change", () => {
-      action({ action: "setMonitorField", key: field.key, value: { bool: control.checked } });
+      const checked = control.checked;
+      confirmWrite(field, () => action({ action: "setSetting", id: field.id, value: { bool: checked } }));
     });
     row.appendChild(wrap);
     if (field.note) row.appendChild(element("div", "setting-note", field.note));
+    addReset(row, field);
     return row;
   } else {
     control = element("input");
     control.type = "number";
     control.step = "any";
-    control.value = String(field.value.number);
+    control.value = String(field.value ?? 0);
     control.addEventListener("change", () => {
       const value = Number(control.value);
       if (Number.isFinite(value)) {
-        action({ action: "setMonitorField", key: field.key, value: { number: value } });
+        confirmWrite(field, () => action({ action: "setSetting", id: field.id, value: { number: value } }));
       }
     });
   }
-  control.id = `setting-${field.key}`;
+  control.id = `setting-${field.id}`;
   label.htmlFor = control.id;
   row.appendChild(label);
   row.appendChild(control);
   if (field.note) row.appendChild(element("div", "setting-note", field.note));
+  addReset(row, field);
   return row;
 }
 
+// The restore button every desktop row has: shown while the value differs
+// from the default document's, sending the default back like any write.
+function addReset(row, field) {
+  if (field.default === null || field.default === undefined) return;
+  if (JSON.stringify(field.default) === JSON.stringify(field.value)) return;
+  const button = element("button", "button reset-button", "Reset");
+  button.type = "button";
+  button.title = "Put back the default value";
+  button.addEventListener("click", () => {
+    confirmWrite(field, () =>
+      action({
+        action: "setSetting",
+        id: field.id,
+        value: actionValueFor(field.default),
+      }),
+    );
+  });
+  row.appendChild(button);
+}
+
+// One value list (the Last Shot window's, the two Home cards'): the same
+// component for all of them — a tick per value, up and down for the order,
+// and Big/Normal where the list carries it.
+function valueListControl(field) {
+  const list = element("div", "value-list");
+  const current = Array.isArray(field.value) ? field.value.slice() : [];
+  const byId = new Map(current.map((entry) => [entry.id, entry]));
+  const send = (entries) => {
+    confirmWrite(field, () =>
+      action({
+        action: "setSetting",
+        id: field.id,
+        value: { list: entries.map((entry) => ({ id: entry.id, big: entry.big })) },
+      }),
+    );
+  };
+  const rest = field.options.filter((option) => !byId.has(option.value));
+  const rows = [
+    ...current.map((entry) => ({
+      option: field.options.find((o) => o.value === entry.id) || { value: entry.id, label: entry.id },
+      entry,
+    })),
+    ...rest.map((option) => ({ option, entry: null })),
+  ];
+  rows.forEach((item, index) => {
+    const itemRow = element("div", "value-item");
+    const tick = element("input");
+    tick.type = "checkbox";
+    tick.checked = item.entry !== null;
+    tick.id = `setting-${field.id}-${item.option.value}`;
+    const name = element("label", "", item.option.label);
+    name.htmlFor = tick.id;
+    itemRow.appendChild(tick);
+    itemRow.appendChild(name);
+    if (item.entry !== null) {
+      const up = element("button", "button value-move", "↑");
+      up.type = "button";
+      up.title = "Move up";
+      up.addEventListener("click", () => {
+        if (index === 0) return;
+        const next = current.slice();
+        [next[index - 1], next[index]] = [next[index], next[index - 1]];
+        send(next);
+      });
+      const down = element("button", "button value-move", "↓");
+      down.type = "button";
+      down.title = "Move down";
+      down.addEventListener("click", () => {
+        if (index >= current.length - 1) return;
+        const next = current.slice();
+        [next[index + 1], next[index]] = [next[index], next[index + 1]];
+        send(next);
+      });
+      itemRow.appendChild(up);
+      itemRow.appendChild(down);
+      if (field.big) {
+        const big = element(
+          "button",
+          "button value-big" + (item.entry.big ? " selected" : ""),
+          item.entry.big ? "Big" : "Normal",
+        );
+        big.type = "button";
+        big.addEventListener("click", () => {
+          const next = current.slice();
+          next[index] = { id: next[index].id, big: !next[index].big };
+          send(next);
+        });
+        itemRow.appendChild(big);
+      }
+    }
+    tick.addEventListener("change", () => {
+      let next;
+      if (tick.checked) {
+        next = current.concat([{ id: item.option.value, big: false }]);
+      } else {
+        next = current.filter((entry) => entry.id !== item.option.value);
+      }
+      send(next);
+    });
+    list.appendChild(itemRow);
+  });
+  return list;
+}
+
+// The settings model is its own load: the page fetches it when Settings is
+// opened, after a write, and when the computer's settings revision moves —
+// not with every shot.
+let settingsModel = null;
 let lastSettings = "";
+let settingsLoading = false;
+
+async function fetchSettings() {
+  if (!live || settingsLoading) return;
+  settingsLoading = true;
+  try {
+    const response = await fetchWithTimeout(
+      "/api/settings",
+      { credentials: "same-origin" },
+      8000,
+    );
+    if (response.status === 401) {
+      showPair("");
+      return;
+    }
+    if (!response.ok) throw new Error("settings");
+    settingsModel = await response.json();
+    lastSettings = "";
+    if (page === "settings") renderSettings();
+  } catch {
+    // The connection watchdog owns the retry; the page keeps what it has.
+  } finally {
+    settingsLoading = false;
+  }
+}
+
+// The value one row sends back for its default (the Reset button).
+function actionValueFor(value) {
+  if (typeof value === "boolean") return { bool: value };
+  if (typeof value === "number") return { number: value };
+  if (Array.isArray(value)) {
+    return { list: value.map((entry) => ({ id: entry.id, big: entry.big })) };
+  }
+  return { text: value };
+}
+
+// Which sections this device keeps collapsed: the page's own memory, like
+// the automatic-video preference. Collapsed by default.
+const COLLAPSED_KEY = "mlm2pro-settings-collapsed";
+function collapsedSections() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || "null");
+    return Array.isArray(raw) ? new Set(raw) : null; // null: not decided yet
+  } catch {
+    return null;
+  }
+}
+function sectionCollapsed(section, remembered) {
+  // First visit on this device: everything starts collapsed, and the choice
+  // is written so the page remembers it.
+  if (remembered === null) return true;
+  return remembered.has(section.id);
+}
+function rememberSection(section, collapsed) {
+  const remembered = collapsedSections() || new Set();
+  if (collapsed) remembered.add(section.id);
+  else remembered.delete(section.id);
+  localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...remembered]));
+}
+
+let settingsSearch = "";
 function renderSettings() {
-  const serialized = JSON.stringify(state.settings);
-  if (serialized === lastSettings) return;
+  if (!settingsModel) return;
+  const serialized = JSON.stringify(settingsModel);
+  if (serialized === lastSettings && !renderSettings.force) return;
   lastSettings = serialized;
+  renderSettings.force = false;
   const form = $("settings-form");
   clear(form);
-  const simulator = element("div", "setting-row");
-  const simLabel = element("label", "", state.settings.simulator.label);
-  const simSelect = element("select");
-  simSelect.id = "setting-simulator";
-  for (const option of state.settings.simulator.options) {
+  const remembered = collapsedSections();
+  const query = settingsSearch.trim().toLowerCase();
+  // The certificate note sits under the first handoff link of the page, not
+  // under every secure row's.
+  let handoffNote = httpsHandoffAvailable();
+  // The sections and their rows come from the computer's typed settings
+  // table; the page shows what the table lists and nothing else.
+  for (const section of settingsModel.sections) {
+    const matches = query
+      ? section.fields.filter((field) =>
+          [field.label, field.id, field.note, ...field.options.map((o) => o.label)]
+            .join(" ")
+            .toLowerCase()
+            .includes(query),
+        )
+      : section.fields;
+    if (query && matches.length === 0) continue;
+    const collapsed = query ? false : sectionCollapsed(section, remembered);
+    const block = element("section", "setting-section");
+    const head = element("button", "section-head");
+    head.type = "button";
+    head.setAttribute("aria-expanded", String(!collapsed));
+    head.appendChild(element("span", "section-arrow", collapsed ? "▸" : "▾"));
+    head.appendChild(element("span", "section-title", section.title || "Settings"));
+    if (query) head.appendChild(element("span", "section-count", `${matches.length}`));
+    head.addEventListener("click", () => {
+      const now = !sectionCollapsed(section, remembered);
+      rememberSection(section, now);
+      renderSettings.force = true;
+      renderSettings();
+    });
+    block.appendChild(head);
+    const body = element("div", "section-body");
+    body.hidden = collapsed;
+    for (const field of matches) {
+      const withNote = handoffNote && field.value === null && field.secure;
+      body.appendChild(settingRow(field, withNote));
+      if (withNote) handoffNote = false;
+    }
+    block.appendChild(body);
+    form.appendChild(block);
+  }
+  for (const input of form.querySelectorAll("input, select, button")) {
+    if (input.classList.contains("section-head")) continue;
+    input.disabled = !live;
+  }
+  // The automatic-videos preference is this device's own, not a row of the
+  // computer's table: a search over the table must not show it unmatched.
+  if (!query) renderAutoVideoSettings(form);
+}
+renderSettings.force = false;
+
+$("settings-search").addEventListener("input", () => {
+  settingsSearch = $("settings-search").value;
+  renderSettings.force = true;
+  renderSettings();
+});
+
+// A row marked "confirm" asks before the write goes out; the desktop's own
+// confirmed switches work the same way.
+let pendingConfirm = null;
+function confirmWrite(field, run) {
+  if (!field.confirm) {
+    run();
+    return;
+  }
+  pendingConfirm = run;
+  $("confirm-text").textContent = `${field.label} — change this setting?`;
+  $("confirm-dialog").hidden = false;
+  $("confirm-ok").focus();
+}
+function closeConfirm() {
+  pendingConfirm = null;
+  $("confirm-dialog").hidden = true;
+  // A cancelled write must not leave the control flipped: redraw the rows
+  // from the state that is really on the computer.
+  lastSettings = "";
+  if (state) renderSettings();
+}
+$("confirm-cancel").addEventListener("click", closeConfirm);
+$("confirm-ok").addEventListener("click", () => {
+  const run = pendingConfirm;
+  closeConfirm();
+  if (run) run();
+});
+
+// The automatic videos are this device's preference, not the computer's:
+// they live in localStorage, so the computer's settings never change and a
+// fresh page starts with them off.
+const AUTO_VIDEO_KEY = "mlm2pro-automatic-videos";
+
+function autoVideoSettings() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(AUTO_VIDEO_KEY) || "{}");
+    return {
+      on: raw.on === true,
+      angle: raw.angle === "2" || raw.angle === "0" ? raw.angle : "1",
+      close: raw.close === true,
+    };
+  } catch {
+    return { on: false, angle: "1", close: false };
+  }
+}
+
+function saveAutoVideoSettings(next) {
+  localStorage.setItem(AUTO_VIDEO_KEY, JSON.stringify(next));
+}
+
+function renderAutoVideoSettings(form) {
+  const saved = autoVideoSettings();
+  const card = element("div", "setting-row check");
+  const wrap = element("div", "check-row");
+  const on = element("input");
+  on.type = "checkbox";
+  on.checked = saved.on;
+  on.id = "setting-auto-videos";
+  const label = element("label", "", "Show shot videos automatically");
+  label.htmlFor = on.id;
+  on.addEventListener("change", () => {
+    const next = autoVideoSettings();
+    next.on = on.checked;
+    saveAutoVideoSettings(next);
+  });
+  wrap.appendChild(on);
+  wrap.appendChild(label);
+  card.appendChild(wrap);
+  form.appendChild(card);
+
+  if (!saved.on) return;
+  const angles = element("div", "setting-row");
+  const row = element("div", "button-row");
+  for (const [value, name] of [
+    ["1", "Shot Vision"],
+    ["2", "Impact Vision"],
+    ["0", "Both"],
+  ]) {
+    const button = element(
+      "button",
+      "button" + (saved.angle === value ? " selected" : ""),
+      name,
+    );
+    button.type = "button";
+    button.addEventListener("click", () => {
+      const next = autoVideoSettings();
+      next.angle = value;
+      saveAutoVideoSettings(next);
+      lastSettings = "";
+      renderSettings();
+    });
+    row.appendChild(button);
+  }
+  angles.appendChild(row);
+  form.appendChild(angles);
+
+  const closeRow = element("div", "setting-row check");
+  const closeWrap = element("div", "check-row");
+  const close = element("input");
+  close.type = "checkbox";
+  close.checked = saved.close;
+  close.id = "setting-auto-videos-close";
+  const closeLabel = element("label", "", "Close after playing");
+  closeLabel.htmlFor = close.id;
+  close.addEventListener("change", () => {
+    const next = autoVideoSettings();
+    next.close = close.checked;
+    saveAutoVideoSettings(next);
+  });
+  closeWrap.appendChild(close);
+  closeWrap.appendChild(closeLabel);
+  closeRow.appendChild(closeWrap);
+  form.appendChild(closeRow);
+}
+
+// ── This device's own look: its theme and its contrast ─────────────────────
+//
+// The Settings page's "This device" block. Like the automatic-video
+// preference and the collapsed sections it lives in localStorage, so the
+// computer's settings never change and no write ever goes out. The colours
+// come from the read model's `appearance` table — computed in Rust with the
+// desktop's own palette code — and are applied as CSS variables, so the
+// strict CSP stays as strict as it was and every name goes in through
+// textContent only.
+
+const DEVICE_LOOK_KEY = "mlm2pro-device-look";
+const DEVICE_PAINT_KEY = "mlm2pro-device-paint";
+// This device's own display choices: which Last Shot values show, in which
+// order and how big, and which fields the shot rows show. Stored in this
+// browser alone, beside the device's look; the computer's lists stay the
+// computer's and keep editing there.
+const DEVICE_DISPLAY_KEY = "mlm2pro-device-display";
+
+// The choices' defaults: every value in the app's own order, at normal
+// size — what the page showed before the choices existed.
+function deviceDisplayDefault() {
+  return {
+    lastShot: METRIC_FIELDS.map((f) => ({ id: f[4], big: false })),
+    table: METRIC_FIELDS.map((f) => f[4]),
+  };
+}
+
+// A stored choice is read tolerantly, like the desktop's: unknown ids drop,
+// missing ones append in the app's order, a damaged store falls back to the
+// defaults — the page never breaks on its own memory.
+function deviceDisplay() {
+  const def = deviceDisplayDefault();
+  try {
+    const raw = JSON.parse(localStorage.getItem(DEVICE_DISPLAY_KEY) || "null");
+    if (!raw || typeof raw !== "object") return def;
+    const known = new Set(METRIC_FIELDS.map((f) => f[4]));
+    const seen = new Set();
+    const lastShot = [];
+    for (const entry of Array.isArray(raw.lastShot) ? raw.lastShot : []) {
+      const id = entry && typeof entry.id === "string" ? entry.id : null;
+      if (!id || !known.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      lastShot.push({ id, big: entry.big === true });
+    }
+    for (const entry of def.lastShot) {
+      if (!seen.has(entry.id)) lastShot.push(entry);
+    }
+    const tableSeen = new Set();
+    const table = [];
+    for (const id of Array.isArray(raw.table) ? raw.table : []) {
+      if (typeof id !== "string" || !known.has(id) || tableSeen.has(id)) continue;
+      tableSeen.add(id);
+      table.push(id);
+    }
+    for (const id of def.table) if (!tableSeen.has(id)) table.push(id);
+    return { lastShot, table };
+  } catch {
+    return def;
+  }
+}
+
+function saveDeviceDisplay(next) {
+  try {
+    localStorage.setItem(DEVICE_DISPLAY_KEY, JSON.stringify(next));
+  } catch {
+    // A full or disabled store changes nothing on the page.
+  }
+  renderMetrics();
+  renderShots();
+  renderDeviceDisplay();
+}
+
+function deviceLook() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DEVICE_LOOK_KEY) || "null");
+    return {
+      theme: raw && typeof raw.theme === "string" ? raw.theme : "pc",
+      dark: raw && raw.dark === "light" ? "light" : "dark",
+      level: raw && typeof raw.level === "string" ? raw.level : "auto",
+    };
+  } catch {
+    return { theme: "pc", dark: "dark", level: "auto" };
+  }
+}
+
+function saveDeviceLook(next) {
+  try {
+    localStorage.setItem(DEVICE_LOOK_KEY, JSON.stringify(next));
+  } catch {
+    // A full or blocked storage: the look applies until the page closes.
+  }
+}
+
+function prefersMoreContrast() {
+  return !!(window.matchMedia && window.matchMedia("(prefers-contrast: more)").matches);
+}
+
+// The device's choice resolved against the read model. The same contract
+// the Rust tests in src/web/tests.rs pin down (mirrored_resolve):
+// - "Same as PC", or a stored choice that no longer exists, paints the
+//   computer's own theme;
+// - a contrast level the read model no longer carries falls back to Auto;
+// - Auto is Enhanced when this device reports (prefers-contrast: more),
+//   and otherwise the computer's own level. A picked level ignores both.
+function resolveLook(look, appearance) {
+  if (!appearance || !appearance.pc || !Array.isArray(appearance.builtin)) return null;
+  let builtin = appearance.builtin.find((t) => t.id === look.theme) || null;
+  let custom = appearance.custom.find((t) => t.id === look.theme) || null;
+  const picked = look.theme !== "pc" && !!(builtin || custom);
+  if (!picked) {
+    builtin = appearance.builtin.find((t) => t.id === appearance.pc.theme) || null;
+    custom = appearance.custom.find((t) => t.id === appearance.pc.theme) || null;
+  }
+  let level = look.level;
+  if (level !== "auto" && !appearance.levels.some((l) => l.id === level)) level = "auto";
+  if (level === "auto") level = prefersMoreContrast() ? "Enhanced" : appearance.pc.level;
+  const index = appearance.levels.findIndex((l) => l.id === level);
+  if (index < 0) return null;
+  // Dark or light: the device's own choice for a built-in theme it picked
+  // itself; the computer's for "Same as PC" and for the fallback; a custom
+  // slot's own for a custom slot (its background decides, like on the PC).
+  const dark = custom
+    ? custom.dark !== false
+    : picked
+      ? look.dark !== "light"
+      : appearance.pc.dark !== false;
+  const palette = custom
+    ? custom.levels[index]
+    : dark
+      ? builtin.dark[index]
+      : builtin.light[index];
+  if (!palette) return null;
+  return { palette, dark, level };
+}
+
+// The last paint this device saw, kept in the browser: on a reload the
+// script applies it before the first fetch, so the page does not flash the
+// default theme while the read model is on its way. The read model wins
+// whenever it differs. The write happens only when the paint really moved,
+// not with every patch.
+let lastSavedPaint = "";
+function saveDevicePaint(palette, dark, level) {
+  try {
+    const next = JSON.stringify({ palette, dark, level });
+    if (next === lastSavedPaint) return;
+    lastSavedPaint = next;
+    localStorage.setItem(DEVICE_PAINT_KEY, next);
+  } catch {
+    // Optional protection; a blocked storage just means the flash stays.
+  }
+}
+
+function applyStoredPaint() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DEVICE_PAINT_KEY) || "null");
+    if (!raw || !raw.palette) return;
+    applyPalette(raw.palette, true, raw.dark !== false);
+    if (typeof raw.level === "string") {
+      document.documentElement.dataset.level = raw.level.toLowerCase();
+    }
+  } catch {
+    // Nothing stored yet, or damaged: the default paint stays until the
+    // read model arrives.
+  }
+}
+
+// The look the page paints with: the device's own choice when it resolves,
+// the computer's palette otherwise. One function for the first paint, every
+// patch and every device change — a PC edit reaches the device live, and a
+// device change never waits for a round trip.
+function applyLook() {
+  if (!state) return;
+  const resolved = resolveLook(deviceLook(), state.appearance);
+  if (resolved) {
+    applyPalette(resolved.palette, true, resolved.dark);
+    document.documentElement.dataset.level = resolved.level.toLowerCase();
+    saveDevicePaint(resolved.palette, resolved.dark, resolved.level);
+  } else if (state.theme) {
+    // The read model carries no appearance (it always does in this build):
+    // the computer's own palette is the page's look.
+    setTheme(state.theme);
+    if (state.theme.high_contrast) document.documentElement.dataset.level = "high";
+  }
+}
+
+// The "This device" block of the Settings page: its own theme and contrast
+// rows, clearly apart from the computer's theme rows in the sections above.
+// The options come from the read model; the pick and the resolved look live
+// in this browser alone.
+function rebuildSelect(select, options) {
+  clear(select);
+  for (const option of options) {
     const node = element("option", "", option.label);
     node.value = option.value;
-    node.selected = option.value === state.settings.simulator.value.text;
-    simSelect.appendChild(node);
+    select.appendChild(node);
   }
-  simLabel.htmlFor = simSelect.id;
-  simSelect.addEventListener("change", () => action({ action: "setSimulator", value: simSelect.value }));
-  simulator.appendChild(simLabel);
-  simulator.appendChild(simSelect);
-  form.appendChild(simulator);
-  for (const [field, key, act] of [
-    [state.settings.auto_connect, "autoConnect", "setAutoConnect"],
-    [state.settings.tournament_mode, "tournamentMode", "setTournamentMode"],
-  ]) {
-    const row = element("div", "setting-row");
-    const wrap = element("div", "check-row");
-    const input = element("input");
-    input.type = "checkbox";
-    input.checked = field.value.bool;
-    input.id = `setting-${key}`;
-    const label = element("label", "", field.label);
-    label.htmlFor = input.id;
-    wrap.appendChild(input);
-    wrap.appendChild(label);
-    input.addEventListener("change", () => action({ action: act, value: input.checked }));
-    row.appendChild(wrap);
-    form.appendChild(row);
-  }
-  const heading = element("h3", "", state.settings.monitor.model);
-  heading.style.margin = "14px 0 4px";
-  form.appendChild(heading);
-  for (const field of state.settings.monitor.fields) form.appendChild(settingRow(field));
-  for (const input of form.querySelectorAll("input, select")) input.disabled = !live;
 }
+
+function renderDeviceLook() {
+  const themeSelect = $("device-theme");
+  const contrastSelect = $("device-contrast");
+  if (!themeSelect || !contrastSelect) return;
+  const appearance = state ? state.appearance : null;
+  if (!appearance || !appearance.pc || !appearance.levels) return;
+  // Rebuild the option lists only when the read model's shape moved (a
+  // custom slot renamed, say), so an open dropdown is never pulled away
+  // mid-selection; the pick itself survives the rebuild.
+  const signature = JSON.stringify([
+    appearance.pc.theme,
+    appearance.pc.level,
+    appearance.levels,
+    appearance.builtin.map((t) => t.id),
+    appearance.custom.map((t) => [t.id, t.label]),
+  ]);
+  if (signature !== renderDeviceLook.signature) {
+    renderDeviceLook.signature = signature;
+    rebuildSelect(themeSelect, [
+      { value: "pc", label: "Same as PC" },
+      ...appearance.builtin.map((t) => ({ value: t.id, label: t.label })),
+      ...appearance.custom.map((t) => ({ value: t.id, label: t.label })),
+    ]);
+    rebuildSelect(contrastSelect, [
+      { value: "auto", label: "Auto" },
+      ...appearance.levels.map((l) => ({ value: l.id, label: l.label })),
+    ]);
+  }
+  const look = deviceLook();
+  const themeIds = [...themeSelect.options].map((o) => o.value);
+  const levelIds = [...contrastSelect.options].map((o) => o.value);
+  let changed = false;
+  if (!themeIds.includes(look.theme)) {
+    // A stored choice the read model does not carry: fall back to
+    // "Same as PC", and put the fallback back so the row tells the truth.
+    look.theme = "pc";
+    changed = true;
+  }
+  if (!levelIds.includes(look.level)) {
+    look.level = "auto";
+    changed = true;
+  }
+  if (changed) saveDeviceLook(look);
+  themeSelect.value = look.theme;
+  contrastSelect.value = look.level;
+  // The dark-or-light row belongs to a built-in theme the device picked
+  // itself: "Same as PC" follows the computer, a custom slot follows its
+  // background's luminance.
+  const isBuiltin = appearance.builtin.some((t) => t.id === look.theme);
+  $("device-dark-row").hidden = !isBuiltin;
+  $("device-dark").value = look.dark;
+}
+renderDeviceLook.signature = "";
+
+$("device-theme").addEventListener("change", () => {
+  const next = deviceLook();
+  next.theme = $("device-theme").value;
+  saveDeviceLook(next);
+  renderDeviceLook();
+  applyLook();
+});
+$("device-dark").addEventListener("change", () => {
+  const next = deviceLook();
+  next.dark = $("device-dark").value === "light" ? "light" : "dark";
+  saveDeviceLook(next);
+  applyLook();
+});
+$("device-contrast").addEventListener("change", () => {
+  const next = deviceLook();
+  next.level = $("device-contrast").value;
+  saveDeviceLook(next);
+  renderDeviceLook();
+  applyLook();
+});
+
+// ── This device's display: its own value lists ─────────────────────────────
+// The "This device" block's display rows: which Last Shot values show, in
+// which order and how big, and which fields the shot rows show. Stored in
+// this browser alone, beside the look; Reset puts the defaults back. The
+// computer's own lists stay in the sections above and keep editing there.
+function buildDeviceList(hostId, which, withBig) {
+  const host = $(hostId);
+  if (!host) return;
+  const pick = deviceDisplay();
+  const current =
+    which === "lastShot"
+      ? pick.lastShot
+      : pick.table.map((id) => ({ id, big: false }));
+  const byId = new Map(current.map((entry) => [entry.id, entry]));
+  const fieldOf = (id) => METRIC_FIELDS.find((f) => f[4] === id);
+  const send = (entries) => {
+    const next = deviceDisplay();
+    if (which === "lastShot") {
+      next.lastShot = entries.map((entry) => ({
+        id: entry.id,
+        big: entry.big === true,
+      }));
+    } else {
+      next.table = entries.map((entry) => entry.id);
+    }
+    saveDeviceDisplay(next);
+  };
+  const rest = METRIC_FIELDS.filter((field) => !byId.has(field[4]));
+  const rows = [
+    ...current.map((entry) => ({ field: fieldOf(entry.id), entry })),
+    ...rest.map((field) => ({ field, entry: null })),
+  ];
+  rows.forEach((item, index) => {
+    const itemRow = element("div", "value-item");
+    const box = element("input");
+    box.type = "checkbox";
+    box.checked = item.entry !== null;
+    box.id = `${hostId}-${item.field[4]}`;
+    const name = element("label", "", item.field[0]);
+    name.htmlFor = box.id;
+    itemRow.appendChild(box);
+    itemRow.appendChild(name);
+    if (item.entry !== null) {
+      const up = element("button", "button value-move", "↑");
+      up.type = "button";
+      up.title = "Move up";
+      up.addEventListener("click", () => {
+        if (index === 0) return;
+        const next = current.slice();
+        [next[index - 1], next[index]] = [next[index], next[index - 1]];
+        send(next);
+      });
+      const down = element("button", "button value-move", "↓");
+      down.type = "button";
+      down.title = "Move down";
+      down.addEventListener("click", () => {
+        if (index >= current.length - 1) return;
+        const next = current.slice();
+        [next[index + 1], next[index]] = [next[index], next[index + 1]];
+        send(next);
+      });
+      itemRow.appendChild(up);
+      itemRow.appendChild(down);
+      if (withBig) {
+        const big = element(
+          "button",
+          "button value-big" + (item.entry.big ? " selected" : ""),
+          item.entry.big ? "Big" : "Normal",
+        );
+        big.type = "button";
+        big.addEventListener("click", () => {
+          const next = current.slice();
+          next[index] = { id: next[index].id, big: !next[index].big };
+          send(next);
+        });
+        itemRow.appendChild(big);
+      }
+    }
+    box.addEventListener("change", () => {
+      let next;
+      if (box.checked) {
+        next = withBig
+          ? current.concat([{ id: item.field[4], big: false }])
+          : current.concat([{ id: item.field[4] }]);
+      } else {
+        next = current.filter((entry) => entry.id !== item.field[4]);
+      }
+      send(next);
+    });
+    host.appendChild(itemRow);
+  });
+}
+
+function renderDeviceDisplay() {
+  buildDeviceList("device-display-lastshot", "lastShot", true);
+  buildDeviceList("device-display-table", "table", false);
+}
+
+$("device-display-lastshot-reset").addEventListener("click", () => {
+  const next = deviceDisplay();
+  next.lastShot = deviceDisplayDefault().lastShot;
+  saveDeviceDisplay(next);
+});
+$("device-display-table-reset").addEventListener("click", () => {
+  const next = deviceDisplay();
+  next.table = deviceDisplayDefault().table;
+  saveDeviceDisplay(next);
+});
+// Built once at load and rebuilt after every change: the card is static,
+// the choices live in this browser.
+renderDeviceDisplay();
+// The Auto rule reads the device's own preference live: a system change
+// re-resolves the look without a reload.
+if (window.matchMedia) {
+  const contrastQuery = window.matchMedia("(prefers-contrast: more)");
+  const onContrastChange = () => applyLook();
+  if (contrastQuery.addEventListener) {
+    contrastQuery.addEventListener("change", onContrastChange);
+  } else if (contrastQuery.addListener) {
+    contrastQuery.addListener(onContrastChange);
+  }
+}
+
+// ── Home card levels: Full, Compact, Dots ───────────────────────────────────
+//
+// One button cycles the three levels of the Simulator, launch monitor and
+// Putting cards; the pick lives in this browser alone (localStorage), like
+// the device look and the automatic-video preference. Full is today's page.
+// Compact keeps each card's name, pills and status bar and hides its
+// buttons; Dots replaces the cards with one row of three coloured circles —
+// the colour each section's status bar carries, with the status also in the
+// accessible name, never colour alone. The popup shows one section's *real*
+// card — the very elements the renderers update — so there is no second set
+// of controls to keep in step, and the Test Shot's hidden-while-refused rule
+// and the confirm dialog apply inside it exactly as on the page.
+
+const CARD_LEVEL_KEY = "mlm2pro-card-level";
+const CARD_LEVELS = ["full", "compact", "dots"];
+
+const CARD_SECTIONS = {
+  sim: {
+    article: "sim-card",
+    title: "sim-title",
+    dot: "dot-sim",
+    fullName: "Simulator",
+    status: () => (state && state.simulator ? state.simulator.status || "NOT CONNECTED" : "NOT CONNECTED"),
+  },
+  monitor: {
+    article: "monitor-card",
+    title: "monitor-title",
+    dot: "dot-monitor",
+    fullName: "Launch monitor",
+    status: () => (state && state.monitor ? state.monitor.status || "NOT CONNECTED" : "NOT CONNECTED"),
+  },
+  putting: {
+    article: "putting-card",
+    title: "putting-title",
+    dot: "dot-putting",
+    fullName: "Putting",
+    // Putting has no status banner of its own: its dot carries the state its
+    // pill shows, Enabled in the ok colour and Disabled in the idle grey.
+    status: () => (state && state.putting ? (state.putting.enabled ? "Enabled" : "Disabled") : "Disabled"),
+  },
+};
+
+function cardLevel() {
+  let level = null;
+  try {
+    level = localStorage.getItem(CARD_LEVEL_KEY);
+  } catch {
+    // Storage blocked: Full until the page closes.
+  }
+  return CARD_LEVELS.includes(level) ? level : "full";
+}
+
+function saveCardLevel(level) {
+  try {
+    localStorage.setItem(CARD_LEVEL_KEY, level);
+  } catch {
+    // The level applies until the page closes.
+  }
+}
+
+function cardLevelName(level) {
+  return level.charAt(0).toUpperCase() + level.slice(1);
+}
+
+let cardPopupSection = null; // the section key the popup shows, or null
+let cardPopupPushed = false; // a history entry belongs to the open popup
+let cardPopupClosing = false; // a UI close is under way (history.back())
+let cardPopupOpener = null; // the control that opened the popup, for focus
+const cardPopupAnchors = {}; // where each card lived, to put it back
+
+function applyCardLevel() {
+  const level = cardLevel();
+  document.documentElement.dataset.cards = level;
+  const button = $("card-level-button");
+  const name = cardLevelName(level);
+  button.textContent = name;
+  button.setAttribute(
+    "aria-label",
+    `Home cards: ${name}. Activate to change the layout (Full, Compact, Dots).`,
+  );
+  button.title = `Home cards: ${name} — tap to change`;
+  for (const key of Object.keys(CARD_SECTIONS)) refreshSectionTitle(key);
+  // The cards' height moved: the recent list refits to the room that is left.
+  fitRecentList();
+}
+
+// The card's name is a button only while it does something: Compact on the
+// page opens that section's popup. A card inside the popup is not a button
+// either — the popup already names the section. The heading keeps its id, so
+// the card's accessible name always comes from it.
+function refreshSectionTitle(key) {
+  const section = CARD_SECTIONS[key];
+  const title = $(section.title);
+  const interactive = cardLevel() === "compact" && cardPopupSection !== key;
+  if (interactive) {
+    title.setAttribute("role", "button");
+    title.setAttribute("tabindex", "0");
+    // The status is in the name, so no one has to read the colour.
+    title.setAttribute(
+      "aria-label",
+      `${section.fullName}: ${section.status()}. Open its controls.`,
+    );
+  } else {
+    title.removeAttribute("role");
+    title.removeAttribute("tabindex");
+    title.removeAttribute("aria-label");
+  }
+}
+
+// The dots' colour is the section's status-bar colour; the accessible name
+// carries the same status in words.
+function renderDots() {
+  for (const [key, section] of Object.entries(CARD_SECTIONS)) {
+    const dot = $(section.dot);
+    const status = section.status();
+    dot.setAttribute(
+      "aria-label",
+      `${section.fullName}: ${status}. Open its controls.`,
+    );
+    // The dot wears the bar's own tone, the one table both surfaces use.
+    const cls = toneClass(
+      key === "putting"
+        ? state.putting.tone
+        : key === "monitor"
+          ? state.monitor.tone
+          : state.simulator.tone,
+    );
+    dot.querySelector(".dot-circle").className = `dot-circle ${cls}`.trim();
+  }
+}
+
+function openCardPopup(key, opener) {
+  if (cardPopupSection === key) return;
+  if (cardPopupSection) closeCardPopupNow(); // a switch: the old card goes back first
+  const section = CARD_SECTIONS[key];
+  const article = $(section.article);
+  cardPopupAnchors[key] = { parent: article.parentNode, next: article.nextSibling };
+  cardPopupOpener = opener || null;
+  cardPopupSection = key;
+  $("card-popup-host").appendChild(article);
+  $("card-popup")
+    .querySelector(".card-popup-card")
+    .setAttribute("aria-labelledby", section.title);
+  $("card-popup").hidden = false;
+  for (const other of Object.keys(CARD_SECTIONS)) refreshSectionTitle(other);
+  $("card-popup-x").focus();
+  history.pushState({ mlm2proCardPopup: key }, "");
+  cardPopupPushed = true;
+}
+
+// The direct close: the card goes back where it lived, the popup hides, the
+// opener takes the focus. No history is touched here — callers that pushed
+// an entry go through requestCloseCardPopup instead.
+function closeCardPopupNow() {
+  if (!cardPopupSection) return;
+  const key = cardPopupSection;
+  cardPopupSection = null;
+  cardPopupPushed = false;
+  const article = $(CARD_SECTIONS[key].article);
+  const anchor = cardPopupAnchors[key];
+  if (anchor && anchor.parent) anchor.parent.insertBefore(article, anchor.next);
+  delete cardPopupAnchors[key];
+  $("card-popup").hidden = true;
+  for (const other of Object.keys(CARD_SECTIONS)) refreshSectionTitle(other);
+  const opener = cardPopupOpener;
+  cardPopupOpener = null;
+  if (opener && opener.offsetParent !== null) opener.focus();
+}
+
+// The close a user asks for (X, outside tap, Escape, a level change, a
+// disconnect): the entry the popup pushed goes with it, so Back never turns
+// into a dead step or a way off the page.
+function requestCloseCardPopup() {
+  if (!cardPopupSection || cardPopupClosing) return;
+  cardPopupClosing = true;
+  const key = cardPopupSection;
+  if (cardPopupPushed) {
+    history.back(); // the popstate handler below does the close
+    setTimeout(() => {
+      // If the browser never pops an entry (it does here), close anyway —
+      // but only this popup: a newer one may already be open.
+      if (cardPopupSection === key) closeCardPopupNow();
+      cardPopupClosing = false;
+    }, 400);
+  } else {
+    closeCardPopupNow();
+    cardPopupClosing = false;
+  }
+}
+
+// The browser's Back button (or its gesture): close the popup, never leave
+// the page — the entry it pops is the one the popup pushed.
+window.addEventListener("popstate", () => {
+  if (cardPopupSection) closeCardPopupNow();
+  cardPopupClosing = false;
+});
+
+$("card-level-button").addEventListener("click", () => {
+  const next = CARD_LEVELS[(CARD_LEVELS.indexOf(cardLevel()) + 1) % CARD_LEVELS.length];
+  saveCardLevel(next);
+  if (cardPopupSection) requestCloseCardPopup();
+  applyCardLevel();
+});
+
+for (const [key, section] of Object.entries(CARD_SECTIONS)) {
+  $(section.dot).addEventListener("click", () => openCardPopup(key, $(section.dot)));
+  const title = $(section.title);
+  const openIfCompact = () => {
+    if (cardLevel() === "compact" && !cardPopupSection) openCardPopup(key, title);
+  };
+  title.addEventListener("click", openIfCompact);
+  title.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    openIfCompact();
+  });
+}
+
+$("card-popup-x").addEventListener("click", requestCloseCardPopup);
+$("card-popup").addEventListener("click", (event) => {
+  if (event.target === $("card-popup")) requestCloseCardPopup();
+});
+$("card-popup").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    requestCloseCardPopup();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  // Dialog basics: while the popup is open, focus circles inside it.
+  const card = $("card-popup").querySelector(".card-popup-card");
+  const focusables = [...card.querySelectorAll("button, input, select, textarea, [href]")]
+    .filter((el) => !el.disabled && el.offsetParent !== null);
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
+// The newest shot this page has not seen before. Only shots that arrive
+// while the page is open and watching can open a video: on load and after a
+// reconnect the current shot is already known, and a hidden page queues
+// nothing.
+let knownShotIds = null;
+let pendingAutoShot = null;
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) pendingAutoShot = null;
+});
+
+function autoVideoTick() {
+  if (!state || !state.shots) return;
+  if (knownShotIds === null) {
+    knownShotIds = new Set(state.shots.map((shot) => shot.id));
+    pendingAutoShot = null;
+    return;
+  }
+  const latest = state.last_shot || state.shots[0];
+  if (latest && !knownShotIds.has(latest.id)) {
+    knownShotIds.add(latest.id);
+    // A newer shot replaces whatever was waiting.
+    pendingAutoShot = autoVideoSettings().on && !document.hidden ? latest.id : null;
+  }
+  const saved = autoVideoSettings();
+  if (!saved.on || document.hidden) {
+    pendingAutoShot = null;
+    return;
+  }
+  if (!pendingAutoShot) return;
+  const shot = shotById(pendingAutoShot);
+  if (!shot) return;
+  const want = saved.angle === "0" ? [1, 2] : [Number(saved.angle)];
+  const ready = want.every((angle) =>
+    shot.videos.some((video) => video.angle === angle && video.status === "ready"),
+  );
+  if (!ready) return;
+  pendingAutoShot = null;
+  openVideoAuto(shot, want);
+}
+
+// Opens the clips the setting asked for: one, or both side by side when the
+// window is wide. Muted and playsinline like every video on the page; if the
+// browser refuses to start them, the Play button is right there.
+async function openVideoAuto(shot, want, allowHevc = true) {
+  if (want.length === 2 && window.innerWidth >= 700) {
+    const my = ++videoRequest;
+    resetVideoGestures(); // a (re)open starts clean: no picture left painted.
+    videoShot = shot;
+    videoAngle = 1;
+    videoLabel = "Shot Vision + Impact Vision";
+    videoPaired = true;
+    videoUsedHevc = false;
+    hevcFellBack = false;
+    $("video-modal").hidden = false;
+    // The pair keeps its side-by-side row even on a short landscape window.
+    $("video-modal").classList.add("paired");
+    $("video-title").textContent = "Shot Vision + Impact Vision";
+    $("video-pair").hidden = false;
+    const pair = [$("video"), $("video-b")];
+    pair[1].hidden = false;
+    showBar(true);
+    // The angle row is part of the window in both views: in the pair it lets
+    // the user drop back to one angle.
+    renderAngleButtons();
+    const hevc = allowHevc && hevcCapable();
+    // Each clip probes and retries on its own: a clip that needs a real
+    // conversion never holds back the other, and one that is ready starts
+    // at once. A preparing clip is retried quickly first, then every 2 s —
+    // the same rhythm as the single view.
+    const prepAttempts = { 1: 0, 2: 0 };
+    let pairReady = 0;
+    const setClip = async (index, angle) => {
+      const probe = await probeVideo(shot, angle, false, hevc);
+      if (my !== videoRequest) return;
+      if (probe.ok) {
+        pair[index].src = probe.url;
+        if (probe.codec === "hvc1") {
+          videoUsedHevc = true;
+          startHevcWatchdog();
+        }
+        pair[index].play().catch(() => {});
+        pairReady += 1;
+        if (pairReady === 2) setMessage($("video-message"), "");
+      } else if (probe.preparing) {
+        const attempt = prepAttempts[angle]++;
+        setMessage($("video-message"), "That video is still being prepared.");
+        setTimeout(() => {
+          if (my === videoRequest && !$("video-modal").hidden) setClip(index, angle);
+        }, attempt === 0 ? 500 : 2000);
+      } else {
+        setMessage($("video-message"), probe.message);
+      }
+    };
+    await Promise.all([setClip(0, 1), setClip(1, 2)]);
+    trackVideo();
+    return;
+  }
+  // One clip, or both on a narrow window: the first one asked for.
+  const angle = want[0] === 2 && !shot.videos.some((v) => v.angle === 1 && v.status === "ready") ? 2 : 1;
+  openVideo(shot, angle, angle === 2 ? "Impact Vision" : "Shot Vision", false, allowHevc);
+}
+
+// "Close after playing" ends the modal when the clip ends; with the setting
+// off the loop keeps going, like a manual open.
+$("video").addEventListener("ended", () => {
+  if (autoVideoSettings().close && !$("video-modal").hidden) closeVideo();
+});
 
 function render() {
   if (!state) return;
-  setTheme(state.theme);
+  applyLook();
+  renderDeviceLook();
   renderSimulator();
   renderMonitor();
+  renderPutting();
+  renderDots();
+  // The Compact titles carry the live status in their accessible name.
+  for (const key of Object.keys(CARD_SECTIONS)) refreshSectionTitle(key);
   renderLastShot();
   renderShots();
   renderSettings();
+  renderUpdate();
   applyEnabled();
+  autoVideoTick();
+}
+
+// ── App update (K1, K5) ─────────────────────────────────────────────────────
+
+// What the page is waiting on from the computer: the tag it asked for, the
+// version that was running before, when the trigger went out and the last
+// installer state seen, for the "did not finish" reason.
+const UPDATE_KEY = "mlm2pro-update-pending";
+
+function updatePending() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(UPDATE_KEY) || "null");
+    return raw && raw.tag ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveUpdatePending(next) {
+  localStorage.setItem(UPDATE_KEY, JSON.stringify(next));
+}
+
+function clearUpdatePending() {
+  localStorage.removeItem(UPDATE_KEY);
+}
+
+const UPDATE_BUSY_STATES = ["checking", "downloading", "verifying", "installing", "restarting"];
+
+function renderUpdate() {
+  const body = $("update-body");
+  const message = $("update-message");
+  const update = state.update;
+  clear(body);
+  if (update.state === "https-only") {
+    const hint = element("p", "note", "Open this page over HTTPS to update.");
+    body.appendChild(hint);
+    // The same handoff the secure settings rows offer: continue to the
+    // secure page, signed in, where updating works.
+    if (httpsHandoffAvailable()) {
+      body.appendChild(handoffRow("Continue over HTTPS to update", true));
+    }
+    updateOverlay(false, "");
+    return;
+  }
+  const installed = element("p", "setting-row");
+  installed.appendChild(
+    element("span", "", `Installed: ${update.installed}`),
+  );
+  body.appendChild(installed);
+
+  // An empty channel is not "up to date": the page says what the channel
+  // holds, the way the desktop's About does.
+  if (!update.available && update.outcome === "no-release") {
+    body.appendChild(element("p", "note", "No stable release yet."));
+  }
+
+  const busy = UPDATE_BUSY_STATES.includes(update.state);
+  if (update.available) {
+    const offer = element("p", "setting-row");
+    const tag = element("span", "", `Update available: ${update.available.tag}`);
+    offer.appendChild(tag);
+    if (update.available.prerelease) {
+      offer.appendChild(element("span", "pill on", "Preview"));
+    }
+    body.appendChild(offer);
+    if (update.available.notes) {
+      // Plain text, never HTML: the notes are the release's own text.
+      const notes = element("div", "update-notes");
+      notes.textContent = update.available.notes;
+      body.appendChild(notes);
+    }
+  }
+
+  const buttons = element("div", "button-row");
+  const check = element("button", "button", "Check for updates");
+  check.type = "button";
+  check.disabled = busy;
+  check.addEventListener("click", () => action({ action: "updateCheck" }));
+  buttons.appendChild(check);
+  if (update.available && update.can_install) {
+    const install = element(
+      "button",
+      "button selected",
+      `Update and restart ${update.available.tag}`,
+    );
+    install.type = "button";
+    install.disabled = busy;
+    install.addEventListener("click", () => confirmUpdate(update.available.tag));
+    buttons.appendChild(install);
+  } else if (update.available) {
+    const note = element(
+      "p",
+      "note",
+      "This installation cannot replace itself; download the new version on the computer.",
+    );
+    body.appendChild(note);
+  }
+  body.appendChild(buttons);
+
+  if (!busy && update.state !== "idle" && update.state !== "error") {
+    message.textContent = "";
+  }
+  if (update.state === "error") {
+    message.textContent = update.state;
+  }
+
+  // The full-screen progress (K5) while the computer installs; the page
+  // itself stays connected until the computer closes for the restart.
+  if (update.state === "downloading") {
+    const total = update.progress?.total;
+    const done = update.progress?.downloaded ?? 0;
+    const text = total
+      ? `Downloading ${Math.min(100, Math.round((done / total) * 100))}%`
+      : "Downloading…";
+    updateOverlay(true, text, total ? done / total : null);
+  } else if (update.state === "checking") {
+    updateOverlay(true, "Checking for updates…", null);
+  } else if (["verifying", "installing", "restarting"].includes(update.state)) {
+    const words = {
+      verifying: "Verifying the download…",
+      installing: "Installing…",
+      restarting: "Restarting…",
+    };
+    updateOverlay(true, words[update.state], null);
+  } else {
+    updateOverlay(false, "");
+  }
+
+  // After the restart: did the computer come back on the new version?
+  const pending = updatePending();
+  if (pending && busy && update.state !== pending.lastState) {
+    // Keep the last installer state, so a "did not finish" can say why.
+    pending.lastState = update.state;
+    saveUpdatePending(pending);
+  }
+  if (pending) {
+    if (update.installed !== pending.installedBefore) {
+      // The computer is back; on the new tag it is a success, on anything
+      // else the install did not finish and this is the reason.
+      const reached = update.installed === pending.tag;
+      clearUpdatePending();
+      updateOverlay(false, "");
+      message.textContent = reached
+        ? `Updated to ${update.installed}.`
+        : `The update did not finish: still on ${update.installed}.${
+            pending.lastState && pending.lastState !== "idle"
+              ? ` ${pending.lastState}`
+              : ""
+          }`;
+      return;
+    }
+    if (!eventsOpen && Date.now() - pending.startedAt > 3 * 60 * 1000) {
+      updateOverlay(
+        true,
+        "The app has not come back. Check the computer.",
+        null,
+      );
+      return;
+    }
+  }
+}
+
+function updateOverlay(show, text, fraction) {
+  const overlay = $("update-overlay");
+  overlay.hidden = !show;
+  if (!show) return;
+  $("update-overlay-state").textContent = text;
+  const fill = $("update-bar-fill");
+  if (fraction === null || fraction === undefined) {
+    fill.style.width = "100%";
+    fill.classList.add("indeterminate");
+  } else {
+    fill.classList.remove("indeterminate");
+    fill.style.width = `${Math.round(fraction * 100)}%`;
+  }
+}
+
+function confirmUpdate(tag) {
+  pendingConfirm = () => {
+    const before = state.update.installed;
+    saveUpdatePending({
+      tag,
+      installedBefore: before,
+      startedAt: Date.now(),
+      lastState: state.update.state,
+    });
+    action({ action: "updateInstall", version: tag });
+  };
+  $("confirm-text").textContent =
+    `Update and restart to ${tag}? The app closes, installs and restarts. ` +
+    "Any text you are typing on the computer is discarded.";
+  $("confirm-dialog").hidden = false;
+  $("confirm-ok").focus();
+}
+
+// The Home page's putting card, as the desktop's: the state its buttons act
+// on, and the Auto Close label the desktop's button carries. The Auto Close
+// button is a plain button like its neighbours — the state lives in its
+// text, in both places.
+function renderPutting() {
+  const putting = state.putting;
+  const pill = $("putting-pill");
+  pill.textContent = putting.enabled ? "Enabled" : "Disabled";
+  pill.className = `pill ${putting.enabled ? "on" : ""}`;
+  // The putting bar's own words and colour, the same the desktop banner
+  // shows; nothing said yet leaves the banner hidden, as before.
+  const banner = $("putting-banner");
+  banner.textContent = putting.status || "";
+  banner.hidden = !putting.status;
+  banner.className = `status-banner ${toneClass(putting.tone)}`;
+  $("putting-autoclose").textContent = putting.auto_close
+    ? "Auto Close: On"
+    : "Auto Close: Off";
 }
 
 // ── Video (item 5) ─────────────────────────────────────────────────────────
 
-async function probeVideo(shot, angle, retry) {
-  const url = `/api/video/${encodeURIComponent(shot.id)}/${angle}${retry ? "?retry=1" : ""}`;
+async function probeVideo(shot, angle, retry, hevc) {
+  const parts = [];
+  if (retry) parts.push("retry=1");
+  // The page says only which of the two copies it would like; the server
+  // decides what the source can be and says so in the response header.
+  if (hevc) parts.push("hevc=1");
+  const url = `/api/video/${encodeURIComponent(shot.id)}/${angle}`
+    + (parts.length ? `?${parts.join("&")}` : "");
   const response = await fetch(url, {
     credentials: "same-origin",
     headers: { Range: "bytes=0-0" },
@@ -853,29 +2396,108 @@ async function probeVideo(shot, angle, retry) {
   }
   if (response.status === 404) return { ok: false, message: "That video is not available." };
   if (!response.ok && response.status !== 206) return { ok: false, message: "That video is not available." };
-  return { ok: true, url };
+  return { ok: true, url, codec: response.headers.get("x-mlm2pro-codec") };
 }
 
-async function openVideo(shot, angle, label, retry) {
+// ── HEVC: devices that can play it take the recording as it was saved ──────
+//
+// A capable device asks for the HEVC copy (the server remuxes with the hvc1
+// tag, never re-encodes); everyone else gets the H.264 copy as before. A
+// device that claims HEVC and then fails to play it falls back once, on the
+// H.264 copy, and the memory of the failure lives in this browser only.
+const HEVC_FAIL_KEY = "mlm2pro-hevc-failed";
+
+function hevcCapable() {
+  try {
+    if (localStorage.getItem(HEVC_FAIL_KEY) === "1") return false;
+  } catch {
+    return false;
+  }
+  const probe = document.createElement("video");
+  return probe.canPlayType('video/mp4; codecs="hvc1"') !== ""
+    || probe.canPlayType('video/mp4; codecs="hev1"') !== "";
+}
+
+let videoUsedHevc = false;
+let videoPaired = false;
+let videoLabel = "";
+let hevcWatchdog = 0;
+let hevcFellBack = false;
+
+function startHevcWatchdog() {
+  if (hevcWatchdog) clearTimeout(hevcWatchdog);
+  hevcWatchdog = 0;
+  if (!videoUsedHevc) return;
+  // A claim of HEVC that shows no frame is a failure like any other.
+  const stuck = (video) => video.videoWidth === 0 || video.readyState < 2;
+  hevcWatchdog = setTimeout(() => {
+    hevcWatchdog = 0;
+    // In the pair BOTH clips must show a frame: a stuck picture in either
+    // one is a failure like any other, and the fallback re-opens the pair
+    // on the copy every browser can play. The second clip is only judged
+    // once it actually has a src — one still preparing has its own retries
+    // and must not trigger the fallback.
+    const second = $("video-b");
+    const secondStuck =
+      videoPaired && !second.hidden && second.hasAttribute("src") && stuck(second);
+    if (stuck($("video")) || secondStuck) hevcFallback();
+  }, 4000);
+}
+
+function hevcFallback() {
+  if (!videoUsedHevc || hevcFellBack) return;
+  hevcFellBack = true;
+  if (hevcWatchdog) {
+    clearTimeout(hevcWatchdog);
+    hevcWatchdog = 0;
+  }
+  try {
+    localStorage.setItem(HEVC_FAIL_KEY, "1");
+  } catch {
+    // A full store must not keep the video playable.
+  }
+  // One automatic re-open on the copy every browser can play.
+  if (videoPaired) {
+    openVideoAuto(videoShot, [1, 2], false);
+  } else {
+    openVideo(videoShot, videoAngle, videoLabel, false, false);
+  }
+}
+
+async function openVideo(shot, angle, label, retry, allowHevc = true, prepAttempt = 0) {
   const my = ++videoRequest; // a newer open supersedes this one (quick changes).
+  resetVideoGestures(); // a (re)open starts clean: no picture left painted.
   videoShot = shot;
   videoAngle = angle;
+  videoLabel = label;
+  videoPaired = false;
+  videoUsedHevc = false;
+  hevcFellBack = false;
   videoRetryOffered = false;
+  // A single open always shows one video: the pair is cleared here, so a
+  // manual open after an automatic both-view never leaves two clips up.
+  $("video-pair").hidden = false;
+  $("video-b").hidden = true;
   $("video-modal").hidden = false;
+  $("video-modal").classList.remove("paired");
   $("video-title").textContent = label;
   showBar(true);
   setMessage($("video-message"), "Starting video…");
   const oldRetry = $("video-message").parentNode.querySelector(".retry-button");
   if (oldRetry) oldRetry.remove();
-  const probe = await probeVideo(shot, angle, retry);
+  const probe = await probeVideo(shot, angle, retry, allowHevc && hevcCapable());
   if (my !== videoRequest) return;
   if (!probe.ok) {
     $("video").removeAttribute("src");
     if (probe.preparing) {
       setMessage($("video-message"), "That video is still being prepared.");
+      // The first retry comes quickly — the first request may have given up
+      // on a remux still running — and after that, back off to every 2 s.
+      const delay = prepAttempt === 0 ? 500 : 2000;
       setTimeout(() => {
-        if (my === videoRequest && !$("video-modal").hidden) openVideo(shot, angle, label, false);
-      }, 2000);
+        if (my === videoRequest && !$("video-modal").hidden)
+          openVideo(shot, angle, label, false, allowHevc, prepAttempt + 1);
+      }, delay);
     } else {
       setMessage($("video-message"), probe.message);
       // One manual "Try again" after a time-limit failure (item 2).
@@ -891,6 +2513,8 @@ async function openVideo(shot, angle, label, retry) {
   }
   const video = $("video");
   video.src = probe.url;
+  videoUsedHevc = probe.codec === "hvc1";
+  startHevcWatchdog();
   video.loop = $("video-loop").classList.contains("selected");
   const speedButton = document.querySelector(".speed.selected");
   video.playbackRate = speedButton ? Number(speedButton.dataset.speed) || 1 : 1;
@@ -920,10 +2544,27 @@ function renderAngleButtons() {
 }
 
 function clipFps() {
+  // The clip being shown has its own frame rate — the Impact Vision clip
+  // is not the swing clip's, and the frame numbers follow the picture.
   // Explicit check instead of an optional chain: a missing clip keeps the
   // default frame rate instead of depending on syntax older browsers lack.
-  const fps = videoShot ? videoShot.clip_fps : 0;
+  const video = videoShot
+    ? videoShot.videos.find((v) => v.angle === videoAngle)
+    : null;
+  const own = video && video.fps > 0 ? video.fps : 0;
+  const shotFps = videoShot ? videoShot.clip_fps : 0;
+  const fps = own > 0 ? own : shotFps;
   return Math.max(1, fps > 0 ? fps : 15);
+}
+
+// The filled part of the scrubber: a CSS variable the track gradient reads,
+// kept in step with the slider so the played part is never a guess.
+function setScrubFill() {
+  const slider = $("video-frame");
+  const max = Number(slider.max) || 0;
+  const value = Number(slider.value) || 0;
+  const pct = max > 0 ? (value / max) * 100 : 0;
+  slider.style.setProperty("--fill", `${pct}%`);
 }
 
 function frameSeconds(frame) {
@@ -939,9 +2580,25 @@ function pauseVideo() {
 
 function closeVideo() {
   pauseVideo();
+  if (hevcWatchdog) {
+    clearTimeout(hevcWatchdog);
+    hevcWatchdog = 0;
+  }
   videoRequest++;
   if (barTimer) clearTimeout(barTimer);
   barTimer = 0;
+  // A swipe mid-flight ends with the window: the picture goes home with it
+  // and the next open starts clean.
+  swipePointerId = null;
+  swipeEngaged = false;
+  clearSwipePaint();
+  if (videoFlashTimer) {
+    clearTimeout(videoFlashTimer);
+    videoFlashTimer = 0;
+  }
+  const flash = $("video-flash");
+  flash.hidden = true;
+  flash.classList.remove("show", "flash-play", "flash-pause");
   const video = $("video");
   video.pause();
   video.removeAttribute("src");
@@ -967,7 +2624,10 @@ function trackVideo() {
       slider.value = String(frame);
       $("video-frame-number").textContent = String(frame);
     }
-    $("video-play").textContent = video.paused ? "Play" : "Pause";
+    setScrubFill();
+    const play = $("video-play");
+    play.classList.toggle("playing", !video.paused);
+    play.setAttribute("aria-label", video.paused ? "Play" : "Pause");
     if (!video.paused) videoFrameRequest = requestAnimationFrame(step);
     else videoFrameRequest = 0;
   };
@@ -978,14 +2638,35 @@ function trackVideo() {
 
 $("pair-button").addEventListener("click", pair);
 $("pair-code").addEventListener("keydown", (e) => { if (e.key === "Enter") pair(); });
+// Digits only, spaces ignored: a hand-typed code never carries garbage, and
+// the field stays eight big digits on the numeric keypad.
+$("pair-code").addEventListener("input", () => {
+  const el = $("pair-code");
+  const digits = el.value.replace(/[^0-9]/g, "").slice(0, 8);
+  if (el.value !== digits) el.value = digits;
+});
+// A changed fragment in the same tab (a fresh QR scan) pairs again without a
+// reload; the code the page spent is gone from the address, so a new one
+// always arrives as a new hash.
+window.addEventListener("hashchange", async () => {
+  const match = /^#(\d{1,8})$/.exec(location.hash);
+  if (!match) return;
+  $("pair-code").value = match[1];
+  await pair();
+});
 for (const [id, act] of [
   ["sim-connect", "simulatorConnect"],
   ["sim-cancel", "simulatorCancel"],
   ["sim-disconnect", "simulatorDisconnect"],
+  ["sim-start", "startSimulator"],
+  ["sim-test", "testShot"],
   ["monitor-connect", "monitorConnect"],
   ["monitor-disconnect", "monitorDisconnect"],
   ["monitor-arm", "monitorArm"],
   ["monitor-disarm", "monitorDisarm"],
+  ["putting-connect", "puttingConnect"],
+  ["putting-disconnect", "puttingDisconnect"],
+  ["putting-autoclose", "puttingAutoClose"],
 ]) {
   $(id).addEventListener("click", () => action({ action: act }));
 }
@@ -993,6 +2674,19 @@ for (const tab of ["home", "shots", "settings"]) {
   $(`tab-${tab}`).addEventListener("click", () => showPage(tab));
 }
 $("video-close").addEventListener("click", closeVideo);
+
+// ── Scroll lock: a full-viewport layer must not leave the page's own
+// scrollbar drawn over it. The last layer to close hands the scrollbar back.
+const SCROLL_LOCK_IDS = ["video-modal", "card-popup", "confirm-dialog", "update-overlay"];
+function syncScrollLock() {
+  const open = SCROLL_LOCK_IDS.some((id) => !$(id).hidden);
+  document.documentElement.classList.toggle("page-locked", open);
+}
+for (const id of SCROLL_LOCK_IDS) {
+  new MutationObserver(syncScrollLock)
+    .observe($(id), { attributes: true, attributeFilter: ["hidden"] });
+}
+syncScrollLock();
 
 // ── Short landscape: the bar overlays the picture. It hides after 3 s
 // without touch, comes back on tap, and stays while the video is paused. ──
@@ -1010,19 +2704,227 @@ function showBar(reset) {
     }, 3000);
   }
 }
-$("video").addEventListener("click", () => showBar(true));
+// ── The picture's own gestures ─────────────────────────────────────────────
+// A tap on the video toggles play/pause — the same path as the round button,
+// so the icons, the aria-label and the pair stay in step — brings the
+// short-landscape bar back and flashes the new state in the middle. A swipe
+// down closes the window like its ✕ does: the picture follows the finger and
+// fades, springs home when released short, and closes past ~90 px or on a
+// quick flick. Vertical intent only; one pointer at a time (a second finger
+// is a pinch and cancels); the scrub bar, its buttons and pills, the ✕ and
+// the message keep their own touch. The page behind never scrolls and
+// Safari's pull-to-refresh never starts: the card carries touch-action none
+// and the scroll lock carries overscroll-behavior none.
+
+const SWIPE_SLOP_PX = 8;         // movement before a touch counts as a drag
+const SWIPE_CLOSE_PX = 90;       // dragged this far down: the window closes
+const SWIPE_FLICK_PX_MS = 0.45;  // downward speed that closes on its own
+const SWIPE_FLICK_MIN_PX = 24;   // a flick still needs some distance
+const SWIPE_FADE_PX = 190;       // the picture fades out over this drag
+
+let swipePointerId = null;       // the one pointer steering the gesture
+let swipeStartX = 0;
+let swipeStartY = 0;
+let swipeStartMs = 0;
+let swipeDy = 0;                 // how far the picture follows the finger
+let swipeEngaged = false;        // vertical intent confirmed
+let swipeMoved = false;          // past the slop: the release is no longer a tap
+let videoFlashTimer = 0;
+
+// The elements that follow the finger: the visible picture(s) and the title.
+function swipePicture() {
+  const pictures = [$("video")];
+  if (!$("video-b").hidden) pictures.push($("video-b"));
+  pictures.push($("video-title"));
+  return pictures;
+}
+
+function paintSwipe(dy) {
+  const opacity = Math.max(0, 1 - dy / SWIPE_FADE_PX);
+  const transform = `translateY(${Math.round(dy)}px)`;
+  for (const picture of swipePicture()) {
+    picture.style.transform = transform;
+    picture.style.opacity = String(opacity);
+  }
+}
+
+function clearSwipePaint() {
+  for (const picture of [$("video"), $("video-b"), $("video-title")]) {
+    picture.style.transform = "";
+    picture.style.opacity = "";
+    picture.classList.remove("swipe-spring");
+  }
+}
+
+// The spring home when a swipe is released short: the transition class
+// carries the return and the inline styles go once the picture is home.
+function springSwipeBack() {
+  if (swipeDy <= 0) {
+    clearSwipePaint();
+    return;
+  }
+  for (const picture of swipePicture()) picture.classList.add("swipe-spring");
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      for (const picture of swipePicture()) {
+        picture.style.transform = "translateY(0px)";
+        picture.style.opacity = "1";
+      }
+    });
+  });
+  setTimeout(clearSwipePaint, 380);
+}
+
+function cancelSwipeGesture() {
+  if (swipePointerId === null) return;
+  const engaged = swipeEngaged;
+  const dy = swipeDy;
+  swipePointerId = null;
+  swipeEngaged = false;
+  swipeDy = 0;
+  if (engaged && dy > 0) springSwipeBack();
+  else clearSwipePaint();
+}
+
+// A (re)open or a close starts clean: no pointer mid-gesture, no paint left.
+function resetVideoGestures() {
+  swipePointerId = null;
+  swipeEngaged = false;
+  swipeDy = 0;
+  clearSwipePaint();
+}
+
+function swipeCanStart(target) {
+  // The picture, its title and the black around them start a swipe; the
+  // scrub bar, its buttons and pills and the ✕ keep their own touch.
+  if (!(target instanceof Element)) return false;
+  if (target.closest("#video-bottom")) return false;
+  if (target.closest("button")) return false;
+  if (target.closest("input")) return false;
+  return true;
+}
+
+$("video-modal").addEventListener("pointerdown", (event) => {
+  if ($("video-modal").hidden) return;
+  // Every new pointer press starts as a tap candidate. Reset before any early
+  // return, so a drag left over from an earlier gesture can never eat a fresh
+  // tap (and a pinch, which fires no click, is unaffected).
+  swipeMoved = false;
+  if (swipePointerId !== null) {
+    // A second finger lands: a pinch, not a swipe. Drop the gesture.
+    cancelSwipeGesture();
+    return;
+  }
+  if (!event.isPrimary) return;
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  if (!swipeCanStart(event.target)) return;
+  swipePointerId = event.pointerId;
+  swipeStartX = event.clientX;
+  swipeStartY = event.clientY;
+  swipeStartMs = performance.now();
+  swipeDy = 0;
+  swipeEngaged = false;
+  swipeMoved = false;
+});
+
+$("video-modal").addEventListener("pointermove", (event) => {
+  if (event.pointerId !== swipePointerId) return;
+  const dx = event.clientX - swipeStartX;
+  const dy = event.clientY - swipeStartY;
+  if (!swipeEngaged) {
+    if (!swipeMoved) {
+      if (Math.abs(dx) <= SWIPE_SLOP_PX && Math.abs(dy) <= SWIPE_SLOP_PX) return;
+      swipeMoved = true;
+    }
+    // Vertical intent only: clearly downward and more vertical than
+    // horizontal. Horizontal or upward does nothing at all.
+    if (dy > 0 && dy > Math.abs(dx)) {
+      swipeEngaged = true;
+    } else {
+      return;
+    }
+  }
+  swipeDy = Math.max(0, dy);
+  paintSwipe(swipeDy);
+});
+
+$("video-modal").addEventListener("pointerup", (event) => {
+  if (event.pointerId !== swipePointerId) return;
+  const dy = event.clientY - swipeStartY;
+  const elapsed = Math.max(1, performance.now() - swipeStartMs);
+  const engaged = swipeEngaged;
+  swipePointerId = null;
+  swipeEngaged = false;
+  if (!engaged) return; // a tap or a sideways drag: the click path decides
+  if (dy >= SWIPE_CLOSE_PX
+      || (dy / elapsed >= SWIPE_FLICK_PX_MS && dy >= SWIPE_FLICK_MIN_PX)) {
+    closeVideo(); // the same path as the ✕: pause, release, scroll lock
+  } else {
+    springSwipeBack();
+  }
+});
+
+$("video-modal").addEventListener("pointercancel", (event) => {
+  if (event.pointerId === swipePointerId) cancelSwipeGesture();
+});
+
+// One play/pause path for the round button and a tap on the picture alike:
+// the pair never splits — when any clip is paused they all start, otherwise
+// they all pause — and the button's icons and name follow through trackVideo.
+// Returns the new state: playing when it returns true.
+function toggleVideoPlayback() {
+  const videos = [$("video")];
+  if (videoPaired && !$("video-b").hidden) videos.push($("video-b"));
+  const start = videos.some((video) => video.paused);
+  for (const video of videos) {
+    if (start) video.play().catch(() => {});
+    else video.pause();
+  }
+  trackVideo();
+  return start;
+}
+
+// The brief icon flash in the middle of the picture: the class comes off,
+// the browser flushes, and the animation runs from the top again.
+function flashPlayState(playing) {
+  const flash = $("video-flash");
+  if (videoFlashTimer) clearTimeout(videoFlashTimer);
+  flash.classList.remove("show", "flash-play", "flash-pause");
+  flash.hidden = false;
+  void flash.offsetWidth;
+  flash.classList.add("show", playing ? "flash-play" : "flash-pause");
+  videoFlashTimer = setTimeout(() => {
+    videoFlashTimer = 0;
+    flash.hidden = true;
+    flash.classList.remove("show", "flash-play", "flash-pause");
+  }, 640);
+}
+
+// A tap on the picture: play/pause like the round button, the bar back (the
+// short-landscape overlay hides over the picture), and the flash. A drag is
+// not a tap: the pointer path above marks any movement past the slop, and
+// the click that may follow is ignored.
+function videoTapped() {
+  if ($("video-modal").hidden) return;
+  if (swipeMoved) return;
+  showBar(true);
+  flashPlayState(toggleVideoPlayback());
+}
+
+$("video").addEventListener("click", videoTapped);
+$("video-b").addEventListener("click", videoTapped);
 $("video-bottom").addEventListener("pointerdown", () => showBar(true));
 $("video").addEventListener("play", () => showBar(true));
 $("video").addEventListener("pause", () => showBar(false));
 $("video-play").addEventListener("click", () => {
-  const video = $("video");
-  if (video.paused) video.play().catch(() => {});
-  else video.pause();
-  trackVideo();
+  toggleVideoPlayback();
 });
 $("video-loop").addEventListener("click", (e) => {
-  e.currentTarget.classList.toggle("selected");
-  $("video").loop = e.currentTarget.classList.contains("selected");
+  const button = e.currentTarget;
+  button.classList.toggle("selected");
+  const on = button.classList.contains("selected");
+  button.setAttribute("aria-pressed", on ? "true" : "false");
+  $("video").loop = on;
 });
 for (const button of document.querySelectorAll(".speed")) {
   button.addEventListener("click", () => {
@@ -1035,13 +2937,23 @@ $("video").addEventListener("loadedmetadata", trackVideo);
 $("video").addEventListener("play", trackVideo);
 $("video").addEventListener("pause", trackVideo);
 $("video").addEventListener("error", () => {
+  // A claimed-HEVC clip that will not play falls back once, on the H.264
+  // copy, before any message is shown.
+  if (videoUsedHevc && !hevcFellBack) {
+    hevcFallback();
+    return;
+  }
   if (!$("video-modal").hidden) setMessage($("video-message"), "The video cannot be played.");
+});
+$("video-b").addEventListener("error", () => {
+  if (videoUsedHevc && !hevcFellBack) hevcFallback();
 });
 $("video-frame").addEventListener("input", (e) => {
   const video = $("video");
   const frame = Number(e.currentTarget.value);
   video.currentTime = frameSeconds(frame);
   $("video-frame-number").textContent = String(frame);
+  setScrubFill();
   trackVideo();
 });
 
@@ -1054,9 +2966,31 @@ window.addEventListener("pageshow", () => { if (state) { backoff = 0; probeThenR
 window.addEventListener("online", () => { backoff = 0; probeThenRetry(); });
 window.addEventListener("pagehide", () => closeEvents());
 
+// Before the first fetch: this device's last paint, so a reload does not
+// flash the default theme while the read model is on its way.
+applyStoredPaint();
+// Before the first fetch too: the card level this device picked, so the
+// Home page draws in the chosen shape from the first paint.
+applyCardLevel();
+
 (async () => {
+  // A handoff link carries its one-time code in the fragment, on the secure
+  // scheme only: the plain-HTTP page never spends a code, and a code is
+  // spent at once — it leaves the address before anything else runs.
+  const handoff = location.protocol === "https:"
+    ? location.hash.match(/^#handoff-([0-9a-f]{64})-(home|shots|settings)$/)
+    : null;
   const hash = location.hash.match(/^#([0-9]{6,12})$/);
   try {
+    if (handoff) {
+      // The code leaves the address at once, like a pairing code: a reload or
+      // a Home Screen icon must not spend an already used code again. Inside
+      // the try: if it throws, the boot message below still tells the user
+      // what happened.
+      history.replaceState(null, "", location.pathname + location.search);
+      await exchangeHandoff(handoff[1], handoff[2]);
+      return;
+    }
     if (hash) {
       // The code leaves the address at once: a reload or a Home Screen icon
       // must not spend an already used code again. Inside the try: if it

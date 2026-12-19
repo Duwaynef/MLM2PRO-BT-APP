@@ -1,5 +1,6 @@
 use crate::open_connect::{BallData, OpenConnectApiMessage, ShotDataOptions};
 use crate::state::{BackendCommand, SharedContext};
+use crate::status::PuttingBar;
 use serde::{Deserialize, Deserializer};
 use std::path::Path;
 use std::process::Stdio;
@@ -167,7 +168,7 @@ impl PuttingManager {
             self.manual_stop.store(false, Ordering::SeqCst);
             self.putting_enabled.store(true, Ordering::SeqCst);
             self.ctx.set_putting_enabled(true);
-            self.ctx.set_putting_status("CONNECTED, READY");
+            self.ctx.set_putting_bar(PuttingBar::Ready);
             return;
         }
 
@@ -178,7 +179,7 @@ impl PuttingManager {
             self.ctx
                 .logger
                 .info("Download latest release of ball_tracking program from https://github.com/alleexx/cam-putting-py/releases and unzip to same folder as this program");
-            self.ctx.set_putting_status("PUTTING PROGRAM NOT FOUND");
+            self.ctx.set_putting_bar(PuttingBar::ProgramMissing);
             return;
         }
 
@@ -189,7 +190,7 @@ impl PuttingManager {
 
         self.putting_enabled.store(true, Ordering::SeqCst);
         self.ctx.set_putting_enabled(true);
-        self.ctx.set_putting_status("CONNECTED");
+        self.ctx.set_putting_bar(PuttingBar::Connected);
 
         if !settings.putting.only_launch_when_putting || self.ctx.current_club() == "PT" {
             sleep(Duration::from_millis(500)).await;
@@ -240,7 +241,7 @@ impl PuttingManager {
     pub async fn disable(&self) {
         self.wanted.store(false, Ordering::SeqCst);
         self.ctx.set_putting_wanted(false);
-        self.ctx.set_putting_status("TURNED OFF");
+        self.ctx.set_putting_bar(PuttingBar::Off);
         self.manual_stop.store(true, Ordering::SeqCst);
         self.putting_enabled.store(false, Ordering::SeqCst);
         self.ctx.set_putting_enabled(false);
@@ -261,7 +262,7 @@ impl PuttingManager {
             self.launch_process().await;
         }
         self.ctx
-            .set_putting_status("CONNECTED, READY");
+            .set_putting_bar(PuttingBar::Ready);
     }
 
     pub async fn stop_putting(&self, force: bool) {
@@ -288,10 +289,10 @@ impl PuttingManager {
         {
             self.kill_process().await;
             if !force {
-                self.ctx.set_putting_status("DISCONNECTED");
+                self.ctx.set_putting_bar(PuttingBar::Disconnected);
             }
         } else if settings.putting.auto_hide_putting_when_auto_launch_disabled {
-            self.ctx.set_putting_status("CONNECTED, PUTTER NOT SELECTED");
+            self.ctx.set_putting_bar(PuttingBar::PutterNotSelected);
         }
     }
 
@@ -620,7 +621,7 @@ fn dispatch_putt_shot(
     is_native: bool,
     speed_measured: bool,
 ) {
-    ctx.set_putting_status("PUTT RECEIVED");
+    ctx.set_putting_bar(PuttingBar::PuttReceived);
 
     // The source rules: a recorded round takes the built-in camera only,
     // and only with the multiplier at 1.0. Pureplay's written permission
@@ -632,7 +633,7 @@ fn dispatch_putt_shot(
         crate::state::ShotSource::ExternalPutting
     };
     if ctx.tournament_refuse(source) || ctx.pureplay_refuse(source) {
-        ctx.set_putting_status("CONNECTED");
+        ctx.set_putting_bar(PuttingBar::Connected);
         return;
     }
 
@@ -644,7 +645,7 @@ fn dispatch_putt_shot(
                     "Rejecting invalid putt data: speed={}, spin={}, hla={}",
                     putt_ball.ball_speed, putt_ball.total_spin, putt_ball.launch_direction
                 ));
-                ctx.set_putting_status("CONNECTED");
+                ctx.set_putting_bar(PuttingBar::Connected);
             } else {
                 let settings = ctx.get_settings();
                 let shot_num = ctx.next_shot_number();
@@ -701,11 +702,11 @@ fn dispatch_putt_shot(
                     }),
                     ..msg
                 })));
-                ctx.set_putting_status("SHOT SENT");
+                ctx.set_putting_bar(PuttingBar::ShotSent);
             }
         }
     } else {
-        ctx.set_putting_status("CONNECTED");
+        ctx.set_putting_bar(PuttingBar::Connected);
         ctx.logger.info(if is_native {
             "Not sending native putt because selected club is not putter"
         } else {
@@ -718,7 +719,7 @@ fn dispatch_putt_shot(
     tokio::spawn(async move {
         sleep(Duration::from_secs(2)).await;
         if enabled_reset.load(Ordering::SeqCst) {
-            ctx_reset.set_putting_status("CONNECTED, READY");
+            ctx_reset.set_putting_bar(PuttingBar::Ready);
         }
     });
 }
@@ -909,7 +910,8 @@ mod tests {
 
     #[tokio::test]
     async fn saved_putting_settings_apply_at_once() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-putting-{}", rand::random::<u64>()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("putting");
+        let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
@@ -953,7 +955,8 @@ mod tests {
 
     #[tokio::test]
     async fn auto_close_and_other_clubs_leave_built_in_putting_on() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-putting-{}", rand::random::<u64>()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("putting");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let mgr = PuttingManager::new(ctx.clone());
@@ -976,11 +979,12 @@ mod tests {
     /// Selecting the putter in the simulator must not turn putting on.
     #[tokio::test]
     async fn the_putter_does_not_start_putting_that_is_turned_off() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-putting-{}", rand::random::<u64>()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("putting");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let mgr = PuttingManager::new(ctx.clone());
-        let shown = || ctx.read_ui(|ui| (ui.putting_enabled, ui.putting_status.clone()));
+        let shown = || ctx.read_ui(|ui| (ui.putting_enabled, ui.putting_bar.phrase().to_string()));
         for native in [true, false] {
             ctx.update_settings(|s| s.putting.use_native_putting = native);
             let before = shown();
@@ -1021,7 +1025,8 @@ mod tests {
     /// `0.0.0.0`), and serve a real HTTP POST through the running receiver.
     #[tokio::test]
     async fn putting_receiver_binds_wildcard_and_serves_live_post() {
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("def03-live");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-def03-live-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1079,27 +1084,28 @@ mod tests {
         );
 
         // The putt was dispatched through the live receiver.
-        assert_eq!(ctx.snapshot().putting_status, "SHOT SENT");
+        assert_eq!(ctx.snapshot().putting_bar, PuttingBar::ShotSent);
 
         mgr.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The guard rides along in the tuple: it removes the folder when the
+    /// test drops it, panics included.
     fn putt_ctx(
         tag: &str,
     ) -> (
+        crate::testdirs::TempDirGuard,
         crate::state::SharedContext,
         Arc<AtomicBool>,
         tokio::sync::mpsc::UnboundedReceiver<BackendCommand>,
     ) {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let dir = std::env::temp_dir().join(format!(
-            "mlm2pro-putt-{tag}-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        let temp_guard =
+            crate::testdirs::TempDirGuard::new(&format!("putt-{tag}"));
+        let dir = temp_guard.path().to_path_buf();
         let ctx = crate::state::SharedContext::new_in_dir(dir, cmd_tx);
-        (ctx, Arc::new(AtomicBool::new(true)), cmd_rx)
+        (temp_guard, ctx, Arc::new(AtomicBool::new(true)), cmd_rx)
     }
 
     async fn sent_putt(
@@ -1116,7 +1122,7 @@ mod tests {
     /// and Tournament Mode by the setting does not hold it back.
     #[tokio::test]
     async fn a_slow_putt_goes_out_as_it_was_measured() {
-        let (ctx, enabled, mut rx) = putt_ctx("slow");
+        let (_keep, ctx, enabled, mut rx) = putt_ctx("slow");
         dispatch_putt_shot(
             &ctx,
             &enabled,
@@ -1150,7 +1156,7 @@ mod tests {
     /// estimate by the setting, and refused by a recorded round.
     #[tokio::test]
     async fn a_multiplied_putt_is_an_estimate_and_a_round_refuses_it() {
-        let (ctx, enabled, mut rx) = putt_ctx("multiplier");
+        let (_keep, ctx, enabled, mut rx) = putt_ctx("multiplier");
         // By the setting it still goes out.
         dispatch_putt_shot(
             &ctx,
@@ -1224,7 +1230,7 @@ mod tests {
     /// estimates.
     #[tokio::test]
     async fn external_putts_follow_the_source_rules() {
-        let (ctx, enabled, mut rx) = putt_ctx("external");
+        let (_keep, ctx, enabled, mut rx) = putt_ctx("external");
         // By the setting: out as estimates.
         dispatch_putt_shot(
             &ctx,
@@ -1281,7 +1287,7 @@ mod tests {
     /// camera stays.
     #[tokio::test]
     async fn a_pureplay_session_refuses_external_putting_only() {
-        let (ctx, enabled, mut rx) = putt_ctx("pureplay");
+        let (_keep, ctx, enabled, mut rx) = putt_ctx("pureplay");
         ctx.set_pureplay_session(true);
 
         // External: refused, with the Pureplay reason.
@@ -1340,7 +1346,7 @@ mod tests {
     /// refuses the shot; at 1.0 the measured speed and direction go out.
     #[tokio::test]
     async fn pureplay_open_connect_takes_the_putt_only_at_multiplier_one() {
-        let (ctx, enabled, mut rx) = putt_ctx("pureplay-oc");
+        let (_keep, ctx, enabled, mut rx) = putt_ctx("pureplay-oc");
         ctx.update_settings(|s| {
             s.open_connect.simulator = crate::settings::Simulator::PureplayOpenConnect;
         });

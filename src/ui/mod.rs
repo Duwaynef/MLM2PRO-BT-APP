@@ -13,15 +13,15 @@ pub mod replay_browser;
 pub mod theme;
 pub mod video_tiles;
 pub mod window_place;
-pub use theme::{status_banner, status_banner_with};
 
-mod about;
+pub(crate) mod about;
 mod ball_picker;
 mod camera_controls;
 mod debug;
 mod ffmpeg_notice;
-mod home;
+pub(crate) mod home;
 mod last_shot_window;
+pub mod metric_picker;
 mod log_export_window;
 mod network_search;
 mod panel;
@@ -51,9 +51,43 @@ const KOFI_BLUE: egui::Color32 = egui::Color32::from_rgb(41, 171, 226);
 /// The main window cannot be made smaller.
 pub const MIN_MAIN_SIZE: [f32; 2] = [960.0, 560.0];
 
-/// The second video of a shot comes 2 to 4 s after the first. Do not wait longer
-/// than this for one that may never come.
-const VIDEO_WAIT: Duration = Duration::from_secs(10);
+/// The second video of a shot comes a few seconds after the first — the
+/// garage logs of 18 Dec 2026 show it 3, 3, 4, 8 and 8 s after the first.
+/// Do not wait longer than this for one that may never come.
+const VIDEO_WAIT: Duration = Duration::from_secs(15);
+
+/// Test hook: the wait a wanted video gets, [`VIDEO_WAIT`] unless a test
+/// shortened it. Shortening runs the give-up path inside a test.
+#[cfg(test)]
+static VIDEO_WAIT_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+
+/// The wait a shot's wanted video gets before the replay gives up on it:
+/// [`VIDEO_WAIT`], or what a test shortened it to.
+pub(crate) fn video_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = *VIDEO_WAIT_OVERRIDE.lock().unwrap() {
+        return wait;
+    }
+    VIDEO_WAIT
+}
+
+/// Test hook: shortens [`VIDEO_WAIT`] for as long as the guard lives.
+#[cfg(test)]
+pub(crate) fn shorten_video_wait_for_tests(wait: Duration) -> VideoWaitGuard {
+    *VIDEO_WAIT_OVERRIDE.lock().unwrap() = Some(wait);
+    VideoWaitGuard
+}
+
+/// Restores [`VIDEO_WAIT`] on drop.
+#[cfg(test)]
+pub(crate) struct VideoWaitGuard;
+
+#[cfg(test)]
+impl Drop for VideoWaitGuard {
+    fn drop(&mut self) {
+        *VIDEO_WAIT_OVERRIDE.lock().unwrap() = None;
+    }
+}
 
 /// Opens the main window where the user left it.
 pub fn main_window_memory(ctx: &SharedContext) -> WindowMemory {
@@ -69,12 +103,17 @@ struct PendingReplay {
 }
 
 /// Whether `shot` has the videos to show, as far as it will get them.
-fn has_wanted_videos(shot: &StoredShot, view: ReplayAngle, wait_for_both: bool) -> bool {
+pub(crate) fn has_wanted_videos(
+    shot: &StoredShot,
+    view: ReplayAngle,
+    wait_for_both: bool,
+    shots: Option<&std::path::Path>,
+) -> bool {
     // Putts are filmed by the webcam alone.
     if shot.video_count() == 0 || shot.shot.club == "PT" {
         return true;
     }
-    view.available(shot) || (view == ReplayAngle::SideBySide && !wait_for_both)
+    view.available(shot, shots) || (view == ReplayAngle::SideBySide && !wait_for_both)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +189,10 @@ pub struct AppShell {
     settings_transfer: Option<settings_transfer::Transfer>,
     log_export: log_export_window::LogExport,
     putting_tracker: Arc<crate::putting_tracker::NativePuttingTracker>,
+    /// The last "a putt is being tracked" value handed to the backend, so the
+    /// phone-triggered update refusal can wait for a live putt (K2) without
+    /// asking every frame.
+    putt_busy_reported: bool,
     show_putting_window: bool,
     /// What [`putting_follows_club`] said last.
     putting_follow: Option<bool>,
@@ -218,6 +261,7 @@ impl AppShell {
                     replay_ctx.send(BackendCommand::AttachPuttReplay(clip));
                 })),
         );
+        let putt_busy_reported = false;
         // A clip attached before the shell existed must not pop a window late.
         let last_replay_prompt = ctx.read_ui(|ui| ui.replay_prompt_seq);
         let main_window = main_window_memory(&ctx);
@@ -259,6 +303,7 @@ impl AppShell {
             settings_transfer: None,
             log_export: Default::default(),
             putting_tracker,
+            putt_busy_reported,
             show_putting_window: false,
             putting_follow: None,
             putting_window_state,
@@ -311,17 +356,37 @@ impl AppShell {
         settings::monitor_changed(egui_ctx);
     }
 
-    /// Restyle every window as soon as a theme setting changes.
+    /// Restyle every window as soon as a theme setting changes. While the
+    /// Settings page is editing a custom theme, the draft's colours stand in
+    /// for the saved ones, so every open window repaints live during a drag;
+    /// the change is saved once on release, through the page's own commit.
     fn sync_theme(
         &mut self,
         egui_ctx: &egui::Context,
         settings: &crate::settings::ApplicationSettings,
     ) {
-        let key = theme::theme_key(settings);
+        let mut key = theme::theme_key(settings);
+        if let Some(colors) = self.theme_preview(settings) {
+            key.0 = theme::ThemeSource::Custom(colors);
+        }
         if self.applied_theme != Some(key) {
             theme::apply(egui_ctx, key);
             self.applied_theme = Some(key);
         }
+    }
+
+    /// The custom slot's colours as the Settings page is editing them, when a
+    /// custom theme is active there; `None` at every other time.
+    fn theme_preview(
+        &self,
+        settings: &crate::settings::ApplicationSettings,
+    ) -> Option<theme::BaseColors> {
+        if self.page != ActivePage::Settings {
+            return None;
+        }
+        let slot = settings.theme.custom_slot()?;
+        let draft = &self.settings_draft.application_settings;
+        Some(draft.custom_theme(slot)?.base_colors())
     }
 
     /// Show the built-in Putting viewport and raise it (shared by the top-bar
@@ -375,21 +440,6 @@ impl AppShell {
         theme::focus_window(egui_ctx, sessions::viewport_id());
     }
 
-    /// Open or focus the simulator chooser window (the Home card's "Choose...").
-    pub fn open_simulator_chooser(&mut self, egui_ctx: &egui::Context) {
-        if self.chooser_window.is_none() {
-            let (saved, rows) = self.ctx.read_ui(|ui| {
-                (
-                    ui.settings.open_connect.simulator_window.clone(),
-                    ui.simulator_choices.len(),
-                )
-            });
-            self.chooser_window =
-                Some(simulator_chooser::ChooserWindow::open(egui_ctx, saved, rows));
-        }
-        theme::focus_window(egui_ctx, simulator_chooser::viewport_id());
-    }
-
     /// Open the chooser while the search waits for a pick; close it when the
     /// phase leaves Choosing. A new chooser round opens it again.
     fn sync_chooser_window(&mut self, egui_ctx: &egui::Context, ui_state: &UiState) {
@@ -414,6 +464,16 @@ impl AppShell {
     /// Open the dedicated per-shot replay viewport (Recent Shots replay button).
     pub fn open_shot_replay(&mut self, shot: &StoredShot, egui_ctx: &egui::Context) {
         let view = self.ctx.read_ui(|ui| ui.settings.video.replay_view);
+        // A new shot while the window is open switches what it plays: the
+        // change is logged, with the shot's id, before the old one stops.
+        if let Some(previous) = &self.shot_replay_state {
+            if previous.shot_id != shot.id {
+                self.ctx.logger.info(format!(
+                    "Shot Replay: switched from {} to {} (the window stays open)",
+                    previous.shot_id, shot.id
+                ));
+            }
+        }
         let next = replay_window::ShotReplayWindowState::open(shot, view);
         if let Some(mut previous) = self.shot_replay_state.replace(next) {
             previous.stop_all(&self.ctx);
@@ -435,10 +495,22 @@ impl AppShell {
         theme::focus_window(egui_ctx, last_shot_window::last_shot_viewport_id());
     }
 
+    /// Open the Last Shot window with the Customize panel open: the Settings
+    /// page's "Customize..." button.
+    pub fn open_last_shot_panel(&mut self, egui_ctx: &egui::Context) {
+        if self.last_shot_state.is_none() {
+            self.last_shot_state = Some(last_shot_window::LastShotWindowState::new());
+        }
+        if let Some(state) = &mut self.last_shot_state {
+            state.customize = true;
+        }
+        theme::focus_window(egui_ctx, last_shot_window::last_shot_viewport_id());
+    }
+
     /// Act on [`UiState::replay_prompt_seq`]: the backend attached a fresh
-    /// shot video and "Open Shot Replay After Each Shot" is on. Play it in the
-    /// popup or the Shot Replay window once the wanted videos are there. An open
-    /// player takes up a second video on its own.
+    /// shot video and the "After Each Shot" choice is not "Don't Show". Play
+    /// it in the popup or the Shot Replay window once the wanted videos are
+    /// there. An open player takes up a second video on its own.
     fn sync_shot_replay_prompt(&mut self, egui_ctx: &egui::Context, ui_state: &UiState) {
         if ui_state.replay_prompt_seq != self.last_replay_prompt {
             self.last_replay_prompt = ui_state.replay_prompt_seq;
@@ -451,7 +523,7 @@ impl AppShell {
             if let Some(shot_id) = shot_id.filter(|id| !waits(id)) {
                 self.pending_replay = Some(PendingReplay {
                     shot_id,
-                    deadline: Instant::now() + VIDEO_WAIT,
+                    deadline: Instant::now() + video_wait(),
                 });
             }
         }
@@ -471,10 +543,30 @@ impl AppShell {
         } else {
             video.replay_view
         };
-        if !has_wanted_videos(&shot, view, video.replay_wait_for_both)
-            && Instant::now() < pending.deadline
-        {
+        let wanted = has_wanted_videos(
+            &shot,
+            view,
+            video.replay_wait_for_both,
+            Some(&self.ctx.shots_dir()),
+        );
+        if !wanted && Instant::now() < pending.deadline {
             egui_ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        // The video the user picked never arrived — a failed transfer or a
+        // monitor without that camera. Nothing opens and nothing stands in
+        // for it: the shot keeps its normal no-video state, and the next
+        // shot is not blocked. A clip that turns up later prompts again,
+        // and opens then. (Both videos with the wait on, one never came:
+        // open with what there is — the popup waits for the expected clip
+        // on its own.)
+        if !wanted && view != ReplayAngle::SideBySide {
+            self.ctx.logger.info(format!(
+                "Shot Replay: {} has no {} video; the replay stays closed",
+                pending.shot_id,
+                view.setting_label()
+            ));
+            self.pending_replay = None;
             return;
         }
         self.pending_replay = None;
@@ -495,13 +587,41 @@ impl AppShell {
         if self.replay_popup.as_ref().is_some_and(adjusting) {
             return;
         }
+        let was = self
+            .replay_popup
+            .as_ref()
+            .and_then(|popup| popup.shot_id().map(str::to_string));
         let next = replay_popup::ReplayPopup::play(shot, &ui_state.settings.video);
         if let Some(mut previous) = self.replay_popup.replace(next) {
             previous.stop();
         }
+        // The popup that was showing moves to the new shot: both the change
+        // and the opening are logged, with the shot's id.
+        if let Some(was) = was.filter(|was| *was != shot.id) {
+            self.ctx
+                .logger
+                .info(format!("Shot Replay: popup switched from {was} to {}", shot.id));
+        }
         self.ctx
             .logger
             .info(format!("Shot Replay: popup for {}", shot.id));
+    }
+
+    /// Draw the popup; once it is done with, log its closing with the shot's
+    /// id and drop it.
+    fn render_replay_popup(&mut self, ui_state: &UiState, egui_ctx: &egui::Context) {
+        if let Some(popup) = &mut self.replay_popup {
+            if !popup.render(&self.ctx, ui_state, egui_ctx) {
+                let closed = popup.shot_id().map(str::to_string);
+                popup.stop();
+                self.replay_popup = None;
+                if let Some(id) = closed {
+                    self.ctx
+                        .logger
+                        .info(format!("Shot Replay: popup closed ({id})"));
+                }
+            }
+        }
     }
 
     /// Let the user drag the popup to its place, with the last video in it.
@@ -825,6 +945,19 @@ fn putting_follows_club(state: &UiState) -> Option<bool> {
 
 impl eframe::App for AppShell {
     fn update(&mut self, egui_ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The built-in tracker's place, reported to the backend so a
+        // phone-triggered update waits for a live putt instead of cutting it
+        // off (K2). Reported on change only.
+        let tracker_state = self.putting_tracker.snapshot().state;
+        let putt_busy = matches!(
+            tracker_state,
+            crate::putting_tracker::TrackerState::Tracking
+                | crate::putting_tracker::TrackerState::Cooldown
+        );
+        if putt_busy != self.putt_busy_reported {
+            self.putt_busy_reported = putt_busy;
+            self.ctx.set_putt_in_progress(putt_busy);
+        }
         let ui_state = self.ctx.snapshot();
         // An update installation or a requested exit is never held up by
         // unsaved text: it is discarded.
@@ -915,36 +1048,83 @@ impl eframe::App for AppShell {
                             }
                             ui.add_space(6.0);
 
-                            // Global collapse toggle for the three Home panels, kept
-                            // in the toolbar so the Home page reclaims the space.
-                            // On other pages it is invisible but still takes its
-                            // exact space, so the tabs never move.
-                            let on_home = self.page == ActivePage::Home;
-                            let panels_resp = ui.add_visible(
-                                on_home,
+                            // The Home cards' state is a saved setting this
+                            // button cycles through: drawn, collapsed, or in
+                            // the top bar. On other pages it is invisible but
+                            // still takes its exact space, so the tabs never
+                            // move; the chips keep their own space after the
+                            // tabs for the same reason.
+                            let cards_state = ui_state.settings.home_panels.cards_state;
+                            let cycle_resp = ui.add(
                                 theme::toolbar_button("", None)
                                     .min_size(egui::vec2(28.0, theme::TOOLBAR_HEIGHT)),
                             );
-                            if on_home {
-                                let cards_open = egui_ctx
-                                    .data(|d| d.get_temp::<bool>(egui::Id::new("home_cards_open")))
-                                    .unwrap_or(true);
-                                theme::draw_panels_icon(
-                                    ui.painter(),
-                                    panels_resp.rect,
-                                    egui_ctx.style().visuals.strong_text_color(),
-                                    cards_open,
-                                );
-                                if panels_resp
-                                    .on_hover_text(if cards_open {
-                                        "Collapse all panels"
-                                    } else {
-                                        "Expand all panels"
-                                    })
-                                    .clicked()
-                                {
+                            draw_cards_state_icon(
+                                ui.painter(),
+                                cycle_resp.rect,
+                                egui_ctx.style().visuals.strong_text_color(),
+                                cards_state,
+                            );
+                            let hover = format!(
+                                "Cards: {} — click for {}",
+                                cards_state.label(),
+                                cards_state.next().label()
+                            );
+                            if cycle_resp.clone().on_hover_text(hover).clicked() {
+                                let next = cards_state.next();
+                                self.ctx.update_settings(|s| s.home_panels.cards_state = next);
+                            }
+                            if cycle_resp.secondary_clicked() {
+                                egui_ctx.data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::new("home_cards_menu"),
+                                        cycle_resp.rect,
+                                    )
+                                });
+                            }
+                            if let Some(anchor) = egui_ctx.data(|d| {
+                                d.get_temp::<egui::Rect>(egui::Id::new("home_cards_menu"))
+                            }) {
+                                let mut chosen = None;
+                                let mut close = false;
+                                egui::Area::new(egui::Id::new("home_cards_menu"))
+                                    .fixed_pos(egui::pos2(anchor.min.x, anchor.max.y + 4.0))
+                                    .order(egui::Order::Tooltip)
+                                    .show(egui_ctx, |ui| {
+                                        egui::Frame::popup(&egui_ctx.style()).show(ui, |ui| {
+                                            ui.set_width(170.0);
+                                            for option in crate::settings::HomeCardsState::ALL {
+                                                if ui
+                                                    .selectable_label(
+                                                        option == cards_state,
+                                                        option.label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    chosen = Some(option);
+                                                    close = true;
+                                                }
+                                            }
+                                        });
+                                    });
+                                let outside = egui_ctx.input(|i| {
+                                    i.key_pressed(egui::Key::Escape)
+                                        || (i.pointer.any_pressed()
+                                            && !anchor.contains(
+                                                i.pointer
+                                                    .interact_pos()
+                                                    .unwrap_or(egui::pos2(-99.0, -99.0)),
+                                            ))
+                                });
+                                if close {
+                                    if let Some(option) = chosen {
+                                        self.ctx
+                                            .update_settings(|s| s.home_panels.cards_state = option);
+                                    }
+                                }
+                                if close || outside {
                                     egui_ctx.data_mut(|d| {
-                                        d.insert_temp(egui::Id::new("home_cards_open"), !cards_open)
+                                        d.remove::<egui::Rect>(egui::Id::new("home_cards_menu"))
                                     });
                                 }
                             }
@@ -983,6 +1163,26 @@ impl eframe::App for AppShell {
                                 self.goto_page(ActivePage::Help, &ui_state);
                             }
 
+                            // In the top-bar state the status cards live in
+                            // the toolbar as chips. Home always has them;
+                            // other pages take them only with room to spare,
+                            // so the minimum window never scrolls to the
+                            // dots, and the tabs never move.
+                            let chips_fit = self.page == ActivePage::Home
+                                || egui_ctx.screen_rect().width() >= 1000.0;
+                            if cards_state == crate::settings::HomeCardsState::TopBar && chips_fit {
+                                // The chips decide the Ko-fi icon stage for
+                                // this frame and size themselves against it.
+                                home::chips(self, egui_ctx, ui, &ui_state);
+                            } else {
+                                egui_ctx
+                                    .data_mut(|d| d.insert_temp(egui::Id::new("home_kofi_icon"), false));
+                            }
+
+                            // The real width of the right button group,
+                            // measured as it draws; the Home chips size
+                            // themselves against it on the next frame.
+                            let mut right_w_measured = 0.0_f32;
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1018,7 +1218,54 @@ impl eframe::App for AppShell {
 
                                     ui.add_space(4.0);
 
-                                    if ui
+                                    // With the chips in the bar and the room
+                                    // tight, Ko-fi becomes a small cup icon —
+                                    // still a button, still never removed.
+                                    let kofi_icon = egui_ctx
+                                        .data(|d| {
+                                            d.get_temp::<bool>(egui::Id::new("home_kofi_icon"))
+                                        })
+                                        .unwrap_or(false);
+                                    if kofi_icon {
+                                        let resp = ui.add(
+                                            egui::Button::new("")
+                                                .fill(KOFI_BLUE)
+                                                .corner_radius(theme::TOOLBAR_CORNER_RADIUS)
+                                                .min_size(egui::vec2(28.0, theme::TOOLBAR_HEIGHT)),
+                                        );
+                                        let c = resp.rect.center();
+                                        let white = theme::on_status(egui_ctx, KOFI_BLUE);
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_center_size(
+                                                c + egui::vec2(-1.5, 0.0),
+                                                egui::vec2(11.0, 8.0),
+                                            ),
+                                            egui::CornerRadius::same(2),
+                                            white,
+                                        );
+                                        ui.painter().circle_stroke(
+                                            c + egui::vec2(5.5, -0.5),
+                                            3.0,
+                                            egui::Stroke::new(1.5_f32, white),
+                                        );
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_center_size(
+                                                c + egui::vec2(-1.0, 5.5),
+                                                egui::vec2(14.0, 2.0),
+                                            ),
+                                            egui::CornerRadius::same(1),
+                                            white,
+                                        );
+                                        if resp
+                                            .on_hover_text("Tip your devs so they keep the lights on")
+                                            .clicked()
+                                        {
+                                            let _ = crate::external::open_url(
+                                                Some(&self.ctx.logger),
+                                                "https://ko-fi.com/D1D8VL7RV",
+                                            );
+                                        }
+                                    } else if ui
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new("Buy me a coffee")
@@ -1037,8 +1284,28 @@ impl eframe::App for AppShell {
                                             "https://ko-fi.com/D1D8VL7RV",
                                         );
                                     }
+                                    right_w_measured = ui.max_rect().max.x - ui.min_rect().min.x;
                                 },
                             );
+                            // The full width with the coffee text, so the
+                            // chips' icon-stage decision does not flap
+                            // between the two right-group widths. The saving
+                            // is measured outside the data lock: it reads the
+                            // style, and a read inside the write would
+                            // deadlock the same thread.
+                            let kofi_now = egui_ctx
+                                .data(|d| {
+                                    d.get_temp::<bool>(egui::Id::new("home_kofi_icon"))
+                                })
+                                .unwrap_or(false);
+                            let saving = if kofi_now { home::kofi_saving(ui) } else { 0.0 };
+                            egui_ctx.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("home_right_w"), right_w_measured);
+                                d.insert_temp(
+                                    egui::Id::new("home_right_w_full"),
+                                    right_w_measured + saving,
+                                );
+                            });
                         });
                     });
             });
@@ -1117,12 +1384,7 @@ impl eframe::App for AppShell {
             }
         }
 
-        if let Some(popup) = &mut self.replay_popup {
-            if !popup.render(&self.ctx, &ui_state, egui_ctx) {
-                popup.stop();
-                self.replay_popup = None;
-            }
-        }
+        self.render_replay_popup(&ui_state, egui_ctx);
 
         if self.show_putting_window {
             let still_open = putting_window::render(
@@ -1221,9 +1483,9 @@ fn update_button(ctx: &SharedContext, ui: &mut egui::Ui, state: &UiState) {
     } else {
         "Update Available".to_string()
     };
-    let text_color = theme::on_status(ui.ctx(), theme::DANGER);
+    let text_color = theme::on_status(ui.ctx(), theme::error(ui.ctx()));
     let button = egui::Button::new(egui::RichText::new(label).color(text_color).strong())
-        .fill(theme::DANGER)
+        .fill(theme::error(ui.ctx()))
         .corner_radius(14.0);
     let self_update = update.can_self_update();
     let hover = if self_update {
@@ -1269,6 +1531,40 @@ fn load_kofi_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("kofi_btn", color_image, egui::TextureOptions::LINEAR))
 }
 
+
+/// The toolbar icon of the Home cards' state: three bars drawn, one bar
+/// collapsed, or the cards up in the bar itself.
+fn draw_cards_state_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: egui::Color32,
+    state: crate::settings::HomeCardsState,
+) {
+    let w = rect.width() * 0.6;
+    let x = rect.center().x - w / 2.0;
+    let bar = |y: f32, h: f32| {
+        painter.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
+            egui::CornerRadius::same(1),
+            color,
+        );
+    };
+    match state {
+        crate::settings::HomeCardsState::Expanded => {
+            bar(rect.center().y - 7.0, 3.0);
+            bar(rect.center().y - 1.5, 3.0);
+            bar(rect.center().y + 4.0, 3.0);
+        }
+        crate::settings::HomeCardsState::Collapsed => {
+            bar(rect.center().y - 1.5, 3.0);
+        }
+        crate::settings::HomeCardsState::TopBar => {
+            bar(rect.min.y + 7.0, 3.0);
+            painter.circle_filled(rect.center() + egui::vec2(0.0, 4.0), 2.0, color);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1279,7 +1575,8 @@ mod tests {
     /// unsaved edits.
     #[test]
     fn the_draft_follows_the_live_settings() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-draft-sync-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("draft-sync");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -1317,7 +1614,8 @@ mod tests {
     async fn a_switch_asks_while_the_unit_is_up_and_not_while_it_is_down() {
         use crate::launch_monitor::{MonitorCommand, MonitorServices};
 
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("switch-ask");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-switch-ask-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1461,7 +1759,8 @@ mod tests {
     /// exit that must not wait discards it instead.
     #[test]
     fn unsaved_text_asks_before_leaving_the_page_or_closing() {
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("unsaved-ask");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-unsaved-ask-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1596,7 +1895,8 @@ mod tests {
     /// it, and a switch confirmed before the text is not asked again.
     #[test]
     fn unsaved_question_save_cancel_and_the_confirmed_switch() {
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("unsaved-q");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-unsaved-q-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1714,7 +2014,8 @@ mod tests {
     /// texts (A.7): they cannot be saved or asked about any more.
     #[test]
     fn monitor_swap_drops_the_old_monitors_texts() {
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("swap-drop");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-swap-drop-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1757,7 +2058,8 @@ mod tests {
 
     #[test]
     fn putting_window_follows_the_putter_with_its_camera() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-ui-putting-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("ui-putting");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         // No such camera: the tracker keeps trying, which is all that matters.
@@ -1855,6 +2157,117 @@ mod tests {
         ctx.drain_shot_store();
     }
 
+    /// The video windows log what they do with a shot, with the shot's id:
+    /// the popup opens, switches to a newer shot and closes; the replay
+    /// window switches and closes. The app log can tell when each window
+    /// came and went for which shot.
+    #[test]
+    fn the_video_windows_log_their_shots() {
+        // The popup opens only where ffmpeg exists (the sync gates it on
+        // one); a machine without one takes the window path and this
+        // test's premise is absent.
+        if crate::video::find_ffmpeg_for_host().is_none() {
+            eprintln!("skipped: no ffmpeg on this machine");
+            return;
+        }
+        let temp_guard = crate::testdirs::TempDirGuard::new("window-logs");
+        let dir = temp_guard.path().to_path_buf();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let egui_ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        let mut app = AppShell::new(&cc, ctx.clone());
+        ctx.update_settings(|s| {
+            s.video.auto_open_shot_replay = true;
+            s.video.replay_as_popup = true;
+        });
+        let record = || crate::measurement::ShotRecord {
+            shot_number: 1,
+            result: "Good".into(),
+            club: "7I".into(),
+            ..Default::default()
+        };
+        ctx.record_shot(record());
+        let first = ctx.snapshot().shot_store[0].id.clone();
+        ctx.record_shot(record());
+        let second = ctx
+            .snapshot()
+            .shot_store
+            .iter()
+            .find(|shot| shot.id != first)
+            .expect("the second shot")
+            .id
+            .clone();
+
+        let prompt = |app: &mut AppShell, id: &str| {
+            ctx.update_ui(|ui| {
+                ui.replay_prompt_seq += 1;
+                ui.replay_prompt_shot = Some(id.to_string());
+            });
+            app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
+        };
+
+        // The popup opens on the first shot, and the opening is logged.
+        prompt(&mut app, &first);
+        assert!(app.replay_popup.is_some(), "the popup opened");
+        let logged = ctx.logger.snapshot_arc().to_string();
+        assert!(
+            logged.contains(&format!("Shot Replay: popup for {first}")),
+            "{logged}"
+        );
+
+        // A newer shot: the popup switches, and both the switch and the new
+        // opening are logged.
+        prompt(&mut app, &second);
+        let logged = ctx.logger.snapshot_arc().to_string();
+        assert!(
+            logged.contains(&format!(
+                "Shot Replay: popup switched from {first} to {second}"
+            )),
+            "{logged}"
+        );
+        assert!(
+            logged.contains(&format!("Shot Replay: popup for {second}")),
+            "{logged}"
+        );
+
+        // The replay window logs the switch and the close, with the ids.
+        let store = ctx.snapshot();
+        let shot_a = store.shot_store.iter().find(|s| s.id == first).cloned().unwrap();
+        let shot_b = store.shot_store.iter().find(|s| s.id == second).cloned().unwrap();
+        app.open_shot_replay(&shot_a, &egui_ctx);
+        app.open_shot_replay(&shot_b, &egui_ctx);
+        let logged = ctx.logger.snapshot_arc().to_string();
+        assert!(
+            logged.contains(&format!(
+                "Shot Replay: switched from {first} to {second} (the window stays open)"
+            )),
+            "{logged}"
+        );
+        app.shot_replay_state
+            .as_mut()
+            .expect("the window is open")
+            .stop_all(&ctx);
+        let logged = ctx.logger.snapshot_arc().to_string();
+        assert!(
+            logged.contains(&format!("Shot Replay: closed {second} (decoders stopped")),
+            "{logged}"
+        );
+
+        // The shot goes away: the popup closes, and the close is logged.
+        ctx.update_ui(|ui| ui.shot_store = std::sync::Arc::new(Vec::new()));
+        app.render_replay_popup(&ctx.snapshot(), &egui_ctx);
+        assert!(app.replay_popup.is_none(), "the popup is gone");
+        let logged = ctx.logger.snapshot_arc().to_string();
+        assert!(
+            logged.contains(&format!("Shot Replay: popup closed ({second})")),
+            "{logged}"
+        );
+
+        // The shot-store worker finishes before the guard deletes the folder.
+        ctx.drain_shot_store();
+    }
+
     #[test]
     fn a_replay_waits_for_the_videos_it_is_to_show() {
         let shot = |club: &str, clips: [bool; 2]| {
@@ -1883,13 +2296,108 @@ mod tests {
         use ReplayAngle::{Angle1, Angle2, SideBySide};
         let first = shot("7I", [true, false]);
         let both = shot("7I", [true, true]);
-        assert!(has_wanted_videos(&first, SideBySide, false), "at once");
-        assert!(!has_wanted_videos(&first, SideBySide, true));
-        assert!(has_wanted_videos(&both, SideBySide, true));
-        assert!(has_wanted_videos(&first, Angle1, true));
-        assert!(!has_wanted_videos(&first, Angle2, false));
+        assert!(has_wanted_videos(&first, SideBySide, false, None), "at once");
+        assert!(!has_wanted_videos(&first, SideBySide, true, None));
+        assert!(has_wanted_videos(&both, SideBySide, true, None));
+        assert!(has_wanted_videos(&first, Angle1, true, None));
+        assert!(!has_wanted_videos(&first, Angle2, false, None));
         let putt = shot("PT", [true, false]);
-        assert!(has_wanted_videos(&putt, SideBySide, true), "has only one");
+        assert!(has_wanted_videos(&putt, SideBySide, true, None), "has only one");
+    }
+
+    /// A single video choice waits for its video and opens with nothing
+    /// else: while the impact clip is on its way the window stays closed,
+    /// and when the wait runs out with the clip never coming — a failed
+    /// transfer or a monitor without that camera — it stays closed for good
+    /// rather than opening with the other video or an empty view. The next
+    /// prompt, once the clip is there, opens; nothing was blocked.
+    #[test]
+    fn a_single_video_choice_never_opens_without_its_own_video() {
+        let _guard = crate::testdirs::TempDirGuard::new("ui-replay-single");
+        let dir = _guard.path().to_path_buf();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let egui_ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        let mut app = AppShell::new(&cc, ctx.clone());
+
+        // Impact only, in the window the prompt opens.
+        ctx.update_settings(|s| {
+            s.video.auto_open_shot_replay = true;
+            s.video.replay_view = ReplayAngle::Angle2;
+        });
+        ctx.record_shot(crate::measurement::ShotRecord {
+            shot_number: 1,
+            result: "Good".into(),
+            club: "7I".into(),
+            smash_factor: 1.38,
+            club_speed: 85.0,
+            ball_speed: 117.3,
+            spin_axis: 0.0,
+            spin_rate: 6500.0,
+            hla: 0.5,
+            vla: 18.0,
+            back_spin: 6500.0,
+            side_spin: 0.0,
+            attack_angle: None,
+            club_path: None,
+            ..Default::default()
+        });
+        let shot_id = ctx.snapshot().shot_store[0].id.clone();
+        // The down-the-line clip is there; the impact clip is not.
+        let Some(swing) = crate::video::clip_tests::sample_clip(
+            &dir, "single-swing", "320x240", 10, 25,
+        ) else {
+            ctx.drain_shot_store();
+            return;
+        };
+        ctx.attach_shot_video(Some(&shot_id), 25, &swing, Some(1));
+
+        // The wait runs out quickly, so the give-up path is reached in-test.
+        let _wait = shorten_video_wait_for_tests(Duration::from_millis(10));
+        let prompt = |app: &mut AppShell| {
+            ctx.update_ui(|ui| {
+                ui.replay_prompt_seq += 1;
+                ui.replay_prompt_shot = Some(shot_id.clone());
+            });
+            app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
+        };
+        prompt(&mut app);
+        assert!(!app.show_shot_replay, "the window waits for the impact clip");
+
+        // The wait is over and the clip never came: still closed — no
+        // substitute, no empty window, and the reason is logged.
+        std::thread::sleep(Duration::from_millis(40));
+        prompt(&mut app);
+        assert!(
+            !app.show_shot_replay,
+            "a missing pick never opens with the other video"
+        );
+
+        // The impact clip turns up later: the window opens then — the shot
+        // was not blocked, and a later shot prompts as usual.
+        let Some(impact) = crate::video::clip_tests::sample_clip(
+            &dir, "single-impact", "240x320", 6, 3,
+        ) else {
+            ctx.drain_shot_store();
+            return;
+        };
+        ctx.attach_shot_video(Some(&shot_id), 3, &impact, Some(2));
+        prompt(&mut app);
+        assert!(app.show_shot_replay, "the clip that came opens the window");
+        assert_eq!(
+            app.shot_replay_state.as_ref().map(|s| s.shot_id.as_str()),
+            Some(shot_id.as_str())
+        );
+
+        // The logged reason for the shot that stayed closed.
+        ctx.logger.flush_now();
+        let log = std::fs::read_to_string(dir.join("appLog.log")).unwrap_or_default();
+        assert!(
+            log.contains("has no Video 2 (Impact) video"),
+            "the closed replay is logged: {log}"
+        );
+        ctx.drain_shot_store();
     }
 
     /// A text on the screen, and the part of the window it may be seen in.
@@ -1898,6 +2406,10 @@ mod tests {
         text: String,
         rect: egui::Rect,
         clip: egui::Rect,
+        /// The colour the shape carries for the text (an explicit RichText
+        /// colour); a plain label's colour is picked by its widget at paint
+        /// time, so it stays `None` here.
+        color: Option<egui::Color32>,
     }
 
     /// A drawn rectangle (a card, a field, a scroll area's content) and the
@@ -1907,6 +2419,7 @@ mod tests {
     struct Framed {
         rect: egui::Rect,
         clip: egui::Rect,
+        fill: egui::Color32,
     }
 
     impl Framed {
@@ -1919,6 +2432,7 @@ mod tests {
                     egui::Shape::Rect(rect) => out.push(Framed {
                         rect: rect.rect,
                         clip,
+                        fill: rect.fill,
                     }),
                     _ => {}
                 }
@@ -1938,10 +2452,15 @@ mod tests {
                 match shape {
                     egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add(s, clip, out)),
                     egui::Shape::Text(text) => {
+                        let color = text
+                            .override_text_color
+                            .or_else(|| text.galley.job.sections.first().map(|s| s.format.color))
+                            .filter(|c| *c != egui::Color32::PLACEHOLDER);
                         out.push(Drawn {
                             text: text.galley.text().to_string(),
                             rect: text.visual_bounding_rect(),
                             clip,
+                            color,
                         })
                     }
                     _ => {}
@@ -1962,6 +2481,10 @@ mod tests {
     struct Screen {
         size: Option<egui::Vec2>,
         windows: std::collections::BTreeMap<String, (egui::Vec2, Vec<Drawn>, Vec<Framed>)>,
+        /// Input events the child viewports are drawn with: the fake window
+        /// renderer builds its own RawInput per viewport, so a wheel or a
+        /// pointer move a test wants inside one has to travel this far.
+        events: Vec<egui::Event>,
     }
 
     /// Draws windows like eframe, except that creating one fails as long as
@@ -1990,6 +2513,7 @@ mod tests {
                 viewport_id: id,
                 viewports: std::iter::once((id, Default::default())).collect(),
                 screen_rect: size.map(|s| egui::Rect::from_min_size(egui::Pos2::ZERO, s)),
+                events: screen.borrow().events.clone(),
                 ..Default::default()
             };
             let output = ctx.run(input, |ctx| (window.viewport_ui_cb)(ctx));
@@ -2008,9 +2532,730 @@ mod tests {
         });
     }
 
+    /// The window's own numbers reach the goals at the review sizes: the
+    /// twelve default values with the video on show numbers at least as big
+    /// as the hitting position needs.
+    #[test]
+    fn the_window_reaches_the_number_goals() {
+        let max = crate::measurement::ShotRecord {
+            shot_number: 15,
+            result: "Good".into(),
+            club: "Driver".into(),
+            smash_factor: 1.48,
+            club_speed: 115.2,
+            ball_speed: 170.5,
+            spin_axis: -2.5,
+            spin_rate: 2600.0,
+            hla: 1.2,
+            vla: 12.4,
+            back_spin: 2590.0,
+            side_spin: -150.0,
+            attack_angle: Some(2.5),
+            club_path: Some(-1.2),
+            carry: Some(265.0),
+            total: Some(285.4),
+            side_carry: Some(-8.2),
+            apex: Some(85.3),
+            descent_angle: Some(38.6),
+            face_angle: Some(0.5),
+            dynamic_loft: Some(11.8),
+            impact_horizontal: Some(0.42),
+            impact_vertical: Some(-0.31),
+        };
+        let stored =
+            crate::shot_store::StoredShot::new("shot-probe".into(), std::time::UNIX_EPOCH, max);
+        let mut test = WindowTest::new("sizeprobe");
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        test.ctx.update_settings(|s| {
+            use crate::settings::LastShotValuePick;
+            use crate::ui::shot_metrics::MetricId;
+            s.video.last_shot_layout.values = vec![
+                LastShotValuePick { id: MetricId::Carry, big: true },
+                LastShotValuePick { id: MetricId::Total, big: true },
+                LastShotValuePick { id: MetricId::BallSpeed, big: true },
+                LastShotValuePick { id: MetricId::SpinRate, big: true },
+                LastShotValuePick { id: MetricId::ClubSpeed, big: false },
+                LastShotValuePick { id: MetricId::Smash, big: false },
+                LastShotValuePick { id: MetricId::LaunchV, big: false },
+                LastShotValuePick { id: MetricId::LaunchH, big: false },
+                LastShotValuePick { id: MetricId::SpinAxis, big: false },
+                LastShotValuePick { id: MetricId::Apex, big: false },
+                LastShotValuePick { id: MetricId::Attack, big: false },
+                LastShotValuePick { id: MetricId::ClubPath, big: false },
+            ];
+        });
+        test.ctx.load_shot_store();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
+            test.resize(w, h);
+            let (_, drawn) = test.window("Last Shot ·");
+            let numbers = [
+                "265", "285", "170.5", "2600", "115.2", "1.48", "12.4", "1.2", "2.5", "85",
+            ];
+            let tallest = drawn
+                .iter()
+                .filter(|d| numbers.contains(&d.text.as_str()))
+                .map(|d| d.rect.height())
+                .fold(0.0_f32, f32::max);
+            let sz = crate::ui::last_shot_window::cards::last_sizes()
+                .unwrap_or_else(|| panic!("{w}x{h}: no values drawn"));
+            let (big_goal, normal_goal) = if w > 1600.0 { (90.0, 52.0) } else { (52.0, 32.0) };
+            assert!(
+                sz.big_font >= big_goal,
+                "{w}x{h}: big number only {:.0}", sz.big_font
+            );
+            assert!(
+                sz.font >= normal_goal,
+                "{w}x{h}: normal number only {:.0}", sz.font
+            );
+            assert!(
+                tallest >= big_goal,
+                "{w}x{h}: drawn number only {tallest:.0} px tall"
+            );
+        }
+    }
+
+    /// The gaps between the value cards are ten pixels both ways, at the
+    /// window's own sizes: the row spacing used to fall back to egui's
+    /// three-pixel default between chunks.
+    #[test]
+    fn the_gaps_between_cards_are_ten_both_ways() {
+        let max = crate::measurement::ShotRecord {
+            shot_number: 15,
+            result: "Good".into(),
+            club: "Driver".into(),
+            smash_factor: 1.48,
+            club_speed: 115.2,
+            ball_speed: 170.5,
+            spin_axis: -2.5,
+            spin_rate: 2600.0,
+            hla: 1.2,
+            vla: 12.4,
+            back_spin: 2590.0,
+            side_spin: -150.0,
+            attack_angle: Some(2.5),
+            club_path: Some(-1.2),
+            carry: Some(265.0),
+            total: Some(285.4),
+            side_carry: Some(-8.2),
+            apex: Some(85.3),
+            descent_angle: Some(38.6),
+            face_angle: Some(0.5),
+            dynamic_loft: Some(11.8),
+            impact_horizontal: Some(0.42),
+            impact_vertical: Some(-0.31),
+        };
+        let stored = crate::shot_store::StoredShot::new(
+            "shot-gaps".into(),
+            std::time::UNIX_EPOCH,
+            max,
+        );
+        let mut test = WindowTest::new("gapsprobe");
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        test.ctx.load_shot_store();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0)] {
+            test.resize(w, h);
+            test.window("Last Shot ·");
+            let cards = crate::ui::last_shot_window::cards::last_card_rects();
+            assert!(!cards.is_empty(), "{w}x{h}: no cards drawn");
+            // Rows: group by their top edge; the gap to the next row is ten.
+            let mut tops: Vec<f32> = cards.iter().map(|(c, _)| c.min.y).collect();
+            tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mut rows: Vec<Vec<f32>> = Vec::new();
+            for t in tops {
+                match rows.last_mut() {
+                    Some(row) if t - row[0] < 1.0 => row.push(t),
+                    _ => rows.push(vec![t]),
+                }
+            }
+            for pair in rows.windows(2) {
+                let gap = pair[1][0] - pair[0][0] - rows_height(&cards, pair[0][0]);
+                assert!(
+                    (gap - 10.0).abs() < 1.5,
+                    "{w}x{h}: vertical gap {gap:.1} between rows"
+                );
+            }
+            // Columns inside a row: the gap to the next card is ten.
+            for row in &rows {
+                let mut xs: Vec<(f32, f32)> = cards
+                    .iter()
+                    .filter(|(c, _)| (c.min.y - row[0]).abs() < 1.0)
+                    .map(|(c, _)| (c.min.x, c.max.x))
+                    .collect();
+                xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                for pair in xs.windows(2) {
+                    let gap = pair[1].0 - pair[0].1;
+                    assert!(
+                        (gap - 10.0).abs() < 1.5,
+                        "{w}x{h}: horizontal gap {gap:.1} between cards"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The height of the row whose cards start at `top`.
+    fn rows_height(cards: &[(egui::Rect, egui::Rect)], top: f32) -> f32 {
+        cards
+            .iter()
+            .filter(|(c, _)| (c.min.y - top).abs() < 1.0)
+            .map(|(c, _)| c.height())
+            .fold(0.0_f32, f32::max)
+    }
+
+    /// Every drawing card's reserved bands stay inside the card, clear of
+    /// each other, with a clear gap under the title and no cut title: the
+    /// real laid-out text and the real card rects, at every size the window
+    /// is reviewed at.
+    #[test]
+    fn the_drawing_bands_stay_inside_their_cards() {
+        let max = crate::measurement::ShotRecord {
+            shot_number: 15,
+            result: "Good".into(),
+            club: "Driver".into(),
+            smash_factor: 1.48,
+            club_speed: 115.2,
+            ball_speed: 170.5,
+            spin_axis: -2.5,
+            spin_rate: 2600.0,
+            hla: 1.2,
+            vla: 12.4,
+            back_spin: 2590.0,
+            side_spin: -150.0,
+            attack_angle: Some(2.5),
+            club_path: Some(-1.2),
+            carry: Some(265.0),
+            total: Some(285.4),
+            side_carry: Some(-8.2),
+            apex: Some(85.3),
+            descent_angle: Some(38.6),
+            face_angle: Some(0.5),
+            dynamic_loft: Some(11.8),
+            impact_horizontal: Some(0.42),
+            impact_vertical: Some(-0.31),
+        };
+        let stored =
+            crate::shot_store::StoredShot::new("shot-bands".into(), std::time::UNIX_EPOCH, max);
+        let mut test = WindowTest::new("bandsprobe");
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        test.ctx.load_shot_store();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        for (w, h) in [
+            (640.0, 480.0),
+            (960.0, 560.0),
+            (1280.0, 720.0),
+            (1920.0, 720.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+        ] {
+            test.resize(w, h);
+            test.window("Last Shot ·");
+            let drawn = crate::ui::last_shot_window::drawings::last_drawing_rects();
+            assert!(!drawn.is_empty(), "{w}x{h}: no drawings drawn");
+            if w >= 1280.0 {
+                // Rects that merely stay apart are not enough: a squashed
+                // card or arrows without room pass every overlap check.
+                assert_eq!(drawn.len(), 3, "{w}x{h}: a drawing is missing");
+                for d in &drawn {
+                    assert!(
+                        d.picture.width() >= 90.0 && d.picture.height() >= 60.0,
+                        "{w}x{h}: squashed picture {d:?}"
+                    );
+                }
+                let direction = drawn.iter().find(|d| d.note.is_some()).expect("the direction");
+                assert_eq!(direction.legend_parts.len(), 3, "{w}x{h}: a legend row is missing");
+                assert!(
+                    direction.picture.height() >= 90.0,
+                    "{w}x{h}: no room for the arrows {direction:?}"
+                );
+            }
+            for d in &drawn {
+                let mut bands: Vec<egui::Rect> = vec![d.title, d.picture];
+                bands.extend(d.legend.iter().copied());
+                if let Some(v) = d.value {
+                    bands.push(v);
+                }
+                if let Some(n) = d.note {
+                    bands.push(n);
+                }
+                for b in &bands {
+                    assert!(
+                        d.card.contains_rect(*b),
+                        "{w}x{h}: band {b:?} leaves the card {d:?}"
+                    );
+                }
+                for i in 0..bands.len() {
+                    for j in i + 1..bands.len() {
+                        assert!(
+                            !bands[i].intersects(bands[j]),
+                            "{w}x{h}: bands overlap: {:?} vs {:?}",
+                            bands[i],
+                            bands[j]
+                        );
+                    }
+                }
+                assert!(
+                    d.title_w <= d.card.width() - 24.0 + 0.5,
+                    "{w}x{h}: title cut: {} wide in {:?}",
+                    d.title_w,
+                    d.card
+                );
+                for (name, value) in &d.legend_parts {
+                    assert!(
+                        d.card.contains_rect(*name) && d.card.contains_rect(*value),
+                        "{w}x{h}: legend text leaves the card {d:?}"
+                    );
+                    assert!(
+                        !name.intersects(*value) && value.min.x - name.max.x >= 8.0,
+                        "{w}x{h}: legend name runs into its value: {name:?} vs {value:?}"
+                    );
+                }
+                if let Some(v) = d.value {
+                    assert!(
+                        v.min.y - d.title.max.y >= 7.5,
+                        "{w}x{h}: value touches the title"
+                    );
+                }
+            }
+        }
+    }
+
+    /// No drawn text of a card sits on the accent stripe or inside its
+    /// insets: every text rect that touches a card clears the stripe by 14 px
+    /// and the card's top and bottom by 10 px, at the review sizes.
+    #[test]
+    fn the_card_text_clears_the_stripe_and_the_insets() {
+        let max = crate::measurement::ShotRecord {
+            shot_number: 15,
+            result: "Good".into(),
+            club: "Driver".into(),
+            smash_factor: 1.48,
+            club_speed: 115.2,
+            ball_speed: 170.5,
+            spin_axis: -2.5,
+            spin_rate: 2600.0,
+            hla: 1.2,
+            vla: 12.4,
+            back_spin: 2590.0,
+            side_spin: -150.0,
+            attack_angle: Some(2.5),
+            club_path: Some(-1.2),
+            carry: Some(265.0),
+            total: Some(285.4),
+            side_carry: Some(-8.2),
+            apex: Some(85.3),
+            descent_angle: Some(38.6),
+            face_angle: Some(0.5),
+            dynamic_loft: Some(11.8),
+            impact_horizontal: Some(0.42),
+            impact_vertical: Some(-0.31),
+        };
+        let stored = crate::shot_store::StoredShot::new(
+            "shot-pad".into(),
+            std::time::UNIX_EPOCH,
+            max,
+        );
+        let mut test = WindowTest::new("padprobe");
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        test.ctx.load_shot_store();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (960.0, 560.0)] {
+            test.resize(w, h);
+            let (_, drawn) = test.window("Last Shot ·");
+            let cards = crate::ui::last_shot_window::cards::last_card_rects();
+            assert!(!cards.is_empty(), "{w}x{h}: no cards drawn");
+            for (card, stripe) in &cards {
+                for text in drawn.iter() {
+                    if !card.intersects(text.rect) {
+                        continue;
+                    }
+                    assert!(
+                        text.rect.min.x >= stripe.max.x + 14.0 - 1.0,
+                        "{}x{}: {:?} sits on the stripe {:?} of {:?}",
+                        w, h, text.text, stripe, card
+                    );
+                    assert!(
+                        text.rect.min.y >= card.min.y + 10.0 - 1.0,
+                        "{}x{}: {:?} inside the top inset of {:?}",
+                        w, h, text.text, card
+                    );
+                    assert!(
+                        card.max.y - text.rect.max.y >= 10.0 - 1.0,
+                        "{}x{}: {:?} inside the bottom inset of {:?}",
+                        w, h, text.text, card
+                    );
+                }
+            }
+        }
+    }
+
+    /// The Home cards follow their settings: the picked values in their
+    /// order at their density, the fixed table columns always there, and
+    /// the three states the toolbar button cycles through.
+    #[test]
+    fn the_home_cards_follow_their_settings() {
+        let max = crate::measurement::ShotRecord {
+            shot_number: 15,
+            result: "Good".into(),
+            club: "Driver".into(),
+            smash_factor: 1.48,
+            club_speed: 115.2,
+            ball_speed: 170.5,
+            spin_axis: -2.5,
+            spin_rate: 2600.0,
+            hla: 1.2,
+            vla: 12.4,
+            back_spin: 2590.0,
+            side_spin: -150.0,
+            attack_angle: Some(2.5),
+            club_path: Some(-1.2),
+            carry: Some(265.0),
+            total: Some(285.4),
+            side_carry: Some(-8.2),
+            apex: Some(85.3),
+            descent_angle: Some(38.6),
+            face_angle: Some(0.5),
+            dynamic_loft: Some(11.8),
+            impact_horizontal: Some(0.42),
+            impact_vertical: Some(-0.31),
+        };
+        let stored =
+            crate::shot_store::StoredShot::new("shot-home".into(), std::time::UNIX_EPOCH, max);
+        let mut test = WindowTest::new("homeprobe");
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        test.ctx.load_shot_store();
+        test.ctx
+            .update_settings(|s| s.application_settings.dark_theme = true);
+        test.resize(1280.0, 720.0);
+        test.ctx.load_shot_store();
+        let (_, drawn) = test.window(MAIN);
+        let has = |t: &str| drawn.iter().any(|d| d.text == t);
+        // Today's view: the panel shows every measured value and the table
+        // its default columns (the far columns sit behind the table's scroll).
+        assert!(has("Carry (LM)"), "the default panel shows Carry");
+        assert!(has("Result"), "the table keeps Result");
+        assert!(has("Smash"), "the table shows its default columns");
+        assert!(has("Ball Speed"), "the table shows its default columns");
+        // The lists are independent: the panel narrows, the table narrows
+        // differently, in their own order.
+        test.ctx.update_settings(|s| {
+            use crate::ui::shot_metrics::MetricId as M;
+            s.home_panels.last_shot_panel.values = vec![M::ClubSpeed, M::Carry];
+            s.home_panels.shots_table.values = vec![M::Total];
+        });
+        test.resize(1280.0, 720.0);
+        let (_, drawn) = test.window(MAIN);
+        let has = |t: &str| drawn.iter().any(|d| d.text == t);
+        assert!(has("Carry (LM)"), "the panel keeps its picks");
+        assert!(!has("Ball Speed"), "a dropped value is gone from both cards");
+        assert!(!has("Spin Axis"), "a dropped column is gone");
+        let pos = |t: &str| {
+            drawn
+                .iter()
+                .find(|d| d.text == t)
+                .map(|d| (d.rect.min.y, d.rect.min.x))
+                .unwrap_or_else(|| panic!("{t} drawn"))
+        };
+        let club = pos("Club Speed");
+        let carry = pos("Carry (LM)");
+        assert!(
+            (club.0, club.1) < (carry.0, carry.1),
+            "the panel shows its order: {club:?} vs {carry:?}"
+        );
+        // The density makes the numbers bigger at the same window.
+        let small = drawn
+            .iter()
+            .filter(|d| d.text == "Carry (LM)" || d.text == "265")
+            .map(|d| d.rect.height())
+            .fold(0.0_f32, f32::max);
+        test.ctx.update_settings(|s| {
+            s.home_panels.last_shot_panel.density = crate::settings::HomeDensity::Spacious;
+        });
+        test.resize(1280.0, 720.0);
+        let (_, drawn) = test.window(MAIN);
+        let big = drawn
+            .iter()
+            .filter(|d| d.text == "Carry (LM)" || d.text == "265")
+            .map(|d| d.rect.height())
+            .fold(0.0_f32, f32::max);
+        assert!(big > small, "Spacious draws bigger tiles: {small} vs {big}");
+        // The three states: collapsed hides the bodies, the top bar hides
+        // the cards and shows the chips, and the chip's popup carries the
+        // card's complete content.
+        test.ctx.update_settings(|s| {
+            s.home_panels.cards_state = crate::settings::HomeCardsState::Collapsed;
+        });
+        test.resize(1280.0, 720.0);
+        let (_, drawn) = test.window(MAIN);
+        let has = |t: &str| drawn.iter().any(|d| d.text == t);
+        assert!(has("Simulator"), "the collapsed card keeps its header");
+        assert!(!has("Send Test Shot"), "collapsed hides the body");
+        test.ctx.update_settings(|s| {
+            s.home_panels.cards_state = crate::settings::HomeCardsState::TopBar;
+        });
+        test.resize(1280.0, 720.0);
+        let (_, drawn) = test.window(MAIN);
+        let has = |t: &str| drawn.iter().any(|d| d.text == t);
+        assert!(!has("HAND:"), "the top bar hides the cards");
+        assert!(has("Putting"), "the chips carry the short names");
+        test.egui_ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("home_chip_popup"),
+                Some(crate::ui::home::HomeChip::Simulator),
+            )
+        });
+        test.resize(1280.0, 720.0);
+        let (_, drawn) = test.window(MAIN);
+        let has = |t: &str| drawn.iter().any(|d| d.text == t);
+        assert!(has("HAND:"), "the chip's popup carries the card's content");
+        // The whole button row: connect, the test-shot slot (the disabled
+        // tournament one while the mode is on) and starting the simulator.
+        assert!(has("Connect"), "the popup keeps Connect");
+        assert!(has("Tournament"), "the popup keeps the test-shot slot");
+        assert!(has("Start Simulator"), "the popup keeps Start Simulator");
+        // Escape closes it, and so does a press outside the chip.
+        test.draw_with(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        test.draw_with(Vec::new());
+        let (_, drawn) = test.window(MAIN);
+        assert!(
+            !drawn.iter().any(|d| d.text == "HAND:"),
+            "Escape closes the chip popup"
+        );
+        test.egui_ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("home_chip_popup"),
+                Some(crate::ui::home::HomeChip::Putting),
+            )
+        });
+        test.draw_with(Vec::new());
+        let (_, drawn) = test.window(MAIN);
+        assert!(
+            drawn.iter().any(|d| d.text == "Auto Close: On"),
+            "the popup reopens for another chip"
+        );
+    }
+
+    /// The collapsed cards' names are the buttons that open their sections:
+    /// the popup carries the card's own controls under the name, the layout
+    /// behind never moves, the cards stay collapsed, and the X, Escape, a
+    /// press outside and the name again all close it — at the minimum window
+    /// and at the large app zoom too.
+    #[test]
+    fn the_collapsed_cards_names_open_their_controls() {
+        use crate::ui::home::HomeChip;
+        let mut test = WindowTest::new("collapsed-popup");
+        test.ctx.update_settings(|s| {
+            s.home_panels.cards_state = crate::settings::HomeCardsState::Collapsed;
+        });
+        test.resize(1280.0, 720.0);
+
+        let click_at = |test: &mut WindowTest, pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            // egui's own clock: the frames keep moving forward, so the
+            // pointer history never sees time go backwards.
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            test.frame(vec![button(true)]);
+            test.frame(vec![button(false)]);
+            test.frame(Vec::new());
+        };
+        let title_of = |which: HomeChip| -> egui::Rect {
+            crate::ui::home::HOME_TITLES
+                .with(|t| {
+                    t.borrow()
+                        .iter()
+                        .find(|(w, _)| *w == which)
+                        .map(|(_, r)| *r)
+                })
+                .expect("the collapsed card's name was drawn")
+        };
+        let texts = |test: &WindowTest| -> Vec<String> {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts.iter().map(|d| d.text.clone()).collect()
+        };
+        let rect_of = |test: &WindowTest, needle: &str| -> Option<egui::Rect> {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts.iter().find(|d| d.text == needle).map(|d| d.rect)
+        };
+        let card_rects =
+            || crate::ui::home::HOME_CARDS.with(|c| c.borrow().clone());
+
+        // Collapsed: every name is a clickable target with its arrow, no
+        // body shows. The arrow is painted, not text, so the clickable
+        // names themselves are what the record pins.
+        let t = texts(&test);
+        assert_eq!(
+            crate::ui::home::HOME_TITLES.with(|t| t.borrow().len()),
+            3,
+            "every collapsed name is a clickable target: {t:?}"
+        );
+        assert!(
+            !t.iter().any(|x| x == "Start Simulator"),
+            "collapsed hides the body"
+        );
+        let before = card_rects();
+
+        // The Simulator's name opens its controls under the name...
+        click_at(&mut test, title_of(HomeChip::Simulator).center());
+        let t = texts(&test);
+        // "Start Simulator" lives in the simulator card's body: the
+        // collapsed card behind hides it, the popup draws it.
+        assert!(
+            t.iter().any(|x| x == "Start Simulator"),
+            "the popup carries the simulator card's controls"
+        );
+        assert!(
+            t.iter().any(|x| x == "×"),
+            "the popup has its X"
+        );
+        // The popup holds its size: a right-to-left row drawn straight in
+        // the Area's content ui fed its inherited rect back into the
+        // layout and grew the popup a row every repaint; the X must stay
+        // where it is, frame after frame.
+        let x_first = rect_of(&test, "×").expect("the popup's X");
+        for _ in 0..4 {
+            test.frame(Vec::new());
+        }
+        let x_later = rect_of(&test, "×").expect("the popup's X");
+        assert!(
+            (x_first.min - x_later.min).length() < 0.5,
+            "the popup grew or drifted: {x_first:?} vs {x_later:?}"
+        );
+        // ...and nothing behind moves; the cards stay collapsed. The popup
+        // adds its own copy of the card to the record, nothing else.
+        let after = card_rects();
+        assert_eq!(
+            after.len(),
+            before.len() + 1,
+            "the popup adds its own card, nothing else"
+        );
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!(b.0, a.0);
+            assert!(
+                (b.1.min - a.1.min).length() < 0.5,
+                "the {} card moved when its popup opened",
+                b.0
+            );
+        }
+
+        // The name again closes it.
+        click_at(&mut test, title_of(HomeChip::Simulator).center());
+        let t = texts(&test);
+        assert!(
+            !t.iter().any(|x| x == "Start Simulator"),
+            "the name again closes its popup"
+        );
+
+        // Escape closes it.
+        click_at(&mut test, title_of(HomeChip::Simulator).center());
+        test.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        test.frame(Vec::new());
+        let t = texts(&test);
+        assert!(
+            !t.iter().any(|x| x == "Start Simulator"),
+            "Escape closes the popup"
+        );
+
+        // The X closes it.
+        click_at(&mut test, title_of(HomeChip::Simulator).center());
+        let x = rect_of(&test, "×").expect("the popup's X");
+        click_at(&mut test, x.center());
+        let t = texts(&test);
+        assert!(
+            !t.iter().any(|x| x == "Start Simulator"),
+            "the X closes the popup"
+        );
+
+        // A press outside closes it.
+        click_at(&mut test, title_of(HomeChip::Simulator).center());
+        click_at(&mut test, egui::pos2(480.0, 700.0));
+        let t = texts(&test);
+        assert!(
+            !t.iter().any(|x| x == "Start Simulator"),
+            "a press outside closes the popup"
+        );
+
+        // Another name switches the popup to that section, and only that
+        // one: the simulator's content is gone with the old popup.
+        click_at(&mut test, title_of(HomeChip::Simulator).center());
+        click_at(&mut test, title_of(HomeChip::Putting).center());
+        let t = texts(&test);
+        assert!(
+            t.iter().any(|x| x.starts_with("Auto Close")),
+            "the popup switched to Putting"
+        );
+        assert!(
+            !t.iter().any(|x| x == "Start Simulator"),
+            "the popup left the Simulator behind"
+        );
+
+        // At the minimum window and the large app zoom the popup still
+        // carries the section's controls, stays on screen, and the cards
+        // keep their place.
+        test.egui_ctx.data_mut(|d| {
+            d.insert_temp::<Option<HomeChip>>(egui::Id::new("home_collapsed_popup"), None);
+        });
+        test.ctx
+            .update_settings(|s| s.application_settings.ui_scale_percent = 150);
+        test.resize(960.0, 560.0);
+        let before = card_rects();
+        assert_eq!(before.len(), 3, "the popup is closed before this check");
+        click_at(&mut test, title_of(HomeChip::Monitor).center());
+        let t = texts(&test);
+        assert!(
+            t.iter().any(|x| x == "ARM"),
+            "the monitor's controls pop up at the minimum window and 150%"
+        );
+        let x = rect_of(&test, "×").expect("the X at 150%");
+        assert!(
+            x.max.x <= 960.0 && x.min.x >= 0.0,
+            "the X stays on screen: {x:?}"
+        );
+        let after = card_rects();
+        for (b, a) in before.iter().zip(&after) {
+            assert!(
+                (b.1.min - a.1.min).length() < 0.5,
+                "the {} card moved at 150%",
+                b.0
+            );
+        }
+    }
+
     /// An app whose windows are drawn by [`use_fake_windows`].
     struct WindowTest {
         dir: std::path::PathBuf,
+        /// Keeps the temp folder alive; its own Drop removes it.
+        #[allow(dead_code)]
+        temp_keep: crate::testdirs::TempDirGuard,
         ctx: SharedContext,
         egui_ctx: egui::Context,
         failures: std::rc::Rc<std::cell::Cell<u32>>,
@@ -2018,13 +3263,16 @@ mod tests {
         screen: std::rc::Rc<std::cell::RefCell<Screen>>,
         app: AppShell,
         frame: eframe::Frame,
+        /// The backend commands the app sent, for the tests to drain.
+        cmds: tokio::sync::mpsc::UnboundedReceiver<BackendCommand>,
     }
 
     impl WindowTest {
         fn new(tag: &str) -> Self {
-            let name = format!("mlm2pro-ui-windows-{tag}-{}", std::process::id());
-            let dir = std::env::temp_dir().join(name);
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let temp_guard =
+                crate::testdirs::TempDirGuard::new(&format!("ui-windows-{tag}"));
+            let dir = temp_guard.path().to_path_buf();
+            let (tx, cmds) = tokio::sync::mpsc::unbounded_channel();
             let ctx = SharedContext::new_in_dir(dir.clone(), tx);
             ctx.update_settings(|s| s.putting.native_putting.camera_index = 99);
             let egui_ctx = egui::Context::default();
@@ -2035,6 +3283,7 @@ mod tests {
             let app = AppShell::new(&cc, ctx.clone());
             Self {
                 dir,
+                temp_keep: temp_guard,
                 ctx,
                 egui_ctx,
                 failures,
@@ -2042,7 +3291,17 @@ mod tests {
                 screen,
                 app,
                 frame: eframe::Frame::_new_kittest(),
+                cmds,
             }
+        }
+
+        /// The backend commands sent since the last drain.
+        fn drain_cmds(&mut self) -> Vec<BackendCommand> {
+            let mut out = Vec::new();
+            while let Ok(cmd) = self.cmds.try_recv() {
+                out.push(cmd);
+            }
+            out
         }
 
         fn open_all(&mut self) {
@@ -2082,6 +3341,10 @@ mod tests {
                 .intercept_connect(&self.egui_ctx, &cx));
             self.app.open_shot_replay(&shot, &self.egui_ctx);
             self.app.open_last_shot_window(&self.egui_ctx);
+            // The Customize panel is part of what every window test draws.
+            if let Some(state) = self.app.last_shot_state.as_mut() {
+                state.customize = true;
+            }
             self.app.open_putting_window(&self.egui_ctx);
             self.app.open_tester(&self.egui_ctx);
             self.app.open_sessions(&self.egui_ctx);
@@ -2107,7 +3370,14 @@ mod tests {
                     },
                 ];
             });
-            self.app.open_simulator_chooser(&self.egui_ctx);
+            // The chooser window opens of its own once the phase says
+            // Choosing (sync_chooser_window), as it does in the app.
+            self.ctx.update_ui(|ui| {
+                ui.simulator_link = crate::state::SimulatorLink {
+                    phase: SimulatorPhase::Choosing,
+                    label: String::new(),
+                };
+            });
             self.app.show_debug_console = true;
             self.app.log_export.open = true;
         }
@@ -2115,15 +3385,23 @@ mod tests {
         /// Returns the titles of the windows eframe has to keep open, which are
         /// `None` for one that nobody draws.
         fn draw(&mut self) -> Vec<Option<String>> {
+            self.draw_with(Vec::new())
+        }
+
+        /// Draw with extra input events, so a test can move the pointer and
+        /// wheel like a user would.
+        fn draw_with(&mut self, events: Vec<egui::Event>) -> Vec<Option<String>> {
             // The viewport renderer lives in a thread-local slot that the last
             // `WindowTest` to be built claimed. Re-claim it for this draw, or a
             // sibling test would draw this window at the wrong screen size.
+            self.screen.borrow_mut().events = events.clone();
             use_fake_windows(&self.egui_ctx, &self.failures, &self.empty, &self.screen);
             let (app, frame) = (&mut self.app, &mut self.frame);
             let size = self.screen.borrow().size;
             let size = size.map(|size| size.max(MIN_MAIN_SIZE.into()));
             let input = egui::RawInput {
                 screen_rect: size.map(|s| egui::Rect::from_min_size(egui::Pos2::ZERO, s)),
+                events,
                 ..Default::default()
             };
             let output = self.egui_ctx.run(input, |egui_ctx| {
@@ -2181,6 +3459,21 @@ mod tests {
             let newest = test.ctx.snapshot().shot_store[0].clone();
             test.app.open_shot_replay(&newest, &test.egui_ctx);
             test
+        }
+
+        /// Wheel over `x, y` until the scroll area there stops moving: what
+        /// a window holds below its viewport lives there and must be reachable.
+        fn wheel(&mut self, x: f32, y: f32, lines: f32) {
+            for _ in 0..8 {
+                self.draw_with(vec![
+                    egui::Event::PointerMoved(egui::pos2(x, y)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, lines),
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]);
+            }
         }
 
         /// Resize all windows and draw until they have settled.
@@ -2333,7 +3626,7 @@ mod tests {
                                 continue;
                             }
                             let window = egui::Rect::from_min_size(egui::Pos2::ZERO, *size);
-                            for Drawn { text, rect, clip } in texts {
+                            for Drawn { text, rect, clip, .. } in texts {
                                 let clip = clip.intersect(window);
                                 let in_rows = rect.y_range().intersects(clip.y_range());
                                 if in_rows
@@ -2351,7 +3644,7 @@ mod tests {
                                     // edge, not a viewport, so a card that
                                     // simply runs over stays flagged.
                                     let scrolls_sideways = frames.iter().any(
-                                        |Framed { rect: wide, clip: wclip }| {
+                                        |Framed { rect: wide, clip: wclip, .. }| {
                                             let wclip = wclip.intersect(window);
                                             // The same horizontal viewport …
                                             (wclip.min.x - clip.min.x).abs() <= 0.5
@@ -2380,7 +3673,7 @@ mod tests {
                             // other windows scroll their wide tables sideways
                             // on purpose.
                             if title == MAIN {
-                                for Framed { rect, clip } in frames {
+                                for Framed { rect, clip, .. } in frames {
                                     let clip = clip.intersect(window);
                                     let full_width = clip.min.x <= 0.5
                                         && clip.max.x >= size.x - 0.5;
@@ -2413,6 +3706,432 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(problems.is_empty(), "{} cut off:\n{shown}", problems.len());
+    }
+
+    /// No measured value is lost at any size: with every value there is, the
+    /// Last Shot window shows all of them — at the three sizes to check the
+    /// column rule fits every value on screen (none missing, none clipped,
+    /// with and without videos); at a window too small for any column count
+    /// the values scroll, and scrolling counts as showing. (A tile that
+    /// never appears is a dropped value: the Dynamic Loft of an earlier
+    /// screenshot was missing only because the test seed left it out, and
+    /// this guards the window itself.)
+    #[test]
+    fn no_measured_value_is_lost_at_any_size() {
+        use crate::measurement::ShotRecord;
+        let max = ShotRecord {
+            shot_number: 1,
+            result: "Good".into(),
+            club: "7I".into(),
+            smash_factor: 1.48,
+            club_speed: 90.0,
+            ball_speed: 133.0,
+            spin_axis: 3.0,
+            spin_rate: 2800.0,
+            hla: -2.5,
+            vla: 14.0,
+            back_spin: 2790.0,
+            side_spin: 150.0,
+            attack_angle: Some(-3.5),
+            club_path: Some(-1.8),
+            face_angle: Some(0.6),
+            dynamic_loft: Some(26.0),
+            carry: Some(165.0),
+            total: Some(170.0),
+            side_carry: Some(8.0),
+            apex: Some(32.0),
+            descent_angle: Some(42.0),
+            impact_horizontal: Some(0.5),
+            impact_vertical: Some(-0.5),
+        };
+        let mut test = WindowTest::new("maxvalues");
+        let mut stored =
+            StoredShot::new("shot-max".into(), std::time::UNIX_EPOCH, max.clone());
+        // A clip name so the window takes its video space as well; the file
+        // is not there and the player says so — the layout is what matters.
+        stored.angle1 = Some("angle_1.mp4".into());
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        // Every value picked, the default four of them big: the window must
+        // show or scroll to all of them at every size below.
+        test.ctx.update_settings(|s| {
+            s.video.last_shot_layout.values = crate::ui::shot_metrics::MetricId::ALL
+                .iter()
+                .map(|id| crate::settings::LastShotValuePick {
+                    id: *id,
+                    big: matches!(
+                        id,
+                        crate::ui::shot_metrics::MetricId::Carry
+                            | crate::ui::shot_metrics::MetricId::Total
+                            | crate::ui::shot_metrics::MetricId::BallSpeed
+                            | crate::ui::shot_metrics::MetricId::SpinRate
+                    ),
+                })
+                .collect();
+        });
+        test.ctx.load_shot_store();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        let tiles = crate::ui::shot_metrics::tiles(&max);
+        assert!(!tiles.is_empty());
+        // Every text a tile draws: label and value, to check none is clipped.
+        let tile_texts: Vec<String> = tiles
+            .iter()
+            .flat_map(|t| [t.label.to_string(), t.value.clone()])
+            .collect();
+        // Sizes the column rule must fit every value on screen: all tiles
+        // drawn in the first frame, no wheel, and no tile text clipped.
+        for (width, height) in [(960.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+            for videos in [true, false] {
+                test.ctx
+                    .update_settings(|s| s.video.last_shot_show_videos = videos);
+                test.resize(width, height);
+                let (_, drawn) = test.window("Last Shot ·");
+                let texts: Vec<&str> = drawn.iter().map(|d| d.text.as_str()).collect();
+                let missing: Vec<&str> = tiles
+                    .iter()
+                    .map(|t| t.label)
+                    .filter(|l| !texts.contains(l))
+                    .collect();
+                assert!(
+                    missing.is_empty(),
+                    "{width}x{height} videos={videos}: gone tiles: {missing:?}"
+                );
+                let clipped: Vec<&str> = drawn
+                    .iter()
+                    .filter(|d| tile_texts.contains(&d.text))
+                    .filter(|d| !d.clip.contains_rect(d.rect))
+                    .map(|d| d.text.as_str())
+                    .collect();
+                assert!(
+                    clipped.is_empty(),
+                    "{width}x{height} videos={videos}: clipped tile texts: {clipped:?}"
+                );
+            }
+        }
+        // A window too small for every value at any column count: the values
+        // fit or scroll — a value counts as gone only when no frame shows it
+        // at all, before or after the wheel; the bar logic itself is covered
+        // by `the_smallest_window_scrolls_with_a_visible_bar`.
+        test.ctx
+            .update_settings(|s| s.video.last_shot_show_videos = true);
+        test.resize(640.0, 480.0);
+        let (_, drawn) = test.window("Last Shot ·");
+        test.wheel(100.0, 200.0, -10.0);
+        let (_, drawn_after) = test.window("Last Shot ·");
+        let union: Vec<&str> = drawn
+            .iter()
+            .chain(drawn_after.iter())
+            .map(|d| d.text.as_str())
+            .collect();
+        let missing: Vec<&str> = tiles
+            .iter()
+            .map(|t| t.label)
+            .filter(|l| !union.contains(l))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "640x480: gone tiles after scrolling: {missing:?}"
+        );
+    }
+
+    /// The Shot Optimizer's rows at every size and in both themes: where the
+    /// layout gives the optimizer a slot, the five rows draw, their painted
+    /// bands do not overlap and stay inside the window's width, and no row
+    /// text is clipped. At the smallest window the four areas cannot all
+    /// keep their minimums, so the layout gives the optimizer its place to
+    /// the others and draws nothing of it. With the optimizer off — the
+    /// default — the area shows nothing at all, so the default view is the
+    /// view from before the optimizer existed.
+    #[test]
+    fn optimizer_rows_fit_every_size_and_theme() {
+        use crate::settings::{LastShotArea, LastShotArrangement};
+        let mut test = WindowTest::with_shots("optimizer");
+        test.ctx.update_settings(|s| {
+            s.video.optimizer_enabled = true;
+            // Two by two is the arrangement that gives the optimizer its slot.
+            s.video.last_shot_layout.arrangement = LastShotArrangement::TwoByTwo;
+            s.video.last_shot_layout.places = [
+                LastShotArea::Values,
+                LastShotArea::Drawings,
+                LastShotArea::Video,
+                LastShotArea::Optimizer,
+            ];
+        });
+        test.app.settings_draft = test.ctx.get_settings();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        // The Customize panel is shut for this test: open, its width would
+        // leave the optimizer no slot at the small sizes.
+        if let Some(state) = test.app.last_shot_state.as_mut() {
+            state.customize = false;
+        }
+        // The rows the value tiles and the drawing cards never draw: "Ball
+        // Speed" and "Spin Rate" are tile labels and "Launch Angle" is a
+        // drawing card's title, so none of them proves a row here.
+        let labels = ["Spin Loft", "Height"];
+        // (size, the optimizer gets a slot here?)
+        let sizes = [
+            (640.0, 480.0, false),
+            (900.0, 600.0, true),
+            (960.0, 560.0, true),
+            (1280.0, 720.0, true),
+            (1920.0, 1080.0, true),
+            (2560.0, 1400.0, true),
+            (3840.0, 2100.0, true),
+        ];
+        for dark in [false, true] {
+            test.ctx
+                .update_settings(|s| s.application_settings.dark_theme = dark);
+            for (width, height, drawn_rows) in sizes {
+                // The band list outlives a frame in which the area draws
+                // nothing (no slot): clear it so a size without the
+                // optimizer is checked on its own.
+                crate::ui::last_shot_window::optimizer::ROWS
+                    .with(|rows| rows.borrow_mut().clear());
+                test.resize(width, height);
+                let (size, drawn) = test.window("Last Shot ·");
+                let texts: Vec<&str> = drawn.iter().map(|d| d.text.as_str()).collect();
+                let bands = crate::ui::last_shot_window::optimizer::ROWS
+                    .with(|rows| rows.borrow().clone());
+                if !drawn_rows {
+                    assert!(
+                        bands.is_empty() && !texts.contains(&"Shot Optimizer"),
+                        "{width}x{height} dark={dark}: the optimizer drew without a slot"
+                    );
+                    assert!(
+                        texts
+                            .iter()
+                            .any(|t| t.starts_with("Make the Last Shot window larger")),
+                        "{width}x{height} dark={dark}: no room but no notice either"
+                    );
+                    continue;
+                }
+                // A slot too small for five whole rows at this size: the
+                // notice stands in for the rows, and none is painted.
+                let rows_now = crate::ui::last_shot_window::optimizer::ROW_LABELS
+                    .with(|r| r.borrow().clone());
+                if rows_now.is_empty() {
+                    assert!(
+                        texts
+                            .iter()
+                            .any(|t| t.starts_with("Make the Last Shot window larger")),
+                        "{width}x{height} dark={dark}: no whole rows and no notice either"
+                    );
+                    continue;
+                }
+                // A previous size's scroll offset outlives a resize: start
+                // from the top before checking anything that assumes it.
+                let wheel_x = size.x * 0.75;
+                let wheel_y = size.y * 0.75;
+                test.wheel(wheel_x, wheel_y, 60.0);
+                // The sizes the user requires to show all five rows whole,
+                // without scrolling: every row's label and track must sit
+                // inside the clip at the top scroll position, so a row is
+                // never painted half-visible.
+                if matches!((width as i32, height as i32), (1280, 720) | (1920, 1080)) {
+                    let rows = crate::ui::last_shot_window::optimizer::ROW_LABELS
+                        .with(|r| r.borrow().clone());
+                    assert_eq!(
+                        rows.len(),
+                        5,
+                        "{width}x{height} dark={dark}: rows painted: {}",
+                        rows.len()
+                    );
+                    for (i, (label, track, clip)) in rows.into_iter().enumerate() {
+                        assert!(
+                            clip.contains_rect(label) && clip.contains_rect(track),
+                            "{width}x{height} dark={dark}: row {i} cut off without scrolling: \
+                             label {label:?} track {track:?} clip {clip:?}"
+                        );
+                    }
+                }
+                // The mode switch is one one-click target per half: the two
+                // segments must not overlap and be tall enough to hit.
+                let segments = crate::ui::last_shot_window::optimizer::SEGMENTS
+                    .with(|s| s.borrow().clone());
+                if segments.len() == 2 {
+                    let a = segments[0].1;
+                    let b = segments[1].1;
+                    assert!(
+                        !a.intersects(b),
+                        "{width}x{height} dark={dark}: switch segments overlap: {a:?} {b:?}"
+                    );
+                    assert!(
+                        a.height() >= 20.0 && b.height() >= 20.0,
+                        "{width}x{height} dark={dark}: switch segment too short to hit: \
+                         {a:?} {b:?}"
+                    );
+                }
+                // Reach the rows below the fold, as the value tiles do.
+                test.wheel(wheel_x, wheel_y, 8.0);
+                let (_, top) = test.window("Last Shot ·");
+                // The row labels stay inside their clip at the top of the
+                // scroll, where every label is meant to be readable.
+                let clipped: Vec<&str> = top
+                    .iter()
+                    .filter(|d| labels.contains(&d.text.as_str()))
+                    .filter(|d| !d.clip.contains_rect(d.rect))
+                    .map(|d| d.text.as_str())
+                    .collect();
+                assert!(
+                    clipped.is_empty(),
+                    "{width}x{height} dark={dark}: clipped row labels: {clipped:?}"
+                );
+                test.wheel(wheel_x, wheel_y, -16.0);
+                let (_, after) = test.window("Last Shot ·");
+                let union: Vec<&str> = top
+                    .iter()
+                    .map(|d| d.text.as_str())
+                    .chain(after.iter().map(|d| d.text.as_str()))
+                    .collect();
+                let missing: Vec<&str> =
+                    labels.iter().copied().filter(|l| !union.contains(l)).collect();
+                assert!(
+                    missing.is_empty(),
+                    "{width}x{height} dark={dark}: rows missing: {missing:?}"
+                );
+                assert_eq!(
+                    bands.len(),
+                    5,
+                    "{width}x{height} dark={dark}: bands painted: {:?}",
+                    bands.len()
+                );
+                for i in 0..bands.len() {
+                    assert!(
+                        bands[i].min.x >= -2.0 && bands[i].max.x <= size.x + 2.0,
+                        "{width}x{height} dark={dark}: band {i} leaves the width: {:?}",
+                        bands[i]
+                    );
+                    for j in i + 1..bands.len() {
+                        assert!(
+                            !bands[i].intersects(bands[j]),
+                            "{width}x{height} dark={dark}: bands {i} and {j} overlap: \
+                             {:?} vs {:?}",
+                            bands[i],
+                            bands[j]
+                        );
+                    }
+                }
+            }
+            // Intermediate sizes: a sweep around the window where the user
+            // saw a row sliced, the narrow widths wrapping the windowed
+            // header onto two lines as theirs did. Wherever the optimizer
+            // has a slot, all five rows must be whole at the top of the
+            // scroll; where five whole rows cannot fit, the notice stands in
+            // for them — a half row is never allowed at any size, not only
+            // at the fixed list above.
+            for width in (900..=1300).step_by(50) {
+                for height in (600..=900).step_by(20) {
+                    let width = width as f32;
+                    let height = height as f32;
+                    crate::ui::last_shot_window::optimizer::ROWS
+                        .with(|rows| rows.borrow_mut().clear());
+                    crate::ui::last_shot_window::optimizer::ROW_LABELS
+                        .with(|rows| rows.borrow_mut().clear());
+                    test.resize(width, height);
+                    let (_, drawn) = test.window("Last Shot ·");
+                    let texts: Vec<&str> = drawn.iter().map(|d| d.text.as_str()).collect();
+                    let rows = crate::ui::last_shot_window::optimizer::ROW_LABELS
+                        .with(|r| r.borrow().clone());
+                    if rows.is_empty() {
+                        // No row painted: either the window has no slot (the
+                        // window's notice) or the slot is too small for five
+                        // whole rows (the area's notice). Never a half row.
+                        assert!(
+                            texts
+                                .iter()
+                                .any(|t| t.starts_with("Make the Last Shot window larger")),
+                            "{width}x{height} dark={dark}: rows absent and no notice either"
+                        );
+                        continue;
+                    }
+                    assert_eq!(
+                        rows.len(),
+                        5,
+                        "{width}x{height} dark={dark}: rows painted: {}",
+                        rows.len()
+                    );
+                    for (i, (label, track, clip)) in rows.into_iter().enumerate() {
+                        assert!(
+                            clip.contains_rect(label) && clip.contains_rect(track),
+                            "{width}x{height} dark={dark}: row {i} cut off without scrolling: \
+                             label {label:?} track {track:?} clip {clip:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Off — the default — the area shows nothing and paints no band.
+        // ("Ball Speed" and "Spin Rate" are tile labels too, so the check
+        // uses the strings only the optimizer area draws.)
+        crate::ui::last_shot_window::optimizer::ROWS
+            .with(|rows| rows.borrow_mut().clear());
+        test.ctx
+            .update_settings(|s| s.video.optimizer_enabled = false);
+        test.resize(1280.0, 720.0);
+        let (_, drawn) = test.window("Last Shot ·");
+        let texts: Vec<&str> = drawn.iter().map(|d| d.text.as_str()).collect();
+        let only_optimizer = ["Shot Optimizer", "Spin Loft", "Height", "Last 5 average"];
+        let shown: Vec<&str> =
+            only_optimizer.iter().copied().filter(|l| texts.contains(l)).collect();
+        assert!(shown.is_empty(), "optimizer off but rows show: {shown:?}");
+        let bands =
+            crate::ui::last_shot_window::optimizer::ROWS.with(|rows| rows.borrow().clone());
+        assert!(bands.is_empty(), "optimizer off but bands painted");
+    }
+
+    /// The size and theme the user reported: frame 950x756 — client
+    /// 950x720, where the windowed header wraps onto two lines — Orchid
+    /// dark, the seeded 7-iron: every optimizer row whole, or the notice in
+    /// place of them; never a sliced row.
+    #[test]
+    fn the_optimizer_is_whole_at_the_reported_size() {
+        use crate::settings::{LastShotArea, LastShotArrangement};
+        let mut test = WindowTest::with_shots("optimizer-reported");
+        test.ctx.update_settings(|s| {
+            s.video.optimizer_enabled = true;
+            // Two by two is the arrangement that gives the optimizer its slot.
+            s.video.last_shot_layout.arrangement = LastShotArrangement::TwoByTwo;
+            s.video.last_shot_layout.places = [
+                LastShotArea::Values,
+                LastShotArea::Drawings,
+                LastShotArea::Video,
+                LastShotArea::Optimizer,
+            ];
+            s.application_settings.theme = crate::settings::AppTheme::Orchid;
+            s.application_settings.dark_theme = true;
+        });
+        test.app.settings_draft = test.ctx.get_settings();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        if let Some(state) = test.app.last_shot_state.as_mut() {
+            state.customize = false;
+        }
+        crate::ui::last_shot_window::optimizer::ROWS
+            .with(|rows| rows.borrow_mut().clear());
+        crate::ui::last_shot_window::optimizer::ROW_LABELS
+            .with(|rows| rows.borrow_mut().clear());
+        test.resize(950.0, 720.0);
+        let (_, drawn) = test.window("Last Shot ·");
+        let texts: Vec<&str> = drawn.iter().map(|d| d.text.as_str()).collect();
+        let rows =
+            crate::ui::last_shot_window::optimizer::ROW_LABELS.with(|r| r.borrow().clone());
+        if rows.is_empty() {
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.starts_with("Make the Last Shot window larger")),
+                "950x720 Orchid dark: no rows and no notice either: {texts:?}"
+            );
+            return;
+        }
+        assert_eq!(rows.len(), 5, "950x720 Orchid dark: rows: {}", rows.len());
+        for (i, (label, track, clip)) in rows.into_iter().enumerate() {
+            assert!(
+                clip.contains_rect(label) && clip.contains_rect(track),
+                "950x720 Orchid dark: row {i} cut off: label {label:?} track \
+                 {track:?} clip {clip:?}"
+            );
+        }
     }
 
     /// At the smallest window, with every setting changed, no label or
@@ -2620,7 +4339,7 @@ mod tests {
                     problems.push(format!("{mode:?}: block {rect:?} outside {window:?}"));
                 }
             }
-            for Drawn { text, rect, clip } in &texts {
+            for Drawn { text, rect, clip, .. } in &texts {
                 let clip = clip.intersect(window);
                 if rect.y_range().intersects(clip.y_range())
                     && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0)
@@ -2637,6 +4356,240 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(problems.is_empty(), "{} cut off:\n{shown}", problems.len());
+    }
+
+    /// The custom theme editor at the smallest window and at a tall one: its
+    /// rows, the name box and the reset stay inside the viewport, a long slot
+    /// name never widens anything, the editor's rows are all drawn, and the
+    /// Dark Mode switch is not there while a custom theme is active.
+    #[test]
+    fn custom_theme_editor_fits_the_window() {
+        let mut test = WindowTest::new("custom-theme-editor");
+        test.app.page = ActivePage::Settings;
+        test.ctx.update_settings(|s| {
+            s.application_settings.theme = crate::settings::AppTheme::Custom1;
+            s.application_settings.ui_scale_percent = 100;
+            let slot = &mut s.application_settings.custom_themes[0];
+            slot.name = "A Very Long Custom Theme Name Indeed".into();
+            slot.colors.background = "#101418".into();
+            slot.colors.card = "#181E26".into();
+            slot.colors.text = "#E6E6E6".into();
+            slot.colors.secondary = "#9AA0AC".into();
+            slot.colors.accent = "#4080E0".into();
+            slot.colors.good = "#209040".into();
+            slot.colors.warning = "#C08020".into();
+            slot.colors.error = "#C03030".into();
+        });
+        test.app.settings_draft = test.ctx.get_settings();
+        let mut problems = Vec::new();
+        // The smallest window: whatever is in view stays in it. The tall
+        // window: the whole editor is in view, so every row can be checked,
+        // and nothing overflows at full height either.
+        for height in [560.0, 2400.0] {
+            test.resize(960.0, height);
+            let (size, texts, frames) = {
+                let screen = test.screen.borrow();
+                screen.windows[MAIN].clone()
+            };
+            assert_eq!(size.y, height);
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for Framed { rect, .. } in &frames {
+                if rect.width() > 300.0
+                    && rect.height() > 40.0
+                    && rect.min.x > 230.0
+                    && (rect.right() > window.right() - 12.0 || rect.left() < window.left())
+                {
+                    problems.push(format!("block {rect:?} outside {window:?}"));
+                }
+            }
+            for Drawn { text, rect, clip, .. } in &texts {
+                let clip = clip.intersect(window);
+                if rect.y_range().intersects(clip.y_range())
+                    && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0)
+                {
+                    let text: String = text.chars().take(40).collect();
+                    problems.push(format!("{text:?} {rect:?} in {clip:?}"));
+                }
+            }
+        }
+        let shown = problems
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(problems.is_empty(), "{} cut off:\n{shown}", problems.len());
+
+        // The editor's rows are all there at the tall size.
+        let (_, texts) = test.window(MAIN);
+        let all = texts.iter().map(|d| d.text.as_str()).collect::<Vec<_>>();
+        for expected in [
+            "Custom Theme",
+            "Theme Name:",
+            "Background:",
+            "Card:",
+            "Text:",
+            "Secondary:",
+            "Accent:",
+            "Good:",
+            "Warning:",
+            "Error:",
+            "Copy from:",
+            "Reset to the copied theme",
+        ] {
+            assert!(
+                all.iter().any(|text| text.starts_with(expected)),
+                "{expected:?} is not drawn: {all:?}"
+            );
+        }
+        // The Dark Mode checkbox is gone; the note that explains why is there.
+        assert!(
+            !all.contains(&"Dark Mode"),
+            "the switch must not be there while a custom theme is active"
+        );
+        assert!(all
+            .iter()
+            .any(|text| text.starts_with("Dark Mode applies to the built-in themes")));
+    }
+
+    /// The editor follows the current look: on a custom theme whose labels
+    /// read, its card is drawn in the theme's own card colour and its heading
+    /// in the theme's strong colour, like every other settings card; on a set
+    /// that collapses (all-black, all-white) it swaps in the fixed readable
+    /// fallback instead. At the smallest window nothing runs out of the
+    /// viewport in any of them.
+    #[test]
+    fn custom_theme_editor_follows_the_look_and_fits_at_min() {
+        let hex = |v: u32| format!("#{:02x}{:02x}{:02x}", v >> 16, (v >> 8) & 0xFF, v & 0xFF);
+        let c = |v: u32| {
+            egui::Color32::from_rgb((v >> 16) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8)
+        };
+        // background, card, text, secondary, accent, good, warning, error.
+        let customs: [(&str, [u32; 8], bool); 4] = [
+            (
+                "light",
+                [
+                    0xF4F6FA, 0xFFFFFF, 0x23262B, 0x5A626D, 0x2E7CD6, 0x2E9E5B, 0xD99A2B, 0xD04545,
+                ],
+                true,
+            ),
+            (
+                "dark",
+                [
+                    0x101418, 0x181E26, 0xE6E6E6, 0x9AA0AC, 0x4080E0, 0x209040, 0xC08020, 0xC03030,
+                ],
+                true,
+            ),
+            ("all-black", [0x000000; 8], false),
+            ("all-white", [0xFFFFFF; 8], false),
+        ];
+        for (name, cols, readable) in customs {
+            let base = theme::BaseColors {
+                background: c(cols[0]),
+                card: c(cols[1]),
+                text: c(cols[2]),
+                secondary: c(cols[3]),
+                accent: c(cols[4]),
+                good: c(cols[5]),
+                warning: c(cols[6]),
+                error: c(cols[7]),
+            };
+            let live = theme::Palette::from_custom(&base, theme::ContrastLevel::Standard);
+            let ed = theme::editor_palette(&live);
+            assert_eq!(
+                theme::editor_readable(&live),
+                readable,
+                "{name}: the follow-or-fallback rule"
+            );
+
+            let mut test = WindowTest::new("theme-editor-follows");
+            test.app.page = ActivePage::Settings;
+            test.ctx.update_settings(|s| {
+                s.application_settings.theme = crate::settings::AppTheme::Custom1;
+                s.application_settings.ui_scale_percent = 100;
+                let colors = &mut s.application_settings.custom_themes[0].colors;
+                let targets = [
+                    &mut colors.background,
+                    &mut colors.card,
+                    &mut colors.text,
+                    &mut colors.secondary,
+                    &mut colors.accent,
+                    &mut colors.good,
+                    &mut colors.warning,
+                    &mut colors.error,
+                ];
+                for (slot, v) in targets.into_iter().zip(cols) {
+                    *slot = hex(v);
+                }
+            });
+            test.app.settings_draft = test.ctx.get_settings();
+            test.resize(960.0, 560.0);
+            let (size, texts, frames) = {
+                let screen = test.screen.borrow();
+                screen.windows[MAIN].clone()
+            };
+            // Nothing runs out of the viewport at the smallest window.
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for Framed { rect, .. } in &frames {
+                if rect.width() > 300.0
+                    && rect.height() > 40.0
+                    && rect.min.x > 230.0
+                    && (rect.right() > window.right() - 12.0 || rect.left() < window.left())
+                {
+                    panic!("{name}: block {rect:?} outside {window:?}");
+                }
+            }
+            for Drawn {
+                text,
+                rect,
+                clip,
+                ..
+            } in &texts
+            {
+                let clip = clip.intersect(window);
+                if rect.y_range().intersects(clip.y_range())
+                    && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0)
+                {
+                    panic!("{name}: {text:?} {rect:?} in {clip:?}");
+                }
+            }
+            // The heading, and the card it sits in, drawn with the editor's set.
+            let heading = texts
+                .iter()
+                .find(|d| d.text == "Custom Theme")
+                .unwrap_or_else(|| panic!("{name}: the editor is not drawn"));
+            assert_eq!(
+                heading.color,
+                Some(ed.strong),
+                "{name}: the heading wears the editor's strong colour"
+            );
+            let card = frames
+                .iter()
+                .filter(|f| f.rect.contains(heading.rect.center()))
+                .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                .unwrap_or_else(|| panic!("{name}: the editor's card is not drawn"));
+            assert_eq!(
+                card.fill, ed.card,
+                "{name}: the card wears the editor's card colour"
+            );
+            if readable {
+                assert_eq!(
+                    card.fill, live.card,
+                    "{name}: a look that reads is followed"
+                );
+                assert_eq!(
+                    heading.color,
+                    Some(live.strong),
+                    "{name}: the heading wears the theme's own colour"
+                );
+            } else {
+                assert_ne!(
+                    heading.color,
+                    Some(live.strong),
+                    "{name}: a collapsed set falls back"
+                );
+            }
+        }
     }
 
     /// The Simulator card at the minimum width, with the distinctive choice
@@ -2674,7 +4627,7 @@ mod tests {
                 problems.push(format!("block {rect:?} outside {window:?}"));
             }
         }
-        for Drawn { text, rect, clip } in &texts {
+        for Drawn { text, rect, clip, .. } in &texts {
             let clip = clip.intersect(window);
             if rect.y_range().intersects(clip.y_range())
                 && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0)
@@ -2742,7 +4695,7 @@ mod tests {
                 let (size, texts) = test.window(MAIN);
                 assert!(texts.iter().any(|t| t.text == expected), "no {expected}");
                 let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-                for Drawn { text, rect, clip } in &texts {
+                for Drawn { text, rect, clip, .. } in &texts {
                     let clip = clip.intersect(window);
                     assert!(
                         !rect.y_range().intersects(clip.y_range())
@@ -2783,7 +4736,7 @@ mod tests {
         for (width, height) in SIZES {
             test.resize(width, height);
             let (size, texts) = test.window("Shot Replay");
-            for label in ["Play", "+1f", "Speed:", "Angle 2", "Launch V"] {
+            for label in ["+1f", "Stop", "Impact Vision", "Launch V", "0.25×"] {
                 let text = texts.iter().find(|t| t.text == label);
                 let rect = text
                     .unwrap_or_else(|| panic!("no {label} at {size:?}"))
@@ -2867,6 +4820,11 @@ mod tests {
     /// What a window looks like depends on its size, not on the ones before.
     #[test]
     fn resizing_back_and_forth_leaves_no_traces() {
+        // The remembered clip sizes pin the drawing of both windows for the
+        // whole comparison: a recording landing between the two draws would
+        // compare two different shapes, not two resizes.
+        let _dims = crate::video::dims_test_lock_for_tests();
+        let _freeze = crate::video::freeze_dims_for_tests([(1536, 1440), (480, 640)]);
         let mut resized = WindowTest::with_shots("resized");
         for (width, height) in SIZES {
             resized.resize(width, height);
@@ -2964,6 +4922,13 @@ mod tests {
     #[test]
     fn the_status_banner_stays_one_line_and_the_card_height_does_not_move() {
         const LONG: &str = "CONNECTING: MLM2-ABCDEF0123456789WXYZ-0123456789WXYZ-99";
+        const PHASES: [crate::state::SimulatorPhase; 5] = [
+            crate::state::SimulatorPhase::Idle,
+            crate::state::SimulatorPhase::Looking,
+            crate::state::SimulatorPhase::Choosing,
+            crate::state::SimulatorPhase::Connecting,
+            crate::state::SimulatorPhase::Connected,
+        ];
         const STATES: [(crate::state::Tournament, bool); 5] = [
             (crate::state::Tournament::On, false),
             (crate::state::Tournament::On, true),
@@ -2971,10 +4936,15 @@ mod tests {
             (crate::state::Tournament::Locked, true),
             (crate::state::Tournament::Off, false),
         ];
-        let render = |name: &str, status: &str, (tournament, relay): (crate::state::Tournament, bool), w: f32, h: f32| {
+        let render = |name: &str, phase: crate::state::SimulatorPhase, (tournament, relay): (crate::state::Tournament, bool), w: f32, h: f32| {
             let mut test = WindowTest::new(name);
             test.ctx.update_ui(|ui| {
-                ui.gspro_status = status.to_string();
+                // The driver's own words stay in the hover, never the banner.
+                ui.gspro_status = LONG.to_string();
+                ui.simulator_link = crate::state::SimulatorLink {
+                    phase,
+                    label: String::new(),
+                };
                 ui.tournament = tournament;
                 ui.relay_unverified = relay;
             });
@@ -2999,25 +4969,27 @@ mod tests {
 
         for (w, h) in [(960.0, 560.0), (1280.0, 720.0)] {
             for state in STATES {
-                let short = render("banner-short", "NOT CONNECTED", state, w, h);
-                let long = render("banner-long", LONG, state, w, h);
-
-                // One drawn line for the status, at one line's height.
-                let (short_n, _short_h) = line_stats(&short, "NOT CONNECTED");
-                let (long_n, long_h) = line_stats(&long, "CONNECTING:");
-                assert_eq!(short_n, 1, "wrapped banner at {w}");
-                assert_eq!(long_n, 1, "wrapped banner at {w}");
-                assert!(
-                    long_h <= 24.0,
-                    "banner taller than one line at {w}: {long_h}"
-                );
-
-                // The card's height does not change with the text.
-                assert_eq!(
-                    shot_data_y(&short),
-                    shot_data_y(&long),
-                    "card height moved with the status at {w}"
-                );
+                // The banner shows the closed phrase set, so a long driver
+                // status cannot reach it any more; what is pinned is that
+                // every phrase draws as one line, and the card never moves.
+                let base = render("banner-base", SimulatorPhase::Idle, state, w, h);
+                let base_y = shot_data_y(&base);
+                for phase in PHASES {
+                    let drawn = render("banner-phase", phase, state, w, h);
+                    let word = crate::status::SimulatorBar::from(phase).phrase();
+                    let (n, height) = line_stats(&drawn, word);
+                    assert!(n >= 1, "the banner is missing at {w}");
+                    assert!(
+                        height <= 24.0,
+                        "banner taller than one line at {w}: {height}"
+                    );
+                    // The card's height does not change with the phrase.
+                    assert_eq!(
+                        shot_data_y(&drawn),
+                        base_y,
+                        "card height moved with the status at {w}"
+                    );
+                }
             }
         }
 
@@ -3110,6 +5082,9 @@ mod tests {
         assert!(!left_shows(&test, "Cancel"));
         assert!(!left_shows(&test, "Choose..."));
         assert!(!left_shows(&test, "Disconnect"));
+        // The choice's own slot: the combo is drawn in every phase, in the
+        // same place, showing the live choice.
+        assert!(left_shows(&test, "Auto"));
 
         // Looking and Connecting: Cancel.
         for phase in [SimulatorPhase::Looking, SimulatorPhase::Connecting] {
@@ -3117,12 +5092,15 @@ mod tests {
             assert!(left_shows(&test, "Cancel"), "{phase:?}");
             assert!(!left_shows(&test, "Choose..."), "{phase:?}");
             assert!(!left_shows(&test, "Disconnect"), "{phase:?}");
+            assert!(left_shows(&test, "Auto"), "{phase:?}");
         }
 
-        // Choosing: Choose... and Cancel.
+        // Choosing: the chooser window carries the list; the card's cell
+        // cancels the search and the menu waits.
         set_phase(&mut test, SimulatorPhase::Choosing);
-        assert!(left_shows(&test, "Choose..."));
+        assert!(!left_shows(&test, "Choose..."));
         assert!(left_shows(&test, "Cancel"));
+        assert!(left_shows(&test, "Auto"));
 
         // Connected: the connected simulator's label and Disconnect.
         test.ctx.update_ui(|ui| {
@@ -3141,6 +5119,572 @@ mod tests {
         assert!(left_shows(&test, "TestSim"));
         assert!(left_shows(&test, "Disconnect"));
         assert!(!left_shows(&test, "Cancel"));
+        // The menu shows the connected simulator's name, not the choice.
+        assert!(!left_shows(&test, "Auto"));
+    }
+
+    /// The card's dropdown is the same setting and the same function as the
+    /// Settings page's menu: a pick there saves at once through
+    /// `apply_simulator` — the choice being left is remembered and the new
+    /// one takes its path and port. While the link is busy the combo waits,
+    /// says what to do first, and changes nothing.
+    #[test]
+    fn the_home_choice_dropdown_picks_and_saves() {
+        let mut test = WindowTest::new("home-choice");
+        test.resize(1280.0, 720.0);
+        // The left third of 1280 is the simulator card's.
+        let click_text = |test: &mut WindowTest, text: &str| -> Option<egui::Pos2> {
+            let pos = {
+                let screen = test.screen.borrow();
+                let (_, texts, _) = &screen.windows[MAIN];
+                texts
+                    .iter()
+                    .find(|d| d.text == text && d.rect.center().x < 426.0)
+                    .map(|d| d.rect.center())
+            };
+            let pos = pos?;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            test.frame(vec![button(true)]);
+            test.frame(vec![button(false)]);
+            test.frame(Vec::new());
+            Some(pos)
+        };
+
+        // Idle: the combo shows the live choice; a pick saves at once.
+        assert!(click_text(&mut test, "Auto").is_some(), "the combo is drawn");
+        // The open list carries the choices; pick Muni Golf.
+        assert!(
+            click_text(&mut test, "Muni Golf").is_some(),
+            "the open list carries Muni Golf"
+        );
+        {
+            let oc = &test.ctx.get_settings().open_connect;
+            assert_eq!(oc.simulator, crate::settings::Simulator::MuniGolf);
+            assert_eq!(oc.gs_pro_port, crate::settings::MUNI_GOLF_PORT);
+            // Muni Golf takes its defaults on the first pick: an empty
+            // path, never an invented one.
+            assert_eq!(oc.gs_pro_exe, "");
+        }
+        // The closed combo now shows the live choice.
+        test.frame(Vec::new());
+        let shows_pick = {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts
+                .iter()
+                .any(|d| d.text == "Muni Golf" && d.rect.center().x < 426.0)
+        };
+        assert!(shows_pick, "the closed combo shows the pick");
+
+        // Connected: the combo waits. A click changes nothing, the list
+        // does not open, and the hover says what to do first.
+        test.ctx.update_ui(|ui| {
+            ui.simulator_link = crate::state::SimulatorLink {
+                phase: SimulatorPhase::Connected,
+                label: "TestSim".into(),
+            };
+            ui.simulator = Some(crate::open_connect::SimulatorTarget {
+                simulator: crate::open_connect::FoundSimulator::GsPro,
+                label: "TestSim".into(),
+                addr: "127.0.0.1".into(),
+                port: 1500,
+            });
+        });
+        test.resize(1280.0, 720.0);
+        // Connected: the menu shows the connected simulator's name and
+        // waits. A click on it changes nothing and the list does not open.
+        let pos = click_text(&mut test, "TestSim").expect("the closed menu");
+        test.frame(vec![egui::Event::PointerMoved(pos)]);
+        test.frame(Vec::new());
+        {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            assert!(
+                !texts.iter().any(|d| d.text == "Infinite Tees"),
+                "the disabled combo opened the list"
+            );
+            // The hover that explains the wait is drawn by egui's tooltip
+            // machinery on the real clock (the tournament tests likewise do
+            // not assert it here); the GUI check sees it in a picture.
+        }
+        assert_eq!(
+            test.ctx.get_settings().open_connect.simulator,
+            crate::settings::Simulator::MuniGolf,
+            "the click changed nothing"
+        );
+    }
+
+    /// The Home cards' rules: no card has more than two rows of controls
+    /// under the status banner, in every phase and at every width from the
+    /// minimum up; the three cards are always in line with each other and
+    /// none is bigger than another — same top, bottom and height, and the
+    /// same width side by side; and the simulator's choice shares the
+    /// phase row instead of adding a row of its own.
+    #[test]
+    fn home_cards_obey_their_rules() {
+        let mut test = WindowTest::new("home-cards");
+        test.app.page = ActivePage::Home;
+        let phases = [
+            SimulatorPhase::Idle,
+            SimulatorPhase::Looking,
+            SimulatorPhase::Connecting,
+            SimulatorPhase::Choosing,
+            SimulatorPhase::Connected,
+        ];
+        // A status far too long for the banner: it truncates, never wraps,
+        // so the banner's height — and the cards' — stays put.
+        const LONG_STATUS: &str = "A status long enough that a card that wrapped it \
+         would be taller than the others and the rules forbid that here";
+        for dark in [false, true] {
+            test.ctx
+                .update_settings(|s| s.application_settings.dark_theme = dark);
+            // Every launch monitor keeps the same fixed grids.
+            for kind in [
+                crate::launch_monitor::LaunchMonitorKind::Mlm2Pro,
+                crate::launch_monitor::LaunchMonitorKind::Sgo,
+                crate::launch_monitor::LaunchMonitorKind::Mlm2xPro,
+            ] {
+                test.ctx.update_settings(|s| s.monitors.active_monitor = kind);
+            for width in [960.0, 1100.0, 1280.0, 1600.0, 1920.0] {
+                for height in [560.0, 720.0] {
+                    for phase in phases {
+                        test.ctx.update_ui(|ui| {
+                            ui.simulator_link = crate::state::SimulatorLink {
+                                phase,
+                                label: String::new(),
+                            };
+                            ui.simulator = (phase == SimulatorPhase::Connected).then(|| {
+                                crate::open_connect::SimulatorTarget {
+                                    simulator: crate::open_connect::FoundSimulator::GsPro,
+                                    label: "TestSim".into(),
+                                    addr: "127.0.0.1".into(),
+                                    port: 1500,
+                                }
+                            });
+                            ui.gspro_status = LONG_STATUS.into();
+                        });
+                        crate::ui::home::HOME_CARDS.with(|c| c.borrow_mut().clear());
+                        crate::ui::home::HOME_ROWS.with(|r| r.borrow_mut().clear());
+                        crate::ui::home::HOME_CHOICE.with(|c| c.borrow_mut().clear());
+                        crate::ui::home::HOME_AUTO_BTN.with(|c| c.borrow_mut().clear());
+                        test.resize(width, height);
+                        let where_ = format!("{width}x{height} {phase:?} dark={dark}");
+                        let cards =
+                            crate::ui::home::HOME_CARDS.with(|c| c.borrow().clone());
+                        let rows = crate::ui::home::HOME_ROWS.with(|r| r.borrow().clone());
+                        let choice =
+                            crate::ui::home::HOME_CHOICE.with(|c| c.borrow().clone());
+
+                        // No card has more than two rows of controls.
+                        for name in ["simulator", "monitor", "putting"] {
+                            let count =
+                                rows.iter().filter(|(c, _, _, _)| *c == name).count();
+                            assert!(
+                                count <= 2,
+                                "{where_}: the {name} card laid out {count} control rows"
+                            );
+                        }
+
+                        // The fixed grids, empty cells included: Simulator
+                        // 2x2, launch monitor 2x3, Putting 2x2 — in every
+                        // phase and for every monitor kind.
+                        let grid = |name: &str| -> Vec<usize> {
+                            rows.iter()
+                                .filter(|(c, _, _, _)| *c == name)
+                                .map(|(_, _, _, cols)| *cols)
+                                .collect()
+                        };
+                        for (name, want) in [
+                            ("simulator", vec![2, 2]),
+                            ("monitor", vec![3, 3]),
+                            ("putting", vec![2, 2]),
+                        ] {
+                            assert_eq!(
+                                grid(name),
+                                want,
+                                "{where_}: the {name} card's grid is not {want:?}"
+                            );
+                        }
+
+                        // The three cards are in line: same top, bottom and
+                        // height, and the same width side by side.
+                        assert_eq!(cards.len(), 3, "{where_}: {cards:?}");
+                        let tops: Vec<f32> =
+                            cards.iter().map(|(_, r)| r.min.y).collect();
+                        let bottoms: Vec<f32> =
+                            cards.iter().map(|(_, r)| r.max.y).collect();
+                        let widths: Vec<f32> =
+                            cards.iter().map(|(_, r)| r.width()).collect();
+                        for (what, vals) in [
+                            ("top", tops),
+                            ("bottom", bottoms),
+                            ("width", widths),
+                        ] {
+                            let first = vals[0];
+                            for v in vals.iter().skip(1) {
+                                assert!(
+                                    (v - first).abs() < 1.0,
+                                    "{where_}: the cards' {what} differ: {vals:?}"
+                                );
+                            }
+                        }
+
+                        // The choice shares the phase row: its combo sits
+                        // inside the simulator card's first control row.
+                        let sim_rows: Vec<(f32, f32)> = rows
+                            .iter()
+                            .filter(|(c, _, _, _)| *c == "simulator")
+                            .map(|(_, top, bottom, _)| (*top, *bottom))
+                            .collect();
+                        assert!(!sim_rows.is_empty(), "{where_}: no rows noted");
+                        assert!(
+                            choice.len() <= 1,
+                            "{where_}: the choice drawn more than once: {choice:?}"
+                        );
+                        if let Some((c, label, hover)) = choice.first() {
+                            // The menu carries the connected simulator's
+                            // name, its port on the hover, once connected —
+                            // and the setting's label otherwise.
+                            if phase == SimulatorPhase::Connected {
+                                assert_eq!(label, "TestSim", "{where_}");
+                                assert!(
+                                    hover.contains("1500"),
+                                    "{where_}: the menu's hover has no port: {hover}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    label, "Auto",
+                                    "{where_}: the menu shows {label:?}, not the choice"
+                                );
+                            }
+                            let y = c.center().y;
+                            assert!(
+                                y >= sim_rows[0].0 - 1.0 && y <= sim_rows[0].1 + 1.0,
+                                "{where_}: the choice is not in the first control \
+                                 row: combo {c:?} rows {sim_rows:?}"
+                            );
+                            // The choice wears the button's footprint: the
+                            // same height as every other button in the card.
+                            assert!(
+                                (c.height() - 36.0).abs() < 0.5,
+                                "{where_}: the choice is {c:?}, not button-high"
+                            );
+                        }
+                    }
+                }
+            }
+            }
+        }
+
+        // Every driver's action list can reach at most two rows of three:
+        // the five fixed buttons plus the driver's own actions.
+        let registry = crate::launch_monitor::MonitorRegistry::with_defaults();
+        for descriptor in registry.descriptors() {
+            let panel = (descriptor.ui_panel)();
+            let total = 5 + panel.home_actions().len();
+            assert!(
+                total <= 6,
+                "the {:?} card has {total} actions: three rows of them",
+                descriptor.kind
+            );
+        }
+    }
+
+    /// The test-shot button: a click sends the shot; a secondary click
+    /// opens nothing any more — Advanced Test Shot opens only by holding the
+    /// button (the five seconds are [`ADVANCED_TEST_SHOT_HOLD`], the
+    /// mechanism [`theme::HoldButtonState`], which its own test covers);
+    /// Tournament and Pureplay still refuse.
+    #[test]
+    fn the_test_shot_button_sends_on_click_and_ignores_secondary() {
+        let mut test = WindowTest::new("test-shot-click");
+        test.ctx
+            .update_settings(|s| s.open_connect.tournament_mode = false);
+        test.ctx.refresh_tournament();
+        test.resize(1280.0, 720.0);
+        let pos = {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts
+                .iter()
+                .find(|d| d.text == "Send Test Shot")
+                .map(|d| d.rect.center())
+                .expect("the test shot button")
+        };
+        let click = |button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        test.frame(vec![
+            egui::Event::PointerMoved(pos),
+            click(egui::PointerButton::Primary, true),
+        ]);
+        test.frame(vec![click(egui::PointerButton::Primary, false)]);
+        test.frame(Vec::new());
+        let sent = test.drain_cmds();
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, BackendCommand::SendTestShot)),
+            "a click sends the shot: {sent:?}"
+        );
+        assert!(
+            !test.app.show_advanced_test_shot,
+            "a click opens nothing"
+        );
+        // A secondary click opens no dialog and sends nothing.
+        test.frame(vec![
+            egui::Event::PointerMoved(pos),
+            click(egui::PointerButton::Secondary, true),
+        ]);
+        test.frame(vec![click(egui::PointerButton::Secondary, false)]);
+        test.frame(Vec::new());
+        assert!(
+            !test.app.show_advanced_test_shot,
+            "a secondary click opens nothing any more"
+        );
+        let sent = test.drain_cmds();
+        assert!(
+            !sent.iter()
+                .any(|c| matches!(c, BackendCommand::SendTestShot)),
+            "a secondary click sends nothing: {sent:?}"
+        );
+    }
+
+    /// Holding the test-shot button for [`ADVANCED_TEST_SHOT_HOLD`] opens
+    /// Advanced Test Shot, and letting go afterwards does not send a shot
+    /// on top of it; letting go early sends exactly one, as a click does.
+    #[test]
+    fn the_test_shot_button_holds_for_the_advanced_dialog() {
+        let mut test = WindowTest::new("test-shot-hold");
+        test.ctx
+            .update_settings(|s| s.open_connect.tournament_mode = false);
+        test.ctx.refresh_tournament();
+        test.resize(1280.0, 720.0);
+        let pos = {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts
+                .iter()
+                .find(|d| d.text == "Send Test Shot")
+                .map(|d| d.rect.center())
+                .expect("the test shot button")
+        };
+        let down = || {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }
+        };
+        let up = || {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }
+        };
+        // A short press: one shot, as a click does.
+        test.frame(vec![egui::Event::PointerMoved(pos), down()]);
+        test.frame(vec![up()]);
+        test.frame(Vec::new());
+        let sent = test.drain_cmds();
+        assert_eq!(
+            sent.iter()
+                .filter(|c| matches!(c, BackendCommand::SendTestShot))
+                .count(),
+            1,
+            "letting go early sends one shot: {sent:?}"
+        );
+        assert!(!test.app.show_advanced_test_shot);
+        // A long press: the dialog opens while still held, and letting go
+        // sends nothing on top of it.
+        test.frame(vec![egui::Event::PointerMoved(pos), down()]);
+        let deadline =
+            std::time::Instant::now() + crate::ui::home::ADVANCED_TEST_SHOT_HOLD;
+        // egui's kittest path keeps the press in memory but recomputes the
+        // pointer's down state per frame, so the held button re-asserts its
+        // press every frame, as a wiggling mouse does in the real app.
+        while std::time::Instant::now() < deadline && !test.app.show_advanced_test_shot {
+            test.frame(vec![down()]);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        test.frame(Vec::new());
+        assert!(
+            test.app.show_advanced_test_shot,
+            "holding opens Advanced Test Shot"
+        );
+        let sent_before_release = test.drain_cmds();
+        assert!(
+            !sent_before_release
+                .iter()
+                .any(|c| matches!(c, BackendCommand::SendTestShot)),
+            "the hold itself sends nothing: {sent_before_release:?}"
+        );
+        test.frame(vec![up()]);
+        test.frame(Vec::new());
+        let sent = test.drain_cmds();
+        assert!(
+            !sent.iter()
+                .any(|c| matches!(c, BackendCommand::SendTestShot)),
+            "letting go after the dialog sends nothing: {sent:?}"
+        );
+    }
+
+    /// The Auto Close toggle's click flips the setting, the way every other
+    /// button on the cards does.
+    #[test]
+    fn the_auto_close_toggle_clicks() {
+        let mut test = WindowTest::new("auto-close-click");
+        test.resize(1280.0, 720.0);
+        let before = test.ctx.get_settings().putting.only_launch_when_putting;
+        let pos = {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts
+                .iter()
+                .find(|d| d.text.starts_with("Auto Close:"))
+                .map(|d| d.rect.center())
+                .expect("the Auto Close button")
+        };
+        test.frame(vec![egui::Event::PointerMoved(pos)]);
+        test.frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        test.frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        test.frame(Vec::new());
+        // The backend does the flip in the app; here the command is the
+        // observable half.
+        let _ = before;
+        let sent = test.drain_cmds();
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, BackendCommand::PuttingToggleAutoClose)),
+            "the click sends the toggle command: {sent:?}"
+        );
+    }
+
+    /// The Auto Close toggle is a plain button like its neighbours: the
+    /// state lives in its text, and its footprint — the cell it fills, the
+    /// button's own rect — is the same in both states, at every contrast
+    /// level and in both themes, so nothing shifts between them.
+    #[test]
+    fn the_auto_close_toggle_is_a_plain_button_with_a_steady_footprint() {
+        let mut test = WindowTest::new("auto-close-plain");
+        for dark in [false, true] {
+            test.ctx
+                .update_settings(|s| s.application_settings.dark_theme = dark);
+            for level in crate::ui::theme::ContrastLevel::ALL {
+                test.ctx
+                    .update_settings(|s| s.application_settings.contrast_level = level);
+                let mut rects = Vec::new();
+                for on in [false, true] {
+                    test.ctx
+                        .update_settings(|s| s.putting.only_launch_when_putting = on);
+                    crate::ui::home::HOME_AUTO_BTN.with(|c| c.borrow_mut().clear());
+                    test.resize(1280.0, 720.0);
+                    let buttons = crate::ui::home::HOME_AUTO_BTN.with(|c| c.borrow().clone());
+                    let where_ = format!("{level:?} dark={dark} on={on}");
+                    assert_eq!(buttons.len(), 1, "{where_}: {buttons:?}");
+                    let (rect, was_on) = buttons[0];
+                    assert_eq!(was_on, on, "{where_}: the button's state is wrong");
+                    // The footprint is the button's, in both states.
+                    assert!((rect.height() - 36.0).abs() < 0.5, "{where_}: {rect:?}");
+                    rects.push(rect);
+                }
+                let (off, on) = (rects[0], rects[1]);
+                for what in ["top", "bottom", "width"] {
+                    let (a, b) = match what {
+                        "top" => (off.min.y, on.min.y),
+                        "bottom" => (off.max.y, on.max.y),
+                        _ => (off.width(), on.width()),
+                    };
+                    assert!(
+                        (a - b).abs() < 0.5,
+                        "{level:?} dark={dark}: the toggle's {what} shifts between \
+                         the states: {off:?} vs {on:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The build line pinned to the bottom of the Settings tree column: on
+    /// every section, at the sizes the page is used at, in both themes and
+    /// at the large app zoom — visible without scrolling, below every
+    /// section button and never wider than the column (the list scrolls
+    /// instead, or tightens to two wrapped lines).
+    #[test]
+    fn the_build_line_stays_at_the_bottom_of_the_tree() {
+        let line = crate::updates::build_line();
+        let mut test = WindowTest::new("build-line-tree");
+        let check_at = |test: &WindowTest, height: f32, where_: String| {
+            let (_, drawn) = test.window(MAIN);
+            let build = drawn
+                .iter()
+                .find(|d| d.text == line)
+                .unwrap_or_else(|| panic!("{where_}: the build line is gone: {drawn:?}"));
+            // Visible without scrolling: inside the window.
+            assert!(
+                build.rect.max.y <= height && build.rect.min.y >= 0.0,
+                "{where_}: the build line left the window: {:?}",
+                build.rect
+            );
+            // Below every text of the tree column (the leftmost 220 px; the
+            // content column starts right of it) and never wider than the
+            // column, so the list is neither overlapped nor widened.
+            let column: Vec<&Drawn> = drawn
+                .iter()
+                .filter(|d| d.text != line && !d.text.is_empty() && d.rect.min.x < 210.0)
+                .collect();
+            assert!(!column.is_empty(), "{where_}: no section button found");
+            for other in &column {
+                assert!(
+                    build.rect.min.y >= other.rect.max.y,
+                    "{where_}: the build line overlaps {:?}: {:?} vs {:?}",
+                    other.text,
+                    build.rect,
+                    other.rect
+                );
+            }
+            assert!(
+                build.rect.width() <= 220.0,
+                "{where_}: the build line widens the list: {:?}",
+                build.rect
+            );
+        };
+        for (width, height) in [(960.0, 560.0), (1280.0, 720.0)] {
+            for dark in [true, false] {
+                test.ctx
+                    .update_settings(|s| s.application_settings.dark_theme = dark);
+                test.app.page = ActivePage::Settings;
+                test.resize(width, height);
+                check_at(&test, height, format!("{width}x{height} dark={dark}"));
+            }
+        }
+        // The large app zoom: the window's points halve; the line stays.
+        test.ctx
+            .update_settings(|s| s.application_settings.ui_scale_percent = 200);
+        test.app.page = ActivePage::Settings;
+        test.resize(960.0, 560.0);
+        check_at(&test, 560.0, "960x560 at 200%".to_string());
     }
 
     /// Test shots are greyed out while Tournament Mode is on, with the short
@@ -3335,7 +5879,8 @@ mod tests {
 
     #[test]
     fn the_driver_ui_follows_the_backend() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-ui-switch-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("ui-switch");
+        let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);

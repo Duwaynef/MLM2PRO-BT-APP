@@ -248,7 +248,8 @@ mod tests {
 
     impl Page {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("ball-window-ui-{}", std::process::id()));
+            let temp_guard = crate::testdirs::TempDirGuard::new("ball-window-ui");
+            let dir = temp_guard.path().to_path_buf();
             std::fs::create_dir_all(&dir).unwrap();
             let (tx, _) = tokio::sync::mpsc::unbounded_channel();
             Self {

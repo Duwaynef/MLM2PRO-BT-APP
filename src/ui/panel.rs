@@ -118,7 +118,7 @@ pub fn section(
                 rect.right_bottom(),
             );
             let color = if summary.warning.is_some() {
-                palette.readable(theme::WARN)
+                palette.readable(palette.warning)
             } else {
                 palette.muted
             };
@@ -169,11 +169,11 @@ pub fn note(ui: &mut egui::Ui, text: impl Into<String>) {
 }
 
 pub fn warning(ui: &mut egui::Ui, text: impl Into<String>) {
-    colored_note(ui, text, theme::WARN);
+    colored_note(ui, text, theme::warn(ui.ctx()));
 }
 
 pub fn error(ui: &mut egui::Ui, text: impl Into<String>) {
-    colored_note(ui, text, theme::DANGER);
+    colored_note(ui, text, theme::error(ui.ctx()));
 }
 
 fn colored_note(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
@@ -193,7 +193,7 @@ fn limit_width(ui: &egui::Ui) -> f32 {
 
 /// A yellow exclamation mark.
 fn warning_mark(painter: &egui::Painter, center: egui::Pos2) {
-    painter.circle_filled(center, 8.0, theme::WARN);
+    painter.circle_filled(center, 8.0, theme::warn(painter.ctx()));
     let dark = egui::Color32::from_rgb(30, 25, 10);
     let at = |y: f32| center + egui::vec2(0.0, y);
     painter.line_segment([at(-4.5), at(1.0)], egui::Stroke::new(2.0_f32, dark));

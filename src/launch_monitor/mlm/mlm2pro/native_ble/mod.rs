@@ -539,6 +539,16 @@ impl NativeWifiManager {
         }
     }
 
+    /// Round end, simulator gone or user Disconnect: withdraw queued, retried
+    /// and post-shot re-arm intents. Only the FW 4.x RDC chain can re-arm by
+    /// itself; the FW 3.x host and the third-party BLE path have no re-arm of
+    /// their own, so there is nothing to withdraw there.
+    pub fn cancel_pending_rearm(&self) {
+        if self.rdc.is_connected() {
+            self.rdc.cancel_pending_rearm();
+        }
+    }
+
     pub fn sync_player_info(&self, club: &str, handed: &str) {
         // FW 4.x RDC path: scrambled `SetSessionInfo` (10008) + `SetGolfClubType` (10021).
         if self.rdc.is_connected() {

@@ -1,7 +1,7 @@
 //! Panics: written to the app log, and caught where a library uses them for
 //! something that is no reason to end the app.
 
-use crate::logger::AppLogger;
+use crate::logger::{AppLogger, LogLevel};
 use std::any::Any;
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,7 +21,10 @@ pub fn install(logger: &AppLogger) {
         return;
     }
     if log::set_logger(&LibraryLog).is_ok() {
-        log::set_max_level(log::LevelFilter::Warn);
+        // Debug, so the Bluetooth backend's records reach
+        // [`LibraryLog::enabled`], where the target and the app's own level
+        // decide what is kept.
+        log::set_max_level(log::LevelFilter::Debug);
     }
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -54,8 +57,52 @@ fn log_before_exit(text: String) {
     let _ = wait.recv_timeout(Duration::from_secs(3));
 }
 
+/// Test hook: the lines [`log_info`] and [`log_warning`] write while a
+/// capture is active. The app logger is a process-wide once-lock and unit
+/// tests run beside each other, so a test that wants to see these lines
+/// collects them here instead of reading the app log. One test captures at
+/// a time; the assertions match on the shot's id, which no other test uses.
+#[cfg(test)]
+mod capture {
+    use std::sync::Mutex;
+
+    static LINES: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+    /// Start collecting; the guard stops it on drop.
+    pub(crate) fn start() -> Guard {
+        *LINES.lock().unwrap() = Some(Vec::new());
+        Guard
+    }
+
+    /// The lines collected so far.
+    pub(crate) fn lines() -> Vec<String> {
+        LINES.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    /// Record one line, while a capture is active.
+    pub(crate) fn record(text: &str) {
+        if let Some(lines) = &mut *LINES.lock().unwrap() {
+            lines.push(text.to_string());
+        }
+    }
+
+    /// Stops the collection on drop.
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            *LINES.lock().unwrap() = None;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use capture::{lines as captured_lines, start as capture_logs_for_tests};
+
 /// Log from code that has no logger at hand.
 pub fn log_warning(text: &str) {
+    #[cfg(test)]
+    capture::record(text);
     if let Some(logger) = LOGGER.get() {
         logger.warn(text);
     }
@@ -63,6 +110,8 @@ pub fn log_warning(text: &str) {
 
 /// [`log_warning`] for what is no problem.
 pub fn log_info(text: &str) {
+    #[cfg(test)]
+    capture::record(text);
     if let Some(logger) = LOGGER.get() {
         logger.info(text);
     }
@@ -91,15 +140,29 @@ fn with_guarded<T>(guarded: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Passes on what the window libraries log. Without it nobody learns why a
-/// window could not be created.
+/// Passes on what the window libraries and the Bluetooth backend log. Without
+/// it nobody learns why a window could not be created, or why a connect did
+/// not.
 struct LibraryLog;
 
 impl log::Log for LibraryLog {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         const LIBRARIES: [&str; 5] = ["eframe", "egui", "winit", "glutin", "arboard"];
         let target = metadata.target();
-        metadata.level() <= log::Level::Warn && LIBRARIES.iter().any(|l| target.starts_with(l))
+        if LIBRARIES.iter().any(|l| target.starts_with(l)) {
+            return metadata.level() <= log::Level::Warn;
+        }
+        if target.starts_with("btleplug") {
+            // The Bluetooth backend's own view of connects and GATT calls,
+            // but only while the app runs at Trace, and not below Debug: its
+            // scan and advertisement path logs nothing, and its per-frame
+            // noise is all `trace!`, so this cannot flood.
+            return metadata.level() <= log::Level::Debug
+                && LOGGER
+                    .get()
+                    .is_some_and(|logger| logger.level() == LogLevel::Trace);
+        }
+        false
     }
 
     fn log(&self, record: &log::Record) {
@@ -108,7 +171,14 @@ impl log::Log for LibraryLog {
         }
         let Some(logger) = LOGGER.get() else { return };
         let text = format!("{}: {}", record.target(), record.args());
-        if record.level() == log::Level::Error {
+        if record.target().starts_with("btleplug") {
+            match record.level() {
+                log::Level::Error => logger.error(text),
+                log::Level::Warn => logger.warn(text),
+                log::Level::Info => logger.info(text),
+                _ => logger.debug(text),
+            }
+        } else if record.level() == log::Level::Error {
             logger.error(text);
         } else {
             logger.warn(text);

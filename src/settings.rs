@@ -17,7 +17,7 @@
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::fs;
 use std::io::Write;
@@ -54,8 +54,11 @@ fn default_true() -> bool {
     true
 }
 
-/// Color theme. Every theme has a dark and a light variant, selected by
-/// [`ApplicationSettings::dark_theme`].
+/// Color theme. Every built-in theme has a dark and a light variant, selected
+/// by [`ApplicationSettings::dark_theme`]. The three `Custom` variants pick a
+/// custom theme slot ([`ApplicationSettings::custom_themes`]); a custom theme
+/// is one colour set whose dark or light form follows its background's
+/// luminance, so `dark_theme` does not apply to it.
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 pub enum AppTheme {
     #[default]
@@ -63,26 +66,69 @@ pub enum AppTheme {
     Fairway,
     Sunset,
     Crimson,
-    Nordic,
+    /// Renamed from "Nordic"; its colours are the MIT-licensed Nord palette,
+    /// credited in `THIRD_PARTY_NOTICES.md`. Saved "Nordic" upgrades to it.
+    Glacier,
+    Midnight,
+    Graphite,
+    Sand,
+    Orchid,
+    /// The first custom theme slot. Stored as "Custom1"; the name shown is
+    /// the slot's own, which the user can rename.
+    Custom1,
+    /// The second custom theme slot, stored as "Custom2".
+    Custom2,
+    /// The third custom theme slot, stored as "Custom3".
+    Custom3,
 }
 
 impl AppTheme {
-    pub const ALL: [Self; 5] = [
+    /// The built-in themes, in the order the UI offers them. The custom slots
+    /// are not in this list: they are offered after it, named by their slot.
+    pub const ALL: [Self; 9] = [
         Self::Default,
         Self::Fairway,
         Self::Sunset,
         Self::Crimson,
-        Self::Nordic,
+        Self::Glacier,
+        Self::Midnight,
+        Self::Graphite,
+        Self::Sand,
+        Self::Orchid,
     ];
 
-    /// Name shown in the UI and stored in `Settings.json`.
+    /// The custom slot (0..=2) this theme selects, or `None` for a built-in.
+    pub fn custom_slot(self) -> Option<usize> {
+        match self {
+            Self::Custom1 => Some(0),
+            Self::Custom2 => Some(1),
+            Self::Custom3 => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a built-in theme rather than a custom slot.
+    pub fn is_builtin(self) -> bool {
+        self.custom_slot().is_none()
+    }
+
+    /// Name stored in `Settings.json` (and the fallback label). The custom
+    /// slots show their slot's own name instead, via
+    /// [`ApplicationSettings::theme_display_name`].
     pub fn name(self) -> &'static str {
         match self {
             Self::Default => "Default",
             Self::Fairway => "Fairway",
             Self::Sunset => "Sunset",
             Self::Crimson => "Crimson",
-            Self::Nordic => "Nordic",
+            Self::Glacier => "Glacier",
+            Self::Midnight => "Midnight",
+            Self::Graphite => "Graphite",
+            Self::Sand => "Sand",
+            Self::Orchid => "Orchid",
+            Self::Custom1 => "Custom1",
+            Self::Custom2 => "Custom2",
+            Self::Custom3 => "Custom3",
         }
     }
 }
@@ -95,11 +141,159 @@ impl<'de> Deserialize<'de> for AppTheme {
         Ok(raw
             .as_str()
             .and_then(|name| {
+                let name = name.trim();
                 Self::ALL
+                    .into_iter()
+                    // The custom slots load by their stored name too; the
+                    // slot itself is looked up by `custom_slot`.
+                    .chain([Self::Custom1, Self::Custom2, Self::Custom3])
+                    .find(|t| t.name().eq_ignore_ascii_case(name))
+            })
+            .unwrap_or_default())
+    }
+}
+
+/// The longest a custom theme name can be. A longer name never widens a row:
+/// every place that shows one truncates it, and the Settings page refuses a
+/// longer typed one.
+pub const MAX_CUSTOM_THEME_NAME: usize = 32;
+
+/// The built-in variant a custom theme slot was copied from. "Reset to the
+/// copied theme" and the tolerant load's colour fallback both start here.
+/// Stored as `{"Theme": "Fairway", "Dark": true}`; a theme that is not a
+/// built-in, a malformed value or a missing one all fall back to Default dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CopiedVariant {
+    pub theme: AppTheme,
+    pub dark: bool,
+}
+
+impl Default for CopiedVariant {
+    fn default() -> Self {
+        Self {
+            theme: AppTheme::Default,
+            dark: true,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CopiedVariant {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        let theme = raw
+            .get("Theme")
+            .and_then(Value::as_str)
+            .and_then(|name| {
+                AppTheme::ALL
                     .into_iter()
                     .find(|t| t.name().eq_ignore_ascii_case(name.trim()))
             })
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let dark = raw.get("Dark").and_then(Value::as_bool).unwrap_or(true);
+        Ok(Self { theme, dark })
+    }
+}
+
+/// A custom theme's eight colours as stored text, each `#rrggbb`. A colour
+/// that is missing, of the wrong type or not hex is unusable, and falls back
+/// to the copied variant's own colour alone — never the whole theme, never
+/// the rest of the file. [`crate::ui::theme::BaseColors::from_stored`] does
+/// the parsing; stored here as text so a damaged value survives a round trip
+/// until the user edits the slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct CustomColors {
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub background: String,
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub card: String,
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub text: String,
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub secondary: String,
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub accent: String,
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub good: String,
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub warning: String,
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub error: String,
+}
+
+/// A string field that never fails: anything that is not a string is empty,
+/// which the readers treat as absent (and fall back on).
+fn lenient_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        Value::String(text) => text,
+        _ => String::new(),
+    })
+}
+
+/// One custom theme slot: a name, the built-in variant it was copied from and
+/// its eight colours. Dark or light is not stored — it follows the background
+/// colour's luminance. Slots are created by copying a built-in; the defaults
+/// are copies of Default (dark), so a fresh file's slots are harmless until
+/// the user picks one.
+///
+/// Loading never fails on a slot: a name that is not a string loses itself, a
+/// colour that is not hex falls back to the copied variant's own (see
+/// [`BaseColors::from_stored`](crate::ui::theme::BaseColors::from_stored)),
+/// and the slot list is padded or cut to three by
+/// [`ApplicationSettings::normalize_custom_themes`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CustomTheme {
+    pub name: String,
+    pub copied: CopiedVariant,
+    pub colors: CustomColors,
+}
+
+impl<'de> Deserialize<'de> for CustomTheme {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        let field = |key: &str| raw.get(key).cloned().unwrap_or(Value::Null);
+        Ok(Self {
+            name: raw
+                .get("Name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            copied: serde_json::from_value(field("Copied")).unwrap_or_default(),
+            colors: serde_json::from_value(field("Colors")).unwrap_or_default(),
+        })
+    }
+}
+
+/// The name a slot shows before it has one of its own.
+pub fn custom_theme_default_name(slot: usize) -> String {
+    format!("Custom {}", slot + 1)
+}
+
+impl CustomTheme {
+    /// The default slot `slot`: named, and a copy of Default (dark).
+    pub fn default_with_slot(slot: usize) -> Self {
+        let mut theme = Self {
+            name: custom_theme_default_name(slot),
+            ..Self::default()
+        };
+        theme.colors =
+            crate::ui::theme::BaseColors::from_builtin(AppTheme::Default, true).to_stored();
+        theme
+    }
+
+    /// The slot's colours parsed into the app's colour set; every colour that
+    /// is stored unusable falls back to the copied variant's own.
+    pub fn base_colors(&self) -> crate::ui::theme::BaseColors {
+        crate::ui::theme::BaseColors::from_stored(self)
+    }
+
+    /// The eight colours written back as `#rrggbb` text, replacing whatever
+    /// the slot stored (a damaged value is repaired with the slot's first
+    /// edit).
+    pub fn store_colors(&mut self, colors: &crate::ui::theme::BaseColors) {
+        self.colors = colors.to_stored();
     }
 }
 
@@ -149,9 +343,12 @@ pub struct ApplicationSettings {
     pub dark_theme: bool,
     #[serde(default)]
     pub theme: AppTheme,
-    /// Low-vision palette: near-black / pure-white surfaces and strong borders.
+    /// The six contrast levels the UI offers — the only contrast setting: the
+    /// old High Contrast switch was removed in favour of this (a saved `true`
+    /// upgrades to High, `false` to Standard). Standard is the default; the
+    /// phone's Auto maps to Standard or Enhanced.
     #[serde(default)]
-    pub high_contrast: bool,
+    pub contrast_level: crate::ui::theme::ContrastLevel,
     pub debug_console: bool,
     #[serde(default = "default_true")]
     pub rotate_log_on_startup: bool,
@@ -163,9 +360,18 @@ pub struct ApplicationSettings {
     /// Overall UI zoom in percent (100 = native, clamped 70..=200).
     #[serde(default = "default_ui_scale")]
     pub ui_scale_percent: u32,
-    /// Offer preview/test builds as updates, not only stable releases.
-    #[serde(default)]
-    pub check_preview_updates: bool,
+    /// The update channel the user picked. `None` — unset, the fresh file's
+    /// state — follows the build: a preview build's channel is Preview, a
+    /// full release's is Stable. Only a pick is written; the file never
+    /// carries a default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_channel: Option<UpdateChannel>,
+    /// The three custom theme slots, always exactly three after loading: a
+    /// file without the key (or with fewer or more entries) is padded or cut
+    /// to three, and every value inside loads alone. New keys, so no version
+    /// bump; old files keep their look until the user picks a slot.
+    #[serde(default = "default_custom_themes")]
+    pub custom_themes: Vec<CustomTheme>,
     /// Where the user left the main window.
     pub main_window: WindowGeometry,
 }
@@ -174,11 +380,103 @@ fn default_ui_scale() -> u32 {
     100
 }
 
+/// A Last Shot window with no saved count plays its videos once. Endless is
+/// a choice on the Settings page and on the phone, never the surprise of a
+/// missing key.
+fn default_last_shot_loops() -> u8 {
+    1
+}
+
+/// The three custom slots of a fresh file: named, and copies of Default
+/// (dark), so picking one before editing it changes nothing visible.
+fn default_custom_themes() -> Vec<CustomTheme> {
+    (0..3).map(CustomTheme::default_with_slot).collect()
+}
+
+impl ApplicationSettings {
+    /// The custom slot, when the settings carry it.
+    pub fn custom_theme(&self, slot: usize) -> Option<&CustomTheme> {
+        self.custom_themes.get(slot)
+    }
+
+    /// Exactly three custom slots with usable names: a short list is padded
+    /// with defaults, a long one cut to three, and a slot without a name gets
+    /// its default. Runs on every load, so the rest of the app can index the
+    /// slots without checking.
+    pub fn normalize_custom_themes(&mut self) {
+        self.custom_themes.truncate(3);
+        let defaults = default_custom_themes();
+        while self.custom_themes.len() < 3 {
+            self.custom_themes.push(defaults[self.custom_themes.len()].clone());
+        }
+        for (slot, theme) in self.custom_themes.iter_mut().enumerate() {
+            let name = theme.name.trim();
+            if name.is_empty() || name.chars().count() > MAX_CUSTOM_THEME_NAME {
+                theme.name = custom_theme_default_name(slot);
+            } else {
+                theme.name = name.to_string();
+            }
+        }
+    }
+
+    /// The name a theme shows as: the built-in's own name, or the custom
+    /// slot's name (its default when the slot carries none).
+    pub fn theme_display_name(&self, theme: AppTheme) -> String {
+        match theme.custom_slot() {
+            None => theme.name().to_string(),
+            Some(slot) => self
+                .custom_theme(slot)
+                .map(|s| s.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| custom_theme_default_name(slot)),
+        }
+    }
+}
+
 impl ApplicationSettings {
     /// UI scale percent clamped into the safe 70..=200 range.
     pub fn clamped_ui_scale_percent(&self) -> u32 {
         self.ui_scale_percent
             .clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT)
+    }
+
+    /// The update channel in force: the user's pick, or the build's own —
+    /// a preview build offers preview builds, a full release (and anything
+    /// built without a tag) only full releases.
+    pub fn effective_update_channel(&self) -> UpdateChannel {
+        self.update_channel.unwrap_or(if crate::updates::is_preview_build() {
+            UpdateChannel::Preview
+        } else {
+            UpdateChannel::Stable
+        })
+    }
+}
+
+/// The update channel: which releases the app offers as updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum UpdateChannel {
+    /// Offer preview/test builds and full releases.
+    #[default]
+    Preview,
+    /// Offer full (stable) releases only.
+    Stable,
+}
+
+impl UpdateChannel {
+    pub const ALL: [Self; 2] = [Self::Preview, Self::Stable];
+
+    /// The name stored in `Settings.json` (the variant names).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Preview => "Preview",
+            Self::Stable => "Stable",
+        }
+    }
+
+    /// Whether the channel offers preview builds.
+    pub fn offers_previews(self) -> bool {
+        matches!(self, Self::Preview)
     }
 }
 
@@ -187,13 +485,14 @@ impl Default for ApplicationSettings {
         Self {
             dark_theme: true,
             theme: AppTheme::Default,
-            high_contrast: false,
+            contrast_level: crate::ui::theme::ContrastLevel::default(),
             debug_console: false,
             rotate_log_on_startup: true,
             backup_log_on_rotate: false,
             log_level: LogLevel::Info,
             ui_scale_percent: default_ui_scale(),
-            check_preview_updates: false,
+            update_channel: None,
+            custom_themes: default_custom_themes(),
             main_window: WindowGeometry::default(),
         }
     }
@@ -222,6 +521,12 @@ pub struct OpenConnectSettings {
     pub gs_pro_port: u16,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub gs_pro_exe: String,
+    /// The program path and port each simulator choice remembers, so
+    /// switching away and back restores them. New keys, no version bump: a
+    /// file without them takes the default (nothing remembered yet) and the
+    /// memory fills in as the user switches. The phone page never shows the
+    /// paths.
+    pub simulator_slots: SimulatorSlots,
     pub enable_api_relay: bool,
     pub api_relay_port: u16,
     #[serde(rename = "PretendSquareGolf")]
@@ -263,6 +568,88 @@ pub struct SplitPacketsBySimulator {
     pub muni_golf: bool,
     pub max_bogey: bool,
     pub pureplay_open_connect: bool,
+}
+
+/// What one simulator choice remembers: the program path and the port that
+/// were in force when the user last switched away from it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct RememberedSimulator {
+    pub exe: String,
+    pub port: u16,
+}
+
+/// The program path and port each named simulator choice remembers, so
+/// switching away and back restores them instead of resetting. An entry is
+/// `None` until the app has saved that choice's values; until then a named
+/// choice takes its defaults — GSPro's program path, an empty path for the
+/// others (the app never invents one) and each choice's usual port. Auto and
+/// Custom have no memory of their own: they keep whatever is in force, as
+/// they always did. New keys under `OpenConnect`, no version bump: a file
+/// without them takes the default, and the memory fills in as the user
+/// switches.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct SimulatorSlots {
+    #[serde(deserialize_with = "lenient_remembered")]
+    pub gs_pro: Option<RememberedSimulator>,
+    #[serde(deserialize_with = "lenient_remembered")]
+    pub infinite_tees: Option<RememberedSimulator>,
+    #[serde(deserialize_with = "lenient_remembered")]
+    pub muni_golf: Option<RememberedSimulator>,
+    #[serde(deserialize_with = "lenient_remembered")]
+    pub max_bogey: Option<RememberedSimulator>,
+    #[serde(deserialize_with = "lenient_remembered")]
+    pub pureplay_connect: Option<RememberedSimulator>,
+    #[serde(deserialize_with = "lenient_remembered")]
+    pub pureplay_open_connect: Option<RememberedSimulator>,
+}
+
+/// One remembered entry, taken alone: anything unusable — a wrong type, a
+/// half object — falls back to nothing remembered for that choice without
+/// touching the others or the rest of the file.
+fn lenient_remembered<'de, D>(
+    deserializer: D,
+) -> Result<Option<RememberedSimulator>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+impl SimulatorSlots {
+    /// What `kind` remembers, if the app has saved anything for it yet.
+    /// Auto and Custom have no memory of their own.
+    pub fn get(&self, kind: Simulator) -> Option<&RememberedSimulator> {
+        match kind {
+            Simulator::Auto | Simulator::Custom => None,
+            Simulator::GsPro => self.gs_pro.as_ref(),
+            Simulator::InfiniteTees => self.infinite_tees.as_ref(),
+            Simulator::MuniGolf => self.muni_golf.as_ref(),
+            Simulator::MaxBogey => self.max_bogey.as_ref(),
+            Simulator::PureplayConnect => self.pureplay_connect.as_ref(),
+            Simulator::PureplayOpenConnect => self.pureplay_open_connect.as_ref(),
+        }
+    }
+
+    /// Save the path and port in force for `kind`, the choice being left.
+    /// Auto and Custom keep no memory, so this does nothing for them.
+    pub fn remember(&mut self, kind: Simulator, exe: &str, port: u16) {
+        let value = RememberedSimulator {
+            exe: exe.to_string(),
+            port,
+        };
+        match kind {
+            Simulator::Auto | Simulator::Custom => {}
+            Simulator::GsPro => self.gs_pro = Some(value),
+            Simulator::InfiniteTees => self.infinite_tees = Some(value),
+            Simulator::MuniGolf => self.muni_golf = Some(value),
+            Simulator::MaxBogey => self.max_bogey = Some(value),
+            Simulator::PureplayConnect => self.pureplay_connect = Some(value),
+            Simulator::PureplayOpenConnect => self.pureplay_open_connect = Some(value),
+        }
+    }
 }
 
 /// The simulator the app connects to. Stored by name; a null, unknown or
@@ -333,6 +720,17 @@ impl Simulator {
             Self::MuniGolf => Some(MUNI_GOLF_PORT),
             Self::MaxBogey => Some(MAXBOGEY_PORT),
             Self::PureplayConnect => Some(PUREPLAY_CONNECT_PORT),
+        }
+    }
+
+    /// The program path a choice takes the first time it is picked, before
+    /// the app has anything to remember for it: GSPro's usual path, and an
+    /// empty path for every other choice — the app never invents one. Auto
+    /// and Custom have no path of their own; they keep whatever is in force.
+    pub fn default_exe(self) -> String {
+        match self {
+            Self::GsPro => default_gspro_exe(),
+            _ => String::new(),
         }
     }
 
@@ -426,6 +824,7 @@ impl Default for OpenConnectSettings {
             gs_pro_ip: "127.0.0.1".to_string(),
             gs_pro_port: GSPRO_PORT,
             gs_pro_exe: default_gspro_exe(),
+            simulator_slots: SimulatorSlots::default(),
             enable_api_relay: false,
             api_relay_port: 951,
             pretend_sgo: false,
@@ -465,7 +864,6 @@ fn default_gspro_exe() -> String {
 pub struct LaunchMonitorSettings {
     pub auto_start_launch_monitor: bool,
     pub reconnect_interval: u64,
-    pub auto_disarm: bool,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub custom_export_path: String,
 }
@@ -475,7 +873,6 @@ impl Default for LaunchMonitorSettings {
         Self {
             auto_start_launch_monitor: true,
             reconnect_interval: 10,
-            auto_disarm: false,
             custom_export_path: "Export".to_string(),
         }
     }
@@ -610,6 +1007,27 @@ impl Default for PuttingSettings {
     }
 }
 
+/// What a video job may use: what detection measured ("Auto", the default)
+/// or software only. Detection never prefers hardware that measured slower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HwAccelChoice {
+    /// Use what detection measured: hardware where it is no slower than
+    /// software, software elsewhere.
+    #[default]
+    Auto,
+    /// Software only, whatever detection found.
+    Software,
+}
+
+impl HwAccelChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Software => "Software",
+        }
+    }
+}
+
 /// Alignment / live-video / shot-replay preferences (see
 /// `crate::launch_monitor::mlm2pro::alignment`,
 /// `crate::launch_monitor::mlm2pro::file_transfer`,
@@ -645,6 +1063,20 @@ pub struct VideoSettings {
     /// centre line) over the video tiles. Toggled from the Video window's
     /// "Alignment overlay" checkbox; default on.
     pub alignment_overlay_enabled: bool,
+    /// The Shot Optimizer's rows in the Last Shot window's optimizer area.
+    /// Off by default: the window's default view stays exactly as it was.
+    /// The checkbox sits at the top of the window's Customize panel; the
+    /// area itself is picked among the four places there too.
+    pub optimizer_enabled: bool,
+    /// The estimated ball flight line in the Last Shot window's top
+    /// (Direction) drawing: a dashed line labelled "Estimated" from the ball
+    /// along the launch direction, bending to the side the spin axis points
+    /// at. The feature is hidden in preview 9 — `drawings::FLIGHT_LINE_ENABLED`
+    /// is off, so this key draws nothing and no UI offers it; the key stays
+    /// so a saved Settings.json keeps its value until the feature returns in
+    /// preview 11. An estimate, never a measured value: no tile, no
+    /// MetricId, and nothing it changes is sent anywhere.
+    pub last_shot_flight_line: bool,
     /// The videos the Shot Replay window shows: the user's last choice there.
     pub replay_view: ReplayAngle,
     /// Where the user left the Shot Replay window.
@@ -657,38 +1089,344 @@ pub struct VideoSettings {
     /// Which video(s) the Last Shot window shows.
     pub last_shot_video: ReplayAngle,
     /// How many times the Last Shot window plays the shot's videos: 1 to 10,
-    /// or 0 for endless. The first play is one of them.
+    /// or 0 for endless. The first play is one of them. A window with no
+    /// saved count plays once; endless is a choice, never a surprise.
+    #[serde(default = "default_last_shot_loops")]
     pub last_shot_loops: u8,
     /// Where the user left the Last Shot window.
     pub last_shot_window: WindowGeometry,
+    /// What the Last Shot window shows and how: the picked values with their
+    /// order and size, the arrangement of its three areas and the divider
+    /// ratios. Edited only in that window, like the window's place.
+    pub last_shot_layout: LastShotLayout,
     /// Show the popup after a shot instead of the Shot Replay window.
     pub replay_as_popup: bool,
     /// Start the videos of a new shot together, instead of showing the first one
-    /// as soon as it is there.
+    /// as soon as it is there. On by default: the second video arrives a few
+    /// seconds after the first, and waiting for it plays the shot once. It
+    /// applies to the Both Videos choice; a single video choice plays that
+    /// video and waits for it to arrive, this switch or not.
     pub replay_wait_for_both: bool,
     /// The videos the popup shows, and how.
     pub popup_view: ReplayAngle,
     pub popup_layout: ReplayLayout,
-    /// How long the popup stays after the video has ended.
+    /// How long the popup stays after the last video has finished playing.
+    /// Both of them when both play; the one that is picked when only one
+    /// does.
     pub popup_linger_secs: u32,
     pub popup_window: SavedPlace,
+    /// What video decoding uses: what detection measured, or software only.
+    pub decode_hardware: HwAccelChoice,
+    /// What video encoding uses — the Impact Vision clip and the phone's
+    /// re-encode: what detection measured, or software only.
+    pub encode_hardware: HwAccelChoice,
+    /// What detection measured, with the context it was measured in. No page
+    /// edits it: the app writes it, and a mismatch with the app version or
+    /// the `ffmpeg` invalidates it.
+    pub hw_detection: Option<crate::video::hardware::Detection>,
 }
 
 /// How two videos share a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ReplayLayout {
+    /// The larger video area the window's shape allows, packed by the real
+    /// clip aspects; the default for new settings, stored picks stay.
     #[default]
+    Automatic,
     SideBySide,
     Stacked,
 }
 
 impl ReplayLayout {
-    pub const ALL: [Self; 2] = [Self::SideBySide, Self::Stacked];
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::SideBySide, Self::Stacked];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Automatic => "Automatic",
             Self::SideBySide => "Side by Side",
             Self::Stacked => "Top and Bottom",
+        }
+    }
+}
+
+/// What happens after each shot, as the one "After Each Shot" choice on the
+/// Video page reads and writes it. The choice is stored in the two existing
+/// keys — [`VideoSettings::auto_open_shot_replay`] and
+/// [`VideoSettings::replay_as_popup`] — and never adds a key of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterEachShot {
+    /// Nothing opens on its own after a shot.
+    DontShow,
+    /// The Shot Replay window opens with the shot's videos.
+    ReplayWindow,
+    /// The video popup opens with the shot's videos.
+    Popup,
+}
+
+impl AfterEachShot {
+    pub const ALL: [Self; 3] = [Self::Popup, Self::ReplayWindow, Self::DontShow];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Popup => "Video Popup",
+            Self::ReplayWindow => "Shot Replay Window",
+            Self::DontShow => "Don't Show",
+        }
+    }
+
+    /// The choice the two keys add up to.
+    pub fn of(video: &VideoSettings) -> Self {
+        if !video.auto_open_shot_replay {
+            Self::DontShow
+        } else if video.replay_as_popup {
+            Self::Popup
+        } else {
+            Self::ReplayWindow
+        }
+    }
+
+    /// Write the choice onto the two keys. "Don't Show" keeps whatever the
+    /// window choice was, so switching back does not lose it.
+    pub fn apply(self, video: &mut VideoSettings) {
+        match self {
+            Self::DontShow => video.auto_open_shot_replay = false,
+            Self::ReplayWindow => {
+                video.auto_open_shot_replay = true;
+                video.replay_as_popup = false;
+            }
+            Self::Popup => {
+                video.auto_open_shot_replay = true;
+                video.replay_as_popup = true;
+            }
+        }
+    }
+}
+
+/// One value the Last Shot window shows: which one, and big or normal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LastShotValuePick {
+    pub id: crate::ui::shot_metrics::MetricId,
+    pub big: bool,
+}
+
+/// Where the three areas of the Last Shot window sit. The arrangement says
+/// which slot is the large one; the places say which area takes which slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum LastShotArea {
+    Values,
+    Drawings,
+    Video,
+    /// The Shot Optimizer's sliders; a place can hold it, but until the
+    /// optimizer exists it shows nothing and gives its space to the others.
+    Optimizer,
+}
+
+/// The shape of the Last Shot window's three areas. `Auto` picks one from the
+/// window's shape; the rest are the six arrangements the panel offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum LastShotArrangement {
+    #[default]
+    Auto,
+    /// Values, drawings and video side by side.
+    Columns,
+    /// Values above drawings above video.
+    Rows,
+    /// One large area left, the two others stacked right.
+    LargeLeft,
+    /// Two stacked left, one large right.
+    LargeRight,
+    /// One large area on top, the two others below.
+    LargeTop,
+    /// Two on top, one large below.
+    LargeBottom,
+    /// Four areas in two rows of two.
+    TwoByTwo,
+}
+
+/// What the Last Shot window shows: the picked values in order with their
+/// size, the arrangement, which area takes which slot, whether a value that
+/// was not measured keeps a place, and the two divider ratios.
+///
+/// Loaded tolerantly: an unknown value name drops only that entry, repeated
+/// names collapse, a damaged arrangement, place or ratio falls back to its
+/// default, and a value missing from the list stays available but off.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LastShotLayout {
+    pub arrangement: LastShotArrangement,
+    /// Which area takes which slot: three slots for the six arrangements
+    /// with three, four for the 2x2 grid.
+    pub places: [LastShotArea; 4],
+    pub values: Vec<LastShotValuePick>,
+    pub keep_missing: bool,
+    /// The first divider between slot 0 and slots 1+2, the second between
+    /// slots 1 and 2; each the fraction of the space it divides.
+    pub splits: [f32; 2],
+}
+
+/// The divider ratios a layout starts with.
+pub const LAST_SHOT_DEFAULT_SPLITS: [f32; 2] = [0.62, 0.5];
+
+impl LastShotLayout {
+    /// The values the window shows out of the box: four big, eight normal,
+    /// in this order; every other measured value is available but off.
+    pub fn default_values() -> Vec<LastShotValuePick> {
+        use crate::ui::shot_metrics::MetricId as M;
+        let mut values = Vec::new();
+        for id in [M::Carry, M::Total, M::BallSpeed, M::SpinRate] {
+            values.push(LastShotValuePick { id, big: true });
+        }
+        for id in [
+            M::ClubSpeed,
+            M::Smash,
+            M::LaunchV,
+            M::LaunchH,
+            M::SpinAxis,
+            M::Apex,
+            M::Attack,
+            M::ClubPath,
+        ] {
+            values.push(LastShotValuePick { id, big: false });
+        }
+        values
+    }
+
+    /// The one ratio a divider may hold: enough of each side stays usable.
+    pub fn clamp_split(ratio: f32) -> f32 {
+        if ratio.is_finite() {
+            ratio.clamp(0.15, 0.85)
+        } else {
+            LAST_SHOT_DEFAULT_SPLITS[0]
+        }
+    }
+}
+
+impl Default for LastShotLayout {
+    fn default() -> Self {
+        Self {
+            arrangement: LastShotArrangement::Auto,
+            places: [
+                LastShotArea::Values,
+                LastShotArea::Drawings,
+                LastShotArea::Video,
+                LastShotArea::Optimizer,
+            ],
+            values: Self::default_values(),
+            keep_missing: false,
+            splits: LAST_SHOT_DEFAULT_SPLITS,
+        }
+    }
+}
+
+impl Serialize for LastShotLayout {
+    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        serde_json::json!({
+            "Arrangement": self.arrangement,
+            "Places": self.places,
+            "Values": self.values.iter().map(|v| serde_json::json!({
+                "Id": v.id, "Big": v.big,
+            })).collect::<Vec<_>>(),
+            "KeepMissing": self.keep_missing,
+            "Splits": self.splits,
+        })
+        .serialize(ser)
+    }
+}
+
+impl<'de> Deserialize<'de> for LastShotLayout {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Ok(Self::sanitize(serde_json::Value::deserialize(de)?))
+    }
+}
+
+impl LastShotLayout {
+    /// The tolerant read: whatever the file holds, the result is a usable
+    /// layout — unknown or damaged entries fall back, never fail.
+    pub fn sanitize(value: serde_json::Value) -> Self {
+        let obj = value.as_object().cloned().unwrap_or_default();
+        let get = |key: &str| obj.get(key).cloned().unwrap_or(serde_json::Value::Null);
+        let arrangement = serde_json::from_value::<LastShotArrangement>(get("Arrangement"))
+            .unwrap_or_default();
+        let default_places = [
+            LastShotArea::Values,
+            LastShotArea::Drawings,
+            LastShotArea::Video,
+            LastShotArea::Optimizer,
+        ];
+        let mut places = default_places;
+        let parsed: Vec<Option<LastShotArea>> = get("Places")
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|v| serde_json::from_value::<LastShotArea>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if parsed.len() == 4 && parsed.iter().all(|p| p.is_some()) {
+            let candidate = [
+                parsed[0].unwrap(),
+                parsed[1].unwrap(),
+                parsed[2].unwrap(),
+                parsed[3].unwrap(),
+            ];
+            // A place names one area; a damaged or repeated place would make
+            // two areas fight for a slot, so the default stands.
+            let repeated = (0..4).any(|i| (i + 1..4).any(|j| candidate[i] == candidate[j]));
+            let distinct = !repeated;
+            if distinct {
+                places = candidate;
+            }
+        }
+        let mut values = Vec::new();
+        let list = match get("Values") {
+            serde_json::Value::Array(list) => Some(list),
+            // A missing or damaged list falls back to the default picks; an
+            // empty saved list stays empty (every value off is a choice).
+            _ => {
+                values = Self::default_values();
+                None
+            }
+        };
+        if let Some(list) = list {
+            for entry in list {
+                let Some(entry_obj) = entry.as_object() else {
+                    continue;
+                };
+                let Some(id) = entry_obj
+                    .get("Id")
+                    .and_then(|v| serde_json::from_value::<crate::ui::shot_metrics::MetricId>(v.clone()).ok())
+                else {
+                    // An unknown name drops only this entry.
+                    continue;
+                };
+                // A repeated name collapses onto the first.
+                if values.iter().any(|v: &LastShotValuePick| v.id == id) {
+                    continue;
+                }
+                let big = entry_obj.get("Big").and_then(|v| v.as_bool()).unwrap_or(false);
+                values.push(LastShotValuePick { id, big });
+            }
+        }
+        let keep_missing = get("KeepMissing").as_bool().unwrap_or(false);
+        let mut splits = LAST_SHOT_DEFAULT_SPLITS;
+        if let Some(list) = get("Splits").as_array() {
+            if list.len() == 2
+                && list.iter().all(|v| v.as_f64().is_some_and(|f| f.is_finite()))
+                && list[0].as_f64().unwrap_or(0.0) >= 0.05
+                && list[0].as_f64().unwrap_or(0.0) <= 0.95
+                && list[1].as_f64().unwrap_or(0.0) >= 0.05
+                && list[1].as_f64().unwrap_or(0.0) <= 0.95
+            {
+                splits = [list[0].as_f64().unwrap() as f32, list[1].as_f64().unwrap() as f32];
+            }
+        }
+        Self {
+            arrangement,
+            places,
+            values,
+            keep_missing,
+            splits,
         }
     }
 }
@@ -696,6 +1434,8 @@ impl ReplayLayout {
 impl Default for VideoSettings {
     fn default() -> Self {
         Self {
+            optimizer_enabled: false,
+            last_shot_flight_line: false,
             alignment_gate_enabled: true,
             auto_download_shot_videos: true,
             reduce_live_video: false,
@@ -709,14 +1449,18 @@ impl Default for VideoSettings {
             last_shot_open_at_start: false,
             last_shot_show_videos: true,
             last_shot_video: ReplayAngle::default(),
-            last_shot_loops: 0,
+            last_shot_loops: default_last_shot_loops(),
             last_shot_window: WindowGeometry::default(),
+            last_shot_layout: LastShotLayout::default(),
             replay_as_popup: false,
-            replay_wait_for_both: false,
+            replay_wait_for_both: true,
             popup_view: ReplayAngle::default(),
             popup_layout: ReplayLayout::default(),
             popup_linger_secs: 3,
             popup_window: SavedPlace::default(),
+            decode_hardware: HwAccelChoice::default(),
+            encode_hardware: HwAccelChoice::default(),
+            hw_detection: None,
         }
     }
 }
@@ -727,8 +1471,11 @@ impl Default for VideoSettings {
 pub struct WebSettings {
     /// Off: no listener, no web task and no per-frame work.
     pub enabled: bool,
-    /// Port of the plain-HTTP home-network page.
+    /// Port of the home-network page, plain HTTP and TLS alike.
     pub port: u16,
+    /// How the page is reached over that port (ITEM I).
+    #[serde(default, deserialize_with = "tls_mode_lenient")]
+    pub tls: WebTlsMode,
 }
 
 impl Default for WebSettings {
@@ -736,6 +1483,227 @@ impl Default for WebSettings {
         Self {
             enabled: false,
             port: 8099,
+            tls: WebTlsMode::default(),
+        }
+    }
+}
+
+/// The connection choice of the phone page: one port, either scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum WebTlsMode {
+    /// HTTPS, with plain HTTP kept working for existing bookmarks.
+    #[default]
+    HttpsFallback,
+    /// Plain HTTP is refused with a short hint page and no data.
+    HttpsOnly,
+    /// No TLS at all.
+    HttpOnly,
+}
+
+impl WebTlsMode {
+    pub const ALL: [Self; 3] = [Self::HttpsFallback, Self::HttpsOnly, Self::HttpOnly];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::HttpsFallback => "HttpsFallback",
+            Self::HttpsOnly => "HttpsOnly",
+            Self::HttpOnly => "HttpOnly",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HttpsFallback => "HTTPS, with HTTP as fallback",
+            Self::HttpsOnly => "HTTPS only",
+            Self::HttpOnly => "HTTP only",
+        }
+    }
+}
+
+/// An unknown or missing connection choice gets the default without taking
+/// the rest of the file with it.
+fn tls_mode_lenient<'de, D>(deserializer: D) -> Result<WebTlsMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    Ok(WebTlsMode::ALL
+        .into_iter()
+        .find(|mode| mode.name().eq_ignore_ascii_case(text.trim()))
+        .unwrap_or_default())
+}
+
+/// How much room a Home card gives its rows: today's density, or a quarter
+/// or a half more of every row, text and padding included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum HomeDensity {
+    #[default]
+    Compact,
+    Comfortable,
+    Spacious,
+}
+
+impl HomeDensity {
+    pub const ALL: [HomeDensity; 3] = [
+        HomeDensity::Compact,
+        HomeDensity::Comfortable,
+        HomeDensity::Spacious,
+    ];
+    /// The multiplier the density applies to rows, text and padding.
+    pub fn scale(self) -> f32 {
+        match self {
+            HomeDensity::Compact => 1.0,
+            HomeDensity::Comfortable => 1.25,
+            HomeDensity::Spacious => 1.5,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            HomeDensity::Compact => "Compact",
+            HomeDensity::Comfortable => "Comfortable",
+            HomeDensity::Spacious => "Spacious",
+        }
+    }
+}
+
+/// Where the Home status cards live: drawn as always, collapsed to their
+/// headers, or replaced by chips in the toolbar whose popups carry the cards'
+/// complete content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum HomeCardsState {
+    #[default]
+    Expanded,
+    Collapsed,
+    TopBar,
+}
+
+impl HomeCardsState {
+    pub const ALL: [HomeCardsState; 3] = [
+        HomeCardsState::Expanded,
+        HomeCardsState::Collapsed,
+        HomeCardsState::TopBar,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            HomeCardsState::Expanded => "Expanded",
+            HomeCardsState::Collapsed => "Collapsed",
+            HomeCardsState::TopBar => "In the top bar",
+        }
+    }
+    /// The state the toolbar button moves to next.
+    pub fn next(self) -> Self {
+        match self {
+            HomeCardsState::Expanded => HomeCardsState::Collapsed,
+            HomeCardsState::Collapsed => HomeCardsState::TopBar,
+            HomeCardsState::TopBar => HomeCardsState::Expanded,
+        }
+    }
+}
+
+/// One Home card's picked values in its order, and its density. The two Home
+/// cards keep separate lists: changing one never touches the other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomePanelSettings {
+    pub values: Vec<crate::ui::shot_metrics::MetricId>,
+    pub density: HomeDensity,
+}
+
+/// The Home page's own settings: the Last Shot panel's and the Shot Data
+/// table's values and density, and where the status cards live.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomePanelsSettings {
+    pub last_shot_panel: HomePanelSettings,
+    pub shots_table: HomePanelSettings,
+    pub cards_state: HomeCardsState,
+}
+
+impl Default for HomePanelSettings {
+    fn default() -> Self {
+        Self {
+            values: crate::ui::shot_metrics::TILE_ORDER.to_vec(),
+            density: HomeDensity::Compact,
+        }
+    }
+}
+
+impl Default for HomePanelsSettings {
+    fn default() -> Self {
+        Self {
+            last_shot_panel: HomePanelSettings {
+                values: crate::ui::shot_metrics::TILE_ORDER.to_vec(),
+                density: HomeDensity::Compact,
+            },
+            shots_table: HomePanelSettings {
+                values: crate::ui::shot_metrics::TABLE_DEFAULT.to_vec(),
+                density: HomeDensity::Compact,
+            },
+            cards_state: HomeCardsState::Expanded,
+        }
+    }
+}
+
+impl Serialize for HomePanelsSettings {
+    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let panel = |p: &HomePanelSettings| {
+            serde_json::json!({
+                "Values": p.values.iter().map(|v| serde_json::to_value(v).unwrap()).collect::<Vec<_>>(),
+                "Density": p.density,
+            })
+        };
+        serde_json::json!({
+            "LastShotPanel": panel(&self.last_shot_panel),
+            "ShotsTable": panel(&self.shots_table),
+            "CardsState": self.cards_state,
+        })
+        .serialize(ser)
+    }
+}
+
+impl<'de> Deserialize<'de> for HomePanelsSettings {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Ok(Self::sanitize(serde_json::Value::deserialize(de)?))
+    }
+}
+
+impl HomePanelsSettings {
+    /// The tolerant read: unknown or repeated ids drop, a damaged density or
+    /// state falls back to its default, and a list missing from the file
+    /// keeps its default — never a failure.
+    pub fn sanitize(value: serde_json::Value) -> Self {
+        use crate::ui::shot_metrics::MetricId;
+        let obj = value.as_object().cloned().unwrap_or_default();
+        let get = |key: &str| obj.get(key).cloned().unwrap_or(serde_json::Value::Null);
+        let panel = |key: &str, default: &HomePanelSettings| -> HomePanelSettings {
+            let p = get(key);
+            let mut values = Vec::new();
+            match p.get("Values") {
+                Some(serde_json::Value::Array(list)) => {
+                    for entry in list {
+                        let id = serde_json::from_value::<MetricId>(entry.clone()).ok();
+                        if let Some(id) = id {
+                            if !values.contains(&id) {
+                                values.push(id);
+                            }
+                        }
+                    }
+                }
+                _ => values = default.values.clone(),
+            }
+            let density = serde_json::from_value::<HomeDensity>(p.get("Density").cloned().unwrap_or(serde_json::Value::Null))
+                .unwrap_or(default.density);
+            let _ = p;
+            HomePanelSettings { values, density }
+        };
+        let default = HomePanelsSettings::default();
+        let cards_state = serde_json::from_value::<HomeCardsState>(get("CardsState"))
+            .unwrap_or(default.cards_state);
+        Self {
+            last_shot_panel: panel("LastShotPanel", &default.last_shot_panel),
+            shots_table: panel("ShotsTable", &default.shots_table),
+            cards_state,
         }
     }
 }
@@ -751,19 +1719,39 @@ pub struct AppSettings {
     pub video: VideoSettings,
     pub web: WebSettings,
     pub monitors: MonitorsSettings,
+    pub home_panels: HomePanelsSettings,
 }
 
 impl AppSettings {
-    /// Take over the settings of a simulator choice: its kind and its usual
-    /// port. The GSPro choice also brings back its program path. The menu on
-    /// the Simulator page is the only place that applies it.
+    /// Take over the settings of a simulator choice: the path and port the
+    /// choice remembers, or — the first time — its defaults (GSPro's program
+    /// path, an empty path for the others, the usual port). What is in force
+    /// is remembered for the choice being left, so switching back restores
+    /// it; Auto and Custom have no defaults of their own and keep whatever
+    /// is in force until the app has something to give them. Picking the
+    /// choice already in force changes nothing. The menu on the Simulator
+    /// page is the only place that applies it, and the phone page's
+    /// simulator row goes through it too.
     pub fn apply_simulator(&mut self, kind: Simulator) {
-        self.open_connect.simulator = kind;
-        if let Some(port) = kind.default_port() {
-            self.open_connect.gs_pro_port = port;
+        let oc = &mut self.open_connect;
+        if oc.simulator == kind {
+            return;
         }
-        if kind == Simulator::GsPro {
-            self.open_connect.gs_pro_exe = default_gspro_exe();
+        oc.simulator_slots
+            .remember(oc.simulator, &oc.gs_pro_exe, oc.gs_pro_port);
+        oc.simulator = kind;
+        if let Some(remembered) = oc.simulator_slots.get(kind).cloned() {
+            oc.gs_pro_exe = remembered.exe;
+            oc.gs_pro_port = remembered.port;
+            return;
+        }
+        // Nothing remembered for this choice yet: a named choice takes its
+        // defaults; Auto and Custom keep the path and port in force.
+        if !matches!(kind, Simulator::Auto | Simulator::Custom) {
+            oc.gs_pro_exe = kind.default_exe();
+        }
+        if let Some(port) = kind.default_port() {
+            oc.gs_pro_port = port;
         }
     }
 
@@ -852,13 +1840,14 @@ fn parse(mut document: Map<String, Value>) -> Parsed {
             None
         }),
     };
-    let settings = AppSettings {
+    let mut settings = AppSettings {
         application_settings: section(&mut document, "", "ApplicationSettings", &mut ignored),
         open_connect: section(&mut document, "", "OpenConnect", &mut ignored),
         launch_monitor: section(&mut document, "", "LaunchMonitor", &mut ignored),
         putting: section(&mut document, "", "Putting", &mut ignored),
         video: section(&mut document, "", "Video", &mut ignored),
         web: section(&mut document, "", "Web", &mut ignored),
+        home_panels: section(&mut document, "", "HomePanels", &mut ignored),
         monitors: MonitorsSettings {
             active_monitor,
             rapsodo_model,
@@ -868,6 +1857,9 @@ fn parse(mut document: Map<String, Value>) -> Parsed {
             mlm2xpro: section(&mut monitors, "Monitors.", "Mlm2xPro", &mut ignored),
         },
     };
+    // The custom slots are always exactly three with usable names, whatever
+    // the file carried.
+    settings.application_settings.normalize_custom_themes();
     Parsed {
         settings,
         version,
@@ -1049,8 +2041,12 @@ pub fn setting_label(pointer: &str) -> String {
     let name = match pointer {
         "/ApplicationSettings/Theme" => "Color Theme",
         "/ApplicationSettings/DarkTheme" => "Dark Mode",
-        "/ApplicationSettings/HighContrast" => "High Contrast",
+        "/ApplicationSettings/ContrastLevel" => "Contrast",
         "/ApplicationSettings/UiScalePercent" => "App Zoom",
+        "/ApplicationSettings/CustomThemes" => "Custom Theme",
+        "/ApplicationSettings/CustomThemes/0/Name" => "Custom Theme Name",
+        "/ApplicationSettings/CustomThemes/1/Name" => "Custom Theme Name",
+        "/ApplicationSettings/CustomThemes/2/Name" => "Custom Theme Name",
         "/ApplicationSettings/LogLevel" => "Log Level",
         "/ApplicationSettings/RotateLogOnStartup" => "Clear Log File on Startup",
         "/ApplicationSettings/BackupLogOnRotate" => "Keep Backup of Previous Log File",
@@ -1075,7 +2071,6 @@ pub fn setting_label(pointer: &str) -> String {
         }
         "/OpenConnect/WaitForClubData" => "Wait for Club Path",
         "/LaunchMonitor/AutoStartLaunchMonitor" => "Auto-Connect Launch Monitor",
-        "/LaunchMonitor/AutoDisarm" => "Auto-Disarm Between Shots",
         "/LaunchMonitor/ReconnectInterval" => "Reconnect Wait Time",
         "/LaunchMonitor/CustomExportPath" => "Shot Export Folder",
         "/Monitors/Mlm2Pro/AutoWake" => "Wake Launch Monitor Automatically",
@@ -1110,11 +2105,13 @@ pub fn setting_label(pointer: &str) -> String {
         "/Video/AlignmentGateEnabled" => "Require Alignment Before Session",
         "/Video/AutoResumeTiltStream" => "Keep Alignment Level Sensor Active",
         "/Video/AutoDownloadShotVideos" => "Automatically Download Shot Videos",
-        "/Video/AutoOpenShotReplay" => "Open Shot Replay After Each Shot",
+        "/Video/AutoOpenShotReplay" => "After Each Shot",
         "/Video/AutoLoadShotHistory" => "Load Previous Shots on Startup",
         "/Video/GroupShotsBySession" => "Save Each Session in Its Own Folder",
         "/Video/ReduceLiveVideo" => "Reduce Live Video Quality",
-        "/Video/ReplayAsPopup" => "Show New Shots In",
+        "/Video/DecodeHardware" => "Video Decode Hardware",
+        "/Video/EncodeHardware" => "Video Encode Hardware",
+        "/Video/ReplayAsPopup" => "After Each Shot (place)",
         "/Video/ReplayWaitForBoth" => "Wait for Both Videos",
         "/Video/ReplayView" => "Shot Replay Videos",
         "/Video/PopupView" => "Video Popup Videos",
@@ -1122,6 +2119,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/Video/PopupLingerSecs" => "Popup Closes After",
         "/Web/Enabled" => "Enable Phone & Tablet Page",
         "/Web/Port" => "Phone & Tablet Page Port",
+        "/Web/Tls" => "Phone & Tablet Page Connection",
         _ => {
             // Fall back to the last key, spaced out: "BallWindow" -> "Ball Window".
             let key = pointer.rsplit('/').next().unwrap_or(pointer);
@@ -1461,18 +2459,48 @@ pub(crate) mod distinctive {
     use crate::launch_monitor::LaunchMonitorKind;
     use crate::putting_tracker::NativePuttingConfig;
 
+    /// A job result with values no default or real measurement carries.
+    fn distinctive_job(hardware: Option<&str>) -> crate::video::hardware::JobResult {
+        crate::video::hardware::JobResult {
+            hardware: hardware.map(str::to_string),
+            software_ms: 123,
+            hardware_ms: hardware.map(|_| 45),
+        }
+    }
+
     pub fn settings() -> AppSettings {
         let mut s = AppSettings::default();
+        s.home_panels.cards_state = HomeCardsState::TopBar;
+        s.home_panels.last_shot_panel = HomePanelSettings {
+            values: {
+                let mut rev = crate::ui::shot_metrics::TILE_ORDER.to_vec();
+                rev.reverse();
+                rev
+            },
+            density: HomeDensity::Comfortable,
+        };
+        s.home_panels.shots_table = HomePanelSettings {
+            values: {
+                let mut rev = crate::ui::shot_metrics::TABLE_ORDER.to_vec();
+                rev.truncate(7);
+                rev
+            },
+            density: HomeDensity::Spacious,
+        };
 
         s.application_settings.dark_theme = false;
-        s.application_settings.theme = AppTheme::Nordic;
-        s.application_settings.high_contrast = true;
+        s.application_settings.theme = AppTheme::Glacier;
+        s.application_settings.contrast_level = crate::ui::theme::ContrastLevel::Enhanced;
+        // One custom slot, named and coloured; the others stay default.
+        s.application_settings.custom_themes[0].name = "Distinctive Theme".to_string();
+        s.application_settings.custom_themes[0].colors.background = "#101418".to_string();
+        s.application_settings.custom_themes[0].colors.accent = "#336699".to_string();
         s.application_settings.debug_console = true;
         s.application_settings.log_level = LogLevel::Trace;
         s.application_settings.rotate_log_on_startup = false;
         s.application_settings.backup_log_on_rotate = true;
         s.application_settings.ui_scale_percent = 137;
-        s.application_settings.check_preview_updates = true;
+        s.application_settings.update_channel = Some(UpdateChannel::Stable);
 
         s.open_connect.simulator = Simulator::Custom;
         s.open_connect.auto_connect = false;
@@ -1482,6 +2510,10 @@ pub(crate) mod distinctive {
         s.open_connect.gs_pro_ip = "192.0.2.55".to_string(); // TEST-NET-1
         s.open_connect.gs_pro_port = 1921;
         s.open_connect.gs_pro_exe = "distinctive-gspro.exe".to_string();
+        s.open_connect.simulator_slots.gs_pro = Some(RememberedSimulator {
+            exe: "distinctive-remembered.exe".to_string(),
+            port: 4711,
+        });
         s.open_connect.enable_api_relay = true;
         s.open_connect.api_relay_port = 1951;
         s.open_connect.pretend_sgo = true;
@@ -1503,8 +2535,31 @@ pub(crate) mod distinctive {
         s.launch_monitor.auto_start_launch_monitor = false;
         s.monitors.mlm2pro.bluetooth_device_name = "DistinctiveName".to_string();
         s.launch_monitor.reconnect_interval = 99;
+        let layout = LastShotLayout {
+            arrangement: LastShotArrangement::Rows,
+            places: [
+                LastShotArea::Video,
+                LastShotArea::Values,
+                LastShotArea::Drawings,
+                LastShotArea::Optimizer,
+            ],
+            values: LastShotLayout::default_values()
+                .into_iter()
+                .rev()
+                .enumerate()
+                .map(|(i, mut v)| {
+                    if i == 0 {
+                        v.big = !v.big;
+                    }
+                    v
+                })
+                .collect(),
+            keep_missing: true,
+            splits: [0.7, 0.35],
+        };
+        s.video.last_shot_layout = layout;
+        s.video.last_shot_flight_line = true;
         s.monitors.mlm2pro.auto_wake = false;
-        s.launch_monitor.auto_disarm = true;
         s.launch_monitor.custom_export_path = "DistinctiveExport".to_string();
         s.monitors.mlm2pro.known_bluetooth_ids = vec!["distinctive-id-1".to_string()];
 
@@ -1586,6 +2641,7 @@ pub(crate) mod distinctive {
         s.putting.native_putting = np;
 
         s.video.alignment_gate_enabled = false;
+        s.video.optimizer_enabled = true;
         s.video.auto_download_shot_videos = false;
         s.video.reduce_live_video = true;
         s.video.auto_open_shot_replay = false;
@@ -1602,10 +2658,21 @@ pub(crate) mod distinctive {
         s.video.last_shot_window.maximized = true;
         s.web.enabled = true;
         s.web.port = 18_099;
+        s.web.tls = WebTlsMode::HttpsOnly;
         s.video.replay_as_popup = true;
-        s.video.replay_wait_for_both = true;
+        s.video.replay_wait_for_both = false;
         s.video.popup_view = ReplayAngle::Angle2;
         s.video.popup_layout = ReplayLayout::Stacked;
+        s.video.decode_hardware = HwAccelChoice::Software;
+        s.video.encode_hardware = HwAccelChoice::Software;
+        s.video.hw_detection = Some(crate::video::hardware::Detection {
+            app_version: "distinctive".into(),
+            ffmpeg: "/distinctive/ffmpeg".into(),
+            ffmpeg_version: "distinctive ffmpeg".into(),
+            decode: distinctive_job(Some("vaapi")),
+            impact_encode: distinctive_job(Some("h264_nvenc")),
+            reencode: distinctive_job(None),
+        });
         s.video.popup_linger_secs = 9;
         s.video.popup_window.scale = 2.0;
         s.application_settings.main_window.maximized = true;
@@ -1629,26 +2696,47 @@ mod tests {
         parse(read_document(json).unwrap()).settings
     }
 
-    fn temp_settings_path(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mlm2pro-settings-test-{}-{}-{}",
-            tag,
-            std::process::id(),
-            nanos
-        ));
+    /// The guard and the path together: the guard removes the folder when
+    /// the test drops it, panics included.
+    fn temp_settings_path(tag: &str) -> (crate::testdirs::TempDirGuard, PathBuf) {
+        let temp_guard = crate::testdirs::TempDirGuard::new(&format!("settings-test-{tag}"));
+        let dir = temp_guard.path().to_path_buf();
         fs::create_dir_all(&dir).expect("failed to create temp settings dir");
-        dir.join("Settings.json")
+        (temp_guard, dir.join("Settings.json"))
     }
 
     fn cleanup(path: &Path) {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+        /// The Home panels section reads tolerantly: unknown and repeated ids
+    /// drop, a damaged list or density falls back to the default, and what
+    /// survives writes back as it read.
     #[test]
+    fn the_home_panels_section_reads_tolerantly() {
+        use crate::ui::shot_metrics::MetricId;
+        let value = serde_json::json!({
+            "LastShotPanel": {
+                "Values": ["Carry", "Carry", "Nonsense", 5],
+                "Density": "Wide"
+            },
+            "ShotsTable": { "Values": "broken" },
+            "CardsState": 7,
+        });
+        let parsed = HomePanelsSettings::sanitize(value);
+        assert_eq!(parsed.last_shot_panel.values, vec![MetricId::Carry]);
+        assert_eq!(parsed.last_shot_panel.density, HomeDensity::Compact);
+        assert_eq!(
+            parsed.shots_table.values,
+            crate::ui::shot_metrics::TABLE_DEFAULT.to_vec(),
+            "a damaged list falls back to the default"
+        );
+        assert_eq!(parsed.cards_state, HomeCardsState::Expanded);
+        let back = serde_json::to_value(&parsed).expect("serialize");
+        assert_eq!(HomePanelsSettings::sanitize(back), parsed);
+    }
+
+#[test]
     fn settings_pascal_case_roundtrip() {
         let mut settings = AppSettings::default();
         settings
@@ -1670,6 +2758,93 @@ mod tests {
         value[crate::settings_upgrade::VERSION_KEY] = CURRENT_VERSION.into();
         let parsed = read(&value.to_string());
         assert_eq!(parsed, settings);
+    }
+
+    /// The Last Shot window's layout round-trips through a settings file,
+    /// and a damaged one falls back value by value: an unknown name drops
+    /// only that entry, repeats collapse, a bad arrangement, place or ratio
+    /// falls back to its default, and a missing values list falls back to
+    /// the default picks while an empty one stays empty.
+    #[test]
+    fn last_shot_layout_roundtrips_and_tolerates_damage() {
+        use crate::ui::shot_metrics::MetricId;
+        // A customized layout survives save + load unchanged.
+        let mut settings = AppSettings::default();
+        let layout = LastShotLayout {
+            arrangement: LastShotArrangement::LargeRight,
+            places: [
+                LastShotArea::Video,
+                LastShotArea::Drawings,
+                LastShotArea::Values,
+                LastShotArea::Optimizer,
+            ],
+            values: vec![
+                LastShotValuePick {
+                    id: MetricId::SpinRate,
+                    big: true,
+                },
+                LastShotValuePick {
+                    id: MetricId::Carry,
+                    big: false,
+                },
+            ],
+            keep_missing: true,
+            splits: [0.3, 0.7],
+        };
+        settings.video.last_shot_layout = layout.clone();
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(read(&json).video.last_shot_layout, layout);
+
+        // A damaged layout: every piece falls back on its own, the rest stands.
+        let damaged = r#"{
+            "Video": {
+                "LastShotLayout": {
+                    "Arrangement": "Nonsense",
+                    "Places": ["Values", "Values", "Nonsense", "Video"],
+                    "Values": [
+                        { "Id": "Carry", "Big": true },
+                        { "Id": "Carry", "Big": false },
+                        { "Id": "NoSuchMetric", "Big": true },
+                        { "Id": "SpinRate" }
+                    ],
+                    "KeepMissing": "yes",
+                    "Splits": ["abc", 5.0]
+                }
+            }
+        }"#;
+        let parsed = read(damaged);
+        let layout = &parsed.video.last_shot_layout;
+        assert_eq!(layout.arrangement, LastShotArrangement::Auto);
+        assert_eq!(layout.places, LastShotLayout::default().places);
+        assert_eq!(
+            layout.values,
+            vec![
+                LastShotValuePick {
+                    id: MetricId::Carry,
+                    big: true,
+                },
+                LastShotValuePick {
+                    id: MetricId::SpinRate,
+                    big: false,
+                },
+            ]
+        );
+        assert!(!layout.keep_missing);
+        assert_eq!(layout.splits, LAST_SHOT_DEFAULT_SPLITS);
+
+        // A missing or damaged values list falls back to the default picks;
+        // an empty saved list stays empty (every value off is a choice).
+        let no_values = r#"{ "Video": { "LastShotLayout": { "Arrangement": "Rows" } } }"#;
+        assert_eq!(
+            read(no_values).video.last_shot_layout.values,
+            LastShotLayout::default_values()
+        );
+        let empty_values = r#"{ "Video": { "LastShotLayout": { "Values": [] } } }"#;
+        assert!(read(empty_values)
+            .video
+            .last_shot_layout
+            .values
+            .is_empty());
     }
 
     #[test]
@@ -1827,6 +3002,51 @@ mod tests {
         assert_eq!(parsed.open_connect.simulator, Simulator::Auto);
     }
 
+    /// The update channel: unset stays out of the file (a fresh file never
+    /// carries it), a pick round-trips as its name and overrides the build's
+    /// own channel, and a damaged value falls back to unset.
+    #[test]
+    fn update_channel_roundtrips_and_stays_out_of_the_file_unless_picked() {
+        // Unset: no key in the document at all, and the channel in force is
+        // the build's own.
+        let fresh = AppSettings::default();
+        let json = serde_json::to_string(&fresh).unwrap();
+        assert!(!json.contains("UpdateChannel"), "{json}");
+        assert_eq!(read(&json), fresh);
+        assert_eq!(
+            fresh.application_settings.effective_update_channel(),
+            if crate::updates::is_preview_build() {
+                UpdateChannel::Preview
+            } else {
+                UpdateChannel::Stable
+            }
+        );
+        // A pick round-trips as its name.
+        for channel in UpdateChannel::ALL {
+            let mut settings = AppSettings::default();
+            settings.application_settings.update_channel = Some(channel);
+            let json = serde_json::to_string_pretty(&settings).unwrap();
+            assert!(
+                json.contains(&format!("\"UpdateChannel\": \"{}\"", channel.name())),
+                "{json}"
+            );
+            assert_eq!(read(&json), settings, "{channel:?}");
+            assert_eq!(
+                settings.application_settings.effective_update_channel(),
+                channel
+            );
+        }
+        // A damaged value leaves the channel unset, the rest of the file as
+        // it is.
+        for raw in [
+            r#"{"ApplicationSettings": {"UpdateChannel": null}}"#,
+            r#"{"ApplicationSettings": {"UpdateChannel": "Neon"}}"#,
+            r#"{"ApplicationSettings": {"UpdateChannel": 3}}"#,
+        ] {
+            assert_eq!(read(raw).application_settings.update_channel, None, "{raw}");
+        }
+    }
+
     /// Item 7: the user's port wins for every choice except Auto. The scan
     /// only looks at the user's port for the specific choices (tested in
     /// `discovery::scan_ports_settings`), so the filter here must not
@@ -1871,12 +3091,14 @@ mod tests {
         settings.apply_simulator(Simulator::MuniGolf);
         assert_eq!(settings.open_connect.gs_pro_port, 9210);
         assert_eq!(settings.open_connect.simulator, Simulator::MuniGolf);
-        // MaxBogey takes its port but never GSPro's program path.
+        // A first pick of MaxBogey takes its port and an empty program path:
+        // the path of the choice before it does not come along, and the app
+        // never invents a path for a simulator it does not know one for.
         settings.open_connect.gs_pro_exe = r"C:\keep\me.exe".to_string();
         settings.apply_simulator(Simulator::MaxBogey);
         assert_eq!(settings.open_connect.gs_pro_port, 921);
         assert_eq!(settings.open_connect.simulator, Simulator::MaxBogey);
-        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\keep\me.exe");
+        assert_eq!(settings.open_connect.gs_pro_exe, "");
         settings.apply_simulator(Simulator::GsPro);
         assert_eq!(settings.open_connect.gs_pro_port, 921);
         assert_eq!(settings.open_connect.simulator, Simulator::GsPro);
@@ -1888,16 +3110,159 @@ mod tests {
         assert_eq!(settings.open_connect.gs_pro_port, 1921);
     }
 
+    /// The Muni → GSPro → Muni round trip: a typed path and a changed port
+    /// survive the detour, and GSPro keeps its own values.
+    #[test]
+    fn simulator_slots_remember_the_path_and_port_per_choice() {
+        let mut settings = AppSettings::default();
+        settings.apply_simulator(Simulator::MuniGolf);
+        // A first pick: the usual port, no path.
+        assert_eq!(settings.open_connect.gs_pro_port, MUNI_GOLF_PORT);
+        assert_eq!(settings.open_connect.gs_pro_exe, "");
+        // The user changes both under Muni.
+        settings.open_connect.gs_pro_port = 1234;
+        settings.open_connect.gs_pro_exe = r"D:\muni\muni.exe".into();
+        // Away to GSPro: Muni's values are remembered, GSPro takes its own
+        // defaults (its usual path and port, not Muni's).
+        settings.apply_simulator(Simulator::GsPro);
+        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\GSProV1\Core\GSP\GSPro.exe");
+        assert_eq!(settings.open_connect.gs_pro_port, GSPRO_PORT);
+        assert_eq!(
+            settings.open_connect.simulator_slots.get(Simulator::MuniGolf),
+            Some(&RememberedSimulator {
+                exe: r"D:\muni\muni.exe".into(),
+                port: 1234,
+            })
+        );
+        // Back to Muni: both come back exactly as they were.
+        settings.apply_simulator(Simulator::MuniGolf);
+        assert_eq!(settings.open_connect.gs_pro_exe, r"D:\muni\muni.exe");
+        assert_eq!(settings.open_connect.gs_pro_port, 1234);
+        // GSPro keeps what the user typed under it: away and back.
+        settings.apply_simulator(Simulator::GsPro);
+        settings.open_connect.gs_pro_exe = r"D:\gspro.exe".into();
+        settings.open_connect.gs_pro_port = 1921;
+        settings.apply_simulator(Simulator::InfiniteTees);
+        settings.apply_simulator(Simulator::GsPro);
+        assert_eq!(settings.open_connect.gs_pro_exe, r"D:\gspro.exe");
+        assert_eq!(settings.open_connect.gs_pro_port, 1921);
+    }
+
+    /// A first pick of a named choice takes its defaults even when something
+    /// else is in force; picking the choice already in force changes nothing
+    /// (the menu cannot do it, the phone page can send it).
+    #[test]
+    fn a_first_pick_takes_the_defaults_and_a_repeated_pick_is_a_no_op() {
+        let mut settings = AppSettings::default();
+        settings.open_connect.gs_pro_exe = r"C:\typed\by\the\user.exe".into();
+        settings.open_connect.gs_pro_port = 4321;
+        // GSPro was never picked: it takes its default path and port, not
+        // what is in force.
+        settings.apply_simulator(Simulator::GsPro);
+        assert_eq!(settings.open_connect.gs_pro_exe, default_gspro_exe());
+        assert_eq!(settings.open_connect.gs_pro_port, GSPRO_PORT);
+        // Picking GSPro again keeps the user's edits.
+        settings.open_connect.gs_pro_port = 5555;
+        settings.apply_simulator(Simulator::GsPro);
+        assert_eq!(settings.open_connect.gs_pro_port, 5555);
+        assert_eq!(settings.open_connect.gs_pro_exe, default_gspro_exe());
+    }
+
+    /// Auto and Custom have no memory of their own: switching to them keeps
+    /// the path and port in force, exactly as before the slots existed.
+    #[test]
+    fn auto_and_custom_keep_what_is_in_force() {
+        let mut settings = AppSettings::default();
+        settings.open_connect.gs_pro_exe = r"C:\typed\by\the\user.exe".into();
+        settings.open_connect.gs_pro_port = 4321;
+        settings.apply_simulator(Simulator::Auto);
+        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\typed\by\the\user.exe");
+        assert_eq!(settings.open_connect.gs_pro_port, 4321);
+        settings.apply_simulator(Simulator::Custom);
+        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\typed\by\the\user.exe");
+        assert_eq!(settings.open_connect.gs_pro_port, 4321);
+        // A named detour takes over while it is picked...
+        settings.apply_simulator(Simulator::MuniGolf);
+        assert_eq!(settings.open_connect.gs_pro_exe, "");
+        assert_eq!(settings.open_connect.gs_pro_port, MUNI_GOLF_PORT);
+        // ...and is still in force when the user comes back to Auto: Auto
+        // has nothing to give them.
+        settings.apply_simulator(Simulator::Auto);
+        assert_eq!(settings.open_connect.gs_pro_exe, "");
+        assert_eq!(settings.open_connect.gs_pro_port, MUNI_GOLF_PORT);
+    }
+
+    /// The slots survive a save and load, and a damaged entry falls back to
+    /// nothing remembered for that choice alone, without touching the others.
+    #[test]
+    fn simulator_slots_roundtrip_and_tolerate_bad_values() {
+        let mut settings = AppSettings::default();
+        settings.apply_simulator(Simulator::MuniGolf);
+        settings.open_connect.gs_pro_exe = r"D:\muni.exe".into();
+        settings.apply_simulator(Simulator::InfiniteTees);
+        settings.open_connect.gs_pro_exe = r"D:\it.exe".into();
+        settings.apply_simulator(Simulator::MaxBogey);
+        settings.open_connect.gs_pro_exe = r"D:\max.exe".into();
+        settings.apply_simulator(Simulator::GsPro);
+        // Muni, Infinite Tees and MaxBogey are all remembered now.
+        for kind in [
+            Simulator::MuniGolf,
+            Simulator::InfiniteTees,
+            Simulator::MaxBogey,
+        ] {
+            assert!(
+                settings.open_connect.simulator_slots.get(kind).is_some(),
+                "{kind:?} should be remembered"
+            );
+        }
+        let json = serde_json::to_value(&settings.open_connect).unwrap();
+        let loaded: OpenConnectSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            loaded.simulator_slots,
+            settings.open_connect.simulator_slots
+        );
+        // A damaged entry falls back alone; the rest stand.
+        let mut broken = serde_json::to_value(&settings.open_connect).unwrap();
+        broken["SimulatorSlots"]["MuniGolf"] = serde_json::json!({ "Port": "nope" });
+        broken["SimulatorSlots"]["InfiniteTees"] = serde_json::json!("not an object");
+        let loaded: OpenConnectSettings = serde_json::from_value(broken).unwrap();
+        assert_eq!(loaded.simulator_slots.muni_golf, None);
+        assert_eq!(loaded.simulator_slots.infinite_tees, None);
+        assert!(loaded.simulator_slots.max_bogey.is_some());
+        // An old file without the key takes the default.
+        let old = serde_json::json!({ "GsProPort": 999 });
+        let loaded: OpenConnectSettings = serde_json::from_value(old).unwrap();
+        assert_eq!(loaded.simulator_slots, SimulatorSlots::default());
+        assert_eq!(loaded.gs_pro_port, 999);
+    }
+
     #[test]
     fn theme_settings_roundtrip_and_tolerate_old_or_bad_values() {
         for theme in AppTheme::ALL {
             let mut settings = AppSettings::default();
             settings.application_settings.theme = theme;
-            settings.application_settings.high_contrast = true;
+            settings.application_settings.contrast_level =
+                crate::ui::theme::ContrastLevel::High;
             let json = serde_json::to_string_pretty(&settings).unwrap();
             assert!(json.contains(&format!("\"Theme\": \"{}\"", theme.name())));
-            assert!(json.contains("\"HighContrast\": true"));
+            assert!(json.contains("\"ContrastLevel\": \"High\""));
+            assert!(!json.contains("HighContrast"));
             assert_eq!(read(&json), settings);
+        }
+        // Every level survives a round-trip under its own name.
+        for level in crate::ui::theme::ContrastLevel::ALL {
+            let mut settings = AppSettings::default();
+            settings.application_settings.contrast_level = level;
+            let json = serde_json::to_string(&settings).unwrap();
+            assert!(
+                json.contains(&format!("\"ContrastLevel\":\"{}\"", level.name())),
+                "{level:?}: {json}"
+            );
+            assert_eq!(
+                read(&json).application_settings.contrast_level,
+                level,
+                "{level:?}"
+            );
         }
         for raw in [
             "",
@@ -1908,8 +3273,94 @@ mod tests {
             let json = format!(r#"{{"ApplicationSettings": {{"DarkTheme": false{raw}}}}}"#);
             let app = read(&json).application_settings;
             assert_eq!(app.theme, AppTheme::Default, "{raw}");
-            assert!(!app.high_contrast && !app.dark_theme);
+            assert!(!app.dark_theme);
+            assert_eq!(
+                app.contrast_level,
+                crate::ui::theme::ContrastLevel::Standard,
+                "{raw}"
+            );
         }
+    }
+
+    /// The custom theme slots: stored by name like any theme, always exactly
+    /// three after loading, and every value inside loads alone — a bad name,
+    /// a bad colour or a wrong type falls back on its own, never taking the
+    /// rest of the slot or the file with it.
+    #[test]
+    fn custom_theme_slots_roundtrip_and_tolerate_bad_values() {
+        // The custom variants round-trip by their stored name.
+        for theme in [AppTheme::Custom1, AppTheme::Custom2, AppTheme::Custom3] {
+            let mut settings = AppSettings::default();
+            settings.application_settings.theme = theme;
+            let json = serde_json::to_string(&settings).unwrap();
+            assert!(json.contains(&format!("\"Theme\":\"{}\"", theme.name())));
+            assert_eq!(read(&json).application_settings.theme, theme);
+        }
+        // A named, coloured, copied slot survives unchanged.
+        let mut settings = AppSettings::default();
+        settings.application_settings.custom_themes[1].name = "My Theme".into();
+        settings.application_settings.custom_themes[1].colors.background = "#101820".into();
+        settings.application_settings.custom_themes[1].colors.accent = "#3366cc".into();
+        settings.application_settings.custom_themes[1].copied =
+            CopiedVariant { theme: AppTheme::Sunset, dark: false };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(read(&json), settings);
+
+        // A file without the key (every old file) gets the three defaults.
+        let app = read(r#"{"ApplicationSettings": {"DarkTheme": false}}"#).application_settings;
+        assert_eq!(app.custom_themes.len(), 3);
+        assert_eq!(app.custom_themes[0].name, "Custom 1");
+        assert_eq!(app.custom_themes[2].name, "Custom 3");
+        assert_eq!(
+            app.custom_themes[0],
+            CustomTheme::default_with_slot(0),
+            "the defaults are copies of Default (dark)"
+        );
+        // A long list is cut to three.
+        let app = read(
+            r#"{"ApplicationSettings": {"CustomThemes": [
+                {"Name": "A"}, {"Name": "B"}, {"Name": "C"}, {"Name": "D"}
+            ]}}"#,
+        )
+        .application_settings;
+        assert_eq!(app.custom_themes.len(), 3);
+        assert_eq!(app.custom_themes[2].name, "C");
+
+        // One bad value per kind falls back alone.
+        let app = read(
+            r##"{"ApplicationSettings": {"CustomThemes": [
+                {"Name": "Half Broken",
+                 "Copied": {"Theme": "Fairway", "Dark": true},
+                 "Colors": {"Background": "#101820", "Card": "oops",
+                            "Text": null, "Accent": 42}}
+            ]}}"##,
+        )
+        .application_settings;
+        let slot = &app.custom_themes[0];
+        assert_eq!(slot.name, "Half Broken");
+        assert_eq!(slot.copied, CopiedVariant { theme: AppTheme::Fairway, dark: true });
+        assert_eq!(slot.colors.background, "#101820", "the good value stays");
+        assert_eq!(slot.colors.card, "oops", "a bad colour is kept as typed");
+        assert_eq!(slot.colors.text, "", "null becomes absent");
+        assert_eq!(slot.colors.accent, "", "a wrong type becomes absent");
+        // The app reads the fallbacks from the copied variant, one by one.
+        let colors = slot.base_colors();
+        let builtin = crate::ui::theme::BaseColors::from_builtin(AppTheme::Fairway, true);
+        assert_eq!(colors.background, eframe::egui::Color32::from_rgb(0x10, 0x18, 0x20));
+        assert_eq!(colors.card, builtin.card);
+        assert_eq!(colors.text, builtin.text);
+        assert_eq!(colors.accent, builtin.accent);
+        assert_eq!(colors.error, builtin.error);
+
+        // A slot whose whole object is unusable still loads as a default-ish
+        // slot: the name falls back, the colours to the copied variant's.
+        let app = read(
+            r#"{"ApplicationSettings": {"CustomThemes": [null, {"Name": ""}]}}"#,
+        )
+        .application_settings;
+        assert_eq!(app.custom_themes.len(), 3);
+        assert_eq!(app.custom_themes[0].name, "Custom 1", "a null slot is the default");
+        assert_eq!(app.custom_themes[1].name, "Custom 2", "an empty name is the default");
     }
 
     #[test]
@@ -2137,7 +3588,7 @@ mod tests {
 
     #[test]
     fn save_settings_scrambles_wifi_phrase_and_load_returns_plain() {
-        let path = temp_settings_path("wifi");
+        let (_keep, path) = temp_settings_path("wifi");
 
         let mut settings = AppSettings::default();
         settings.monitors.mlm2pro.native_wifi.wifi_ssid = "SimNet".into();
@@ -2167,7 +3618,7 @@ mod tests {
 
     #[test]
     fn load_settings_auto_scrambles_plain_wifi_phrase_on_disk() {
-        let path = temp_settings_path("plain");
+        let (_keep, path) = temp_settings_path("plain");
 
         let manual = r#"{
             "NativeWifi": {
@@ -2200,7 +3651,7 @@ mod tests {
 
     #[test]
     fn link_cache_is_scrambled_on_disk_and_unscrambled_on_load() {
-        let path = temp_settings_path("bootstrap");
+        let (_keep, path) = temp_settings_path("bootstrap");
 
         let mut settings = AppSettings::default();
         settings.monitors.mlm2pro.native_wifi.link_cache.insert(
@@ -2248,7 +3699,7 @@ mod tests {
 
     #[test]
     fn load_settings_upgrades_plain_link_cache_on_disk() {
-        let path = temp_settings_path("bootstrap-plain");
+        let (_keep, path) = temp_settings_path("bootstrap-plain");
 
         let manual = r#"{
             "NativeWifi": {
@@ -2326,6 +3777,55 @@ mod tests {
         assert!(defaults.auto_resume_tilt_stream);
     }
 
+    /// The one "After Each Shot" choice reads and writes the two existing
+    /// keys — no key of its own: every choice round-trips from either
+    /// starting state, and "Don't Show" keeps the place it was given.
+    #[test]
+    fn after_each_shot_maps_onto_the_two_existing_keys() {
+        use crate::settings::AfterEachShot;
+        let mut video = VideoSettings::default();
+        // The defaults: open in the Shot Replay Window.
+        assert_eq!(AfterEachShot::of(&video), AfterEachShot::ReplayWindow);
+
+        for choice in AfterEachShot::ALL {
+            for popup in [false, true] {
+                video.auto_open_shot_replay = true;
+                video.replay_as_popup = popup;
+                choice.apply(&mut video);
+                assert_eq!(
+                    AfterEachShot::of(&video),
+                    choice,
+                    "{choice:?} from popup={popup}"
+                );
+            }
+        }
+
+        // "Don't Show" keeps the place, so switching back does not lose it.
+        video.replay_as_popup = true;
+        AfterEachShot::DontShow.apply(&mut video);
+        assert!(video.replay_as_popup, "the place stays");
+        AfterEachShot::Popup.apply(&mut video);
+        assert!(video.auto_open_shot_replay && video.replay_as_popup);
+    }
+
+    /// "Don't Show" opens neither the popup nor the replay window on any
+    /// shot path: the only prompt a new shot raises reads the switch the
+    /// choice turns off, so no window is offered for the shot at all.
+    #[test]
+    fn dont_show_opens_neither_the_popup_nor_the_replay_window() {
+        use crate::settings::AfterEachShot;
+        let mut video = VideoSettings::default();
+        AfterEachShot::DontShow.apply(&mut video);
+        // The gate in `handle_shot_clip_ready` prompts the GUI only with
+        // this switch on; with it off nothing opens after any shot.
+        assert!(!video.auto_open_shot_replay, "the shot path's gate is closed");
+        // Both places it could have opened lead nowhere with the gate shut.
+        for popup in [false, true] {
+            video.replay_as_popup = popup;
+            assert_eq!(AfterEachShot::of(&video), AfterEachShot::DontShow);
+        }
+    }
+
     /// The replay key round-trips under its PascalCase name and falls back to
     /// the default when absent from an older Settings.json. Retired retention
     /// keys in an older file are ignored without affecting the others.
@@ -2366,7 +3866,7 @@ mod tests {
         assert!(AppSettings::default().video.alignment_overlay_enabled);
 
         // Toggle OFF -> disk -> ON? No: it must come back OFF.
-        let path = temp_settings_path("alignment-overlay");
+        let (_keep, path) = temp_settings_path("alignment-overlay");
         let mut settings = AppSettings::default();
         settings.video.alignment_overlay_enabled = false;
         settings.video.alignment_gate_enabled = true;
@@ -2407,7 +3907,7 @@ mod tests {
         assert!(creds.last_known_ip.is_empty());
 
         // Full round-trip through disk.
-        let path = temp_settings_path("last-known-ip");
+        let (_keep, path) = temp_settings_path("last-known-ip");
         let mut settings = AppSettings::default();
         settings.monitors.mlm2pro.native_wifi.link_cache.insert(
             "M2P00000001".to_string(),
@@ -2443,7 +3943,7 @@ mod tests {
 
     #[test]
     fn web_api_code_is_scrambled_on_disk_and_auto_upgraded() {
-        let path = temp_settings_path("web-api-code");
+        let (_keep, path) = temp_settings_path("web-api-code");
         let legacy = r#"{"WebApiSettings":{"WebApiToken":"987654321"}}"#;
         fs::write(&path, legacy).unwrap();
 
@@ -2467,7 +3967,7 @@ mod tests {
         serde_json::json!({
             "ApplicationSettings": {
                 "DarkTheme": false,
-                "Theme": "Nordic",
+                "Theme": "Glacier",
                 "HighContrast": true,
                 "Accent": "Green",
                 "DebugConsole": true,
@@ -2475,6 +3975,17 @@ mod tests {
                 "BackupLogOnRotate": true,
                 "LogLevel": "Debug",
                 "UiScalePercent": 120
+            },
+            "HomePanels": {
+                "LastShotPanel": {
+                    "Values": ["ImpactV", "BallSpeed"],
+                    "Density": "Spacious"
+                },
+                "ShotsTable": {
+                    "Values": ["Carry"],
+                    "Density": "Comfortable"
+                },
+                "CardsState": "TopBar"
             },
             "OpenConnect": {
                 "AutoConnect": false,
@@ -2585,10 +4096,10 @@ mod tests {
     #[test]
     fn flat_fixture_changes_every_setting() {
         const ADDED_LATER: &[&str] = &[
-            "/ApplicationSettings/CheckPreviewUpdates",
             "/ApplicationSettings/MainWindow",
             "/Video/Replay",
             "/Video/Popup",
+            "/Video/OptimizerEnabled",
             "/Monitors/ActiveMonitor",
             "/Monitors/RapsodoModel",
             "/Monitors/RapsodoDetected",
@@ -2605,6 +4116,10 @@ mod tests {
             "/Video/AutoLoadShotHistory",
             "/Video/GroupShotsBySession",
             "/Video/AutoOpenShotReplay",
+            // The hardware detection arrived after version 0.
+            "/Video/DecodeHardware",
+            "/Video/EncodeHardware",
+            "/Video/HwDetection",
             // Off does not survive the upgrade, and on is the default.
             "/Video/AlignmentGateEnabled",
             "/Monitors/Mlm2Pro/WifiMode",
@@ -2625,9 +4140,20 @@ mod tests {
             "/Video/LastShotVideo",
             "/Video/LastShotLoops",
             "/Video/LastShotWindow",
+            "/Video/LastShotLayout",
+            // Added after version 0: the Last Shot window's estimated
+            // flight line, off until the user picks it on.
+            "/Video/LastShotFlightLine",
             // Added after version 0: the opt-in tablet page.
             "/Web/Enabled",
             "/Web/Port",
+            // Added after version 0: the page's TLS connection choice.
+            "/Web/Tls",
+            // Added after version 0: the three custom theme slots.
+            "/ApplicationSettings/CustomThemes",
+            // Added after version 0: the path and port each simulator
+            // choice remembers.
+            "/OpenConnect/SimulatorSlots",
         ];
         fn unchanged(path: String, a: &Value, default: &Value, out: &mut Vec<String>) {
             match (a, default) {
@@ -2676,24 +4202,29 @@ mod tests {
 
     #[test]
     fn flat_settings_file_migrates_without_losing_a_value() {
-        let path = temp_settings_path("migrate");
+        let (_keep, path) = temp_settings_path("migrate");
         let flat = flat_settings_json();
         fs::write(&path, flat.to_string()).unwrap();
 
         let (loaded, warning) = load_settings_with_warning(&path);
         assert_eq!(warning, None);
+        // The legacy switch became the level and is gone from the rewrite.
+        let saved = read_json(&path);
+        assert_eq!(saved["ApplicationSettings"]["ContrastLevel"], "High");
+        assert!(saved["ApplicationSettings"].get("HighContrast").is_none());
         assert_eq!(
             loaded.application_settings,
             ApplicationSettings {
                 dark_theme: false,
-                theme: AppTheme::Nordic,
-                high_contrast: true,
+                theme: AppTheme::Glacier,
+                contrast_level: crate::ui::theme::ContrastLevel::High,
                 debug_console: true,
                 rotate_log_on_startup: false,
                 backup_log_on_rotate: true,
                 log_level: LogLevel::Debug,
                 ui_scale_percent: 120,
-                check_preview_updates: false,
+                update_channel: None,
+                custom_themes: default_custom_themes(),
                 main_window: WindowGeometry::default(),
             }
         );
@@ -2709,6 +4240,8 @@ mod tests {
                 gs_pro_ip: "192.0.2.50".into(),
                 gs_pro_port: 999,
                 gs_pro_exe: r"D:\GSPro.exe".into(),
+                // The old file has no such key: nothing is remembered yet.
+                simulator_slots: SimulatorSlots::default(),
                 enable_api_relay: true,
                 api_relay_port: 1951,
                 pretend_sgo: true,
@@ -2786,7 +4319,6 @@ mod tests {
             LaunchMonitorSettings {
                 auto_start_launch_monitor: false,
                 reconnect_interval: 25,
-                auto_disarm: true,
                 custom_export_path: "MyExport".into(),
             }
         );
@@ -2869,7 +4401,12 @@ mod tests {
         assert_eq!(native_putting.remove("replay_quality"), Some("high".into()));
         let dropped = [
             ("ApplicationSettings", "Accent"),
+            // Version 4: the switch became the contrast level — converted
+            // (true -> High, false -> Standard) and dropped from the file.
+            ("ApplicationSettings", "HighContrast"),
             ("LaunchMonitor", "UseBackupManager"),
+            // Removed with the Auto-Disarm setting: 203 always disarms now.
+            ("LaunchMonitor", "AutoDisarm"),
             // Retired with automatic pruning: `shots/` is never auto-deleted.
             ("Video", "KeepAllShots"),
             ("Video", "MaxShotsToKeep"),
@@ -2884,7 +4421,7 @@ mod tests {
             }
         }
         assert_eq!(saved["Monitors"]["ActiveMonitor"], "Mlm2Pro");
-        assert_eq!(saved.as_object().unwrap().len(), 8, "{saved}");
+        assert_eq!(saved.as_object().unwrap().len(), 9, "{saved}");
 
         // The old file is kept, and the new one needs no further upgrade.
         let backups = siblings(&path, ".before-upgrade-");
@@ -2901,7 +4438,7 @@ mod tests {
     /// version 3, and every value it carries survives the upgrade.
     #[test]
     fn a_version_two_file_is_backed_up_before_the_upgrade_and_keeps_its_values() {
-        let path = temp_settings_path("v2");
+        let (_keep, path) = temp_settings_path("v2");
         let json = serde_json::json!({
             "SettingsVersion": 2,
             "ApplicationSettings": { "DarkTheme": true, "HighContrast": true },
@@ -2915,7 +4452,10 @@ mod tests {
         assert_eq!(warning, None, "an upgrade is not a warning");
         // The values survived the upgrade...
         assert!(loaded.application_settings.dark_theme);
-        assert!(loaded.application_settings.high_contrast);
+        assert_eq!(
+            loaded.application_settings.contrast_level,
+            crate::ui::theme::ContrastLevel::High
+        );
         assert!(!loaded.video.auto_download_shot_videos);
         assert!(loaded.video.replay_wait_for_both);
         assert_eq!(loaded.open_connect.gs_pro_port, 9210);
@@ -2931,6 +4471,9 @@ mod tests {
         let saved = read_json(&path);
         assert_eq!(saved["SettingsVersion"], CURRENT_VERSION);
         assert_eq!(saved["OpenConnect"]["Simulator"], "MuniGolf");
+        // The legacy High Contrast switch became the level and is dropped.
+        assert_eq!(saved["ApplicationSettings"]["ContrastLevel"], "High");
+        assert!(saved["ApplicationSettings"].get("HighContrast").is_none());
         let before = fs::read_to_string(&path).unwrap();
         assert_eq!(load_settings_with_warning(&path), (loaded, None));
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
@@ -2940,7 +4483,7 @@ mod tests {
 
     #[test]
     fn monitors_section_wins_and_gaps_are_filled_from_the_old_keys() {
-        let path = temp_settings_path("conflict");
+        let (_keep, path) = temp_settings_path("conflict");
         let mut json = flat_settings_json();
         json["NativeWifi"]["WifiPassword"] = "typed-by-hand".into();
         json["Monitors"] = serde_json::json!({ "Mlm2Pro": {
@@ -2967,7 +4510,7 @@ mod tests {
 
     #[test]
     fn unknown_settings_are_dropped_and_do_not_reset_the_file() {
-        let path = temp_settings_path("unknown");
+        let (_keep, path) = temp_settings_path("unknown");
         let mut json = flat_settings_json();
         json["SettingsVersion"] = (CURRENT_VERSION + 1).into();
         json["Later"] = serde_json::json!({ "A": 1 });
@@ -3000,7 +4543,7 @@ mod tests {
     /// Every serial's values are upgraded, not just the first one's.
     #[test]
     fn plain_values_of_every_link_profile_serial_are_scrambled() {
-        let path = temp_settings_path("bootstrap-serials");
+        let (_keep, path) = temp_settings_path("bootstrap-serials");
         let creds = |n: u32| {
             serde_json::json!({
                 "CommKey": format!("plain-comm-{n}"),
@@ -3080,7 +4623,7 @@ mod tests {
 
     #[test]
     fn a_value_out_of_range_does_not_cost_the_link_data() {
-        let path = temp_settings_path("range");
+        let (_keep, path) = temp_settings_path("range");
         let mut json = flat_settings_json();
         json["OpenConnect"]["GsProPort"] = 70_000.into();
         json["LaunchMonitor"]["ReconnectInterval"] = (-1).into();
@@ -3117,9 +4660,48 @@ mod tests {
         assert_eq!(after.open_connect, OpenConnectSettings::default());
     }
 
+    /// The preview 9 defaults — Wait for Both Videos on, the Shot Data
+    /// table's nine default columns — on a new install and after Restore
+    /// Defaults alike; a restored file keeps its link data and known
+    /// devices, not its old lists.
+    #[test]
+    fn the_new_video_and_table_defaults_survive_restore() {
+        let fresh = AppSettings::default();
+        assert!(
+            fresh.video.replay_wait_for_both,
+            "Wait for Both is on by default"
+        );
+        assert_eq!(
+            fresh.home_panels.shots_table.values,
+            crate::ui::shot_metrics::TABLE_DEFAULT.to_vec(),
+            "the table starts with the nine default columns"
+        );
+        // A current file carrying the old values — the switch off, all
+        // twenty columns: the upgrade leaves it, Restore Defaults gives
+        // the new ones.
+        let mut old = flat_settings_json();
+        old[crate::settings_upgrade::VERSION_KEY] = serde_json::json!(CURRENT_VERSION);
+        old["Video"]["ReplayWaitForBoth"] = serde_json::json!(false);
+        old["HomePanels"]["ShotsTable"]["Values"] = serde_json::json!(
+            crate::ui::shot_metrics::TABLE_ORDER
+                .iter()
+                .map(|id| serde_json::json!(id))
+                .collect::<Vec<_>>()
+        );
+        let loaded = read(&old.to_string());
+        assert!(!loaded.video.replay_wait_for_both, "a saved value stays");
+        let restored = loaded.restored_defaults();
+        assert!(restored.video.replay_wait_for_both);
+        assert_eq!(
+            restored.home_panels.shots_table.values,
+            crate::ui::shot_metrics::TABLE_DEFAULT.to_vec()
+        );
+    }
+
     #[test]
     fn exported_settings_can_be_read_back() {
-        let dir = std::env::temp_dir().join(format!("settings-export-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("settings-export");
+        let dir = temp_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("export.json");
         let mut settings = AppSettings::default();
@@ -3142,7 +4724,7 @@ mod tests {
 
     #[test]
     fn corrupt_settings_file_is_backed_up_before_reset() {
-        let path = temp_settings_path("corrupt-backup");
+        let (_keep, path) = temp_settings_path("corrupt-backup");
         fs::write(&path, "{ invalid json !!!").unwrap();
 
         let (loaded, warning) = load_settings_with_warning(&path);
@@ -3198,7 +4780,7 @@ mod tests {
         // Fault injection: a read-only data dir must surface an error instead
         // of silently dropping the save (scramble-failure semantics are fatal).
         use std::os::unix::fs::PermissionsExt;
-        let path = temp_settings_path("unwritable");
+        let (_keep, path) = temp_settings_path("unwritable");
         let ro_dir = path.parent().unwrap().join("ro");
         fs::create_dir_all(&ro_dir).expect("create ro dir");
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).expect("chmod ro dir");
@@ -3234,9 +4816,12 @@ mod tests {
         };
         vec![
             // Application.
-            ("/ApplicationSettings/Theme", "Nordic".into()),
+            ("/ApplicationSettings/Theme", "Glacier".into()),
             ("/ApplicationSettings/DarkTheme", false.into()),
-            ("/ApplicationSettings/HighContrast", true.into()),
+            (
+                "/ApplicationSettings/ContrastLevel",
+                "Strong".into(),
+            ),
             ("/ApplicationSettings/UiScalePercent", (101_u32).into()),
             // Debug.
             ("/ApplicationSettings/LogLevel", "Trace".into()),
@@ -3279,7 +4864,6 @@ mod tests {
             ("/OpenConnect/GsProExe", "typed.exe".into()),
             // Launch monitor.
             ("/LaunchMonitor/AutoStartLaunchMonitor", false.into()),
-            ("/LaunchMonitor/AutoDisarm", true.into()),
             ("/LaunchMonitor/ReconnectInterval", (11_u64).into()),
             ("/LaunchMonitor/CustomExportPath", "Mine".into()),
             // MLM2PRO.
@@ -3350,6 +4934,39 @@ mod tests {
         ]
     }
 
+    /// An old file that still carries the removed Auto-Disarm key loads with
+    /// every other value intact: the key is unknown now and is simply
+    /// dropped, in the current layout as in the C# one the upgrade walks.
+    #[test]
+    fn the_removed_auto_disarm_key_loads_and_is_dropped() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("settings-autodisarm");
+        let dir = temp_guard.path().join(format!(
+            "settings-autodisarm-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Settings.json");
+        let mut s = AppSettings::default();
+        s.launch_monitor.auto_start_launch_monitor = false;
+        s.launch_monitor.reconnect_interval = 77;
+        s.launch_monitor.custom_export_path = "KeepMe".into();
+        s.video.last_shot_show_videos = false;
+        save_settings(&path, &s).unwrap();
+        // Stamp the removed key into the saved file, as an old one carries it.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["LaunchMonitor"]["AutoDisarm"] = Value::Bool(true);
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let loaded = load_settings(&path);
+        assert!(!loaded.launch_monitor.auto_start_launch_monitor);
+        assert_eq!(loaded.launch_monitor.reconnect_interval, 77);
+        assert_eq!(loaded.launch_monitor.custom_export_path, "KeepMe");
+        assert!(!loaded.video.last_shot_show_videos);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Leaf paths where `before` and `after` differ, without the Undo bar's
     /// ignore list: the test must see every change.
     fn differences(before: &Value, after: &Value, path: &str, out: &mut Vec<String>) {
@@ -3399,6 +5016,60 @@ mod tests {
         }
     }
 
+    /// Contrast has a single source of truth: a phone write of Standard after
+    /// High lands on Standard. Nothing else keeps High alive any more — the
+    /// legacy High Contrast switch that used to override the level is gone.
+    #[test]
+    fn a_standard_write_after_high_sticks() {
+        use crate::ui::theme::ContrastLevel;
+        let mut settings = AppSettings::default();
+        settings.application_settings.contrast_level = ContrastLevel::High;
+        // What the phone row writes: the level through its own path.
+        let after = write_path(
+            &settings,
+            "/ApplicationSettings/ContrastLevel",
+            &serde_json::json!("Standard"),
+        )
+        .expect("the level path accepts Standard");
+        assert_eq!(
+            after.application_settings.contrast_level,
+            ContrastLevel::Standard
+        );
+        // And the file the phone's write becomes reads back the same way.
+        let document = settings_document(&after);
+        assert_eq!(
+            read_path(&document, "/ApplicationSettings/ContrastLevel"),
+            Some(&serde_json::json!("Standard"))
+        );
+        assert_eq!(
+            read(&document.to_string())
+                .application_settings
+                .contrast_level,
+            ContrastLevel::Standard
+        );
+    }
+
+    /// The Contrast row's restore button from High: it writes the row's
+    /// default over the stored level, and Standard is what sticks.
+    #[test]
+    fn restoring_the_contrast_row_from_high_lands_on_standard() {
+        use crate::ui::theme::ContrastLevel;
+        let mut settings = AppSettings::default();
+        settings.application_settings.contrast_level = ContrastLevel::High;
+        // What the button does: the default of the row's path over the value.
+        let default = settings_document(&AppSettings::default());
+        let value = read_path(&default, "/ApplicationSettings/ContrastLevel")
+            .expect("the default document carries the level")
+            .clone();
+        assert_eq!(value, serde_json::json!("Standard"));
+        let after = write_path(&settings, "/ApplicationSettings/ContrastLevel", &value)
+            .expect("the level path accepts its default");
+        assert_eq!(
+            after.application_settings.contrast_level,
+            ContrastLevel::Standard
+        );
+    }
+
     /// The cache serializes once per settings Arc, and the defaults once.
     #[test]
     fn json_cache_follows_the_settings_arc() {
@@ -3444,14 +5115,21 @@ mod tests {
         after.monitors.sgo.ball_window.scale = 1.0;
         after.monitors.active_monitor = LaunchMonitorKind::Mlm2Pro;
         after.monitors.mlm2pro.known_bluetooth_ids = vec!["id".into()];
+        // The Last Shot window's layout is a user choice: Undo covers it,
+        // so a Reset in the Customize panel can be taken back.
+        after.video.last_shot_layout.arrangement = LastShotArrangement::Rows;
 
         let diff = undo_diff(
             &settings_document(&before),
             &settings_document(&after),
         );
         let paths: Vec<_> = diff.iter().map(|(path, _)| path.as_str()).collect();
-        assert_eq!(paths, ["/Video/PopupLingerSecs"]);
-        assert_eq!(diff[0].1, serde_json::json!(9));
+        assert_eq!(
+            paths,
+            ["/Video/LastShotLayout/Arrangement", "/Video/PopupLingerSecs"]
+        );
+        assert_eq!(diff[0].1, serde_json::json!("Auto"));
+        assert_eq!(diff[1].1, serde_json::json!(9));
     }
 
     /// The Undo bar ignores the Wi-Fi mode switch — undoing it would
@@ -3485,7 +5163,7 @@ mod tests {
         );
 
         // A saved other choice survives a restart.
-        let path = temp_settings_path("ball");
+        let (_keep, path) = temp_settings_path("ball");
         let mut saved = AppSettings::default();
         saved.monitors.mlm2pro.ball_type = crate::launch_monitor::mlm2pro::settings::BallType::ProV1;
         save_settings(&path, &saved).expect("save");
@@ -3534,5 +5212,23 @@ mod tests {
         assert_eq!(setting_label("/Monitors/Mlm2xPro/ConnectionMode"), "Connection Mode");
         assert_eq!(setting_label("/Monitors/Mlm2xPro/WifiSsid"), "Wi-Fi Network Name");
         assert_eq!(setting_label("/Monitors/Mlm2xPro/WifiPassword"), "Wi-Fi Password");
+    }
+
+    /// A missing key means one play, not endless; a saved count — endless
+    /// included — is what the window does.
+    #[test]
+    fn last_shot_loops_defaults_to_one_and_keeps_a_saved_count() {
+        let missing: VideoSettings = serde_json::from_str(r#"{"LastShotShowVideos": true}"#).unwrap();
+        assert_eq!(missing.last_shot_loops, 1, "a missing key plays once");
+        assert_eq!(VideoSettings::default().last_shot_loops, 1);
+        assert_eq!(
+            AppSettings::default().restored_defaults().video.last_shot_loops,
+            1,
+            "Restore Defaults gives one play"
+        );
+        let endless: VideoSettings = serde_json::from_str(r#"{"LastShotLoops": 0}"#).unwrap();
+        assert_eq!(endless.last_shot_loops, 0, "saved endless stays endless");
+        let seven: VideoSettings = serde_json::from_str(r#"{"LastShotLoops": 7}"#).unwrap();
+        assert_eq!(seven.last_shot_loops, 7, "saved counts stay counts");
     }
 }

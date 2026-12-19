@@ -1,0 +1,3326 @@
+//! The typed settings table of the tablet page.
+//!
+//! Every setting the page shows or writes is one row here: an id, the JSON
+//! pointer it lives at, its type with the allowed values or the range, the
+//! condition under which it appears, and whether the phone asks before
+//! writing it. The read model and the validated writes are generated from
+//! these rows, so the page and the write list cannot drift apart.
+//!
+//! Every option that can work remotely is a row. A leaf is excluded only
+//! for one of the five reasons the walk test enforces, at leaf level (a
+//! prefix may cover several leaves only when they are all window places),
+//! and with the reason:
+//!
+//! 1. a file or program path, or it decides which program runs — shown as
+//!    a locked row, "Set on the computer";
+//! 2. it would cut the phone off or weaken its own access — everything
+//!    under `/Web`;
+//! 3. data the app or the driver writes itself — caches, known ids, the
+//!    detected model, positions stored from dragging;
+//! 4. the read side of secrets — passwords, tokens and account codes are
+//!    write-only over HTTPS; writing is offered where the desktop has a
+//!    box for it;
+//! 5. picking needs the PC itself — dragging a window, a live camera
+//!    picture, a file dialog.
+
+use std::sync::OnceLock;
+
+use crate::launch_monitor::LaunchMonitorKind;
+use crate::settings::{read_path, AppSettings, RapsodoModel, Simulator};
+use crate::web::actions::ActionValue;
+use crate::web::dto::{FieldDto, FieldKind, FieldValue, ListEntryDto, OptionDto, WebName};
+use serde_json::{json, Value};
+
+/// The reason a [`Spec::pureplay_lock`] row shows while a Pureplay simulator
+/// is active — the same words the desktop field carries, so the page and the
+/// desktop never disagree about why the row is locked.
+pub const PUREPLAY_LOCK_NOTE: &str = "Locked at 1.0 for Pureplay. Use calibration to adjust distance.";
+
+/// A value as the settings document stores it; read-back compares by this.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stored {
+    Num(f64),
+    Text(&'static str),
+    Bool(bool),
+}
+
+/// One allowed value of a choice row.
+#[derive(Debug, Clone)]
+pub struct Choice {
+    /// What the page sends and sees.
+    pub id: &'static str,
+    pub label: &'static str,
+    /// A settings pointer whose current string value is the label, for the
+    /// choices a user can name (the custom theme slots). The table is built
+    /// once, so a dynamic label is read from the document per render; a leaf
+    /// that is not there or not a string falls back to `label`.
+    pub label_path: Option<&'static str>,
+    pub stored: Stored,
+}
+
+/// The type of a row, with its allowed values or its range.
+#[derive(Debug, Clone)]
+pub enum Kind {
+    Bool,
+    Choice(Vec<Choice>),
+    Text { max: usize },
+    Number {
+        min: f64,
+        max: f64,
+        unit: &'static str,
+    },
+    /// An ordered list of picked values, edited on the page as ticks,
+    /// up/down and (for `big`) a Big/Normal switch: the Last Shot window's
+    /// values and the two Home cards' lists.
+    ValueList {
+        options: Vec<Choice>,
+        big: bool,
+    },
+}
+
+
+/// Settings numbers are stored as f32 by the driver code, and an f32 read
+/// back as f64 carries noise (`0.7` becomes `0.699999988079071`). The page
+/// shows and sends the value the desktop shows, and a write lands the same
+/// clean number, so every number here is rounded to six decimals: no setting
+/// in the document means more than that, and the noise is gone.
+pub fn round_value(number: f64) -> f64 {
+    let rounded = (number * 1_000_000.0).round() / 1_000_000.0;
+    if rounded.fract() == 0.0 {
+        rounded as i64 as f64
+    } else {
+        rounded
+    }
+}
+
+/// One row of the table.
+pub struct Spec {
+    pub id: &'static str,
+    /// JSON pointer into the settings document.
+    pub path: &'static str,
+    pub label: &'static str,
+    pub kind: Kind,
+    pub section: &'static str,
+    /// Some(kind) shows the row only while that monitor is active.
+    pub monitor: Option<LaunchMonitorKind>,
+    /// The extra condition under which the row appears and accepts writes.
+    pub when: Option<fn(&AppSettings) -> bool>,
+    /// The phone asks before writing this one.
+    pub confirm: bool,
+    /// HTTPS-only: over plain HTTP the row shows without a value and the
+    /// write is refused with a clear reason (ITEM I).
+    pub secure: bool,
+    /// The value never goes back out; the page shows "set / not set".
+    pub write_only: bool,
+    /// Reason 1: the row shows without a value, "Set on the computer", and
+    /// writes are refused.
+    pub locked: bool,
+    /// Locked while a Pureplay simulator is active (`UiState::
+    /// pureplay_simulator_active`): the row shows without a value and with
+    /// the lock's reason, and writes are refused — the same lock the desktop
+    /// field carries. The saved value is never changed by it.
+    pub pureplay_lock: bool,
+    /// The key a fresh file does not have until the user picks one
+    /// (`/ApplicationSettings/UpdateChannel`): the walk test lets the row's
+    /// pointer be missing there, the read model shows the value in force
+    /// instead, and the row carries no restore default — putting the default
+    /// back would mean un-picking, which the typed write list cannot express.
+    pub unset_ok: bool,
+    pub note: &'static str,
+}
+
+/// The section ids, in the order the page shows them — the desktop's order.
+pub const SECTIONS: [(&str, &str); 8] = [
+    ("application", "Application"),
+    ("connection", "Simulator Connection"),
+    ("launch-monitor", "Launch Monitor"),
+    ("monitor", ""),
+    ("putting", "Putting"),
+    ("video", "Video"),
+    ("home", "Home"),
+    ("debug", "Debug"),
+];
+
+fn native_wifi(settings: &AppSettings) -> bool {
+    settings.monitors.mlm2pro.connection_mode
+        == crate::launch_monitor::mlm2pro::ConnectionMode::NativeWifi
+}
+
+/// The rows a Rapsodo unit in Wi-Fi or USB mode offers: both modes run the
+/// same FW 4.x data plane, and the desktop offers them in both (the user's
+/// rule: Tracking is offered for USB too).
+fn native_wifi_or_usb(settings: &AppSettings) -> bool {
+    matches!(
+        settings.monitors.mlm2pro.connection_mode,
+        crate::launch_monitor::mlm2pro::ConnectionMode::NativeWifi
+            | crate::launch_monitor::mlm2pro::ConnectionMode::Usb
+    )
+}
+
+fn wifi_local_network(settings: &AppSettings) -> bool {
+    native_wifi(settings)
+        && settings.monitors.mlm2pro.native_wifi.wifi_mode
+            == crate::launch_monitor::mlm2pro::WifiMode::LocalNetwork
+}
+
+fn use_native_putting(settings: &AppSettings) -> bool {
+    settings.putting.use_native_putting
+}
+
+fn custom_address(settings: &AppSettings) -> bool {
+    settings.open_connect.simulator == Simulator::Custom
+}
+
+/// Dark Mode only applies to the built-in themes: a custom theme is one
+/// colour set whose dark or light form follows its background's luminance, so
+/// the row is not offered while one of them is active.
+fn builtin_theme(settings: &AppSettings) -> bool {
+    settings.application_settings.theme.is_builtin()
+}
+
+fn build() -> Vec<Spec> {
+    use LaunchMonitorKind as K;
+    #[allow(clippy::too_many_arguments)]
+    fn spec(
+        id: &'static str,
+        path: &'static str,
+        label: &'static str,
+        kind: Kind,
+        section: &'static str,
+        monitor: Option<LaunchMonitorKind>,
+        when: Option<fn(&AppSettings) -> bool>,
+        confirm: bool,
+        note: &'static str,
+    ) -> Spec {
+        Spec {
+            id,
+            path,
+            label,
+            kind,
+            section,
+            monitor,
+            when,
+            confirm,
+            secure: false,
+            write_only: false,
+            locked: false,
+            pureplay_lock: false,
+            unset_ok: false,
+            note,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn secure_spec(
+        id: &'static str,
+        path: &'static str,
+        label: &'static str,
+        kind: Kind,
+        section: &'static str,
+        monitor: Option<LaunchMonitorKind>,
+        when: Option<fn(&AppSettings) -> bool>,
+        confirm: bool,
+        write_only: bool,
+        note: &'static str,
+    ) -> Spec {
+        Spec {
+            secure: true,
+            write_only,
+            ..spec(id, path, label, kind, section, monitor, when, confirm, note)
+        }
+    }
+    /// A reason-1 row: shown, no value, "Set on the computer", writes refused.
+    fn locked_spec(
+        id: &'static str,
+        path: &'static str,
+        label: &'static str,
+        section: &'static str,
+        note: &'static str,
+    ) -> Spec {
+        Spec {
+            locked: true,
+            ..spec(
+                id,
+                path,
+                label,
+                Kind::Text { max: 0 },
+                section,
+                None,
+                None,
+                false,
+                note,
+            )
+        }
+    }
+    /// A row over a key the file does not have until the user picks one.
+    fn unset_ok_spec(mut spec: Spec) -> Spec {
+        spec.unset_ok = true;
+        spec
+    }
+    let choices = |pairs: &[(&'static str, &'static str)]| -> Vec<Choice> {
+        pairs
+            .iter()
+            .map(|(id, label)| Choice {
+                id,
+                label,
+                label_path: None,
+                stored: Stored::Text(id),
+            })
+            .collect()
+    };
+    let simulator: Vec<Choice> = Simulator::ALL
+        .into_iter()
+        .map(|simulator| Choice {
+            id: simulator.name(),
+            label: simulator.label(),
+            label_path: None,
+            stored: Stored::Text(simulator.name()),
+        })
+        .collect();
+    let rapsodo: Vec<Choice> = RapsodoModel::ALL
+        .into_iter()
+        .map(|model| Choice {
+            id: model.name_for_web(),
+            label: model.label(),
+            label_path: None,
+            stored: Stored::Text(model.name_for_web()),
+        })
+        .collect();
+    let ball: Vec<Choice> = crate::launch_monitor::mlm2pro::settings::BallType::ALL
+        .into_iter()
+        .map(|ball| Choice {
+            id: ball.name_for_web(),
+            label: ball.label(),
+            label_path: None,
+            stored: Stored::Text(ball.name_for_web()),
+        })
+        .collect();
+    let xpro_ball: Vec<Choice> = crate::launch_monitor::mlm2xpro::settings::BallType::MENU_ORDER
+        .into_iter()
+        .map(|ball| Choice {
+            id: ball.name_for_web(),
+            label: ball.label(),
+            label_path: None,
+            stored: Stored::Text(ball.name_for_web()),
+        })
+        .collect();
+    let tracking: Vec<Choice> = vec![
+        Choice {
+            id: "Indoor",
+            label: "Indoor",
+            label_path: None,
+            stored: Stored::Num(0.0),
+        },
+        Choice {
+            id: "Outdoor",
+            label: "Outdoor",
+            label_path: None,
+            stored: Stored::Num(1.0),
+        },
+    ];
+    let connection_mode: Vec<Choice> = crate::launch_monitor::mlm2pro::ConnectionMode::ALL
+        .into_iter()
+        .map(|mode| Choice {
+            id: format!("{mode:?}").leak(),
+            label: mode.label(),
+            label_path: None,
+            stored: Stored::Text(match mode {
+                crate::launch_monitor::mlm2pro::ConnectionMode::ThirdPartyBle => "ThirdPartyBle",
+                crate::launch_monitor::mlm2pro::ConnectionMode::NativeWifi => "NativeWifi",
+                crate::launch_monitor::mlm2pro::ConnectionMode::Usb => "Usb",
+            }),
+        })
+        .collect();
+    let xpro_mode: Vec<Choice> = vec![
+        Choice {
+            id: "Bluetooth",
+            label: "Bluetooth Only",
+            label_path: None,
+            stored: Stored::Text("Bluetooth"),
+        },
+        Choice {
+            id: "Wifi",
+            label: "Wi-Fi (experimental)",
+            label_path: None,
+            stored: Stored::Text("Wifi"),
+        },
+        Choice {
+            id: "Usb",
+            label: "USB Cable (experimental)",
+            label_path: None,
+            stored: Stored::Text("Usb"),
+        },
+    ];
+    let wifi_mode: Vec<Choice> = vec![
+        Choice {
+            id: "LocalNetwork",
+            label: "Home Wi-Fi (Local Network)",
+            label_path: None,
+            stored: Stored::Text("LocalNetwork"),
+        },
+        Choice {
+            id: "DirectAp",
+            label: "Direct Connect (MLM2PRO Hotspot)",
+            label_path: None,
+            stored: Stored::Text("DirectAp"),
+        },
+    ];
+    let usb_bridge: Vec<Choice> = vec![
+        Choice {
+            id: "TetherKit",
+            label: "Use TetherKit (third-party app)",
+            label_path: None,
+            stored: Stored::Text("TetherKit"),
+        },
+        Choice {
+            id: "BuiltIn",
+            label: "Use the built-in helper (experimental)",
+            label_path: None,
+            stored: Stored::Text("BuiltIn"),
+        },
+    ];
+    let monitors: Vec<Choice> = vec![
+        Choice {
+            id: "Mlm2Pro",
+            label: "Rapsodo MLM2PRO",
+            label_path: None,
+            stored: Stored::Text("Mlm2Pro"),
+        },
+        Choice {
+            id: "SquareGolf",
+            label: "Square Golf (Home / Omni)",
+            label_path: None,
+            stored: Stored::Text("SquareGolf"),
+        },
+        Choice {
+            id: "Mlm2xPro",
+            label: "Rapsodo MLM2XPRO",
+            label_path: None,
+            stored: Stored::Text("Mlm2xPro"),
+        },
+    ];
+    let sgo_model: Vec<Choice> = crate::launch_monitor::sgo::settings::ModelSelection::ALL
+        .into_iter()
+        .map(|model| Choice {
+            id: model.name_for_web(),
+            label: model.label(),
+            label_path: None,
+            stored: Stored::Text(model.name_for_web()),
+        })
+        .collect();
+    let sgo_spin: Vec<Choice> = crate::launch_monitor::sgo::settings::SpinSource::ALL
+        .into_iter()
+        .map(|spin| Choice {
+            id: spin.name_for_web(),
+            label: spin.label(),
+            label_path: None,
+            stored: Stored::Text(spin.name_for_web()),
+        })
+        .collect();
+    let theme: Vec<Choice> = crate::settings::AppTheme::ALL
+        .into_iter()
+        .map(|t| Choice {
+            id: t.name(),
+            label: t.name(),
+            label_path: None,
+            stored: Stored::Text(t.name()),
+        })
+        // The three custom slots, selectable by their name like any built-in;
+        // their colours are edited on the PC only, so there is no row for them
+        // (the exclusion list carries them).
+        .chain(
+            [
+                ("Custom1", "/ApplicationSettings/CustomThemes/0/Name"),
+                ("Custom2", "/ApplicationSettings/CustomThemes/1/Name"),
+                ("Custom3", "/ApplicationSettings/CustomThemes/2/Name"),
+            ]
+            .map(|(id, label_path)| Choice {
+                id,
+                label: id,
+                label_path: Some(label_path),
+                stored: Stored::Text(id),
+            }),
+        )
+        .collect();
+    let contrast: Vec<Choice> = crate::ui::theme::ContrastLevel::ALL
+        .into_iter()
+        .map(|l| Choice {
+            id: l.name(),
+            label: l.name(),
+            label_path: None,
+            stored: Stored::Text(l.name()),
+        })
+        .collect();
+    let replay_angle: Vec<Choice> = crate::ui::replay_player::ReplayAngle::ALL
+        .into_iter()
+        .map(|view| Choice {
+            id: format!("{view:?}").leak(),
+            label: view.setting_label(),
+            label_path: None,
+            stored: Stored::Text(match view {
+                crate::ui::replay_player::ReplayAngle::SideBySide => "SideBySide",
+                crate::ui::replay_player::ReplayAngle::Angle1 => "Angle1",
+                crate::ui::replay_player::ReplayAngle::Angle2 => "Angle2",
+            }),
+        })
+        .collect();
+    let replay_layout: Vec<Choice> = crate::settings::ReplayLayout::ALL
+        .into_iter()
+        .map(|layout| Choice {
+            id: layout.label(),
+            label: layout.label(),
+            label_path: None,
+            stored: Stored::Text(match layout {
+                crate::settings::ReplayLayout::Automatic => "Automatic",
+                crate::settings::ReplayLayout::SideBySide => "SideBySide",
+                crate::settings::ReplayLayout::Stacked => "Stacked",
+            }),
+        })
+        .collect();
+    let arrangement: Vec<Choice> = choices(&[
+        ("Auto", "Automatic"),
+        ("Columns", "Columns"),
+        ("Rows", "Rows"),
+        ("LargeLeft", "Large left"),
+        ("LargeRight", "Large right"),
+        ("LargeTop", "Large top"),
+        ("LargeBottom", "Large bottom"),
+        ("TwoByTwo", "2 by 2 grid"),
+    ]);
+    let places: Vec<Choice> = choices(&[
+        ("Values", "Values"),
+        ("Drawings", "Drawings"),
+        ("Video", "Video"),
+        ("Optimizer", "Shot Optimizer"),
+    ]);
+    let home_density: Vec<Choice> = vec![
+        Choice {
+            id: "Compact",
+            label: "Compact",
+            label_path: None,
+            stored: Stored::Text("Compact"),
+        },
+        Choice {
+            id: "Comfortable",
+            label: "Comfortable",
+            label_path: None,
+            stored: Stored::Text("Comfortable"),
+        },
+        Choice {
+            id: "Spacious",
+            label: "Spacious",
+            label_path: None,
+            stored: Stored::Text("Spacious"),
+        },
+    ];
+    let cards_state: Vec<Choice> = vec![
+        Choice {
+            id: "Expanded",
+            label: "Expanded",
+            label_path: None,
+            stored: Stored::Text("Expanded"),
+        },
+        Choice {
+            id: "Collapsed",
+            label: "Collapsed",
+            label_path: None,
+            stored: Stored::Text("Collapsed"),
+        },
+        Choice {
+            id: "TopBar",
+            label: "In the top bar",
+            label_path: None,
+            stored: Stored::Text("TopBar"),
+        },
+    ];
+    let mut loops: Vec<Choice> = (1..=10u8)
+        .map(|n| Choice {
+            id: format!("{n}").leak(),
+            label: Box::leak(format!("{n} plays").into_boxed_str()),
+            label_path: None,
+            stored: Stored::Num(n as f64),
+        })
+        .collect();
+    loops.push(Choice {
+        id: "Endless",
+        label: "Endless",
+        label_path: None,
+        stored: Stored::Num(0.0),
+    });
+    let putting_quality: Vec<Choice> = crate::putting_tracker::PuttingReplayQuality::ALL
+        .into_iter()
+        .map(|quality| Choice {
+            id: quality.label(),
+            label: quality.label(),
+            label_path: None,
+            stored: Stored::Text(match quality {
+                crate::putting_tracker::PuttingReplayQuality::Low => "Low",
+                crate::putting_tracker::PuttingReplayQuality::Medium => "Medium",
+                crate::putting_tracker::PuttingReplayQuality::High => "High",
+                crate::putting_tracker::PuttingReplayQuality::VeryHigh => "VeryHigh",
+                crate::putting_tracker::PuttingReplayQuality::Max => "Max",
+            }),
+        })
+        .collect();
+    let putt_direction: Vec<Choice> = vec![
+        Choice {
+            id: "true",
+            label: "Right to Left",
+            label_path: None,
+            stored: Stored::Bool(true),
+        },
+        Choice {
+            id: "false",
+            label: "Left to Right",
+            label_path: None,
+            stored: Stored::Bool(false),
+        },
+    ];
+    let window_scale: Vec<Choice> = vec![
+        Choice {
+            id: "0.5",
+            label: "Extra Small (0.5x)",
+            label_path: None,
+            stored: Stored::Num(0.5),
+        },
+        Choice {
+            id: "0.75",
+            label: "Small (0.75x)",
+            label_path: None,
+            stored: Stored::Num(0.75),
+        },
+        Choice {
+            id: "1.0",
+            label: "Default (1x)",
+            label_path: None,
+            stored: Stored::Num(1.0),
+        },
+        Choice {
+            id: "1.5",
+            label: "Large (1.5x)",
+            label_path: None,
+            stored: Stored::Num(1.5),
+        },
+        Choice {
+            id: "2.0",
+            label: "Extra Large (2x)",
+            label_path: None,
+            stored: Stored::Num(2.0),
+        },
+    ];
+    let corner: Vec<Choice> = choices(&[
+        ("TopLeft", "Top Left"),
+        ("TopRight", "Top Right"),
+        ("BottomLeft", "Bottom Left"),
+        ("BottomRight", "Bottom Right"),
+        ("Center", "Center"),
+    ]);
+    let log_level: Vec<Choice> = choices(&[
+        ("Error", "Error"),
+        ("Warning", "Warning"),
+        ("Info", "Info"),
+        ("Debug", "Debug"),
+        ("Trace", "Trace"),
+    ]);
+    let metrics: Vec<Choice> = crate::ui::shot_metrics::TILE_ORDER
+        .iter()
+        .map(|id| Choice {
+            id: serde_json::to_value(*id).unwrap_or_default().as_str().unwrap_or("?").to_string().leak(),
+            label: crate::ui::shot_metrics::label_of(*id),
+            label_path: None,
+            stored: Stored::Text(""),
+        })
+        .collect();
+    let ball_presets: Vec<Choice> = crate::putting_tracker::preset_names()
+        .iter()
+        .map(|name| Choice {
+            id: name,
+            label: name,
+            label_path: None,
+            stored: Stored::Text(name),
+        })
+        .collect();
+    let update_channel: Vec<Choice> = crate::settings::UpdateChannel::ALL
+        .into_iter()
+        .map(|channel| Choice {
+            id: channel.name(),
+            label: channel.name(),
+            label_path: None,
+            stored: Stored::Text(channel.name()),
+        })
+        .collect();
+
+    vec![
+        // ── Application (the desktop's order: Application, Simulator,
+        //    Launch Monitor, the monitor's own, Putting, Video, Home,
+        //    Debug) ──────────────────────────────────────────────────────
+        spec(
+            "appTheme",
+            "/ApplicationSettings/Theme",
+            "Color Theme:",
+            Kind::Choice(theme),
+            "application",
+            None,
+            None,
+            false,
+            "Applies at once. The last three choices are the custom themes, \
+             shown by their own names; their colours are edited on the computer.",
+        ),
+        spec(
+            "darkTheme",
+            "/ApplicationSettings/DarkTheme",
+            "Dark Mode",
+            Kind::Bool,
+            "application",
+            None,
+            Some(builtin_theme),
+            false,
+            "Applies at once.",
+        ),
+        spec(
+            "contrastLevel",
+            "/ApplicationSettings/ContrastLevel",
+            "Contrast:",
+            Kind::Choice(contrast),
+            "application",
+            None,
+            None,
+            false,
+            "Softer, Soft, Standard, Enhanced or High. High is the old black- \
+             and-white High Contrast look; Standard is the theme as it is.",
+        ),
+        spec(
+            "uiScale",
+            "/ApplicationSettings/UiScalePercent",
+            "App Zoom:",
+            Kind::Number {
+                min: 70.0,
+                max: 200.0,
+                unit: "%",
+            },
+            "application",
+            None,
+            None,
+            false,
+            "Applies at once.",
+        ),
+        unset_ok_spec(spec(
+            "updateChannel",
+            "/ApplicationSettings/UpdateChannel",
+            "Update Channel:",
+            Kind::Choice(update_channel),
+            "application",
+            None,
+            None,
+            false,
+            "Preview offers preview and test builds as updates; Stable offers \
+             full releases only. Until a pick is made the channel follows the \
+             build: previews offer previews, full releases only full releases.",
+        )),
+        // ── Simulator Connection ────────────────────────────────────────
+        spec(
+            "simulator",
+            "/OpenConnect/Simulator",
+            "Simulator",
+            Kind::Choice(simulator),
+            "connection",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "autoConnect",
+            "/OpenConnect/AutoConnect",
+            "Connect Automatically",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "tournamentMode",
+            "/OpenConnect/TournamentMode",
+            "Tournament Mode",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            true,
+            "",
+        ),
+        secure_spec(
+            "customSimulatorAddress",
+            "/OpenConnect/GsProIp",
+            "Custom Simulator Address",
+            Kind::Text { max: 64 },
+            "connection",
+            None,
+            Some(custom_address),
+            true,
+            false,
+            "",
+        ),
+        secure_spec(
+            "customSimulatorPort",
+            "/OpenConnect/GsProPort",
+            "Custom Simulator Port",
+            Kind::Number {
+                min: 1024.0,
+                max: 65535.0,
+                unit: "",
+            },
+            "connection",
+            None,
+            Some(custom_address),
+            true,
+            false,
+            "",
+        ),
+        secure_spec(
+            "enableApiRelay",
+            "/OpenConnect/EnableApiRelay",
+            "Enable Connector Relay",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            true,
+            false,
+            "Forward simulator data to another connector app on the relay port.",
+        ),
+        secure_spec(
+            "relayPort",
+            "/OpenConnect/ApiRelayPort",
+            "Connector Relay Port",
+            Kind::Number {
+                min: 1024.0,
+                max: 65535.0,
+                unit: "",
+            },
+            "connection",
+            None,
+            None,
+            true,
+            false,
+            "The address a tablet dials for relayed data; changing it moves the relay.",
+        ),
+        spec(
+            "autoStartSimulator",
+            "/OpenConnect/AutoStartGsPro",
+            "Launch Simulator Automatically",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "skipLauncher",
+            "/OpenConnect/SkipGsProLauncher",
+            "Skip Simulator Launcher",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "splitPackets",
+            "/OpenConnect/SplitPackets",
+            "Split Packets",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            false,
+            "Sends the ball data right away; the club data follows in a second packet. \
+             Off: the shot waits up to 3.5 seconds for the club data.",
+        ),
+        spec(
+            "splitInfiniteTees",
+            "/OpenConnect/SplitPacketsBySimulator/InfiniteTees",
+            "Split Packets for Infinite Tees",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "splitMuniGolf",
+            "/OpenConnect/SplitPacketsBySimulator/MuniGolf",
+            "Split Packets for Muni Golf",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "splitMaxBogey",
+            "/OpenConnect/SplitPacketsBySimulator/MaxBogey",
+            "Split Packets for MaxBogey",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "splitPureplayOpenConnect",
+            "/OpenConnect/SplitPacketsBySimulator/PureplayOpenConnect",
+            "Split Packets for Pureplay (OpenConnect)",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            false,
+            "The app's Pureplay wire can send the club data as its own frame; the product's \
+             docs do not mention the club-only second packet.",
+        ),
+        spec(
+            "waitForClubData",
+            "/OpenConnect/WaitForClubData",
+            "Wait for Club Path",
+            Kind::Bool,
+            "connection",
+            None,
+            None,
+            false,
+            "Off: the shot goes to the simulator immediately; club path and attack angle are \
+             shown here only. On: the shot waits up to 3.5 s for them. Does nothing for a \
+             simulator that splits packets.",
+        ),
+        locked_spec(
+            "gsProExe",
+            "/OpenConnect/GsProExe",
+            "Simulator Program Path",
+            "connection",
+            "Set on the computer.",
+        ),
+        // ── Launch Monitor ──────────────────────────────────────────────
+        spec(
+            "activeMonitor",
+            "/Monitors/ActiveMonitor",
+            "Launch Monitor",
+            Kind::Choice(monitors),
+            "launch-monitor",
+            None,
+            None,
+            true,
+            "Switching shuts the current driver down and starts the new one.",
+        ),
+        spec(
+            "rapsodoModel",
+            "/Monitors/RapsodoModel",
+            "Model",
+            Kind::Choice(rapsodo),
+            "launch-monitor",
+            None,
+            None,
+            false,
+            "Auto finds the model by the name the unit advertises, and by the unit's \
+             own characteristics when the name tells nothing.",
+        ),
+        spec(
+            "autoStartLaunchMonitor",
+            "/LaunchMonitor/AutoStartLaunchMonitor",
+            "Auto-Connect Launch Monitor",
+            Kind::Bool,
+            "launch-monitor",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "reconnectWait",
+            "/LaunchMonitor/ReconnectInterval",
+            "Reconnect Wait Time:",
+            Kind::Number {
+                min: 1.0,
+                max: 3600.0,
+                unit: " s",
+            },
+            "launch-monitor",
+            None,
+            None,
+            false,
+            "",
+        ),
+        locked_spec(
+            "exportPath",
+            "/LaunchMonitor/CustomExportPath",
+            "Shot Export Folder",
+            "launch-monitor",
+            "Set on the computer.",
+        ),
+        // ── The active monitor's own rows ───────────────────────────────
+        spec(
+            "mlm2proConnectionMode",
+            "/Monitors/Mlm2Pro/ConnectionMode",
+            "Connection Mode:",
+            Kind::Choice(connection_mode),
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            true,
+            "Switching the mode disconnects the unit.",
+        ),
+        spec(
+            "mlm2proAutoWake",
+            "/Monitors/Mlm2Pro/AutoWake",
+            "Wake Launch Monitor Automatically",
+            Kind::Bool,
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2proBall",
+            "/Monitors/Mlm2Pro/BallType",
+            "Ball",
+            Kind::Choice(ball),
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2proTracking",
+            "/Monitors/Mlm2Pro/AlgoMode",
+            "Tracking Mode",
+            Kind::Choice(tracking),
+            "monitor",
+            Some(K::Mlm2Pro),
+            Some(native_wifi_or_usb),
+            false,
+            "From the next connection",
+        ),
+        spec(
+            "mlm2proBluetoothName",
+            "/Monitors/Mlm2Pro/BluetoothDeviceName",
+            "Device Name:",
+            Kind::Text { max: 64 },
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "The app stores the name of the device it last connected to.",
+        ),
+        secure_spec(
+            "mlm2proWifiMode",
+            "/Monitors/Mlm2Pro/WifiMode",
+            "Wi-Fi Mode:",
+            Kind::Choice(wifi_mode),
+            "monitor",
+            Some(K::Mlm2Pro),
+            Some(native_wifi),
+            true,
+            false,
+            "Switching rebuilds the session; the unit is disconnected for a moment.",
+        ),
+        secure_spec(
+            "mlm2proWifiSsid",
+            "/Monitors/Mlm2Pro/WifiSsid",
+            "Wi-Fi Name",
+            Kind::Text { max: 64 },
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            false,
+            "",
+        ),
+        secure_spec(
+            "mlm2proWifiPassword",
+            "/Monitors/Mlm2Pro/WifiPassword",
+            "Wi-Fi Password",
+            Kind::Text { max: 128 },
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            true,
+            "",
+        ),
+        secure_spec(
+            "mlm2proAutoProvision",
+            "/Monitors/Mlm2Pro/AutoProvisionWifi",
+            "Automatically Send Wi-Fi Settings on Connect",
+            Kind::Bool,
+            "monitor",
+            Some(K::Mlm2Pro),
+            Some(wifi_local_network),
+            false,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2proUsbBridge",
+            "/Monitors/Mlm2Pro/UsbBridge",
+            "USB Bridge",
+            Kind::Choice(usb_bridge),
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "Only used on a Mac with the USB cable; Linux and Windows need no bridge.",
+        ),
+        spec(
+            "mlm2xproConnectionMode",
+            "/Monitors/Mlm2xPro/ConnectionMode",
+            "Connection Mode:",
+            Kind::Choice(xpro_mode),
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            true,
+            "Wi-Fi and USB are experimental.",
+        ),
+        spec(
+            "mlm2xproDeviceNameFilter",
+            "/Monitors/Mlm2xPro/DeviceNameFilter",
+            "Device Name Filter",
+            Kind::Text { max: 64 },
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "Also connect to devices whose name contains this.",
+        ),
+        spec(
+            "mlm2xproBall",
+            "/Monitors/Mlm2xPro/BallType",
+            "Ball",
+            Kind::Choice(xpro_ball),
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2xproSendClub",
+            "/Monitors/Mlm2xPro/SendClubSelection",
+            "Send Selected Club to Launch Monitor",
+            Kind::Bool,
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2xproBarometer",
+            "/Monitors/Mlm2xPro/Barometer",
+            "Air Pressure",
+            Kind::Number {
+                min: 800.0,
+                max: 1200.0,
+                unit: " hPa",
+            },
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2xproTemperature",
+            "/Monitors/Mlm2xPro/Temperature",
+            "Temperature",
+            Kind::Number {
+                min: -30.0,
+                max: 60.0,
+                unit: " °C",
+            },
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2xproSleep",
+            "/Monitors/Mlm2xPro/SleepSeconds",
+            "Sleep After:",
+            Kind::Number {
+                min: 0.0,
+                max: 60000.0,
+                unit: " s",
+            },
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "Times are only sent when both are above zero.",
+        ),
+        spec(
+            "mlm2xproTurnOff",
+            "/Monitors/Mlm2xPro/TurnOffSeconds",
+            "Switch Off After:",
+            Kind::Number {
+                min: 0.0,
+                max: 60000.0,
+                unit: " s",
+            },
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "",
+        ),
+        secure_spec(
+            "mlm2xproWifiSsid",
+            "/Monitors/Mlm2xPro/WifiSsid",
+            "Wi-Fi Name",
+            Kind::Text { max: 64 },
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            false,
+            "",
+        ),
+        secure_spec(
+            "mlm2xproWifiPassword",
+            "/Monitors/Mlm2xPro/WifiPassword",
+            "Wi-Fi Password",
+            Kind::Text { max: 128 },
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            true,
+            "",
+        ),
+        spec(
+            "sgoModel",
+            "/Monitors/SquareGolf/Model",
+            "Model",
+            Kind::Choice(sgo_model),
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "A new model setting applies the next time you connect",
+        ),
+        spec(
+            "sgoSpin",
+            "/Monitors/SquareGolf/SpinSource",
+            "Spin",
+            Kind::Choice(sgo_spin),
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "sgoSendClub",
+            "/Monitors/SquareGolf/SendClubSelection",
+            "Send Selected Club to Launch Monitor",
+            Kind::Bool,
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "sgoDiscardWithoutSpin",
+            "/Monitors/SquareGolf/DiscardShotsWithoutSpin",
+            "Ignore Full Shots Without Spin",
+            Kind::Bool,
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "sgoShowBallPosition",
+            "/Monitors/SquareGolf/ShowBallPosition",
+            "Show Ball Position While Placing the Ball",
+            Kind::Bool,
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "Opens the window while the unit waits for the ball, and closes it once the \
+             ball is ready.",
+        ),
+        spec(
+            "sgoTargetAngle",
+            "/Monitors/SquareGolf/TargetAngle",
+            "Target Angle:",
+            Kind::Number {
+                min: -5.0,
+                max: 5.0,
+                unit: "°",
+            },
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "Where the target is, in degrees to the right of where the unit points; the \
+             Alignment window sets it too.",
+        ),
+        spec(
+            "sgoBallCorner",
+            "/Monitors/SquareGolf/BallWindow/Corner",
+            "Ball Position Window Corner",
+            Kind::Choice(corner.clone()),
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "sgoBallScale",
+            "/Monitors/SquareGolf/BallWindow/Scale",
+            "Ball Position Window Size",
+            Kind::Choice(window_scale.clone()),
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "Picking a size here undoes a resize of the window itself.",
+        ),
+        spec(
+            "sgoAlignCorner",
+            "/Monitors/SquareGolf/AlignmentWindow/Corner",
+            "Alignment Window Corner",
+            Kind::Choice(corner.clone()),
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "sgoAlignScale",
+            "/Monitors/SquareGolf/AlignmentWindow/Scale",
+            "Alignment Window Size",
+            Kind::Choice(window_scale.clone()),
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "Picking a size here undoes a resize of the window itself.",
+        ),
+        // ── Putting ─────────────────────────────────────────────────────
+        spec(
+            "puttingEnabled",
+            "/Putting/PuttingEnabled",
+            "Enable Putting",
+            Kind::Bool,
+            "putting",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "onlyLaunchWhenPutting",
+            "/Putting/OnlyLaunchWhenPutting",
+            "Open and Close Putting Window With the Putter",
+            Kind::Bool,
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "Opens the putting window and starts the camera when your simulator selects \
+             the putter, and closes it for every other club (Auto Close on the Home page).",
+        ),
+        spec(
+            "autoHidePutting",
+            "/Putting/AutoHidePuttingWhenAutoLaunchDisabled",
+            "Auto-Hide Camera Window",
+            Kind::Bool,
+            "putting",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "keepCamOnTop",
+            "/Putting/KeepPuttingCamOnTop",
+            "Keep Camera Window on Top",
+            Kind::Bool,
+            "putting",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "hideConsoleWindow",
+            "/Putting/HideConsoleWindow",
+            "Hide External App Console Window",
+            Kind::Bool,
+            "putting",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "hideExeLogs",
+            "/Putting/HideExeLogs",
+            "Hide External App Logs",
+            Kind::Bool,
+            "putting",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "camPreviewWidth",
+            "/Putting/CamPreviewWidth",
+            "Camera Preview Width:",
+            Kind::Number {
+                min: 64.0,
+                max: 3840.0,
+                unit: " px",
+            },
+            "putting",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "ballColor",
+            "/Putting/BallColor",
+            "Ball Color",
+            Kind::Text { max: 64 },
+            "putting",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "webcamIndex",
+            "/Putting/WebcamIndex",
+            "Camera Number:",
+            Kind::Number {
+                min: 0.0,
+                max: 64.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            None,
+            false,
+            "",
+        ),
+        // The built-in tracker's own options, as the putting side panel has
+        // them; they only do something while it is the tracker in use.
+        spec(
+            "nativeCameraIndex",
+            "/Putting/NativePutting/camera_index",
+            "Tracker Camera Number:",
+            Kind::Number {
+                min: 0.0,
+                max: 64.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeCameraWidth",
+            "/Putting/NativePutting/camera_width",
+            "Tracker Camera Width:",
+            Kind::Number {
+                min: 0.0,
+                max: 8192.0,
+                unit: " px",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "0 is automatic.",
+        ),
+        spec(
+            "nativeCameraHeight",
+            "/Putting/NativePutting/camera_height",
+            "Tracker Camera Height:",
+            Kind::Number {
+                min: 0.0,
+                max: 8192.0,
+                unit: " px",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "0 is automatic.",
+        ),
+        spec(
+            "nativeCameraFps",
+            "/Putting/NativePutting/camera_fps",
+            "Tracker Camera Frame Rate:",
+            Kind::Number {
+                min: 0.0,
+                max: 240.0,
+                unit: " fps",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "0 is automatic.",
+        ),
+        spec(
+            "nativeKeepFrameRate",
+            "/Putting/NativePutting/keep_frame_rate",
+            "Keep Frame Rate in Low Light",
+            Kind::Bool,
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "Keeps the camera from slowing down in low light.",
+        ),
+        spec(
+            "nativeColorPreset",
+            "/Putting/NativePutting/color_preset",
+            "Ball Color (Built-in Tracker)",
+            Kind::Choice(ball_presets),
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "Sets the detection color below too, as the picker on the computer does.",
+        ),
+        spec(
+            "nativeDirection",
+            "/Putting/NativePutting/direction_right_to_left",
+            "Putt Direction",
+            Kind::Choice(putt_direction),
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeFlipHla",
+            "/Putting/NativePutting/flip_hla",
+            "Invert Push / Pull (Flip HLA)",
+            Kind::Bool,
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "Only if pushes show up as pulls in the simulator, for example with a mirrored \
+             or upside-down camera.",
+        ),
+        spec(
+            "nativeHsvMinHue",
+            "/Putting/NativePutting/hsv_min/0",
+            "Ball Color Min Hue",
+            Kind::Number {
+                min: 0.0,
+                max: 255.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeHsvMinSaturation",
+            "/Putting/NativePutting/hsv_min/1",
+            "Ball Color Min Saturation",
+            Kind::Number {
+                min: 0.0,
+                max: 255.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeHsvMinValue",
+            "/Putting/NativePutting/hsv_min/2",
+            "Ball Color Min Value",
+            Kind::Number {
+                min: 0.0,
+                max: 255.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeHsvMaxHue",
+            "/Putting/NativePutting/hsv_max/0",
+            "Ball Color Max Hue",
+            Kind::Number {
+                min: 0.0,
+                max: 255.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeHsvMaxSaturation",
+            "/Putting/NativePutting/hsv_max/1",
+            "Ball Color Max Saturation",
+            Kind::Number {
+                min: 0.0,
+                max: 255.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeHsvMaxValue",
+            "/Putting/NativePutting/hsv_max/2",
+            "Ball Color Max Value",
+            Kind::Number {
+                min: 0.0,
+                max: 255.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeMinRadius",
+            "/Putting/NativePutting/min_radius_px",
+            "Ball Radius Smallest",
+            Kind::Number {
+                min: 1.0,
+                max: 400.0,
+                unit: " px",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeMaxRadius",
+            "/Putting/NativePutting/max_radius_px",
+            "Ball Radius Largest",
+            Kind::Number {
+                min: 1.0,
+                max: 400.0,
+                unit: " px",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativePixelsPerMeter",
+            "/Putting/NativePutting/pixels_per_meter",
+            "Calibration (pixels per meter)",
+            Kind::Number {
+                min: 0.0,
+                max: 20000.0,
+                unit: " px/m",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "0 is automatic calibration from the ball's size.",
+        ),
+        spec(
+            "nativeStartZoneMin",
+            "/Putting/NativePutting/start_zone_x_min",
+            "Starting Zone Left Edge",
+            Kind::Number {
+                min: 0.0,
+                max: 1.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "A fraction of the frame width, as the panel shows it.",
+        ),
+        spec(
+            "nativeStartZoneMax",
+            "/Putting/NativePutting/start_zone_x_max",
+            "Starting Zone Right Edge",
+            Kind::Number {
+                min: 0.0,
+                max: 1.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeTrackZoneMin",
+            "/Putting/NativePutting/track_zone_x_min",
+            "Tracking Zone Left Edge",
+            Kind::Number {
+                min: 0.0,
+                max: 1.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeTrackZoneMax",
+            "/Putting/NativePutting/track_zone_x_max",
+            "Tracking Zone Right Edge",
+            Kind::Number {
+                min: 0.0,
+                max: 1.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeRoiMin",
+            "/Putting/NativePutting/roi_y_min",
+            "Height Band Top Edge",
+            Kind::Number {
+                min: 0.0,
+                max: 1.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "A fraction of the frame height.",
+        ),
+        spec(
+            "nativeRoiMax",
+            "/Putting/NativePutting/roi_y_max",
+            "Height Band Bottom Edge",
+            Kind::Number {
+                min: 0.0,
+                max: 1.0,
+                unit: "",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        // Locked while a Pureplay simulator is active: the tracker uses an
+        // effective 1.0 then (the speed counts as measured), the saved value
+        // comes back for every other simulator, and neither the page nor the
+        // write path may move it in the meantime.
+        Spec {
+            pureplay_lock: true,
+            ..spec(
+                "nativeSpeedMultiplier",
+                "/Putting/NativePutting/speed_multiplier",
+                "Speed Multiplier",
+                Kind::Number {
+                    min: 0.5,
+                    max: 2.0,
+                    unit: " x",
+                },
+                "putting",
+                None,
+                Some(use_native_putting),
+                false,
+                "Raise it if putts come up short in the simulator, lower it if they run long. \
+                 Pureplay (OpenConnect) and recorded Pureplay rounds only take putts at 1.0.",
+            )
+        },
+        spec(
+            "nativeSendWithoutPtClub",
+            "/Putting/NativePutting/send_without_pt_club",
+            "Allow Test Putts Without Putter",
+            Kind::Bool,
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "Sends putts to the simulator whatever club is selected.",
+        ),
+        spec(
+            "nativeSaveReplays",
+            "/Putting/NativePutting/save_replays",
+            "Save Putt Replays",
+            Kind::Bool,
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "Save a video clip of every putt with the shot.",
+        ),
+        spec(
+            "nativeReplayQuality",
+            "/Putting/NativePutting/replay_quality",
+            "Video Quality",
+            Kind::Choice(putting_quality),
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "",
+        ),
+        spec(
+            "nativeShowMask",
+            "/Putting/NativePutting/show_mask",
+            "Show Detection View",
+            Kind::Bool,
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "Shows what counts as ball in white, to fine-tune the color.",
+        ),
+        locked_spec(
+            "puttingExePath",
+            "/Putting/ExePath",
+            "External Putting App Path",
+            "putting",
+            "Set on the computer.",
+        ),
+        locked_spec(
+            "puttingExeArgs",
+            "/Putting/AdditionalExeArgs",
+            "Extra Startup Options (External App)",
+            "putting",
+            "Set on the computer.",
+        ),
+        locked_spec(
+            "useNativePutting",
+            "/Putting/UseNativePutting",
+            "Use Built-in Putting",
+            "putting",
+            "Set on the computer.",
+        ),
+        // ── Video ───────────────────────────────────────────────────────
+        spec(
+            "groupShotsBySession",
+            "/Video/GroupShotsBySession",
+            "Save Each Session in Its Own Folder",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "One folder per session with all its shots, videos and a CSV file. Uncheck to \
+             save every shot in a folder of its own. Shots saved so far stay where they are.",
+        ),
+        spec(
+            "autoLoadShotHistory",
+            "/Video/AutoLoadShotHistory",
+            "Load Previous Shots on Startup",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "List the shots of earlier sessions when the app starts. Applies when the app \
+             starts.",
+        ),
+        spec(
+            "decodeHardware",
+            "/Video/DecodeHardware",
+            "Video Decode Hardware",
+            Kind::Choice(vec![
+                Choice {
+                    id: "Auto",
+                    label: "Auto",
+                    label_path: None,
+                    stored: Stored::Text("Auto"),
+                },
+                Choice {
+                    id: "Software",
+                    label: "Software",
+                    label_path: None,
+                    stored: Stored::Text("Software"),
+                },
+            ]),
+            "video",
+            None,
+            None,
+            false,
+            "What video decoding uses: Auto uses the decode hardware the \
+             computer measured fastest; Software never uses hardware \
+             acceleration.",
+        ),
+        spec(
+            "encodeHardware",
+            "/Video/EncodeHardware",
+            "Video Encode Hardware",
+            Kind::Choice(vec![
+                Choice {
+                    id: "Auto",
+                    label: "Auto",
+                    label_path: None,
+                    stored: Stored::Text("Auto"),
+                },
+                Choice {
+                    id: "Software",
+                    label: "Software",
+                    label_path: None,
+                    stored: Stored::Text("Software"),
+                },
+            ]),
+            "video",
+            None,
+            None,
+            false,
+            "What video encoding uses — the Impact Vision clip and the \
+             phone's re-encode: Auto uses the hardware the computer measured \
+             fastest; Software never does.",
+        ),
+        spec(
+            "replayShowIn",
+            "/Video/ReplayAsPopup",
+            "Show in:",
+            Kind::Choice(vec![
+                Choice {
+                    id: "Window",
+                    label: "Shot Replay Window",
+                    label_path: None,
+                    stored: Stored::Bool(false),
+                },
+                Choice {
+                    id: "Popup",
+                    label: "Video Popup",
+                    label_path: None,
+                    stored: Stored::Bool(true),
+                },
+            ]),
+            "video",
+            None,
+            Some(|s: &crate::settings::AppSettings| s.video.auto_open_shot_replay),
+            false,
+            "Where a new shot's video opens when \"After Each Shot\" is on.",
+        ),
+        spec(
+            "replayView",
+            "/Video/ReplayView",
+            "Videos:",
+            Kind::Choice(replay_angle.clone()),
+            "video",
+            None,
+            None,
+            false,
+            "Also remembers what you choose in the window, and where you put it.",
+        ),
+        spec(
+            "replayWaitForBoth",
+            "/Video/ReplayWaitForBoth",
+            "Wait for Both Videos",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "The second video arrives a few seconds after the first. With Both \
+             Videos chosen: on, both start together once they are there; off, the \
+             first one plays right away, then both. A single video choice plays \
+             that video and waits for it to arrive.",
+        ),
+        spec(
+            "popupView",
+            "/Video/PopupView",
+            "Videos:",
+            Kind::Choice(replay_angle.clone()),
+            "video",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "popupLayout",
+            "/Video/PopupLayout",
+            "Arrangement:",
+            Kind::Choice(replay_layout),
+            "video",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "popupLinger",
+            "/Video/PopupLingerSecs",
+            "Closes After:",
+            Kind::Number {
+                min: 0.0,
+                max: 60.0,
+                unit: " s",
+            },
+            "video",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "lastShotOpenAtStart",
+            "/Video/LastShotOpenAtStart",
+            "Open at Start",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "Open the Last Shot window when the app starts. Applies when the app starts.",
+        ),
+        spec(
+            "lastShotShowVideos",
+            "/Video/LastShotShowVideos",
+            "Show Videos in Last Shot Window",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "Play the shot's videos in the Last Shot window. A shot without them shows its \
+             numbers only, and no empty video area.",
+        ),
+        spec(
+            "lastShotOptimizer",
+            "/Video/OptimizerEnabled",
+            "Shot Optimizer",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "The Shot Optimizer's rows in the Last Shot window: where each number sits \
+             against the references. Pick the area in the window's Customize; the places \
+             below decide which area shows it.",
+        ),
+        spec(
+            "lastShotVideo",
+            "/Video/LastShotVideo",
+            "Video:",
+            Kind::Choice(replay_angle),
+            "video",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "lastShotLoops",
+            "/Video/LastShotLoops",
+            "Play video:",
+            Kind::Choice(loops),
+            "video",
+            None,
+            None,
+            false,
+            "How many times the Last Shot window plays the shot's videos; the first play \
+             counts as one. A new shot starts its plays over.",
+        ),
+        spec(
+            "lastShotArrangement",
+            "/Video/LastShotLayout/Arrangement",
+            "Arrangement:",
+            Kind::Choice(arrangement),
+            "video",
+            None,
+            None,
+            false,
+            "How the Last Shot window's areas sit; the areas below say which one goes where.",
+        ),
+        spec(
+            "lastShotValues",
+            "/Video/LastShotLayout/Values",
+            "Values",
+            Kind::ValueList {
+                options: metrics.clone(),
+                big: true,
+            },
+            "video",
+            None,
+            None,
+            false,
+            "The values the Last Shot window shows, in order; Big makes them large. On the computer.",
+        ),
+        spec(
+            "lastShotPlace0",
+            "/Video/LastShotLayout/Places/0",
+            "Area 1",
+            Kind::Choice(places.clone()),
+            "video",
+            None,
+            None,
+            false,
+            "Each area takes one slot, and no area twice.",
+        ),
+        spec(
+            "lastShotPlace1",
+            "/Video/LastShotLayout/Places/1",
+            "Area 2",
+            Kind::Choice(places.clone()),
+            "video",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "lastShotPlace2",
+            "/Video/LastShotLayout/Places/2",
+            "Area 3",
+            Kind::Choice(places.clone()),
+            "video",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "lastShotPlace3",
+            "/Video/LastShotLayout/Places/3",
+            "Area 4",
+            Kind::Choice(places),
+            "video",
+            None,
+            None,
+            false,
+            "The fourth area is the 2 by 2 grid's; the Shot Optimizer can take a slot.",
+        ),
+        spec(
+            "popupCorner",
+            "/Video/PopupWindow/Corner",
+            "Popup Window Corner",
+            Kind::Choice(corner.clone()),
+            "video",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "popupScale",
+            "/Video/PopupWindow/Scale",
+            "Popup Window Size",
+            Kind::Choice(window_scale.clone()),
+            "video",
+            None,
+            None,
+            false,
+            "Picking a size here undoes a resize of the window itself.",
+        ),
+        spec(
+            "lastShotKeepMissing",
+            "/Video/LastShotLayout/KeepMissing",
+            "Keep a place for missing values",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "alignmentGate",
+            "/Video/AlignmentGateEnabled",
+            "Require Alignment Before Session",
+            Kind::Bool,
+            "video",
+            Some(K::Mlm2Pro),
+            Some(native_wifi_or_usb),
+            false,
+            "Same setting as the Alignment window's own switch; it can release a session \
+             that waits for alignment.",
+        ),
+        spec(
+            "alignmentOverlay",
+            "/Video/AlignmentOverlayEnabled",
+            "Alignment Overlay",
+            Kind::Bool,
+            "video",
+            Some(K::Mlm2Pro),
+            Some(native_wifi_or_usb),
+            false,
+            "Draws the hitting-zone box, ball-placement box and centre line over the video \
+             tiles.",
+        ),
+        spec(
+            "autoResumeTilt",
+            "/Video/AutoResumeTiltStream",
+            "Keep Alignment Level Sensor Active",
+            Kind::Bool,
+            "video",
+            Some(K::Mlm2Pro),
+            Some(native_wifi_or_usb),
+            false,
+            "",
+        ),
+        spec(
+            "autoDownloadVideos",
+            "/Video/AutoDownloadShotVideos",
+            "Automatically Download Shot Videos",
+            Kind::Bool,
+            "video",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "Automatically save each shot's video clip from the launch monitor so the Shot \
+             Vision and Impact Vision clips follow this setting.",
+        ),
+        spec(
+            "autoOpenReplay",
+            "/Video/AutoOpenShotReplay",
+            "After Each Shot",
+            Kind::Bool,
+            "video",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "On: a new shot's video opens where \"Show in:\" picks — the Shot Replay Window \
+             or the Video Popup. Off: Don't Show — nothing opens after any shot. The \
+             computer's one \"After Each Shot\" choice is these two keys.",
+        ),
+        spec(
+            "reduceLiveVideo",
+            "/Video/ReduceLiveVideo",
+            "Reduce Live Video Quality (Slow Computers)",
+            Kind::Bool,
+            "video",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "Shows the alignment cameras smaller and with fewer pictures per second. Shot \
+             replays are not affected.",
+        ),
+        // ── Home ────────────────────────────────────────────────────────
+        spec(
+            "homePanelValues",
+            "/HomePanels/LastShotPanel/Values",
+            "Last Shot Panel Values",
+            Kind::ValueList {
+                options: metrics.clone(),
+                big: false,
+            },
+            "home",
+            None,
+            None,
+            false,
+            "The values the Home card shows, in order. On the computer.",
+        ),
+        spec(
+            "homePanelDensity",
+            "/HomePanels/LastShotPanel/Density",
+            "Last Shot size:",
+            Kind::Choice(home_density.clone()),
+            "home",
+            None,
+            None,
+            false,
+            "On the computer.",
+        ),
+        spec(
+            "homeTableValues",
+            "/HomePanels/ShotsTable/Values",
+            "Shot Data Table Values",
+            Kind::ValueList {
+                options: metrics,
+                big: false,
+            },
+            "home",
+            None,
+            None,
+            false,
+            "The columns the Shot Data table shows, in order. On the computer.",
+        ),
+        spec(
+            "homeTableDensity",
+            "/HomePanels/ShotsTable/Density",
+            "Shot Data size:",
+            Kind::Choice(home_density),
+            "home",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "cardsState",
+            "/HomePanels/CardsState",
+            "Status cards:",
+            Kind::Choice(cards_state),
+            "home",
+            None,
+            None,
+            false,
+            "",
+        ),
+        // ── Debug, last and collapsed like the rest ─────────────────────
+        spec(
+            "debugConsole",
+            "/ApplicationSettings/DebugConsole",
+            "Debug Console",
+            Kind::Bool,
+            "debug",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "logLevel",
+            "/ApplicationSettings/LogLevel",
+            "Log Level:",
+            Kind::Choice(log_level),
+            "debug",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "rotateLog",
+            "/ApplicationSettings/RotateLogOnStartup",
+            "Rotate Log on Startup",
+            Kind::Bool,
+            "debug",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "backupLog",
+            "/ApplicationSettings/BackupLogOnRotate",
+            "Backup Log on Rotate",
+            Kind::Bool,
+            "debug",
+            None,
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "pretendSquareGolf",
+            "/OpenConnect/PretendSquareGolf",
+            "Pretend Square Golf",
+            Kind::Bool,
+            "debug",
+            None,
+            None,
+            false,
+            "A debug switch: the app talks as if Square Golf were connected.",
+        ),
+    ]
+}
+
+/// The table, built once.
+pub fn specs() -> &'static [Spec] {
+    static SPECS: OnceLock<Vec<Spec>> = OnceLock::new();
+    SPECS.get_or_init(build)
+}
+
+/// The default document, for the restore buttons' defaults.
+fn default_document() -> &'static Value {
+    static DEFAULT: OnceLock<Value> = OnceLock::new();
+    DEFAULT.get_or_init(|| serde_json::to_value(AppSettings::default()).unwrap_or_default())
+}
+
+/// Leaves of the settings document that the page deliberately does not
+/// carry, with the reason. The walk test below makes this list honest: every
+/// leaf must be a row above or an entry here, the reason must be one of the
+/// five, and a prefix may cover several leaves only when they are all window
+/// places (reason 3's dragged positions are the exception the test allows).
+#[cfg(test)]
+const R_PATH: &str = "file or program path, or decides which program runs";
+#[cfg(test)]
+const R_WEB: &str = "would cut the phone off or weaken its own access";
+#[cfg(test)]
+const R_DRIVER: &str = "data the app or driver writes itself";
+#[cfg(test)]
+const R_SECRET: &str = "secret read side";
+#[cfg(test)]
+const R_PC: &str = "picking needs the PC itself";
+
+#[cfg(test)]
+pub const EXCLUDED: &[(&str, &str)] = &[
+    // Reason 2: the page's own settings — offering them would let a phone
+    // cut off the very access it is on.
+    ("/Web/Enabled", R_WEB),
+    ("/Web/Port", R_WEB),
+    ("/Web/Tls", R_WEB),
+    // Reason 3: data the app or the driver writes itself.
+    ("/Monitors/RapsodoDetected", R_DRIVER),
+    ("/Monitors/Mlm2Pro/KnownBluetoothIDs", R_DRIVER),
+    ("/Monitors/Mlm2Pro/KmsCache", R_DRIVER),
+    ("/Monitors/Mlm2xPro/KmsCache", R_DRIVER),
+    ("/Monitors/Mlm2Pro/WebApiUrl", R_DRIVER),
+    ("/Monitors/Mlm2Pro/WebApiToken", R_DRIVER),
+    ("/Monitors/Mlm2Pro/WebApiUserId", R_DRIVER),
+    ("/Monitors/Mlm2Pro/WebApiExpireDate", R_DRIVER),
+    ("/Monitors/Mlm2Pro/WebApiDeviceId", R_DRIVER),
+    // Read-only on the desktop (a disabled box); the app manages it.
+    ("/Putting/PuttingPort", R_DRIVER),
+    // No editor anywhere; the backend manages both.
+    ("/Putting/AutoStartPutting", R_DRIVER),
+    ("/Putting/LaunchBallTracker", R_DRIVER),
+    // Positions stored from dragging the windows themselves.
+    ("/ApplicationSettings/MainWindow", R_DRIVER),
+    ("/OpenConnect/SimulatorWindow", R_DRIVER),
+    // The path and port each simulator choice remembers: written by the app
+    // when the choice changes (on the desktop or from the phone's own
+    // simulator row), and the page never shows a program path — not the one
+    // in force and not a remembered one.
+    ("/OpenConnect/SimulatorSlots", R_DRIVER),
+    ("/Video/ReplayWindow", R_DRIVER),
+    ("/Video/LastShotWindow", R_DRIVER),
+    // The custom theme slots: written by the app from the PC's editor (a
+    // colour picker the page has no widget for), so the app manages this
+    // data; the page only picks a finished slot by name, through the Theme
+    // row above. One prefix covers the three slots' names, copy sources and
+    // colours — every leaf the app writes for them.
+    ("/ApplicationSettings/CustomThemes", R_DRIVER),
+    // The popup's corner and size are rows above (the desktop's place
+    // controls offer them); these three are what dragging leaves behind.
+    ("/Video/PopupWindow/Position", R_DRIVER),
+    ("/Video/PopupWindow/Size", R_DRIVER),
+    ("/Video/PopupWindow/Screen", R_PC),
+    // The Last Shot window's divider ratios: stored from dragging them.
+    ("/Video/LastShotLayout/Splits/0", R_DRIVER),
+    ("/Video/LastShotLayout/Splits/1", R_DRIVER),
+    // Hidden with the estimated flight line feature (preview 9): the one
+    // compile-time switch is off, nothing draws or edits the line, and the
+    // key stays (default off) until the feature returns in preview 11 — no
+    // editor anywhere in the meantime, the app only carries it.
+    ("/Video/LastShotFlightLine", R_DRIVER),
+    // The hardware detection's stored result: written by the app itself,
+    // with the context it was measured in; the two rows above are the
+    // Auto/Software choices the page does offer.
+    ("/Video/HwDetection", R_DRIVER),
+    ("/Monitors/SquareGolf/BallWindow/Position", R_DRIVER),
+    ("/Monitors/SquareGolf/BallWindow/Size", R_DRIVER),
+    ("/Monitors/SquareGolf/AlignmentWindow/Position", R_DRIVER),
+    ("/Monitors/SquareGolf/AlignmentWindow/Size", R_DRIVER),
+    // Reason 5: picking needs the PC itself.
+    ("/Putting/NativePutting/my_balls", R_PC),
+    ("/Putting/NativePutting/camera_profiles", R_PC),
+    ("/Monitors/SquareGolf/BallWindow/Screen", R_PC),
+    ("/Monitors/SquareGolf/AlignmentWindow/Screen", R_PC),
+    // Reason 4 has no exclusion entries: the secret rows are the write-only
+    // HTTPS rows of the table (the two Wi-Fi passwords), and the read side
+    // never goes out. R_SECRET stays defined because the walk test allows it.
+];
+
+/// Does `leaf` fall under `prefix`? Exact, or the prefix of a longer path
+/// whose next character is a `/` (a child) or a `[` (an array item): the
+/// plain `starts_with` this replaces once made `/Wifi` swallow `/WifiMode`
+/// and `/Values[1]` swallow `/Values[10]`.
+#[cfg(test)]
+fn under(leaf: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    leaf == prefix
+        || (leaf.starts_with(prefix)
+            && matches!(
+                leaf.as_bytes().get(prefix.len()),
+                Some(b'/') | Some(b'[')
+            ))
+}
+
+/// The read model: the sections with their rows, generated from the table.
+/// `monitor_title` heads the monitor section.
+pub fn read_rows(
+    settings: &AppSettings,
+    active: LaunchMonitorKind,
+    monitor_title: &str,
+    secure: bool,
+    pureplay_active: bool,
+) -> Vec<dto::SectionDto> {
+    let mut document = serde_json::to_value(settings).unwrap_or_default();
+    // The channel the user never picked shows the one in force: the build's
+    // own. The document here is the read model's, not the file's — the file
+    // itself stays without the key until a pick is made.
+    if document
+        .pointer("/ApplicationSettings/UpdateChannel")
+        .is_none()
+    {
+        if let Some(section) = document
+            .pointer_mut("/ApplicationSettings")
+            .and_then(Value::as_object_mut)
+        {
+            let channel = settings.application_settings.effective_update_channel().name();
+            section.insert("UpdateChannel".to_string(), json!(channel));
+        }
+    }
+    let mut out: Vec<dto::SectionDto> = Vec::new();
+    for (id, title) in SECTIONS {
+        let title = if id == "monitor" { monitor_title.to_string() } else { title.to_string() };
+        let mut fields = Vec::new();
+        for spec in specs() {
+            if spec.section != id {
+                continue;
+            }
+            if spec.monitor.is_some_and(|kind| kind != active) {
+                continue;
+            }
+            if spec.when.is_some_and(|when| !when(settings)) {
+                continue;
+            }
+            fields.push(row(spec, &document, secure, pureplay_active));
+        }
+        if !fields.is_empty() {
+            out.push(dto::SectionDto {
+                id,
+                title,
+                fields,
+            });
+        }
+    }
+    out
+}
+
+/// One row of the read model. Over plain HTTP an HTTPS-only row shows
+/// without its value and with the reason on its note; a locked row never
+/// shows its value at all; a Pureplay-locked row shows the lock's reason
+/// while a Pureplay simulator is active.
+fn row(spec: &Spec, document: &Value, secure: bool, pureplay_active: bool) -> FieldDto {
+    let leaf = read_path(document, spec.path).cloned().unwrap_or(Value::Null);
+    let (kind, value) = match &spec.kind {
+        Kind::Bool => (
+            FieldKind::Bool,
+            FieldValue::Bool(leaf.as_bool().unwrap_or(false)),
+        ),
+        Kind::Choice(allowed) => {
+            let matched = choice_view(allowed, &leaf);
+            // A stored value the page does not offer (a window scale that is
+            // not a preset, say) still shows as its current value.
+            let value = match matched {
+                Some(id) => FieldValue::Text(id),
+                None => match &leaf {
+                    Value::String(text) => FieldValue::Text(text.clone()),
+                    Value::Number(number) => {
+                        FieldValue::Number(round_value(number.as_f64().unwrap_or(0.0)))
+                    }
+                    other => FieldValue::Text(other.to_string()),
+                },
+            };
+            (FieldKind::Choice, value)
+        }
+        Kind::Number { .. } => (
+            FieldKind::Number,
+            FieldValue::Number(round_value(leaf.as_f64().unwrap_or_default())),
+        ),
+        Kind::Text { .. } => (
+            FieldKind::Text,
+            FieldValue::Text(leaf.as_str().unwrap_or("").to_string()),
+        ),
+        Kind::ValueList { options, big } => (
+            FieldKind::ValueList,
+            FieldValue::List(list_view(&leaf, *big, options)),
+        ),
+    };
+    let (options, unit) = match &spec.kind {
+        Kind::Choice(allowed) | Kind::ValueList { options: allowed, .. } => (
+            allowed
+                .iter()
+                .map(|choice| option_dto(choice, document))
+                .collect(),
+            "",
+        ),
+        Kind::Number { unit, .. } => (Vec::new(), *unit),
+        Kind::Text { .. } => (Vec::new(), ""),
+        Kind::Bool => (Vec::new(), ""),
+    };
+    let pureplay_locked = spec.pureplay_lock && pureplay_active;
+    let hidden = spec.locked || (spec.secure && !secure) || pureplay_locked;
+    let note = if pureplay_locked {
+        PUREPLAY_LOCK_NOTE
+    } else if spec.locked {
+        spec.note
+    } else if hidden {
+        "Open this page over HTTPS to change this"
+    } else if spec.write_only {
+        "Never sent back; type the new one and save"
+    } else {
+        spec.note
+    };
+    let value = if hidden {
+        None
+    } else if spec.write_only {
+        let set = match &leaf {
+            Value::String(text) => !text.is_empty(),
+            other => !other.is_null(),
+        };
+        Some(FieldValue::Text(
+            if set { "Set" } else { "Not set" }.to_string(),
+        ))
+    } else {
+        Some(value)
+    };
+    let default = if spec.write_only
+        || spec.locked
+        || spec.unset_ok
+        || (spec.secure && !secure)
+        || pureplay_locked
+    {
+        None
+    } else {
+        default_row(spec)
+    };
+    FieldDto {
+        id: spec.id.to_string(),
+        label: spec.label,
+        kind,
+        value,
+        default,
+        options,
+        unit,
+        note,
+        confirm: spec.confirm,
+        secure: spec.secure,
+        write_only: spec.write_only,
+        big: matches!(&spec.kind, Kind::ValueList { big: true, .. }),
+    }
+}
+
+/// One allowed value as the read model carries it. A choice with a
+/// `label_path` shows the document's current string there — the custom theme
+/// slots, named by the user — falling back to the row's own label.
+fn option_dto(choice: &Choice, document: &Value) -> OptionDto {
+    let label = match choice.label_path.and_then(|path| document.pointer(path)) {
+        Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+        _ => choice.label.to_string(),
+    };
+    OptionDto {
+        value: choice.id.to_string(),
+        label,
+    }
+}
+
+/// The choice id that matches the stored leaf, if any.
+fn choice_view(allowed: &[Choice], leaf: &Value) -> Option<String> {
+    let id = match leaf {
+        Value::String(text) => allowed
+            .iter()
+            .find(|choice| matches!(&choice.stored, Stored::Text(stored) if *stored == text))
+            .map(|choice| choice.id),
+        Value::Number(number) => allowed
+            .iter()
+            .find(|choice| {
+                matches!(&choice.stored, Stored::Num(stored) if stored == &number.as_f64().unwrap_or(f64::NAN))
+            })
+            .map(|choice| choice.id),
+        Value::Bool(flag) => allowed
+            .iter()
+            .find(|choice| matches!(&choice.stored, Stored::Bool(stored) if stored == flag))
+            .map(|choice| choice.id),
+        _ => None,
+    };
+    id.map(|id| id.to_string())
+}
+
+/// One entry of a value list, as the read model carries it.
+fn list_view(leaf: &Value, big: bool, options: &[Choice]) -> Vec<ListEntryDto> {
+    let Some(items) = leaf.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<ListEntryDto> = Vec::new();
+    for item in items {
+        let (id, entry_big) = match item {
+            Value::Object(map) => {
+                let id = map.get("Id").and_then(Value::as_str).unwrap_or("");
+                let big = map.get("Big").and_then(Value::as_bool).unwrap_or(false);
+                (id, big)
+            }
+            other => (other.as_str().unwrap_or(""), false),
+        };
+        // An unknown name in a damaged file drops out of the list, as the
+        // desktop's tolerant read does; the page offers only known ones.
+        if id.is_empty() || !options.iter().any(|choice| choice.id == id) {
+            continue;
+        }
+        if out.iter().any(|seen: &ListEntryDto| seen.id == id) {
+            continue;
+        }
+        out.push(ListEntryDto {
+            id: id.to_string(),
+            big: big && entry_big,
+        });
+    }
+    out
+}
+
+/// The restore default of one row: its value in the default document.
+fn default_row(spec: &Spec) -> Option<FieldValue> {
+    let leaf = read_path(default_document(), spec.path).cloned().unwrap_or(Value::Null);
+    match &spec.kind {
+        Kind::Bool => Some(FieldValue::Bool(leaf.as_bool().unwrap_or(false))),
+        Kind::Choice(allowed) => {
+            let id = choice_view(allowed, &leaf);
+            Some(FieldValue::Text(id.unwrap_or_default()))
+        }
+        Kind::Number { .. } => Some(FieldValue::Number(round_value(leaf.as_f64().unwrap_or_default()))),
+        Kind::Text { .. } => Some(FieldValue::Text(leaf.as_str().unwrap_or("").to_string())),
+        Kind::ValueList { options, big } => {
+            Some(FieldValue::List(list_view(&leaf, *big, options)))
+        }
+    }
+}
+
+/// The checks every write goes through before the table's row is written.
+pub fn check(
+    spec: &Spec,
+    settings: &AppSettings,
+    active: LaunchMonitorKind,
+    pureplay_active: bool,
+) -> Result<(), Refusal> {
+    if spec.locked {
+        return Err(Refusal::conflict("This is set on the computer."));
+    }
+    if spec.pureplay_lock && pureplay_active {
+        // The same lock the desktop field carries, with the same words.
+        return Err(Refusal::conflict(PUREPLAY_LOCK_NOTE));
+    }
+    if spec.monitor.is_some_and(|kind| kind != active) {
+        return Err(Refusal {
+            status: 409,
+            message: "That setting belongs to another launch monitor.",
+        });
+    }
+    if spec.when.is_some_and(|when| !when(settings)) {
+        return Err(Refusal {
+            status: 409,
+            message: "That setting is not offered right now.",
+        });
+    }
+    Ok(())
+}
+
+/// The validated write: the value the phone sent, coerced to what the
+/// settings document stores, or a refusal saying why not.
+pub fn validate(spec: &Spec, value: &ActionValue) -> Result<Value, Refusal> {
+    if spec.locked {
+        return Err(Refusal::conflict("This is set on the computer."));
+    }
+    match &spec.kind {
+        Kind::Bool => value
+            .bool
+            .map(Value::Bool)
+            .ok_or(Refusal::bad("That switch is not a yes or no.")),
+        Kind::Choice(allowed) => {
+            let text = value
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or(Refusal::bad("That setting needs a choice from the list."))?;
+            let choice = allowed
+                .iter()
+                .find(|choice| choice.id.eq_ignore_ascii_case(text))
+                .ok_or(Refusal::bad("That value is not on the list."))?;
+            Ok(match &choice.stored {
+                // Whole numbers go as integers: the document stores some of
+                // them as i32 and `1.0` would not deserialize into those.
+                Stored::Num(n) if n.fract() == 0.0 => json!(*n as i64),
+                Stored::Num(n) => json!(n),
+                Stored::Text(t) => json!(t),
+                Stored::Bool(b) => json!(b),
+            })
+        }
+        Kind::Text { max } => {
+            let text = value
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && text.len() <= *max)
+                .ok_or(Refusal::bad("That text is not accepted here."))?;
+            Ok(json!(text))
+        }
+        Kind::Number { min, max, .. } => {
+            let (min, max) = (*min, *max);
+            let number = value
+                .number
+                .map(round_value)
+                .filter(|number| number.is_finite() && (min..=max).contains(number))
+                .ok_or(Refusal::bad("That number is outside the range."))?;
+            // Whole numbers go as integers: the document stores many of them
+            // as u32/i32 and `10.0` would not deserialize into those.
+            if number.fract() == 0.0 {
+                Ok(json!(number as i64))
+            } else {
+                Ok(json!(number))
+            }
+        }
+        Kind::ValueList { options, big } => {
+            let entries = value
+                .list
+                .as_ref()
+                .ok_or(Refusal::bad("That list is not a list."))?;
+            if entries.len() > options.len() {
+                return Err(Refusal::bad("That list has more values than there are."));
+            }
+            let mut seen: Vec<&str> = Vec::new();
+            let mut stored = Vec::new();
+            for entry in entries {
+                let choice = options
+                    .iter()
+                    .find(|choice| choice.id == entry.id)
+                    .ok_or(Refusal::bad("That value is not on the list."))?;
+                if seen.contains(&choice.id) {
+                    return Err(Refusal::bad("That value is in the list twice."));
+                }
+                seen.push(choice.id);
+                if *big {
+                    stored.push(json!({
+                        "Id": choice.id,
+                        "Big": entry.big.unwrap_or(false),
+                    }));
+                } else {
+                    stored.push(json!(choice.id));
+                }
+            }
+            Ok(Value::Array(stored))
+        }
+    }
+}
+
+use crate::web::actions::Refusal;
+use crate::web::dto;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every leaf of the settings document is a row of the table or an
+    /// exclusion with one of the five reasons, and every row's pointer
+    /// really exists. Leaves now include the empty arrays, objects and nulls
+    /// the old walk could not see (KnownBluetoothIDs was one of them).
+    #[test]
+    fn every_setting_is_listed_or_excluded() {
+        let document = serde_json::to_value(AppSettings::default()).unwrap();
+        let mut leaves = Vec::new();
+        collect_leaves("", &document, &mut leaves);
+        assert!(!leaves.is_empty());
+        for leaf in &leaves {
+            let listed = specs().iter().any(|spec| under(leaf, spec.path));
+            let excluded = EXCLUDED.iter().any(|(prefix, _)| under(leaf, prefix));
+            assert!(
+                listed || excluded,
+                "{leaf} is neither in the table nor in the exclusion list"
+            );
+        }
+        for spec in specs() {
+            if spec.unset_ok {
+                // The key a fresh file does not have until the user picks
+                // one; the row shows the value in force instead.
+                continue;
+            }
+            assert!(
+                read_path(&document, spec.path).is_some(),
+                "the row {} points at {} which the document does not have",
+                spec.id,
+                spec.path
+            );
+        }
+        // And no exclusion swallows a row: the table wins where they meet.
+        for (prefix, _) in EXCLUDED {
+            assert!(
+                !specs().iter().any(|spec| under(spec.path, prefix)),
+                "{prefix} excludes a listed row"
+            );
+        }
+    }
+
+    /// The exclusion list carries one of the five allowed reasons, and a
+    /// prefix that covers more than one leaf is allowed only for the window
+    /// places the rule exempts (reason 3's dragged positions).
+    #[test]
+    fn exclusions_carry_an_allowed_reason_and_no_hidden_sections() {
+        let document = serde_json::to_value(AppSettings::default()).unwrap();
+        let mut leaves = Vec::new();
+        collect_leaves("", &document, &mut leaves);
+        for (prefix, reason) in EXCLUDED {
+            assert!(
+                matches!(
+                    *reason,
+                    R_PATH | R_WEB | R_DRIVER | R_SECRET | R_PC
+                ),
+                "{prefix} is excluded for {reason:?}, which is not one of the five"
+            );
+            let covered: Vec<&String> = leaves.iter().filter(|leaf| under(leaf, prefix)).collect();
+            assert!(
+                !covered.is_empty(),
+                "{prefix} excludes nothing the document has"
+            );
+            if covered.len() > 1 {
+                assert_eq!(
+                    *reason, R_DRIVER,
+                    "{prefix} covers {} leaves but is not a window place",
+                    covered.len()
+                );
+            }
+            // No prefix may hide a whole top section.
+            for section in [
+                "/ApplicationSettings",
+                "/OpenConnect",
+                "/LaunchMonitor",
+                "/Putting",
+                "/Video",
+                "/Web",
+                "/Monitors",
+                "/HomePanels",
+            ] {
+                assert_ne!(
+                    *prefix, section,
+                    "{prefix} hides the whole {section} section"
+                );
+            }
+        }
+    }
+
+    /// The whole table as one line per leaf, for the report: `path | on the
+    /// phone | reason if not`. Run with `--nocapture`.
+    #[test]
+    fn report_table() {
+        let document = serde_json::to_value(AppSettings::default()).unwrap();
+        let mut leaves = Vec::new();
+        collect_leaves("", &document, &mut leaves);
+        leaves.sort();
+        for leaf in &leaves {
+            if let Some(spec) = specs().iter().find(|spec| under(leaf, spec.path)) {
+                println!("{leaf} | yes | {} ({})", spec.id, spec.section);
+            } else if let Some((_, reason)) = EXCLUDED.iter().find(|(prefix, _)| under(leaf, prefix))
+            {
+                println!("{leaf} | no | {reason}");
+            } else {
+                println!("{leaf} | MISSING");
+            }
+        }
+    }
+
+    fn collect_leaves(prefix: &str, value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) if !map.is_empty() => {
+                for (key, child) in map {
+                    let path = if prefix.is_empty() {
+                        format!("/{key}")
+                    } else {
+                        format!("{prefix}/{key}")
+                    };
+                    collect_leaves(&path, child, out);
+                }
+            }
+            // An empty object or array is a leaf of its own: the walk must
+            // see KnownBluetoothIDs, the link caches and the empty lists.
+            Value::Object(map) if map.is_empty() => out.push(prefix.to_string()),
+            Value::Array(items) if items.is_empty() => out.push(prefix.to_string()),
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    // Pointer form, as `serde_json::pointer` and the table's
+                    // paths use it: `/…/Places/0`, not `/…/Places[0]`.
+                    collect_leaves(&format!("{prefix}/{index}"), child, out);
+                }
+            }
+            _ => out.push(prefix.to_string()),
+        }
+    }
+
+    /// Sensitive values the page must never carry, whatever the scheme:
+    /// the read model is generated from the table, so anything not a row is
+    /// absent by construction — this pins that down with values that would
+    /// be obvious in a response. Locked rows (reason 1) never show their
+    /// path's value either.
+    #[test]
+    fn excluded_values_are_never_sent() {
+        let mut settings = AppSettings::default();
+        settings.monitors.mlm2pro.native_wifi.wifi_ssid = "SECRETSSID".into();
+        settings.monitors.mlm2pro.native_wifi.wifi_phrase = "SECRETPHRASE".into();
+        settings.monitors.mlm2pro.known_bluetooth_ids = vec!["AA:BB:CC:DD:EE:FF".into()];
+        settings.monitors.mlm2pro.web_api.web_api_code = "WEBTOKEN".into();
+        settings.open_connect.gs_pro_ip = "10.9.8.7".into();
+        settings.open_connect.gs_pro_exe = "/secret/gspro.exe".into();
+        // A remembered path for a choice: the page shows neither this nor
+        // the key it lives under.
+        settings.open_connect.simulator_slots.gs_pro =
+            Some(crate::settings::RememberedSimulator {
+                exe: "/secret/remembered.exe".into(),
+                port: 4711,
+            });
+        settings.launch_monitor.custom_export_path = "/secret/export".into();
+        settings.putting.exe_path = "/secret/ball_tracking.exe".into();
+
+        let sections = read_rows(&settings, LaunchMonitorKind::Mlm2Pro, "MLM2PRO", false, false);
+        let serialized = serde_json::to_string(&sections).unwrap();
+        for secret in [
+            "SECRETSSID",
+            "SECRETPHRASE",
+            "AA:BB:CC:DD:EE:FF",
+            "WEBTOKEN",
+            "10.9.8.7",
+            "/secret/gspro.exe",
+            "/secret/remembered.exe",
+            "SimulatorSlots",
+            "/secret/export",
+            "/secret/ball_tracking.exe",
+            "WebApiToken",
+            "KnownBluetoothIDs",
+            "CustomExportPath",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "the read model carries {secret:?}: {serialized}"
+            );
+        }
+        // The locked rows are there, without values.
+        for id in ["gsProExe", "exportPath", "puttingExePath"] {
+            let field = sections
+                .iter()
+                .flat_map(|section| section.fields.iter())
+                .find(|field| field.id == id)
+                .unwrap_or_else(|| panic!("{id} is not a row"));
+            assert!(field.value.is_none(), "{id} shows a value");
+            assert_eq!(field.note, "Set on the computer.");
+        }
+    }
+
+    #[test]
+    fn writes_are_validated_against_the_row() {
+        let spec = specs().iter().find(|spec| spec.id == "mlm2xproBarometer").unwrap();
+        let ok = ActionValue {
+            text: None,
+            bool: None,
+            number: Some(1013.0),
+            list: None,
+        };
+        assert!(validate(spec, &ok).is_ok());
+        for bad in [f64::NAN, 799.0, 1201.0] {
+            let value = ActionValue {
+                text: None,
+                bool: None,
+                number: Some(bad),
+                list: None,
+            };
+            assert!(validate(spec, &value).is_err(), "{bad} must be refused");
+        }
+        let wrong = ActionValue {
+            text: None,
+            bool: Some(true),
+            number: None,
+            list: None,
+        };
+        assert!(validate(spec, &wrong).is_err(), "a switch is not a number");
+
+        let choice = specs().iter().find(|spec| spec.id == "simulator").unwrap();
+        // Custom is on the page now, with its address and port rows.
+        let custom = ActionValue {
+            text: Some("Custom".into()),
+            bool: None,
+            number: None,
+            list: None,
+        };
+        assert_eq!(validate(choice, &custom).unwrap(), json!("Custom"));
+        let nonsense = ActionValue {
+            text: Some("NoSuchSim".into()),
+            bool: None,
+            number: None,
+            list: None,
+        };
+        assert!(validate(choice, &nonsense).is_err(), "an unknown one is not");
+        let gspro = ActionValue {
+            text: Some("gspro".into()),
+            bool: None,
+            number: None,
+            list: None,
+        };
+        assert_eq!(validate(choice, &gspro).unwrap(), json!("GsPro"));
+
+        // The value lists take known ids in order, once each.
+        let list_spec = specs().iter().find(|spec| spec.id == "lastShotValues").unwrap();
+        let two = ActionValue {
+            text: None,
+            bool: None,
+            number: None,
+            list: Some(vec![
+                crate::web::actions::ListEntry {
+                    id: "Carry".into(),
+                    big: Some(true),
+                },
+                crate::web::actions::ListEntry {
+                    id: "Total".into(),
+                    big: Some(false),
+                },
+            ]),
+        };
+        assert_eq!(
+            validate(list_spec, &two).unwrap(),
+            json!([{"Id": "Carry", "Big": true}, {"Id": "Total", "Big": false}])
+        );
+        let twice = ActionValue {
+            text: None,
+            bool: None,
+            number: None,
+            list: Some(vec![
+                crate::web::actions::ListEntry {
+                    id: "Carry".into(),
+                    big: None,
+                },
+                crate::web::actions::ListEntry {
+                    id: "Carry".into(),
+                    big: None,
+                },
+            ]),
+        };
+        assert!(validate(list_spec, &twice).is_err(), "once each");
+        let unknown = ActionValue {
+            text: None,
+            bool: None,
+            number: None,
+            list: Some(vec![crate::web::actions::ListEntry {
+                id: "NoSuchMetric".into(),
+                big: None,
+            }]),
+        };
+        assert!(validate(list_spec, &unknown).is_err(), "known ids only");
+
+        // Locked rows refuse every write, with the reason they show.
+        let locked = specs().iter().find(|spec| spec.id == "gsProExe").unwrap();
+        let err = validate(
+            locked,
+            &ActionValue {
+                text: Some("/tmp/x".into()),
+                bool: None,
+                number: None,
+                list: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "This is set on the computer.");
+    }
+
+    #[test]
+    fn rows_follow_their_monitor_and_condition() {
+        let mut settings = AppSettings::default();
+        let kind = LaunchMonitorKind::Mlm2Pro;
+        let rows = read_rows(&settings, kind, "MLM2PRO", true, false);
+        let monitor = rows.iter().find(|section| section.id == "monitor").unwrap();
+        let ids: Vec<&str> = monitor.fields.iter().map(|field| field.id.as_str()).collect();
+        assert!(ids.contains(&"mlm2proBall"));
+        assert!(
+            !ids.contains(&"mlm2proTracking"),
+            "Tracking Mode needs Wi-Fi or USB"
+        );
+        settings.monitors.mlm2pro.connection_mode =
+            crate::launch_monitor::mlm2pro::ConnectionMode::Usb;
+        let rows = read_rows(&settings, kind, "MLM2PRO", true, false);
+        let ids: Vec<&str> = rows
+            .iter()
+            .find(|section| section.id == "monitor")
+            .unwrap()
+            .fields
+            .iter()
+            .map(|field| field.id.as_str())
+            .collect();
+        assert!(
+            ids.contains(&"mlm2proTracking"),
+            "Tracking Mode is offered for USB too"
+        );
+        settings.monitors.mlm2pro.connection_mode =
+            crate::launch_monitor::mlm2pro::ConnectionMode::NativeWifi;
+        let rows = read_rows(&settings, kind, "MLM2PRO", true, false);
+        let ids: Vec<&str> = rows
+            .iter()
+            .find(|section| section.id == "monitor")
+            .unwrap()
+            .fields
+            .iter()
+            .map(|field| field.id.as_str())
+            .collect();
+        assert!(ids.contains(&"mlm2proTracking"));
+        // The square driver's rows do not appear for the Rapsodo.
+        assert!(!ids.contains(&"sgoSpin"));
+    }
+
+    #[test]
+    fn the_pureplay_lock_row_shows_its_reason_and_refuses_writes() {
+        let settings = AppSettings::default();
+        let kind = LaunchMonitorKind::Mlm2Pro;
+        let spec = specs()
+            .iter()
+            .find(|spec| spec.id == "nativeSpeedMultiplier")
+            .expect("the row exists");
+
+        // At rest the row is an ordinary one: a value, the normal note, and
+        // a write that passes the condition check.
+        let row = |pureplay: bool| {
+            read_rows(&settings, kind, "MLM2PRO", true, pureplay)
+                .iter()
+                .find(|section| section.id == "putting")
+                .unwrap()
+                .fields
+                .iter()
+                .find(|field| field.id == "nativeSpeedMultiplier")
+                .unwrap()
+                .clone()
+        };
+        let at_rest = row(false);
+        assert!(at_rest.value.is_some(), "the row shows its value at rest");
+        assert_ne!(at_rest.note, PUREPLAY_LOCK_NOTE);
+        assert!(at_rest.default.is_some());
+        check(spec, &settings, kind, false).unwrap();
+
+        // While a Pureplay simulator is active the row is locked: no value,
+        // the lock's reason as the note, no restore default, and the write
+        // refused with the very same words the desktop note carries.
+        let locked = row(true);
+        assert!(locked.value.is_none(), "the locked row shows no value");
+        assert_eq!(locked.note, PUREPLAY_LOCK_NOTE);
+        assert!(locked.default.is_none(), "no restore default while locked");
+        let err = check(spec, &settings, kind, true).unwrap_err();
+        assert_eq!(err.message, PUREPLAY_LOCK_NOTE);
+
+        // The lock never changes the saved value.
+        assert!(
+            (settings.putting.native_putting.speed_multiplier - 1.0).abs() < f32::EPSILON
+        );
+    }
+
+    /// The restore defaults come from the default document and match the row
+    /// kinds; the value lists carry the default picks.
+    #[test]
+    fn restore_defaults_are_the_default_document() {
+        let sections = read_rows(&AppSettings::default(), LaunchMonitorKind::Mlm2Pro, "M", true, false);
+        let field = sections
+            .iter()
+            .flat_map(|section| section.fields.iter())
+            .find(|field| field.id == "lastShotLoops")
+            .unwrap();
+        // The default is 1 play, whose choice id is "1"; endless stays a
+        // choice, never the default.
+        assert_eq!(field.default, Some(FieldValue::Text("1".into())));
+        let values = sections
+            .iter()
+            .flat_map(|section| section.fields.iter())
+            .find(|field| field.id == "lastShotValues")
+            .unwrap();
+        match &values.default {
+            Some(FieldValue::List(list)) => {
+                assert_eq!(list.len(), 12);
+                assert!(list[0].big);
+            }
+            other => panic!("a value list default is missing: {other:?}"),
+        }
+        // A write-only row has no restore: its current value never comes back.
+        let password = sections
+            .iter()
+            .flat_map(|section| section.fields.iter())
+            .find(|field| field.id == "mlm2proWifiPassword")
+            .unwrap();
+        assert_eq!(password.default, None);
+    }
+
+    /// The update channel row: no pick shows the channel in force (the
+    /// build's own), a pick shows itself, and the row carries no restore
+    /// default — un-picking is not a write the page can make.
+    #[test]
+    fn the_update_channel_row_shows_the_channel_in_force() {
+        use crate::settings::UpdateChannel;
+        let field_of = |settings: &AppSettings| {
+            read_rows(settings, LaunchMonitorKind::Mlm2Pro, "M", true, false)
+                .iter()
+                .flat_map(|section| section.fields.iter())
+                .find(|field| field.id == "updateChannel")
+                .cloned()
+                .expect("the channel row")
+        };
+        let effective = AppSettings::default()
+            .application_settings
+            .effective_update_channel();
+        // No pick: the channel in force shows.
+        let field = field_of(&AppSettings::default());
+        assert_eq!(
+            field.value,
+            Some(FieldValue::Text(effective.name().to_string()))
+        );
+        assert_eq!(field.default, None, "un-picking is not a write");
+        // A pick shows itself, whatever the build is.
+        let mut settings = AppSettings::default();
+        settings.application_settings.update_channel = Some(UpdateChannel::Stable);
+        assert_eq!(
+            field_of(&settings).value,
+            Some(FieldValue::Text("Stable".into()))
+        );
+        settings.application_settings.update_channel = Some(UpdateChannel::Preview);
+        assert_eq!(
+            field_of(&settings).value,
+            Some(FieldValue::Text("Preview".into()))
+        );
+        // The choices are the two channels, and the write takes their names.
+        let spec = specs().iter().find(|spec| spec.id == "updateChannel").unwrap();
+        let ids: Vec<&str> = match &spec.kind {
+            Kind::Choice(choices) => choices.iter().map(|choice| choice.id).collect(),
+            other => panic!("not a choice: {other:?}"),
+        };
+        assert_eq!(ids, ["Preview", "Stable"]);
+        let write = ActionValue {
+            text: Some("Stable".into()),
+            bool: None,
+            number: None,
+            list: None,
+        };
+        assert_eq!(validate(spec, &write).unwrap(), json!("Stable"));
+    }
+}

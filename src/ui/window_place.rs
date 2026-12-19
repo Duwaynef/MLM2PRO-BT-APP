@@ -242,9 +242,46 @@ pub struct PlacedWindow {
     settled: Option<(Option<egui::Pos2>, egui::Vec2)>,
     /// The latest different ones, and since when.
     changed: Option<(Option<egui::Pos2>, egui::Vec2, f64)>,
+    /// Place and size as the settings say, before [`Self::take_shape`].
+    base: (Option<egui::Pos2>, egui::Vec2),
+    min_size: egui::Vec2,
+    /// The shape taken last.
+    aspect: Option<f32>,
 }
 
 impl PlacedWindow {
+    /// Content size in points as the settings say.
+    pub fn base_size(&self) -> egui::Vec2 {
+        self.base.1
+    }
+
+    /// Give a borderless window the shape (width / height) of its content. It
+    /// stays as large as the user chose it, in the same corner or around the
+    /// same center. Nothing happens while the shape stays the same.
+    pub fn take_shape(&mut self, ctx: &egui::Context, aspect: f32) {
+        let usable = aspect.is_finite() && aspect > 0.0;
+        if !usable || self.aspect.is_some_and(|old| (old - aspect).abs() < 0.01) {
+            return;
+        }
+        self.aspect = Some(aspect);
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+        let zoom = ctx.zoom_factor();
+        let (position, size) = reshaped(
+            &monitors(),
+            &self.saved,
+            self.base,
+            aspect,
+            self.min_size,
+            |m| units_per_point(zoom, m.scale.unwrap_or(native)),
+        );
+        self.size = size;
+        self.position = position;
+        self.builder_position = position.map(|p| p / units_per_point(zoom, native));
+        // The window manager may need to be told again, as after opening.
+        self.opened_at = ctx.input(|i| i.time);
+        self.corrections = 0;
+    }
+
     pub fn open(
         ctx: &egui::Context,
         title: &'static str,
@@ -299,6 +336,9 @@ impl PlacedWindow {
             reported_offset: egui::Vec2::ZERO,
             settled: None,
             changed: None,
+            base: (position, size),
+            min_size: min_size.into(),
+            aspect: None,
         }
     }
 
@@ -676,6 +716,44 @@ fn place(
     (Some(corner.max(screen.rect.min)), size)
 }
 
+/// `base` (from [`place`], without a title bar) in the shape `aspect`: the same
+/// area, unless the screen or `min_size` forbids it, in the saved corner or, if
+/// the user moved the window, around its center.
+fn reshaped(
+    monitors: &[Monitor],
+    saved: &SavedPlace,
+    base: (Option<egui::Pos2>, egui::Vec2),
+    aspect: f32,
+    min_size: egui::Vec2,
+    units: impl Fn(&Monitor) -> f32,
+) -> (Option<egui::Pos2>, egui::Vec2) {
+    let (position, base) = base;
+    let width = (base.x * base.y * aspect).sqrt();
+    let size = egui::vec2(width, width / aspect);
+    let size = size * (min_size.x / size.x).max(min_size.y / size.y).max(1.0);
+    let Some(position) = position else {
+        return (None, size);
+    };
+    let center = |m: &Monitor| position + base * units(m) / 2.0;
+    let screen = monitors.iter().find(|m| m.rect.contains(center(m)));
+    let Some(screen) = screen.or(monitors.iter().find(|m| m.primary)).or(monitors.first()) else {
+        return (None, size);
+    };
+    let units = units(screen);
+    let area = screen.rect.shrink2(screen.rect.size() * EDGE_MARGIN);
+    let largest = area.size() / units;
+    let size = size * (largest.x / size.x).min(largest.y / size.y).min(1.0);
+    let outer = size * units;
+    let moved = saved.position == Some([position.x, position.y]);
+    let corner = if moved {
+        position + base * units / 2.0 - outer / 2.0
+    } else {
+        saved.corner.place(area, outer)
+    };
+    let corner = corner.min(screen.rect.max - outer).max(screen.rect.min);
+    (Some(corner), size)
+}
+
 fn visible_part(rect: egui::Rect, monitors: &[Monitor]) -> f32 {
     let area = |rect: egui::Rect| rect.width().max(0.0) * rect.height().max(0.0);
     let visible: f32 = monitors
@@ -923,6 +1001,55 @@ mod tests {
         assert_eq!(window.maximized_on(None).position, normal.position);
     }
 
+    /// A new shape keeps the size the user chose, the corner and the screen.
+    #[test]
+    fn a_new_shape_keeps_size_and_corner() {
+        let monitors = [
+            monitor(0.0, 0.0, 1920.0, 1080.0, true),
+            monitor(1920.0, 0.0, 2560.0, 1440.0, false),
+        ];
+        let min = egui::vec2(160.0, 90.0);
+        let popup = |saved: &SavedPlace, aspect: f32| {
+            let base = place(&monitors, saved, [640.0, 360.0], [160.0, 90.0], 0.0, |_| 1.0);
+            let (at, size) = reshaped(&monitors, saved, base, aspect, min, |_| 1.0);
+            (base, egui::Rect::from_min_size(at.unwrap(), size))
+        };
+        for corner in Corner::ALL {
+            for scale in [0.5, 1.0, 1.5] {
+                for aspect in [0.75, 1.07, 16.0 / 9.0, 3.55] {
+                    let saved = SavedPlace {
+                        corner,
+                        scale,
+                        ..SavedPlace::default()
+                    };
+                    let ((_, base), new) = popup(&saved, aspect);
+                    let area = monitors[0].rect.shrink2(egui::vec2(96.0, 54.0));
+                    let expected = corner.place(area, new.size());
+                    assert!(new.min.distance(expected) < 0.5, "{corner:?} {scale} {aspect}");
+                    assert!((new.width() / new.height() - aspect).abs() < 0.01);
+                    let same = (new.area() / (base.x * base.y) - 1.0).abs() < 0.01;
+                    let limited = new.height() > area.height() - 1.0 || new.width() > area.width() - 1.0;
+                    assert!(same || limited, "{corner:?} {scale} {aspect}: {new:?}");
+                }
+            }
+        }
+        // Moved by hand to the second screen: around the same center.
+        let moved = SavedPlace {
+            position: Some([2400.0, 300.0]),
+            size: Some([800.0, 450.0]),
+            ..SavedPlace::default()
+        };
+        let (_, new) = popup(&moved, 3.0);
+        assert!(new.center().distance(egui::pos2(2800.0, 525.0)) < 0.5, "{new:?}");
+        // At the edge of a screen it stays on it.
+        let edge = SavedPlace {
+            position: Some([1900.0 + 20.0, 0.0]),
+            size: Some([300.0, 300.0]),
+            ..SavedPlace::default()
+        };
+        assert!(monitors[1].rect.contains_rect(popup(&edge, 3.5).1));
+    }
+
     #[test]
     fn starts_at_the_bottom_right_of_the_primary_monitor() {
         let monitors = [
@@ -1128,6 +1255,9 @@ mod tests {
             reported_offset: egui::Vec2::ZERO,
             settled: None,
             changed: None,
+            base: (None, size),
+            min_size: egui::Vec2::ZERO,
+            aspect: None,
         };
         let at = |x| Some(egui::pos2(x, 50.0));
         assert_eq!(window.observe(at(100.0), size, 1.0), None);

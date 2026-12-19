@@ -30,13 +30,14 @@ pub struct Mlm2xProPanel {
 }
 
 /// The rows the generic Video page used to draw, under the same keys and
-/// labels: the video download (Shot Vision and Impact Vision clips) and the
-/// replay opening. Bluetooth carries no video, so the section exists only in
-/// the video-capable modes.
+/// labels: the video download (Shot Vision and Impact Vision clips). The
+/// replay opening moved to the one "After Each Shot" choice on the Video
+/// page. Bluetooth carries no video, so the section exists only in the
+/// video-capable modes.
 const SHOT_VIDEOS_SECTION: MonitorSettingsSection = MonitorSettingsSection {
     title: "Shot Videos",
     placement: SectionPlacement::AfterVideo,
-    restore: &["/Video/AutoDownloadShotVideos", "/Video/AutoOpenShotReplay"],
+    restore: &["/Video/AutoDownloadShotVideos"],
 };
 
 const SECTIONS: &[MonitorSettingsSection] = &[];

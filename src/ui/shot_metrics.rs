@@ -10,8 +10,122 @@
 
 use crate::measurement::ShotRecord;
 
+/// The stable identity of a measured value: the settings list, the cards of
+/// the Last Shot window and `tiles()` all speak in these, so a pick keeps
+/// its meaning whatever the labels are formatted as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum MetricId {
+    BallSpeed,
+    ClubSpeed,
+    Smash,
+    Carry,
+    Total,
+    SideCarry,
+    Apex,
+    Descent,
+    SpinRate,
+    SpinAxis,
+    BackSpin,
+    SideSpin,
+    LaunchH,
+    LaunchV,
+    Attack,
+    ClubPath,
+    FaceAngle,
+    DynamicLoft,
+    ImpactH,
+    ImpactV,
+}
+
+/// The group a value belongs to; the card carries its colour as a thin
+/// accent, and the label always names the value, so the colour is never the
+/// only cue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum MetricGroup {
+    Ball,
+    Club,
+    Flight,
+}
+
+impl MetricId {
+    /// Every value there is, in the order the panel lists them.
+    pub const ALL: &'static [MetricId] = &[
+        MetricId::BallSpeed,
+        MetricId::ClubSpeed,
+        MetricId::Smash,
+        MetricId::Attack,
+        MetricId::ClubPath,
+        MetricId::FaceAngle,
+        MetricId::DynamicLoft,
+        MetricId::ImpactH,
+        MetricId::ImpactV,
+        MetricId::LaunchH,
+        MetricId::LaunchV,
+        MetricId::SpinRate,
+        MetricId::SpinAxis,
+        MetricId::BackSpin,
+        MetricId::SideSpin,
+        MetricId::Carry,
+        MetricId::Total,
+        MetricId::SideCarry,
+        MetricId::Apex,
+        MetricId::Descent,
+    ];
+
+    pub fn group(self) -> MetricGroup {
+        use MetricGroup::*;
+        match self {
+            MetricId::BallSpeed
+            | MetricId::LaunchH
+            | MetricId::LaunchV
+            | MetricId::SpinRate
+            | MetricId::SpinAxis
+            | MetricId::BackSpin
+            | MetricId::SideSpin => Ball,
+            MetricId::ClubSpeed
+            | MetricId::Smash
+            | MetricId::Attack
+            | MetricId::ClubPath
+            | MetricId::FaceAngle
+            | MetricId::DynamicLoft
+            | MetricId::ImpactH
+            | MetricId::ImpactV => Club,
+            MetricId::Carry | MetricId::Total | MetricId::SideCarry | MetricId::Apex
+            | MetricId::Descent => Flight,
+        }
+    }
+
+    /// True for the values whose sign says left or right in this app: the
+    /// top view draws Launch H, Club Path and Face Angle positive to the
+    /// right, and the spin view draws a positive spin axis tilted right.
+    /// Side Spin reads the same way on proof: both connectors compute it as
+    /// `spin rate x sin(spin axis)` (`measurement::calculate_side_spin`), so
+    /// its sign always follows the axis's — right tilt, positive side spin.
+    /// Side Carry keeps its sign: the unit's own value, its direction
+    /// documented nowhere and no capture to check it against.
+    pub fn left_right(self) -> bool {
+        // The values whose sign the sources prove: the launch direction and
+        // the spin's own axis read right-positive (the Square unit's wire
+        // counts the two spin values left-positive and the app flips them
+        // for the simulators; the legacy app passed the MLM2PRO's own
+        // values through to the simulators unchanged). Club path and face
+        // angle have no sign source anywhere local, so they keep their sign
+        // and no letter.
+        matches!(
+            self,
+            MetricId::LaunchH | MetricId::SpinAxis | MetricId::SideSpin
+        )
+    }
+}
+
 /// One measured value of a shot, ready to draw as a tile.
 pub struct ShotMetric {
+    /// Which measured value this is; the settings and the window pick by it.
+    /// `None` for the rows that are not measurements (the replay player's
+    /// Result and Club), which no pick can name.
+    pub id: Option<MetricId>,
     /// What the value is, e.g. "Carry (LM)".
     pub label: &'static str,
     /// The value, already formatted.
@@ -36,6 +150,123 @@ const LOFT_HOVER: &str = "The club's dynamic loft at impact, as measured by the 
 const IMPACT_HOVER: &str = "Impact position on the face, in inches; 0 is dead centre. The unit reports millimetres; not confirmed on hardware.";
 const SMASH_HOVER: &str = "Ball speed divided by club speed.";
 
+pub fn label_of(id: MetricId) -> &'static str {
+    match id {
+        MetricId::BallSpeed => "Ball Speed",
+        MetricId::ClubSpeed => "Club Speed",
+        MetricId::Smash => "Smash",
+        MetricId::Carry => "Carry (LM)",
+        MetricId::Total => "Total (LM)",
+        MetricId::SideCarry => "Side Carry (LM)",
+        MetricId::Apex => "Apex (LM)",
+        MetricId::Descent => "Descent Angle",
+        MetricId::SpinRate => "Spin Rate",
+        MetricId::SpinAxis => "Spin Axis",
+        MetricId::BackSpin => "Back Spin",
+        MetricId::SideSpin => "Side Spin",
+        MetricId::LaunchH => "Launch H",
+        MetricId::LaunchV => "Launch V",
+        MetricId::Attack => "Attack",
+        MetricId::ClubPath => "Club Path",
+        MetricId::FaceAngle => "Face Angle",
+        MetricId::DynamicLoft => "Dynamic Loft",
+        MetricId::ImpactH => "Impact H",
+        MetricId::ImpactV => "Impact V",
+    }
+}
+
+
+/// The order the Home Last Shot panel shows its tiles in today: the order
+/// [`tiles`] returns, which the panel's default list reproduces.
+pub const TILE_ORDER: [MetricId; 20] = [
+    MetricId::BallSpeed,
+    MetricId::ClubSpeed,
+    MetricId::Smash,
+    MetricId::Carry,
+    MetricId::Total,
+    MetricId::SideCarry,
+    MetricId::Apex,
+    MetricId::SpinRate,
+    MetricId::SpinAxis,
+    MetricId::LaunchH,
+    MetricId::LaunchV,
+    MetricId::BackSpin,
+    MetricId::SideSpin,
+    MetricId::Descent,
+    MetricId::Attack,
+    MetricId::ClubPath,
+    MetricId::FaceAngle,
+    MetricId::DynamicLoft,
+    MetricId::ImpactH,
+    MetricId::ImpactV,
+];
+
+/// The order the Shot Data table shows its metric columns in today, and the
+/// header each one carries there — the table's names, not the tiles'.
+pub const TABLE_ORDER: [MetricId; 20] = [
+    MetricId::Smash,
+    MetricId::ClubSpeed,
+    MetricId::BallSpeed,
+    MetricId::SpinAxis,
+    MetricId::SpinRate,
+    MetricId::LaunchH,
+    MetricId::LaunchV,
+    MetricId::BackSpin,
+    MetricId::SideSpin,
+    MetricId::Attack,
+    MetricId::ClubPath,
+    MetricId::Carry,
+    MetricId::Total,
+    MetricId::SideCarry,
+    MetricId::Apex,
+    MetricId::Descent,
+    MetricId::FaceAngle,
+    MetricId::DynamicLoft,
+    MetricId::ImpactH,
+    MetricId::ImpactV,
+];
+
+/// The columns the Shot Data table shows on new settings: the nine most
+/// used metrics, in the table's order. The rest stay one click away in the
+/// table's Customize popup — a default, never a limit.
+pub const TABLE_DEFAULT: [MetricId; 9] = [
+    MetricId::Smash,
+    MetricId::ClubSpeed,
+    MetricId::BallSpeed,
+    MetricId::SpinAxis,
+    MetricId::SpinRate,
+    MetricId::LaunchH,
+    MetricId::LaunchV,
+    MetricId::Carry,
+    MetricId::Total,
+];
+
+/// The header the Shot Data table gives a value.
+pub fn table_name(id: MetricId) -> &'static str {
+    match id {
+        MetricId::BallSpeed => "Ball Speed",
+        MetricId::ClubSpeed => "Club Speed",
+        MetricId::Smash => "Smash",
+        MetricId::Carry => "Carry",
+        MetricId::Total => "Total",
+        MetricId::SideCarry => "Side Carry",
+        MetricId::Apex => "Apex",
+        MetricId::Descent => "Descent",
+        MetricId::SpinRate => "Spin Rate",
+        MetricId::SpinAxis => "Spin Axis",
+        MetricId::BackSpin => "Back Spin",
+        MetricId::SideSpin => "Side Spin",
+        MetricId::LaunchH => "HLaunch",
+        MetricId::LaunchV => "VLaunch",
+        MetricId::Attack => "Attack",
+        MetricId::ClubPath => "Path",
+        MetricId::FaceAngle => "Face",
+        MetricId::DynamicLoft => "Loft",
+        MetricId::ImpactH => "Impact H",
+        MetricId::ImpactV => "Impact V",
+    }
+}
+
 /// Every measured value of the shot, in display order. A value the unit did
 /// not measure gets no tile: `None` stays absent, and 0 speeds and spin
 /// rates are not measurements. The spin axis and the launch angles appear
@@ -45,7 +276,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     let mut tiles = Vec::with_capacity(20);
     if shot.ball_speed > 0.0 {
         tiles.push(ShotMetric {
-            label: "Ball Speed",
+            id: Some(MetricId::BallSpeed),
+            label: label_of(MetricId::BallSpeed),
             value: format!("{:.1}", shot.ball_speed),
             unit: "mph",
             hover: None,
@@ -53,13 +285,15 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if shot.club_speed > 0.0 {
         tiles.push(ShotMetric {
-            label: "Club Speed",
+            id: Some(MetricId::ClubSpeed),
+            label: label_of(MetricId::ClubSpeed),
             value: format!("{:.1}", shot.club_speed),
             unit: "mph",
             hover: None,
         });
         tiles.push(ShotMetric {
-            label: "Smash",
+            id: Some(MetricId::Smash),
+            label: label_of(MetricId::Smash),
             value: format!("{:.2}", shot.smash_factor),
             unit: "",
             hover: Some(SMASH_HOVER),
@@ -70,7 +304,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     // simulator, so they carry "(LM)".
     if let Some(carry) = shot.carry {
         tiles.push(ShotMetric {
-            label: "Carry (LM)",
+            id: Some(MetricId::Carry),
+            label: label_of(MetricId::Carry),
             value: format!("{carry:.0}"),
             unit: "yd",
             hover: Some(CARRY_HOVER),
@@ -78,7 +313,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if let Some(total) = shot.total {
         tiles.push(ShotMetric {
-            label: "Total (LM)",
+            id: Some(MetricId::Total),
+            label: label_of(MetricId::Total),
             value: format!("{total:.0}"),
             unit: "yd",
             hover: Some(TOTAL_HOVER),
@@ -86,7 +322,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if let Some(side) = shot.side_carry {
         tiles.push(ShotMetric {
-            label: "Side Carry (LM)",
+            id: Some(MetricId::SideCarry),
+            label: label_of(MetricId::SideCarry),
             value: format!("{side:.0}"),
             unit: "yd",
             hover: Some(SIDE_CARRY_HOVER),
@@ -94,7 +331,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if let Some(apex) = shot.apex {
         tiles.push(ShotMetric {
-            label: "Apex (LM)",
+            id: Some(MetricId::Apex),
+            label: label_of(MetricId::Apex),
             value: format!("{apex:.0}"),
             unit: "yd",
             hover: Some(APEX_HOVER),
@@ -102,13 +340,15 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if shot.spin_rate > 0.0 {
         tiles.push(ShotMetric {
-            label: "Spin Rate",
+            id: Some(MetricId::SpinRate),
+            label: label_of(MetricId::SpinRate),
             value: format!("{:.0}", shot.spin_rate),
             unit: "rpm",
             hover: None,
         });
         tiles.push(ShotMetric {
-            label: "Spin Axis",
+            id: Some(MetricId::SpinAxis),
+            label: label_of(MetricId::SpinAxis),
             value: format!("{:.1}", shot.spin_axis),
             unit: "°",
             hover: None,
@@ -116,13 +356,15 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if shot.ball_speed > 0.0 {
         tiles.push(ShotMetric {
-            label: "Launch H",
+            id: Some(MetricId::LaunchH),
+            label: label_of(MetricId::LaunchH),
             value: format!("{:.1}", shot.hla),
             unit: "°",
             hover: None,
         });
         tiles.push(ShotMetric {
-            label: "Launch V",
+            id: Some(MetricId::LaunchV),
+            label: label_of(MetricId::LaunchV),
             value: format!("{:.1}", shot.vla),
             unit: "°",
             hover: None,
@@ -130,13 +372,15 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if shot.spin_rate > 0.0 {
         tiles.push(ShotMetric {
-            label: "Back Spin",
+            id: Some(MetricId::BackSpin),
+            label: label_of(MetricId::BackSpin),
             value: format!("{:.0}", shot.back_spin),
             unit: "rpm",
             hover: None,
         });
         tiles.push(ShotMetric {
-            label: "Side Spin",
+            id: Some(MetricId::SideSpin),
+            label: label_of(MetricId::SideSpin),
             value: format!("{:.0}", shot.side_spin),
             unit: "rpm",
             hover: None,
@@ -144,7 +388,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if let Some(angle) = shot.descent_angle {
         tiles.push(ShotMetric {
-            label: "Descent Angle",
+            id: Some(MetricId::Descent),
+            label: label_of(MetricId::Descent),
             value: format!("{angle:.1}"),
             unit: "°",
             hover: Some(DESCENT_HOVER),
@@ -152,7 +397,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if let Some(angle) = shot.attack_angle {
         tiles.push(ShotMetric {
-            label: "Attack",
+            id: Some(MetricId::Attack),
+            label: label_of(MetricId::Attack),
             value: format!("{angle:.1}"),
             unit: "°",
             hover: None,
@@ -160,7 +406,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if let Some(angle) = shot.club_path {
         tiles.push(ShotMetric {
-            label: "Club Path",
+            id: Some(MetricId::ClubPath),
+            label: label_of(MetricId::ClubPath),
             value: format!("{angle:.1}"),
             unit: "°",
             hover: None,
@@ -168,7 +415,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if let Some(angle) = shot.face_angle {
         tiles.push(ShotMetric {
-            label: "Face Angle",
+            id: Some(MetricId::FaceAngle),
+            label: label_of(MetricId::FaceAngle),
             value: format!("{angle:.1}"),
             unit: "°",
             hover: Some(FACE_HOVER),
@@ -176,7 +424,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if let Some(loft) = shot.dynamic_loft {
         tiles.push(ShotMetric {
-            label: "Dynamic Loft",
+            id: Some(MetricId::DynamicLoft),
+            label: label_of(MetricId::DynamicLoft),
             value: format!("{loft:.1}"),
             unit: "°",
             hover: Some(LOFT_HOVER),
@@ -186,7 +435,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     // check is `Some`, not "non-zero".
     if let Some(position) = shot.impact_horizontal {
         tiles.push(ShotMetric {
-            label: "Impact H",
+            id: Some(MetricId::ImpactH),
+            label: label_of(MetricId::ImpactH),
             value: format!("{position:.2}"),
             unit: "in",
             hover: Some(IMPACT_HOVER),
@@ -194,7 +444,8 @@ pub fn tiles(shot: &ShotRecord) -> Vec<ShotMetric> {
     }
     if let Some(position) = shot.impact_vertical {
         tiles.push(ShotMetric {
-            label: "Impact V",
+            id: Some(MetricId::ImpactV),
+            label: label_of(MetricId::ImpactV),
             value: format!("{position:.2}"),
             unit: "in",
             hover: Some(IMPACT_HOVER),
@@ -317,5 +568,25 @@ mod tests {
         let horizontal = tiles.iter().find(|tile| tile.label == "Impact H").unwrap();
         assert_eq!(horizontal.value, "0.00");
         assert_eq!(horizontal.unit, "in");
+    }
+
+    /// Every metric has a stable id and every id can be shown: the tiles of
+    /// a full shot carry exactly the ids the settings list speaks in, and
+    /// the list is the one the picker and the cards use.
+    #[test]
+    fn every_metric_has_an_id_and_can_be_shown() {
+        use super::MetricId;
+        let tiles = tiles(&full_shot());
+        let ids: Vec<Option<MetricId>> = tiles.iter().map(|tile| tile.id).collect();
+        for id in MetricId::ALL {
+            assert!(
+                ids.contains(&Some(*id)),
+                "{id:?} has no tile in a full shot"
+            );
+        }
+        // No tile without an id: the non-measurement rows (Result, Club)
+        // live in the replay player, not in this list.
+        assert!(ids.iter().all(|id| id.is_some()));
+        assert_eq!(MetricId::ALL.len(), 20);
     }
 }

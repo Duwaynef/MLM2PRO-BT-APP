@@ -8,9 +8,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::ffmpeg::{
-    file_args, find_ffmpeg_for_host, hwaccel_failed, live_args, mark_hwaccel_failed, RtspTransport,
+    file_args, find_ffmpeg_for_host, hwaccel_failed, hwaccel_name, live_args,
+    mark_hwaccel_failed, RtspTransport,
 };
-use super::{FRAME_QUEUE_CAP, STALL_TIMEOUT, START_TIMEOUT};
+use super::{FRAME_QUEUE_CAP, stall_timeout, start_timeout};
+#[cfg(test)]
+use super::{STALL_TIMEOUT, START_TIMEOUT};
 
 /// Maximum trailing stderr bytes retained per `ffmpeg` subprocess.
 const STDERR_RING_CAP: usize = 1024;
@@ -471,8 +474,12 @@ impl FramePump {
             );
         };
         // Whether the first attempt asks for hardware decoding, so a failed
-        // one knows it is worth retrying without it.
-        let hwaccel_used = !is_live && retry.is_some() && !hwaccel_failed();
+        // one knows it is worth retrying without it. A platform that names no
+        // decoder has nothing to retry from.
+        let hwaccel_used = !is_live
+            && retry.is_some()
+            && !hwaccel_failed()
+            && hwaccel_name().is_some();
         let retry_at = retry.as_ref().map(|file| (file.start_secs, file.fps));
 
         // The reader thread starts the child: once for the given arguments,
@@ -805,6 +812,9 @@ impl FramePump {
                     // not switch hardware decoding off for every other file.
                     if attempt_is_retry && exit.is_some_and(|status| status.success()) {
                         mark_hwaccel_failed();
+                        crate::video::hardware::note_runtime_failure(
+                            crate::video::hardware::Job::Decode,
+                        );
                     }
 
                     eof = attempt_eof;
@@ -908,7 +918,7 @@ impl FramePump {
                 && guard.produced == 0
                 && guard
                     .spawned_at
-                    .is_some_and(|at| now.saturating_duration_since(at) > START_TIMEOUT)
+                    .is_some_and(|at| now.saturating_duration_since(at) > start_timeout())
         };
         if !silent {
             return;
@@ -918,8 +928,22 @@ impl FramePump {
         let mut guard = lock(&self.inner);
         let msg = format!(
             "no frames within {}s — stream silent",
-            START_TIMEOUT.as_secs()
+            start_timeout().as_secs()
         );
+        guard.status = PumpStatus::Failed(msg.clone());
+        drop(guard);
+        log_problem(&msg);
+    }
+
+    /// End the pump as failed right now: the child is killed, the buffered
+    /// frames dropped and the reason reported. Used once a retry is spent and
+    /// the picture is not coming back, so playback ends cleanly instead of
+    /// freezing on a silent decoder.
+    pub fn fail_now(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.stop_inner();
+        let mut guard = lock(&self.inner);
+        guard.queue.clear();
         guard.status = PumpStatus::Failed(msg.clone());
         drop(guard);
         log_problem(&msg);
@@ -932,7 +956,7 @@ impl FramePump {
         let guard = lock(&self.inner);
         if matches!(guard.status, PumpStatus::Running) && !guard.paused {
             let threshold =
-                STALL_TIMEOUT.max(guard.frame_interval.unwrap_or_default().saturating_mul(3));
+                stall_timeout().max(guard.frame_interval.unwrap_or_default().saturating_mul(3));
             if guard.last_frame.elapsed() > threshold {
                 return PumpStatus::Stalled;
             }
@@ -1339,6 +1363,21 @@ mod tests {
         assert_eq!(pump.status(), PumpStatus::Stalled);
     }
 
+    /// A failed pump is ended now: the queue is emptied and it is not running,
+    /// so a spent retry lets the playback finish cleanly.
+    #[test]
+    fn fail_now_ends_the_pump_and_empties_its_queue() {
+        let mut pump = FramePump::default();
+        pump.fail_now("gone");
+        assert!(
+            matches!(pump.status(), PumpStatus::Failed(msg) if msg.contains("gone")),
+            "{:?}",
+            pump.status()
+        );
+        assert_eq!(pump.buffered().0, 0, "the queue is emptied");
+        assert!(!pump.is_running(), "the pump is not running any more");
+    }
+
     #[test]
     fn set_speed_ignores_non_finite_values() {
         let pump = FramePump::default();
@@ -1641,6 +1680,9 @@ mod tests {
     #[cfg(unix)]
     fn file_pump_retries_without_hwaccel_and_remembers() {
         let _hw = crate::video::ffmpeg::lock_for_tests();
+        // The retry mechanism is the platform's, whatever this one decodes:
+        // force a hardware decoder so the mechanism runs here too.
+        let _platform = crate::video::ffmpeg::force_hwaccel_platform_for_tests(Some("d3d11va"));
         let guard = crate::testdirs::TempDirGuard::new("pump-retry");
         let dir = guard.path().to_path_buf();
 

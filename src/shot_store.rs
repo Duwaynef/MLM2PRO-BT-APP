@@ -41,6 +41,22 @@ pub const DEFAULT_CLIP_FPS: u32 = 15;
 /// How many shots [`SessionSummary::longest`] lists.
 const LONGEST_HITS: usize = 3;
 
+/// Whether a shot is expected to bring a clip. Stored per shot so a later
+/// mode switch can never turn an old shot into a "downloading" one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoFlag {
+    /// The recording mode never delivers a clip (Bluetooth, Square, test,
+    /// relay, external putting, webcam putts, auto-download off), or the
+    /// shot is from before this key existed.
+    #[default]
+    None,
+    /// The unit may still deliver the clip during this run.
+    Expected,
+    /// The download gave up, or the session ended before the clip arrived.
+    Failed,
+}
+
 /// One persisted shot: the metrics plus the device file names of the
 /// attached angle videos (empty when no clip was downloaded).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -53,6 +69,12 @@ pub struct StoredShot {
     pub shot: ShotRecord,
     /// Frame rate of the attached clips (for frame-accurate scrubbing).
     pub clip_fps: u32,
+    /// The second angle clip's own frame rate, when one is saved: the
+    /// Impact Vision clip is not the swing clip's rate, and a page that
+    /// shows it counts its frames with the rate it really has. Older files
+    /// carry no such key and read as `None`; the shot's one rate stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle2_clip_fps: Option<u32>,
     /// First angle clip (file name inside the shot's directory).
     pub angle1: Option<String>,
     /// Second angle clip, when the device produced one.
@@ -60,6 +82,13 @@ pub struct StoredShot {
     /// Session the shot belongs to; empty for shots of older versions.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session: String,
+    /// Whether a clip is expected for this shot. Set when the shot is
+    /// recorded, from the mode that produced it: `None` for the modes that
+    /// never deliver one, `Expected` for the modes whose unit may still
+    /// deliver, `Failed` when the download gave up or the session ended
+    /// without a clip. Older files carry no such key and read as `None`.
+    #[serde(default)]
+    pub video: VideoFlag,
     /// The shot lies in the folder of its session. Follows from where it was
     /// found, so it is not stored.
     #[serde(skip)]
@@ -77,10 +106,12 @@ impl StoredShot {
                 .unwrap_or(0),
             shot,
             clip_fps: DEFAULT_CLIP_FPS,
+            angle2_clip_fps: None,
             angle1: None,
             angle2: None,
             session: String::new(),
             grouped: false,
+            video: VideoFlag::None,
         }
     }
 
@@ -94,6 +125,13 @@ impl StoredShot {
     /// Number of angle clips attached to this shot.
     pub fn video_count(&self) -> usize {
         self.angle1.is_some() as usize + self.angle2.is_some() as usize
+    }
+
+    /// Whether the clip of this slot is really on disk. A name the record
+    /// still lists whose file is gone counts as not available, so no window
+    /// ever reserves half a picture for a clip that will never arrive.
+    pub fn clip_available(&self, shots: &Path, slot: u8) -> bool {
+        shot_video_path(shots, self, slot).is_some()
     }
 
     fn local_time(&self) -> DateTime<Local> {
@@ -231,26 +269,6 @@ pub fn replace_session_csv_row(
 pub fn new_shot_id(shot_number: i32, at: SystemTime) -> String {
     let time = DateTime::<Local>::from(at).format("%Y%m%d-%H%M%S");
     sanitize_shot_id(&format!("shot-{time}-{}", shot_number.max(0)))
-}
-
-/// Allocate a shot id guaranteed not to collide with an existing shot of either
-/// layout (appending `-1`, `-2`, ... if two shots arrive in the same second
-/// with the same shot number).
-pub fn unique_shot_id(shots: &Path, session: &str, shot_number: i32, at: SystemTime) -> String {
-    let base = new_shot_id(shot_number, at);
-    let taken = |id: &str| {
-        shot_dir(shots, id).exists() || shot_dir(shots, session).join(format!("{id}.json")).exists()
-    };
-    if !taken(&base) {
-        return base;
-    }
-    for n in 1u32..10_000 {
-        let candidate = format!("{base}-{n}");
-        if !taken(&candidate) {
-            return candidate;
-        }
-    }
-    base
 }
 
 /// Keep only `[A-Za-z0-9._-]`; anything else becomes `_`. Empty input (or a
@@ -527,6 +545,11 @@ pub fn attach_shot_video(
     if slot == 1 || updated.angle1.is_none() {
         updated.clip_fps = clip_fps.max(1);
     }
+    // The second angle clip's own rate, kept beside it: a view that shows
+    // that clip counts its frames with the rate it really has.
+    if slot == 2 {
+        updated.angle2_clip_fps = Some(clip_fps.max(1));
+    }
     match slot {
         1 => updated.angle1 = Some(file_name.clone()),
         _ => updated.angle2 = Some(file_name.clone()),
@@ -596,26 +619,21 @@ mod tests {
         )
     }
 
-    fn temp_shots_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mlm2pro-shot-store-test-{}-{}-{}",
-            tag,
-            std::process::id(),
-            nanos
-        ));
+    /// The guard and the path together: the guard removes the folder when
+    /// the test drops it, panics included.
+    fn temp_shots_dir(tag: &str) -> (crate::testdirs::TempDirGuard, PathBuf) {
+        let temp_guard =
+            crate::testdirs::TempDirGuard::new(&format!("shot-store-test-{tag}"));
+        let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+        (temp_guard, dir)
     }
 
     const SESSION: &str = "session-20261215-170151";
 
     #[test]
     fn grouped_session_keeps_everything_in_one_folder() {
-        let dir = temp_shots_dir("grouped");
+        let (_keep, dir) = temp_shots_dir("grouped");
         let shots = shots_dir(&dir);
         let clip = dir.join("clip.mp4");
         std::fs::write(&clip, b"0123456789").unwrap();
@@ -672,7 +690,7 @@ mod tests {
 
     #[test]
     fn separate_shots_remember_their_session() {
-        let dir = temp_shots_dir("separate");
+        let (_keep, dir) = temp_shots_dir("separate");
         let shots = shots_dir(&dir);
         let a = sample_shot(1, 0).in_session(SESSION, false);
         let b = sample_shot(2, 5).in_session(SESSION, true);
@@ -693,7 +711,7 @@ mod tests {
 
     #[test]
     fn a_csv_row_is_replaced_in_place() {
-        let dir = temp_shots_dir("csv-row");
+        let (_keep, dir) = temp_shots_dir("csv-row");
         let csv = dir.join("shots.csv");
         // The row of shot 1 is also the end of the one of shot 11.
         let shots = [11, 1, 2].map(|n| sample_shot(n, 0).shot);
@@ -760,7 +778,7 @@ mod tests {
 
     #[test]
     fn save_and_load_roundtrip_newest_first() {
-        let dir = temp_shots_dir("roundtrip");
+        let (_keep, dir) = temp_shots_dir("roundtrip");
         let shots = shots_dir(&dir);
 
         let older = sample_shot(1, 10);
@@ -781,7 +799,7 @@ mod tests {
 
     #[test]
     fn load_shots_skips_corrupt_entries() {
-        let dir = temp_shots_dir("corrupt");
+        let (_keep, dir) = temp_shots_dir("corrupt");
         let shots = shots_dir(&dir);
         let good = sample_shot(5, 42);
         save_shot(&shots, &good).expect("save");
@@ -811,7 +829,7 @@ mod tests {
 
     #[test]
     fn attach_video_fills_angle_slots_in_order() {
-        let dir = temp_shots_dir("attach");
+        let (_keep, dir) = temp_shots_dir("attach");
         let shots = shots_dir(&dir);
         let cache = dir.join("cache");
         std::fs::create_dir_all(&cache).ok();
@@ -862,7 +880,7 @@ mod tests {
     /// each still lands in its own slot, and a clip never overwrites one.
     #[test]
     fn attach_video_honours_the_angle_slot_even_when_it_arrives_first() {
-        let dir = temp_shots_dir("attach-reversed");
+        let (_keep, dir) = temp_shots_dir("attach-reversed");
         let shots = shots_dir(&dir);
 
         let mut stored = sample_shot(10, 5);
@@ -898,7 +916,7 @@ mod tests {
     /// that is still being made, and that clip keeps the swing's frame rate.
     #[test]
     fn a_duplicate_swing_video_leaves_the_impact_slot_free() {
-        let dir = temp_shots_dir("attach-duplicate");
+        let (_keep, dir) = temp_shots_dir("attach-duplicate");
         let shots = shots_dir(&dir);
         let mut stored = sample_shot(12, 5);
         save_shot(&shots, &stored).expect("save");
@@ -913,9 +931,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The Impact Vision clip keeps its own frame rate beside the swing's:
+    /// a view that shows it counts frames at the rate it really has. It
+    /// survives the round trip through the file; an older shot that never
+    /// saved one reads as none, and the shot's one rate stands in for it.
+    #[test]
+    fn the_second_clip_keeps_its_own_frame_rate() {
+        let (_keep, dir) = temp_shots_dir("attach-own-fps");
+        let shots = shots_dir(&dir);
+        let mut stored = sample_shot(11, 5);
+        save_shot(&shots, &stored).expect("save");
+        let clip = dir.join("RIFF_x.mp4");
+        std::fs::write(&clip, b"clip").unwrap();
+        assert_eq!(stored.angle2_clip_fps, None, "a fresh shot has none");
+        let mut attach = |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle);
+
+        assert!(attach(40, Some(1)).unwrap().is_some());
+        assert!(attach(3, Some(2)).unwrap().is_some());
+        assert_eq!(stored.clip_fps, 40, "the swing's rate stays the shot's");
+        assert_eq!(stored.angle2_clip_fps, Some(3), "the impact's own rate");
+
+        let loaded = load_shots(&shots)
+            .into_iter()
+            .find(|s| s.id == stored.id)
+            .expect("loaded");
+        assert_eq!(loaded.angle2_clip_fps, Some(3), "it survives the file");
+        let mut json = serde_json::to_value(&loaded).unwrap();
+        json.as_object_mut().unwrap().remove("angle2_clip_fps");
+        let old: StoredShot = serde_json::from_value(json).unwrap();
+        assert_eq!(old.angle2_clip_fps, None, "an older file reads as none");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn attach_video_rejects_missing_clips() {
-        let dir = temp_shots_dir("attach-missing");
+        let (_keep, dir) = temp_shots_dir("attach-missing");
         let shots = shots_dir(&dir);
         let mut stored = sample_shot(11, 1);
         save_shot(&shots, &stored).expect("save");
@@ -951,31 +1001,12 @@ mod tests {
     }
 
     #[test]
-    fn unique_shot_id_appends_collision_suffixes() {
-        let dir = std::env::temp_dir().join(format!(
-            "mlm2pro-shot-id-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let shots = dir.join("shots");
-        std::fs::create_dir_all(&shots).expect("create shots dir");
-
+    fn shot_id_number_round_trips() {
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_123);
-        let base = unique_shot_id(&shots, SESSION, 7, at);
-        assert_eq!(base, new_shot_id(7, at));
-        assert!(!shot_dir(&shots, &base).exists());
-
-        // Same id taken -> "-1", then "-2", ...
-        std::fs::create_dir_all(shot_dir(&shots, &base)).unwrap();
-        let second = unique_shot_id(&shots, SESSION, 7, at);
-        assert_eq!(second, format!("{base}-1"));
-        std::fs::create_dir_all(shot_dir(&shots, &second)).unwrap();
-        let third = unique_shot_id(&shots, SESSION, 7, at);
-        assert_eq!(third, format!("{base}-2"));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let id = new_shot_id(7, at);
+        assert!(id_carries_number(&id, 7));
+        assert!(!id_carries_number(&id, 8));
+        // A collision suffix does not change the number the id carries.
+        assert!(id_carries_number(&format!("{id}-1"), 7));
     }
 }

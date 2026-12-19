@@ -191,7 +191,7 @@ impl UsbBridgePrompt {
         ui.horizontal(|ui| {
             match usb::detect_usb_device_ip() {
                 Some(ip) => {
-                    theme::pill(ui, "USB link ready", theme::OK);
+                    theme::pill(ui, "USB link ready", theme::good(ui.ctx()));
                     ui.label(egui::RichText::new(format!("Device at {ip}")).weak().size(13.0));
                 }
                 None => {
@@ -275,7 +275,7 @@ impl UsbBridgePrompt {
                         ui.label("Enter your Mac password in the Terminal window.");
                     }
                     Some(Err(e)) => {
-                        ui.label(egui::RichText::new(e).color(theme::DANGER));
+                        ui.label(egui::RichText::new(e).color(theme::error(ui.ctx())));
                     }
                     None => {}
                 }
@@ -367,7 +367,8 @@ mod tests {
     }
 
     fn fits_the_smallest_window(bridge: UsbBridge) {
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("usb-bridge-fits");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-usb-bridge-fits-{bridge:?}-{}",
             std::process::id()
         ));

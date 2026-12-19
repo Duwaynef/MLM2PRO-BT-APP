@@ -2,7 +2,7 @@ use crate::launch_monitor::{ArmIntent, MonitorAction, MonitorCommand, MonitorUiC
 use crate::measurement::{format_shots_csv, ShotRecord};
 use crate::state::{BackendCommand, SimulatorPhase, Tournament, UiState};
 use crate::ui::{sessions, shot_metrics, theme};
-use crate::ui::{status_banner, status_banner_with, AppShell};
+use crate::ui::AppShell;
 use chrono::Local;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
@@ -11,12 +11,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Why a test-shot button is greyed out, and where to turn it off.
-const TOURNAMENT_OFF_HINT: &str =
+/// Why a test-shot button is greyed out, and where to turn it off. Shared
+/// with the tablet page, which refuses the same way with the same words.
+pub(crate) const TOURNAMENT_OFF_HINT: &str =
     "Test shots are off in Tournament Mode. Turn it off in Settings, Simulator section.";
 
 /// Why a test-shot button is greyed out under Pureplay's written permission.
-const PUREPLAY_OFF_HINT: &str = "Not sent to Pureplay.";
+pub(crate) const PUREPLAY_OFF_HINT: &str = "Not sent to Pureplay.";
+
+/// How long the test shot button must be held to open Advanced Test Shot.
+pub(crate) const ADVANCED_TEST_SHOT_HOLD: Duration = Duration::from_secs(5);
 
 /// A banner narrower than this is the minimum-width card: the round's badge
 /// shortens so the one-line status keeps as much of itself as it can. The
@@ -24,6 +28,46 @@ const PUREPLAY_OFF_HINT: &str = "Not sent to Pureplay.";
 /// does not fit truncates with an ellipsis, its hover carries the whole
 /// text, and the card's height stays put whatever the status says.
 pub(crate) const NARROW_BANNER_WIDTH: f32 = 320.0;
+
+// The cards and their control rows as the last frame laid them out, so the
+// fit test can check the Home cards' rules without pixels: no card has more
+// than two rows of controls under the banner, in any state and at any size,
+// and the three cards always share the same top, bottom and height — and
+// width, side by side — none bigger than another.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HOME_CARDS: std::cell::RefCell<Vec<(&'static str, egui::Rect)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// One vertical band per control row, per card, with the number of
+    /// cells the row was laid out in: the cards' fixed grids (Simulator 2x2,
+    /// launch monitor 2x3, Putting 2x2) are checked from these.
+    pub(crate) static HOME_ROWS: std::cell::RefCell<Vec<(&'static str, f32, f32, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The simulator card's choice: where it sits, what it shows and what
+    /// its hover carries.
+    pub(crate) static HOME_CHOICE: std::cell::RefCell<
+        Vec<(egui::Rect, String, String)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+    /// The Putting card's Auto Close button: the button rect and whether it
+    /// was on, so the test can check the footprint never shifts between the
+    /// states — a plain button like its neighbours, the state lives in its
+    /// text.
+    pub(crate) static HOME_AUTO_BTN:
+        std::cell::RefCell<Vec<(egui::Rect, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The collapsed cards' clickable names: which card and the rect the
+    /// click has to land in, so the fit test can click them like a user.
+    pub(crate) static HOME_TITLES:
+        std::cell::RefCell<Vec<(HomeChip, egui::Rect)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Note one control row of `card`: its vertical band and its cell count, in
+/// viewport coordinates.
+#[cfg(test)]
+pub(crate) fn note_card_rows(card: &'static str, top: f32, bottom: f32, cols: usize) {
+    HOME_ROWS.with(|rows| rows.borrow_mut().push((card, top, bottom, cols)));
+}
 /// The status banner's text size: the same on every card's banner.
 pub(crate) const STATUS_FONT: f32 = 16.0;
 /// The relay's half of the badge's hover when the relay is on.
@@ -31,6 +75,16 @@ const RELAY_HOVER: &str =
     "Tournament Mode is on and the relay is on: shots from the relay cannot be checked.";
 
 pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    #[cfg(test)]
+    {
+        // The fit test reads the last frame's cards and rows: start every
+        // frame with a clean list.
+        HOME_CARDS.with(|c| c.borrow_mut().clear());
+        HOME_ROWS.with(|r| r.borrow_mut().clear());
+        HOME_CHOICE.with(|c| c.borrow_mut().clear());
+        HOME_AUTO_BTN.with(|c| c.borrow_mut().clear());
+        HOME_TITLES.with(|t| t.borrow_mut().clear());
+    }
     let total_width = ui.available_width();
     let spacing = 8.0;
     // Exact one-third of the available width (no min floor) so the three
@@ -38,22 +92,61 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let card_width = (total_width - spacing * 2.0) / 3.0;
     let ctx = ui.ctx().clone();
 
-    // Single shared open/closed state for all three panels, driven by one
-    // global toggle (no per-card minimize buttons).
-    let cards_open = ctx
-        .data(|d| d.get_temp::<bool>(egui::Id::new("home_cards_open")))
-        .unwrap_or(true);
+    // The three status cards' state is a saved setting: drawn, collapsed to
+    // their headers, or replaced by chips in the toolbar.
+    let cards_state = state.settings.home_panels.cards_state;
+    let collapsed = cards_state == crate::settings::HomeCardsState::Collapsed;
+    let cards_open = !collapsed
+        && ctx
+            .data(|d| d.get_temp::<bool>(egui::Id::new("home_cards_open")))
+            .unwrap_or(true);
+    if cards_state != crate::settings::HomeCardsState::TopBar {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            simulator_card(app, ui, state, card_width, cards_open);
+            monitor_card(app, &ctx, ui, state, card_width, cards_open);
+            putting_card(app, ui, state, card_width, cards_open);
+        });
+        if collapsed {
+            // A collapsed card's name opens that section's controls; the
+            // popup floats over the frame, so nothing behind moves and the
+            // cards stay collapsed.
+            collapsed_card_popup(app, &ctx, state);
+        } else {
+            // The state never outlives the collapsed view it belongs to.
+            ctx.data_mut(|d| {
+                d.insert_temp::<Option<HomeChip>>(
+                    egui::Id::new("home_collapsed_popup"),
+                    None,
+                );
+            });
+        }
+        ui.add_space(12.0);
+    }
 
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = spacing;
+    // ── Hero metrics + Shot Data ────────────────────────────────────────
+    render_hero_metrics(app, ui, state, collapsed);
+    ui.add_space(12.0);
+    render_shot_card(app, ui, state);
+}
 
-        // ── Simulator Software card ─────────────────────────────────────
+/// The Simulator software card: header, status banner with its badges and
+/// the simulator's buttons. The top bar's chip popup reuses it as it is.
+pub fn simulator_card(
+    app: &mut AppShell,
+    ui: &mut egui::Ui,
+    state: &UiState,
+    card_width: f32,
+    cards_open: bool,
+) {
+    // ── Simulator Software card ─────────────────────────────────────
         collapsible_card(
             ui,
             card_width,
             cards_open,
+            "simulator",
             |ui| {
-                card_header_row(ui, "Simulator", |ui| {
+                card_header_row(ui, "Simulator", HomeChip::Simulator, !cards_open, |ui| {
                     theme::pill(ui, &state.gspro_handed, egui::Color32::DARK_GREEN);
                     ui.strong("HAND:");
                     ui.add_space(8.0);
@@ -76,14 +169,20 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 // width; a long status truncates (its hover carries the rest)
                 // instead of shrinking below them.
                 let size = STATUS_FONT;
-                status_banner_with(ui, &state.gspro_status, size, |ui, banner_bg| {
+                let sim_bar = crate::status::SimulatorBar::from(state.simulator_link.phase);
+                theme::status_banner_toned(
+                    ui,
+                    sim_bar.phrase(),
+                    sim_bar.tone(),
+                    size,
+                    |ui, banner_bg| {
                     let (base_text, base_hover, fill) = match state.tournament {
                         Tournament::Locked => (
                             if narrow { "Round" } else { "Tournament round" },
                             "A recorded Pureplay round is running: only \
                              measured shots can go out, and test shots and \
                              relay shots are refused.",
-                            palette.readable(theme::OK),
+                            palette.readable(palette.good),
                         ),
                         Tournament::On => (
                             "Tournament",
@@ -95,14 +194,14 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         ),
                         // A relay warning without a tournament is not a state
                         // the app can reach; nothing shows.
-                        Tournament::Off => ("", "", theme::WARN),
+                        Tournament::Off => ("", "", palette.warning),
                     };
                     if !base_text.is_empty() {
                         let (text, hover, fill) = if relay {
                             (
                                 format!("{base_text}!"),
                                 format!("{base_hover} {RELAY_HOVER}"),
-                                palette.readable(theme::WARN),
+                                palette.readable(palette.warning),
                             )
                         } else {
                             (base_text.to_string(), base_hover.to_string(), fill)
@@ -110,18 +209,85 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         theme::small_badge(ui, &text, fill, &hover, banner_bg);
                     }
                     ui.add_space(4.0);
-                });
+                },
+                // The driver's own words stay on the desktop, in the hover;
+                // the banner and the phone show the fixed phrase.
+                &state.gspro_status,
+            );
             },
             |ui| {
                 ui.add_space(8.0);
 
-                // One button row that follows the search: the same two
-                // slots in every phase, so nothing jumps between states.
-                // Cancel and Disconnect stop the search.
+                // One control row for the search and the choice, in the
+                // card's fixed two cells: the phase button on the left, the
+                // menu on the right — the same two cells in every phase, so
+                // nothing jumps and no cell is ever added. The menu wears
+                // the buttons' look and shows the live choice; once
+                // connected it shows the connected simulator's name, its
+                // port on the hover, even when the choice is Auto — the
+                // name never needs a column of its own. The phase button
+                // carries the search's state: Connect, Cancel while the
+                // search runs (the chooser window is open while Choosing and
+                // cancels it), Disconnect once connected. While the link is
+                // busy the menu waits and says what to do first; the
+                // Settings page's menu stays available in every phase.
+                let phase = state.simulator_link.phase;
+                let current = state.settings.open_connect.simulator;
+                let choice_enabled = phase == SimulatorPhase::Idle;
+                let waiting_hover = match phase {
+                    SimulatorPhase::Idle => "",
+                    SimulatorPhase::Looking => {
+                        "Looking for a simulator: wait for it to finish, or cancel it, to change the choice."
+                    }
+                    SimulatorPhase::Choosing => {
+                        "A list of simulators is open: pick one there, or cancel the search, to change the choice."
+                    }
+                    SimulatorPhase::Connecting => {
+                        "Connecting: wait for it to finish to change the choice."
+                    }
+                    SimulatorPhase::Connected => "Disconnect first to change the simulator.",
+                };
+                // The menu's text: the connected simulator's name once the
+                // link is up, the setting's label otherwise; the hover
+                // carries the name and the port once connected, and the
+                // whole label otherwise. The discovered labels already
+                // carry their port, so the button shows the name and the
+                // hover the port — never the port twice.
+                let (menu_label, menu_hover) = if phase == SimulatorPhase::Connected {
+                    let full = state
+                        .simulator
+                        .as_ref()
+                        .map(|t| t.label.as_str())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or("Simulator")
+                        .to_string();
+                    match state.simulator.as_ref() {
+                        Some(t) => {
+                            let suffix = format!(" (port {})", t.port);
+                            let name =
+                                full.strip_suffix(&suffix).unwrap_or(full.as_str()).to_string();
+                            let hover = if full.ends_with(&suffix) {
+                                full.clone()
+                            } else {
+                                format!("{full}{suffix}")
+                            };
+                            (name, hover)
+                        }
+                        None => (full.clone(), full.clone()),
+                    }
+                } else {
+                    (current.label().to_string(), current.label().to_string())
+                };
+                let mut picked = current;
+                #[cfg(test)]
+                let row_top = ui.cursor().min.y;
                 ui.columns(2, |cols| {
-                    match state.simulator_link.phase {
+                    match phase {
                         SimulatorPhase::Idle => {
-                            if full_btn(&mut cols[0], "Connect").clicked() {
+                            if full_btn(&mut cols[0], "Connect")
+                                .on_hover_text("Connect to the simulator")
+                                .clicked()
+                            {
                                 app.ctx.send(BackendCommand::ConnectGsPro);
                             }
                         }
@@ -134,13 +300,10 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             }
                         }
                         SimulatorPhase::Choosing => {
-                            if full_btn(&mut cols[0], "Choose...")
-                                .on_hover_text("Open the list of simulators")
-                                .clicked()
-                            {
-                                app.open_simulator_chooser(&ctx);
-                            }
-                            if full_btn(&mut cols[1], "Cancel")
+                            // The chooser window is open with the list and
+                            // its own buttons (sync_chooser_window); this
+                            // cell cancels the search.
+                            if full_btn(&mut cols[0], "Cancel")
                                 .on_hover_text("Stop looking for a simulator")
                                 .clicked()
                             {
@@ -148,33 +311,64 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             }
                         }
                         SimulatorPhase::Connected => {
-                            // The connected simulator's label, in the first
-                            // slot; Disconnect in the second.
-                            let label = state
-                                .simulator
-                                .as_ref()
-                                .map(|t| t.label.as_str())
-                                .filter(|label| !label.is_empty())
-                                .unwrap_or("Simulator");
-                            let width = cols[0].available_width();
-                            cols[0].allocate_ui_with_layout(
-                                egui::vec2(width, 36.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(egui::RichText::new(label).strong())
-                                            .truncate(),
-                                    );
-                                },
-                            );
-                            if full_btn(&mut cols[1], "Disconnect").clicked() {
+                            if full_btn(&mut cols[0], "Disconnect")
+                                .on_hover_text("Disconnect from the simulator")
+                                .clicked()
+                            {
                                 app.ctx.send(BackendCommand::DisconnectGsPro);
                             }
                         }
                     }
+                    // The choice, in the second cell: drawn exactly like
+                    // the card's buttons — same height, fill, border,
+                    // radius, text size and colour, hover, pressed and
+                    // disabled looks included — with a small caret at the
+                    // right so it still reads as a menu. The opened list is
+                    // a normal list of choices.
+                    let resp = choice_button(&mut cols[1], &menu_label, choice_enabled);
+                    #[cfg(test)]
+                    HOME_CHOICE.with(|c| {
+                        c.borrow_mut().push((resp.rect, menu_label.clone(), menu_hover.clone()))
+                    });
+                    if resp.clicked() {
+                        cols[1].ctx().memory_mut(|m| {
+                            m.toggle_popup(egui::Id::new("home_sim_choice_list"))
+                        });
+                    }
+                    egui::popup_below_widget(
+                        &cols[1],
+                        egui::Id::new("home_sim_choice_list"),
+                        &resp,
+                        egui::popup::PopupCloseBehavior::CloseOnClick,
+                        |ui| {
+                            for option in crate::settings::Simulator::ALL {
+                                ui.selectable_value(&mut picked, option, option.label());
+                            }
+                        },
+                    );
+                    if choice_enabled {
+                        resp.on_hover_text(&menu_hover);
+                    } else if phase == SimulatorPhase::Connected {
+                        resp.on_disabled_hover_text(format!("{waiting_hover} {menu_hover}"));
+                    } else {
+                        resp.on_disabled_hover_text(waiting_hover);
+                    }
                 });
-                ui.add_space(6.0);
+                if picked != current {
+                    // The same function the Settings page's menu and the
+                    // phone page's row go through: what the choice being
+                    // left had is remembered, and this one takes its path
+                    // and port — or its defaults the first time.
+                    app.ctx
+                        .update_settings(|s| s.apply_simulator(picked));
+                }
+                #[cfg(test)]
+                note_card_rows("simulator", row_top, ui.cursor().min.y, 2);
 
+                // The second control row: the test shots and the start.
+                ui.add_space(6.0);
+                #[cfg(test)]
+                let row2_top = ui.cursor().min.y;
                 ui.columns(2, |cols| {
                     // Test shots: greyed out while Tournament Mode is on or
                     // while a Pureplay simulator is the one connected —
@@ -193,7 +387,7 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             .on_disabled_hover_text(PUREPLAY_OFF_HINT)
                     } else {
                         full_btn(&mut cols[0], "Send Test Shot").on_hover_text(
-                            "Click for random test shot; hold 2s or right-click for Advanced Test Shot",
+                            "Click for random test shot; hold 5s for Advanced Test Shot",
                         )
                     };
                     if !tournament_on && !pureplay {
@@ -201,7 +395,7 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         if (primary_down || !test_resp.is_pointer_button_down_on())
                             && app
                                 .test_shot_hold
-                                .update(&test_resp, Duration::from_secs(2))
+                                .update(&test_resp, ADVANCED_TEST_SHOT_HOLD)
                         {
                             app.test_shot_hold_suppress_click = true;
                             app.show_advanced_test_shot = true;
@@ -213,9 +407,6 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         } else if !test_resp.is_pointer_button_down_on() {
                             app.test_shot_hold_suppress_click = false;
                         }
-                        if test_resp.secondary_clicked() {
-                            app.show_advanced_test_shot = true;
-                        }
                     } else {
                         // A disabled button takes no press: forget any hold.
                         app.test_shot_hold_suppress_click = false;
@@ -225,17 +416,36 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         app.ctx.send(BackendCommand::StartGsPro);
                     }
                 });
+                #[cfg(test)]
+                note_card_rows("simulator", row2_top, ui.cursor().min.y, 2);
             },
         );
+}
 
-        // ── Launch monitor card ────────────────────────────────────────────
+/// The launch monitor card: header pills, status banner and the monitor's
+/// actions. The top bar's chip popup reuses it as it is.
+pub fn monitor_card(
+    app: &mut AppShell,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &UiState,
+    card_width: f32,
+    cards_open: bool,
+) {
+    // ── Launch monitor card ────────────────────────────────────────────
         let mut clicked = None;
         collapsible_card(
             ui,
             card_width,
             cards_open,
+            "monitor",
             |ui| {
-                card_header_row(ui, app.monitor.short_name, |ui| {
+                card_header_row(
+                    ui,
+                    app.monitor.short_name,
+                    HomeChip::Monitor,
+                    !cards_open,
+                    |ui| {
                     let rssi_text = if state.lm_rssi.is_empty() {
                         "Signal --".to_string()
                     } else {
@@ -244,7 +454,7 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     let rssi_bg = if state.lm_rssi.is_empty() {
                         theme::MUTED
                     } else {
-                        theme::rssi_color(&state.lm_rssi)
+                        theme::rssi_color(ui.ctx(), &state.lm_rssi)
                     };
                     theme::pill(ui, &rssi_text, rssi_bg);
 
@@ -256,7 +466,7 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     let batt_bg = if state.lm_battery.is_empty() {
                         theme::MUTED
                     } else {
-                        theme::battery_color(&state.lm_battery)
+                        theme::battery_color(ui.ctx(), &state.lm_battery)
                     };
                     theme::battery_pill(ui, &batt_text, batt_bg, state.lm_charging);
                     let cx = MonitorUiContext {
@@ -266,7 +476,22 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     app.monitor_panel.home_pills(ui, &cx);
                 });
                 ui.add_space(6.0);
-                status_banner(ui, &state.lm_status);
+                let mstatus = app.ctx.monitor_status();
+                let mon_bar = crate::status::MonitorBar::from(
+                    state
+                        .monitor_link
+                        .or_else(|| mstatus.as_ref().map(|s| s.link)),
+                    mstatus.as_ref().map(|s| s.armed).unwrap_or(false),
+                    state.arm_unconfirmed,
+                );
+                theme::status_banner_toned(
+                    ui,
+                    mon_bar.phrase(),
+                    mon_bar.tone(),
+                    16.0,
+                    |_ui, _bg| {},
+                    &state.lm_status,
+                );
             },
             |ui| {
                 ui.add_space(8.0);
@@ -296,6 +521,8 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     if row > 0 {
                         ui.add_space(6.0);
                     }
+                    #[cfg(test)]
+                    let row_top = ui.cursor().min.y;
                     ui.columns(3, |cols| {
                         for (col, action) in cols.iter_mut().zip(actions) {
                             let mut button = full_btn(col, action.label);
@@ -307,6 +534,8 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             }
                         }
                     });
+                    #[cfg(test)]
+                    note_card_rows("monitor", row_top, ui.cursor().min.y, 3);
                 }
             },
         );
@@ -316,32 +545,52 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 state,
             };
             let held_back = matches!(command, MonitorCommand::Connect)
-                && app.monitor_panel.intercept_connect(&ctx, &cx);
+                && app.monitor_panel.intercept_connect(ctx, &cx);
             if !held_back {
                 app.ctx.send(command);
             }
         }
+}
 
-        // ── Putting card ────────────────────────────────────────────────
+/// The Putting card: header, status banner and the putting buttons. The top
+/// bar's chip popup reuses it as it is.
+pub fn putting_card(
+    app: &mut AppShell,
+    ui: &mut egui::Ui,
+    state: &UiState,
+    card_width: f32,
+    cards_open: bool,
+) {
+    // ── Putting card ────────────────────────────────────────────────
         collapsible_card(
             ui,
             card_width,
             cards_open,
+            "putting",
             |ui| {
-                card_header_row(ui, "Putting", |ui| {
+                card_header_row(ui, "Putting", HomeChip::Putting, !cards_open, |ui| {
                     let (label, color) = if state.putting_enabled {
-                        ("Enabled", theme::OK)
+                        ("Enabled", theme::good(ui.ctx()))
                     } else {
                         ("Disabled", theme::MUTED)
                     };
                     theme::pill(ui, label, color);
                 });
                 ui.add_space(6.0);
-                status_banner(ui, &state.putting_status);
+                theme::status_banner_toned(
+                    ui,
+                    state.putting_bar.phrase(),
+                    state.putting_bar.tone(),
+                    16.0,
+                    |_ui, _bg| {},
+                    "",
+                );
             },
             |ui| {
                 ui.add_space(8.0);
 
+                #[cfg(test)]
+                let row_top = ui.cursor().min.y;
                 ui.columns(2, |cols| {
                     if full_btn(&mut cols[0], "Connect").clicked() {
                         app.ctx.send(BackendCommand::PuttingEnable);
@@ -350,16 +599,30 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         app.ctx.send(BackendCommand::PuttingDisable);
                     }
                 });
+                #[cfg(test)]
+                note_card_rows("putting", row_top, ui.cursor().min.y, 2);
                 ui.add_space(6.0);
 
+                #[cfg(test)]
+                let row2_top = ui.cursor().min.y;
                 ui.columns(2, |cols| {
+                    // A plain button of the buttons' look, like its
+                    // neighbours: the state lives in its text ("Auto Close:
+                    // On" / "Off"), the cell and the footprint stay the
+                    // same in both states. The second cell stays empty:
+                    // Advanced Test Shot has no button of its own any more
+                    // — it opens by holding the test shot button for five
+                    // seconds — and an empty cell stays empty.
                     let auto_close = state.settings.putting.only_launch_when_putting;
                     let label = if auto_close {
                         "Auto Close: On"
                     } else {
                         "Auto Close: Off"
                     };
-                    if full_btn(&mut cols[0], label)
+                    let resp = full_btn(&mut cols[0], label);
+                    #[cfg(test)]
+                    HOME_AUTO_BTN.with(|d| d.borrow_mut().push((resp.rect, auto_close)));
+                    if resp
                         .on_hover_text(
                             "When on, putting opens with the camera as soon as the simulator \
                              selects the putter, and closes for every other club",
@@ -368,32 +631,19 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     {
                         app.ctx.send(BackendCommand::PuttingToggleAutoClose);
                     }
-                    // The advanced dialog is a test-shot entry too: greyed
-                    // out while Tournament Mode is on, or under Pureplay's
-                    // written permission.
-                    if state.tournament.active() {
-                        disabled_btn(&mut cols[1], "Advanced Test Shot")
-                            .on_disabled_hover_text(TOURNAMENT_OFF_HINT);
-                    } else if state.pureplay_simulator_active() {
-                        disabled_btn(&mut cols[1], "Advanced Test Shot")
-                            .on_disabled_hover_text(PUREPLAY_OFF_HINT);
-                    } else if full_btn(&mut cols[1], "Advanced Test Shot").clicked() {
-                        app.show_advanced_test_shot = true;
-                    }
                 });
+                #[cfg(test)]
+                note_card_rows("putting", row2_top, ui.cursor().min.y, 2);
             },
         );
-    });
-
-    ui.add_space(12.0);
-
-    // ── Hero metrics + Shot Data ────────────────────────────────────────
-    render_hero_metrics(app, ui, state);
-    ui.add_space(12.0);
-    render_shot_card(app, ui, state);
 }
 
-fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+fn render_hero_metrics(
+    app: &mut AppShell,
+    ui: &mut egui::Ui,
+    state: &UiState,
+    collapsed: bool,
+) {
     // Not the one of an earlier session that is merely being looked at.
     let latest_shot = state
         .shots
@@ -405,10 +655,11 @@ fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         // and the shot table's rows, so the card starts collapsed there and
         // the chevron opens it; everywhere else it starts open.
         let default_open = ui.ctx().screen_rect().height() >= 640.0;
-        let open = ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(egui::Id::new("home_last_shot_open")))
-            .unwrap_or(default_open);
+        let open = !collapsed
+            && ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(egui::Id::new("home_last_shot_open")))
+                .unwrap_or(default_open);
         ui.horizontal(|ui| {
             if ui
                 .small_button(if open { "v" } else { "^" })
@@ -430,6 +681,15 @@ fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             {
                 app.open_last_shot_window(ui.ctx());
             }
+            if ui
+                .button("Customize")
+                .on_hover_text(
+                    "Choose which values this panel shows, in which order, and how much room they get",
+                )
+                .clicked()
+            {
+                toggle_home_customize(ui.ctx(), HomeCard::Panel);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak(match latest_shot {
                     Some(_) => "most recent measurement",
@@ -437,16 +697,27 @@ fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 });
             });
         });
+        if home_customize_open(ui.ctx()) == Some(HomeCard::Panel) {
+            home_customize_popup(ui.ctx(), &app.ctx, state, HomeCard::Panel);
+        }
         if !open {
             return;
         }
         ui.add_space(8.0);
 
-        // Every measured value of the shot — the same list the replay player
-        // and the Last Shot window show. A value that was not measured gets
-        // no tile; a shot without any says so instead of filling the card.
-        let metrics: Vec<shot_metrics::ShotMetric> =
+        // The picked values in their order — the same list the Customize
+        // popup edits. A value that was not measured gets no tile; a shot
+        // without any says so instead of filling the card.
+        let pick = &state.settings.home_panels.last_shot_panel;
+        let scale = pick.density.scale();
+        let tiles: Vec<shot_metrics::ShotMetric> =
             latest_shot.map(shot_metrics::tiles).unwrap_or_default();
+        let ordered: Vec<&shot_metrics::ShotMetric> = pick
+            .values
+            .iter()
+            .filter_map(|id| tiles.iter().find(|t| t.id == Some(*id)))
+            .collect();
+        let metrics: Vec<&shot_metrics::ShotMetric> = ordered;
         if metrics.is_empty() {
             if latest_shot.is_some() {
                 ui.weak("No measured values for this shot.");
@@ -455,12 +726,13 @@ fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         }
 
         let available = ui.available_width();
-        // About 150 px per tile and more columns as the width allows (8 at
-        // 1280, 6 at 960). The tile grid never grows past three rows of its
-        // own: the shot table below keeps its rows, so anything past the cap
-        // scrolls inside this card and no value is lost.
-        let cols = ((available / 152.0).round() as usize).clamp(4, 10);
-        let cell_w = (((available - 8.0 * (cols as f32 - 1.0)) / cols as f32)
+        // About 150 px per tile at today's density and more columns as the
+        // width allows; the density scales the tile and its room. The tile
+        // grid never grows past three rows of its own: the shot table below
+        // keeps its rows, so anything past the cap scrolls inside this card
+        // and no value is lost.
+        let cols = ((available / (152.0 * scale)).round() as usize).clamp(4, 10);
+        let cell_w = (((available - 8.0 * scale * (cols as f32 - 1.0)) / cols as f32)
             - theme::tile_chrome(ui.ctx()))
         .max(40.0);
         let rows = metrics.len().div_ceil(cols);
@@ -471,15 +743,16 @@ fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         } else {
             3.0
         };
-        let reserve = 36.0 + table_rows * 32.0 + 28.0 + 6.0;
+        let table_scale = state.settings.home_panels.shots_table.density.scale();
+        let reserve = 36.0 + table_rows * 32.0 * table_scale + 28.0 + 6.0;
         let max_h = (ui.available_height() - reserve).max(96.0);
         let tile_grid = |ui: &mut egui::Ui, count: usize| {
             for (row, chunk) in metrics.chunks(cols).take(count).enumerate() {
                 if row > 0 {
-                    ui.add_space(6.0);
+                    ui.add_space(6.0 * scale);
                 }
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 8.0 * scale;
                     for metric in chunk {
                         let response = theme::metric_tile(
                             ui,
@@ -487,6 +760,7 @@ fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             &metric.value,
                             metric.unit,
                             cell_w,
+                            scale,
                         );
                         if let Some(hover) = metric.hover {
                             response.on_hover_text(hover);
@@ -499,7 +773,7 @@ fn render_hero_metrics(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         // whole rows fit the cap — the clip must never show half a tile —
         // and the rows past the cap stay behind "Show all", so no value is
         // lost and the shot table keeps its rows.
-        let whole = (((max_h + 6.0) / 52.0).floor() as usize).clamp(1, rows);
+        let whole = (((max_h + 6.0 * scale) / (52.0 * scale)).floor() as usize).clamp(1, rows);
         let show_all = ui.ctx().data_mut(|d| {
             *d.get_temp::<bool>(egui::Id::new("home_tiles_show_all"))
                 .get_or_insert(false)
@@ -525,6 +799,15 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     theme::card(ui).show(ui, |ui| {
         ui.horizontal(|ui| {
             theme::section_title(ui, "Shot Data");
+            if ui
+                .button("Customize")
+                .on_hover_text(
+                    "Choose which columns this table shows, in which order, and how much room they get",
+                )
+                .clicked()
+            {
+                toggle_home_customize(ui.ctx(), HomeCard::Table);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let export_label = match app.export_feedback {
                     Some((true, _)) => "Exported!",
@@ -575,6 +858,9 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         let asked_for = app.confirm_clear_shots.as_ref();
         if asked_for.is_some_and(|list| !Arc::ptr_eq(list, &state.shot_store)) {
             app.confirm_clear_shots = None;
+        }
+        if home_customize_open(ui.ctx()) == Some(HomeCard::Table) {
+            home_customize_popup(ui.ctx(), &app.ctx, state, HomeCard::Table);
         }
         if app.confirm_clear_shots.is_some() {
             render_clear_choice(app, ui, state);
@@ -637,7 +923,13 @@ fn render_clear_choice(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
 /// [`theme::section_title`]). The header never wraps to a second line: if
 /// the space left over is too narrow, the title font steps down (18->11px)
 /// and, only as a last resort, ellipsizes.
-fn card_header_row(ui: &mut egui::Ui, title: &str, pills: impl FnOnce(&mut egui::Ui)) {
+fn card_header_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    which: HomeChip,
+    collapsed: bool,
+    pills: impl FnOnce(&mut egui::Ui),
+) {
     let row = egui::Layout::right_to_left(egui::Align::Center);
     ui.with_layout(row, |ui| {
         // Added first -> flush with the right edge of the card.
@@ -649,8 +941,12 @@ fn card_header_row(ui: &mut egui::Ui, title: &str, pills: impl FnOnce(&mut egui:
         let title_area = ui.available_size_before_wrap().x;
         let bar_w = 3.5;
         let gap = 4.0;
+        // A collapsed card's name is the button that opens its controls
+        // and carries a little arrow after it: reserve the arrow's strip
+        // so the name still never spills past the card.
+        let arrow_w = if collapsed { 16.0 } else { 0.0 };
         // Reserve the accent bar's strip so it can never spill past the card.
-        let max_text_w = (title_area - bar_w - gap).max(0.0);
+        let max_text_w = (title_area - bar_w - gap - arrow_w).max(0.0);
 
         // One title size for every card; a title too long for its room
         // truncates instead of shrinking below the other cards.
@@ -666,11 +962,23 @@ fn card_header_row(ui: &mut egui::Ui, title: &str, pills: impl FnOnce(&mut egui:
         if galley.size().x > max_text_w {
             galley = layout_title(18.0, egui::TextWrapMode::Truncate);
         }
+        // The painted title's width, for the arrow that follows it.
+        let title_w = galley.size().x;
 
         // Allocate the full title area so the accent bar sits exactly at the
         // card's left edge (RTL placement: the rect's right edge is the cursor).
+        // A collapsed card's name is a button: it opens the section's
+        // controls, the way the top bar's chip does; an open card's name
+        // stays what it always was.
+        let sense = if collapsed {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
         let desired = egui::vec2(title_area.max(0.0), galley.size().y.max(20.0));
-        let (rect, _) = ui.allocate_at_least(desired, egui::Sense::hover());
+        let (rect, resp) = ui.allocate_at_least(desired, sense);
+        let palette = theme::Palette::of(ui.ctx());
+        let hovered = collapsed && resp.hovered();
 
         ui.painter().rect_filled(
             egui::Rect::from_min_size(
@@ -678,7 +986,7 @@ fn card_header_row(ui: &mut egui::Ui, title: &str, pills: impl FnOnce(&mut egui:
                 egui::vec2(bar_w, 18.0),
             ),
             2.0,
-            theme::Palette::of(ui.ctx()).accent,
+            palette.accent,
         );
         ui.painter().galley(
             egui::pos2(
@@ -686,19 +994,71 @@ fn card_header_row(ui: &mut egui::Ui, title: &str, pills: impl FnOnce(&mut egui:
                 rect.center().y - galley.size().y / 2.0,
             ),
             galley,
-            ui.visuals().text_color(),
+            if hovered {
+                palette.accent
+            } else {
+                ui.visuals().text_color()
+            },
         );
+        if collapsed {
+            // The little triangle after the name, and the pointing hand on
+            // hover: the name shows it is clickable. A painted triangle,
+            // not a glyph: the default font has no right-pointing triangle.
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let tri_w = 5.0;
+            let tri_h = 9.0;
+            let cx = rect.min.x + bar_w + gap + title_w + 8.0;
+            let cy = rect.center().y;
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(cx, cy - tri_h / 2.0),
+                    egui::pos2(cx + tri_w, cy),
+                    egui::pos2(cx, cy + tri_h / 2.0),
+                ],
+                if hovered {
+                    palette.accent
+                } else {
+                    ui.visuals().weak_text_color()
+                },
+                egui::Stroke::NONE,
+            ));
+            if resp.clicked() {
+                // Opens this section's popup — or closes it again when it
+                // is the one already open. The rect anchors the popup
+                // under the name.
+                ui.ctx().data_mut(|d| {
+                    let open = d
+                        .get_temp::<Option<HomeChip>>(egui::Id::new("home_collapsed_popup"))
+                        .flatten();
+                    d.insert_temp(
+                        egui::Id::new("home_collapsed_popup"),
+                        if open == Some(which) {
+                            None
+                        } else {
+                            Some(which)
+                        },
+                    );
+                    d.insert_temp(egui::Id::new("home_collapsed_rect"), rect);
+                });
+            }
+            #[cfg(test)]
+            HOME_TITLES.with(|t| t.borrow_mut().push((which, rect)));
+        }
     });
 }
 
+#[cfg_attr(not(test), allow(unused_variables))]
 fn collapsible_card(
     ui: &mut egui::Ui,
     width: f32,
     open: bool,
+    name: &'static str,
     header: impl FnOnce(&mut egui::Ui),
     body: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.allocate_ui_with_layout(
+    let inner = ui.allocate_ui_with_layout(
         egui::vec2(width, 0.0),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
@@ -714,36 +1074,13 @@ fn collapsible_card(
             });
         },
     );
+    #[cfg(test)]
+    HOME_CARDS.with(|cards| cards.borrow_mut().push((name, inner.response.rect)));
+    #[cfg(not(test))]
+    drop(inner);
 }
 
 /// Columns of the shot table, and the widest text each usually has.
-const SHOT_COLUMNS: [(&str, &str); 24] = [
-    ("Shot", "000"),
-    ("Result", "Invalid"),
-    ("Club", "PT"),
-    ("Smash", "0.00 ×"),
-    ("Club Speed", "000.00 mph"),
-    ("Ball Speed", "000.00 mph"),
-    ("Spin Axis", "-00.0 °"),
-    ("Spin Rate", "00000 rpm"),
-    ("HLaunch", "-00.0 °"),
-    ("VLaunch", "-00.0 °"),
-    ("Back Spin", "00000 rpm"),
-    ("Side Spin", "-0000 rpm"),
-    ("Attack", "-00.0 °"),
-    ("Path", "-00.0 °"),
-    ("Carry", "000 yd"),
-    ("Total", "000 yd"),
-    ("Side Carry", "-00 yd"),
-    ("Apex", "00 yd"),
-    ("Descent", "-00.0 °"),
-    ("Face", "-00.0 °"),
-    ("Loft", "00.0 °"),
-    ("Impact H", "-0.00 in"),
-    ("Impact V", "-0.00 in"),
-    ("Replay", ""),
-];
-
 /// Widths of the columns of the shot table.
 ///
 /// A resizable table keeps its widths whatever happens to the window. This gives
@@ -818,8 +1155,709 @@ fn share_out(room: f32, shares: &[f32], smallest: &[f32]) -> Vec<f32> {
     }
 }
 
-/// Width each column needs to show its texts on one line.
-fn smallest_shot_columns(ui: &egui::Ui) -> Vec<f32> {
+
+
+/// Which status card's popup the toolbar's chip has open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HomeChip {
+    Simulator,
+    Monitor,
+    Putting,
+}
+
+/// The toolbar chips of the top-bar state: a dot in the card's exact banner
+/// colour, the short name and the main info, and a click that opens a popup
+/// with the card's complete content — the same code the card runs. The
+/// chips shrink in a fixed order so the dots stay at the minimum window and
+/// at 150% scale; the short name never goes.
+/// The width the Ko-fi cup icon stage saves off the right button group:
+/// the "Buy me a coffee" text and its padding, minus the icon itself.
+pub fn kofi_saving(ui: &egui::Ui) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let w = ui
+        .painter()
+        .layout_no_wrap(
+            "Buy me a coffee".to_owned(),
+            font,
+            egui::Color32::WHITE,
+        )
+        .size()
+        .x;
+    (w + 24.0 - 28.0).max(60.0)
+}
+
+pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: &UiState) {
+    let palette = theme::Palette::of(ctx);
+    // The button group on the right is pinned to the toolbar's right edge, so
+    // the chips size themselves against the space that is really left: the
+    // toolbar measures that group as it draws it and the chips read it here.
+    let room = ui.available_width();
+    let right_full = ctx
+        .data(|d| d.get_temp::<f32>(egui::Id::new("home_right_w_full")))
+        .filter(|w| *w > 60.0)
+        .unwrap_or(470.0);
+    // With the room tight the Ko-fi text button becomes the cup icon (the
+    // right group reads this flag right after the chips, same frame), which
+    // is the space that lets the chips stay beside it instead of under it.
+    let kofi_on = (room - right_full - 24.0) < 240.0;
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("home_kofi_icon"), kofi_on);
+    });
+    let right = (right_full - if kofi_on { kofi_saving(ui) } else { 0.0 }).max(60.0);
+    let available = (room - right - 24.0).max(0.0);
+
+    let name_font = egui::FontId::proportional(12.0);
+    let info_font = egui::FontId::proportional(11.0);
+    let w_of = |ui: &egui::Ui, text: &str, font: egui::FontId| -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
+            .size()
+            .x
+    };
+
+    let sim_name = state
+        .simulator
+        .as_ref()
+        .map(|t| t.label.clone())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "Simulator".into());
+    let sim_info = if state.gspro_club.is_empty() && state.gspro_handed.is_empty() {
+        String::new()
+    } else if state.gspro_club.is_empty() || state.gspro_handed.is_empty() {
+        if state.gspro_club.is_empty() {
+            state.gspro_handed.clone()
+        } else {
+            state.gspro_club.clone()
+        }
+    } else {
+        format!("{} · {}", state.gspro_club, state.gspro_handed)
+    };
+    let mon_name = app.monitor.short_name.to_string();
+    let mon_info = if state.lm_battery.is_empty() && state.lm_rssi.is_empty() {
+        String::new()
+    } else {
+        format!("{} {}", state.lm_battery, state.lm_rssi)
+    };
+    let put_name = "Putting";
+    let put_info = if state.putting_enabled { "On" } else { "Off" };
+    let badge = if state.tournament.active() {
+        "T"
+    } else if state.relay_unverified {
+        "!"
+    } else {
+        ""
+    };
+
+    // One entry per chip at the four stages, widest first: name + info, the
+    // name alone, the short name, and the initial. The first stage that
+    // fits the room decides; the dots never move and the full text is on the
+    // hover, so nothing is lost when a stage drops away.
+    let stages: [[String; 3]; 5] = [
+        [sim_name.clone(), mon_name.clone(), put_name.into()],
+        [sim_name.clone(), mon_name.clone(), put_name.into()],
+        ["Sim".into(), mon_name.clone(), put_name.into()],
+        ["Sim".into(), mon_name.clone(), "Put".into()],
+        ["S".into(), "M".into(), "P".into()],
+    ];
+    let infos: [[String; 3]; 5] = [
+        [sim_info.clone(), mon_info.clone(), put_info.into()],
+        [String::new(), String::new(), String::new()],
+        [String::new(), String::new(), String::new()],
+        [String::new(), String::new(), String::new()],
+        [String::new(), String::new(), String::new()],
+    ];
+    // usize::MAX while nothing fits; the loop breaks on the first stage
+    // that does, so "no break" is what forces the dots-only stage.
+    let mut stage = usize::MAX;
+    for st in 0..5 {
+        let mut total = 8.0 * 2.0;
+        for i in 0..3 {
+            let mut w = 17.0;
+            w += w_of(ui, &stages[st][i], name_font.clone());
+            if !infos[st][i].is_empty() {
+                w += 6.0 + w_of(ui, &infos[st][i], info_font.clone());
+            }
+            if i == 0 && !badge.is_empty() {
+                w += 4.0 + 14.0;
+            }
+            total += w + 8.0;
+        }
+        if total <= available {
+            stage = st;
+            break;
+        }
+    }
+    if stage == usize::MAX {
+        // Even the initials do not fit: dots only, still clickable.
+        stage = 5;
+    }
+
+    let hovers: [String; 3] = [
+        format!(
+            "{} — {} · {}",
+            state.gspro_status, sim_name, sim_info
+        ),
+        format!(
+            "{} — {} · {}",
+            state.lm_status,
+            app.monitor.short_name,
+            if mon_info.is_empty() { state.lm_status.clone() } else { mon_info }
+        ),
+        format!(
+            "{} — putting {}",
+            state.putting_bar.phrase(),
+            if state.putting_enabled { "on" } else { "off" }
+        ),
+    ];
+
+    let dot_w = if stage == 5 {
+        ((available - 4.0 - 16.0) / 3.0).clamp(12.0, 22.0)
+    } else {
+        22.0
+    };
+    let dot_count = if stage == 5 {
+        (((available - 4.0 + 8.0) / (dot_w + 8.0)) as usize).clamp(1, 3)
+    } else {
+        3
+    };
+
+    let mut clicked = None;
+    let mut rects: [egui::Rect; 3] = [egui::Rect::ZERO; 3];
+    let old_spacing = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = 8.0;
+    ui.add_space(4.0);
+    for i in 0..dot_count {
+        let mut w = dot_w;
+        if stage < 5 {
+            w = 17.0;
+            w += w_of(ui, &stages[stage][i], name_font.clone());
+            if !infos[stage][i].is_empty() {
+                w += 6.0 + w_of(ui, &infos[stage][i], info_font.clone());
+            }
+            if i == 0 && !badge.is_empty() {
+                w += 4.0 + 14.0;
+            }
+            w += 8.0;
+        }
+        // The dots-only stage may go below the usual chip floor so three
+        // dots always fit the room left of the right group.
+        let chip_w = if stage == 5 {
+            w.clamp(12.0, 260.0)
+        } else {
+            w.clamp(22.0, 260.0)
+        };
+        let resp = ui.add(
+            theme::toolbar_button("", None)
+                .min_size(egui::vec2(chip_w, theme::TOOLBAR_HEIGHT)),
+        );
+        let rect = resp.rect;
+        rects[i] = rect;
+        ui.painter().circle_filled(
+            rect.left_center() + egui::vec2(9.0, 0.0),
+            4.0,
+            match i {
+                0 => crate::status::SimulatorBar::from(state.simulator_link.phase)
+                    .tone()
+                    .color(ui.ctx()),
+                1 => crate::status::MonitorBar::from(
+                    state.monitor_link.or_else(|| {
+                        app.ctx.monitor_status().map(|s| s.link)
+                    }),
+                    app.ctx.monitor_status().map(|s| s.armed).unwrap_or(false),
+                    state.arm_unconfirmed,
+                )
+                .tone()
+                .color(ui.ctx()),
+                _ => state.putting_bar.tone().color(ui.ctx()),
+            },
+        );
+        if stage < 5 {
+            let name_g = ui.painter().layout_no_wrap(
+                stages[stage][i].clone(),
+                name_font.clone(),
+                palette.strong,
+            );
+            ui.painter().galley(
+                egui::pos2(rect.min.x + 17.0, rect.center().y - name_g.size().y / 2.0),
+                name_g.clone(),
+                palette.strong,
+            );
+            let mut x = rect.min.x + 17.0 + name_g.size().x;
+            if !infos[stage][i].is_empty() {
+                let info_g = ui.painter().layout_no_wrap(
+                    infos[stage][i].clone(),
+                    info_font.clone(),
+                    palette.muted,
+                );
+                ui.painter().galley(
+                    egui::pos2(x + 6.0, rect.center().y - info_g.size().y / 2.0),
+                    info_g,
+                    palette.muted,
+                );
+                x += 6.0 + w_of(ui, &infos[stage][i], info_font.clone());
+            }
+            if i == 0 && !badge.is_empty() {
+                let br = egui::Rect::from_min_size(
+                    egui::pos2(x + 4.0, rect.center().y - 7.0),
+                    egui::vec2(12.0, 14.0),
+                );
+                let fill = if badge == "T" { palette.accent } else { palette.warning };
+                ui.painter()
+                    .rect_filled(br, egui::CornerRadius::same(3), fill);
+                ui.painter().text(
+                    br.center(),
+                    egui::Align2::CENTER_CENTER,
+                    badge.to_string(),
+                    egui::FontId::proportional(10.0),
+                    palette.strong,
+                );
+            }
+        }
+        if resp.clone().on_hover_text(hovers[i].clone()).clicked() {
+            clicked = Some(match i {
+                0 => HomeChip::Simulator,
+                1 => HomeChip::Monitor,
+                _ => HomeChip::Putting,
+            });
+        }
+    }
+    ui.spacing_mut().item_spacing.x = old_spacing;
+    let open = ctx
+        .data(|d| d.get_temp::<Option<HomeChip>>(egui::Id::new("home_chip_popup")))
+        .flatten();
+    // Clicking the chip that is already open closes it again, the way the
+    // collapsed cards' names do; any other chip switches the popup to it.
+    let want = match clicked {
+        Some(chip) if open == Some(chip) => {
+            ctx.data_mut(|d| {
+                d.insert_temp::<Option<HomeChip>>(egui::Id::new("home_chip_popup"), None);
+                d.insert_temp(egui::Id::new("home_chip_rect"), rects[chip as usize]);
+            });
+            None
+        }
+        Some(chip) => {
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("home_chip_popup"), Some(chip));
+                d.insert_temp(egui::Id::new("home_chip_rect"), rects[chip as usize]);
+            });
+            Some(chip)
+        }
+        None => open,
+    };
+    if let Some(which) = want {
+        let anchor = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_chip_rect")))
+            .unwrap_or(rects[which as usize]);
+        card_popup(
+            app,
+            ctx,
+            state,
+            which,
+            anchor,
+            egui::Id::new("home_chip_popup_area"),
+            egui::Id::new("home_chip_popup"),
+        );
+    }
+}
+
+/// The popup a toolbar chip or a collapsed card's name opens: the section's
+/// whole card — the same code the Home row runs, so the fixed grids, the
+/// Tournament and Pureplay rules and the test-shot hold come with it — under
+/// an X. It closes by the X, Escape, a press outside it, or the name/chip
+/// again (the callers toggle that). The anchor is the chip's or the card
+/// name's rect; the popup sits under it, shifted left when it would run past
+/// the right edge, and never moves the layout behind it: an Area floats over
+/// the frame.
+fn card_popup(
+    app: &mut AppShell,
+    ctx: &egui::Context,
+    state: &UiState,
+    which: HomeChip,
+    anchor: egui::Rect,
+    area_id: egui::Id,
+    open_key: egui::Id,
+) {
+    let screen = ctx.screen_rect();
+    let width = (screen.width() / 2.4).clamp(300.0, 560.0);
+    // Under the chip / the card's name, shifted left when it would run
+    // past the right edge, so the popup never leaves the screen.
+    let pos = egui::pos2(
+        anchor.min.x.min((screen.width() - width - 8.0).max(8.0)),
+        anchor.max.y + 6.0,
+    );
+    let mut closed = false;
+    let resp = egui::Area::new(area_id)
+        .fixed_pos(pos)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            egui::Frame::popup(&ctx.style()).show(ui, |ui| {
+                ui.set_width(width);
+                // The X sits top right, above the card's own header — in a
+                // fresh child rect of its own: a right-to-left row drawn
+                // directly in the Area's content ui feeds the inherited
+                // rect back into the layout and grows it a row's worth
+                // every repaint, while the same row inside an explicitly
+                // allocated child is stable.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 24.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Close")
+                                    .clicked()
+                                {
+                                    closed = true;
+                                }
+                            },
+                        );
+                    },
+                );
+                match which {
+                    HomeChip::Simulator => simulator_card(app, ui, state, width, true),
+                    HomeChip::Monitor => monitor_card(app, ctx, ui, state, width, true),
+                    HomeChip::Putting => putting_card(app, ui, state, width, true),
+                };
+            });
+        });
+    if closed {
+        ctx.data_mut(|d| {
+            d.insert_temp::<Option<HomeChip>>(open_key, None);
+        });
+    }
+    // A fast click can land its press and release in one frame, so the
+    // pointer state alone misses it: the click events themselves are
+    // checked. The popup's own rect and the anchor both count as inside,
+    // so a click on another chip or another card's name switches instead
+    // of merely closing.
+    let popup_rect = resp.response.rect;
+    let inside = |p: egui::Pos2| popup_rect.contains(p) || anchor.contains(p);
+    let outside = ctx.input(|i| {
+        if i.key_pressed(egui::Key::Escape) {
+            return true;
+        }
+        if i.pointer.any_pressed()
+            && !inside(i.pointer.interact_pos().unwrap_or(egui::pos2(-99.0, -99.0)))
+        {
+            return true;
+        }
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+            .any(|pos| !inside(pos))
+    });
+    if outside {
+        ctx.data_mut(|d| {
+            d.insert_temp::<Option<HomeChip>>(open_key, None);
+        });
+    }
+}
+
+/// The collapsed cards' name-click popup: the section whose name was clicked
+/// last, anchored under that name. Only the Collapsed state draws it; the
+/// state is cleared whenever the cards are not collapsed, so switching the
+/// setting never leaves a popup behind.
+fn collapsed_card_popup(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
+    let which = ctx
+        .data(|d| d.get_temp::<Option<HomeChip>>(egui::Id::new("home_collapsed_popup")))
+        .flatten();
+    let Some(which) = which else {
+        return;
+    };
+    let anchor = ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_collapsed_rect")))
+        .unwrap_or_else(|| ctx.screen_rect());
+    card_popup(
+        app,
+        ctx,
+        state,
+        which,
+        anchor,
+        egui::Id::new("home_collapsed_popup_area"),
+        egui::Id::new("home_collapsed_popup"),
+    );
+}
+
+/// The two Home cards whose lists and density the Customize popups edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HomeCard {
+    Panel,
+    Table,
+}
+
+fn home_customize_open(ctx: &egui::Context) -> Option<HomeCard> {
+    ctx.data(|d| d.get_temp::<Option<HomeCard>>(egui::Id::new("home_customize_open")))
+        .flatten()
+}
+
+fn toggle_home_customize(ctx: &egui::Context, which: HomeCard) {
+    let open = home_customize_open(ctx);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("home_customize_open"),
+            if open == Some(which) { None } else { Some(which) },
+        )
+    });
+}
+
+/// One Home card's current list and density.
+fn home_panel(
+    which: HomeCard,
+    s: &crate::settings::HomePanelsSettings,
+) -> crate::settings::HomePanelSettings {
+    match which {
+        HomeCard::Panel => s.last_shot_panel.clone(),
+        HomeCard::Table => s.shots_table.clone(),
+    }
+}
+
+fn set_home_panel(
+    which: HomeCard,
+    s: &mut crate::settings::HomePanelsSettings,
+    new: &crate::settings::HomePanelSettings,
+) {
+    match which {
+        HomeCard::Panel => s.last_shot_panel = new.clone(),
+        HomeCard::Table => s.shots_table = new.clone(),
+    }
+}
+
+/// The compact Customize popup of one Home card: density on top, the value
+/// list with its drag reorder, Reset with an Undo, and the card behind the
+/// popup updates as the edits land. Esc or Done closes it.
+fn home_customize_popup(
+    egui_ctx: &egui::Context,
+    cx: &crate::state::SharedContext,
+    state: &UiState,
+    which: HomeCard,
+) {
+    let title = match which {
+        HomeCard::Panel => "Customize — Last Shot panel",
+        HomeCard::Table => "Customize — Shot Data",
+    };
+    let mut close = false;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        // Opened at the right of the window, so the card being edited —
+        // full width on the Home page — stays visible on its left; a narrow
+        // window has no such room and centres it instead.
+        .default_pos({
+            let screen = egui_ctx.screen_rect();
+            if screen.width() >= 760.0 {
+                egui::pos2(screen.max.x - 356.0, screen.min.y + 90.0)
+            } else {
+                egui::pos2(
+                    screen.center().x - 170.0,
+                    (screen.height() * 0.18).max(40.0),
+                )
+            }
+        })
+        .show(egui_ctx, |ui| {
+            ui.set_width(340.0);
+            // Density on top, behind its own label.
+            ui.horizontal(|ui| {
+                ui.strong("Size:");
+                let mut density = snapshot(cx, state, which).density;
+                let _ = egui::ComboBox::from_id_salt(("home_density", which))
+                    .selected_text(density.label())
+                    .show_ui(ui, |ui| {
+                    for option in crate::settings::HomeDensity::ALL {
+                        if ui
+                            .selectable_value(&mut density, option, option.label())
+                            .on_hover_text("How much room a row takes")
+                            .changed()
+                        {
+                            let mut updated = snapshot(cx, state, which);
+                            updated.density = option;
+                            commit_home_panel(cx, which, &updated);
+                        }
+                    }
+                    });
+            });
+            ui.add_space(6.0);
+            ui.weak("Values — Drag a row or use the arrows to reorder");
+            let mut values = snapshot(cx, state, which).values;
+            let mut reorder = egui_ctx
+                .data(|d| d.get_temp::<Option<usize>>(egui::Id::new("home_reorder")))
+                .flatten();
+            egui::ScrollArea::vertical()
+                .id_salt(("home_customize_list", which))
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    crate::ui::metric_picker::pick_rows(ui, &mut values, &mut reorder);
+                });
+            egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("home_reorder"), reorder));
+            let live = snapshot(cx, state, which);
+            if values != live.values {
+                let mut updated = live;
+                updated.values = values;
+                commit_home_panel(cx, which, &updated);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Reset to default").clicked() {
+                    let before = snapshot(cx, state, which);
+                    egui_ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new(("home_undo", which)), before)
+                    });
+                    commit_home_panel(cx, which, &crate::settings::HomePanelSettings::default());
+                }
+                let undone = egui_ctx.data(|d| {
+                    d.get_temp::<crate::settings::HomePanelSettings>(egui::Id::new((
+                        "home_undo",
+                        which,
+                    )))
+                });
+                if undone.is_some() && ui.weak("Undo").clicked() {
+                        let before = egui_ctx.data(|d| {
+                            d.get_temp::<crate::settings::HomePanelSettings>(egui::Id::new((
+                                "home_undo",
+                                which,
+                            )))
+                        });
+                        if let Some(before) = before {
+                            commit_home_panel(cx, which, &before);
+                        }
+                        egui_ctx.data_mut(|d| {
+                            d.remove::<crate::settings::HomePanelSettings>(egui::Id::new((
+                                "home_undo",
+                                which,
+                            )))
+                        });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Done").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if egui_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+        });
+    if close {
+        egui_ctx.data_mut(|d| {
+            d.insert_temp::<Option<HomeCard>>(egui::Id::new("home_customize_open"), None);
+        });
+    }
+}
+
+/// The settings of one card, read from the live settings.
+fn snapshot(
+    _cx: &crate::state::SharedContext,
+    state: &UiState,
+    which: HomeCard,
+) -> crate::settings::HomePanelSettings {
+    home_panel(which, &state.settings.home_panels)
+}
+
+/// Commit one card's panel: the card behind the popup previews it at once.
+fn commit_home_panel(
+    cx: &crate::state::SharedContext,
+    which: HomeCard,
+    updated: &crate::settings::HomePanelSettings,
+) {
+    let updated = updated.clone();
+    let flag = which;
+    cx.update_settings(move |s| {
+        set_home_panel(flag, &mut s.home_panels, &updated);
+    });
+}
+
+
+/// The cell of one metric in the Shot Data table, in today's formatting.
+fn table_cell(
+    id: crate::ui::shot_metrics::MetricId,
+    s: &crate::measurement::ShotRecord,
+) -> String {
+    use crate::ui::shot_metrics::MetricId as M;
+    let angle = |v: Option<f64>| v.map(|a| format!("{a:.1} °")).unwrap_or_else(|| "--".into());
+    let yards = |v: Option<f64>| v.map(|y| format!("{y:.0} yd")).unwrap_or_else(|| "--".into());
+    let inches = |v: Option<f64>| {
+        v.map(|y| format!("{y:.2} in"))
+            .unwrap_or_else(|| "--".into())
+    };
+    match id {
+        M::Smash => format!("{:.2} ×", s.smash_factor),
+        M::ClubSpeed => format!("{:.2} mph", s.club_speed),
+        M::BallSpeed => format!("{:.2} mph", s.ball_speed),
+        M::SpinAxis => format!("{:.1} °", s.spin_axis),
+        M::SpinRate => format!("{:.0} rpm", s.spin_rate),
+        M::LaunchH => format!("{:.1} °", s.hla),
+        M::LaunchV => format!("{:.1} °", s.vla),
+        M::BackSpin => format!("{:.0} rpm", s.back_spin),
+        M::SideSpin => format!("{:.0} rpm", s.side_spin),
+        M::Attack => angle(s.attack_angle),
+        M::ClubPath => angle(s.club_path),
+        M::Carry => yards(s.carry),
+        M::Total => yards(s.total),
+        M::SideCarry => yards(s.side_carry),
+        M::Apex => yards(s.apex),
+        M::Descent => angle(s.descent_angle),
+        M::FaceAngle => angle(s.face_angle),
+        M::DynamicLoft => angle(s.dynamic_loft),
+        M::ImpactH => inches(s.impact_horizontal),
+        M::ImpactV => inches(s.impact_vertical),
+    }
+}
+
+/// One column of the Shot Data table: an id column that never goes away, a
+/// picked metric, or the replay action.
+enum TableCol {
+    Shot,
+    Result,
+    Club,
+    Metric(crate::ui::shot_metrics::MetricId),
+    Replay,
+}
+
+/// The sample a column is sized for, as today's table was.
+fn sample_for(id: crate::ui::shot_metrics::MetricId) -> &'static str {
+    use crate::ui::shot_metrics::MetricId as M;
+    match id {
+        M::Smash => "0.00 ×",
+        M::ClubSpeed => "000.00 mph",
+        M::BallSpeed => "000.00 mph",
+        M::SpinAxis => "-00.0 °",
+        M::SpinRate => "00000 rpm",
+        M::LaunchH => "-00.0 °",
+        M::LaunchV => "-00.0 °",
+        M::BackSpin => "00000 rpm",
+        M::SideSpin => "-0000 rpm",
+        M::Attack => "-00.0 °",
+        M::ClubPath => "-00.0 °",
+        M::Carry => "000 yd",
+        M::Total => "000 yd",
+        M::SideCarry => "-00 yd",
+        M::Apex => "00 yd",
+        M::Descent => "-00.0 °",
+        M::FaceAngle => "-00.0 °",
+        M::DynamicLoft => "00.0 °",
+        M::ImpactH => "-0.00 in",
+        M::ImpactV => "-0.00 in",
+    }
+}
+
+/// Width each column needs to show its texts on one line, at the density.
+fn smallest_for(
+    ui: &egui::Ui,
+    cols: &[(&'static str, &'static str, TableCol)],
+    scale: f32,
+) -> Vec<f32> {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let width = |text: &str| {
         let text = text.to_owned();
@@ -827,25 +1865,42 @@ fn smallest_shot_columns(ui: &egui::Ui) -> Vec<f32> {
             .size()
             .x
     };
-    SHOT_COLUMNS
-        .iter()
-        .map(|(title, text)| width(title).max(width(text)).max(36.0).ceil() + 1.0)
+    cols.iter()
+        .map(|(title, text, _)| (width(title).max(width(text)).max(36.0).ceil() + 1.0) * scale)
         .collect()
 }
 
 fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
-    const HEADER_HEIGHT: f32 = 32.0;
-
-    // Down to the bottom of the window, if that is not too little.
-    let body_height =
-        (ui.available_height() - HEADER_HEIGHT - ui.spacing().item_spacing.y).max(240.0);
+    let scale = state.settings.home_panels.shots_table.density.scale();
+    let header_height = 32.0 * scale;
+    // Down to the bottom of the window, if that is not too little: at least
+    // the header and three rows, whatever the density.
+    let body_height = (ui.available_height() - header_height - ui.spacing().item_spacing.y)
+        .max(3.0 * 32.0 * scale + header_height);
     let palette = theme::Palette::of(ui.ctx());
     let header_text = palette.button_text;
+    let base = egui::TextStyle::Body.resolve(ui.style()).size;
 
-    let gaps = (SHOT_COLUMNS.len() - 1) as f32 * ui.spacing().item_spacing.x;
+    // The fixed id columns stay; the picked metrics follow in their order;
+    // the replay action closes the row.
+    let mut cols: Vec<(&'static str, &'static str, TableCol)> = vec![
+        ("Shot", "000", TableCol::Shot),
+        ("Result", "Invalid", TableCol::Result),
+        ("Club", "PT", TableCol::Club),
+    ];
+    for id in &state.settings.home_panels.shots_table.values {
+        cols.push((
+            crate::ui::shot_metrics::table_name(*id),
+            sample_for(*id),
+            TableCol::Metric(*id),
+        ));
+    }
+    cols.push(("Replay", "", TableCol::Replay));
+
+    let gaps = (cols.len() - 1) as f32 * ui.spacing().item_spacing.x;
     let room = ui.available_width() - ui.spacing().scroll.allocated_width() - gaps;
     let columns = &mut app.shot_columns;
-    let refit = columns.fit(room, || smallest_shot_columns(ui));
+    let refit = columns.fit(room, || smallest_for(ui, &cols, scale));
 
     let mut table = TableBuilder::new(ui)
         .id_salt("shot_table")
@@ -860,19 +1915,24 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     }
     let (_, others) = columns.widths.split_last().expect("there are columns");
     for width in others {
-        table = table.column(Column::initial(*width).at_least(36.0));
+        table = table.column(Column::initial(*width).at_least(36.0 * scale));
     }
-    table = table.column(Column::remainder().at_least(36.0));
+    table = table.column(Column::remainder().at_least(36.0 * scale));
 
     // Which row pressed its replay button (handled after the table so the
     // `app` borrow stays clean).
     let mut replay_row: Option<usize> = None;
 
     table
-        .header(HEADER_HEIGHT, |mut header| {
-            for (title, _) in SHOT_COLUMNS {
+        .header(header_height, |mut header| {
+            for (title, _, _) in &cols {
                 header.col(|ui| {
-                    ui.label(egui::RichText::new(title).strong().color(header_text));
+                    ui.label(
+                        egui::RichText::new(*title)
+                            .strong()
+                            .size(base * scale)
+                            .color(header_text),
+                    );
                 });
             }
         })
@@ -880,95 +1940,77 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             columns.track(body.widths());
             // Rows come from the persistent shot store (newest first), so
             // previous sessions' shots stay listed across restarts.
-            body.rows(32.0, state.shot_store.len(), |mut row| {
+            body.rows(32.0 * scale, state.shot_store.len(), |mut row| {
                 let idx = row.index();
                 let stored = &state.shot_store[idx];
                 let s = &stored.shot;
-                row.col(|ui| {
-                    ui.label(s.shot_number.to_string());
-                });
-                row.col(|ui| {
-                    let color = match s.result.as_str() {
-                        "Good" => palette.readable(theme::OK),
-                        "Bad" | "Invalid" => palette.readable(theme::DANGER),
-                        _ => ui.visuals().text_color(),
-                    };
-                    ui.label(egui::RichText::new(&s.result).color(color).strong());
-                });
-                row.col(|ui| {
-                    ui.label(&s.club);
-                });
-                row.col(|ui| {
-                    ui.label(format!("{:.2} ×", s.smash_factor));
-                });
-                row.col(|ui| {
-                    ui.label(format!("{:.2} mph", s.club_speed));
-                });
-                row.col(|ui| {
-                    ui.label(egui::RichText::new(format!("{:.2} mph", s.ball_speed)).strong());
-                });
-                row.col(|ui| {
-                    ui.label(format!("{:.1} °", s.spin_axis));
-                });
-                row.col(|ui| {
-                    ui.label(format!("{:.0} rpm", s.spin_rate));
-                });
-                row.col(|ui| {
-                    ui.label(format!("{:.1} °", s.hla));
-                });
-                row.col(|ui| {
-                    ui.label(format!("{:.1} °", s.vla));
-                });
-                row.col(|ui| {
-                    ui.label(format!("{:.0} rpm", s.back_spin));
-                });
-                row.col(|ui| {
-                    ui.label(format!("{:.0} rpm", s.side_spin));
-                });
-                for angle in [s.attack_angle, s.club_path] {
-                    row.col(|ui| {
-                        ui.label(angle.map_or("--".to_string(), |a| format!("{a:.1} °")));
-                    });
-                }
-                // The launch monitor's own values; an absent one reads "--",
-                // never a 0. The table scrolls sideways when these do not
-                // fit; the page itself never grows wider.
-                for value in [
-                    s.carry.map(|v| format!("{v:.0} yd")),
-                    s.total.map(|v| format!("{v:.0} yd")),
-                    s.side_carry.map(|v| format!("{v:.0} yd")),
-                    s.apex.map(|v| format!("{v:.0} yd")),
-                    s.descent_angle.map(|v| format!("{v:.1} °")),
-                    s.face_angle.map(|v| format!("{v:.1} °")),
-                    s.dynamic_loft.map(|v| format!("{v:.1} °")),
-                    s.impact_horizontal.map(|v| format!("{v:.2} in")),
-                    s.impact_vertical.map(|v| format!("{v:.2} in")),
-                ] {
-                    row.col(|ui| {
-                        ui.label(value.as_deref().unwrap_or("--"));
-                    });
-                }
-                row.col(|ui| {
-                    // Per-shot replay: opens that shot in a dedicated OS
-                    // window (metrics + both angles + scrub + speed).
-                    let videos = stored.video_count();
-                    // Less vertical padding, so the button fits the row.
-                    ui.spacing_mut().button_padding.y = 3.0;
-                    let btn = ui.add(
-                        // ASCII-only glyph: the bundled egui font has no
-                        // U+25B6 (renders as a tofu box).
-                        egui::Button::new(egui::RichText::new(">").strong())
-                            .min_size(egui::vec2(34.0, 24.0)),
-                    );
-                    let hover = if videos > 0 {
-                        format!("Replay this shot in its own window ({videos} clip(s))")
-                    } else {
-                        "Replay this shot in its own window (no video clips stored)".to_string()
-                    };
-                    if btn.on_hover_text(hover).clicked() {
-                        replay_row = Some(idx);
+                // One column per spec, in order.
+                for (_, _, kind) in &cols {
+                    let strong = matches!(kind, TableCol::Metric(crate::ui::shot_metrics::MetricId::BallSpeed));
+                    match kind {
+                        TableCol::Shot => {
+                            row.col(|ui| {
+                                ui.label(
+                                    egui::RichText::new(s.shot_number.to_string()).size(base * scale),
+                                );
+                            });
+                        }
+                        TableCol::Result => {
+                            row.col(|ui| {
+                                let color = match s.result.as_str() {
+                                    "Good" => palette.readable(palette.good),
+                                    "Bad" | "Invalid" => palette.readable(palette.error),
+                                    _ => ui.visuals().text_color(),
+                                };
+                                ui.label(
+                                    egui::RichText::new(&s.result)
+                                        .color(color)
+                                        .strong()
+                                        .size(base * scale),
+                                );
+                            });
+                        }
+                        TableCol::Club => {
+                            row.col(|ui| {
+                                ui.label(egui::RichText::new(&s.club).size(base * scale));
+                            });
+                        }
+                        TableCol::Metric(id) => {
+                            row.col(|ui| {
+                                let text = egui::RichText::new(table_cell(*id, s)).size(base * scale);
+                                ui.label(if strong { text.strong() } else { text });
+                            });
+                        }
+                        TableCol::Replay => {
+                            row.col(|ui| {
+                                // Per-shot replay: opens that shot in a
+                                // dedicated OS window (metrics + both angles
+                                // + scrub + speed).
+                                let videos = stored.video_count();
+                                // Less vertical padding, so the button fits
+                                // the row.
+                                ui.spacing_mut().button_padding.y = 3.0;
+                                let btn = ui.add(
+                                    // ASCII-only glyph: the bundled egui font
+                                    // has no U+25B6 (renders as a tofu box).
+                                    egui::Button::new(
+                                        egui::RichText::new(">").strong().size(base * scale),
+                                    )
+                                    .min_size(egui::vec2(34.0 * scale, 24.0 * scale)),
+                                );
+                                let hover = if videos > 0 {
+                                    format!("Replay this shot in its own window ({videos} clip(s))")
+                                } else {
+                                    "Replay this shot in its own window (no video clips stored)"
+                                        .to_string()
+                                };
+                                if btn.on_hover_text(hover).clicked() {
+                                    replay_row = Some(idx);
+                                }
+                            });
+                        }
                     }
-                });
+                }
             });
         });
 
@@ -1044,6 +2086,57 @@ fn full_btn_state(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Respon
         }
     })
     .inner
+}
+
+/// The simulator choice, drawn exactly like the card's buttons: same
+/// height, fill, border, radius, text size and colour, hover, pressed and
+/// disabled looks included — [`full_btn_state`] verbatim — with a small
+/// caret at the right so it still reads as a menu. The label truncates and
+/// the hover carries the rest; the opened list is a normal list.
+fn choice_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    const SIDE_GAP: f32 = 8.0;
+    const CARET: f32 = 10.0;
+    let width = ui.available_width();
+    let font = button_font(ui, label, width - 2.0 * SIDE_GAP - CARET);
+    let resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding.x = SIDE_GAP;
+            let button = || {
+                egui::Button::new(egui::RichText::new(label).size(font))
+                    .truncate()
+                    .corner_radius(6.0)
+            };
+            if enabled {
+                ui.add_sized(egui::vec2(width, 36.0), button())
+            } else {
+                // The same centred layout as every other button, with the
+                // disabled look: [`disabled_btn`]'s, verbatim.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 36.0),
+                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| ui.add_enabled(false, button().min_size(egui::vec2(width, 36.0))),
+                )
+                .inner
+            }
+        })
+        .inner;
+    // The caret, at the right of the button, in the colour the button's own
+    // text is in right now — idle, hover, pressed and disabled included:
+    // the same call the button makes for its galley.
+    let visuals = ui.style().interact(&resp);
+    let r = resp.rect;
+    let x = r.max.x - SIDE_GAP;
+    let cy = r.center().y;
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(x - CARET, cy - 2.0),
+            egui::pos2(x, cy - 2.0),
+            egui::pos2(x - CARET / 2.0, cy + 3.0),
+        ],
+        visuals.text_color(),
+        egui::Stroke::NONE,
+    ));
+    resp
 }
 
 /// The button text size that keeps `label` within `max_width`, shrinking to

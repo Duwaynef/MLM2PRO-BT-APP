@@ -241,14 +241,32 @@ jobs:
           encoders=$(dist/ffmpeg-bundle/ffmpeg -hide_banner -encoders)
           grep -q libopenh264 <<< "$encoders"
 
+      - name: Generate the third-party licence list
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python .github/scripts/generate-third-party-licenses.py THIRD_PARTY_LICENSES
+          else
+            python3 .github/scripts/generate-third-party-licenses.py THIRD_PARTY_LICENSES
+          fi
+
       - name: Package Linux archive
         if: runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p dist/${{ matrix.artifact_name }}
           cp target/${{ matrix.targets }}/release/mlm2pro-bt-app dist/${{ matrix.artifact_name }}/
-          cp README.md LICENSE.txt FFMPEG-LICENSE.txt THIRD_PARTY_NOTICES.md dist/${{ matrix.artifact_name }}/
+          cp README.md LICENSE.txt FFMPEG-LICENSE.txt THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES dist/${{ matrix.artifact_name }}/
+          # The raw help files, exactly the ones the in-app Help shows.
+          mkdir -p dist/${{ matrix.artifact_name }}/docs
+          cp docs/install-windows.md docs/install-macos.md docs/install-linux.md \
+             docs/launch-monitor.md docs/simulator-setup.md docs/putting-setup.md \
+             docs/api-relay.md docs/video-and-alignment.md docs/shot-history.md \
+             docs/tablet-page.md docs/fair-play.md docs/troubleshooting.md \
+             docs/shot-optimizer.md docs/update-from-phone.md docs/contrast.md \
+             dist/${{ matrix.artifact_name }}/docs/
           cp assets/mlm2pro-bt-app.png assets/mlm2pro-bt-app.desktop dist/${{ matrix.artifact_name }}/
+          cp assets/ufw/mlm2pro-bt-app-phone-page.application dist/${{ matrix.artifact_name }}/
           cp dist/ffmpeg-bundle/ffmpeg dist/ffmpeg-bundle/FFMPEG-COPYING.txt dist/${{ matrix.artifact_name }}/
           tar -czvf ${{ matrix.artifact_name }}.tar.gz -C dist ${{ matrix.artifact_name }}
 
@@ -258,7 +276,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist/${{ matrix.artifact_name }}
           Copy-Item target/${{ matrix.targets }}/release/mlm2pro-bt-app.exe dist/${{ matrix.artifact_name }}/MLM2PRO-BT-APP.exe
-          Copy-Item README.md, LICENSE.txt, FFMPEG-LICENSE.txt, THIRD_PARTY_NOTICES.md dist/${{ matrix.artifact_name }}/
+          Copy-Item README.md, LICENSE.txt, FFMPEG-LICENSE.txt, THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES dist/${{ matrix.artifact_name }}/
+          # The raw help files, exactly the ones the in-app Help shows.
+          New-Item -ItemType Directory -Force -Path dist/${{ matrix.artifact_name }}/docs | Out-Null
+          Copy-Item docs/install-windows.md, docs/install-macos.md, docs/install-linux.md, docs/launch-monitor.md, docs/simulator-setup.md, docs/putting-setup.md, docs/api-relay.md, docs/video-and-alignment.md, docs/shot-history.md, docs/tablet-page.md, docs/fair-play.md, docs/troubleshooting.md, docs/shot-optimizer.md, docs/update-from-phone.md, docs/contrast.md dist/${{ matrix.artifact_name }}/docs/
           Copy-Item dist/ffmpeg-bundle/ffmpeg.exe, dist/ffmpeg-bundle/FFMPEG-COPYING.txt dist/${{ matrix.artifact_name }}/
 
       - name: Package macOS .app bundles
@@ -303,7 +324,7 @@ jobs:
             local ffmpeg_dir="dist/ffmpeg-macos/${target/aarch64/arm64}"
             ffmpeg_dir="${ffmpeg_dir%-apple-darwin}"
             cp "${ffmpeg_dir}/ffmpeg" "${app_dir}/Contents/MacOS/ffmpeg"
-            cp FFMPEG-LICENSE.txt THIRD_PARTY_NOTICES.md "${ffmpeg_dir}/FFMPEG-COPYING.txt" "${app_dir}/Contents/Resources/"
+            cp FFMPEG-LICENSE.txt THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES "${ffmpeg_dir}/FFMPEG-COPYING.txt" "${app_dir}/Contents/Resources/"
             cp "dist/AppIcon.icns" "${app_dir}/Contents/Resources/AppIcon.icns"
             cat > "${app_dir}/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -349,7 +370,14 @@ jobs:
             test -f "${app_dir}/Contents/Resources/AppIcon.icns"
             codesign --verify --deep --strict --verbose=2 "${app_dir}"
             cp README.md LICENSE.txt "${stage}/"
-            COPYFILE_DISABLE=1 tar -czvf "${artifact}.tar.gz" -C "${stage}" MLM2PRO-BT-APP.app README.md LICENSE.txt
+            # The raw help files, next to the .app in the archive.
+            mkdir -p "${stage}/docs"
+            cp docs/install-windows.md docs/install-macos.md docs/install-linux.md \
+               docs/launch-monitor.md docs/simulator-setup.md docs/putting-setup.md \
+               docs/api-relay.md docs/video-and-alignment.md docs/shot-history.md \
+               docs/tablet-page.md docs/fair-play.md docs/troubleshooting.md \
+               docs/shot-optimizer.md docs/update-from-phone.md docs/contrast.md "${stage}/docs/"
+            COPYFILE_DISABLE=1 tar -czvf "${artifact}.tar.gz" -C "${stage}" MLM2PRO-BT-APP.app README.md LICENSE.txt docs
             local verify_dir="dist/verify-${artifact}"
             rm -rf "${verify_dir}"
             mkdir -p "${verify_dir}"
@@ -357,6 +385,7 @@ jobs:
             test -f "${verify_dir}/MLM2PRO-BT-APP.app/Contents/_CodeSignature/CodeResources"
             test -x "${verify_dir}/MLM2PRO-BT-APP.app/Contents/MacOS/mlm2pro-usb-bridge"
             test -x "${verify_dir}/MLM2PRO-BT-APP.app/Contents/MacOS/ffmpeg"
+            test -f "${verify_dir}/docs/shot-history.md"
             codesign --display --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
             codesign --verify --deep --strict --verbose=2 "${verify_dir}/MLM2PRO-BT-APP.app"
             rm -rf "${verify_dir}"

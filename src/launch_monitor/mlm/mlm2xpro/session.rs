@@ -192,6 +192,18 @@ impl Session {
         self.desired = desired;
     }
 
+    /// The round-ended cancel ([`LinkCommand::CancelPendingArm`](super::link::LinkCommand::CancelPendingArm)):
+    /// a retried ARM is dropped so the unit is not armed after the round
+    /// ended; the desired state already stops a new ARM being issued. An ARM
+    /// in flight is left alone: were the unit to confirm it, the desired
+    /// unarmed state walks it back to disarmed again.
+    pub fn cancel_pending_arm(&mut self) {
+        if self.retry.as_ref().is_some_and(|r| r.command == Command::Arm) {
+            self.retry = None;
+        }
+        self.arm_after = None;
+    }
+
     /// Commands sent before the normal handshake, for a transport that must
     /// authenticate first. They are numbered and answered like any other.
     pub fn prepend_handshake(&mut self, commands: Vec<(Command, Value)>) {

@@ -593,7 +593,8 @@ mod tests {
     /// 60 s handover abort fired first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn silent_coap_peer_still_reaches_rdc_connect() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-h1-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("h1");
+        let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).expect("temp dir");
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), cmd_tx);

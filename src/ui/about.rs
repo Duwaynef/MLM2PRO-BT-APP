@@ -5,7 +5,8 @@
 //! Layout mirrors the Settings page: a 220 px left `SidePanel` of grouped
 //! pill buttons and a scrolling content column on the right.
 
-use crate::state::{BackendCommand, UiState, UpdateInstallState};
+use crate::settings::UpdateChannel;
+use crate::state::{BackendCommand, UiState, UpdateInstallState, UpdateOutcome};
 use crate::ui::{theme, update_progress_label, AppShell};
 use crate::updates;
 use eframe::egui;
@@ -40,6 +41,9 @@ pub enum HelpPage {
     Video,
     ShotHistory,
     Tablet,
+    ShotOptimizer,
+    UpdateFromPhone,
+    Contrast,
     FairPlay,
     Troubleshooting,
     Notices,
@@ -57,7 +61,7 @@ struct DocPage {
     source: &'static str,
 }
 
-const DOCS: [DocPage; 14] = [
+const DOCS: [DocPage; 17] = [
     DocPage {
         page: HelpPage::Overview,
         label: "Overview",
@@ -125,6 +129,24 @@ const DOCS: [DocPage; 14] = [
         source: include_str!("../../docs/tablet-page.md"),
     },
     DocPage {
+        page: HelpPage::ShotOptimizer,
+        label: "Shot Optimizer",
+        path: "docs/shot-optimizer.md",
+        source: include_str!("../../docs/shot-optimizer.md"),
+    },
+    DocPage {
+        page: HelpPage::UpdateFromPhone,
+        label: "Update from the Phone",
+        path: "docs/update-from-phone.md",
+        source: include_str!("../../docs/update-from-phone.md"),
+    },
+    DocPage {
+        page: HelpPage::Contrast,
+        label: "Contrast",
+        path: "docs/contrast.md",
+        source: include_str!("../../docs/contrast.md"),
+    },
+    DocPage {
         page: HelpPage::FairPlay,
         label: "Tournament & Fair Play",
         path: "docs/fair-play.md",
@@ -164,7 +186,17 @@ const NAV_GROUPS: [(&str, &[HelpPage]); 5] = [
             HelpPage::ApiRelay,
         ],
     ),
-    ("Features", &[HelpPage::Video, HelpPage::ShotHistory, HelpPage::Tablet]),
+    (
+        "Features",
+        &[
+            HelpPage::Video,
+            HelpPage::ShotHistory,
+            HelpPage::Tablet,
+            HelpPage::ShotOptimizer,
+            HelpPage::UpdateFromPhone,
+            HelpPage::Contrast,
+        ],
+    ),
     (
         "Reference",
         &[
@@ -178,6 +210,20 @@ const NAV_GROUPS: [(&str, &[HelpPage]); 5] = [
 
 fn doc_index(page: HelpPage) -> Option<usize> {
     DOCS.iter().position(|d| d.page == page)
+}
+
+/// The repository paths of every markdown-backed Help page: the pin test in
+/// [`crate::updates`] holds them, the release workflow's copy lists and the
+/// update's own [`crate::updates::HELP_DOCS`] to one set of names, so a new
+/// doc can never ship without the update refreshing it and the Help window
+/// showing it.
+#[cfg(test)]
+pub(crate) fn help_doc_paths() -> Vec<&'static str> {
+    DOCS
+        .iter()
+        .map(|d| d.path)
+        .filter(|p| p.starts_with("docs/"))
+        .collect()
 }
 
 fn page_label(page: HelpPage) -> &'static str {
@@ -901,7 +947,21 @@ fn render_doc_footer(ui: &mut egui::Ui, idx: usize) {
         {
             let _ = crate::external::open_url(None, &url);
         }
+        // The raw files ship next to the program; the link only shows when
+        // that folder is really there.
+        if let Some(dir) = help_folder() {
+            if ui.link("Open Help Folder").clicked() {
+                let _ = crate::external::open_path(None, &dir);
+            }
+        }
     });
+}
+
+/// The docs folder next to the program, when there is one.
+fn help_folder() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("docs");
+    dir.is_dir().then_some(dir)
 }
 
 fn render_about(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
@@ -1028,7 +1088,7 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
     match &state.available_update {
         Some(update) => {
             ui.horizontal_wrapped(|ui| {
-                theme::pill(ui, "Update Available", theme::DANGER);
+                theme::pill(ui, "Update Available", theme::error(ui.ctx()));
                 ui.label(format!("{} has been released.", update.tag_name));
                 if update.is_prerelease {
                     theme::pill(ui, "Preview Build", theme::BLUE_GREY);
@@ -1055,9 +1115,18 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
                 }
             });
         }
+        None if *install_state == UpdateInstallState::Idle
+            && state.update_outcome == Some(UpdateOutcome::NoReleaseOnChannel) => {
+            // The channel is empty, which is not "up to date": the app says
+            // what the channel holds.
+            ui.horizontal_wrapped(|ui| {
+                theme::pill(ui, "Stable Channel", theme::BLUE_GREY);
+                ui.label("No stable release yet.");
+            });
+        }
         None if *install_state == UpdateInstallState::Idle => {
             ui.horizontal_wrapped(|ui| {
-                theme::pill(ui, "Up to Date", theme::OK);
+                theme::pill(ui, "Up to Date", theme::good(ui.ctx()));
                 ui.label("No newer version was found.");
             });
         }
@@ -1096,18 +1165,38 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
          an Update Available button also appears in the top bar.",
     );
     ui.add_space(6.0);
-    let always = updates::is_preview_build();
-    let mut previews = always || state.settings.application_settings.check_preview_updates;
-    let checkbox = egui::Checkbox::new(&mut previews, "Include preview/test builds");
-    if ui.add_enabled(!always && !busy, checkbox).changed() {
+    // The channel dropdown: the pick, or the build's own channel while there
+    // is none. A pick is stored and the check runs again at once; the file
+    // never carries a default.
+    let effective = state.settings.application_settings.effective_update_channel();
+    let mut picked = None;
+    ui.add_enabled_ui(!busy, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Update channel");
+            ui.add_space(6.0);
+            egui::ComboBox::from_id_salt("update_channel")
+                .selected_text(effective.name())
+                .show_ui(ui, |ui| {
+                    for channel in UpdateChannel::ALL {
+                        if ui
+                            .selectable_label(effective == channel, channel.name())
+                            .clicked()
+                            && channel != effective
+                        {
+                            picked = Some(channel);
+                        }
+                    }
+                });
+        });
+    });
+    if let Some(channel) = picked {
         app.ctx
-            .update_settings(|s| s.application_settings.check_preview_updates = previews);
+            .update_settings(|s| s.application_settings.update_channel = Some(channel));
         app.ctx.send(BackendCommand::CheckForUpdates);
     }
-    ui.small(if always {
-        "This is a preview build, so newer previews are always offered."
-    } else {
-        "Previews are for testing new features and may have bugs."
+    ui.small(match effective {
+        UpdateChannel::Preview => "Previews are for testing new features and may have bugs.",
+        UpdateChannel::Stable => "Only full releases are offered; previews are never offered.",
     });
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
@@ -1123,6 +1212,50 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
 
 #[cfg(test)]
 mod tests {
+    /// The release archives carry every help file the in-app Help shows,
+    /// and nothing of the internal test plan.
+    #[test]
+    fn the_release_archives_carry_every_help_file() {
+        let yml = include_str!("../../.github/workflows/release.yml");
+        for doc in DOCS {
+            assert!(yml.contains(doc.path), "{} is not packaged", doc.path);
+        }
+        assert!(!yml.contains("TEST_PLAN"), "the test plan is not shipped");
+    }
+
+    /// Relative links between the README and the docs resolve, so the
+    /// package reads the same as the repository.
+    #[test]
+    fn relative_help_links_resolve() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for doc in DOCS {
+            let file = root.join(doc.path);
+            let text =
+                std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", doc.path));
+            for link in text.split("](").skip(1).map(|t| t.split(')').next().unwrap_or("")) {
+                let link = link.trim();
+                if link.is_empty()
+                    || link.starts_with("http://")
+                    || link.starts_with("https://")
+                    || link.starts_with('#')
+                {
+                    continue;
+                }
+                let link = link.split('#').next().unwrap_or(link);
+                if link.is_empty() {
+                    continue;
+                }
+                let target = if let Some(rest) = link.strip_prefix("../") {
+                    // From docs/ up to the repository root.
+                    root.join(rest)
+                } else {
+                    file.parent().unwrap().join(link)
+                };
+                assert!(target.exists(), "{} links to missing {link}", doc.path);
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

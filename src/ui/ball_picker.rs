@@ -222,7 +222,8 @@ mod tests {
 
     #[test]
     fn own_balls_are_kept_without_the_other_changes() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-balls-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("balls");
+        let dir = temp_guard.path().to_path_buf();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let mut cfg = ctx.get_settings().putting.native_putting;

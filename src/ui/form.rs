@@ -202,7 +202,10 @@ pub fn truncate_to_width(ui: &egui::Ui, text: &str, max_width: f32) -> String {
 
 /// A menu of one width: the closed button shows the text truncated to the
 /// space there is, the full text on hover; the open list shows it in full.
-/// Returns the closed button's response.
+/// The open list uses the room the window has around the button — eight
+/// entries or more where that allows, and scrolling beyond — instead of the
+/// 200 px egui caps every menu at, which showed only a few of a
+/// sixteen-network scan. Returns the closed button's response.
 pub fn combo(
     ui: &mut egui::Ui,
     id: &str,
@@ -221,11 +224,33 @@ pub fn combo(
     // more than they take keeps every menu exactly `width` wide, truncated or
     // not, so their left edges line up.
     let text_w = (max - 56.0).max(40.0);
+    let height = menu_height(ui);
     let out = egui::ComboBox::from_id_salt(id)
         .selected_text(truncate_to_width(ui, selected, text_w))
         .width(max)
+        .height(height)
         .show_ui(ui, add);
     out.response.on_hover_text(selected)
+}
+
+/// The open menu's height: the room the window has on the side the combo
+/// opens to, a hair less than all of it where that is the side below, so
+/// that side — and the menu — stay the same from one opening to the next.
+/// The list scrolls beyond what the room shows.
+fn menu_height(ui: &egui::Ui) -> f32 {
+    let screen = ui.ctx().screen_rect();
+    let y = ui.next_widget_position().y;
+    let below = (screen.max.y - y).max(0.0);
+    let above = (y - screen.min.y).max(0.0);
+    let interact = ui.spacing().interact_size.y;
+    // egui opens below while a menu of the height it remembers fits there;
+    // sizing just under the room below keeps that opening. Where there is
+    // not room enough below for it, the combo opens above.
+    if below - interact - 8.0 >= 100.0 {
+        below - interact - 8.0
+    } else {
+        above.max(interact)
+    }
 }
 
 /// A number box of the page's one width.
@@ -325,6 +350,8 @@ pub enum TextSection {
     Putting,
     /// The active monitor's `settings_sections()[i]`.
     Monitor(usize),
+    /// The Application section's custom theme editor: the theme names.
+    Appearance,
 }
 
 /// One registered text field: where it lives and what makes it unusable.
@@ -341,7 +368,34 @@ struct Field {
 /// passwords and paths keep what was typed. Ports are numbers, and
 /// [`typed_value`] trims those.
 fn stores_trimmed(path: &str) -> bool {
-    path == "/OpenConnect/GsProIp"
+    path == "/OpenConnect/GsProIp" || is_custom_theme_name_path(path)
+}
+
+/// The JSON pointer of a custom theme slot's name, for `slot` 0..=2.
+pub const CUSTOM_THEME_NAME_PATHS: [&str; 3] = [
+    "/ApplicationSettings/CustomThemes/0/Name",
+    "/ApplicationSettings/CustomThemes/1/Name",
+    "/ApplicationSettings/CustomThemes/2/Name",
+];
+
+/// Whether `path` is one of the three custom theme name boxes.
+pub fn is_custom_theme_name_path(path: &str) -> bool {
+    CUSTOM_THEME_NAME_PATHS.contains(&path)
+}
+
+/// A theme name the Settings page accepts: something to type, at most
+/// [`MAX_CUSTOM_THEME_NAME`](crate::settings::MAX_CUSTOM_THEME_NAME)
+/// characters. A long name never widens a row — every place that shows one
+/// truncates it — but it is refused here rather than stored.
+pub fn valid_theme_name(text: &str) -> Option<&'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Some("Enter a theme name.")
+    } else if trimmed.chars().count() > crate::settings::MAX_CUSTOM_THEME_NAME {
+        Some("Use at most 32 characters.")
+    } else {
+        None
+    }
 }
 
 /// The text being typed into a field.
@@ -1020,6 +1074,9 @@ mod tests {
     /// A settings context plus the editing state the page owns.
     struct Harness {
         dir: std::path::PathBuf,
+        /// Keeps the temp folder alive; its own Drop removes it.
+        #[allow(dead_code)]
+        temp_keep: crate::testdirs::TempDirGuard,
         ctx: SharedContext,
         egui: egui::Context,
         draft: AppSettings,
@@ -1031,20 +1088,16 @@ mod tests {
 
     impl Harness {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "mlm2pro-form-{tag}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            let temp_keep =
+                crate::testdirs::TempDirGuard::new(&format!("form-{tag}"));
+            let dir = temp_keep.path().to_path_buf();
             std::fs::create_dir_all(&dir).unwrap();
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let ctx = SharedContext::new_in_dir(dir.clone(), tx);
             let draft = ctx.get_settings();
             Self {
                 dir,
+                temp_keep,
                 ctx,
                 egui: egui::Context::default(),
                 draft,
@@ -1710,5 +1763,63 @@ mod tests {
         let label = undo.unwrap().label;
         assert!(label.contains("Simulator Port"), "{label}");
         assert!(!label.contains("settings"), "{label}");
+    }
+
+    /// The open menu uses the room the window has around the button — eight
+    /// entries or more where that allows, scrolling beyond — instead of the
+    /// 200 px egui caps every menu at.
+    #[test]
+    fn the_menu_uses_the_rooms_height() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let height_at = |y: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut height = 0.0;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_space(egui::vec2(10.0, y));
+                    height = menu_height(ui);
+                });
+            });
+            height
+        };
+        let mut row = 0.0;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                });
+            },
+        );
+        // Near the top: the room below, less the button and a hair of margin.
+        let near_top = height_at(60.0);
+        assert!(near_top > 450.0, "{near_top}");
+        assert!(near_top >= 8.0 * row, "{near_top} shows fewer than eight");
+        // Near the bottom: not enough room below for the combo's own choice
+        // of side, so the menu opens above with the room there.
+        let near_bottom = height_at(560.0);
+        assert!(near_bottom >= 8.0 * row, "{near_bottom} shows fewer than eight");
+        // A window too small for eight entries gives what it has, and the
+        // list scrolls.
+        let small = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 140.0));
+        let input = egui::RawInput {
+            screen_rect: Some(small),
+            ..Default::default()
+        };
+        let mut height = 0.0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_space(egui::vec2(10.0, 60.0));
+                height = menu_height(ui);
+            });
+        });
+        assert!(height > 0.0 && height < 8.0 * row, "{height}");
     }
 }

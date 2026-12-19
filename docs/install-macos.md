@@ -26,7 +26,7 @@ Apple sells two kinds of Macs, and each needs its own download.
 
 1. Open the [Releases page](https://github.com/Duwaynef/MLM2PRO-BT-APP/releases) and download the file from the table above.
 2. Double-click the downloaded `.tar.gz` file in **Downloads**. macOS unpacks it automatically.
-3. You will now see **MLM2PRO-BT-APP.app** (plus **README.md** and **LICENSE.txt**).
+3. You will now see **MLM2PRO-BT-APP.app** (plus **README.md**, **LICENSE.txt** and a **docs/** folder with the raw help files; the in-app Help page can open that folder).
 
 ## Step 3: Move It to Applications
 

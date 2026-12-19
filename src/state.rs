@@ -25,7 +25,7 @@ use crate::updates::UpdateInfo;
 use crate::video::ShotClipDownload;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -221,6 +221,18 @@ impl UpdateInstallState {
     }
 }
 
+/// What the last update check found when there was no update to offer: the
+/// channel's own outcome, so the About card and the phone's card can say
+/// "No stable release yet" instead of claiming the app is up to date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    /// This is the newest release the channel offers.
+    UpToDate,
+    /// The channel has no release to offer: the stable channel before its
+    /// first full release.
+    NoReleaseOnChannel,
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     ConnectGsPro,
@@ -294,6 +306,13 @@ pub enum BackendCommand {
     CheckForUpdates,
     /// Install [`UiState::available_update`] and restart the app.
     InstallUpdate,
+    /// The same install, asked for from the phone page: `version` is the tag
+    /// the page saw, and the backend refuses it when what is available moved
+    /// on. A successful install leaves the one-run web marker (K3).
+    PhoneInstallUpdate { version: String },
+    /// Turn off the one-run web override a phone-triggered update left, from
+    /// the desktop's Phone & Tablet Page section.
+    ClearWebOverride,
     Shutdown,
 }
 
@@ -330,6 +349,12 @@ pub struct UiState {
     /// The active monitor is not ready to be armed by the simulator. Set and
     /// cleared by its driver.
     pub remote_arm_held: bool,
+    /// An ARM the unit never confirmed: the driver asked for it, its ack
+    /// window expired without the unit answering, and nothing since then
+    /// confirmed the ARM. The shared status table shows this as a restart
+    /// warning on both surfaces; it clears on any confirmation, on disarm,
+    /// on disconnect or on a new session.
+    pub arm_unconfirmed: bool,
     /// Bumped once per connection that is held for alignment. The GUI opens
     /// the Alignment window when it sees a new value. Only starts over when
     /// another monitor takes over.
@@ -353,7 +378,9 @@ pub struct UiState {
     pub shown_session: Option<String>,
     /// Stored sessions as of the last [`BackendCommand::RefreshSessions`].
     pub sessions: Arc<Vec<SessionSummary>>,
-    pub putting_status: String,
+    /// The putting bar's own state: the fixed words and colour both surfaces
+    /// show, never free text.
+    pub putting_bar: crate::status::PuttingBar,
     pub putting_enabled: bool,
     /// Putting was turned on by the settings or the user, not merely by the
     /// simulator selecting a putter.
@@ -363,6 +390,9 @@ pub struct UiState {
     pub snackbar: Option<(String, Instant, u64)>,
     /// The newest release, if it is newer than this app.
     pub available_update: Option<UpdateInfo>,
+    /// What the last check found when there was no update to offer. `None`
+    /// until a check has run, and while an update is available.
+    pub update_outcome: Option<UpdateOutcome>,
     pub update_install_state: UpdateInstallState,
     /// The GUI must close: an installed update takes over.
     pub should_exit: bool,
@@ -396,6 +426,13 @@ pub struct UiState {
     /// on that link is sent as an estimate, whatever the app's ball setting
     /// says. Reset with the link.
     pub pureplay_markerless: bool,
+    /// The launch monitor was last armed by the simulator (OpenConnect 201
+    /// or the Pureplay equivalent). A manual ARM, a disarm, or the unit
+    /// reporting itself disarmed clears it. When the simulator connection
+    /// ends, this is what decides whether the app disarms the unit: a unit
+    /// the simulator armed is disarmed after the grace period; a manual
+    /// ARM is never overridden.
+    pub simulator_armed: bool,
     /// The relay is on while Tournament Mode is active: other programs can
     /// send shots the connector cannot verify. Warning flag for the UI.
     pub relay_unverified: bool,
@@ -434,6 +471,7 @@ impl UiState {
             monitor_link: None,
             monitor_capabilities: MonitorCapabilities::NONE,
             remote_arm_held: false,
+            arm_unconfirmed: false,
             alignment_prompt_seq: 0,
             replay_prompt_seq: 0,
             replay_prompt_shot: None,
@@ -442,12 +480,13 @@ impl UiState {
             live_store: None,
             shown_session: None,
             sessions: Arc::new(Vec::new()),
-            putting_status: String::new(),
+            putting_bar: crate::status::PuttingBar::default(),
             putting_enabled: false,
             putting_wanted: false,
             shots: Arc::new(Vec::new()),
             snackbar: None,
             available_update: None,
+            update_outcome: None,
             update_install_state: UpdateInstallState::default(),
             should_exit: false,
             relay_status: RelayStatus::default(),
@@ -464,6 +503,7 @@ impl UiState {
             pureplay_session: false,
             pureplay_target: false,
             pureplay_markerless: false,
+            simulator_armed: false,
             relay_unverified: settings.open_connect.enable_api_relay
                 && settings.open_connect.tournament_mode,
             settings: Arc::new(settings),
@@ -529,6 +569,8 @@ enum ShotStoreJob {
     },
     /// Club data whose shot the lists did not carry: find it on disk.
     AttachClubSearch { number: i32, club: ClubData },
+    /// A stored shot whose video flag changed: rewrite its JSON.
+    Rewrite(Box<StoredShot>),
     /// Everything sent before this job is done when its reply fires.
     Barrier(Sender<()>),
 }
@@ -546,6 +588,9 @@ fn run_shot_store_worker(ctx: SharedContext, rx: Receiver<ShotStoreJob>) {
             }
             ShotStoreJob::AttachClubSearch { number, club } => {
                 ctx.attach_club_search_to_disk(number, &club)
+            }
+            ShotStoreJob::Rewrite(stored) => {
+                ctx.rewrite_stored_to_disk(&stored)
             }
             ShotStoreJob::Barrier(reply) => {
                 let _ = reply.send(());
@@ -631,6 +676,10 @@ pub struct SharedContext {
     /// Bumped on every UI or settings change, so the tablet page can rebuild
     /// its shared snapshot only when something actually moved.
     state_rev: Arc<AtomicU64>,
+    /// Bumped only when the settings document changes: the tablet page loads
+    /// its settings model on its own, and this tells it when to load again —
+    /// not with every shot.
+    settings_rev: Arc<AtomicU64>,
     shot_store_io: Arc<Mutex<()>>,
     /// The ordered shot-store worker's queue. `None` in the worker's own
     /// copy of the context, so dropping every other context ends the thread.
@@ -645,6 +694,26 @@ pub struct SharedContext {
     tournament_notice: Arc<Mutex<Option<Instant>>>,
     /// Weak, because the driver itself holds a context.
     monitor: Arc<Mutex<Option<Weak<dyn LaunchMonitor>>>>,
+    /// Shot videos coming off the unit right now, so an update triggered from
+    /// the phone waits for them instead of cutting a download in half.
+    shot_downloads: Arc<AtomicUsize>,
+    /// A putt is being tracked right now (the built-in tracker is following
+    /// the ball), so a phone-triggered restart waits for it.
+    putt_in_progress: Arc<AtomicBool>,
+    /// Set while a phone-triggered install runs: the one-run web marker is
+    /// written for that install and for no other.
+    phone_update_pending: Arc<AtomicBool>,
+    /// The one-run web override a phone-triggered update left behind: the
+    /// port and connection the page ran on, served again after the restart
+    /// even when the saved setting is off. Deleted as soon as it is read.
+    web_override: Arc<Mutex<Option<WebOverride>>>,
+}
+
+/// The port and connection a phone-triggered update restarts the page on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebOverride {
+    pub port: u16,
+    pub tls: crate::settings::WebTlsMode,
 }
 
 impl SharedContext {
@@ -686,6 +755,7 @@ impl SharedContext {
             repaint_ctx: Arc::new(Mutex::new(None)),
             repaints: Arc::new(AtomicU64::new(0)),
             state_rev: Arc::new(AtomicU64::new(0)),
+            settings_rev: Arc::new(AtomicU64::new(0)),
             shot_store_io: Arc::new(Mutex::new(())),
             shot_store_tx: Some(shot_store_tx),
             session_id: shot_store::new_session_id(chrono::Local::now()).into(),
@@ -694,6 +764,10 @@ impl SharedContext {
             headless: false,
             tournament_notice: Arc::new(Mutex::new(None)),
             monitor: Arc::new(Mutex::new(None)),
+            shot_downloads: Arc::new(AtomicUsize::new(0)),
+            putt_in_progress: Arc::new(AtomicBool::new(false)),
+            phone_update_pending: Arc::new(AtomicBool::new(false)),
+            web_override: Arc::new(Mutex::new(None)),
         };
         // The shot store's ordered worker: one thread drains the queue, so
         // every disk write happens in arrival order and no shot path waits
@@ -710,6 +784,59 @@ impl SharedContext {
             ctx.show_snackbar(warn, 8);
         }
         ctx
+    }
+
+    /// Shot videos coming off the unit: a transfer starts and ends through
+    /// these, so a phone-triggered update can wait for them.
+    pub fn shot_download_started(&self) {
+        self.shot_downloads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn shot_download_finished(&self) {
+        self.shot_downloads.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub fn shot_downloads_running(&self) -> bool {
+        self.shot_downloads.load(Ordering::SeqCst) > 0
+    }
+
+    /// The built-in tracker reports where it is: a putt in progress holds off
+    /// a phone-triggered restart.
+    pub fn set_putt_in_progress(&self, in_progress: bool) {
+        self.putt_in_progress.store(in_progress, Ordering::SeqCst);
+    }
+
+    pub fn putt_in_progress(&self) -> bool {
+        self.putt_in_progress.load(Ordering::SeqCst)
+    }
+
+    /// The one-run web override, set at startup from the marker a phone
+    /// trigger left and read by the web manager and the update writer.
+    pub fn set_web_override(&self, override_: Option<WebOverride>) {
+        *self.web_override.lock().unwrap() = override_;
+    }
+
+    pub fn web_override(&self) -> Option<WebOverride> {
+        *self.web_override.lock().unwrap()
+    }
+
+    /// The connection choice the page runs on now: the saved setting, unless
+    /// this run is serving the one-run override the saved setting is off.
+    pub fn effective_web_tls(&self) -> crate::settings::WebTlsMode {
+        match self.web_override() {
+            Some(override_) => override_.tls,
+            None => self.get_settings().web.tls,
+        }
+    }
+
+    /// Set while a phone-triggered install runs, so the marker is written for
+    /// it and only for it.
+    pub fn set_phone_update_pending(&self, pending: bool) {
+        self.phone_update_pending.store(pending, Ordering::SeqCst);
+    }
+
+    pub fn phone_update_pending(&self) -> bool {
+        self.phone_update_pending.load(Ordering::SeqCst)
     }
 
     /// Mark this run as `--headless`: there is no window to show anything in.
@@ -772,6 +899,7 @@ impl SharedContext {
             ui.lm_charging = ChargeState::default();
             ui.lm_rssi.clear();
             ui.remote_arm_held = false;
+            ui.arm_unconfirmed = false;
             ui.alignment_prompt_seq = 0;
             ui.monitor_state = MonitorStateSlot::default();
         });
@@ -866,6 +994,12 @@ impl SharedContext {
         self.state_rev.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// The settings-document revision: the tablet page carries it in its
+    /// snapshot and reloads its settings model when it moves.
+    pub fn settings_revision(&self) -> u64 {
+        self.settings_rev.load(Ordering::SeqCst)
+    }
+
     /// The repaints asked for so far: an idle search and the screens around
     /// it ask for none, so the count stays while nothing changes.
     #[cfg(test)]
@@ -902,10 +1036,14 @@ impl SharedContext {
             self.logger.set_level(arc.application_settings.log_level);
             arc
         };
+        // The hardware jobs read the current answer without a handle to the
+        // settings: every change mirrors the choices and the stored result.
+        crate::video::hardware::sync_settings(&updated.video);
         if let Err(e) = save_settings(&self.settings_path, &updated) {
             self.logger
                 .error(format!("Error saving Settings.json: {e}"));
         }
+        self.settings_rev.fetch_add(1, Ordering::SeqCst);
         // The in-memory settings changed either way, so the backend must follow.
         self.send(BackendCommand::SettingsUpdated);
         self.request_repaint();
@@ -1022,8 +1160,8 @@ impl SharedContext {
         self.request_repaint();
     }
 
-    pub fn set_putting_status(&self, s: impl Into<String>) {
-        self.lock_ui().putting_status = s.into();
+    pub fn set_putting_bar(&self, bar: crate::status::PuttingBar) {
+        self.lock_ui().putting_bar = bar;
         self.request_repaint();
     }
 
@@ -1070,6 +1208,15 @@ impl SharedContext {
             return;
         }
         let mut loaded = shot_store::load_shots(&shots_dir);
+        // An "expected" clip of a previous run will not arrive any more:
+        // the wait ends with the restart, and the shot reads as no video.
+        for st in loaded.iter_mut() {
+            if st.video == crate::shot_store::VideoFlag::Expected
+                && st.angle1.is_none()
+            {
+                st.video = crate::shot_store::VideoFlag::None;
+            }
+        }
         let total = loaded.len();
         loaded.truncate(MAX_IN_MEMORY_SHOTS);
         self.lock_ui().shot_store = Arc::new(loaded);
@@ -1088,11 +1235,22 @@ impl SharedContext {
     /// — only an explicit user delete removes it.
     pub fn record_shot(&self, shot: ShotRecord) {
         self.push_shot(shot.clone());
-        let shots_dir = self.shots_dir();
         let grouped = self.read_ui(|ui| ui.settings.video.group_shots_by_session);
         let at = SystemTime::now();
-        let id = self.reserve_shot_id(&shots_dir, shot.shot_number, at);
-        let stored = StoredShot::new(id, at, shot).in_session(&self.session_id, grouped);
+        let id = self.reserve_shot_id(shot.shot_number, at);
+        // The recording mode decides whether a clip may still arrive: the
+        // per-mode capability is the truth at record time, so a later mode
+        // switch can never turn this shot into a "waiting" one.
+        let video = if self
+            .read_ui(|ui| ui.monitor_capabilities.shot_video_download)
+            && self.get_settings().video.auto_download_shot_videos
+        {
+            crate::shot_store::VideoFlag::Expected
+        } else {
+            crate::shot_store::VideoFlag::None
+        };
+        let mut stored = StoredShot::new(id, at, shot).in_session(&self.session_id, grouped);
+        stored.video = video;
         self.update_ui(|ui| {
             ui.show_live_list();
             let list = ui.live_list();
@@ -1107,37 +1265,36 @@ impl SharedContext {
         }
     }
 
-    /// An id for a new stored shot, free on disk and in the lists: the disk
-    /// write of a just-recorded shot may still be pending on the worker, so
-    /// the lists count too.
-    fn reserve_shot_id(&self, shots_dir: &Path, shot_number: i32, at: SystemTime) -> String {
-        let base = shot_store::unique_shot_id(shots_dir, &self.session_id, shot_number, at);
-        let taken = |id: &str| {
-            self.id_in_lists(id)
-                || shot_store::shot_dir(shots_dir, id).exists()
-                || shot_store::shot_dir(shots_dir, &self.session_id)
-                    .join(format!("{id}.json"))
-                    .exists()
-        };
-        if !taken(&base) {
+    /// An id for a new stored shot. This path does no disk checks at all:
+    /// the recording task must never block on disk I/O, and the ordered
+    /// worker owns `shots/`. Uniqueness comes from the id's structure
+    /// (`shot-<date>-<time>-<number>`, and the per-run session name in the
+    /// session layout) plus the in-memory lists, which hold every shot of
+    /// this run — including one whose disk write is still pending on the
+    /// worker. The suffix loop is unbounded on purpose: the taken set is
+    /// finite, so a free id always turns up and the returned id is never
+    /// one already in use — and so can never overwrite a saved shot.
+    fn reserve_shot_id(&self, shot_number: i32, at: SystemTime) -> String {
+        let base = shot_store::new_shot_id(shot_number, at);
+        let mut taken: std::collections::HashSet<String> = self.read_ui(|ui| {
+            let mut set = std::collections::HashSet::new();
+            set.extend(ui.shot_store.iter().map(|s| s.id.clone()));
+            if let Some(live) = &ui.live_store {
+                set.extend(live.iter().map(|s| s.id.clone()));
+            }
+            set
+        });
+        if taken.insert(base.clone()) {
             return base;
         }
-        for n in 1u32..10_000 {
+        let mut n = 1u32;
+        loop {
             let candidate = format!("{base}-{n}");
-            if !taken(&candidate) {
+            if taken.insert(candidate.clone()) {
                 return candidate;
             }
+            n += 1;
         }
-        base
-    }
-
-    fn id_in_lists(&self, id: &str) -> bool {
-        self.read_ui(|ui| {
-            ui.shot_store.iter().any(|s| s.id == id)
-                || ui.live_store
-                    .as_ref()
-                    .is_some_and(|l| l.iter().any(|s| s.id == id))
-        })
     }
 
     /// The worker's half of [`record_shot`](Self::record_shot): the JSON and
@@ -1155,6 +1312,75 @@ impl SharedContext {
             Err(e) => self.logger.error(format!("ShotStore: {e}")),
         }
         self.append_to_session_csv(&shots_dir, stored);
+    }
+
+    /// The worker's half of a changed video flag: rewrite the shot's JSON.
+    /// The session CSV carries no flag, so it stays as it is.
+    fn rewrite_stored_to_disk(&self, stored: &StoredShot) {
+        let _io = self.shot_store_io.lock().unwrap_or_else(|e| e.into_inner());
+        let shots_dir = self.shots_dir();
+        if let Err(e) = shot_store::save_shot(&shots_dir, stored) {
+            self.logger.error(format!("ShotStore: {e}"));
+        }
+    }
+
+    /// One shot's clip will not arrive after all (the download gave up):
+    /// the lists and the JSON on disk follow.
+    pub fn mark_shot_video_failed(&self, shot_id: &str) {
+        self.mark_videos_failed(|st| {
+            st.id == shot_id && st.angle1.is_none()
+        });
+    }
+
+    /// The same, by shot number: the XPRO driver knows the number, not the
+    /// store id.
+    pub fn mark_shot_video_failed_by_number(&self, number: u64) {
+        self.mark_videos_failed(|st| {
+            st.shot.shot_number == number as i32 && st.angle1.is_none()
+        });
+    }
+
+    /// The unit's link went down: a clip of the current session that has not
+    /// arrived will never arrive. Those shots read as "not received" instead
+    /// of waiting for ever.
+    pub fn mark_session_videos_failed(&self) {
+        let session = self.session_id.to_string();
+        self.mark_videos_failed(|st| {
+            st.session == session && st.angle1.is_none()
+        });
+    }
+
+    /// The shared half: every listed shot the predicate picks turns to
+    /// "failed" in both lists, and its JSON is rewritten on the worker.
+    fn mark_videos_failed(&self, pred: impl Fn(&StoredShot) -> bool) {
+        let updated = {
+            let mut ui = self.lock_ui();
+            let mut updated: Vec<StoredShot> = Vec::new();
+            let mut visit = |list: &mut Vec<StoredShot>| {
+                for st in list.iter_mut() {
+                    if pred(st) && st.video != crate::shot_store::VideoFlag::Failed {
+                        st.video = crate::shot_store::VideoFlag::Failed;
+                        updated.push(st.clone());
+                    }
+                }
+            };
+            visit(ui.live_list());
+            let shown = Arc::as_ptr(&ui.shot_store);
+            let live_is_shown = ui
+                .live_store
+                .as_ref()
+                .is_some_and(|l| Arc::as_ptr(l) == shown);
+            if !live_is_shown {
+                let list = Arc::make_mut(&mut ui.shot_store);
+                visit(list);
+            }
+            updated
+        };
+        if let Some(tx) = &self.shot_store_tx {
+            for stored in updated {
+                let _ = tx.send(ShotStoreJob::Rewrite(Box::new(stored)));
+            }
+        }
     }
 
     /// Wait until every shot-store job sent so far has been done. Tests and
@@ -1624,6 +1850,14 @@ impl SharedContext {
         self.update_ui(|ui| ui.pureplay_markerless = on);
     }
 
+    /// Whether the simulator holds the arm: set when a simulator ARM goes
+    /// out, cleared by a manual ARM, by a disarm, or by the unit reporting
+    /// itself disarmed. The simulator-gone disarm paths read it so a manual
+    /// ARM is never overridden.
+    pub fn set_simulator_armed(&self, on: bool) {
+        self.update_ui(|ui| ui.simulator_armed = on);
+    }
+
     pub fn pureplay_markerless(&self) -> bool {
         self.read_ui(|ui| ui.pureplay_markerless)
     }
@@ -1950,6 +2184,109 @@ mod tests {
     }
 
     #[test]
+    fn the_video_flag_follows_the_recording_mode() {
+        let (_guard, ctx, _dir) = test_ctx("video-flag");
+        ctx.record_shot(sample_record(1));
+        let first = ctx.read_ui(|ui| ui.shot_store[0].video);
+        assert_eq!(first, crate::shot_store::VideoFlag::None);
+
+        ctx.set_monitor_capabilities(crate::launch_monitor::MonitorCapabilities {
+            shot_video_download: true,
+            ..crate::launch_monitor::MonitorCapabilities::NONE
+        });
+        ctx.record_shot(sample_record(2));
+        let newest = ctx.read_ui(|ui| ui.shot_store[0].video);
+        assert_eq!(newest, crate::shot_store::VideoFlag::Expected);
+    }
+
+    #[test]
+    fn a_failed_clip_is_rewritten_to_the_disk() {
+        let (_guard, ctx, _dir) = test_ctx("video-failed");
+        ctx.set_monitor_capabilities(crate::launch_monitor::MonitorCapabilities {
+            shot_video_download: true,
+            ..crate::launch_monitor::MonitorCapabilities::NONE
+        });
+        ctx.record_shot(sample_record(3));
+        let id = ctx.read_ui(|ui| ui.shot_store[0].id.clone());
+        ctx.mark_shot_video_failed_by_number(3);
+        ctx.drain_shot_store();
+
+        // The worker rewrote the shot's JSON: the flag is on disk, too.
+        let shots = ctx.shots_dir();
+        let mut text = None;
+        for entry in std::fs::read_dir(&shots).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                for inner in std::fs::read_dir(&path).unwrap().flatten() {
+                    let inner = inner.path();
+                    if inner.extension().is_some_and(|e| e == "json") {
+                        let t = std::fs::read_to_string(&inner).unwrap();
+                        if t.contains(&id) {
+                            text = Some(t);
+                        }
+                    }
+                }
+            } else if path.extension().is_some_and(|e| e == "json") {
+                let t = std::fs::read_to_string(&path).unwrap();
+                if t.contains(&id) {
+                    text = Some(t);
+                }
+            }
+        }
+        let text = text.expect("the shot's JSON on disk");
+        assert!(
+            text.contains("failed"),
+            "the flag must reach the disk: {text}"
+        );
+    }
+
+    /// A short Wi-Fi drop marks the missing clip failed; a reconnect that
+    /// still delivers it must end READY — the file wins over the flag.
+    #[test]
+    fn a_reconnected_clip_wins_over_the_failed_flag() {
+        let (_guard, ctx, dir) = test_ctx("video-reconnect");
+        ctx.set_monitor_capabilities(crate::launch_monitor::MonitorCapabilities {
+            shot_video_download: true,
+            ..crate::launch_monitor::MonitorCapabilities::NONE
+        });
+        ctx.record_shot(sample_record(4));
+        ctx.mark_session_videos_failed();
+        let shot = ctx.read_ui(|ui| ui.shot_store[0].clone());
+        assert_eq!(shot.video, crate::shot_store::VideoFlag::Failed);
+
+        let clip = dir.join("clip4.mp4");
+        std::fs::write(&clip, b"clip").unwrap();
+        ctx.attach_shot_video(None, 15, &clip, Some(1));
+        ctx.drain_shot_store();
+
+        let shot = ctx.read_ui(|ui| ui.shot_store[0].clone());
+        let videos = crate::web::dto::video_line(&shot, true, &ctx.shots_dir());
+        assert_eq!(videos[0].status, crate::web::dto::VideoStatus::Ready);
+    }
+
+    #[test]
+    fn an_expected_clip_ends_with_the_restart() {
+        let (_guard, ctx, _dir) = test_ctx("video-restart");
+        let mut stored = crate::shot_store::StoredShot::new(
+            "shot-old".into(),
+            SystemTime::now(),
+            sample_record(7),
+        );
+        stored.video = crate::shot_store::VideoFlag::Expected;
+        crate::shot_store::save_shot(&ctx.shots_dir(), &stored).unwrap();
+
+        ctx.update_settings(|s| s.video.auto_load_shot_history = true);
+        ctx.load_shot_store();
+        let loaded = ctx.read_ui(|ui| {
+            ui.shot_store
+                .iter()
+                .find(|s| s.id == "shot-old")
+                .map(|s| s.video)
+        });
+        assert_eq!(loaded, Some(crate::shot_store::VideoFlag::None));
+    }
+
+    #[test]
     fn concurrent_attach_shot_video_preserves_both_angles() {
         let (_guard, ctx, dir) = test_ctx("dual-angle");
         ctx.record_shot(sample_record(1));
@@ -1976,6 +2313,46 @@ mod tests {
         // The temporary downloads are gone: `shots/` holds the only copies.
         assert!(!c1.exists() && !c2.exists());
 
+    }
+
+    /// The id path does no disk checks at all: the in-memory lists hold
+    /// every shot of this run (including one with a pending write), the
+    /// suffix loop is bounded, and an exhausted loop returns the base.
+    #[test]
+    fn reserve_shot_id_never_returns_an_id_already_in_use() {
+        let (_guard, ctx, _dir) = test_ctx("shot-id");
+        let at = SystemTime::now();
+        let base = shot_store::new_shot_id(7, at);
+        // Empty lists: the base id is free.
+        assert_eq!(ctx.reserve_shot_id(7, at), base);
+
+        // This run already holds the base id (a shot whose write is still
+        // pending on the worker): the next one gets a suffix.
+        let taken = StoredShot::new(base.clone(), at, sample_record(7));
+        ctx.update_ui(|ui| ui.shot_store = Arc::new(vec![taken]));
+        assert_eq!(ctx.reserve_shot_id(7, at), format!("{base}-1"));
+
+        // Both held now: -2. The live list counts too.
+        let live = StoredShot::new(format!("{base}-1"), at, sample_record(8));
+        ctx.update_ui(|ui| ui.live_store = Some(Arc::new(vec![live])));
+        assert_eq!(ctx.reserve_shot_id(7, at), format!("{base}-2"));
+
+        // Every candidate up to the old bound is held: the loop goes one
+        // past it rather than hand back an id already in use — a returned
+        // id is never one that is taken, so it can never overwrite a shot.
+        let mut all = vec![StoredShot::new(base.clone(), at, sample_record(9))];
+        for n in 1u32..=1_000 {
+            all.push(StoredShot::new(
+                format!("{base}-{n}"),
+                at,
+                sample_record(10),
+            ));
+        }
+        ctx.update_ui(|ui| {
+            ui.shot_store = Arc::new(all);
+            ui.live_store = None;
+        });
+        assert_eq!(ctx.reserve_shot_id(7, at), format!("{base}-1001"));
     }
 
     /// The next ball may be hit before the clips of the last one are here.

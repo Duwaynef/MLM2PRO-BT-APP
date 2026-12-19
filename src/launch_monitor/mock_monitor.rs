@@ -82,6 +82,12 @@ impl MockMonitor {
         self.armed.load(Ordering::SeqCst)
     }
 
+    /// Test-only: drive the armed flag without a runtime to poll the futures.
+    #[cfg(test)]
+    pub fn set_armed(&self, armed: bool) {
+        self.armed.store(armed, Ordering::SeqCst);
+    }
+
     /// The shot this driver "measures": deterministic, and already in the
     /// shared OpenConnect wire form the simulator expects.
     fn measured_shot() -> OpenConnectApiMessage {
@@ -190,7 +196,8 @@ mod tests {
 
     impl Fixture {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
+            let temp_guard = crate::testdirs::TempDirGuard::new("mock-monitor");
+            let dir = temp_guard.path().join(format!(
                 "mock-monitor-{tag}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()

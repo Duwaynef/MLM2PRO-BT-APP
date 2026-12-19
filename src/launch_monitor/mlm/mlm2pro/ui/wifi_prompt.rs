@@ -243,6 +243,9 @@ mod tests {
 
     struct Test {
         dir: PathBuf,
+        /// Keeps the temp folder alive; its own Drop removes it.
+        #[allow(dead_code)]
+        temp_keep: crate::testdirs::TempDirGuard,
         ctx: SharedContext,
         rx: UnboundedReceiver<BackendCommand>,
         egui: egui::Context,
@@ -283,10 +286,9 @@ mod tests {
     impl Test {
         fn new(tag: &str) -> Self {
             let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let dir = std::env::temp_dir().join(format!(
-                "mlm2pro-wifi-prompt-{tag}-{}",
-                std::process::id()
-            ));
+            let temp_guard =
+                crate::testdirs::TempDirGuard::new(&format!("wifi-prompt-{tag}"));
+            let dir = temp_guard.path().to_path_buf();
             std::fs::create_dir_all(&dir).unwrap();
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let ctx = SharedContext::new_in_dir(dir.clone(), tx);
@@ -295,6 +297,7 @@ mod tests {
             });
             let mut test = Self {
                 dir,
+                temp_keep: temp_guard,
                 ctx,
                 rx,
                 egui: egui::Context::default(),
@@ -349,6 +352,47 @@ mod tests {
             self.frame(vec![]);
             let texts = self.frame(vec![]);
             texts.iter().any(|(text, _)| text.contains(label))
+        }
+
+        /// Every text drawn in the last frame, with the clip rect it was
+        /// drawn under: what the window actually shows, not what was laid
+        /// out beyond a scroll viewport.
+        fn frame_clips(&mut self) -> Vec<(String, egui::Rect, egui::Rect)> {
+            let state = self.ctx.snapshot();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                events: vec![],
+                ..Default::default()
+            };
+            let (ctx, panel) = (&self.ctx, &mut self.panel);
+            let output = self.egui.clone().run(input, |egui_ctx| {
+                panel.windows(egui_ctx, &MonitorUiContext { ctx, state: &state });
+            });
+            let mut texts = Vec::new();
+            fn walk(
+                shape: &egui::Shape,
+                clip: egui::Rect,
+                out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((
+                        t.galley.text().to_string(),
+                        t.visual_bounding_rect(),
+                        clip,
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|s| walk(s, clip, out))
+                    }
+                    _ => {}
+                }
+            }
+            for s in &output.shapes {
+                walk(&s.shape, s.clip_rect, &mut texts);
+            }
+            texts
         }
 
         fn click(&mut self, label: &str) {
@@ -513,6 +557,36 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(ssid, "HomeNet", "the scan's own network is preselected");
         crate::launch_monitor::mlm::wifi_current::set_runner(None);
+    }
+
+    /// Sixteen networks: the menu shows at least eight of them without
+    /// scrolling, where the window allows — egui's 200 px cap showed a few
+    /// and hid the rest behind an unmarked scroll.
+    #[test]
+    fn the_network_menu_shows_at_least_eight_of_sixteen() {
+        let mut t = Test::new("menu16");
+        assert!(t.connect());
+        t.click("Home Wi-Fi");
+        let nets: Vec<(String, i32)> = (0..16)
+            .map(|i| (format!("Net{i:02}"), 90 - i))
+            .collect();
+        t.ctx.set_wifi_scan_results(nets);
+        t.shows("Wi-Fi Password:"); // a couple of frames; the picker runs in them
+        t.click("Select network…");
+        let mut visible = 0;
+        for _ in 0..3 {
+            let rows = t.frame_clips();
+            visible = rows
+                .iter()
+                .filter(|(text, rect, clip)| {
+                    text.starts_with("Net") && clip.contains(rect.center())
+                })
+                .count();
+            if visible >= 8 {
+                break;
+            }
+        }
+        assert!(visible >= 8, "only {visible} of 16 networks show");
     }
 
     #[test]

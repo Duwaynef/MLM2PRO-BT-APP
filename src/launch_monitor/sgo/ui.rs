@@ -46,7 +46,8 @@ impl MonitorUiPanel for SgoPanel {
     }
 
     fn home_pills(&self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) {
-        let (text, color) = ball_view::indicator(connected(cx));
+        let (text, color) =
+            ball_view::indicator(connected(cx), &theme::Palette::of(ui.ctx()));
         theme::pill(ui, text, color);
     }
 

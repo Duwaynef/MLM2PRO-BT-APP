@@ -16,7 +16,8 @@ struct Window {
 impl Window {
     /// A connected session that the pre-arm gate just handed to the GUI.
     fn prompted(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-video-{tag}-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new(&format!("video-{tag}"));
+        let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
@@ -313,9 +314,15 @@ fn shot_replays_tab_only_shows_where_videos_are_stored() {
     let dir = w.ctx.shots_dir().display().to_string();
     assert!(shown.iter().any(|t| t == "No shot replays yet."));
     assert!(shown.iter().any(|t| t == &dir), "{dir} not shown");
+    // The directory is shown — that is this test's whole point — and its
+    // name carries the process id, which once was 9012, one of the forbidden
+    // numbers below. The scan is for every other text on the tab.
     for t in &shown {
         assert!(
-            !t.contains("9012") && !t.contains("ZMQFileTransfer") && !t.contains("64646"),
+            t == &dir
+                || (!t.contains("9012")
+                    && !t.contains("ZMQFileTransfer")
+                    && !t.contains("64646")),
             "technical text shown: {t}"
         );
     }
@@ -426,4 +433,49 @@ fn tilt_resume_stays_off_impact_vision_and_holds_its_camera() {
     w.state.wizard.camera = CAMERA_RS;
     w.state.last_auto_arm = Some(Instant::now());
     assert!(!w.state.wants_tilt_resume(&ui_state, stale), "cooldown");
+
+}
+
+/// While the unit is armed the device refuses the camera stream: the
+/// view stops instead of retrying it, and says so. Disarm brings the
+/// view back while the window is still open.
+#[test]
+fn the_camera_view_stops_while_armed_and_returns_on_disarm() {
+    let _ffmpeg = crate::video::lock_for_tests();
+    let mut ui_state = UiState::new(crate::settings::AppSettings::default());
+    ui_state.mlm2pro_mut().camera_streams[CAMERA_RS as usize] = Some(
+        crate::launch_monitor::mlm2pro::alignment::CameraStreamInfo {
+            camera_id: CAMERA_RS,
+            fps: 20,
+            width: 768,
+            height: 720,
+            url: "rtsp://192.0.2.44:554/rapsodo/live".to_string(),
+        },
+    );
+    let mut state = AlignmentWindowState {
+        rs_requested_at: Some(Instant::now()),
+        ..Default::default()
+    };
+
+    // Armed: the view is stopped, and knows the reason.
+    ui_state.mlm2pro_mut().native_armed = true;
+    pumps::sync_live_pumps(&mut state, &ui_state);
+    assert!(
+        !state.pump_rs.is_running(),
+        "the view was not stopped while armed"
+    );
+    assert!(
+        state.paused_armed[CAMERA_RS as usize],
+        "the view knows the reason"
+    );
+
+    // Disarm with the window still open: the view comes back.
+    ui_state.mlm2pro_mut().native_armed = false;
+    pumps::sync_live_pumps(&mut state, &ui_state);
+    assert!(!state.paused_armed[CAMERA_RS as usize], "the pause is over");
+    assert!(
+        !matches!(state.pump_rs.status(), crate::video::PumpStatus::Stopped),
+        "the view did not come back: {:?}",
+        state.pump_rs.status()
+    );
 }

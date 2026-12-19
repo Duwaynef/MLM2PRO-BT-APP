@@ -4,7 +4,9 @@
 //! setting off there is no listener, no web task and no per-frame work.
 
 pub mod actions;
-mod dto;
+pub(crate) mod cert;
+pub(crate) mod dto;
+pub(crate) mod specs;
 #[cfg(target_os = "linux")]
 pub mod firewall;
 pub mod net;
@@ -18,6 +20,29 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Why the listener could not start, for the desktop Settings page only.
 static SERVER_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// What the running server's certificate is: the fingerprint for the
+/// settings row and, when TLS could not start, the warning the settings
+/// section shows. Nothing secret: the fingerprint is public by design.
+static TLS_INFO: OnceLock<Mutex<Option<TlsInfo>>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub struct TlsInfo {
+    pub fingerprint: Option<String>,
+    pub warning: Option<String>,
+}
+
+fn tls_info_slot() -> &'static Mutex<Option<TlsInfo>> {
+    TLS_INFO.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn set_tls_info(info: Option<TlsInfo>) {
+    *tls_info_slot().lock().unwrap_or_else(|e| e.into_inner()) = info;
+}
+
+fn tls_info() -> Option<TlsInfo> {
+    tls_info_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// How long a stopped server's accept loop gets to abort its connection
 /// tasks before it is cancelled anyway.
@@ -47,6 +72,8 @@ pub struct AddressInfo {
 pub struct DesktopStatus {
     pub enabled: bool,
     pub port: u16,
+    pub tls_fingerprint: Option<String>,
+    pub tls_warning: Option<String>,
     pub addresses: Vec<AddressInfo>,
     pub pairing_code: Option<String>,
     pub pairing_expires_in_secs: Option<u64>,
@@ -75,6 +102,8 @@ pub fn desktop_status(enabled: bool, port: u16) -> DesktopStatus {
             .map(|left| left.as_secs()),
         paired: runtime.map(|r| r.paired_devices()).unwrap_or_default(),
         error: server_error(),
+        tls_fingerprint: tls_info().and_then(|info| info.fingerprint),
+        tls_warning: tls_info().and_then(|info| info.warning),
     }
 }
 
@@ -129,12 +158,28 @@ impl WebManager {
     /// could not be opened.
     pub fn sync(&mut self) -> Option<String> {
         let web = self.ctx.get_settings().web;
-        if !web.enabled {
+        // The saved setting wins: a run that enables the page drops the
+        // one-run override, and the override only speaks while the saved
+        // setting is off (K3).
+        let override_ = match self.ctx.web_override() {
+            Some(override_) if !web.enabled => Some(override_),
+            _ => {
+                if self.ctx.web_override().is_some() {
+                    self.ctx.set_web_override(None);
+                }
+                None
+            }
+        };
+        let (running, port) = match override_ {
+            Some(override_) => (true, override_.port),
+            None => (web.enabled, web.port),
+        };
+        if !running {
             self.stop();
             set_server_error(None);
             return None;
         }
-        if self.desired == Some(web.port) && self.server.is_some() {
+        if self.desired == Some(port) && self.server.is_some() {
             set_server_error(None);
             return None;
         }
@@ -143,28 +188,34 @@ impl WebManager {
         self.videos = Some(videos.clone());
         let mut app = server::App::new(self.ctx.clone(), self.runtime.clone(), videos);
         app.bind_ip = self.bind_ip;
-        match server::start(Arc::new(app), web.port) {
-            Ok(running) => {
+        match server::start(Arc::new(app), port) {
+            Ok(running_server) => {
                 // The port is not secret; the desktop shows it anyway, and it
                 // helps when a tablet cannot reach the page.
-                self.ctx
-                    .logger
-                    .info(format!("Phone & tablet page listening on port {}", running.port));
+                self.ctx.logger.info(format!(
+                    "Phone & tablet page listening on port {}",
+                    running_server.port
+                ));
                 set_server_error(None);
-                self.server = Some(running);
-                self.desired = Some(web.port);
+                self.server = Some(running_server);
+                self.desired = Some(port);
                 None
             }
             Err(message) => {
                 set_server_error(Some(message.clone()));
                 self.server = None;
-                self.desired = Some(web.port);
+                self.desired = Some(port);
                 Some(message)
             }
         }
     }
 
     fn stop(&mut self) {
+        set_tls_info(None);
+        // Switching the page off kills every outstanding handoff code: a code
+        // is a short ticket to continue over HTTPS, and with the page off
+        // there is nothing to continue into.
+        self.runtime.clear_handoffs();
         if let Some(server) = self.server.take() {
             let _ = server.shutdown.send(true);
             // The accept loop aborts its connection tasks on the way out;

@@ -156,6 +156,7 @@ fn owner_name(port: u16, owner: u64) -> Option<String> {
 /// comm name. Arguments never name the program. The command line is the
 /// kernel's NUL-separated `/proc/<pid>/cmdline`: one argument per entry, so
 /// a name with a space is one argument and keeps its space.
+#[cfg(any(target_os = "linux", test))]
 fn program_file(comm: &str, cmdline: &str) -> String {
     for arg in cmdline.split('\0') {
         if arg.to_ascii_lowercase().ends_with(".exe") {
@@ -462,6 +463,7 @@ fn parse_lsof_listeners(text: &str, ports: &[u16]) -> Vec<RawListener> {
 /// Parse a `/proc/net/tcp` or `/proc/net/tcp6` listing into `out`. Returns
 /// the data rows examined; the header and unusable lines are skipped. Pure
 /// parsing: no I/O and no per-line allocation.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_listener_table(text: &str, v6: bool, out: &mut Vec<RawListener>) -> usize {
     let mut read = 0;
     for line in text.lines() {
@@ -501,6 +503,7 @@ pub fn parse_listener_table(text: &str, v6: bool, out: &mut Vec<RawListener>) ->
 
 /// `0100007F:0399` (IPv4) or 32 hex digits plus `:port` (IPv6), in the host
 /// byte order `/proc` uses. `None` for a malformed endpoint.
+#[cfg(any(target_os = "linux", test))]
 fn split_endpoint(text: &str, v6: bool) -> Option<(IpAddr, u16)> {
     let (ip_text, port_text) = text.split_once(':')?;
     let want = if v6 { 32 } else { 8 };
@@ -539,6 +542,7 @@ fn split_endpoint(text: &str, v6: bool) -> Option<(IpAddr, u16)> {
     Some((address, port))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn hex_nibble(c: u8) -> Option<u32> {
     match c {
         b'0'..=b'9' => Some((c - b'0') as u32),
@@ -548,6 +552,7 @@ fn hex_nibble(c: u8) -> Option<u32> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn hex_u16(text: &[u8]) -> Option<u16> {
     if text.len() != 4 {
         return None;
@@ -558,6 +563,7 @@ fn hex_u16(text: &[u8]) -> Option<u16> {
 }
 
 /// Two hex digits, as the state field of `/proc/net/tcp` uses them.
+#[cfg(any(target_os = "linux", test))]
 fn hex_byte(text: &[u8]) -> Option<u8> {
     if text.len() != 2 {
         return None;

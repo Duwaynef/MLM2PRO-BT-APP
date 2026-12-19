@@ -48,6 +48,14 @@ body {
 
 [hidden] { display: none !important; }
 
+/* While a full-viewport layer is open the page hands its scrollbar over:
+   the document's own scrollbar would otherwise draw over the fixed overlay,
+   a stray track at the video window's right edge. app.js keeps the class in
+   step with the layers (video window, card popup, confirm, update overlay).
+   overscroll-behavior stops the page behind from bouncing or starting
+   Safari's pull-to-refresh under a drag on an open layer. */
+html.page-locked { overflow: hidden; overscroll-behavior: none; }
+
 .screen { width: 100%; max-width: 1180px; margin: 0 auto; min-width: 0; }
 
 /* dvh/svh track Safari's collapsing address bar; vh does not. */
@@ -65,8 +73,12 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 .lead { margin: 8px 0 16px; font-size: 16px; }
 .weak { color: var(--muted); font-size: 13px; }
 
-/* ── Tabs: top on tablet/desktop, a bottom bar (thumb reach) on phones ── */
-.tabs { display: flex; gap: 6px; margin: 2px 2px 12px; }
+/* ── Tabs: top on tablet/desktop, a bottom bar (thumb reach) on phones ──
+   The bar also carries the Home cards' level button (Full / Compact /
+   Dots), a device-local pick like the other device rows, so it sits with
+   the page navigation and is reachable from every page. */
+.tabbar { display: flex; gap: 6px; margin: 2px 2px 12px; align-items: stretch; min-width: 0; }
+.tabs { display: flex; gap: 6px; flex: 1 1 auto; min-width: 0; }
 .tab {
   min-height: 44px;
   min-width: 44px;
@@ -81,6 +93,13 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   cursor: pointer;
 }
 .tab.selected { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+/* The level button shows the level in force and cycles on tap. */
+.card-level-button {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 6px 12px;
+  font-size: 14px;
+}
 
 .card {
   background: var(--card);
@@ -92,6 +111,10 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 }
 
 .grid { display: grid; grid-template-columns: 1fr; gap: 12px; margin-bottom: 12px; }
+/* The grid's gap is the space between the cards; the card's own bottom
+   margin would stack on top of it (20-24 px between cards, more than the
+   cards' own padding asks for), so inside a grid the card carries none. */
+.grid > .card { margin-bottom: 0; }
 
 .card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; min-width: 0; }
 .card-head .spacer { flex: 1; }
@@ -100,7 +123,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 #last-videos { flex-wrap: wrap; justify-content: flex-end; min-width: 0; margin-left: auto; }
 .card-head h2 { font-size: 17px; margin: 0; }
 /* Unavailable video: name and a small "no video" on one line. */
-.video-btn { display: inline-flex; align-items: baseline; justify-content: center; white-space: nowrap; }
+.video-btn { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
 .video-btn small.no-video { font-size: 11px; font-weight: 650; opacity: 0.75; margin-left: 6px; }
 /* Recent shots below Last Shot only where there is room (tablet-sized); the
    list scrolls inside its card so the tiles keep the height they grew into. */
@@ -113,7 +136,9 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   .last-shot .metrics { min-height: 34vh; }
 }
 
-/* Coloured status line. */
+/* Coloured status line. The idle grey is the desktop's own blue-grey
+   constant: the High level paints `--muted` in the theme's foreground
+   colour, so the banner can never take it. */
 .status-banner {
   border-radius: 8px;
   padding: 8px 12px;
@@ -122,7 +147,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   font-size: 17px;
   font-weight: 750;
   letter-spacing: 0.02em;
-  background: var(--muted);
+  background: #788496;
   /* One line always: a status that does not fit truncates with an ellipsis
      and the title carries the whole text on hover; the card never grows. */
   white-space: nowrap;
@@ -135,6 +160,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 .status-banner.danger { background: var(--danger); color: #fff; }
 /* Connecting keeps the desktop's own blue-grey, not the idle grey. */
 .status-banner.connecting { background: #788496; color: #fff; }
+.status-banner.idle { background: #788496; color: #fff; }
 
 /* The static boot line and the lost banner: full-width rows at the top of
    the page. The boot line is visible without any JavaScript until the
@@ -151,10 +177,13 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 }
 #boot { color: var(--muted); }
 #lost { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-#lost strong { color: var(--warn); }
+#lost strong { color: var(--warn-text, var(--warn)); }
 #lost .button { flex: 0 0 auto; }
 
-.pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+/* The pills sit in the card's head; the head's own bottom margin is the
+   space under them, so the pills add none of their own (the head never
+   grows a second gap of its own). */
+.pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 0; }
 /* Badges share the card's title line, right-aligned; on a narrow line they
    wrap under the title, still right-aligned, never overflowing. */
 .card-head .pills { margin: 0 0 0 auto; justify-content: flex-end; }
@@ -174,7 +203,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 .pill.charge {
   display: inline-flex;
   align-items: center;
-  color: var(--ok);
+  color: var(--ok-text, var(--ok));
 }
 .pill.charge[hidden] { display: none; }
 .pill.warn { background: var(--warn); border-color: var(--warn); color: #241a05; }
@@ -255,6 +284,20 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 .metric-unit { color: var(--muted); font-size: 0.55em; white-space: nowrap; }
 /* A degree sign belongs to the number, not a tiny distant dot. */
 .metric-unit.deg { font-size: 1em; }
+/* A tile this device marked Big grows its value where the room allows,
+   like the desktop's Big values. */
+.metric.big .metric-value {
+  font-size: clamp(26px, min(26cqw, 16vh), 120px);
+}
+/* The device's own value lists: the same rows as the computer's lists,
+   stored in this browser alone. */
+.device-value-list {
+  display: grid;
+  gap: 2px;
+  margin-top: 6px;
+  min-width: 0;
+}
+.device-display-title { margin: 16px 0 2px; }
 
 .shot-list { display: grid; gap: 6px; }
 .shot-row {
@@ -307,7 +350,10 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
 
 #pair-code { text-align: center; font-size: 26px; letter-spacing: 0.18em; font-weight: 750; margin-bottom: 12px; }
 
-.message { min-height: 20px; color: var(--warn); font-size: 14px; margin-top: 8px; overflow-wrap: anywhere; }
+/* The state colours as text follow the contrast level's floor (the
+   desktop's own rule): the read model carries the lifted colour, and the
+   plain one is the fallback where it is missing. */
+.message { min-height: 20px; color: var(--warn-text, var(--warn)); font-size: 14px; margin-top: 8px; overflow-wrap: anywhere; }
 .message:empty { display: none; }
 
 .setting-row {
@@ -326,6 +372,43 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
 .check-row input { width: 24px; height: 24px; }
 .check-row label, .check-row span { font-size: 16px; color: var(--strong); }
 .setting-note { grid-column: 1 / -1; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+
+/* The HTTPS handoff: one button under the row it belongs to, spanning the
+   row's grid, with the one-time certificate note beside it. */
+.https-handoff {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+/* The checkboxes drawn by the palette, like the desktop's toggles: the box
+   the button fill, its edge the theme's border, the tick the theme's own
+   on-accent colour — so every contrast level reaches them, High included.
+   The geometry is the boxes the page already had (24 px rows, 22 px value
+   items), so nothing shifts. */
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--button);
+  cursor: pointer;
+  position: relative;
+}
+input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  border: solid var(--on-accent);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.check-row input[type="checkbox"]:checked::after { left: 8px; top: 3px; width: 7px; height: 12px; }
+.value-item input[type="checkbox"]:checked::after { left: 7px; top: 2px; width: 6px; height: 11px; }
 
 .toast {
   position: fixed;
@@ -429,39 +512,143 @@ video {
 .video-bottom {
   flex: 0 0 auto;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
   padding: 6px max(8px, var(--safe-right)) max(6px, var(--safe-bottom))
     max(8px, var(--safe-left));
   background: var(--card);
 }
-.video-scrub { display: flex; align-items: center; gap: 10px; }
-.video-scrub input[type="range"] { flex: 1 1 auto; min-width: 0; }
+.video-bottom > .message { flex: 1 1 100%; }
+.video-scrub { flex: 1 1 100%; display: flex; align-items: center; gap: 10px; }
+/* The scrubber: a slim track with the played part filled, a big easy-to-drag
+   thumb, and a 44 px tall control so the thumb stays easy to hit. The fill is
+   a CSS variable app.js keeps in step with the slider. */
+.video-scrub input[type="range"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 44px;
+  margin: 0;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  --fill: 0%;
+}
+.video-scrub input[type="range"]::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, var(--accent) var(--fill), var(--stripe) var(--fill));
+}
+.video-scrub input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  width: 26px;
+  height: 26px;
+  margin-top: -10px;
+  border-radius: 50%;
+  border: 3px solid var(--on-accent);
+  background: var(--accent);
+  cursor: pointer;
+}
+.video-scrub input[type="range"]::-moz-range-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--stripe);
+}
+.video-scrub input[type="range"]::-moz-range-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+.video-scrub input[type="range"]::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 3px solid var(--on-accent);
+  background: var(--accent);
+  cursor: pointer;
+}
 .frame-num {
   flex: 0 0 auto;
-  min-width: 5ch;
+  min-width: 4ch;
   text-align: right;
   color: var(--muted);
-  font-size: 14px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .video-controls {
+  flex: 0 1 auto;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  min-width: 0;
 }
-.video-controls .button { min-height: 44px; }
-.video-angles { display: flex; gap: 6px; }
-/* One slim row on tablet and up: no wrapping, scrolling if it must. */
-@media (min-width: 700px) {
-  .video-controls { flex-wrap: nowrap; overflow-x: auto; }
+/* The round play/pause button and the loop toggle. The icons are inline SVG
+   in currentColor, so every theme and contrast level paints them, High
+   included; no native controls, no full screen, no AirPlay. */
+.play-button,
+.loop-button {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
+.play-button {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.play-button:hover { background: var(--accent); }
+.play-button .icon-pause { display: none; }
+.play-button.playing .icon-pause { display: block; }
+.play-button.playing .icon-play { display: none; }
+/* Loop: an icon toggle — the on state fills the button, off leaves it plain. */
+.loop-button.selected {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+/* Segmented pills: the speed pick and the angle pick share one component. */
+.segmented {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px;
+}
+.segmented .button {
+  min-height: 44px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--strong);
+  padding: 4px 14px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.segmented .button:hover { background: var(--hover); }
+.segmented .button.selected { background: var(--accent); color: var(--on-accent); }
+.speeds { flex: 0 0 auto; }
+/* The angles are a second segmented row, filling the room beside the
+   controls; an empty one (no shot) hides itself. */
+.video-angles { flex: 1 1 auto; min-width: 0; }
+.video-angles .button { flex: 1 1 0; min-width: 0; }
+.video-angles:empty { display: none; }
 /* Short landscape (phones): the bar overlays the picture, translucent,
    hides after 3 s without touch, comes back on tap, stays while paused. */
 @media (max-height: 500px) {
   .video-modal .modal-card { position: relative; }
-  .video-modal video { position: absolute; inset: 0; height: 100%; }
+  /* Only the single view fills the window under the overlay bar: the pair
+     keeps its side-by-side flex row there, two pictures at 844x390. */
+  .video-modal:not(.paired) video { position: absolute; inset: 0; height: 100%; }
   .video-bottom {
     position: absolute;
     left: 0;
@@ -472,11 +659,94 @@ video {
   }
   .video-bottom.bar-hidden { opacity: 0; pointer-events: none; }
   .video-bottom .frame-num { color: #cfd8e3; }
+  /* The bar keeps its two slim rows over the picture — scrub above, controls
+     and the angle row side by side — so the picture keeps its full size. */
+  .video-bottom {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 4px 8px;
+  }
+  .video-scrub { grid-column: 1 / -1; }
+  .video-controls { grid-column: 1; }
+  .video-angles { grid-column: 2; }
+  .video-bottom > .message { grid-column: 1 / -1; }
+}
+
+/* ── The video window's own gestures: a swipe down closes it, a tap toggles
+   play/pause. The picture, its title and the pair around them are the touch
+   surface; the scrub bar, its buttons and pills keep their own touch
+   behaviour (app.js starts no gesture on them, and no touch-action rule
+   touches them, so the scrubber still drags). touch-action none on the
+   picture keeps the browser from scrolling the page or starting Safari's
+   pull-to-refresh under a swipe; the page behind is scroll-locked anyway
+   (html.page-locked) and carries overscroll-behavior none. ── */
+.video-modal .modal-card {
+  position: relative;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.video-modal video,
+.video-pair,
+.video-title {
+  touch-action: none;
+}
+/* The spring home when a swipe is released short: the script turns the
+   transition on for the return and clears it once the picture is home. */
+.video-modal .swipe-spring {
+  transition: transform 0.3s ease-out, opacity 0.3s ease-out;
+}
+/* The brief play/pause flash in the middle of the picture after a tap: one
+   static node, the icon drawn in CSS (a triangle for play, two bars for
+   pause) and the pop a keyframe animation — no markup is ever injected. */
+.video-flash {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 3;
+  width: 88px;
+  height: 88px;
+  margin: -44px 0 0 -44px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.video-flash.show { animation: video-flash-pop 0.62s ease-out both; }
+@keyframes video-flash-pop {
+  0% { opacity: 0; transform: scale(0.8); }
+  16% { opacity: 1; transform: scale(1); }
+  70% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(0.92); }
+}
+.video-flash::before { content: ""; display: block; }
+.video-flash.flash-play::before {
+  width: 0;
+  height: 0;
+  margin-left: 7px;
+  border-top: 17px solid transparent;
+  border-bottom: 17px solid transparent;
+  border-left: 28px solid #fff;
+}
+.video-flash.flash-pause::before {
+  width: 26px;
+  height: 30px;
+  background: linear-gradient(90deg, #fff 0 9px, transparent 9px 17px, #fff 17px 26px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .video-modal .swipe-spring { transition: none; }
+  .video-flash.show { animation-name: video-flash-fade; }
+}
+@keyframes video-flash-fade {
+  0% { opacity: 0; }
+  15% { opacity: 1; }
+  70% { opacity: 1; }
+  100% { opacity: 0; }
 }
 
 .transport { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
-.speeds { display: flex; gap: 6px; }
-.speed { min-width: 64px; }
 .frame-label { display: block; color: var(--muted); font-size: 13px; margin: 10px 0 3px; }
 /* The UA margin on ranges would push a 100%-wide slider past the card. */
 input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: var(--accent); }
@@ -507,9 +777,12 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
     padding-right: max(8px, var(--safe-right));
   }
   .card { padding: 8px; margin-bottom: 8px; }
+  /* Clear separation between the cards, about half what the stacking
+     margins and the grid gap used to add together. */
+  .grid { gap: 10px; margin-bottom: 10px; }
   /* Compact, coloured status lines. */
   .status-banner { font-size: 13px; padding: 4px 8px; margin-bottom: 5px; }
-  .pills { margin-bottom: 5px; gap: 5px; }
+  .pills { gap: 5px; }
   .button-row.small { gap: 6px; }
   /* Buttons wrap in one or two rows, never stacked full-width. */
   .button-row.small .button { flex: 1 1 auto; min-width: 0; padding: 6px 8px; font-size: 15px; }
@@ -517,8 +790,8 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   .last-shot .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
   .metric { padding: 5px 7px; }
   .metric-label { font-size: 11px; }
-  /* Bottom tab bar within thumb reach. */
-  .tabs {
+  /* Bottom tab bar within thumb reach, level button beside the tabs. */
+  .tabbar {
     position: fixed;
     left: 0; right: 0; bottom: 0;
     margin: 0;
@@ -529,6 +802,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
     border-top: 1px solid var(--border);
   }
   .tab { flex: 1 1 0; min-height: 46px; padding: 8px 4px; }
+  .card-level-button { font-size: 13px; padding: 6px 8px; }
   .shot-row { grid-template-columns: minmax(0, 1fr); }
   .shot-videos { justify-content: flex-start; }
   .setting-row { grid-template-columns: minmax(0, 1fr); }
@@ -541,7 +815,8 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   video { max-height: 46vh; max-height: 46dvh; }
 }
 
-/* ── Landscape phone: 4x2 tiles fill, one slim status/button row, safe L/R/B ── */
+/* ── Landscape phone: one slim row of three cards, whole Last Shot tiles,
+   safe L/R/B ── */
 @media (orientation: landscape) and (max-height: 500px) {
   :root { --tabbar: 0px; }
   body {
@@ -550,10 +825,10 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
     padding-bottom: max(8px, var(--safe-bottom));
   }
   .card { padding: 8px; margin-bottom: 8px; }
-  /* Simulator and monitor as slim side-by-side rows: status, pills, buttons. */
-  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 8px; }
+  /* Three cards side by side: one row, so Last Shot keeps the screen. */
+  .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 6px; }
   .status-banner { font-size: 13px; padding: 3px 8px; margin-bottom: 4px; }
-  .pills { margin-bottom: 4px; gap: 4px; }
+  .pills { gap: 4px; }
   .pill { font-size: 11px; padding: 2px 7px; }
   .button-row.small { gap: 5px; }
   /* Slim buttons, one row of four where possible, still 44px targets. */
@@ -563,18 +838,25 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   .card-head { margin-bottom: 3px; }
   .card-head h2 { font-size: 14px; }
   .status-banner { margin-bottom: 3px; }
-  .pills { margin-bottom: 3px; }
   .last-shot .card-head { margin-bottom: 2px; }
-  /* Last Shot 4x2 fills the remaining screen; tight enough that the key
-     tiles stay above the fold on a 390px-high landscape phone. */
-  .last-shot { margin-bottom: 0; }
-  .last-shot .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+  /* Last Shot wins the space the cards do not use, but never shrinks below
+     whole readable tiles: the page scrolls for what is left instead of
+     squeezing the numbers into slivers. */
+  #app { min-height: 0; }
+  .last-shot { margin-bottom: 0; flex: 0 0 auto; }
+  .last-shot .metrics {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    flex: 0 0 auto;
+    grid-auto-rows: minmax(64px, auto);
+  }
   .metric { padding: 3px 6px; }
-  .metric-value { line-height: 1; }
+  .metric-value { line-height: 1; font-size: clamp(18px, min(16cqw, 10vh), 40px); }
   .metric-label { font-size: 9px; }
   .metric-unit { font-size: 11px; }
-  .tabs { margin: 0 2px 4px; }
+  .tabbar { margin: 0 2px 4px; }
   .tab { min-height: 44px; padding: 6px 10px; font-size: 14px; }
+  .card-level-button { font-size: 13px; padding: 4px 8px; }
 }
 
 /* The video window's own layout lives above (.video-modal): the whole
@@ -595,3 +877,332 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
 }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+
+/* The automatic-video pair: both clips side by side when the window is wide. */
+.video-pair {
+  display: flex;
+  gap: 4px;
+  width: 100%;
+  /* Grow into the space between the title and the controls, and centre the
+     picture in it: on a tall phone the lower half is no longer empty black. */
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: center;
+}
+.video-pair video {
+  flex: 1 1 0;
+  min-width: 0;
+  width: 100%;
+  max-height: 100%;
+}
+
+/* The confirm dialog a settings row marked "confirm" opens before its write. */
+.confirm-card { width: min(100%, 420px); display: grid; gap: 12px; }
+.confirm-buttons { display: flex; gap: 8px; justify-content: flex-end; }
+
+/* The pairing code: big, centred digits on the numeric keypad. */
+#pair-code {
+  font-size: 26px;
+  letter-spacing: 6px;
+  text-align: center;
+}
+
+/* ── Item J: the settings page — search, collapsible sections, two columns,
+   restore buttons and the value lists (the Last Shot window's and the two
+   Home cards', one component for all three). ─────────────────────────────── */
+.settings-search {
+  width: 100%;
+  min-height: 44px;
+  margin: 4px 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 16px;
+}
+.settings-form {
+  display: grid;
+  /* Two columns once there is room for two; one column below that. */
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 0 24px;
+  align-items: start;
+}
+.setting-section {
+  /* The form is a grid, so these margins do not collapse: 5 + 5 is the
+     clear separation between two sections, about half of what they were. */
+  margin: 5px 0;
+  min-width: 0;
+}
+.section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-weight: 700;
+  font-size: 16px;
+  text-align: left;
+  cursor: pointer;
+}
+.section-arrow {
+  width: 14px;
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+.section-count {
+  margin-left: auto;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 13px;
+}
+.section-body { padding: 4px 2px 8px; }
+.setting-row.wide {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+.value-list {
+  display: grid;
+  gap: 2px;
+  margin-top: 6px;
+  min-width: 0;
+}
+.value-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  border-bottom: 1px solid var(--border);
+  padding: 2px 0;
+}
+.value-item:last-child { border-bottom: 0; }
+.value-item input[type="checkbox"] {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+}
+.value-item label {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--strong);
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.value-move, .value-big {
+  min-height: 38px;
+  min-width: 42px;
+  flex: 0 0 auto;
+  font-size: 15px;
+}
+.reset-button {
+  min-height: 38px;
+  margin-top: 6px;
+  justify-self: start;
+  font-size: 14px;
+}
+
+/* ── App update (K5): the card's notes and the full-screen progress ─────── */
+.update-notes {
+  margin: 6px 0 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel, rgba(255, 255, 255, 0.06));
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.update-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.82);
+  padding: 24px;
+}
+.update-overlay[hidden] {
+  display: none;
+}
+.update-overlay-card {
+  width: min(420px, 100%);
+  padding: 22px 20px;
+  border-radius: 12px;
+  background: var(--card, #1c1f26);
+  color: var(--text, #e8eaf0);
+  text-align: center;
+}
+.update-overlay-card h2 {
+  margin: 0 0 10px;
+  font-size: 18px;
+}
+.update-overlay-card p {
+  margin: 0 0 14px;
+  font-size: 14px;
+  min-height: 20px;
+}
+.update-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+.update-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 4px;
+  background: var(--accent, #4f8cff);
+  transition: width 0.3s ease;
+}
+.update-bar-fill.indeterminate {
+  width: 40%;
+  animation: update-slide 1.2s ease-in-out infinite;
+}
+@keyframes update-slide {
+  0% {
+    margin-left: -40%;
+  }
+  100% {
+    margin-left: 100%;
+  }
+}
+
+/* Checkbox rows: the label gets the room, the little box stays out of it. */
+.setting-row.check {
+  grid-template-columns: minmax(0, 1fr);
+}
+.setting-row.check .check-row label,
+.setting-row.check .check-row span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* ── The device's own look: focus, disabled text and the "This device"
+   block. The level the page resolved to rides on <html data-level> (the
+   read model's own level names), so Strong and High thicken the focus ring
+   and High draws it in the palette's border colour — the desktop's border
+   stroke, without a single colour decided here. ─────────────────────────── */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+html[data-level="strong"] :focus-visible { outline-width: 3px; }
+html[data-level="high"] :focus-visible { outline-color: var(--border); outline-width: 3px; }
+/* Disabled controls grey out exactly like the disabled buttons, so the
+   level's lifted text reaches them too. */
+input:disabled, select:disabled, textarea:disabled { opacity: 0.45; cursor: default; }
+.device-note {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  margin: 2px 0 10px;
+  overflow-wrap: anywhere;
+}
+
+/* ── Home card levels: Full, Compact, Dots ─────────────────────────────────
+   The level rides on <html data-cards> (app.js applies the device's pick
+   before the first paint). Full is the page as it always was. Compact keeps
+   each card's name, pills and status bar and hides its buttons; the name
+   grows an arrow and becomes the button that opens the section's popup.
+   Dots replaces the cards with one row of three coloured circles — the
+   colour each section's status bar carries — and the popup shows the whole
+   section. The popup hosts the section's real card, so these rules stay
+   scoped to .grid: what moves into the popup shows every control. ──────── */
+
+/* The arrow by the name: only where the name is tappable — on the page, not
+   inside the popup (the card outside .grid keeps the base rule's hidden). */
+.card-arrow { display: none; margin-left: 6px; color: var(--muted); font-size: 13px; }
+html[data-cards="compact"] .grid .card-arrow { display: inline; }
+html[data-cards="compact"] .grid .button-row.small,
+html[data-cards="compact"] .grid .choices { display: none; }
+html[data-cards="compact"] .card-title { cursor: pointer; }
+.card-title { border-radius: 6px; }
+
+/* Dots level: the row replaces the cards. */
+.card-dots { display: none; }
+html[data-cards="dots"] .grid { display: none; }
+html[data-cards="dots"] .card-dots {
+  display: flex;
+  gap: 8px;
+  justify-content: space-around;
+  align-items: stretch;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px;
+  margin-bottom: 12px;
+}
+.card-dot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 64px;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--strong);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+/* Hover is decoration only; nothing is reachable solely by hover. */
+.card-dot:hover { background: var(--hover); }
+.dot-circle {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  /* The idle grey is the status banner's own, as is every other colour. */
+  background: #788496;
+  border: 1px solid var(--border);
+}
+.dot-circle.ok { background: var(--ok); border-color: var(--ok); }
+.dot-circle.warn { background: var(--warn); border-color: var(--warn); }
+.dot-circle.danger { background: var(--danger); border-color: var(--danger); }
+.dot-circle.connecting { background: #788496; }
+
+/* The popup: one section's card, the viewport's width at most, the page's
+   card chrome kept (the host is bare) and the card's own controls scrolling
+   inside it when it is taller than the screen. */
+.card-popup .modal-card {
+  width: min(100%, 560px);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+.card-popup-host { overflow-y: auto; min-height: 0; }
+.card-popup-host > .card { margin-bottom: 0; }
+/* The X has its own row at the top of the popup, right-aligned: it never
+   sits over the card's own rows — the status bar included — at any size. */
+.card-popup-x {
+  align-self: flex-end;
+  margin: 0 6px 6px 0;
+  min-width: 40px;
+  min-height: 40px;
+  border: 0;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #fff;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+/* A confirm opened from inside the popup (a write it carries) sits above
+   it, like every other confirm. */
+#confirm-dialog { z-index: 58; }

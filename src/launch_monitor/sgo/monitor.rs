@@ -466,6 +466,19 @@ impl SgoMonitor {
             .map(|(id, data)| format!("{id:04x}:{}", hex::encode(data)))
             .collect();
         logger.debug(format!("SGO: advertised model data {codes:?}"));
+        // What the winning advertisement itself carried: no addresses, only
+        // the signal and whether the unit advertised the GATT service UUID.
+        logger.debug(format!(
+            "SGO: advertisement: rssi {}, service UUID advertised: {}",
+            properties
+                .rssi
+                .map_or_else(|| "unknown".to_string(), |r| format!("{r} dBm")),
+            if properties.services.contains(&protocol::SERVICE) {
+                "yes"
+            } else {
+                "no"
+            },
+        ));
         self.set_text(
             MonitorLinkState::Connecting,
             format!("CONNECTING: {}", model.name()),
@@ -639,6 +652,15 @@ impl LaunchMonitor for SgoMonitor {
         self.deferred_update()
     }
 
+    /// Round end, simulator gone or user Disconnect
+    /// ([`MonitorCommand::CancelPendingArm`]): the desired state stops the
+    /// unit being armed again once it goes idle, and a unit that still
+    /// believes it is armed walks back to disarmed.
+    fn cancel_pending_arm(&self) -> MonitorFuture {
+        self.shared.lock().armed = false;
+        self.deferred_update()
+    }
+
     fn resubscribe(&self) -> MonitorFuture {
         let shared = Arc::clone(&self.shared);
         Box::pin(async move {
@@ -704,7 +726,6 @@ mod tests {
     use crate::launch_monitor::ChargeState;
     use crate::state::UiState;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::mpsc::UnboundedReceiver;
 
     struct Fixture {
@@ -716,9 +737,8 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("sgo-test-{}-{seq}", std::process::id()));
+            let temp_guard = crate::testdirs::TempDirGuard::new("sgo-test");
+            let dir = temp_guard.path().to_path_buf();
             std::fs::create_dir_all(&dir).unwrap();
             let (cmd_tx, _) = mpsc::unbounded_channel();
             let ctx = SharedContext::new_in_dir(dir.clone(), cmd_tx);

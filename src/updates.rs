@@ -10,6 +10,7 @@
 //! the very end of `main`.
 
 use crate::logger::AppLogger;
+use crate::settings::UpdateChannel;
 use crate::state::UpdateInstallState;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -120,11 +121,51 @@ pub fn current_app_version() -> AppVersion {
         .expect("Cargo.toml has a three-part version")
 }
 
+/// Whether a release tag and a version display name the same version: the
+/// tag carries the leading `v` the display does not, and case differs between
+/// the two sources. Used wherever a page names the update it saw.
+pub fn same_version(tag: &str, display: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .trim_start_matches(['V'])
+            .to_lowercase()
+    };
+    !norm(tag).is_empty() && norm(tag) == norm(display)
+}
+
 /// The preview's tag, or the plain version of a stable release.
 pub fn current_version_display() -> String {
     match current_build_tag() {
         Some(tag) if is_preview_build() => tag.to_string(),
         _ => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
+/// The plain-text build line the Debug section shows: the version, the
+/// preview number when the release workflow built a preview tag, and the
+/// "(local build)" mark when nothing was tagged. It reads the very source
+/// the update check reads ([`current_build_tag`], [`parse_release_tag`]), so
+/// the line and the update check can never disagree: a build that was not
+/// tagged never claims a preview number it is not.
+pub fn build_line() -> String {
+    build_line_from(current_build_tag())
+}
+
+/// [`build_line`] for an explicit tag (`None` for a build nothing was tagged
+/// as): the shape the Debug section shows, and what the tests pin down.
+pub fn build_line_from(tag: Option<&str>) -> String {
+    let parsed = tag.and_then(parse_release_tag);
+    let version = parsed
+        .or_else(|| parse_release_tag(env!("CARGO_PKG_VERSION")))
+        .expect("Cargo.toml has a three-part version");
+    let base = format!("{}.{}.{}", version.major, version.minor, version.patch);
+    match parsed {
+        Some(parsed) if parsed.preview.is_some() => {
+            format!("Build: {base} preview {}", parsed.preview.unwrap_or(0))
+        }
+        Some(_) => format!("Build: {base}"),
+        None => format!("Build: {base} (local build)"),
     }
 }
 
@@ -197,6 +238,19 @@ pub fn expected_asset_name() -> Option<&'static str> {
     }
 }
 
+/// What a check found on the channel in force.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChannelCheck {
+    /// A newer release on the channel.
+    Update(UpdateInfo),
+    /// This is the newest release the channel has.
+    UpToDate,
+    /// The channel has no release to offer: the stable channel before its
+    /// first full release. Never read as "up to date" — the user is not
+    /// behind, the channel is simply empty.
+    NoReleaseOnChannel,
+}
+
 /// The newest release that is newer than `current`.
 fn select_best_update(
     releases: Vec<GitHubRelease>,
@@ -212,13 +266,16 @@ fn select_best_update(
         .max_by_key(|(version, _)| *version)
 }
 
-/// `Ok(None)` if this is the newest version.
+/// The channel's outcome: the newest release of it that is newer than this
+/// app, or what the channel holds instead. The preview channel offers
+/// preview and full tags alike; the stable channel only full releases, and
+/// says so when it has none — an empty channel is not "up to date".
 pub async fn check_for_updates(
     owner: &str,
     repo: &str,
-    include_previews: bool,
+    channel: UpdateChannel,
     logger: &AppLogger,
-) -> Result<Option<UpdateInfo>, String> {
+) -> Result<ChannelCheck, String> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=100");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -230,11 +287,18 @@ pub async fn check_for_updates(
         .await
         .map_err(|e| format!("GitHub's answer makes no sense ({})", describe(e)))?;
 
+    let include_previews = channel.offers_previews();
     let Some((version, release)) =
         select_best_update(releases, &current_app_version(), include_previews)
     else {
-        logger.debug("No updates found.");
-        return Ok(None);
+        let found = if include_previews {
+            logger.debug("No updates found.");
+            ChannelCheck::UpToDate
+        } else {
+            logger.debug("No stable release on this channel.");
+            ChannelCheck::NoReleaseOnChannel
+        };
+        return Ok(found);
     };
     for asset in &release.assets {
         logger.debug(format!("Asset: {} ({} bytes)", asset.name, asset.size));
@@ -244,7 +308,7 @@ pub async fn check_for_updates(
     if let Some(body) = &update.body {
         logger.debug(format!("Release notes:\n{body}"));
     }
-    Ok(Some(update))
+    Ok(ChannelCheck::Update(update))
 }
 
 /// The error with its causes, which `reqwest` does not show by itself.
@@ -511,10 +575,12 @@ fn install(
     installation: &Installation,
     staging: Staging,
     archive: &Path,
-    _logger: &AppLogger,
+    logger: &AppLogger,
 ) -> Result<Command, String> {
     let unpacked = staging.0.join("unpacked");
     extract_tar_gz(archive, &unpacked)?;
+    // Next to the .app: only what is already ours is refreshed.
+    update_help_files_macos(&installation.dir, &unpacked, logger);
     let app = unpacked.join("MLM2PRO-BT-APP.app");
     if !app.join("Contents/MacOS/mlm2pro-bt-app").is_file() {
         return Err("The downloaded archive does not contain the app.".to_string());
@@ -563,8 +629,10 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     extract().map_err(|e| format!("The update could not be unpacked: {}", describe(e)))
 }
 
-/// The file `name` in `dir` or a folder in it.
-#[cfg(any(not(target_os = "macos"), test))]
+/// The file `name` in `dir` or a folder in it. Defined on every platform:
+/// the macOS update path (`update_help_files_macos`) uses it in release
+/// builds, the other update paths use it elsewhere, and the tests use it
+/// everywhere — a cfg gate on it broke the macOS release build once.
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let mut folders = Vec::new();
     for entry in fs::read_dir(dir).ok()?.flatten() {
@@ -626,12 +694,160 @@ fn install_files(
             }
         }
     }
+    update_help_files(&installation.dir, unpacked, logger);
     Ok(())
 }
 
 /// What comes with the bundled FFmpeg.
 #[cfg(not(target_os = "macos"))]
 const FFMPEG_NOTICES: [&str; 2] = ["FFMPEG-LICENSE.txt", "FFMPEG-COPYING.txt"];
+
+/// The raw help files an archive carries: the top-level ones and the docs
+/// folder's. Known names only, so an update never deletes or touches
+/// anything else in the folder.
+const HELP_TOP: [&str; 4] = [
+    "README.md",
+    "LICENSE.txt",
+    "THIRD_PARTY_NOTICES.md",
+    "THIRD_PARTY_LICENSES",
+];
+const HELP_DOCS: [&str; 15] = [
+    "install-windows.md",
+    "install-macos.md",
+    "install-linux.md",
+    "launch-monitor.md",
+    "simulator-setup.md",
+    "putting-setup.md",
+    "api-relay.md",
+    "video-and-alignment.md",
+    "shot-history.md",
+    "tablet-page.md",
+    "fair-play.md",
+    "troubleshooting.md",
+    "shot-optimizer.md",
+    "update-from-phone.md",
+    "contrast.md",
+];
+
+/// Refresh the help files an install already has from `unpacked`: the top
+/// level ones when the file is there, and the docs folder only when a docs
+/// folder is there. Best effort: a missing, read-only or odd target is
+/// logged and the update continues; symlinks are never replaced through.
+#[cfg(not(target_os = "macos"))]
+fn update_help_files(install_dir: &Path, unpacked: &Path, logger: &AppLogger) {
+    let is_plain_file = |p: &Path| {
+        p.is_file()
+            && !fs::symlink_metadata(p).map(|m| m.is_symlink()).unwrap_or(true)
+    };
+    let refresh = |name: &str, new: PathBuf, target: PathBuf| {
+        if !target.exists() || !is_plain_file(&target) {
+            return;
+        }
+        if same_content(&new, &target) {
+            return;
+        }
+        if let Err(e) = replace_file(&new, &target) {
+            logger.warn(format!("{name} was not updated: {e}"));
+        }
+    };
+    // The docs folder was just made ours, so its files may be created, not
+    // only refreshed; a symlink in the way is still never touched.
+    let place = |name: &str, new: PathBuf, target: PathBuf| {
+        if target.exists() && !is_plain_file(&target) {
+            return;
+        }
+        if is_plain_file(&target) && same_content(&new, &target) {
+            return;
+        }
+        if let Err(e) = replace_file(&new, &target) {
+            logger.warn(format!("{name} was not updated: {e}"));
+        }
+    };
+    for name in HELP_TOP {
+        if let Some(new) = find_file(unpacked, name) {
+            refresh(name, new, install_dir.join(name));
+        }
+    }
+    // A release without the folder would never get one otherwise — everyone
+    // updating from an older build has none. The archive decides: when it
+    // carries docs/, the install gets one too.
+    let src_docs = unpacked.join("docs");
+    if !src_docs.is_dir() {
+        return;
+    }
+    let docs_dir = install_dir.join("docs");
+    if !docs_dir.exists() {
+        if let Err(e) = fs::create_dir(&docs_dir) {
+            logger.warn(format!("docs/ was not created: {e}"));
+            return;
+        }
+    }
+    // A docs/ that is not a plain folder (a symlink, say) is left alone.
+    if fs::symlink_metadata(&docs_dir).map(|m| m.is_dir() && !m.is_symlink()).unwrap_or(false) {
+        for name in HELP_DOCS {
+            let new = src_docs.join(name);
+            if new.is_file() {
+                place(&format!("docs/{name}"), new, docs_dir.join(name));
+            }
+        }
+    }
+}
+
+/// The macOS half of [`update_help_files`]: the `.app` is replaced as a
+/// whole, so next to it only the files that are already ours are refreshed,
+/// and a copy is enough — there is no running program among them.
+#[cfg(target_os = "macos")]
+fn update_help_files_macos(install_dir: &Path, unpacked: &Path, logger: &AppLogger) {
+    // Only when our README is already next to the .app: a machine that never
+    // had the raw files does not get a half-installed docs folder from an
+    // update that replaces the bundle as a whole.
+    if !install_dir.join("README.md").is_file() {
+        return;
+    }
+    let is_plain_file = |p: &Path| {
+        p.is_file()
+            && !fs::symlink_metadata(p).map(|m| m.is_symlink()).unwrap_or(true)
+    };
+    let refresh = |name: &str, new: PathBuf, target: PathBuf| {
+        if !is_plain_file(&target) {
+            return;
+        }
+        if let Err(e) = fs::copy(&new, &target) {
+            logger.warn(format!("{name} was not updated: {e}"));
+        }
+    };
+    for name in HELP_TOP {
+        if let Some(new) = find_file(unpacked, name) {
+            refresh(name, new, install_dir.join(name));
+        }
+    }
+    let src_docs = unpacked.join("docs");
+    if !src_docs.is_dir() {
+        return;
+    }
+    let docs_dir = install_dir.join("docs");
+    if !docs_dir.exists() {
+        if let Err(e) = fs::create_dir(&docs_dir) {
+            logger.warn(format!("docs/ was not created: {e}"));
+            return;
+        }
+    }
+    if fs::symlink_metadata(&docs_dir).map(|m| m.is_dir() && !m.is_symlink()).unwrap_or(false) {
+        for name in HELP_DOCS {
+            let new = src_docs.join(name);
+            if !new.is_file() {
+                continue;
+            }
+            let target = docs_dir.join(name);
+            if target.exists() && !is_plain_file(&target) {
+                continue;
+            }
+            if let Err(e) = fs::copy(&new, &target) {
+                logger.warn(format!("docs/{name} was not updated: {e}"));
+            }
+        }
+    }
+}
 
 #[cfg(not(target_os = "macos"))]
 fn same_content(a: &Path, b: &Path) -> bool {
@@ -767,22 +983,69 @@ mod tests {
         parse_release_tag(tag).unwrap_or_else(|| panic!("{tag}"))
     }
 
-    fn temp_dir() -> PathBuf {
+    /// The guard and the path together: the guard removes the folder when
+    /// the test drops it, panics included.
+    fn temp_dir() -> (crate::testdirs::TempDirGuard, PathBuf) {
         static SEQ: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "mlm2pro-updates-{}-{}",
+        let temp_guard = crate::testdirs::TempDirGuard::new(&format!(
+            "updates-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Relaxed)
-        );
-        let dir = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&dir);
+        ));
+        let dir = temp_guard.path().to_path_buf();
         fs::create_dir_all(&dir).unwrap();
-        dir
+        (temp_guard, dir)
     }
 
-    #[cfg(target_os = "linux")]
+    /// Cross-platform: the tests that ask for a logger also run on Windows
+    /// (`help_files_follow_the_archive` is `not(macos)`), so this helper must
+    /// exist everywhere they do. `AppLogger` itself is platform-neutral.
     fn logger(dir: &Path) -> AppLogger {
         AppLogger::new_with_rotation(dir.join("test.log"), false, false)
+    }
+
+    /// The help files an update refreshes are exactly the ones the release
+    /// workflow copies and the Help window shows: one set of names across
+    /// three lists, so a new doc can never ship without the update refreshing
+    /// it and the Help window showing it.
+    #[test]
+    fn the_help_docs_are_the_same_list_everywhere() {
+        // What the workflow copies into every artifact: every `docs/<name>.md`
+        // token of the copy commands, in first-seen order, de-duplicated.
+        let workflow = include_str!("../.github/workflows/release.yml");
+        let mut shipped: Vec<&str> = Vec::new();
+        for token in workflow.split([' ', ',', '\n', '\t', '\\', '\r']) {
+            if token.starts_with("docs/") && token.ends_with(".md") && !shipped.contains(&token) {
+                shipped.push(token);
+            }
+        }
+        let expected: Vec<String> = HELP_DOCS
+            .iter()
+            .map(|name| format!("docs/{name}"))
+            .collect();
+        let mut sorted_expected = expected.clone();
+        let mut sorted_shipped = shipped.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        sorted_expected.sort();
+        sorted_shipped.sort();
+        assert_eq!(
+            sorted_shipped, sorted_expected,
+            "the release workflow copies {:?}, HELP_DOCS refreshes {:?}",
+            shipped, HELP_DOCS
+        );
+
+        // The Help window's markdown pages: the same set, no more, no fewer.
+        let help: Vec<String> = crate::ui::about::help_doc_paths()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut sorted_help = help.clone();
+        sorted_help.sort();
+        assert_eq!(
+            sorted_help, sorted_expected,
+            "the Help window shows {:?}, HELP_DOCS refreshes {:?}",
+            help, HELP_DOCS
+        );
+        assert_eq!(shipped.len(), 15, "the release ships fifteen docs");
     }
 
     fn release(tag: &str) -> GitHubRelease {
@@ -911,6 +1174,62 @@ mod tests {
         assert_eq!(best(&both, "v2.0.0", true), None);
     }
 
+    /// The channel truth table: what each channel offers over a mix of tags,
+    /// and what an empty result means. The preview channel with nothing newer
+    /// is up to date; the stable one with no full release newer than the app
+    /// has no release to offer — never an older version, never "up to date".
+    #[test]
+    fn the_channel_truth_table() {
+        use crate::settings::UpdateChannel;
+        let outcome = |tags: &[&str], current: &str, channel: UpdateChannel| -> &'static str {
+            let releases = tags.iter().map(|tag| release(tag)).collect();
+            match select_best_update(releases, &version(current), channel.offers_previews()) {
+                Some((_, release)) => {
+                    let tag = release.tag_name.unwrap();
+                    // An offer is always newer than the app: never a downgrade.
+                    assert!(version(&tag) > version(current), "{tag} is not newer");
+                    "update"
+                }
+                None if channel.offers_previews() => "up-to-date",
+                None => "no-release",
+            }
+        };
+        let all = [
+            "preview-2-1-0-2",
+            "v1.9.9",
+            "v2.0.5",
+            "preview-2-1-0-10",
+        ];
+        // A newer release of the channel, whichever tag carries it.
+        assert_eq!(outcome(&all, "v2.0.0", UpdateChannel::Preview), "update");
+        assert_eq!(outcome(&all, "v2.0.0", UpdateChannel::Stable), "update");
+        assert_eq!(
+            outcome(&["preview-2-1-0-1"], "v2.0.0", UpdateChannel::Preview),
+            "update"
+        );
+        // The stable channel never offers a preview build: with only previews
+        // newer, it has no release to offer.
+        assert_eq!(
+            outcome(&["preview-2-1-0-1"], "v2.0.0", UpdateChannel::Stable),
+            "no-release"
+        );
+        // A full release older than the app is not offered either.
+        assert_eq!(
+            outcome(&["v2.0.5"], "preview-2-1-0-10", UpdateChannel::Stable),
+            "no-release"
+        );
+        // Nothing newer on the channel.
+        assert_eq!(
+            outcome(&all, "preview-2-1-0-10", UpdateChannel::Preview),
+            "up-to-date"
+        );
+        assert_eq!(outcome(&all, "v2.0.5", UpdateChannel::Stable), "no-release");
+        // An empty channel: the preview one is up to date, the stable one has
+        // no release yet.
+        assert_eq!(outcome(&[], "v2.0.0", UpdateChannel::Preview), "up-to-date");
+        assert_eq!(outcome(&[], "v2.0.0", UpdateChannel::Stable), "no-release");
+    }
+
     #[test]
     fn drafts_and_flagged_prereleases_are_skipped() {
         let mut draft = release("v2.2.0");
@@ -1008,7 +1327,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_with_the_wrong_checksum_is_deleted() {
-        let dir = temp_dir();
+        let (_keep, dir) = temp_dir();
         let dest = dir.join("archive");
         let client = reqwest::Client::new();
         let states = Mutex::new(Vec::new());
@@ -1062,7 +1381,7 @@ mod tests {
 
     #[test]
     fn zip_files_are_unpacked_but_not_outside_of_the_folder() {
-        let dir = temp_dir();
+        let (_keep, dir) = temp_dir();
         let archive = dir.join("a.zip");
         zip(&archive, &[("app.exe", b"new"), ("sub/ffmpeg.exe", b"ff")]);
         let dest = dir.join("dest");
@@ -1085,7 +1404,7 @@ mod tests {
     #[test]
     fn an_archive_replaces_the_installed_program() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir();
+        let (_keep, dir) = temp_dir();
         let installation = Installation::of_file(dir.join("my-app")).unwrap();
         let ffmpeg = dir.join("ffmpeg");
         fs::write(&installation.target, "old").unwrap();
@@ -1138,10 +1457,81 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The help files an install already has follow the archive; what it
+    /// does not have stays absent, and a read-only folder is only noticed.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn help_files_follow_the_archive() {
+        let (_keep, dir) = temp_dir();
+        let unpacked = dir.join("unpacked");
+        fs::create_dir_all(unpacked.join("docs")).unwrap();
+        fs::write(unpacked.join("README.md"), "new readme").unwrap();
+        fs::write(unpacked.join("docs/shot-history.md"), "new docs").unwrap();
+        let install = dir.join("install");
+        fs::create_dir_all(install.join("docs")).unwrap();
+        fs::write(install.join("README.md"), "old").unwrap();
+        fs::write(install.join("docs/shot-history.md"), "old").unwrap();
+        fs::write(install.join("docs/user-own.md"), "mine").unwrap();
+        update_help_files(&install, &unpacked, &logger(&dir));
+        assert_eq!(fs::read(install.join("README.md")).unwrap(), b"new readme");
+        assert_eq!(
+            fs::read(install.join("docs/shot-history.md")).unwrap(),
+            b"new docs"
+        );
+        assert_eq!(
+            fs::read(install.join("docs/user-own.md")).unwrap(),
+            b"mine",
+            "the user's own file stays"
+        );
+
+        // The first pass moved the archive's copies (a real update extracts
+        // a fresh archive every time, so this restores what a new download
+        // would contain).
+        fs::create_dir_all(unpacked.join("docs")).unwrap();
+        fs::write(unpacked.join("docs/shot-history.md"), "new docs").unwrap();
+        // An install without the folder gets it when the archive carries
+        // one; the top-level files stay only where they already are.
+        let bare = dir.join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        update_help_files(&bare, &unpacked, &logger(&dir));
+        assert!(bare.join("docs/shot-history.md").is_file(), "docs/ is created");
+        assert!(!bare.join("README.md").exists(), "top level stays put");
+        // An archive without docs/ creates nothing.
+        let nodocs = dir.join("nodocs");
+        fs::create_dir_all(&nodocs).unwrap();
+        let empty = dir.join("empty-unpacked");
+        fs::create_dir_all(&empty).unwrap();
+        fs::write(empty.join("README.md"), "x").unwrap();
+        update_help_files(&nodocs, &empty, &logger(&dir));
+        assert!(!nodocs.join("docs").exists());
+
+        // A read-only docs folder is noticed, not fatal.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = dir.join("ro");
+            fs::create_dir_all(ro.join("docs")).unwrap();
+            fs::write(ro.join("docs/shot-history.md"), "old").unwrap();
+            fs::set_permissions(
+                ro.join("docs"),
+                fs::Permissions::from_mode(0o555),
+            )
+            .unwrap();
+            update_help_files(&ro, &unpacked, &logger(&dir));
+            assert_eq!(fs::read(ro.join("docs/shot-history.md")).unwrap(), b"old");
+            fs::set_permissions(
+                ro.join("docs"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// How it is done on Windows.
     #[test]
     fn a_failed_replacement_restores_the_old_file() {
-        let dir = temp_dir();
+        let (_keep, dir) = temp_dir();
         let (new, target) = (dir.join("new.exe"), dir.join("app.exe"));
         fs::write(&target, "old").unwrap();
         assert!(replace_via_old(&new, &target).is_err(), "there is no new");
@@ -1159,7 +1549,7 @@ mod tests {
     #[test]
     fn a_read_only_folder_is_noticed_before_downloading() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir();
+        let (_keep, dir) = temp_dir();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
         // Root may write anywhere.
         if fs::write(dir.join("probe"), "").is_err() {
@@ -1188,7 +1578,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_macos_bundle_is_replaced_or_restored() {
-        let dir = temp_dir().join("it's $(a) \"test\"");
+        let (_keep, base) = temp_dir();
+        let dir = base.join("it's $(a) \"test\"");
         fs::create_dir_all(&dir).unwrap();
         let installation = Installation::of_file(dir.join("App.app")).unwrap();
         let content = || fs::read_to_string(installation.target.join("file")).unwrap();
@@ -1234,7 +1625,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_installed_version_is_started_once() {
-        let dir = temp_dir();
+        let (_keep, dir) = temp_dir();
         let log = AppLogger::new_with_rotation(dir.join("test.log"), false, false);
         let started = dir.join("started");
         let mut command = Command::new("mkdir");
@@ -1252,7 +1643,7 @@ mod tests {
 
     #[test]
     fn leftovers_of_updates_are_deleted() {
-        let dir = temp_dir();
+        let (_keep, dir) = temp_dir();
         let installation = Installation::of_file(dir.join("app.exe")).unwrap();
         let recent = dir.join(format!("{STAGING_PREFIX}1"));
         fs::create_dir(&recent).unwrap();

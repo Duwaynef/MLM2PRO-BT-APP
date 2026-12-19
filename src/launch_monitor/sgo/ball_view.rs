@@ -141,13 +141,17 @@ impl BallView {
     }
 }
 
-/// Text and color of the indicator on the Home page.
-pub fn indicator(unit: Option<&ConnectedUnit>) -> (&'static str, egui::Color32) {
+/// Text and color of the indicator on the Home page, in the active theme's
+/// state colours.
+pub fn indicator(
+    unit: Option<&ConnectedUnit>,
+    palette: &theme::Palette,
+) -> (&'static str, egui::Color32) {
     match unit.map(|unit| unit.ball) {
         None => ("Ball --", theme::MUTED),
         Some(BallStatus::Missing) => ("No Ball", theme::MUTED),
-        Some(BallStatus::Found) => ("Move Ball", theme::WARN),
-        Some(BallStatus::Ready) => ("Ball Ready", theme::OK),
+        Some(BallStatus::Found) => ("Move Ball", palette.warning),
+        Some(BallStatus::Ready) => ("Ball Ready", palette.good),
     }
 }
 
@@ -198,7 +202,7 @@ fn contents(ui: &mut egui::Ui, unit: Option<&ConnectedUnit>) {
             .size(font)
             .strong();
         ui.label(if status == Some(BallStatus::Ready) {
-            text.color(theme::OK)
+            text.color(theme::good(ui.ctx()))
         } else {
             text
         });

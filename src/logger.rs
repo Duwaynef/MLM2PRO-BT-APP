@@ -606,20 +606,16 @@ fn prune_backups(backup_dir: &Path, stem: &str, max_bytes: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
 
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_log_path(tag: &str) -> PathBuf {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "mlm2pro-logger-test-{}-{}-{}",
-            tag,
-            std::process::id(),
-            seq
-        ));
+    /// The guard and the path together: the guard removes the folder when
+    /// the test drops it, panics included.
+    fn temp_log_path(tag: &str) -> (crate::testdirs::TempDirGuard, PathBuf) {
+        let temp_guard =
+            crate::testdirs::TempDirGuard::new(&format!("logger-test-{tag}"));
+        let dir = temp_guard.path().to_path_buf();
         fs::create_dir_all(&dir).expect("failed to create temp logger dir");
-        dir.join("appLog.log")
+        (temp_guard, dir.join("appLog.log"))
     }
 
     fn cleanup(path: &Path) {
@@ -644,7 +640,7 @@ mod tests {
     #[test]
     fn level_defaults_to_info_and_is_shared_between_clones() {
         assert_eq!(LogLevel::default(), LogLevel::Info);
-        let path = temp_log_path("level");
+        let (_log_keep, path) = temp_log_path("level");
         let logger = AppLogger::new_with_rotation(path.clone(), true, false);
         assert_eq!(logger.level(), LogLevel::Info);
         let clone = logger.clone();
@@ -663,7 +659,7 @@ mod tests {
 
     #[test]
     fn each_level_filters_more_verbose_messages() {
-        let path = temp_log_path("filter");
+        let (_log_keep, path) = temp_log_path("filter");
         let logger = AppLogger::new_with_rotation(path.clone(), true, false);
         let levels = [
             LogLevel::Error,
@@ -695,7 +691,7 @@ mod tests {
     /// count reaches the file as a line of its own.
     #[test]
     fn a_full_queue_counts_and_reports_dropped_lines() {
-        let path = temp_log_path("overflow");
+        let (_log_keep, path) = temp_log_path("overflow");
         let logger = AppLogger::with_queue(path.clone(), 1024 * 1024, 2);
         // The file thread waits; a flood fills the tiny queue for real.
         logger.stall.store(true, Ordering::Relaxed);
@@ -732,7 +728,7 @@ mod tests {
     /// flush_now puts everything on disk before it returns.
     #[test]
     fn flush_now_puts_every_line_on_disk() {
-        let path = temp_log_path("flush");
+        let (_log_keep, path) = temp_log_path("flush");
         let logger = AppLogger::new_with_rotation(path.clone(), true, false);
         logger.info("one");
         logger.warn("two");
@@ -745,7 +741,7 @@ mod tests {
 
     #[test]
     fn lines_are_tagged_with_their_level() {
-        let path = temp_log_path("format");
+        let (_log_keep, path) = temp_log_path("format");
         let logger = AppLogger::new_with_rotation(path.clone(), true, false);
         logger.set_level(LogLevel::Trace);
         logger.error("a");
@@ -785,7 +781,7 @@ mod tests {
 
     #[test]
     fn live_log_rolls_into_numbered_splits_newest_first() {
-        let path = temp_log_path("roll");
+        let (_log_keep, path) = temp_log_path("roll");
         // Each line is 19 + ": [INFO] ".len() + 5 + newline = 34 bytes.
         let logger = AppLogger::with_max_file_bytes(path.clone(), true, false, 68);
         for i in 0..7 {
@@ -815,7 +811,7 @@ mod tests {
 
     #[test]
     fn appended_log_counts_existing_bytes_and_keeps_splits() {
-        let path = temp_log_path("roll-append");
+        let (_log_keep, path) = temp_log_path("roll-append");
         fs::write(&path, "x".repeat(60)).unwrap();
         fs::write(split_path(&path, 1), "older").unwrap();
 
@@ -835,7 +831,7 @@ mod tests {
 
     #[test]
     fn rotate_without_backup_removes_only_split_files() {
-        let path = temp_log_path("split-cleanup");
+        let (_log_keep, path) = temp_log_path("split-cleanup");
         let dir = path.parent().unwrap().to_path_buf();
         for name in [
             "appLog.log",
@@ -859,7 +855,7 @@ mod tests {
 
     #[test]
     fn rotate_with_backup_moves_split_files_and_avoids_collisions() {
-        let path = temp_log_path("split-backup");
+        let (_log_keep, path) = temp_log_path("split-backup");
         let dir = path.parent().unwrap().to_path_buf();
         let backups = dir.join("logs");
         for run in 1..=2 {
@@ -893,7 +889,7 @@ mod tests {
 
     #[test]
     fn rotate_with_backup_ignores_missing_or_empty_log() {
-        let path = temp_log_path("backup-empty");
+        let (_log_keep, path) = temp_log_path("backup-empty");
         drop(AppLogger::new_with_rotation(path.clone(), true, true));
         drop(AppLogger::new_with_rotation(path.clone(), true, true));
         assert_eq!(file_names(path.parent().unwrap()), ["appLog.log"]);
@@ -902,7 +898,7 @@ mod tests {
 
     #[test]
     fn rotate_without_backup_overwrites_and_leaves_no_archive() {
-        let path = temp_log_path("rotate-no-backup");
+        let (_log_keep, path) = temp_log_path("rotate-no-backup");
         fs::write(&path, "old line 1\nold line 2\n").unwrap();
 
         let logger = AppLogger::new_with_rotation(path.clone(), true, false);
@@ -929,7 +925,7 @@ mod tests {
 
     #[test]
     fn backups_are_pruned_oldest_first_under_the_bound() {
-        let dir = temp_log_path("prune");
+        let (_log_keep, dir) = temp_log_path("prune");
         let backup_dir = dir.parent().unwrap().join(BACKUP_DIR_NAME);
         fs::create_dir_all(&backup_dir).unwrap();
         let stem = "appLog";
@@ -957,7 +953,7 @@ mod tests {
 
     #[test]
     fn rotate_with_backup_archives_existing_non_empty_log() {
-        let path = temp_log_path("rotate-on");
+        let (_log_keep, path) = temp_log_path("rotate-on");
         fs::write(&path, "old line 1\nold line 2\n").unwrap();
 
         let logger = AppLogger::new_with_rotation(path.clone(), true, true);
@@ -992,7 +988,7 @@ mod tests {
 
     #[test]
     fn no_rotation_appends_to_existing_log() {
-        let path = temp_log_path("rotate-off");
+        let (_log_keep, path) = temp_log_path("rotate-off");
         fs::write(&path, "old line\n").unwrap();
 
         let logger = AppLogger::new_with_rotation(path.clone(), false, false);
@@ -1018,7 +1014,7 @@ mod tests {
 
     #[test]
     fn snapshot_arc_caches_by_revision_and_invalidates_on_log_or_clear() {
-        let path = temp_log_path("cache");
+        let (_log_keep, path) = temp_log_path("cache");
         let logger = AppLogger::new_with_rotation(path.clone(), true, false);
         assert_eq!(logger.revision(), 0);
         logger.info("first");

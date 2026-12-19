@@ -30,6 +30,7 @@ Inside you will find:
 - **ffmpeg.exe** (the bundled FFmpeg, LGPL build — used for the alignment camera and shot video replays)
 - **FFMPEG-LICENSE.txt** and **FFMPEG-COPYING.txt** (FFmpeg attribution notice and license text)
 - **README.md** and **LICENSE.txt**
+- **docs/** (the raw help files the in-app Help shows; the Help page can open this folder)
 
 > **Why the folder matters:** The app saves **Settings.json**, its log file (**appLog.log**), and your saved shots **in the same folder as MLM2PRO-BT-APP.exe** whenever it is allowed to write there. That keeps everything together and easy to back up. If you put the app somewhere Windows protects (like `C:\Program Files`), it automatically uses `%APPDATA%\MLM2PRO-BT-APP` instead. See [Shot History & Your Files](shot-history.md).
 

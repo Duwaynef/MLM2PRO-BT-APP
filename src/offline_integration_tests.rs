@@ -37,16 +37,13 @@ where
     }
 }
 
-fn temp_dir(tag: &str) -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "mlm2pro-integration-{tag}-{}-{seq}",
-        std::process::id()
-    ));
+/// The guard and the path together: the guard removes the folder when the
+/// test drops it, panics included.
+fn temp_dir(tag: &str) -> (crate::testdirs::TempDirGuard, std::path::PathBuf) {
+    let temp_guard = crate::testdirs::TempDirGuard::new(&format!("integration-{tag}"));
+    let dir = temp_guard.path().to_path_buf();
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    (temp_guard, dir)
 }
 
 fn ctx_with_channel(
@@ -85,7 +82,7 @@ fn shot_record(number: i32) -> ShotRecord {
 /// delete removes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tc_int01_shot_persistence_never_prunes() {
-    let dir = temp_dir("shots");
+    let (_temp_keep, dir) = temp_dir("shots");
     let (ctx, mut rx) = ctx_with_channel(dir.clone());
     ctx.update_settings(|s| s.video.group_shots_by_session = false);
     ctx.update_settings(|s| s.video.auto_load_shot_history = true);
@@ -178,7 +175,7 @@ fn first_json_object(text: &str) -> Option<&str> {
 /// disconnect (socket closed, state reset).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tc_int02_openconnect_bridge_loopback_simulator() {
-    let dir = temp_dir("openconnect");
+    let (_temp_keep, dir) = temp_dir("openconnect");
     let (ctx, mut rx) = ctx_with_channel(dir.clone());
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -357,7 +354,7 @@ async fn tc_int02_openconnect_bridge_loopback_simulator() {
 /// and clean shutdown (port released).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tc_int03_putting_http_receiver_loopback() {
-    let dir = temp_dir("putting");
+    let (_temp_keep, dir) = temp_dir("putting");
     let (ctx, mut rx) = ctx_with_channel(dir.clone());
 
     // Dummy "ball_tracking" executable: exists + executable, exits at once.
@@ -469,7 +466,7 @@ async fn post_putt(port: u16, body: &str) {
 /// unreachable — the exact behaviour a local proxy or typo'd URL would hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tc_int04_web_api_refuses_cleartext_and_unreachable() {
-    let dir = temp_dir("webapi");
+    let (_temp_keep, dir) = temp_dir("webapi");
     let (ctx, _rx) = ctx_with_channel(dir.clone());
 
     // Cleartext scheme: refused before connecting.

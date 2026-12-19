@@ -359,6 +359,21 @@ impl RdcZmqClient {
     /// GAP-04: routed through the worker task, which marks `chain.user_disarmed`
     /// before sending so the post-shot auto re-arm on `2008` stays
     /// suppressed.
+    pub fn cancel_pending_rearm(&self) {
+        if !self.is_connected() {
+            return;
+        }
+        match self.sender() {
+            Some(tx) => {
+                let _ = tx.send(RdcOutbound::CancelRearm);
+            }
+            None => self
+                .ctx
+                .logger
+                .warn("RDC: cannot cancel a pending ARM - no live session task"),
+        }
+    }
+
     pub fn disarm(&self) {
         if !self.is_connected() {
             self.ctx

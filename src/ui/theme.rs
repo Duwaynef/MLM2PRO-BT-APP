@@ -5,6 +5,7 @@
 use crate::launch_monitor::ChargeState;
 use crate::settings::{AppTheme, ApplicationSettings};
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,9 @@ const MIN_CONTRAST_HIGH: f32 = 7.0;
 pub struct Palette {
     pub dark: bool,
     pub high_contrast: bool,
+    /// The contrast level this palette was built for; the state colours and
+    /// the floors [`state_text`] holds follow it.
+    pub level: ContrastLevel,
     pub accent: egui::Color32,
     /// Text drawn on a solid `accent` fill.
     pub on_accent: egui::Color32,
@@ -62,6 +66,13 @@ pub struct Palette {
     pub strong: egui::Color32,
     /// Secondary labels.
     pub muted: egui::Color32,
+    /// The theme's state colours: a built-in's are [`OK`], [`WARN`] and
+    /// [`DANGER`], a custom theme's are the colours the user picked. Every
+    /// consumer draws its good/bad/warn state from these, so the custom
+    /// theme really drives them.
+    pub good: egui::Color32,
+    pub warning: egui::Color32,
+    pub error: egui::Color32,
 }
 
 const fn rgb(hex: u32) -> egui::Color32 {
@@ -69,10 +80,69 @@ const fn rgb(hex: u32) -> egui::Color32 {
 }
 
 impl Palette {
-    pub fn new(theme: AppTheme, dark: bool, high_contrast: bool) -> Self {
-        if high_contrast {
+    /// The palette a theme variant shows at a contrast level: the theme's
+    /// own colours at Standard, the level transform at the middle levels, and
+    /// the pure black/white High Contrast look at High. Custom themes do not
+    /// come through here — [`Palette::from_custom`] builds theirs, because
+    /// their colours are data, not a variant name.
+    ///
+    /// [`Palette::from_custom`]: Palette::from_custom
+    pub fn new(theme: AppTheme, dark: bool, level: ContrastLevel) -> Self {
+        assert!(
+            theme.is_builtin(),
+            "a custom theme resolves to its colours before the palette is built"
+        );
+        if level == ContrastLevel::High {
             return Self::high_contrast(theme, dark);
         }
+        level_palette(&Self::base(theme, dark), theme, level)
+    }
+
+    /// The palette a custom colour set produces at a contrast level: its own
+    /// colours at Standard, the level transform at the middle levels, and the
+    /// pure black/white High Contrast look keeping the custom accent at High.
+    pub fn from_custom(colors: &BaseColors, level: ContrastLevel) -> Self {
+        if level == ContrastLevel::High {
+            return Self::custom_high_contrast(colors);
+        }
+        let mut out = colors.palette();
+        out.level = level;
+        levelize(&mut out, level);
+        out
+    }
+
+    /// Custom High: the built-ins' pure black/white surfaces and full-strength
+    /// text, but the custom theme keeps its own accent on them.
+    fn custom_high_contrast(colors: &BaseColors) -> Self {
+        let dark = colors.dark();
+        let pick = |on_dark, on_light| rgb(if dark { on_dark } else { on_light });
+        let (bg, fg) = (pick(0x000000, 0xFFFFFF), pick(0xFFFFFF, 0x000000));
+        Self {
+            dark,
+            high_contrast: true,
+            level: ContrastLevel::High,
+            accent: colors.accent,
+            on_accent: text_on(colors.accent),
+            surface: bg,
+            panel: bg,
+            card: pick(0x0A0A0A, 0xFFFFFF),
+            snackbar: rgb(0x000000),
+            stripe: pick(0x1C1C1C, 0xEDEDED),
+            button: bg,
+            hover: pick(0x383838, 0xD6D6D6),
+            border: fg,
+            text: fg,
+            button_text: fg,
+            strong: fg,
+            muted: fg,
+            good: colors.good,
+            warning: colors.warning,
+            error: colors.error,
+        }
+    }
+
+    /// The theme's own colours, exactly as the theme defines them.
+    fn base(theme: AppTheme, dark: bool) -> Self {
         // accent, on_accent, surface, panel, card, stripe, button, hover, border, text, strong, muted
         let c: [u32; 12] = match (theme, dark) {
             (AppTheme::Default, true) => [
@@ -107,14 +177,49 @@ impl Palette {
                 0xC62A38, 0xFFFFFF, 0xF1EFEF, 0xF9F8F8, 0xFFFFFF, 0xF5F3F3, 0xF3F0F0, 0xE9E3E3,
                 0xDCD6D6, 0x38343A, 0x121012, 0x6F686C,
             ],
-            (AppTheme::Nordic, true) => [
+            (AppTheme::Glacier, true) => [
                 0x88C0D0, 0x1B222C, 0x2A303C, 0x303743, 0x3B4252, 0x414A5B, 0x434C5E, 0x4C566A,
                 0x56617A, 0xD8DEE9, 0xFFFFFF, 0xA9B4C6,
             ],
-            (AppTheme::Nordic, false) => [
+            (AppTheme::Glacier, false) => [
                 0x3F6C94, 0xFFFFFF, 0xE5E9F0, 0xECEFF4, 0xF8F9FB, 0xEDF0F5, 0xE6EAF1, 0xD8DEE9,
                 0xC5CEDC, 0x2E3440, 0x10141B, 0x56617A,
             ],
+            (AppTheme::Midnight, true) => [
+                0x9F8CFF, 0x120826, 0x0E1220, 0x141A2C, 0x1A2138, 0x202944, 0x232C4A, 0x2C3658,
+                0x333E63, 0xC7CCE0, 0xFFFFFF, 0x8E96B4,
+            ],
+            (AppTheme::Midnight, false) => [
+                0x5B4BC4, 0xFFFFFF, 0xEDEFF7, 0xF4F6FB, 0xFFFFFF, 0xE4E8F4, 0xE7EAF6, 0xDDE2F2,
+                0xC9CFE4, 0x3A3F55, 0x14162A, 0x596076,
+            ],
+            (AppTheme::Graphite, true) => [
+                0xE0A33E, 0x241A05, 0x141517, 0x1B1D20, 0x232629, 0x2A2D31, 0x2E3236, 0x383D42,
+                0x40454B, 0xC9CDD2, 0xFFFFFF, 0x92989F,
+            ],
+            (AppTheme::Graphite, false) => [
+                0xB07714, 0xFFFFFF, 0xEEF0F2, 0xF5F7F9, 0xFFFFFF, 0xE3E7EA, 0xE8EBEE, 0xDDE2E6,
+                0xC6CCD2, 0x33383D, 0x101317, 0x4F555C,
+            ],
+            (AppTheme::Sand, true) => [
+                0xC89A6A, 0x241A10, 0x171310, 0x1E1915, 0x27211B, 0x2E2822, 0x332C25, 0x3D352C,
+                0x463D33, 0xD8CFC2, 0xFFF8EE, 0xA89A88,
+            ],
+            (AppTheme::Sand, false) => [
+                0x8A5A2B, 0xFFFFFF, 0xF3EEE6, 0xF9F5EE, 0xFFFCF6, 0xECE4D8, 0xEFE7DA, 0xE5DACA,
+                0xD3C6B2, 0x40382C, 0x1C160D, 0x57493C,
+            ],
+            (AppTheme::Orchid, true) => [
+                0xD678C8, 0x2A0A26, 0x170F1A, 0x1E1422, 0x281B2D, 0x2F2235, 0x34273B, 0x3E3046,
+                0x473851, 0xD9CCDD, 0xFFF6FF, 0xA795AC,
+            ],
+            (AppTheme::Orchid, false) => [
+                0xA83A96, 0xFFFFFF, 0xF5EEF5, 0xFAF5FA, 0xFFFFFF, 0xEEE3EE, 0xF1E8F1, 0xE8DAE8,
+                0xD8C4D8, 0x433448, 0x200A22, 0x5F4B66,
+            ],
+            (AppTheme::Custom1 | AppTheme::Custom2 | AppTheme::Custom3, _) => {
+                unreachable!("custom themes are built by Palette::from_custom")
+            }
         };
         // `Default` keeps egui's slightly stronger button text.
         let button_text = match (theme, dark) {
@@ -124,7 +229,8 @@ impl Palette {
         };
         Self {
             dark,
-            high_contrast,
+            high_contrast: false,
+            level: ContrastLevel::Standard,
             accent: rgb(c[0]),
             on_accent: rgb(c[1]),
             surface: rgb(c[2]),
@@ -139,6 +245,10 @@ impl Palette {
             button_text: rgb(button_text),
             strong: rgb(c[10]),
             muted: rgb(c[11]),
+            // The built-in themes' state colours are the app's own.
+            good: OK,
+            warning: WARN,
+            error: DANGER,
         }
     }
 
@@ -153,14 +263,26 @@ impl Palette {
             (AppTheme::Sunset, false) => 0x6E3600,
             (AppTheme::Crimson, true) => 0xFF9494,
             (AppTheme::Crimson, false) => 0x960018,
-            (AppTheme::Nordic, true) => 0x8FE3F5,
-            (AppTheme::Nordic, false) => 0x1B4668,
+            (AppTheme::Glacier, true) => 0x8FE3F5,
+            (AppTheme::Glacier, false) => 0x1B4668,
+            (AppTheme::Midnight, true) => 0xB9A8FF,
+            (AppTheme::Midnight, false) => 0x3A2A8C,
+            (AppTheme::Graphite, true) => 0xFFC65E,
+            (AppTheme::Graphite, false) => 0x6E4A00,
+            (AppTheme::Sand, true) => 0xE8B87E,
+            (AppTheme::Sand, false) => 0x5E3A12,
+            (AppTheme::Orchid, true) => 0xF09AE4,
+            (AppTheme::Orchid, false) => 0x7A1F6E,
+            (AppTheme::Custom1 | AppTheme::Custom2 | AppTheme::Custom3, _) => {
+                unreachable!("custom themes are built by Palette::from_custom")
+            }
         });
         let pick = |on_dark, on_light| rgb(if dark { on_dark } else { on_light });
         let (bg, fg) = (pick(0x000000, 0xFFFFFF), pick(0xFFFFFF, 0x000000));
         Self {
             dark,
             high_contrast: true,
+            level: ContrastLevel::High,
             accent,
             on_accent: bg,
             surface: bg,
@@ -175,17 +297,27 @@ impl Palette {
             button_text: fg,
             strong: fg,
             muted: fg,
+            good: OK,
+            warning: WARN,
+            error: DANGER,
         }
     }
 
     /// The palette installed by [`apply`].
     pub fn of(ctx: &egui::Context) -> Self {
         ctx.data(|d| d.get_temp(palette_id()))
-            .unwrap_or_else(|| Self::new(AppTheme::Default, is_dark(ctx), false))
+            .unwrap_or_else(|| Self::new(AppTheme::Default, is_dark(ctx), ContrastLevel::Standard))
     }
 
     pub fn border_stroke(&self) -> egui::Stroke {
-        egui::Stroke::new(if self.high_contrast { 2.0 } else { 1.0_f32 }, self.border)
+        // High draws the thickest outlines and Strong a step between Standard
+        // and High — Strong thickens only because High thickens at all.
+        let width: f32 = match self.level {
+            ContrastLevel::High => 2.0,
+            ContrastLevel::Strong => 1.5,
+            _ => 1.0,
+        };
+        egui::Stroke::new(width, self.border)
     }
 
     fn min_contrast(&self) -> f32 {
@@ -209,16 +341,10 @@ impl Palette {
         }
     }
 
-    /// `color` shifted towards the strong text color, only in high contrast,
-    /// until it is readable as text on a card.
+    /// `color` used as text on this palette at its contrast level: state
+    /// colours are held to the level's floor (see [`state_text`]).
     pub fn readable(&self, color: egui::Color32) -> egui::Color32 {
-        let mut out = color;
-        let mut t = 0.0;
-        while self.high_contrast && t < 1.0 && contrast(out, self.stripe) < MIN_CONTRAST_HIGH {
-            t += 0.1;
-            out = mix(color, self.strong, t);
-        }
-        out
+        state_text(self, self.level, color)
     }
 }
 
@@ -234,7 +360,7 @@ fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
 }
 
 /// WCAG 2 contrast ratio of two opaque colors (1..=21).
-fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+pub fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
     let lum = |c: egui::Color32| {
         let l = egui::Rgba::from(c);
         0.2126 * l.r() + 0.7152 * l.g() + 0.0722 * l.b()
@@ -282,18 +408,45 @@ pub fn tile(ctx: &egui::Context) -> egui::Color32 {
     }
 }
 
+/// What the app draws with: a built-in variant, or a custom slot's colour
+/// set. The custom form carries the colours themselves, so editing one
+/// repaints every window while the picker is dragged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ThemeSource {
+    Builtin { theme: AppTheme, dark: bool },
+    Custom(BaseColors),
+}
+
 /// The settings that [`apply`] depends on.
-pub type ThemeKey = (AppTheme, bool, bool);
+pub type ThemeKey = (ThemeSource, ContrastLevel);
 
 pub fn theme_key(app: &ApplicationSettings) -> ThemeKey {
-    (app.theme, app.dark_theme, app.high_contrast)
+    let source = match app.theme.custom_slot() {
+        Some(slot) => app
+            .custom_theme(slot)
+            .map(|slot| ThemeSource::Custom(slot.base_colors()))
+            // A settings that carries no such slot (a file never normalized)
+            // cannot happen in the app; fall back rather than panic.
+            .unwrap_or(ThemeSource::Builtin {
+                theme: AppTheme::Default,
+                dark: true,
+            }),
+        None => ThemeSource::Builtin {
+            theme: app.theme,
+            dark: app.dark_theme,
+        },
+    };
+    (source, app.contrast_level)
 }
 
 /// Install the palette, visuals, text sizes and spacing for every window.
-pub fn apply(ctx: &egui::Context, (theme, dark, high_contrast): ThemeKey) {
-    let palette = Palette::new(theme, dark, high_contrast);
+pub fn apply(ctx: &egui::Context, (source, level): ThemeKey) {
+    let palette = match source {
+        ThemeSource::Builtin { theme, dark } => Palette::new(theme, dark, level),
+        ThemeSource::Custom(colors) => Palette::from_custom(&colors, level),
+    };
     ctx.data_mut(|d| d.insert_temp(palette_id(), palette));
-    ctx.set_theme(if dark {
+    ctx.set_theme(if palette.dark {
         egui::Theme::Dark
     } else {
         egui::Theme::Light
@@ -309,6 +462,56 @@ pub fn apply(ctx: &egui::Context, (theme, dark, high_contrast): ThemeKey) {
         // buttons, dropdowns and inputs next to them.
         style.spacing.interact_size.y = 31.0;
     });
+}
+
+/// The palette the custom theme editor draws with: the live palette while
+/// its label pairs hold the contrast floor — the editor then looks like every
+/// other settings card — and otherwise a fixed dark or light fallback, on the
+/// side the live palette is on, whose labels are lifted to the floor. The
+/// editor only becomes a fixed card when the colours being picked would make
+/// its own labels unreadable (an all-black set, say).
+pub fn editor_palette(live: &Palette) -> Palette {
+    if editor_readable(live) {
+        return *live;
+    }
+    let mut p = Palette::new(AppTheme::Default, live.dark, ContrastLevel::Standard);
+    p.text = lift_to_floor(p.text, p.card, MIN_CONTRAST);
+    p.strong = lift_to_floor(p.strong, p.card, MIN_CONTRAST);
+    p.muted = lift_to_floor(p.muted, p.card, 3.0);
+    p
+}
+
+/// Whether the editor's labels read on a palette's card: the heading and the
+/// row labels at the text floor, the secondary ones at the weaker floor.
+pub fn editor_readable(p: &Palette) -> bool {
+    contrast(p.strong, p.card) >= MIN_CONTRAST
+        && contrast(p.text, p.card) >= MIN_CONTRAST
+        && contrast(p.muted, p.card) >= 3.0
+}
+
+/// `color` towards white or black — whichever reads better on `card` — until
+/// it holds `floor` on `card`. Pure white or black always does.
+fn lift_to_floor(color: egui::Color32, card: egui::Color32, floor: f32) -> egui::Color32 {
+    let toward = if contrast(card, egui::Color32::WHITE) >= contrast(card, egui::Color32::BLACK) {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::BLACK
+    };
+    let mut out = color;
+    for t in (0..=20).map(|i| i as f32 / 20.0) {
+        out = mix(color, toward, t);
+        if contrast(out, card) >= floor {
+            break;
+        }
+    }
+    out
+}
+
+/// The visuals [`editor_palette`]'s result paints the widgets with. In follow
+/// mode the page's own visuals already are them, so the swap the editor makes
+/// with them only happens for a fallback.
+pub fn editor_visuals(p: &Palette) -> egui::Visuals {
+    visuals(p)
 }
 
 /// Build the egui visuals for a palette.
@@ -380,6 +583,335 @@ fn visuals(p: &Palette) -> egui::Visuals {
     w.open.bg_stroke = accent_border;
     w.open.fg_stroke = strong;
     v
+}
+
+/// The six contrast levels. Standard is the theme as it is today; High is
+/// today's High Contrast; the others hold contrast floors while moving glare
+/// toward the background (Softer, Soft) or pushing it up (Enhanced, Strong).
+/// Computed here in Rust so desktop and phone share one source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ContrastLevel {
+    Softer,
+    Soft,
+    #[default]
+    Standard,
+    Enhanced,
+    Strong,
+    High,
+}
+
+impl ContrastLevel {
+    pub const ALL: [Self; 6] = [
+        Self::Softer,
+        Self::Soft,
+        Self::Standard,
+        Self::Enhanced,
+        Self::Strong,
+        Self::High,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Softer => "Softer",
+            Self::Soft => "Soft",
+            Self::Standard => "Standard",
+            Self::Enhanced => "Enhanced",
+            Self::Strong => "Strong",
+            Self::High => "High",
+        }
+    }
+}
+
+/// WCAG relative luminance of an opaque colour.
+pub fn luminance(c: egui::Color32) -> f32 {
+    let l = egui::Rgba::from(c);
+    0.2126 * l.r() + 0.7152 * l.g() + 0.0722 * l.b()
+}
+
+/// Move `color` toward `target` until it reaches `floor` contrast against
+/// `bg`, or `target` is reached. Never past what the floor needs.
+pub fn to_floor(color: egui::Color32, target: egui::Color32, bg: egui::Color32, floor: f32) -> egui::Color32 {
+    let mut out = color;
+    let mut t = 0.0;
+    while t < 1.0 && contrast(out, bg) < floor {
+        t += 0.05;
+        out = mix(color, target, t);
+    }
+    out
+}
+
+/// `color` as a solid read on `bg` at the palette's own direction: moved
+/// toward white (dark palettes) or black (light) until it reaches `floor`
+/// contrast against `bg`, never past what the floor needs. A colour that
+/// already reads is returned unchanged. Used where a state colour paints a
+/// fill or a mark that must stay legible on the theme's own surfaces.
+pub fn readable_on(p: &Palette, color: egui::Color32, bg: egui::Color32, floor: f32) -> egui::Color32 {
+    let target = if p.dark {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::BLACK
+    };
+    to_floor(color, target, bg, floor)
+}
+
+/// Move `color` toward the background `bg` until it reaches `floor` contrast
+/// against `card`, then stop — the glare-down half of the middle levels. A
+/// colour the theme already keeps at or below the floor is left alone: the
+/// soft levels lower glare, they never raise readability past what the theme
+/// has, and never lower it past the floor. The last mix still above the floor
+/// is returned, so the floor always holds.
+fn to_soft_floor(color: egui::Color32, bg: egui::Color32, card: egui::Color32, floor: f32) -> egui::Color32 {
+    if contrast(color, card) <= floor {
+        return color;
+    }
+    let mut best = color;
+    let mut t = 0.0;
+    while t < 1.0 {
+        t += 0.05;
+        let next = mix(color, bg, t);
+        if contrast(next, card) <= floor {
+            break;
+        }
+        best = next;
+    }
+    best
+}
+
+/// The palette a contrast level produces from the finished palette `p`.
+/// Standard returns `p` unchanged; High is today's High Contrast (the theme's
+/// accent on pure black/white); the others move the text and structure
+/// colours — text, strong, button text, muted and the border — to their
+/// floors: Softer and Soft tone glare toward the background and stop,
+/// Enhanced pushes every text colour up, Strong moves the surfaces halfway to
+/// High's black/white and pushes the text further.
+pub fn level_palette(p: &Palette, theme: AppTheme, level: ContrastLevel) -> Palette {
+    if level == ContrastLevel::High {
+        return Palette::new(theme, p.dark, level);
+    }
+    let mut out = *p;
+    out.level = level;
+    levelize(&mut out, level);
+    out
+}
+
+/// The contrast floors of a level: primary text (text, strong, button text),
+/// secondary text (muted) and the border, each against the card.
+const fn level_floors(level: ContrastLevel) -> Option<(f32, f32, f32)> {
+    match level {
+        ContrastLevel::Softer => Some((4.5, 3.0, 1.15)),
+        ContrastLevel::Soft => Some((7.0, 4.5, 1.30)),
+        ContrastLevel::Enhanced => Some((7.0, 7.0, 3.0)),
+        ContrastLevel::Strong => Some((10.0, 10.0, 4.5)),
+        ContrastLevel::Standard | ContrastLevel::High => None,
+    }
+}
+
+/// How far Strong's surfaces move toward High's pure black/white, keeping the
+/// theme's tint: halfway.
+const STRONG_SURFACE_STEP: f32 = 0.5;
+
+/// Move a palette's text and structure colours to a level's floors.
+fn levelize(p: &mut Palette, level: ContrastLevel) {
+    let Some((pf, sf, bf)) = level_floors(level) else {
+        return;
+    };
+    let target = if p.dark {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::BLACK
+    };
+    match level {
+        ContrastLevel::Softer | ContrastLevel::Soft => {
+            // Tone the glare down: every colour toward the background,
+            // stopping at the floor.
+            let bg = p.surface;
+            p.text = to_soft_floor(p.text, bg, p.card, pf);
+            p.strong = to_soft_floor(p.strong, bg, p.card, pf);
+            p.button_text = to_soft_floor(p.button_text, bg, p.card, pf);
+            p.muted = to_soft_floor(p.muted, bg, p.card, sf);
+            p.border = to_soft_floor(p.border, bg, p.card, bf);
+        }
+        ContrastLevel::Enhanced => {
+            // Push every text colour up to the floor and make the border
+            // visible, so Enhanced reads differently from Standard on every
+            // theme.
+            p.text = to_floor(p.text, target, p.card, pf);
+            p.strong = to_floor(p.strong, target, p.card, pf);
+            p.button_text = to_floor(p.button_text, target, p.card, pf);
+            p.muted = to_floor(p.muted, target, p.card, sf);
+            p.border = to_floor(p.border, target, p.card, bf);
+        }
+        ContrastLevel::Strong => {
+            // The surfaces part of the way to High's pure black/white while
+            // the theme keeps its tint, then every text colour to 10:1 and
+            // the border to 4.5:1 on the new surfaces.
+            let pure = if p.dark {
+                egui::Color32::BLACK
+            } else {
+                egui::Color32::WHITE
+            };
+            p.surface = mix(p.surface, pure, STRONG_SURFACE_STEP);
+            p.panel = mix(p.panel, pure, STRONG_SURFACE_STEP);
+            p.card = mix(p.card, pure, STRONG_SURFACE_STEP);
+            p.stripe = mix(p.stripe, pure, STRONG_SURFACE_STEP);
+            p.button = mix(p.button, pure, STRONG_SURFACE_STEP);
+            p.hover = mix(p.hover, pure, STRONG_SURFACE_STEP);
+            p.text = to_floor(p.text, target, p.card, pf);
+            p.strong = to_floor(p.strong, target, p.card, pf);
+            p.button_text = to_floor(p.button_text, target, p.card, pf);
+            p.muted = to_floor(p.muted, target, p.card, sf);
+            p.border = to_floor(p.border, target, p.card, bf);
+        }
+        ContrastLevel::Standard | ContrastLevel::High => {}
+    }
+}
+
+/// A state colour used as text at a contrast level, held to its floor: 3:1 at
+/// Softer and Soft, 4.5:1 at Enhanced, 7:1 at Strong and High, untouched at
+/// Standard. Every consumer that draws a state colour as text goes through
+/// [`Palette::readable`], which applies this at the palette's own level.
+pub fn state_text(p: &Palette, level: ContrastLevel, color: egui::Color32) -> egui::Color32 {
+    let floor = match level {
+        ContrastLevel::Softer | ContrastLevel::Soft => 3.0,
+        ContrastLevel::Enhanced => 4.5,
+        ContrastLevel::Strong | ContrastLevel::High => MIN_CONTRAST_HIGH,
+        ContrastLevel::Standard => 0.0,
+    };
+    if floor <= 0.0 {
+        return color;
+    }
+    let target = if p.dark {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::BLACK
+    };
+    to_floor(color, target, p.card, floor)
+}
+
+/// The eight colours a custom theme is built from. The full palette is
+/// derived from these so one set drives the whole app; dark or light follows
+/// the background's luminance. `good`, `warning` and `error` are the state
+/// colours every consumer draws from, so a custom theme really drives them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaseColors {
+    pub background: egui::Color32,
+    pub card: egui::Color32,
+    pub text: egui::Color32,
+    pub secondary: egui::Color32,
+    pub accent: egui::Color32,
+    pub good: egui::Color32,
+    pub warning: egui::Color32,
+    pub error: egui::Color32,
+}
+
+/// A stored colour as `#rrggbb`; the form [`BaseColors::from_stored`] reads.
+fn color_hex(c: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+/// `#rrggbb` or `rrggbb` as a colour; anything else is `None`, and the reader
+/// falls back on its own colour alone.
+fn parse_hex(text: &str) -> Option<egui::Color32> {
+    let text = text.trim();
+    let text = text.strip_prefix('#').unwrap_or(text);
+    if text.len() != 6 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(text, 16).ok()?;
+    Some(egui::Color32::from_rgb(
+        (value >> 16) as u8,
+        (value >> 8) as u8,
+        value as u8,
+    ))
+}
+
+impl BaseColors {
+    pub fn dark(&self) -> bool {
+        luminance(self.background) < 0.5
+    }
+
+    /// The eight colours of a built-in variant: where a custom slot starts
+    /// when it copies one, and what "Reset to the copied theme" restores. The
+    /// state colours are the app's own good/warning/error.
+    pub fn from_builtin(theme: AppTheme, dark: bool) -> Self {
+        let p = Palette::base(theme, dark);
+        Self {
+            background: p.surface,
+            card: p.card,
+            text: p.text,
+            secondary: p.muted,
+            accent: p.accent,
+            good: p.good,
+            warning: p.warning,
+            error: p.error,
+        }
+    }
+
+    /// A custom slot's colours as the app draws them: every colour that is
+    /// stored unusable (missing, wrong type, not hex) falls back to the
+    /// copied variant's own colour, alone — the rest of the slot and the rest
+    /// of the file are untouched.
+    pub fn from_stored(slot: &crate::settings::CustomTheme) -> Self {
+        let builtin = Self::from_builtin(slot.copied.theme, slot.copied.dark);
+        let c = &slot.colors;
+        Self {
+            background: parse_hex(&c.background).unwrap_or(builtin.background),
+            card: parse_hex(&c.card).unwrap_or(builtin.card),
+            text: parse_hex(&c.text).unwrap_or(builtin.text),
+            secondary: parse_hex(&c.secondary).unwrap_or(builtin.secondary),
+            accent: parse_hex(&c.accent).unwrap_or(builtin.accent),
+            good: parse_hex(&c.good).unwrap_or(builtin.good),
+            warning: parse_hex(&c.warning).unwrap_or(builtin.warning),
+            error: parse_hex(&c.error).unwrap_or(builtin.error),
+        }
+    }
+
+    /// The eight colours as `#rrggbb` text for the settings file.
+    pub fn to_stored(self) -> crate::settings::CustomColors {
+        crate::settings::CustomColors {
+            background: color_hex(self.background),
+            card: color_hex(self.card),
+            text: color_hex(self.text),
+            secondary: color_hex(self.secondary),
+            accent: color_hex(self.accent),
+            good: color_hex(self.good),
+            warning: color_hex(self.warning),
+            error: color_hex(self.error),
+        }
+    }
+
+    /// The full palette this colour set produces, every other shade derived.
+    pub fn palette(&self) -> Palette {
+        let dark = self.dark();
+        let bg = self.background;
+        let card = self.card;
+        let panel = mix(bg, card, 0.5);
+        let stripe = mix(card, self.text, if dark { 0.07 } else { 0.05 });
+        let button = mix(card, self.text, if dark { 0.08 } else { 0.05 });
+        let hover = mix(button, self.text, if dark { 0.10 } else { 0.07 });
+        let border = mix(card, self.text, if dark { 0.28 } else { 0.24 });
+        Palette {
+            dark,
+            high_contrast: false,
+            level: ContrastLevel::Standard,
+            accent: self.accent,
+            on_accent: text_on(self.accent),
+            surface: bg,
+            panel,
+            card,
+            snackbar: panel,
+            stripe,
+            button,
+            hover,
+            border,
+            text: self.text,
+            button_text: text_on(button),
+            strong: self.text,
+            muted: self.secondary,
+            good: self.good,
+            warning: self.warning,
+            error: self.error,
+        }
+    }
 }
 
 /// The app icon, shared by every window.
@@ -458,10 +990,11 @@ pub fn text_input(value: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
         .vertical_align(egui::Align::Center)
 }
 
-/// For what cannot be undone.
+/// For what cannot be undone, in the active theme's error colour.
 pub fn danger_button(ctx: &egui::Context, label: &str) -> egui::Button<'static> {
-    let text = egui::RichText::new(label).color(on_status(ctx, DANGER));
-    egui::Button::new(text).fill(DANGER)
+    let fill = Palette::of(ctx).error;
+    let text = egui::RichText::new(label).color(on_status(ctx, fill));
+    egui::Button::new(text).fill(fill)
 }
 
 /// Solid accent-colored call-to-action button.
@@ -536,30 +1069,70 @@ pub fn draw_restore_icon(painter: &egui::Painter, rect: egui::Rect, color: egui:
     ));
 }
 
-/// Draws a "panel layout" glyph for the global panels collapse toggle.
-pub fn draw_panels_icon(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    color: egui::Color32,
-    open: bool,
-) {
-    let r = rect.shrink(5.0);
-    let stroke = egui::Stroke::new(1.6_f32, color);
-    painter.rect_stroke(r, 3.0, stroke, egui::StrokeKind::Middle);
-    let div_y = r.min.y + r.height() * 0.34;
-    if open {
-        painter.line_segment(
-            [egui::pos2(r.min.x, div_y), egui::pos2(r.max.x, div_y)],
-            stroke,
-        );
-    } else {
-        let band = egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, div_y));
+/// The play triangle of the round play button, centred in `rect`.
+pub fn draw_play_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let c = rect.center();
+    let r = rect.height() * 0.26;
+    // Nudged a little right, so the triangle looks centred in the circle.
+    let pts = vec![
+        c + egui::vec2(-r * 0.7 + r * 0.15, -r),
+        c + egui::vec2(-r * 0.7 + r * 0.15, r),
+        c + egui::vec2(r + r * 0.15, 0.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+}
+
+/// The two pause bars of the round play button, centred in `rect`.
+pub fn draw_pause_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let c = rect.center();
+    let bar_w = rect.height() * 0.12;
+    let bar_h = rect.height() * 0.32;
+    let gap = rect.height() * 0.10;
+    for sign in [-1.0, 1.0] {
+        let center = c + egui::vec2(sign * (bar_w + gap) / 2.0, 0.0);
         painter.rect_filled(
-            band,
-            2.0,
-            egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110),
+            egui::Rect::from_center_size(center, egui::vec2(bar_w, bar_h)),
+            1.0,
+            color,
         );
     }
+}
+
+/// The loop arrow of the round loop toggle, centred in `rect`: an arc with a
+/// gap, closed by a filled head pointing along the clockwise tangent — the
+/// egui font has no such glyph.
+pub fn draw_loop_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let c = rect.center();
+    let r = rect.height() * 0.22;
+    let stroke = egui::Stroke::new(1.8_f32, color);
+    // The arc, clockwise (the angle increases; the y axis points down), from
+    // just past the gap around to just before it.
+    let gap = std::f32::consts::FRAC_PI_3;
+    let start = -std::f32::consts::FRAC_PI_4 + gap * 0.5;
+    let end = start + (std::f32::consts::TAU - gap);
+    const STEPS: usize = 28;
+    let mut prev = egui::pos2(c.x + r * start.cos(), c.y + r * start.sin());
+    for i in 1..=STEPS {
+        let a = start + (end - start) * (i as f32 / STEPS as f32);
+        let cur = egui::pos2(c.x + r * a.cos(), c.y + r * a.sin());
+        painter.line_segment([prev, cur], stroke);
+        prev = cur;
+    }
+    // The filled head at the end of the arc, pointing along the tangent of
+    // the increasing angle.
+    let dir = egui::vec2(-end.sin(), end.cos());
+    let across = egui::vec2(-dir.y, dir.x);
+    let tip_at = egui::pos2(c.x + r * end.cos(), c.y + r * end.sin());
+    let head = r * 0.85;
+    let half = r * 0.55;
+    let tip = tip_at + dir * head * 0.55;
+    let base_l = tip_at - dir * head * 0.45 + across * half;
+    let base_r = tip_at - dir * head * 0.45 - across * half;
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, base_l, base_r],
+        color,
+        egui::Stroke::NONE,
+    ));
 }
 
 /// Card padding between the border and the content.
@@ -766,6 +1339,7 @@ pub fn metric_tile(
     value: &str,
     unit: &str,
     min_width: f32,
+    scale: f32,
 ) -> egui::Response {
     let bg = tile(ui.ctx());
     let palette = Palette::of(ui.ctx());
@@ -773,21 +1347,25 @@ pub fn metric_tile(
         .fill(bg)
         .stroke(tile_stroke(&palette))
         .corner_radius(CORNER_RADIUS)
-        .inner_margin(egui::Margin::symmetric(TILE_MARGIN_X, 4))
+        .inner_margin(egui::Margin::symmetric(TILE_MARGIN_X, (4.0 * scale) as i8))
         .show(ui, |ui| {
             ui.set_min_width(min_width);
-            ui.spacing_mut().interact_size.y = COMPACT_ROW_H;
+            ui.spacing_mut().interact_size.y = COMPACT_ROW_H * scale;
             ui.vertical(|ui| {
                 ui.add(
-                    egui::Label::new(egui::RichText::new(label).size(11.0).color(palette.muted))
-                        .truncate(),
+                    egui::Label::new(
+                        egui::RichText::new(label).size(11.0 * scale).color(palette.muted),
+                    )
+                    .truncate(),
                 );
                 // One line: the value with its unit close beside it.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(egui::RichText::new(value).size(16.0).strong());
+                    ui.label(egui::RichText::new(value).size(16.0 * scale).strong());
                     if !unit.is_empty() {
-                        ui.label(egui::RichText::new(unit).size(11.0).color(palette.muted));
+                        ui.label(
+                            egui::RichText::new(unit).size(11.0 * scale).color(palette.muted),
+                        );
                     }
                 });
             });
@@ -805,8 +1383,17 @@ pub struct HoldButtonState {
 impl HoldButtonState {
     /// Update hold state from a button response; returns `true` on the frame
     /// the hold threshold is crossed.
+    ///
+    /// "Held" is the response's pointer-down flag *or* the pointer being
+    /// down over the button: egui sets that flag in its post-pass, after the
+    /// widget code has run, so on the frame a press lands the flag is still
+    /// false — and a perfectly still press would then start no hold at all,
+    /// because nothing would ask for the next frame. The pressed-over state
+    /// starts the chain; [`Self::update`]'s repaint request carries it.
     pub fn update(&mut self, resp: &egui::Response, hold_duration: Duration) -> bool {
-        if resp.is_pointer_button_down_on() {
+        let held = resp.is_pointer_button_down_on()
+            || (resp.hovered() && resp.ctx.input(|i| i.pointer.primary_down()));
+        if held {
             let started = *self.start.get_or_insert_with(Instant::now);
             resp.ctx.request_repaint_after(Duration::from_millis(50));
             if !self.triggered && started.elapsed() >= hold_duration {
@@ -1001,36 +1588,53 @@ pub fn show_window(
     still_open
 }
 
-/// Color a BLE RSSI value in dBm (`-55..=0` green, `-80..-55` cyan, `< -80` red).
-pub fn rssi_color(rssi_text: &str) -> egui::Color32 {
+/// The active theme's state colours, as its own palette holds them: a
+/// built-in's are [`OK`], [`WARN`] and [`DANGER`], a custom theme's are the
+/// colours the user picked.
+pub fn good(ctx: &egui::Context) -> egui::Color32 {
+    Palette::of(ctx).good
+}
+pub fn warn(ctx: &egui::Context) -> egui::Color32 {
+    Palette::of(ctx).warning
+}
+pub fn error(ctx: &egui::Context) -> egui::Color32 {
+    Palette::of(ctx).error
+}
+
+/// Color a BLE RSSI value in dBm (green, cyan, red — the theme's good, the
+/// fixed info cyan and error).
+pub fn rssi_color(ctx: &egui::Context, rssi_text: &str) -> egui::Color32 {
+    let palette = Palette::of(ctx);
     let Ok(val) = rssi_text.trim().parse::<i32>() else {
         return BLUE_GREY;
     };
     if val <= -80 {
-        DANGER
+        palette.error
     } else if val <= -55 {
         INFO_CYAN
     } else {
-        OK
+        palette.good
     }
 }
 
-/// Color a battery percentage (`< 15%` red, `< 50%` cyan, `>= 50%` green).
-/// Crucially, `0%` renders red (`DANGER`), never green.
-pub fn battery_color(battery_text: &str) -> egui::Color32 {
+/// Color a battery percentage (`< 15%` error, `< 50%` cyan, `>= 50%` good).
+/// Crucially, `0%` renders as the error colour, never the good one.
+pub fn battery_color(ctx: &egui::Context, battery_text: &str) -> egui::Color32 {
+    let palette = Palette::of(ctx);
     let trimmed = battery_text.trim().trim_end_matches('%');
     let Ok(val) = trimmed.parse::<i32>() else {
         return BLUE_GREY;
     };
     if val < 15 {
-        DANGER
+        palette.error
     } else if val < 50 {
         INFO_CYAN
     } else {
-        OK
+        palette.good
     }
 }
 
+#[cfg(test)]
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -1041,57 +1645,63 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-/// Color a textual connection/device status string (no per-frame allocation).
-pub fn status_color(status: &str) -> egui::Color32 {
+/// Color a textual connection/device status string (no per-frame allocation),
+/// in the active theme's state colours.
+#[cfg(test)]
+pub fn status_color(ctx: &egui::Context, status: &str) -> egui::Color32 {
     let trimmed = status.trim();
     if trimmed.ends_with('%') {
-        return battery_color(trimmed);
+        return battery_color(ctx, trimmed);
     }
     if let Ok(val) = trimmed.parse::<i32>() {
         return if val < 0 {
-            rssi_color(trimmed)
+            rssi_color(ctx, trimmed)
         } else {
-            battery_color(trimmed)
+            battery_color(ctx, trimmed)
         };
     }
 
+    let palette = Palette::of(ctx);
     if contains_ascii_ci(trimmed, "failed")
         || contains_ascii_ci(trimmed, "error")
         || contains_ascii_ci(trimmed, "expired")
     {
-        DANGER
+        palette.error
     } else if contains_ascii_ci(trimmed, "disconnected")
         || contains_ascii_ci(trimmed, "not connected")
     {
-        WARN
+        palette.warning
     } else if contains_ascii_ci(trimmed, "connected") || contains_ascii_ci(trimmed, "success") {
-        OK
+        palette.good
     } else {
         BLUE_GREY
     }
 }
 
-pub fn status_banner(ui: &mut egui::Ui, text: &str) {
-    status_banner_with(ui, text, 16.0, |_ui, _banner_bg| {});
+/// The same banner, coloured from a [`crate::status::Tone`] instead of the
+/// text: the three status bars pass the tone of the state they show, so the
+/// desktop banner and the phone page colour it from one table. `text` is the
+/// fixed phrase both surfaces show; `hover` carries the driver's own words
+/// on the desktop, where they stay, and never travels to the phone.
+pub fn status_banner_toned(
+    ui: &mut egui::Ui,
+    text: &str,
+    tone: crate::status::Tone,
+    size: f32,
+    badges: impl FnOnce(&mut egui::Ui, egui::Color32),
+    hover: &str,
+) {
+    banner_on_bg(ui, text, size, badges, tone.color(ui.ctx()), hover);
 }
 
-/// The status banner with badges in its own row, before the dot. The badges
-/// fit the row's own height, so they cost the page nothing. They receive the
-/// banner's background so they can ring themselves against it. `size` is the
-/// status text's font size, the same on every banner.
-///
-/// The banner is always ONE line at this size: a status that does not fit is
-/// truncated with an ellipsis and its hover carries the whole text, so the
-/// card's height never changes with the status. Long states are written short
-/// enough that the important part stays visible and the tail (the device
-/// name, say) is what the ellipsis cuts.
-pub fn status_banner_with(
+fn banner_on_bg(
     ui: &mut egui::Ui,
     text: &str,
     size: f32,
     badges: impl FnOnce(&mut egui::Ui, egui::Color32),
+    bg: egui::Color32,
+    hover: &str,
 ) {
-    let bg = status_color(text);
     let fg = on_status(ui.ctx(), bg);
     let frame = egui::Frame::new()
         .fill(bg)
@@ -1108,7 +1718,7 @@ pub fn status_banner_with(
                 egui::Label::new(egui::RichText::new(display).color(fg).size(size).strong())
                     .truncate(),
             )
-            .on_hover_text(display);
+            .on_hover_text(if hover.is_empty() { display } else { hover });
         });
     });
 }
@@ -1122,10 +1732,16 @@ mod tests {
 
     fn all_palettes() -> impl Iterator<Item = (String, Palette)> {
         AppTheme::ALL.into_iter().flat_map(|theme| {
-            [(true, false), (false, false), (true, true), (false, true)].map(|(dark, hc)| {
+            [
+                (true, ContrastLevel::Standard),
+                (false, ContrastLevel::Standard),
+                (true, ContrastLevel::High),
+                (false, ContrastLevel::High),
+            ]
+            .map(|(dark, level)| {
                 (
-                    format!("{theme:?} dark={dark} hc={hc}"),
-                    Palette::new(theme, dark, hc),
+                    format!("{theme:?} dark={dark} level={level:?}"),
+                    Palette::new(theme, dark, level),
                 )
             })
         })
@@ -1222,19 +1838,360 @@ mod tests {
         }
     }
 
+    /// Every level holds its floors on every theme and variant: primary and
+    /// secondary text, button text and borders reach the ratio the level
+    /// promises — or the theme already kept them below it, which the soft
+    /// levels never raise — Standard is the theme untouched, High is the pure
+    /// black/white look, and Enhanced, Strong and High are each visibly
+    /// different from the level before them.
+    #[test]
+    fn contrast_levels_meet_their_floors() {
+        for theme in AppTheme::ALL {
+            for dark in [true, false] {
+                let base = Palette::new(theme, dark, ContrastLevel::Standard);
+                let name = format!("{} dark={dark}", theme.name());
+                let std = level_palette(&base, theme, ContrastLevel::Standard);
+                assert_eq!(std, base, "{name}: Standard must be the theme untouched");
+                let high = level_palette(&base, theme, ContrastLevel::High);
+                assert!(
+                    high.high_contrast && high.level == ContrastLevel::High,
+                    "{name}: High is the high-contrast look"
+                );
+                // Softer and Soft tone glare toward the background and stop at
+                // their floors; a colour the theme already keeps below a floor
+                // is left alone, never raised.
+                for (level, pf, sf, bf) in [
+                    (ContrastLevel::Softer, 4.5, 3.0, 1.15),
+                    (ContrastLevel::Soft, 7.0, 4.5, 1.30),
+                ] {
+                    let p = level_palette(&base, theme, level);
+                    assert_eq!(p.level, level, "{name} {level:?}");
+                    for (what, out, std_c, floor) in [
+                        ("text", contrast(p.text, p.card), contrast(base.text, p.card), pf),
+                        ("strong", contrast(p.strong, p.card), contrast(base.strong, p.card), pf),
+                        (
+                            "button_text",
+                            contrast(p.button_text, p.card),
+                            contrast(base.button_text, p.card),
+                            pf,
+                        ),
+                        ("muted", contrast(p.muted, p.card), contrast(base.muted, p.card), sf),
+                        ("border", contrast(p.border, p.card), contrast(base.border, p.card), bf),
+                    ] {
+                        if std_c >= floor {
+                            assert!(out >= floor - 0.01, "{name} {level:?}: {what} {out:.2} < {floor}");
+                            assert!(out <= std_c + 0.01, "{name} {level:?}: {what} was raised");
+                        } else {
+                            assert!(
+                                (out - std_c).abs() < 0.01,
+                                "{name} {level:?}: {what} below its floor was changed"
+                            );
+                        }
+                    }
+                }
+                // Enhanced and Strong push every text colour up to their
+                // floors and make the border visible.
+                for (level, tf, bf) in [
+                    (ContrastLevel::Enhanced, 7.0, 3.0),
+                    (ContrastLevel::Strong, 10.0, 4.5),
+                ] {
+                    let p = level_palette(&base, theme, level);
+                    assert_eq!(p.level, level, "{name} {level:?}");
+                    for (what, c) in [
+                        ("text", p.text),
+                        ("strong", p.strong),
+                        ("button_text", p.button_text),
+                        ("muted", p.muted),
+                    ] {
+                        let ratio = contrast(c, p.card);
+                        assert!(ratio >= tf - 0.01, "{name} {level:?}: {what} {ratio:.2} < {tf}");
+                    }
+                    let b = contrast(p.border, p.card);
+                    assert!(b >= bf - 0.01, "{name} {level:?}: border {b:.2} < {bf}");
+                    assert_ne!(p, base, "{name}: {level:?} must be visibly different from Standard");
+                }
+                let enh = level_palette(&base, theme, ContrastLevel::Enhanced);
+                let strong = level_palette(&base, theme, ContrastLevel::Strong);
+                assert_ne!(strong, enh, "{name}: Strong must be visibly different from Enhanced");
+                assert_ne!(high, strong, "{name}: High must be visibly different from Strong");
+                // State colours used as text reach their level's floor.
+                for status in [OK, WARN, DANGER, INFO_CYAN] {
+                    assert!(
+                        contrast(state_text(&enh, ContrastLevel::Enhanced, status), enh.card)
+                            >= 4.5 - 0.01,
+                        "{name}: Enhanced state {status:?}"
+                    );
+                    assert!(
+                        contrast(state_text(&strong, ContrastLevel::Strong, status), strong.card)
+                            >= 7.0 - 0.01,
+                        "{name}: Strong state {status:?}"
+                    );
+                    assert!(
+                        contrast(state_text(&high, ContrastLevel::High, status), high.card)
+                            >= 7.0 - 0.01,
+                        "{name}: High state {status:?}"
+                    );
+                }
+                // Strong's border is thicker than Standard's but thinner than
+                // High's; High alone is fully thick.
+                assert_eq!(base.border_stroke().width, 1.0, "{name}");
+                assert_eq!(strong.border_stroke().width, 1.5, "{name}");
+                assert_eq!(high.border_stroke().width, 2.0, "{name}");
+            }
+        }
+    }
+
+    /// The mean WCAG contrast of the five text and structure colours on the
+    /// card: the level's overall contrast, whatever the theme.
+    fn level_score(p: &Palette) -> f32 {
+        (contrast(p.text, p.card)
+            + contrast(p.strong, p.card)
+            + contrast(p.button_text, p.card)
+            + contrast(p.muted, p.card)
+            + contrast(p.border, p.card))
+            / 5.0
+    }
+
+    /// The levels are strictly ordered in contrast on every built-in theme,
+    /// dark and light: no text or structure colour loses contrast from one
+    /// level to the next, and the level score rises measurably at every step.
+    #[test]
+    fn contrast_levels_are_strictly_ordered_on_every_builtin_theme() {
+        let eps = 0.02;
+        for theme in AppTheme::ALL {
+            for dark in [true, false] {
+                let base = Palette::new(theme, dark, ContrastLevel::Standard);
+                let name = format!("{} dark={dark}", theme.name());
+                let mut prev: Option<Palette> = None;
+                let mut prev_score = 0.0;
+                for level in ContrastLevel::ALL {
+                    let p = level_palette(&base, theme, level);
+                    let score = level_score(&p);
+                    if let Some(q) = prev {
+                        for (what, a, b) in [
+                            ("text", contrast(p.text, p.card), contrast(q.text, q.card)),
+                            ("strong", contrast(p.strong, p.card), contrast(q.strong, q.card)),
+                            (
+                                "button_text",
+                                contrast(p.button_text, p.card),
+                                contrast(q.button_text, q.card),
+                            ),
+                            ("muted", contrast(p.muted, p.card), contrast(q.muted, q.card)),
+                            ("border", contrast(p.border, p.card), contrast(q.border, q.card)),
+                        ] {
+                            assert!(
+                                a >= b - eps,
+                                "{name}: {level:?} {what} {a:.2} is under the previous level's {b:.2}"
+                            );
+                        }
+                        assert!(
+                            score >= prev_score + 0.2,
+                            "{name}: {level:?} score {score:.2} not above {prev_score:.2}"
+                        );
+                    }
+                    prev = Some(p);
+                    prev_score = score;
+                }
+            }
+        }
+    }
+
+    /// A custom colour set derives a palette whose text, secondary and accent
+    /// are readable in both its dark and light forms.
+    #[test]
+    fn custom_colors_derive_a_readable_palette() {
+        for dark in [true, false] {
+            let (bg, card, text) = if dark {
+                (
+                    egui::Color32::from_rgb(0x10, 0x14, 0x1C),
+                    egui::Color32::from_rgb(0x1A, 0x20, 0x2A),
+                    egui::Color32::from_rgb(0xE6, 0xE6, 0xE6),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgb(0xF4, 0xF4, 0xF6),
+                    egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                    egui::Color32::from_rgb(0x22, 0x22, 0x26),
+                )
+            };
+            let p = BaseColors {
+                background: bg,
+                card,
+                text,
+                secondary: if dark {
+                    egui::Color32::from_rgb(0x9A, 0xA0, 0xAC)
+                } else {
+                    egui::Color32::from_rgb(0x5A, 0x60, 0x6A)
+                },
+                accent: egui::Color32::from_rgb(0x40, 0x80, 0xE0),
+                good: egui::Color32::from_rgb(0x20, 0x90, 0x40),
+                warning: egui::Color32::from_rgb(0xC0, 0x80, 0x20),
+                error: egui::Color32::from_rgb(0xC0, 0x30, 0x30),
+            }
+            .palette();
+            assert_eq!(p.dark, dark);
+            assert!(contrast(p.text, p.card) >= 4.5);
+            assert!(contrast(p.muted, p.card) >= 3.0);
+            assert!(contrast(p.on_accent, p.accent) >= 3.0);
+        }
+    }
+
+    /// A sensible custom set stays readable at every one of the six levels,
+    /// in both its dark and light forms: the floors of the middle levels hold
+    /// like they do on every built-in theme.
+    #[test]
+    fn custom_theme_meets_every_levels_floors() {
+        for dark in [true, false] {
+            let base = BaseColors {
+                background: if dark {
+                    egui::Color32::from_rgb(0x12, 0x16, 0x1E)
+                } else {
+                    egui::Color32::from_rgb(0xF2, 0xF4, 0xF8)
+                },
+                card: if dark {
+                    egui::Color32::from_rgb(0x1C, 0x22, 0x2C)
+                } else {
+                    egui::Color32::from_rgb(0xFF, 0xFF, 0xFF)
+                },
+                text: if dark {
+                    egui::Color32::from_rgb(0xE8, 0xE8, 0xEC)
+                } else {
+                    egui::Color32::from_rgb(0x20, 0x24, 0x2A)
+                },
+                secondary: if dark {
+                    egui::Color32::from_rgb(0x9C, 0xA4, 0xB0)
+                } else {
+                    egui::Color32::from_rgb(0x58, 0x60, 0x6C)
+                },
+                accent: egui::Color32::from_rgb(0x3E, 0x7F, 0xD8),
+                good: egui::Color32::from_rgb(0x2E, 0x9E, 0x5B),
+                warning: egui::Color32::from_rgb(0xD9, 0x9A, 0x2B),
+                error: egui::Color32::from_rgb(0xD0, 0x45, 0x45),
+            };
+            let name = format!("custom dark={dark}");
+            let std = Palette::from_custom(&base, ContrastLevel::Standard);
+            assert_eq!(std.dark, dark, "{name}: dark follows the background");
+            // The soft levels tone glare down and stop at their floors: a
+            // colour the set already keeps below a floor is left alone.
+            for (level, pf, sf) in [
+                (ContrastLevel::Softer, 4.5, 3.0),
+                (ContrastLevel::Soft, 7.0, 4.5),
+            ] {
+                let p = Palette::from_custom(&base, level);
+                assert_eq!(p.level, level, "{name} {level:?}");
+                for (what, out, std_c, floor) in [
+                    ("text", contrast(p.text, p.card), contrast(std.text, std.card), pf),
+                    ("muted", contrast(p.muted, p.card), contrast(std.muted, std.card), sf),
+                ] {
+                    if std_c >= floor {
+                        assert!(out >= floor - 0.01, "{name} {level:?}: {what} {out:.2} < {floor}");
+                        assert!(out <= std_c + 0.01, "{name} {level:?}: {what} was raised");
+                    } else {
+                        assert!(
+                            (out - std_c).abs() < 0.01,
+                            "{name} {level:?}: {what} below its floor was changed"
+                        );
+                    }
+                }
+            }
+            for (level, tf) in [
+                (ContrastLevel::Enhanced, 7.0),
+                (ContrastLevel::Strong, 10.0),
+            ] {
+                let p = Palette::from_custom(&base, level);
+                assert_eq!(p.level, level, "{name} {level:?}");
+                for what in [
+                    contrast(p.text, p.card),
+                    contrast(p.strong, p.card),
+                    contrast(p.button_text, p.card),
+                    contrast(p.muted, p.card),
+                ] {
+                    assert!(
+                        what >= tf - 0.01,
+                        "{name} {level:?}: text colour {what:.2} < {tf}"
+                    );
+                }
+            }
+            // High keeps the custom accent on pure black or white.
+            let high = Palette::from_custom(&base, ContrastLevel::High);
+            assert!(high.high_contrast && high.level == ContrastLevel::High);
+            assert_eq!(high.accent, base.accent, "{name}: High keeps the accent");
+            let (bg, fg) = if dark {
+                (egui::Color32::BLACK, egui::Color32::WHITE)
+            } else {
+                (egui::Color32::WHITE, egui::Color32::BLACK)
+            };
+            assert_eq!(high.surface, bg, "{name}: High surfaces are pure");
+            assert_eq!(high.text, fg);
+            assert_eq!(high.border, fg);
+            assert!(contrast(high.text, high.surface) > 20.0);
+            // The state colours keep their level's floor as text.
+            for status in [high.good, high.warning, high.error] {
+                assert!(contrast(state_text(&high, ContrastLevel::High, status), high.card)
+                    >= MIN_CONTRAST_HIGH);
+            }
+        }
+    }
+
+    /// The copied variant is where a damaged slot falls back to, one colour
+    /// at a time: a bad stored colour never touches its neighbours.
+    #[test]
+    fn a_bad_stored_colour_falls_back_alone() {
+        let mut slot = crate::settings::CustomTheme {
+            name: "Broken".into(),
+            copied: crate::settings::CopiedVariant {
+                theme: AppTheme::Fairway,
+                dark: true,
+            },
+            colors: crate::settings::CustomColors {
+                background: "#101820".into(),
+                card: "not a colour".into(),
+                text: "#E6E6E6".into(),
+                secondary: String::new(),
+                accent: "#GGGGGG".into(),
+                good: "#209040".into(),
+                warning: "#C08020".into(),
+                error: "#C03030".into(),
+            },
+        };
+        let builtin = BaseColors::from_builtin(AppTheme::Fairway, true);
+        let c = BaseColors::from_stored(&slot);
+        assert_eq!(c.background, egui::Color32::from_rgb(0x10, 0x18, 0x20));
+        assert_eq!(c.card, builtin.card, "bad card falls back alone");
+        assert_eq!(c.text, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6));
+        assert_eq!(c.secondary, builtin.secondary, "empty falls back alone");
+        assert_eq!(c.accent, builtin.accent, "wrong type falls back alone");
+        assert_eq!(c.good, egui::Color32::from_rgb(0x20, 0x90, 0x40));
+        // Writing back repairs the whole slot.
+        slot.store_colors(&c);
+        for stored in [
+            &slot.colors.background,
+            &slot.colors.card,
+            &slot.colors.text,
+            &slot.colors.secondary,
+            &slot.colors.accent,
+            &slot.colors.good,
+            &slot.colors.warning,
+            &slot.colors.error,
+        ] {
+            assert!(parse_hex(stored).is_some(), "{stored} is not hex");
+        }
+        assert_eq!(slot.name, "Broken", "the name is not the colours' business");
+    }
+
     #[test]
     fn default_theme_keeps_its_colors_and_high_contrast_is_black_on_white() {
-        let dark = Palette::new(AppTheme::Default, true, false);
+        let dark = Palette::new(AppTheme::Default, true, ContrastLevel::Standard);
         assert_eq!(dark.accent, ACCENT);
         assert_eq!(dark.surface, egui::Color32::from_rgb(21, 25, 32));
         assert_eq!(dark.card, egui::Color32::from_rgb(36, 42, 53));
-        let light = Palette::new(AppTheme::Default, false, false);
+        let light = Palette::new(AppTheme::Default, false, ContrastLevel::Standard);
         assert_eq!(light.accent, ACCENT);
         assert_eq!(light.surface, egui::Color32::from_rgb(236, 239, 244));
 
         for theme in AppTheme::ALL {
             for dark in [true, false] {
-                let p = Palette::new(theme, dark, true);
+                let p = Palette::new(theme, dark, ContrastLevel::High);
                 assert!(contrast(p.text, p.surface) > 20.0);
                 assert!(contrast(p.border, p.card) > 15.0);
                 for status in [OK, WARN, DANGER, INFO_CYAN] {
@@ -1247,8 +2204,15 @@ mod tests {
     #[test]
     fn apply_bumps_text_once_and_covers_both_egui_styles() {
         let ctx = egui::Context::default();
+        let key = (
+            ThemeSource::Builtin {
+                theme: AppTheme::Sunset,
+                dark: false,
+            },
+            ContrastLevel::Standard,
+        );
         for _ in 0..3 {
-            apply(&ctx, (AppTheme::Sunset, false, false));
+            apply(&ctx, key);
         }
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             let style = ctx.style_of(theme);
@@ -1259,8 +2223,68 @@ mod tests {
         }
         assert_eq!(
             Palette::of(&ctx),
-            Palette::new(AppTheme::Sunset, false, false)
+            Palette::new(AppTheme::Sunset, false, ContrastLevel::Standard)
         );
+    }
+
+    /// The editor's labels on its own card for the four custom sets: a light
+    /// and a dark one that read, and the two that collapse (all-black,
+    /// all-white). The editor follows the live palette while its labels read,
+    /// and falls back to a fixed card — the side the set is on — whose labels
+    /// are lifted to the floor otherwise; either way every label reaches its
+    /// floor, and the fixed dark's own body grey (4.26:1, below the floor)
+    /// is lifted in the fallback.
+    #[test]
+    fn editor_labels_reach_the_floor_on_every_custom() {
+        let set = |background: u32, card: u32, text: u32, secondary: u32| BaseColors {
+            background: rgb(background),
+            card: rgb(card),
+            text: rgb(text),
+            secondary: rgb(secondary),
+            accent: rgb(0x3E7FD8),
+            good: OK,
+            warning: WARN,
+            error: DANGER,
+        };
+        let customs = [
+            (
+                "light readable",
+                set(0xF4F6FA, 0xFFFFFF, 0x23262B, 0x5A626D),
+            ),
+            ("dark readable", set(0x101418, 0x181E26, 0xE6E6E6, 0x9AA0AC)),
+            (
+                "all black",
+                set(0x000000, 0x000000, 0x000000, 0x000000),
+            ),
+            (
+                "all white",
+                set(0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF),
+            ),
+        ];
+        for (name, colors) in customs {
+            let live = Palette::from_custom(&colors, ContrastLevel::Standard);
+            let ed = editor_palette(&live);
+            for (what, a, b, floor) in [
+                ("heading", ed.strong, ed.card, MIN_CONTRAST),
+                ("row label", ed.text, ed.card, MIN_CONTRAST),
+                ("secondary", ed.muted, ed.card, 3.0),
+            ] {
+                let ratio = contrast(a, b);
+                assert!(ratio >= floor, "{name}: editor {what} {ratio:.2} < {floor}");
+            }
+            if editor_readable(&live) {
+                assert_eq!(ed, live, "{name}: a look that reads is followed");
+            } else {
+                assert_ne!(ed, live, "{name}: a collapsed set must fall back");
+                assert_eq!(ed.dark, live.dark, "{name}: the fallback keeps the side");
+                assert_eq!(ed.level, ContrastLevel::Standard, "{name}: the fallback is Standard");
+            }
+        }
+        // The fallback is what lifts the fixed dark's below-floor body grey.
+        let dark = Palette::new(AppTheme::Default, true, ContrastLevel::Standard);
+        assert!(contrast(dark.text, dark.card) < MIN_CONTRAST);
+        let ed = editor_palette(&dark);
+        assert!(contrast(ed.text, ed.card) >= MIN_CONTRAST);
     }
 
     #[test]
@@ -1271,30 +2295,69 @@ mod tests {
 
     #[test]
     fn zero_percent_battery_is_danger_not_ok() {
-        assert_eq!(battery_color("0%"), DANGER);
-        assert_eq!(status_color("0%"), DANGER);
-        assert_eq!(status_color("10%"), DANGER);
-        assert_eq!(status_color("35%"), INFO_CYAN);
-        assert_eq!(status_color("85%"), OK);
+        let ctx = egui::Context::default();
+        assert_eq!(battery_color(&ctx, "0%"), DANGER);
+        assert_eq!(status_color(&ctx, "0%"), DANGER);
+        assert_eq!(status_color(&ctx, "10%"), DANGER);
+        assert_eq!(status_color(&ctx, "35%"), INFO_CYAN);
+        assert_eq!(status_color(&ctx, "85%"), OK);
     }
 
     #[test]
     fn rssi_and_status_text_colors() {
-        assert_eq!(rssi_color("-90"), DANGER);
-        assert_eq!(rssi_color("-65"), INFO_CYAN);
-        assert_eq!(rssi_color("-45"), OK);
-        assert_eq!(status_color("CONNECTED"), OK);
-        assert_eq!(status_color("DISCONNECTED"), WARN);
-        assert_eq!(status_color("HANDSHAKE FAILED"), DANGER);
-        assert_eq!(status_color("LOOKING FOR SIMULATOR... 42s"), BLUE_GREY);
-        assert_eq!(status_color("NOT CONNECTED, SIMULATOR NOT FOUND"), WARN);
+        let ctx = egui::Context::default();
+        assert_eq!(rssi_color(&ctx, "-90"), DANGER);
+        assert_eq!(rssi_color(&ctx, "-65"), INFO_CYAN);
+        assert_eq!(rssi_color(&ctx, "-45"), OK);
+        assert_eq!(status_color(&ctx, "CONNECTED"), OK);
+        assert_eq!(status_color(&ctx, "DISCONNECTED"), WARN);
+        assert_eq!(status_color(&ctx, "HANDSHAKE FAILED"), DANGER);
+        assert_eq!(
+            status_color(&ctx, "LOOKING FOR SIMULATOR... 42s"),
+            BLUE_GREY
+        );
+        assert_eq!(
+            status_color(&ctx, "NOT CONNECTED, SIMULATOR NOT FOUND"),
+            WARN
+        );
+    }
+
+    /// The custom theme's state colours really drive the state colors: with a
+    /// custom palette installed, the status helpers return its own good,
+    /// warning and error.
+    #[test]
+    fn custom_theme_state_colors_drive_the_status_helpers() {
+        let ctx = egui::Context::default();
+        let colors = BaseColors {
+            background: egui::Color32::from_rgb(0x10, 0x14, 0x1C),
+            card: egui::Color32::from_rgb(0x1A, 0x20, 0x2A),
+            text: egui::Color32::from_rgb(0xE6, 0xE6, 0xE6),
+            secondary: egui::Color32::from_rgb(0x9A, 0xA0, 0xAC),
+            accent: egui::Color32::from_rgb(0x40, 0x80, 0xE0),
+            good: egui::Color32::from_rgb(0x11, 0x22, 0x33),
+            warning: egui::Color32::from_rgb(0x44, 0x55, 0x66),
+            error: egui::Color32::from_rgb(0x77, 0x88, 0x99),
+        };
+        apply(
+            &ctx,
+            (ThemeSource::Custom(colors), ContrastLevel::Standard),
+        );
+        assert_eq!(status_color(&ctx, "CONNECTED"), colors.good);
+        assert_eq!(status_color(&ctx, "DISCONNECTED"), colors.warning);
+        assert_eq!(status_color(&ctx, "FAILED"), colors.error);
+        assert_eq!(battery_color(&ctx, "5%"), colors.error);
+        assert_eq!(battery_color(&ctx, "80%"), colors.good);
+        assert_eq!(rssi_color(&ctx, "-90"), colors.error);
+        // The built-in constants are untouched by this.
+        assert_eq!(DANGER, egui::Color32::from_rgb(224, 82, 82));
     }
 
     #[test]
     fn only_a_connection_is_shown_in_green() {
-        assert_eq!(status_color("CONNECTED, READY"), OK);
+        let ctx = egui::Context::default();
+        assert_eq!(status_color(&ctx, "CONNECTED, READY"), OK);
         for text in ["NOT CONNECTED", "DISCONNECTED"] {
-            assert_eq!(status_color(text), WARN, "{text}");
+            assert_eq!(status_color(&ctx, text), WARN, "{text}");
         }
     }
 
@@ -1303,12 +2366,13 @@ mod tests {
     /// its own fill (3:1 for a thin line), whatever the two greens are.
     #[test]
     fn badge_text_and_ring_reach_their_contrast_on_every_banner() {
+        let ctx = egui::Context::default();
         let banners = [
-            status_color("CONNECTED"),
-            status_color("NOT CONNECTED"),
-            status_color("LOOKING FOR SIMULATOR"),
-            status_color("CHOOSE A SIMULATOR"),
-            status_color("DISCONNECTED"),
+            status_color(&ctx, "CONNECTED"),
+            status_color(&ctx, "NOT CONNECTED"),
+            status_color(&ctx, "LOOKING FOR SIMULATOR"),
+            status_color(&ctx, "CHOOSE A SIMULATOR"),
+            status_color(&ctx, "DISCONNECTED"),
             DANGER,
             WARN,
             OK,

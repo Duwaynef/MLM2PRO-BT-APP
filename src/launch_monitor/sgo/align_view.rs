@@ -121,24 +121,24 @@ fn angle_text(angle: f64) -> String {
     format!("{:.1}\u{b0}{side}", angle.abs())
 }
 
-/// What to do about a stick at `angle`.
-fn advice(angle: f64) -> (String, egui::Color32) {
+/// What to do about a stick at `angle`, in the active theme's state colours.
+fn advice(angle: f64, palette: &theme::Palette) -> (String, egui::Color32) {
     let (stick, unit) = if angle > 0.0 {
         ("right", "left")
     } else {
         ("left", "right")
     };
     if angle.abs() <= STRAIGHT {
-        ("The launch monitor points at the target.".into(), theme::OK)
+        ("The launch monitor points at the target.".into(), palette.good)
     } else if angle.abs() <= MAX_TARGET_ANGLE {
         let text = format!(
             "The launch monitor points {unit} of the target. Turn it to the {stick}, or save \
              and the app corrects your shots."
         );
-        (text, theme::WARN)
+        (text, palette.warning)
     } else {
         let text = format!("Too far off. Turn the launch monitor to the {stick}.");
-        (text, theme::DANGER)
+        (text, palette.error)
     }
 }
 
@@ -177,9 +177,10 @@ fn contents(ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, unit: Option<&Connecte
             angle.is_some(),
         );
         ui.add_space(6.0);
+        let palette = theme::Palette::of(ui.ctx());
         let (text, color) = match (unit, angle) {
             (None, _) => ("Not connected.".to_string(), theme::MUTED),
-            (Some(_), Some(angle)) => advice(angle),
+            (Some(_), Some(angle)) => advice(angle, &palette),
             (Some(_), None) => (
                 "Lay the alignment stick on the floor straight in front of the launch monitor, \
                  42 cm (16.5 in) away, pointing at the target. Then leave it still."
@@ -187,7 +188,7 @@ fn contents(ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, unit: Option<&Connecte
                 theme::MUTED,
             ),
         };
-        let readable = theme::Palette::of(ui.ctx()).readable(color);
+        let readable = palette.readable(color);
         let number = angle.map_or_else(|| "--".to_string(), angle_text);
         ui.label(
             egui::RichText::new(number)
@@ -259,7 +260,8 @@ fn picture(painter: &egui::Painter, rect: egui::Rect, angle: Option<f64>, fresh:
             0.062,
             egui::Color32::BLACK.gamma_multiply(faded),
         );
-        line(angle, 0.845, 0.045, advice(angle).1.gamma_multiply(faded));
+        let palette = theme::Palette::of(painter.ctx());
+        line(angle, 0.845, 0.045, advice(angle, &palette).1.gamma_multiply(faded));
     }
 }
 
@@ -272,11 +274,16 @@ mod tests {
         assert_eq!(angle_text(9.38), "9.4\u{b0} R");
         assert_eq!(angle_text(-5.76), "5.8\u{b0} L");
         assert_eq!(angle_text(-0.03), "0.0\u{b0}");
-        assert_eq!(advice(0.03).1, theme::OK);
-        let (text, color) = advice(2.0);
+        let palette = theme::Palette::new(
+            crate::settings::AppTheme::Default,
+            true,
+            crate::ui::theme::ContrastLevel::Standard,
+        );
+        assert_eq!(advice(0.03, &palette).1, theme::OK);
+        let (text, color) = advice(2.0, &palette);
         assert!(text.contains("points left") && text.contains("Turn it to the right"));
         assert_eq!(color, theme::WARN);
-        let (text, color) = advice(-5.76);
+        let (text, color) = advice(-5.76, &palette);
         assert!(text.ends_with("to the left."), "{text}");
         assert_eq!(color, theme::DANGER);
     }

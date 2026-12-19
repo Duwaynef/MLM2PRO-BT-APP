@@ -1,25 +1,106 @@
 //! Building blocks of every video view, live or replayed: equal dual-tile
 //! layout math, aspect-preserving rect fitting, texture upload, tile painting.
 
+use crate::ui::theme;
 use crate::video::{Frame, FramePump};
 use eframe::egui;
 
 /// Gap between the two Dual View tiles, in points.
 pub const DUAL_VIEW_GAP: f32 = 8.0;
-/// Hard floors so a degenerate window can never produce a zero/negative tile.
-pub const DUAL_TILE_MIN_W: f32 = 160.0;
+/// Hard floor so a degenerate window can never produce a zero/negative tile.
 pub const DUAL_TILE_MIN_H: f32 = 120.0;
 /// Fixed header height inside every tile. Both tiles reserve the SAME header
 /// band, so their video rects are bit-identical at any window size.
 pub const TILE_HEADER_H: f32 = 22.0;
 
-/// Equal size BOTH Dual View tiles are rendered into.
-/// Computed from `ui.available_size()` BEFORE any widget renders:
-/// `tile_w = ((avail_w - gap) / 2).max(160)`, `tile_h = avail_h.max(120)`.
-pub fn dual_tile_size(avail: egui::Vec2, gap: f32) -> egui::Vec2 {
-    let tile_w = ((avail.x - gap) / 2.0).max(DUAL_TILE_MIN_W);
-    let tile_h = avail.y.max(DUAL_TILE_MIN_H);
-    egui::vec2(tile_w, tile_h)
+/// Which way two clips share a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackMode {
+    SideBySide,
+    Stacked,
+}
+
+/// The two clips packed into `area` with the least waste: equal heights and
+/// widths proportional to the real aspects side by side, or equal widths and
+/// heights proportional stacked. The block is centred in `area`; a clip whose
+/// texture is not known yet counts as 16:9. The gap is between the tiles.
+pub fn pack_two(
+    area: egui::Rect,
+    a1: f32,
+    a2: f32,
+    gap: f32,
+    mode: PackMode,
+) -> [egui::Rect; 2] {
+    let (a1, a2) = (aspect_or(a1), aspect_or(a2));
+    match mode {
+        PackMode::SideBySide => {
+            // Equal heights h: widths h*a1 and h*a2 plus the gap fit the
+            // area; h is the larger value that still does. The area wins
+            // over any floor: a tile that leaves the area would cover
+            // whatever sits next to it.
+            let h = area
+                .height()
+                .min((area.width() - gap) / (a1 + a2))
+                .max(1.0);
+            let w1 = h * a1;
+            let w2 = h * a2;
+            let total_w = w1 + w2 + gap;
+            let x = area.center().x - total_w / 2.0;
+            let y = area.center().y - h / 2.0;
+            [
+                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w1, h)),
+                egui::Rect::from_min_size(egui::pos2(x + w1 + gap, y), egui::vec2(w2, h)),
+            ]
+        }
+        PackMode::Stacked => {
+            // Equal widths w: heights w/a1 and w/a2 plus the gap fit. The
+            // area wins over any floor, as above.
+            let w = area
+                .width()
+                .min((area.height() - gap) / (1.0 / a1 + 1.0 / a2))
+                .max(1.0);
+            let h1 = w / a1;
+            let h2 = w / a2;
+            let total_h = h1 + h2 + gap;
+            let y = area.center().y - total_h / 2.0;
+            let x = area.center().x - w / 2.0;
+            [
+                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h1)),
+                egui::Rect::from_min_size(egui::pos2(x, y + h1 + gap), egui::vec2(w, h2)),
+            ]
+        }
+    }
+}
+
+fn aspect_or(a: f32) -> f32 {
+    if a.is_finite() && a > 0.0 { a } else { 16.0 / 9.0 }
+}
+
+/// The orientation whose packed content fills `area` better: the side-by-side
+/// block has aspect `(a1 + a2) / 2`, the stacked one `a1*a2 / (a1 + a2)`.
+pub fn pick_pack_mode(area: egui::Rect, a1: f32, a2: f32) -> PackMode {
+    let (a1, a2) = (aspect_or(a1), aspect_or(a2));
+    let side = a1 + a2;
+    let stacked = a1 * a2 / (a1 + a2);
+    let area_aspect = (area.width() / area.height().max(1.0)).max(0.01);
+    // The mode whose content aspect is closer to the area's uses more of it.
+    if (side.ln() - area_aspect.ln()).abs() <= (stacked.ln() - area_aspect.ln()).abs() {
+        PackMode::SideBySide
+    } else {
+        PackMode::Stacked
+    }
+}
+
+/// The combined content aspect the packed block has, for a window that takes
+/// the shape of what it shows.
+pub fn combined_aspect(mode: PackMode, a1: f32, a2: f32) -> f32 {
+    let (a1, a2) = (aspect_or(a1), aspect_or(a2));
+    match mode {
+        // Equal heights: the widths add up.
+        PackMode::SideBySide => a1 + a2,
+        // Equal widths: the heights add up, inverted.
+        PackMode::Stacked => a1 * a2 / (a1 + a2),
+    }
 }
 
 /// Fit a frame of the given aspect ratio (`width / height`) inside `rect`,
@@ -89,8 +170,10 @@ pub fn paint_tile(
         egui::vec2(max_size.x.max(1.0), max_size.y.max(1.0)),
         egui::Sense::click(),
     );
-    ui.painter()
-        .rect_filled(rect, 6.0, egui::Color32::from_gray(28));
+    // The letterbox and the idle message take the theme's colours, so every
+    // theme and contrast level paints the tile the way the page does.
+    let palette = theme::Palette::of(ui.ctx());
+    ui.painter().rect_filled(rect, 6.0, palette.surface);
     if let Some(t) = tex.as_ref() {
         let [tw, th] = t.size();
         if tw > 0 && th > 0 {
@@ -114,7 +197,7 @@ pub fn paint_tile(
         egui::Align2::CENTER_CENTER,
         text,
         egui::FontId::proportional(15.0),
-        egui::Color32::GRAY,
+        palette.muted,
     );
     response
 }
@@ -124,40 +207,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dual_tiles_are_always_equal_and_fit_the_available_space() {
-        for (avail_w, avail_h) in [
-            (320.0, 200.0),
-            (720.0, 520.0),
-            (1024.0, 720.0),
-            (1600.0, 960.0),
-            (3840.0, 2160.0),
-        ] {
-            let tile = dual_tile_size(egui::vec2(avail_w, avail_h), DUAL_VIEW_GAP);
-            assert!(
-                tile.x >= DUAL_TILE_MIN_W,
-                "width floor at {avail_w}x{avail_h}"
-            );
-            assert!(
-                tile.y >= DUAL_TILE_MIN_H,
-                "height floor at {avail_w}x{avail_h}"
-            );
-            assert!(
-                2.0 * tile.x + DUAL_VIEW_GAP <= avail_w.max(2.0 * DUAL_TILE_MIN_W + DUAL_VIEW_GAP),
-                "tiles+gap overflow at {avail_w}x{avail_h}: {tile:?}"
-            );
-            assert_eq!(tile.y, avail_h.max(DUAL_TILE_MIN_H));
+    fn packed_tiles_respect_the_real_aspects_and_stay_inside() {
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 500.0));
+        let [a, b] = pack_two(area, 4.0 / 3.0, 16.0 / 9.0, 4.0, PackMode::SideBySide);
+        // Equal heights, widths proportional to the aspects.
+        let ha = a.height();
+        let hb = b.height();
+        assert!((ha - hb).abs() < 0.01);
+        assert!((a.width() / b.width() - (4.0 / 3.0) / (16.0 / 9.0)).abs() < 0.01);
+        assert!(a.min.x >= 0.0 && b.max.x <= area.max.x + 0.01);
+        let [a, b] = pack_two(area, 16.0 / 9.0, 4.0 / 3.0, 4.0, PackMode::Stacked);
+        assert!((a.width() - b.width()).abs() < 0.01);
+        assert!((a.height() / b.height() - (4.0 / 3.0) / (16.0 / 9.0)).abs() < 0.01);
+        assert!(a.min.y >= 0.0 && b.max.y <= area.max.y + 0.01);
+    }
+
+    #[test]
+    fn packed_tiles_never_leave_a_small_area() {
+        let area = egui::Rect::from_min_size(egui::pos2(324.0, 316.0), egui::vec2(304.0, 152.0));
+        for mode in [PackMode::SideBySide, PackMode::Stacked] {
+            let [a, b] = pack_two(area, 16.0 / 9.0, 16.0 / 9.0, DUAL_VIEW_GAP, mode);
+            assert!(area.contains_rect(a), "{mode:?}: {a:?} leaves {area:?}");
+            assert!(area.contains_rect(b), "{mode:?}: {b:?} leaves {area:?}");
         }
     }
 
     #[test]
-    fn dual_tile_size_uses_the_exact_task_formula() {
-        let tile = dual_tile_size(egui::vec2(1008.0, 600.0), DUAL_VIEW_GAP);
-        assert_eq!(tile.x, (1008.0 - DUAL_VIEW_GAP) / 2.0);
-        assert_eq!(tile.y, 600.0);
-        let tile = dual_tile_size(egui::vec2(10.0, 5.0), DUAL_VIEW_GAP);
-        assert_eq!(tile.x, DUAL_TILE_MIN_W);
-        assert_eq!(tile.y, DUAL_TILE_MIN_H);
+    fn the_orientation_follows_the_window_shape() {
+        let wide = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 400.0));
+        let tall = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 1600.0));
+        assert_eq!(pick_pack_mode(wide, 16.0 / 9.0, 16.0 / 9.0), PackMode::SideBySide);
+        assert_eq!(pick_pack_mode(tall, 16.0 / 9.0, 16.0 / 9.0), PackMode::Stacked);
     }
+
 
     #[test]
     fn fit_aspect_inside_preserves_aspect_and_centres() {

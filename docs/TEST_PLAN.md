@@ -158,7 +158,7 @@ drives the defect log (§6.4); each maps to a test or an explicit review item.
 | U08 | `backend.rs:379-393` | Shutdown disconnected both managers → only active-mode manager (+ RTSP pump kill, inflight-disconnect join) | Stale other-manager connection can survive teardown **[now: both disconnected, concurrently, §7]** | Medium | DEF-08; TC-CLI05 |
 | U09 | `backend.rs:53-98` | headless no longer auto-starts GSPro/relay/putting/update-check; `--disconnect-only` implies headless & starts no background tasks; shot-store load `spawn_blocking` + skipped for disconnect-only | CLI behavior changes; exit codes now 0/1 from `driver_ok && shutdown_ok`; timed-out driver aborted **[now: headless starts GSPro, relay and putting again, §7]** | Medium | TC-CLI01..05 |
 | U10 | `logger.rs:29-32,96-103` | per-line open → long-lived `BufWriter` (flush/line, lazy reopen) + `snapshot_arc` revision cache; poison recovery | `appLog.log` held open process-wide (Windows lock risk); console cache invalidation via `revision()` | Low | DEF-10; TC-GUI09 |
-| U11 | `state.rs` | `UiState` collections → `Arc` snapshots (O(1)); poison-tolerant `lock_ui`; `shot_store_io` mutex; `MAX_IN_MEMORY_SHOTS=500`; `unique_shot_id`; snackbar expiry | Shot list capped at 500 in memory; disk I/O serialized (head-of-line blocking possible); corrupt-state propagation on poison | Low | existing state tests ×3; TC-INT01 |
+| U11 | `state.rs` | `UiState` collections → `Arc` snapshots (O(1)); poison-tolerant `lock_ui`; `shot_store_io` mutex; `MAX_IN_MEMORY_SHOTS=500`; `reserve_shot_id` (in-memory lists, unbounded suffix loop); snackbar expiry | Shot list capped at 500 in memory; disk I/O serialized (head-of-line blocking possible); corrupt-state propagation on poison | Low | existing state tests ×3; TC-INT01 |
 | U12 | `settings.rs:516-580,583-621` | atomic temp+rename writes (0600 Unix); corrupt file backed up `Settings.json.corrupt-<ts>` + defaults + snackbar; encrypt failure now **fatal** (was plaintext fallback); corrupt `enc:` → `""`; macOS bundle guard; unique writability probe | Save failures are all-or-nothing; orphan `.Settings.json.tmp.*` possible if killed mid-write; existing world-readable Settings.json becomes 0600 | Medium | DEF-11; **new: `save_settings_fails_loudly_on_unwritable_dir`** |
 | U13 | `launch_monitor/mlm2pro/rhost.rs:965-1030` | displaced first shot within 350 ms: silently dropped → flushed immediately club-less; 2001/9026 hard-cancel sibling tasks; writer `shutdown()`; monotonic watchdog; `connect_lock`; pending cleared on teardown | Rapid consecutive shots now emit 2 OpenConnect shots where baseline emitted 1 | Medium | DEF-14; existing `rapid_second_shot_flushes_displaced_first_shot_and_disconnect_clears_pending` |
 | U14 | `launch_monitor/mlm2pro/native_crypto.rs:198` | `{"rapsodokey": null}` → whole-map JSON (baseline) → `Ok(None)` | Envelope semantics flip for explicit-null keys | Low | existing extended `rhost_encrypted_envelope` test |
@@ -174,7 +174,7 @@ drives the defect log (§6.4); each maps to a test or an explicit review item.
 | U24 | `updates.rs:28-70` | prerelease/draft filtering; full-scan max-semver selection (baseline aborted on first non-newer tag); `v`/build-metadata stripping | Out-of-order release lists no longer hide updates; `-`-tags permanently invisible | Low | existing `select_best_update_skips_drafts_prereleases_and_out_of_order_tags` |
 | U25 | `launch_monitor/mlm2pro/web_api.rs:12-23,56-75` | HTTPS-only enforcement; trailing-slash join; shared pooled client (15 s timeout) | `http://`/custom-scheme base URLs now silently fail (logged) | Low | **new: TC-INT04** |
 | U26 | `main.rs:76-127` | CLI validation: `--timeout 0` rejected; arm/disarm/timeout require `--headless`; `--disconnect-only` implies headless | Stricter CLI (baseline silently ignored) | Low | existing `cli_arg_parsing_validates_flags_and_timeout`; TC-CLI01..03 |
-| U27 | `shot_store.rs:104-118,284-340` | `unique_shot_id` collision suffixes; atomic meta writes; clip-name sanitization + rollback; `shot_video_path` traversal rejection | Legacy meta with separator-containing clip names now resolve to `None` (unreplayable, safe) | Low | **new: `unique_shot_id_appends_collision_suffixes`**; existing ×10 |
+| U27 | `shot_store.rs:284-340` + `state.rs` | atomic meta writes; clip-name sanitization + rollback; `shot_video_path` traversal rejection; shot-id reservation moved to `state.rs reserve_shot_id` (in-memory lists, unbounded suffix loop — never returns an id already in use, so it can never overwrite a saved shot) | Legacy meta with separator-containing clip names now resolve to `None` (unreplayable, safe) | Low | `reserve_shot_id_never_returns_an_id_already_in_use` (state.rs); existing shot-store tests ×9 |
 | U28 | `launch_monitor/mlm2pro/kms/mod.rs` | `KmsSettingsStore` trait + `get_or_fetch_*` removed (zero callers, `#[allow(dead_code)]` in baseline) | GAP-19 fix path diverged (deleted instead of lock swap); safe dead-code removal | Low | DEF-19 |
 | U29 | `launch_monitor/mlm2pro/rdc_zmq/mod.rs:132` | `MAX_CONCURRENT_FILE_TRANSFERS=2` semaphore for `9012` clip downloads | New throttling (baseline unbounded spawns) | Low | Review; live-deferred TC-DEF06 |
 | U30 | `logger.rs:158` + `launch_monitor/mlm2pro/bluetooth.rs` | `redact_secret` format `*** (len=N)` → `<redacted len=N>` / `<empty>` | Log-format change (tests re-targeted) | Low | existing redaction tests |
@@ -242,7 +242,7 @@ Verification method tags: **AU** = Automated Unit, **AI** = Automated Integratio
 
 | Function | Location | Method |
 |---|---|---|
-| OpenConnect client: connect/2 s timeout, keepalive, writer queue 64, framer 64 KiB, Codes 200/201/203, arm flags, 20 s/5 s guards | `open_connect/client.rs` | AU ×3 + AI (TC-INT02) |
+| OpenConnect client: connect/2 s timeout, keepalive, writer queue 64, framer 64 KiB, Codes 200/201/203 (203 always disarms and cancels pending re-arms), arm flags, simulator-gone grace (10 s) | `open_connect/client.rs` | AU ×3 + AI (TC-INT02) |
 | OpenConnect protocol: shot payload build/validate, SquareGolf spoof, club/handed normalization, shot records | `open_connect/protocol.rs` | AU ×9 + TC-INT02 |
 | API relay `:951` (16 clients, queue 64, restart) | `open_connect/relay.rs` | AU ×1 |
 | Backend command coordination, mode dispatch, retention gating, inflight-disconnect serialization, shutdown order | `backend.rs` | AU (main.rs join test) + AG (TC-CLI05, TC-GUI10); review U08/U09 |
@@ -267,6 +267,7 @@ Verification method tags: **AU** = Automated Unit, **AI** = Automated Integratio
 | Putting window (async camera scan, HSV sliders, auto-calib) | `ui/putting_window.rs` | AG partial (window opens; scan DEFERRED webcam) |
 | Live video window (dual tiles, wizard pages 1-3, camera gate/backoff, overlays, tilt) | `launch_monitor/mlm2pro/ui/alignment_window/*` | AU ×28 math; AG partial (window opens offline); DEF live RTSP |
 | Shot replay window (shared ReplayPlayer, transport, scrub, angle bar) | `ui/replay_window.rs` | AU ×4; AG partial; DEF live clips |
+| Last Shot window (big value cards with group accents and Big/Normal, L/R formatting, arrangement + place picking + draggable dividers, customize panel with live preview, drawings with legend and enlarged top-view angles, looping videos, values scroll with a bar when the window is too short) | `ui/last_shot_window/*`, `ui/metric_picker.rs`, `ui/mod.rs` | AU `every_arrangement_and_assignment_fits_every_size` (8 arrangements × assignments × 5 sizes × with/without areas: inside, no overlap, usable minimums), `left_right_formatting_follows_the_drawings`, `no_label_rect_crosses_an_arrow_or_another_label` (VLA -10..70 drawn true, spin axis -90..90 drawn true, top-view enlargement over realistic combinations), `no_measured_value_is_lost_at_any_size` (every measured value visible at 640×480, 960×560, 1280×720, 1920×1080, with and without videos); AG TC-GUI11 |
 | Theme: dark/light, accent, zoom sync (70..=200 clamp), status colors (0% battery = danger fix) | `ui/theme.rs` | AU ×2 + AG (TC-GUI03) |
 
 ---
@@ -377,7 +378,22 @@ Verification method tags: **AU** = Automated Unit, **AI** = Automated Integratio
 | `parse_measurement_bounds_and_extremes` | `measurement.rs` | 15 B/0 B rejected; all-zero decodes zeros; `i16::MIN/MAX` + `u16::MAX` extremes stay finite and match `/10×2.2375` formula |
 | `ui_scale_clamps_to_the_safe_range` | `settings.rs` | Clamp boundaries 0/69/70/100/199/200/201/`u32::MAX` → 70..=200 |
 | `save_settings_fails_loudly_on_unwritable_dir` | `settings.rs` | U12 fault injection: read-only dir ⇒ `Err`, no partial file (Unix) |
-| `unique_shot_id_appends_collision_suffixes` | `shot_store.rs` | U27: base id, then `-1`, `-2` suffixes on collisions |
+| `reserve_shot_id_never_returns_an_id_already_in_use` | `state.rs` | U27: base id, then `-1`, `-2` … unbounded suffixes on collisions; never returns an id already in use |
+| `the_home_cards_follow_their_settings` | `ui/mod.rs` | The Home cards follow their settings: default view equals today's, the two lists are independent and in their order, density makes the tiles bigger, collapsed hides the bodies, the top bar hides the cards and shows the chips, and a chip's popup carries the card's complete content |
+| `the_collapsed_cards_names_open_their_controls` | `ui/mod.rs` | A collapsed card's name pops up that section's controls — the card's own grid, the same code — under the name; the layout behind never moves and the cards stay collapsed; the X, Escape, a press outside and the name again all close it; another name switches the popup; it holds its size across repaints and works at the minimum window and 150% |
+| `the_three_bars_have_one_closed_table_of_words_and_colours` | `status.rs` | The one shared status table: every typed state maps to a fixed, safe phrase and a tone; a link in progress never reads as lost; armed reads armed only while armed |
+| `the_three_status_bars_carry_the_shared_table_s_words_and_tones` | `web/tests.rs` | The phone's three status bars carry the shared table's words and tones — the same the desktop banners paint — and the snapshot never re-guesses from driver text |
+| `the_phone_s_monitor_buttons_mirror_the_desktop_s_enablement` | `web/tests.rs` | The phone's ARM/DISARM greying mirrors the desktop's and the driver's own enablement conditions, and the page never re-colours a banner from its words |
+| `the_phone_keeps_its_own_display_choices_next_to_the_device_look` | `web/tests.rs` | The phone's display choices (which Last Shot values show, order and size; which fields the shot rows show) live in that browser beside its look, with a Reset per list; the computer's lists keep editing the computer and say so |
+| `the_status_follows_the_armed_state_however_it_is_confirmed` | `launch_monitor/mlm2pro/rdc_zmq/tests.rs` | A lost `2007` is reconciled by `2006 DeviceParams State` exactly like the ack: the status reads READY/DISARMED from the confirmed state once the session chain is complete and no alignment hold waits; the hold keeps *ALIGN YOUR MLM2PRO* until Start Session (`arm_intents_respect_the_alignment_hold` pins the user-ARM rewrite) |
+| `an_unanswered_arm_warns_and_any_confirmation_clears_it` | `launch_monitor/mlm2pro/rdc_zmq/tests.rs` | An ARM the unit never answers raises *ARM NOT CONFIRMED, RESTART THE MLM2PRO* on the first ack-window expiry — message only, the retry ladder sends exactly what it sent before — and `2007`, `2008`, a new session (`9041`), a disarm or a disconnect clears it; a busy reply is an answer and never raises it (`disarm_and_disconnect_clear_the_arm_unconfirmed_warning` pins the monitor-level clears, the phone parity test the shared table's words and tone) |
+| `the_home_panels_section_reads_tolerantly` | `settings.rs` | The HomePanels section: unknown and repeated ids drop, a damaged list or density falls back to the default, and what survives writes back as it read |
+| `the_bands_stay_inside_the_card_and_apart` + `the_drawing_bands_stay_inside_their_cards` | `ui/last_shot_window/drawings.rs`, `ui/mod.rs` | Every drawing card reserves title, value, legend and picture rects from the real text sizes: inside the card, clear of each other, title never cut, value ≥8 px under the title — checked purely at the card sizes and again on the real window at 640×480…2560×1440; the spin axis's drawn lower end matches its letter for +, − and 0 (`the_spin_tilt_matches_its_letter`) |
+| `no_measured_value_is_lost_at_any_size` | `ui/mod.rs` | Last Shot window with every measured value picked (incl. Dynamic Loft, Impact H/V): all tiles visible or scrolled-to with a visible bar at 640×480, 960×560, 1280×720, 1920×1080, with and without videos; a dropped or clipped tile fails |
+| `every_arrangement_and_assignment_fits_every_size` | `ui/last_shot_window/layout.rs` | 8 arrangements × every place assignment × 640×480…2560×1440 × with/without video and drawings: slots inside the window, never overlapping, keep their usable minimum — or the window goes values-only for that size |
+| `left_right_formatting_follows_the_drawings` | `ui/last_shot_window/cards.rs` | L/R letters on Launch H, Spin Axis, Side Spin ("2.5° L"), zero without a letter; Club Path and Face Angle keep their signs (no local sign source); Side Carry and speeds keep their signs |
+| `every_metric_has_an_id_and_can_be_shown` | `ui/shot_metrics.rs` | All 20 MetricIds have a tile in a full shot; no tile without an id |
+| `last_shot_layout_roundtrips_and_tolerates_damage` | `settings.rs` | Video.LastShotLayout round trip; damaged file: unknown value name drops only that entry, repeats collapse, bad arrangement/place/ratio fall back, missing values list falls back to defaults, empty list stays empty |
 | `serial_validation_rejects_placeholders_and_garbage` | `launch_monitor/mlm2pro/native_ble/provisioning.rs` | GAP-15-adjacent: `Z`×43+`=` placeholder, short/non-alnum/all-Z rejected; valid serials accepted |
 | `uninit_sentinel_matches_mlm2_patterns` | `launch_monitor/mlm2pro/native_ble/provisioning.rs` | `MLM2_MLM2_MLM2` + 14 B `MLM2_*` patterns; wrong length/prefix rejected |
 | `multipart_frame_cap_rejects_runaway_message` | `launch_monitor/mlm2pro/curvezmq/tests.rs` | U18-adjacent: 65 MORE-flagged frames ⇒ `CurveError::Protocol` (no unbounded buffering) |
@@ -481,7 +497,7 @@ verified and the specific live assertion still missing.
 | TC-DEF05 | RTSP cameras + ffmpeg playback | pump/timeline/argv AU; overlay math AU | `10009/10010` stream start/stop, `9000/9001/9045` decode, wizard overlays vs real video |
 | TC-DEF06 | `ZMQFileTransfer` shot-video download | frame codec/CRC AU; semaphore review (U29) | `9012 MLMFileReady` → `:64646` download → attach to shot → replay; `9002 MLMRiffReady` zip → Impact Vision clip |
 | TC-DEF07 | Putting tracker webcam | vision/state-machine AU; HTTP receiver AI | Camera enumeration, ball detection, auto-calibration on a real putt |
-| TC-DEF08 | GSPro interop | loopback mock (TC-INT02) | Real GSPro/InfiniteTees: `Code 200/201/203` behavior, auto-disarm guards, SquareGolf spoof (`GAP-25` quirk still deferred per prior user decision) |
+| TC-DEF08 | GSPro interop | loopback mock (TC-INT02) | Real GSPro/InfiniteTees: `Code 200/201/203` behavior (203 always disarms), simulator-gone grace, SquareGolf spoof (`GAP-25` quirk still deferred per prior user decision) |
 | TC-DEF09 | Teardown on real FW | TC-E2E01/03 scripted teardown | `10005→10003×3→1003→POPOPO` timing vs device ack latency; reconnect-immediately-after-teardown (previously live-verified on FW 4.1.19 — re-confirm after any transport change) |
 | TC-DEF10 | Putting from another machine | wildcard bind and live POST tested on loopback | External tracker mode only: a putt posted from another LAN machine to `:8888` arrives |
 
@@ -572,7 +588,7 @@ production code was left untouched per the task constraints. "Recommended fix" i
 | DEF-09 | Low | `src/backend.rs:53-98`, `src/main.rs:135-241` | Headless no longer auto-starts GSPro/relay/putting/update-check; `--disconnect-only` implies headless and starts no background tasks; exit codes now meaningful (0/1); timed-out driver aborted | CLI users relying on headless GSPro auto-connect see different behavior | Intentional CLI semantics cleanup | Informational; TC-CLI04/05 verify offline cleanliness **FIXED (§7):** headless startup restored by owner decision |
 | DEF-10 | Low | `src/logger.rs:29-32,96-103` | `appLog.log` now held open process-wide (BufWriter, flush/line) | On Windows the file is locked against external rotation/deletion for the process lifetime; externally rotated files noticed only on write error | Perf refactor (per-line open removed) | Acceptable on Linux/macOS; document Windows limitation or add periodic reopen |
 | DEF-11 | Low | `src/settings.rs:516-580` | Atomic save (temp+rename, 0600 Unix): encrypt failure now **fatal** (baseline fell back to plaintext); corrupt `enc:` → `""`; orphan `.Settings.json.tmp.*` possible if killed mid-write; existing world-readable Settings.json becomes 0600 | Security-positive, but all settings edits are lost when one secret fails to encrypt | Hardening | Keep; consider surfacing the encrypt error to the UI snackbar; new test pins the fatal path |
-| DEF-12 | Info | `src/shot_store.rs:104-118` | `unique_shot_id` TOCTOU: two concurrent writers could still pick the same id | Mitigated upstream by `shot_store_io` mutex (single process) | Collision-avoidance design | No action for single-process app; revisit if multi-instance support is ever added |
+| DEF-12 | Info | `src/shot_store.rs:104-118` | `unique_shot_id` TOCTOU: two concurrent writers could still pick the same id | The function was later removed entirely: `state.rs reserve_shot_id` does no disk checks at all (the recording task must not block on I/O); uniqueness rests on the id structure plus the in-memory lists of the single process | Collision-avoidance design | Resolved by removing the disk check; revisit if multi-instance support is ever added |
 | DEF-13 | Info | `src/shot_store.rs:334-337` | Legacy `meta.json` clip names containing separators now resolve to `None` (unreplayable) instead of dangerous paths | Intentional path-traversal hardening | `is_safe_clip_name` gate | No action |
 | DEF-14 | Medium | `src/launch_monitor/mlm2pro/rhost.rs:965-1030` | Displaced first shot within the 350 ms window is now **flushed immediately club-less** (baseline silently dropped it) → rapid consecutive shots emit 2 OpenConnect shots where baseline emitted 1 | Shot *count* change visible to GSPro; GSPro-side dedup unverified | Fix for lost-shot bug | Tested (`rapid_second_shot_flushes_displaced_first_shot…`); watch GSPro behavior live (TC-DEF08) |
 | DEF-15 | Low | `src/launch_monitor/mlm2pro/native_crypto.rs:198` | `{"rapsodokey": null}` envelope now decodes to `Ok(None)` (baseline treated the whole map as plaintext payload) | Semantics flip for explicit-null keys | Stricter decoder | No live-capture evidence either way; tested; revisit if FW 3.x captures show null keys |
@@ -717,9 +733,10 @@ changes are in `src/open_connect/` (discovery + client); the screens in `src/ui/
 
 ## 10. Tablet web page (opt-in local control page)
 
-`src/web/` serves a plain-HTTP control page to tablets/phones on the home network.
-It is **off by default**: with the setting off there is no listener, no web task and
-no per-frame work. Tests live in `src/web/` unless noted; the desktop half is the
+`src/web/` serves a control page to tablets/phones on the home network over
+HTTPS with plain HTTP as a fallback on the one port (ITEM I). It is **off by
+default**: with the setting off there is no listener, no web task and no
+per-frame work. Tests live in `src/web/` unless noted; the desktop half is the
 **Phone & Tablet Page** settings section.
 
 ### 10.1 Server, auth & network security
@@ -735,6 +752,21 @@ no per-frame work. Tests live in `src/web/` unless noted; the desktop half is th
 | Oversized bodies are refused; slow and broken clients cannot stall the server | `oversized_bodies_are_refused`, `slow_and_broken_clients_cannot_stall_the_server` (`tests.rs`) |
 | Enable / disable / port change / taken port follow the setting live | `server_lifecycle_follows_settings_and_reports_taken_ports` (`tests.rs`) |
 | The pairing code stays in the URL fragment | `pairing_url_keeps_the_code_in_the_fragment` (`mod.rs`) |
+
+### 10.1b TLS on one port, and the typed settings table
+
+| Scenario | Automated coverage |
+|---|---|
+| Both schemes on one port; a session never crosses schemes; the cookies are separate names | `both_schemes_share_the_port_and_never_share_sessions`, `a_session_never_crosses_schemes` (`runtime.rs`) |
+| Garbage or a stalled first byte never reaches the page | `garbage_and_stalled_first_bytes_never_reach_the_page` (`tests.rs`) |
+| HTTPS only: plain HTTP gets a hint page with no data; HTTP only: TLS is not answered with the page | `the_connection_choice_switches_schemes_without_a_restart` (`tests.rs`) |
+| Origin matches the scheme of the connection | `origin_must_match_the_scheme_of_the_connection` (`net.rs`) |
+| Secure-only values (Wi-Fi name/password, custom address, relay port) exist only over HTTPS; the password is write-only; the plain SSE snapshot says the same | `secure_only_values_stay_behind_https` (`tests.rs`) |
+| Video ranges work over HTTPS | `video_ranges_work_over_https_too` (`tests.rs`) |
+| Forget All closes both kinds of streams | `forget_all_closes_both_kinds_of_streams` (`tests.rs`) |
+| The certificate is made once, loads back the same, is replaced when corrupt, and is private on disk | `a_new_pair_loads_back_with_the_same_fingerprint`, `a_corrupt_file_makes_a_new_certificate` (`cert.rs`) |
+| Every settings leaf is listed in the typed table or in the exclusion list with a reason; row pointers exist | `every_setting_is_listed_or_excluded` (`specs.rs`) |
+| Excluded values are never sent; writes are validated against the row; rows follow monitor and condition | `excluded_values_are_never_sent`, `writes_are_validated_against_the_row`, `rows_follow_their_monitor_and_condition` (`specs.rs`) |
 
 ### 10.2 Actions & settings
 
@@ -801,3 +833,62 @@ address and port are stored as the fixed address.
 
 **Not run yet (phase 2):** the module's tests and the wiring above are written
 but not executed; the live scan against real simulators needs hardware.
+
+## Phone-triggered app update (K)
+
+Unit and API tests (`cargo test`, all in `src/web/tests.rs` and
+`src/update_marker.rs`):
+
+| Case | Test |
+| --- | --- |
+| Marker serves one run, then is gone | `a_fresh_marker_is_taken_once_and_then_gone` |
+| Stale / broken / foreign / other-version markers deleted and ignored | `stale_broken_and_foreign_markers_are_deleted_and_ignored` |
+| Marker next to the device file, device file untouched | `the_phone_marker_sits_next_to_the_device_file_and_serves_one_run` |
+| Update card HTTPS-only; plain HTTP gets no version and a 403 on the actions | `the_update_card_is_https_only_and_plain_http_gets_no_version` |
+| Refusals: no update, changed version, cannot self-update, busy update, running download, tracked putt | `update_install_refuses_with_a_reason_and_waits_for_busy_work` |
+| One update at a time on a second trigger | same test, second install while installing |
+| A held port refuses with a reason | `a_port_someone_else_holds_refuses_with_a_reason` |
+
+Manual (needs a desktop): the Settings > Phone & Tablet Page row "On for this
+run, after an update from the phone" with Turn Off while the override is live;
+the full-screen phone progress and its three messages against a computer that
+really restarts; the desktop close-ask being bypassed by an install.
+**Not run:** the two-builds + fake-release-server end-to-end — the installer
+downloads HTTPS-only against compiled-in trust roots, so a local server cannot
+be trusted without a test knob that would weaken the invariant
+(`docs/update-from-phone.md`).
+
+## Phone-triggered update: what only a real machine can prove (K review)
+
+The installer downloads over **HTTPS only** (`https_only(true)` in
+`src/updates.rs`) against reqwest's compiled-in trust roots. There is no way
+to point it at a test certificate store without adding a trust-injection knob
+that would weaken the invariant for everyone, so the two-local-builds +
+fake-release-server end-to-end run was **not done**. What that leaves unproven:
+
+- **Linux**: the archive really replaces the running program, the new version
+  really starts from `start_installed_update`, and the one-run marker really
+  brings the page back once on the saved port with the setting off.
+- **macOS**: the `/bin/sh` bundle-swap script really waits for the old process
+  (its logic has a unit test with a fake opener; the script itself, the
+  `kill -0` wait and the `exec` of the opener have not run on a Mac), and
+  Gatekeeper/Translocation behaves with the swapped bundle.
+- **Windows**: the zip really replaces the locked program file (the
+  staging/rename-aside layout has unit coverage; the live file lock, UAC and
+  the restart have not run on Windows).
+- The phone's two-second reconnect and its three-minute message against a
+  computer that really goes away and comes back.
+
+Covered by `cargo test` instead: the marker lifecycle (fresh, stale, broken,
+foreign, other-version, used-once; the device file untouched), the HTTPS-only
+card and the 403 over plain HTTP, every refusal including the version re-check
+and one-update-at-a-time, and a held port refusing with a reason. See
+`docs/update-from-phone.md` for the user-facing side.
+
+### Source-table anomalies the optimizer must keep skipping
+
+- The 2010 driver fitting chart's spin does not reproduce its own quoted
+  example (launch angles do); the chart is used for ball speed only.
+- The women's 2023 average prints a 3-wood spin of 2595 rpm, an anomaly
+  confirmed at 4x zoom on the source graphic; it is left out and the row
+  interpolates from the other tour alone.

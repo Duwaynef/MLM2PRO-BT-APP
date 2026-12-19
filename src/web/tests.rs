@@ -110,6 +110,23 @@ async fn start_harness(
     header_timeout: Duration,
 ) -> Harness {
     let (ctx, rx, guard) = context(tag);
+    harness_from(ctx, rx, guard, header_timeout).await
+}
+
+/// The harness with the listener already started in a given connection
+/// choice: the transitions a running listener must survive without a restart.
+async fn start_harness_in_mode(tag: &str, tls: crate::settings::WebTlsMode) -> Harness {
+    let (ctx, rx, guard) = context(tag);
+    ctx.update_settings(|s| s.web.tls = tls);
+    harness_from(ctx, rx, guard, Duration::from_secs(5)).await
+}
+
+async fn harness_from(
+    ctx: SharedContext,
+    rx: UnboundedReceiver<BackendCommand>,
+    guard: crate::testdirs::TempDirGuard,
+    header_timeout: Duration,
+) -> Harness {
     let dir = guard.path().to_path_buf();
     let runtime = WebRuntime::new(&dir);
     runtime.set_section_open(true);
@@ -301,6 +318,76 @@ async fn host_and_origin_are_checked() {
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 
+/// Whole-number writes land as integers (the document stores u32/i32), the
+/// reset round trip returns to the default, the ball-color row goes through
+/// the picker's own function, and the Last Shot areas refuse a second copy
+/// of one area with the reason.
+#[tokio::test]
+async fn number_writes_land_and_side_effects_go_through_the_same_functions() {
+    let harness = start_harness("num-write", Duration::from_secs(5)).await;
+    let cookie = pair(&harness).await;
+    let base = harness.base.clone();
+    let post = move |payload: serde_json::Value| {
+        client()
+            .post(format!("{base}/api/action"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &base)
+            .json(&payload)
+    };
+    let before = harness
+        .ctx
+        .get_settings()
+        .putting
+        .native_putting
+        .hsv_min;
+    assert_eq!(
+        post(serde_json::json!({
+            "action": "setSetting", "id": "popupLinger", "value": { "number": 10.0 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(harness.ctx.get_settings().video.popup_linger_secs, 10);
+    assert_eq!(
+        post(serde_json::json!({
+            "action": "setSetting", "id": "popupLinger", "value": { "number": 3.0 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(harness.ctx.get_settings().video.popup_linger_secs, 3);
+    assert_eq!(
+        post(serde_json::json!({
+            "action": "setSetting", "id": "nativeColorPreset", "value": { "text": "red" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    let putting = &harness.ctx.get_settings().putting.native_putting;
+    assert_eq!(putting.color_preset, "red");
+    assert_ne!(putting.hsv_min, before, "the picker's values moved too");
+    assert_eq!(
+        post(serde_json::json!({
+            "action": "setSetting", "id": "lastShotPlace1", "value": { "text": "Values" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        409
+    );
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
 #[tokio::test]
 async fn every_action_and_refusal_follows_desktop_state() {
     let mut harness = start_harness("actions", Duration::from_secs(5)).await;
@@ -358,29 +445,34 @@ async fn every_action_and_refusal_follows_desktop_state() {
         );
     }
 
-    // Settings: named simulators work, Custom and unknown names are refused.
-    assert_eq!(post(serde_json::json!({ "action": "setSimulator", "value": "Custom" })).send().await.unwrap().status(), 400);
-    assert_eq!(post(serde_json::json!({ "action": "setSimulator", "value": "Neon" })).send().await.unwrap().status(), 400);
-    assert_eq!(post(serde_json::json!({ "action": "setSimulator", "value": "GsPro" })).send().await.unwrap().status(), 200);
+    // Settings go through the table: one write by id, validated by the row.
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "nope", "value": { "text": "x" } })).send().await.unwrap().status(), 400);
+    // Custom is on the page now, with its address and port rows behind HTTPS.
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "simulator", "value": { "text": "Custom" } })).send().await.unwrap().status(), 200);
+    assert_eq!(harness.ctx.get_settings().open_connect.simulator, Simulator::Custom);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "simulator", "value": { "text": "Neon" } })).send().await.unwrap().status(), 400);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "simulator", "value": { "text": "GsPro" } })).send().await.unwrap().status(), 200);
     assert_eq!(harness.ctx.get_settings().open_connect.simulator, Simulator::GsPro);
-    assert_eq!(post(serde_json::json!({ "action": "setAutoConnect", "value": false })).send().await.unwrap().status(), 200);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "autoConnect", "value": { "bool": false } })).send().await.unwrap().status(), 200);
     assert!(!harness.ctx.get_settings().open_connect.auto_connect);
-    assert_eq!(post(serde_json::json!({ "action": "setTournamentMode", "value": false })).send().await.unwrap().status(), 200);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "tournamentMode", "value": { "bool": false } })).send().await.unwrap().status(), 200);
     assert!(!harness.ctx.get_settings().open_connect.tournament_mode);
+    // A switch is not a choice and a choice is not a number.
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "autoConnect", "value": { "text": "yes" } })).send().await.unwrap().status(), 400);
 
-    // Monitor fields are checked against the active driver and its mode.
-    assert_eq!(post(serde_json::json!({ "action": "setMonitorField", "key": "mlm2pro_ball", "value": { "text": "Nope" } })).send().await.unwrap().status(), 400);
-    assert_eq!(post(serde_json::json!({ "action": "setMonitorField", "key": "mlm2pro_ball", "value": { "text": "ProV1" } })).send().await.unwrap().status(), 200);
-    assert_eq!(post(serde_json::json!({ "action": "setMonitorField", "key": "sgo_spin", "value": { "text": "Measured" } })).send().await.unwrap().status(), 400);
-    assert_eq!(post(serde_json::json!({ "action": "setMonitorField", "key": "mlm2pro_tracking", "value": { "text": "Outdoor" } })).send().await.unwrap().status(), 409);
+    // Rows follow their driver and their condition.
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "mlm2proBall", "value": { "text": "Nope" } })).send().await.unwrap().status(), 400);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "mlm2proBall", "value": { "text": "ProV1" } })).send().await.unwrap().status(), 200);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "sgoSpin", "value": { "text": "Measured" } })).send().await.unwrap().status(), 409);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "mlm2proTracking", "value": { "text": "Outdoor" } })).send().await.unwrap().status(), 409);
     harness.ctx.update_settings(|s| {
         s.monitors.mlm2pro.connection_mode = crate::launch_monitor::mlm2pro::ConnectionMode::NativeWifi;
     });
-    assert_eq!(post(serde_json::json!({ "action": "setMonitorField", "key": "mlm2pro_tracking", "value": { "text": "Outdoor" } })).send().await.unwrap().status(), 200);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "mlm2proTracking", "value": { "text": "Outdoor" } })).send().await.unwrap().status(), 200);
     assert_eq!(harness.ctx.get_settings().monitors.mlm2pro.native_wifi.algo_mode, 1);
     // The Rapsodo Model row: the app's own list, stored under its own name.
-    assert_eq!(post(serde_json::json!({ "action": "setMonitorField", "key": "rapsodo_model", "value": { "text": "Nope" } })).send().await.unwrap().status(), 400);
-    assert_eq!(post(serde_json::json!({ "action": "setMonitorField", "key": "rapsodo_model", "value": { "text": "Mlm2xPro" } })).send().await.unwrap().status(), 200);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "rapsodoModel", "value": { "text": "Nope" } })).send().await.unwrap().status(), 400);
+    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "rapsodoModel", "value": { "text": "Mlm2xPro" } })).send().await.unwrap().status(), 200);
     assert_eq!(harness.ctx.get_settings().monitors.rapsodo_model, crate::settings::RapsodoModel::Mlm2xPro);
     assert_eq!(post(serde_json::json!({ "action": "notAnAction" })).send().await.unwrap().status(), 400);
     let _ = std::fs::remove_dir_all(&harness.dir);
@@ -396,7 +488,7 @@ async fn tablet_settings_reach_the_desktop_draft_and_back() {
         .post(harness.url("/api/action"))
         .header(COOKIE, &cookie)
         .header(ORIGIN, &harness.base)
-        .json(&serde_json::json!({ "action": "setAutoConnect", "value": false }))
+        .json(&serde_json::json!({ "action": "setSetting", "id": "autoConnect", "value": { "bool": false } }))
         .send()
         .await
         .unwrap();
@@ -429,15 +521,14 @@ async fn tablet_settings_reach_the_desktop_draft_and_back() {
     harness.ctx.update_settings(|s| {
         s.monitors.mlm2pro.ball_type = crate::launch_monitor::mlm2pro::settings::BallType::Range
     });
-    let snapshot = super::dto::snapshot(&harness.ctx);
-    let ball = snapshot
-        .settings
-        .monitor
-        .fields
+    let settings = super::dto::settings_snapshot(&harness.ctx, false);
+    let ball = settings
+        .sections
         .iter()
-        .find(|field| field.key == "mlm2pro_ball")
+        .flat_map(|section| &section.fields)
+        .find(|field| field.id == "mlm2proBall")
         .expect("ball field");
-    assert_eq!(ball.value, super::dto::FieldValue::Text("Range".into()));
+    assert_eq!(ball.value, Some(super::dto::FieldValue::Text("Range".into())));
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 
@@ -469,13 +560,14 @@ async fn shot_metrics_carry_the_units_own_values() {
     assert_eq!(metrics.total, None, "not measured stays null");
     assert_eq!(metrics.face_angle, None);
     assert_eq!(snapshot.monitor.charging, "charging");
-    // The Model row comes from the app's own list.
-    let model = snapshot
-        .settings
-        .monitor
-        .fields
+    // The Model row comes from the app's own list — on the settings model,
+    // which the page loads on its own.
+    let model_settings = super::dto::settings_snapshot(&ctx, false);
+    let model = model_settings
+        .sections
         .iter()
-        .find(|field| field.key == "rapsodo_model")
+        .flat_map(|section| &section.fields)
+        .find(|field| field.id == "rapsodoModel")
         .expect("model field");
     let labels: Vec<&str> = model.options.iter().map(|o| o.label.as_str()).collect();
     assert!(labels.contains(&"Auto"), "{labels:?}");
@@ -601,6 +693,7 @@ async fn dto_never_carries_made_up_secrets() {
     });
     ctx.update_ui(|ui| {
         ui.lm_status = "ATTEMPTING TO CONNECT: SERIAL-SECRET".into();
+        ui.monitor_link = Some(MonitorLinkState::Connecting);
         ui.simulator_link = SimulatorLink {
             phase: SimulatorPhase::Connected,
             label: "GSPro".into(),
@@ -632,7 +725,318 @@ async fn dto_never_carries_made_up_secrets() {
     }
     assert!(text.contains("CONNECTING"));
     assert!(text.contains("MLM2PRO"));
+    // The settings model on its own keeps the same promise: over plain HTTP
+    // the HTTPS-only rows carry no value, and nothing excluded is a row.
+    let settings_text =
+        serde_json::to_string(&super::dto::settings_snapshot(&ctx, false)).unwrap();
+    for secret in [
+        "WIFI-SSID-SECRET",
+        "WIFI-PASS-SECRET",
+        "TOKEN-SECRET",
+        "SERIAL-SECRET",
+        "COMM-SECRET",
+        "EXCHANGE-SECRET",
+        "SESSION-A-SECRET",
+        "SESSION-B-SECRET",
+    ] {
+        assert!(
+            !settings_text.contains(secret),
+            "settings model leaked {secret}: {settings_text}"
+        );
+    }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_appearance_table_carries_every_theme_at_every_level() {
+    let (ctx, _rx, _guard) = context("appearance");
+    let settings = ctx.get_settings();
+    let appearance = super::dto::appearance_dto(&settings);
+    use crate::settings::AppTheme;
+    use crate::ui::theme::{ContrastLevel, Palette};
+    // The computer's own look, exactly as the settings carry it.
+    let app = &settings.application_settings;
+    assert_eq!(appearance.pc.theme, app.theme.name());
+    assert_eq!(appearance.pc.dark, app.dark_theme);
+    assert_eq!(appearance.pc.level, app.contrast_level.name());
+    // The six levels, in the order every palette set carries them.
+    let levels: Vec<&str> = appearance.levels.iter().map(|l| l.id).collect();
+    assert_eq!(
+        levels,
+        ContrastLevel::ALL.iter().map(|l| l.name()).collect::<Vec<_>>()
+    );
+    // Every built-in theme, dark and light, at every level: the very
+    // palettes the desktop paints for the same choice.
+    assert_eq!(appearance.builtin.len(), AppTheme::ALL.len());
+    for (theme, entry) in AppTheme::ALL.iter().zip(&appearance.builtin) {
+        assert_eq!(entry.id, theme.name());
+        assert_eq!(entry.label, theme.name());
+        assert_eq!(entry.dark.len(), ContrastLevel::ALL.len());
+        assert_eq!(entry.light.len(), ContrastLevel::ALL.len());
+        for (level, (dark, light)) in
+            ContrastLevel::ALL.iter().zip(entry.dark.iter().zip(&entry.light))
+        {
+            assert_eq!(
+                *dark,
+                super::dto::palette_dto(&Palette::new(*theme, true, *level)),
+                "{:?} dark at {level:?}",
+                theme
+            );
+            assert_eq!(
+                *light,
+                super::dto::palette_dto(&Palette::new(*theme, false, *level)),
+                "{:?} light at {level:?}",
+                theme
+            );
+        }
+    }
+    // Every custom slot, by its own name, at every level — and the lifted
+    // state colours ride along: they differ from the raw ones at every
+    // level but Standard.
+    assert_eq!(appearance.custom.len(), 3);
+    for (slot, entry) in appearance.custom.iter().enumerate() {
+        let stored = app.custom_theme(slot).unwrap();
+        let colors = stored.base_colors();
+        let theme = [AppTheme::Custom1, AppTheme::Custom2, AppTheme::Custom3][slot];
+        assert_eq!(entry.id, theme.name());
+        assert_eq!(entry.label, app.theme_display_name(theme));
+        assert_eq!(entry.dark, colors.dark());
+        for (level, palette) in ContrastLevel::ALL.iter().zip(&entry.levels) {
+            assert_eq!(
+                *palette,
+                super::dto::palette_dto(&Palette::from_custom(&colors, *level)),
+                "custom {slot} at {level:?}"
+            );
+        }
+    }
+    let standard = appearance.custom[0].levels[2].clone();
+    let strong = appearance.custom[0].levels[4].clone();
+    assert!(
+        strong.good_text != standard.good_text
+            || strong.warning_text != standard.warning_text
+            || strong.error_text != standard.error_text,
+        "the Strong level never lifts a state colour"
+    );
+    assert_eq!(strong.good, standard.good, "the fills never move");
+}
+
+/// The page's resolution rule, mirrored here so the automated tests pin the
+/// contract [`assets/app.js`] `resolveLook` implements (and the headless
+/// browser run checks the page against the same outcomes):
+/// - a stored theme the read model does not carry falls back to the
+///   computer's own theme;
+/// - a stored level the read model does not carry falls back to Auto;
+/// - Auto is Enhanced when the device reports (prefers-contrast: more),
+///   and otherwise the computer's own level; a picked level ignores both.
+fn mirrored_resolve(
+    appearance: &super::dto::AppearanceDto,
+    theme: &str,
+    dark: &str,
+    level: &str,
+    prefers_more: bool,
+) -> Option<(super::dto::PaletteDto, bool, String)> {
+    let pc = &appearance.pc;
+    let mut builtin = appearance.builtin.iter().find(|t| t.id == theme);
+    let mut custom = appearance.custom.iter().find(|t| t.id == theme);
+    let picked = theme != "pc" && (builtin.is_some() || custom.is_some());
+    if !picked {
+        builtin = appearance.builtin.iter().find(|t| t.id == pc.theme);
+        custom = appearance.custom.iter().find(|t| t.id == pc.theme);
+    }
+    let mut level = level;
+    if level != "auto" && !appearance.levels.iter().any(|l| l.id == level) {
+        level = "auto";
+    }
+    if level == "auto" {
+        level = if prefers_more { "Enhanced" } else { pc.level };
+    }
+    let index = appearance.levels.iter().position(|l| l.id == level)?;
+    let dark = if let Some(custom) = custom {
+        custom.dark
+    } else if picked {
+        dark != "light"
+    } else {
+        pc.dark
+    };
+    let palette = if let Some(custom) = custom {
+        custom.levels[index].clone()
+    } else if dark {
+        builtin?.dark[index].clone()
+    } else {
+        builtin?.light[index].clone()
+    };
+    Some((palette, dark, level.to_string()))
+}
+
+#[tokio::test]
+async fn the_device_look_falls_back_and_auto_follows_the_device() {
+    let (ctx, _rx, _guard) = context("device-look");
+    let settings = ctx.get_settings();
+    let appearance = super::dto::appearance_dto(&settings);
+    use crate::settings::AppTheme;
+    use crate::ui::theme::{ContrastLevel, Palette};
+    // The fresh device: "Same as PC" at Auto paints the computer's look.
+    let (palette, dark, level) =
+        mirrored_resolve(&appearance, "pc", "dark", "auto", false).unwrap();
+    assert_eq!(level, "Standard");
+    assert!(dark);
+    assert_eq!(
+        palette,
+        super::dto::palette_dto(&Palette::new(
+            AppTheme::Default,
+            true,
+            ContrastLevel::Standard
+        ))
+    );
+    // Auto on a device that reports prefers-contrast: more: Enhanced.
+    let (_, _, level) =
+        mirrored_resolve(&appearance, "pc", "dark", "auto", true).unwrap();
+    assert_eq!(level, "Enhanced");
+    // A picked level ignores the preference and the computer both.
+    let (palette, dark, level) =
+        mirrored_resolve(&appearance, "Fairway", "light", "High", true).unwrap();
+    assert_eq!(level, "High");
+    assert!(!dark);
+    assert_eq!(
+        palette,
+        super::dto::palette_dto(&Palette::new(
+            AppTheme::Fairway,
+            false,
+            ContrastLevel::High
+        ))
+    );
+    // The built-in theme's own dark or light choice.
+    let (palette, dark, _) =
+        mirrored_resolve(&appearance, "Fairway", "light", "Standard", false).unwrap();
+    assert!(!dark);
+    assert_eq!(
+        palette,
+        super::dto::palette_dto(&Palette::new(
+            AppTheme::Fairway,
+            false,
+            ContrastLevel::Standard
+        ))
+    );
+    // A stored choice that no longer exists falls back to Same as PC: the
+    // computer's theme and the computer's dark mode, at the level the
+    // device picked.
+    let (palette, dark, level) =
+        mirrored_resolve(&appearance, "Nordic", "light", "Strong", false).unwrap();
+    assert_eq!(level, "Strong");
+    assert!(dark);
+    assert_eq!(
+        palette,
+        super::dto::palette_dto(&Palette::new(
+            AppTheme::Default,
+            true,
+            ContrastLevel::Strong
+        ))
+    );
+    // A level the read model no longer carries falls back to Auto.
+    let (_, _, level) =
+        mirrored_resolve(&appearance, "pc", "dark", "Ultra", false).unwrap();
+    assert_eq!(level, "Standard");
+    // A custom slot, by its name, at any level.
+    let (palette, _, level) =
+        mirrored_resolve(&appearance, "Custom1", "dark", "Softer", false).unwrap();
+    assert_eq!(level, "Softer");
+    let colors = settings.application_settings.custom_theme(0).unwrap().base_colors();
+    assert_eq!(
+        palette,
+        super::dto::palette_dto(&Palette::from_custom(&colors, ContrastLevel::Softer))
+    );
+}
+
+#[tokio::test]
+async fn the_device_look_never_writes_the_computers_settings() {
+    let (ctx, _rx, _guard) = context("device-look-write");
+    let before = serde_json::to_value(ctx.get_settings()).unwrap();
+    // Building the read model — the appearance table and the settings model
+    // beside it — moves nothing: the device's look is a read, never a write.
+    let _snapshot = super::dto::snapshot(&ctx);
+    let model = super::dto::settings_snapshot(&ctx, true);
+    let after = serde_json::to_value(ctx.get_settings()).unwrap();
+    assert_eq!(after, before, "the read model changed the settings");
+    // The settings model carries no appearance data: the device block is
+    // not a row of it, so there is no path from the page to a PC theme
+    // write through it.
+    let text = serde_json::to_string(&model).unwrap();
+    assert!(!text.contains("appearance"));
+    assert!(!text.contains("\"ac\""));
+}
+
+/// The read model's test-shot flag: the page hides its test-shot button
+/// altogether while Tournament Mode (on or locked) or a Pureplay simulator
+/// refuses test shots, and offers it again the moment either lets go. The
+/// server's own refusals stay whatever the page shows.
+#[test]
+fn the_test_shot_button_is_offered_only_when_test_shots_are_allowed() {
+    let (ctx, _rx, _guard) = context("test-shot-flag");
+    let allowed = || {
+        serde_json::to_value(super::dto::snapshot(&ctx))
+            .unwrap()
+            .get("test_shot_allowed")
+            .and_then(serde_json::Value::as_bool)
+            .expect("the read model carries the flag")
+    };
+    // Tournament Mode is on by default (also after updating), so the button
+    // starts hidden and comes back with the round.
+    assert!(!allowed(), "on by default: Tournament Mode hides the button");
+    ctx.update_ui(|ui| ui.tournament = Tournament::Off);
+    assert!(allowed(), "off: the button is offered");
+    ctx.update_ui(|ui| ui.tournament = Tournament::On);
+    assert!(!allowed(), "Tournament Mode on hides the button");
+    ctx.update_ui(|ui| ui.tournament = Tournament::Locked);
+    assert!(!allowed(), "a locked round hides it too");
+    ctx.update_ui(|ui| ui.tournament = Tournament::Off);
+    assert!(allowed(), "back when the round is over");
+    // Pureplay refuses test shots whatever Tournament Mode says: the active
+    // choice is the Pureplay simulator on port 921.
+    ctx.update_ui(|ui| {
+        let mut settings = (*ui.settings).clone();
+        settings.open_connect.simulator = crate::settings::Simulator::PureplayOpenConnect;
+        ui.settings = std::sync::Arc::new(settings);
+    });
+    assert!(!allowed(), "a Pureplay simulator hides it");
+    ctx.update_ui(|ui| {
+        let mut settings = (*ui.settings).clone();
+        settings.open_connect.simulator = crate::settings::Simulator::Auto;
+        ui.settings = std::sync::Arc::new(settings);
+    });
+    assert!(allowed(), "back when Pureplay is not the choice");
+}
+
+#[tokio::test]
+async fn the_appearance_table_never_rides_a_shot_patch() {
+    let (ctx, _rx, _guard) = context("appearance-patch");
+    let base = super::dto::snapshot(&ctx);
+    // A shot-like change: the patch carries it, and not the table.
+    let mut next = base.clone();
+    next.monitor.battery = "42%".into();
+    let patch = super::server::json_patch(&base, &next);
+    assert!(patch.get("monitor").is_some());
+    assert!(
+        patch.get("appearance").is_none(),
+        "a shot patch must not carry the table: {patch}"
+    );
+    // A custom slot renamed or recoloured: the table really moves.
+    let mut renamed = base.clone();
+    renamed.appearance.custom[0].label = "Sunrise".into();
+    let patch = super::server::json_patch(&base, &renamed);
+    assert!(patch.get("appearance").is_some());
+    // The size stays reasonable: the whole table is one snapshot's burden
+    // when a device connects, never every patch's.
+    let table = serde_json::to_string(&base.appearance).unwrap();
+    eprintln!(
+        "appearance table: {} bytes; snapshot: {} bytes",
+        table.len(),
+        serde_json::to_string(&base).unwrap().len()
+    );
+    assert!(
+        table.len() < 48 * 1024,
+        "the appearance table grew to {} bytes",
+        table.len()
+    );
 }
 
 #[tokio::test]
@@ -676,6 +1080,25 @@ async fn video_ranges_and_traversal_are_safe() {
         format!("bytes 0-0/{total}").as_str()
     );
     assert_eq!(partial.bytes().await.unwrap().len(), 1);
+    // Safari asks a small range first and then the whole file: both 206.
+    let small = client
+        .get(&url)
+        .header(COOKIE, &cookie)
+        .header(hyper::header::RANGE, "bytes=0-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(small.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(small.bytes().await.unwrap().len(), 2);
+    let whole = client
+        .get(&url)
+        .header(COOKIE, &cookie)
+        .header(hyper::header::RANGE, format!("bytes=0-{}", total - 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(whole.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(whole.bytes().await.unwrap().len(), total);
     let invalid = client
         .get(&url)
         .header(COOKIE, &cookie)
@@ -692,7 +1115,7 @@ async fn video_ranges_and_traversal_are_safe() {
         .unwrap();
     assert_eq!(traversal.status(), reqwest::StatusCode::BAD_REQUEST);
     let service = video::VideoService::new(harness.ctx.clone());
-    assert!(matches!(service.prepare("..", 1).await, video::Clip::Failed(_)));
+    assert!(matches!(service.prepare("..", 1, false).await, video::Clip::Failed(_)));
     let _ = std::fs::remove_file(&clip);
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
@@ -718,7 +1141,7 @@ async fn incomplete_clip_is_never_ready() {
     harness.ctx.load_shot_store();
     assert!(
         matches!(
-            harness.videos.prepare("shot-incomplete", 1).await,
+            harness.videos.prepare("shot-incomplete", 1, false).await,
             video::Clip::Failed(_)
         ),
         "an empty clip must not be Ready"
@@ -734,7 +1157,7 @@ async fn incomplete_clip_is_never_ready() {
     harness.ctx.load_shot_store();
     assert!(
         matches!(
-            harness.videos.prepare("shot-gone", 1).await,
+            harness.videos.prepare("shot-gone", 1, false).await,
             video::Clip::Preparing
         ),
         "a missing clip must not be Ready"
@@ -756,8 +1179,8 @@ async fn incomplete_clip_is_never_ready() {
     harness.ctx.load_shot_store();
     let mut saw_preparing = false;
     for _ in 0..200 {
-        match harness.videos.prepare("shot-partial", 1).await {
-            video::Clip::Ready(_) => panic!("a corrupt non-zero clip must never be Ready"),
+        match harness.videos.prepare("shot-partial", 1, false).await {
+            video::Clip::Ready(_, _) => panic!("a corrupt non-zero clip must never be Ready"),
             video::Clip::Failed(_) => break,
             video::Clip::Preparing => {
                 saw_preparing = true;
@@ -765,7 +1188,13 @@ async fn incomplete_clip_is_never_ready() {
             }
         }
     }
-    assert!(saw_preparing, "the corrupt clip should have gone through Preparing");
+    // A machine without ffmpeg fails the conversion at once — the clip is
+    // never Ready either way; with one, the conversion runs and Preparing
+    // shows before the failure.
+    assert!(
+        saw_preparing || crate::video::find_ffmpeg_for_host().is_none(),
+        "the corrupt clip should have gone through Preparing"
+    );
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 
@@ -789,14 +1218,17 @@ async fn timeout_failure_offers_one_manual_retry() {
         .unwrap()
         .expect("clip attached");
     harness.ctx.load_shot_store();
-    // Force every conversion to run out of time.
+    // Force every conversion to run out of time, and keep the first-request
+    // wait shorter than anything: this test pins the queued-then-timed-out
+    // shape, not the first-request answer.
     harness.videos.set_convert_timeout(Duration::from_millis(1));
+    harness.videos.set_first_answer(Duration::from_millis(1));
 
     // First attempt: queued, then the worker times out.
-    let _ = harness.videos.prepare("shot-retry", 1).await;
+    let _ = harness.videos.prepare("shot-retry", 1, false).await;
     let mut timed_out = false;
     for _ in 0..200 {
-        if let video::Clip::Failed(message) = harness.videos.prepare("shot-retry", 1).await {
+        if let video::Clip::Failed(message) = harness.videos.prepare("shot-retry", 1, false).await {
             assert!(
                 message.contains("took too long"),
                 "expected the retryable timeout message, got {message:?}"
@@ -812,7 +1244,7 @@ async fn timeout_failure_offers_one_manual_retry() {
     // conversion is queued.
     assert!(
         matches!(
-            harness.videos.retry("shot-retry", 1).await,
+            harness.videos.retry("shot-retry", 1, false).await,
             video::Clip::Preparing
         ),
         "the first retry must re-queue the conversion"
@@ -820,7 +1252,7 @@ async fn timeout_failure_offers_one_manual_retry() {
     // Let that conversion time out again so the second retry is refused.
     for _ in 0..200 {
         if matches!(
-            harness.videos.prepare("shot-retry", 1).await,
+            harness.videos.prepare("shot-retry", 1, false).await,
             video::Clip::Failed(_)
         ) {
             break;
@@ -831,7 +1263,7 @@ async fn timeout_failure_offers_one_manual_retry() {
     // does not queue another conversion.
     assert!(
         matches!(
-            harness.videos.retry("shot-retry", 1).await,
+            harness.videos.retry("shot-retry", 1, false).await,
             video::Clip::Failed(_)
         ),
         "the second retry must be refused"
@@ -841,6 +1273,78 @@ async fn timeout_failure_offers_one_manual_retry() {
     // thing that can still recreate the cache folder after the cleanup.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let _ = std::fs::remove_file(&clip);
+    // The guard removes the harness folder when the test ends.
+}
+
+/// The first request answers a clip that needs no re-encode: an hvc1 +
+/// faststart recording is Ready at once — no 503 round trip — and a clip
+/// that needs a real conversion answers Preparing as soon as the worker
+/// announces it, never holding the device for the conversion.
+#[tokio::test]
+async fn the_first_request_answers_a_clip_that_needs_no_re_encode() {
+    let harness = start_harness("first-answer", Duration::from_secs(10)).await;
+    let Some(exe) = crate::video::find_ffmpeg_for_host() else {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    };
+    // An hvc1 + faststart recording, the shape the app's own clips have.
+    let swing = harness.dir.join("swing.mp4");
+    let encoded = std::process::Command::new(&exe)
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x240:rate=15:duration=1")
+        .args([
+            "-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-movflags",
+            "+faststart",
+        ])
+        .arg(&swing)
+        .status();
+    if !matches!(encoded, Ok(status) if status.success()) {
+        eprintln!("skipped: no libx265");
+        return;
+    }
+    let mut stored = StoredShot::new(
+        "shot-first-answer".into(),
+        std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        shot_record(1),
+    );
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &swing, Some(1))
+        .unwrap()
+        .expect("clip attached");
+    harness.ctx.load_shot_store();
+
+    // The first request, on a device that asked for HEVC: Ready at once.
+    match harness.videos.prepare("shot-first-answer", 1, true).await {
+        video::Clip::Ready(_, video::Codec::Hvc1) => {}
+        video::Clip::Preparing => {
+            panic!("an as-is clip must be answered on the first request")
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    // A second request is served from the memo, still at once.
+    assert!(matches!(
+        harness.videos.prepare("shot-first-answer", 1, true).await,
+        video::Clip::Ready(_, video::Codec::Hvc1)
+    ));
+
+    // A real conversion does not hold the request: with the bound lowered
+    // below the probe's own duration, the first request answers Preparing.
+    let mut convert = StoredShot::new(
+        "shot-convert".into(),
+        std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        shot_record(2),
+    );
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut convert, 10, &swing, Some(1))
+        .unwrap()
+        .expect("clip attached");
+    harness.ctx.load_shot_store();
+    harness.videos.set_first_answer(Duration::from_millis(1));
+    assert!(
+        matches!(
+            harness.videos.prepare("shot-convert", 1, false).await,
+            video::Clip::Preparing
+        ),
+        "a conversion must not hold the first request"
+    );
     // The guard removes the harness folder when the test ends.
 }
 
@@ -906,6 +1410,124 @@ fn monitor_status_never_leaks_serial_or_address() {
     assert!(!text.contains("192.0.2.55"), "address leaked: {text}");
     assert!(text.contains("CONNECTED"), "{text}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The three status bars say the one table's words and carry its colour on
+/// the phone, exactly as the desktop banners do: the snapshot's words and
+/// tones are the shared table's, never a re-guess from driver text.
+#[test]
+fn the_three_status_bars_carry_the_shared_table_s_words_and_tones() {
+    let (ctx, _rx, _guard) = context("bars");
+    let dir = _guard.path().to_path_buf();
+    ctx.update_ui(|ui| {
+        ui.monitor_link = Some(MonitorLinkState::Connecting);
+        ui.simulator_link = SimulatorLink {
+            phase: SimulatorPhase::Looking,
+            label: String::new(),
+        };
+        ui.putting_bar = crate::status::PuttingBar::Ready;
+    });
+    let json = serde_json::to_value(super::dto::snapshot(&ctx)).unwrap();
+    assert_eq!(json["monitor"]["status"], "CONNECTING");
+    assert_eq!(json["monitor"]["tone"], "idle");
+    assert_eq!(json["simulator"]["status"], "LOOKING");
+    assert_eq!(json["simulator"]["tone"], "idle");
+    assert_eq!(json["putting"]["status"], "CONNECTED, READY");
+    assert_eq!(json["putting"]["tone"], "good");
+    // The same words the desktop banners take from the same table.
+    assert_eq!(
+        json["monitor"]["status"],
+        crate::status::MonitorBar::from(Some(MonitorLinkState::Connecting), false, false)
+            .phrase()
+    );
+    assert_eq!(
+        json["simulator"]["status"],
+        crate::status::SimulatorBar::from(SimulatorPhase::Looking).phrase()
+    );
+    assert_eq!(
+        json["putting"]["status"],
+        crate::status::PuttingBar::Ready.phrase()
+    );
+    // A link still connecting never reads as lost, and armed reads armed
+    // only while it is armed.
+    ctx.update_ui(|ui| ui.monitor_link = Some(MonitorLinkState::Connected));
+    let json = serde_json::to_value(super::dto::snapshot(&ctx)).unwrap();
+    assert_eq!(json["monitor"]["status"], "CONNECTED");
+    assert_ne!(json["monitor"]["status"], "NOT CONNECTED");
+    // An ARM the unit never confirmed reads as the restart warning on the
+    // phone too — the same words and tone the desktop banner paints, from
+    // the same table.
+    ctx.update_ui(|ui| ui.arm_unconfirmed = true);
+    let json = serde_json::to_value(super::dto::snapshot(&ctx)).unwrap();
+    assert_eq!(
+        json["monitor"]["status"],
+        "ARM NOT CONFIRMED, RESTART THE MLM2PRO"
+    );
+    assert_eq!(json["monitor"]["tone"], "warning");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The phone greys ARM/DISARM on the desktop's own enablement: the desktop
+/// keeps the four buttons live in every link state and the driver refuses
+/// what makes no sense, so the page's conditions mirror the driver's
+/// (linked and unarmed to ARM, linked and armed to DISARM) and never
+/// re-guess from words or transports.
+#[test]
+fn the_phone_s_monitor_buttons_mirror_the_desktop_s_enablement() {
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains(r#"setButton("monitor-arm", !on || !mon.connected || mon.armed);"#),
+        "ARM stays greyed exactly when the driver would refuse it"
+    );
+    assert!(
+        js.contains(r#"setButton("monitor-disarm", !on || !mon.connected || !mon.armed);"#),
+        "DISARM stays greyed exactly when the driver would refuse it"
+    );
+    assert!(
+        js.contains(r#"setButton("monitor-connect", !on);"#)
+            && js.contains(r#"setButton("monitor-disconnect", !on);"#),
+        "Connect and Disconnect stay live in every link state, as on the desktop"
+    );
+    assert!(
+        !js.contains("statusClass"),
+        "the page never re-colours a banner from its words"
+    );
+}
+
+/// The phone keeps its own display choices beside its look: which Last Shot
+/// values show, in which order and how big, and which fields the shot rows
+/// show — stored in that browser alone, with a Reset for each list. The
+/// computer's lists keep editing the computer and say so in their notes.
+#[test]
+fn the_phone_keeps_its_own_display_choices_next_to_the_device_look() {
+    let js = include_str!("assets/app.js");
+    let html = include_str!("assets/index.html");
+    let specs = include_str!("specs.rs");
+    assert!(
+        js.contains("mlm2pro-device-display"),
+        "the device's display choices have their own key"
+    );
+    assert!(
+        js.contains("deviceDisplayDefault"),
+        "the choices have sensible defaults to fall back to"
+    );
+    // The renderers read the device's choices, not a fixed list.
+    assert!(
+        js.contains("deviceDisplay().lastShot"),
+        "the Last Shot tiles follow the device's choices"
+    );
+    assert!(
+        js.contains("deviceDisplay().table"),
+        "the shot rows follow the device's choices"
+    );
+    // A Reset for each list, on the page.
+    assert!(html.contains("device-display-lastshot-reset"));
+    assert!(html.contains("device-display-table-reset"));
+    // The computer's list rows say they are the computer's.
+    assert!(
+        specs.matches("On the computer.").count() >= 4,
+        "the computer's value lists and size say they edit the computer"
+    );
 }
 
 /// Item 13: the state JSON is never cached.
@@ -1005,6 +1627,9 @@ async fn two_tablets_get_events_and_forgetting_closes_them() {
     assert!(first_text.contains("event: snapshot"));
     assert!(second_text.contains("event: snapshot"));
 
+    // The banner's words come from the typed link now, so the state move
+    // that makes a patch is the link's, not the driver's free text.
+    harness.ctx.update_ui(|ui| ui.monitor_link = Some(MonitorLinkState::Connected));
     harness.ctx.set_lm_status("CONNECTED, READY");
     let patch = read_sse_until(&mut first_stream, "event: patch").await;
     assert!(patch.contains("event: patch"), "{patch}");
@@ -1386,10 +2011,7 @@ fn action_enum_is_the_fixed_list() {
         r#"{"action":"monitorDisconnect"}"#,
         r#"{"action":"monitorArm"}"#,
         r#"{"action":"monitorDisarm"}"#,
-        r#"{"action":"setSimulator","value":"GsPro"}"#,
-        r#"{"action":"setAutoConnect","value":true}"#,
-        r#"{"action":"setTournamentMode","value":true}"#,
-        r#"{"action":"setMonitorField","key":"sgo_spin","value":{"text":"Measured"}}"#,
+        r#"{"action":"setSetting","id":"sgoSpin","value":{"text":"Measured"}}"#,
     ];
     for case in cases {
         assert!(serde_json::from_str::<Action>(case).is_ok(), "{case}");
@@ -1404,7 +2026,7 @@ fn session_survives_a_runtime_restart() {
     let runtime = super::runtime::WebRuntime::new(&dir);
     runtime.set_section_open(true);
     let code = runtime.pairing_code_for_section().unwrap();
-    let token = match runtime.pair(&code, std::net::IpAddr::from([10, 0, 0, 9]), Some("iphone")) {
+    let token = match runtime.pair(&code, std::net::IpAddr::from([10, 0, 0, 9]), Some("iphone"), false) {
         super::runtime::PairOutcome::Paired(token) => token,
         other => panic!("pair failed: {other:?}"),
     };
@@ -1413,7 +2035,7 @@ fn session_survives_a_runtime_restart() {
     // valid, and the type and name survive too.
     let again = super::runtime::WebRuntime::new(&dir);
     again.set_section_open(true);
-    assert!(again.authenticate(&token));
+    assert!(again.authenticate(&token, false));
     let devices = again.paired_devices();
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].kind, "iphone");
@@ -1461,7 +2083,7 @@ fn paired_devices_carry_kind_name_and_forget_one_by_one() {
     runtime.set_section_open(true);
 
     let code = runtime.pairing_code_for_section().unwrap();
-    let outcome = runtime.pair(&code, std::net::IpAddr::from([10, 0, 0, 2]), Some("ipad"));
+    let outcome = runtime.pair(&code, std::net::IpAddr::from([10, 0, 0, 2]), Some("ipad"), false);
     let token = match outcome {
         super::runtime::PairOutcome::Paired(token) => token,
         other => panic!("pair failed: {other:?}"),
@@ -1473,7 +2095,7 @@ fn paired_devices_carry_kind_name_and_forget_one_by_one() {
 
     // An unknown type falls back to computer.
     let code = runtime.pairing_code_for_section().unwrap();
-    let second = match runtime.pair(&code, std::net::IpAddr::from([10, 0, 0, 3]), Some("tablet")) {
+    let second = match runtime.pair(&code, std::net::IpAddr::from([10, 0, 0, 3]), Some("tablet"), false) {
         super::runtime::PairOutcome::Paired(token) => token,
         other => panic!("pair failed: {other:?}"),
     };
@@ -1493,8 +2115,8 @@ fn paired_devices_carry_kind_name_and_forget_one_by_one() {
 
     // Forgetting one device closes it only: the other session stays valid.
     assert!(runtime.forget_device(&id));
-    assert!(!runtime.authenticate(&token));
-    assert!(runtime.authenticate(&second));
+    assert!(!runtime.authenticate(&token, false));
+    assert!(runtime.authenticate(&second, false));
     let devices = runtime.paired_devices();
     assert_eq!(devices.len(), 1);
     // The device file on disk carries the kind and the cleaned name.
@@ -1650,6 +2272,43 @@ async fn e2e_web_server_harness() {
                             let b = cmd.get("pct").and_then(|b| b.as_u64()).unwrap_or(0) as u8;
                             ctx.set_lm_battery(b);
                         }
+                        Some("pc") => {
+                            // The computer's own look: the theme name, the
+                            // dark mode and the contrast level. The device's
+                            // "Same as PC" and its Auto rule follow these.
+                            let theme = cmd.get("theme").and_then(|t| t.as_str()).unwrap_or("Default");
+                            let dark = cmd.get("dark").and_then(|d| d.as_bool()).unwrap_or(true);
+                            let level = cmd.get("level").and_then(|l| l.as_str()).unwrap_or("Standard");
+                            ctx.update_settings(|s| {
+                                s.application_settings.theme = serde_json::from_value(serde_json::json!(theme))
+                                    .unwrap_or_default();
+                                s.application_settings.dark_theme = dark;
+                                s.application_settings.contrast_level =
+                                    serde_json::from_value(serde_json::json!(level)).unwrap_or_default();
+                            });
+                            eprintln!("E2E pc theme={theme} dark={dark} level={level}");
+                        }
+                        Some("custom") => {
+                            // A custom slot's name and colours (the eight
+                            // PascalCase keys); the device picks the slot by
+                            // its name.
+                            let slot = cmd.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            ctx.update_settings(|s| {
+                                if let Some(slot_theme) = s.application_settings.custom_themes.get_mut(slot) {
+                                    if let Some(name) = cmd.get("name").and_then(|v| v.as_str()) {
+                                        slot_theme.name = name.to_string();
+                                    }
+                                    if let Some(colors) = cmd.get("colors").and_then(|v| v.as_object()) {
+                                        if let Ok(parsed) = serde_json::from_value::<crate::settings::CustomColors>(
+                                            serde_json::json!(colors),
+                                        ) {
+                                            slot_theme.colors = parsed;
+                                        }
+                                    }
+                                }
+                            });
+                            eprintln!("E2E custom slot {slot} updated");
+                        }
                         Some("link") => {
                             // The page's Connect/Disconnect rules read the
                             // link state; the harness plays all three.
@@ -1800,4 +2459,1529 @@ async fn e2e_web_server_harness() {
     videos.shutdown();
     let _ = std::fs::remove_file(&info);
     eprintln!("E2E stopped");
+}
+
+// ── ITEM I: both schemes on one port ──────────────────────────────────────
+
+fn tls_client(harness: &Harness) -> reqwest::Client {
+    let pem = std::fs::read(harness.dir.join(crate::web::cert::CERT_FILE))
+        .expect("the certificate is in the config folder");
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .add_root_certificate(reqwest::Certificate::from_pem(&pem).unwrap())
+        .build()
+        .unwrap()
+}
+
+fn tls_base(harness: &Harness) -> String {
+    harness.base.replacen("http://", "https://", 1)
+}
+
+async fn pair_on(client: &reqwest::Client, base: &str, origin: &str, harness: &Harness) -> String {
+    let code = harness
+        .runtime
+        .pairing_code_for_section()
+        .expect("pairing code");
+    let response = client
+        .post(format!("{base}/api/pair"))
+        .header(ORIGIN, origin)
+        .json(&serde_json::json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .find_map(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("session cookie")
+        .to_string();
+    cookie
+}
+
+#[tokio::test]
+async fn both_schemes_share_the_port_and_never_share_sessions() {
+    let harness = start_harness("tls-both", Duration::from_secs(5)).await;
+    let plain = client();
+    let secure = tls_client(&harness);
+    let tbase = tls_base(&harness);
+
+    // Neither scheme answers without a session, and neither leaks data.
+    assert_eq!(
+        plain.get(harness.url("/api/state")).send().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        secure.get(format!("{tbase}/api/state")).send().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // Pair over HTTPS: the cookie is the __Host- one, Secure.
+    let secure_cookie = pair_on(&secure, &tbase, &format!("https://127.0.0.1:{}", harness.server.port), &harness).await;
+    assert!(secure_cookie.starts_with(crate::web::runtime::COOKIE_NAME_SECURE));
+    // And over plain HTTP, the ordinary name.
+    let plain_cookie = pair_on(&plain, &harness.base, &harness.base, &harness).await;
+    assert!(plain_cookie.starts_with(&format!("{}=", crate::web::runtime::COOKIE_NAME)));
+
+    // Each scheme answers with its own cookie; neither answers with the other.
+    assert_eq!(
+        secure
+            .get(format!("{tbase}/api/state"))
+            .header(COOKIE, &secure_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        plain
+            .get(harness.url("/api/state"))
+            .header(COOKIE, &plain_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        plain
+            .get(harness.url("/api/state"))
+            .header(COOKIE, &secure_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        secure
+            .get(format!("{tbase}/api/state"))
+            .header(COOKIE, &plain_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[tokio::test]
+async fn garbage_and_stalled_first_bytes_never_reach_the_page() {
+    let harness = start_harness("tls-peek", Duration::from_secs(5)).await;
+    let addr = harness.server.port;
+
+    // Garbage where a TLS handshake should begin: the connection ends — with
+    // a drop or with a bare refusal — and never with a byte of the page.
+    let mut stream = TcpStream::connect(("127.0.0.1", addr)).await.unwrap();
+    stream.write_all(b"GARBAGE\r\n\r\n").await.unwrap();
+    let mut answered = Vec::new();
+    let mut sink = [0u8; 64];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut sink)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => answered.extend_from_slice(&sink[..n]),
+            Err(_) => break,
+            Ok(Err(_)) => break,
+        }
+        if answered.len() > 4096 {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&answered).to_string();
+    assert!(!text.contains("theme"), "the garbage connection got the page: {text}");
+    assert!(!text.contains("200"), "the garbage connection got a 200: {text}");
+
+    // A stalled first byte: the handshake budget ends it, again with nothing.
+    let mut stalled = TcpStream::connect(("127.0.0.1", addr)).await.unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(8), stalled.read(&mut sink)).await;
+    match read {
+        Ok(Ok(0)) => {}
+        other => panic!("the stalled connection was answered: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// The peek and the handshake run in the connection's own task, so a stalled
+/// or idle peer holds only its own slot: several of them at once, while a
+/// real client is still served within a second.
+#[tokio::test]
+async fn stalled_and_idle_connections_never_block_a_real_client() {
+    let harness = start_harness("tls-stall", Duration::from_secs(5)).await;
+    let addr = harness.server.port;
+
+    // Three idle connections: no bytes ever arrive; each sits in the peek
+    // budget inside its own task.
+    let mut idle = Vec::new();
+    for _ in 0..3 {
+        let stream = TcpStream::connect(("127.0.0.1", addr)).await.unwrap();
+        idle.push(stream);
+    }
+    // One stalled TLS handshake: the first byte says TLS and then nothing.
+    let mut stalled = TcpStream::connect(("127.0.0.1", addr)).await.unwrap();
+    stalled.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+
+    // While all four hold their slot, a real client is served within a second.
+    let started = Instant::now();
+    let response = client()
+        .get(harness.url("/api/state"))
+        .send()
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "a real client waited {elapsed:?} behind stalled peers"
+    );
+
+    for stream in idle {
+        drop(stream);
+    }
+    drop(stalled);
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[tokio::test]
+async fn the_connection_choice_switches_schemes_without_a_restart() {
+    let harness = start_harness("tls-choice", Duration::from_secs(5)).await;
+    let plain = client();
+    let secure = tls_client(&harness);
+    let tbase = tls_base(&harness);
+
+    // HTTPS only: plain HTTP gets the hint page and no data of any kind.
+    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsOnly);
+    let hint = plain.get(harness.url("/")).send().await.unwrap();
+    assert_eq!(hint.status(), reqwest::StatusCode::OK);
+    let body = hint.text().await.unwrap();
+    assert!(body.contains("HTTPS only"), "{body}");
+    assert!(!body.contains("\"theme\""), "the hint page carries data");
+    let state = plain.get(harness.url("/api/state")).send().await.unwrap();
+    assert!(state.text().await.unwrap().contains("HTTPS only"));
+    // TLS keeps working.
+    assert_eq!(
+        secure.get(format!("{tbase}/api/state")).send().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // HTTP only: the page answers plain and a TLS handshake is dropped.
+    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpOnly);
+    let page = plain.get(harness.url("/")).send().await.unwrap();
+    assert_eq!(page.status(), reqwest::StatusCode::OK);
+    let mut stream = TcpStream::connect(("127.0.0.1", harness.server.port))
+        .await
+        .unwrap();
+    stream.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+    let mut answered = Vec::new();
+    let mut sink = [0u8; 64];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut sink)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => answered.extend_from_slice(&sink[..n]),
+            Err(_) => break,
+            Ok(Err(_)) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&answered).to_string();
+    assert!(!text.contains("theme"), "HTTP only served the page to TLS: {text}");
+    assert!(!text.contains(" 200 "), "HTTP only served a 200 to TLS: {text}");
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// A listener meets the connection choice in force when it answers, not only
+/// when it started: one started plain gains HTTPS the moment the choice moves
+/// to it (the certificate is made on the spot), one started with a certificate
+/// drops it the moment the choice moves away — same port, no restart. Nothing
+/// restarts under a device either, so one that changes its own connection mode
+/// still gets its reply; a device arriving on the new scheme pairs again over
+/// it. The one-run marker's override speaks through the same live choice.
+#[tokio::test]
+async fn the_connection_choice_reaches_a_listener_started_in_either_scheme() {
+    // Started plain: an old setting, or the one-run marker's own choice.
+    let harness =
+        start_harness_in_mode("tls-plain-start", crate::settings::WebTlsMode::HttpOnly).await;
+    let plain = client();
+    pair(&harness).await;
+    assert_eq!(
+        plain.get(harness.url("/")).send().await.unwrap().status(),
+        reqwest::StatusCode::OK
+    );
+    // A plain listener holds no certificate: the handshake bytes get an HTTP
+    // error, never a TLS hello.
+    let mut tls = TcpStream::connect(("127.0.0.1", harness.server.port))
+        .await
+        .unwrap();
+    tls.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+    let mut sink = [0u8; 64];
+    let refused = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut sink)).await;
+    if let Ok(Ok(n)) = refused {
+        // The plain router answers the handshake bytes with an HTTP error,
+        // like the existing scheme test expects; what must never come back
+        // is a TLS ServerHello.
+        assert!(
+            n == 0 || sink[0] != 0x16,
+            "a plain listener answered the handshake with TLS"
+        );
+    }
+
+    // The choice moves to HTTPS: the certificate is made on the spot and the
+    // same port answers TLS — the paired device keeps its session over it.
+    // A fresh client, because a pooled connection never re-runs the scheme
+    // check: new connections are what the choice reaches.
+    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsFallback);
+    let plain2 = client();
+    assert_eq!(
+        plain2.get(harness.url("/")).send().await.unwrap().status(),
+        reqwest::StatusCode::OK
+    );
+    let secure = tls_client(&harness);
+    let tbase = tls_base(&harness);
+    // The cookie is scheme-bound, so a device arriving on the new scheme
+    // pairs again over it — on the same port, with nothing restarted.
+    let tcookie = pair_on(&secure, &tbase, &tbase, &harness).await;
+    let state = secure
+        .get(format!("{tbase}/api/state"))
+        .header(COOKIE, &tcookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        state.status(),
+        reqwest::StatusCode::OK,
+        "the device works over the new scheme without a restart"
+    );
+    assert!(state.text().await.unwrap().contains("\"theme\""));
+    // The fallback keeps plain working, bookmarks and all.
+    assert_eq!(
+        plain.get(harness.url("/")).send().await.unwrap().status(),
+        reqwest::StatusCode::OK
+    );
+
+    // HTTPS only: plain gets the hint page, TLS the page.
+    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsOnly);
+    let hint = plain.get(harness.url("/")).send().await.unwrap();
+    assert!(hint.text().await.unwrap().contains("HTTPS only"));
+
+    // And back to plain: TLS is dropped again, plain answers, same port.
+    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpOnly);
+    assert_eq!(
+        plain.get(harness.url("/")).send().await.unwrap().status(),
+        reqwest::StatusCode::OK
+    );
+    let mut tls = TcpStream::connect(("127.0.0.1", harness.server.port))
+        .await
+        .unwrap();
+    tls.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+    let mut answered = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), tls.read(&mut sink)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => answered.extend_from_slice(&sink[..n]),
+            _ => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&answered).to_string();
+    assert!(
+        !text.contains("\"theme\""),
+        "a plain listener served the page to TLS: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[tokio::test]
+async fn secure_only_values_stay_behind_https() {
+    let harness = start_harness("tls-secure", Duration::from_secs(5)).await;
+    harness.ctx.update_settings(|s| {
+        s.monitors.mlm2pro.native_wifi.wifi_ssid = "SECRET-SSID".into();
+        s.monitors.mlm2pro.native_wifi.wifi_phrase = "SECRET-PHRASE".into();
+    });
+    let plain = client();
+    let secure = tls_client(&harness);
+    let tbase = tls_base(&harness);
+    let secure_cookie = pair_on(&secure, &tbase, &format!("https://127.0.0.1:{}", harness.server.port), &harness).await;
+    let plain_cookie = pair_on(&plain, &harness.base, &harness.base, &harness).await;
+
+    // Over HTTPS the name shows; the password never does, only "Set". The
+    // settings model is its own endpoint now.
+    let tls_state: serde_json::Value = secure
+        .get(format!("{tbase}/api/settings"))
+        .header(COOKIE, &secure_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tls_json = serde_json::to_string(&tls_state).unwrap();
+    assert!(tls_json.contains("SECRET-SSID"), "the name is editable over HTTPS");
+    assert!(!tls_json.contains("SECRET-PHRASE"), "the password went out");
+
+    // Over HTTP: values absent, rows present with the reason, writes refused.
+    let http_state: serde_json::Value = plain
+        .get(harness.url("/api/settings"))
+        .header(COOKIE, &plain_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let http_json = serde_json::to_string(&http_state).unwrap();
+    assert!(!http_json.contains("SECRET-SSID"));
+    assert!(!http_json.contains("SECRET-PHRASE"));
+    assert!(http_json.contains("Open this page over HTTPS to change this"));
+
+    // The event stream's first snapshot says the same.
+    let mut sse = plain
+        .get(harness.url("/events"))
+        .header(COOKIE, &plain_cookie)
+        .send()
+        .await
+        .unwrap();
+    let mut text = String::new();
+    while !text.contains("event: snapshot") || text.matches("data: ").count() < 1 {
+        let item = tokio::time::timeout(Duration::from_secs(5), sse.chunk())
+            .await
+            .expect("sse")
+            .expect("read");
+        match item {
+            Some(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+            None => break,
+        }
+        if text.contains("SECRET-SSID") {
+            panic!("the plain event stream carries the name");
+        }
+    }
+
+    // Writes: refused over HTTP with the reason, accepted over HTTPS.
+    let refused = plain
+        .post(harness.url("/api/action"))
+        .header(COOKIE, &plain_cookie)
+        .header(ORIGIN, &harness.base)
+        .json(&serde_json::json!({
+            "action": "setSetting",
+            "id": "mlm2proWifiSsid",
+            "value": { "text": "OTHER" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    let accepted = secure
+        .post(format!("{tbase}/api/action"))
+        .header(COOKIE, &secure_cookie)
+        .header(ORIGIN, &tbase)
+        .json(&serde_json::json!({
+            "action": "setSetting",
+            "id": "mlm2proWifiSsid",
+            "value": { "text": "OTHER" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        harness.ctx.get_settings().monitors.mlm2pro.native_wifi.wifi_ssid,
+        "OTHER"
+    );
+
+    // The password is write-only: after a write over HTTPS it still never
+    // comes back, and the row says "Set".
+    let wrote = secure
+        .post(format!("{tbase}/api/action"))
+        .header(COOKIE, &secure_cookie)
+        .header(ORIGIN, &tbase)
+        .json(&serde_json::json!({
+            "action": "setSetting",
+            "id": "mlm2proWifiPassword",
+            "value": { "text": "TOPSECRET" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrote.status(), reqwest::StatusCode::OK);
+    let tls_state: serde_json::Value = secure
+        .get(format!("{tbase}/api/settings"))
+        .header(COOKIE, &secure_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tls_json = serde_json::to_string(&tls_state).unwrap();
+    assert!(!tls_json.contains("TOPSECRET"), "the password came back");
+    assert!(tls_json.contains("\"Set\""), "the row shows the status");
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[tokio::test]
+async fn video_ranges_work_over_https_too() {
+    let harness = start_harness("tls-video", Duration::from_secs(5)).await;
+    let Some(clip) =
+        crate::video::clip_tests::sample_clip(&harness.dir, "web-tls-range", "64x64", 5, 10)
+    else {
+        eprintln!("skipped: no ffmpeg for the sample clip");
+        return;
+    };
+    let mut stored = StoredShot::new(
+        "shot-tls-range".into(),
+        std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        shot_record(1),
+    );
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1))
+        .unwrap()
+        .expect("clip attached");
+    harness.ctx.load_shot_store();
+    let secure = tls_client(&harness);
+    let tbase = tls_base(&harness);
+    let cookie = pair_on(&secure, &tbase, &format!("https://127.0.0.1:{}", harness.server.port), &harness).await;
+    let url = format!("{tbase}/api/video/shot-tls-range/1");
+    let full = wait_video_ready(&secure, &cookie, &url).await;
+    assert_eq!(full.status(), reqwest::StatusCode::OK);
+    let total = full.bytes().await.unwrap().len();
+    let partial = secure
+        .get(&url)
+        .header(COOKIE, &cookie)
+        .header(hyper::header::RANGE, "bytes=0-0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        partial.headers().get("content-range").unwrap(),
+        format!("bytes 0-0/{total}").as_str()
+    );
+    let _ = std::fs::remove_file(&clip);
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[tokio::test]
+async fn forget_all_closes_both_kinds_of_streams() {
+    let harness = start_harness("tls-forget", Duration::from_secs(5)).await;
+    let plain = client();
+    let secure = tls_client(&harness);
+    let tbase = tls_base(&harness);
+    let plain_cookie = pair_on(&plain, &harness.base, &harness.base, &harness).await;
+    let secure_cookie = pair_on(&secure, &tbase, &format!("https://127.0.0.1:{}", harness.server.port), &harness).await;
+
+    let plain_stream = plain
+        .get(harness.url("/events"))
+        .header(COOKIE, &plain_cookie)
+        .send()
+        .await
+        .unwrap();
+    let secure_stream = secure
+        .get(format!("{tbase}/events"))
+        .header(COOKIE, &secure_cookie)
+        .send()
+        .await
+        .unwrap();
+
+    harness.runtime.forget_all();
+
+    for stream in [plain_stream, secure_stream] {
+        let mut body = stream;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), body.chunk()).await {
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(_))) => continue,
+                other => panic!("a stream survived forget-all: {other:?}"),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+// ── Phone-triggered update (K) ──────────────────────────────────────────────
+
+/// An offer the way the updater builds one: with or without the archive and
+/// its sums, which is what decides whether this installation can replace
+/// itself (K6).
+fn update_offer(asset: Option<&str>) -> crate::updates::UpdateInfo {
+    crate::updates::UpdateInfo {
+        tag_name: "v9.9.9".into(),
+        html_url: "https://example.invalid/release".into(),
+        asset_name: asset.map(String::from),
+        asset_url: asset.map(|name| format!("https://example.invalid/{name}")),
+        sha256sums_url: asset.map(|_| "https://example.invalid/sha256sums.txt".into()),
+        body: Some("Release notes body.".into()),
+        is_prerelease: false,
+    }
+}
+
+async fn post_update_action(
+    secure: &reqwest::Client,
+    tbase: &str,
+    origin: &str,
+    cookie: &str,
+    payload: serde_json::Value,
+) -> reqwest::Response {
+    secure
+        .post(format!("{tbase}/api/action"))
+        .header(COOKIE, cookie)
+        .header(ORIGIN, origin)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_update_card_is_https_only_and_plain_http_gets_no_version() {
+    let harness = start_harness("upd-https", Duration::from_secs(5)).await;
+    let plain = client();
+    let plain_cookie = pair(&harness).await;
+    let body: serde_json::Value = plain
+        .get(harness.url("/api/state"))
+        .header(COOKIE, &plain_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["update"]["state"], "https-only");
+    assert_eq!(body["update"]["installed"], "");
+    assert!(body["update"]["available"].is_null());
+    assert_eq!(body["update"]["can_install"], serde_json::Value::Bool(false));
+
+    // The actions themselves refuse the plain scheme, with the reason.
+    let refusal = post_update_action(
+        &plain,
+        &harness.base,
+        &harness.base,
+        &plain_cookie,
+        serde_json::json!({ "action": "updateCheck" }),
+    )
+    .await;
+    assert_eq!(refusal.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Over HTTPS the same page carries the installed version and no offer.
+    let secure = tls_client(&harness);
+    let tbase = tls_base(&harness);
+    let origin = format!("https://127.0.0.1:{}", harness.server.port);
+    let cookie = pair_on(&secure, &tbase, &origin, &harness).await;
+    let body: serde_json::Value = secure
+        .get(format!("{tbase}/api/state"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(body["update"]["installed"], "");
+    assert_eq!(body["update"]["state"], "idle");
+    assert!(body["update"]["available"].is_null());
+    assert_eq!(body["update"]["can_install"], serde_json::Value::Bool(false));
+    // No check has run yet: no outcome, and nothing to say about one.
+    assert!(body["update"]["outcome"].is_null());
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// The phone's update card says what an empty channel holds: the stable
+/// channel before its first full release is "no-release" — the page's "No
+/// stable release yet" — never up to date.
+#[tokio::test]
+async fn the_update_card_says_when_the_channel_is_empty() {
+    let harness = start_harness("upd-empty", Duration::from_secs(5)).await;
+    let secure = tls_client(&harness);
+    let tbase = tls_base(&harness);
+    let origin = format!("https://127.0.0.1:{}", harness.server.port);
+    let cookie = pair_on(&secure, &tbase, &origin, &harness).await;
+    async fn outcome(secure: &reqwest::Client, tbase: &str, cookie: &str) -> serde_json::Value {
+        let body: serde_json::Value = secure
+            .get(format!("{tbase}/api/state"))
+            .header(COOKIE, cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        body["update"]["outcome"].clone()
+    }
+    // The stable channel with no full release: the page's "No stable
+    // release yet" case, carried as "no-release".
+    harness.ctx.update_ui(|ui| {
+        ui.update_outcome = Some(crate::state::UpdateOutcome::NoReleaseOnChannel)
+    });
+    assert_eq!(outcome(&secure, &tbase, &cookie).await, serde_json::json!("no-release"));
+    // Up to date on the channel: carried as "up-to-date".
+    harness
+        .ctx
+        .update_ui(|ui| ui.update_outcome = Some(crate::state::UpdateOutcome::UpToDate));
+    assert_eq!(
+        outcome(&secure, &tbase, &cookie).await,
+        serde_json::json!("up-to-date")
+    );
+    // An offer clears the outcome: the card shows the offer, not a note.
+    harness.ctx.update_ui(|ui| {
+        ui.available_update = Some(update_offer(Some("archive.tar.gz")));
+        ui.update_outcome = None;
+    });
+    assert!(outcome(&secure, &tbase, &cookie).await.is_null());
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[tokio::test]
+async fn update_install_refuses_with_a_reason_and_waits_for_busy_work() {
+    let mut harness = start_harness("upd-refuse", Duration::from_secs(5)).await;
+    let secure = tls_client(&harness);
+    let tbase = tls_base(&harness);
+    let origin = format!("https://127.0.0.1:{}", harness.server.port);
+    let cookie = pair_on(&secure, &tbase, &origin, &harness).await;
+    let install = |version: &str| {
+        serde_json::json!({ "action": "updateInstall", "version": version })
+    };
+
+    // Nothing available yet: refused with the reason, not a silent no.
+    let refusal =
+        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
+    assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .contains("No update is available"));
+
+    // An offer, but the page names a version that is no longer the one.
+    harness
+        .ctx
+        .update_ui(|ui| ui.available_update = Some(update_offer(Some("archive.tar.gz"))));
+    let refusal =
+        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.8")).await;
+    assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
+    assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .contains("changed since the page loaded"));
+
+    // The right version, but this installation cannot replace itself (K6).
+    harness
+        .ctx
+        .update_ui(|ui| ui.available_update = Some(update_offer(None)));
+    let refusal =
+        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
+    assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .contains("cannot replace itself"));
+
+    // A good offer, but the computer is busy three ways.
+    harness.ctx.update_ui(|ui| {
+        ui.available_update = Some(update_offer(Some("archive.tar.gz")));
+        ui.update_install_state = crate::state::UpdateInstallState::Downloading {
+            downloaded: 1,
+            total: None,
+        };
+    });
+    let refusal =
+        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
+    assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .contains("already running"));
+
+    harness.ctx.update_ui(|ui| ui.update_install_state = Default::default());
+    harness.ctx.shot_download_started();
+    let refusal =
+        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
+    assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .contains("shot video"));
+    harness.ctx.shot_download_finished();
+
+    harness.ctx.set_putt_in_progress(true);
+    let refusal =
+        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
+    assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .contains("putt"));
+    harness.ctx.set_putt_in_progress(false);
+
+    // The good one goes out as the phone command, and a second trigger while
+    // the backend installs is refused: one update at a time (K1).
+    let ok = post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    assert!(matches!(
+        harness.rx.try_recv(),
+        Ok(BackendCommand::PhoneInstallUpdate { version }) if version == "v9.9.9"
+    ));
+    harness
+        .ctx
+        .update_ui(|ui| ui.update_install_state = crate::state::UpdateInstallState::Installing);
+    let refusal =
+        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+#[test]
+fn the_phone_marker_sits_next_to_the_device_file_and_serves_one_run() {
+    let temp_guard = crate::testdirs::TempDirGuard::new("web-tests-marker");
+    let dir = temp_guard.path().to_path_buf();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The tablet page's device file: the marker must not disturb it, and the
+    // two live side by side so the updater finds both in one place.
+    std::fs::write(dir.join("web-tablet.json"), b"{}").unwrap();
+    assert_eq!(
+        crate::update_marker::path(&dir),
+        dir.join("web-update.json")
+    );
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+    crate::backend::write_marker_for_phone(&ctx, "v9.9.9");
+    let written = std::fs::read_to_string(crate::update_marker::path(&dir)).unwrap();
+    assert!(written.contains("v9.9.9"));
+    assert!(dir.join("web-tablet.json").exists(), "device file untouched");
+
+    // The run after the restart takes it once, and only for its own version.
+    let taken = crate::update_marker::take_valid(&dir, "v9.9.8");
+    assert_eq!(taken, None, "another version's marker is ignored");
+    assert!(!crate::update_marker::path(&dir).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_port_someone_else_holds_refuses_with_a_reason() {
+    // The holder takes the port the way the server binds it — a live
+    // dual-stack listener — so the conflict is real on every platform: a
+    // v4-only loopback holder does not block the server's [::] bind on
+    // Windows, and there the test would pin nothing.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let holder = server::try_bind_ipv6(port).expect("the free port binds");
+    let temp_guard = crate::testdirs::TempDirGuard::new("web-tests-port");
+    let dir = temp_guard.path().to_path_buf();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+    let runtime = WebRuntime::new(&dir);
+    let videos = video::VideoService::new(ctx.clone());
+    let app = std::sync::Arc::new(server::App::new(ctx, runtime, videos));
+    let result = server::start(app, port);
+    assert!(result.is_err(), "a held port must not silently fail open");
+    drop(holder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The settings numbers come off the drivers as f32, and read back as f64
+/// they carry noise (`0.7` as `0.699999988079071`). The page shows and sends
+/// the number the desktop shows, and a write lands clean.
+#[test]
+fn noisy_numbers_round_to_the_value_the_desktop_shows() {
+    assert_eq!(crate::web::specs::round_value(0.699999988079071), 0.7);
+    assert_eq!(crate::web::specs::round_value(10.00000011920929), 10.0);
+    assert_eq!(crate::web::specs::round_value(-2.500000059604645), -2.5);
+    assert_eq!(crate::web::specs::round_value(2600.0), 2600.0);
+
+    let specs = crate::web::specs::specs();
+    let angle = specs.iter().find(|spec| spec.id == "sgoTargetAngle").unwrap();
+    let noisy = crate::web::actions::ActionValue {
+        text: None,
+        bool: None,
+        number: Some(2.500000059604645),
+        list: None,
+    };
+    let landed = crate::web::specs::validate(angle, &noisy).unwrap();
+    assert_eq!(landed, serde_json::json!(2.5));
+}
+
+/// Every literal `$("id")` the page script reaches for must exist in the
+/// page: the read model and the write list are pinned by their own tests, but
+/// a typo in an id would only show up on a device — this scan catches it here.
+/// Template-literal ids (`$(`tab-${tab}`)`) build their names at run time and
+/// are not scanned.
+#[test]
+fn every_id_the_page_script_uses_exists_in_the_page() {
+    let js = include_str!("assets/app.js");
+    let html = include_str!("assets/index.html");
+    let mut missing = Vec::new();
+    for (line_no, line) in js.lines().enumerate() {
+        let bytes = line.as_bytes();
+        for i in 0..bytes.len().saturating_sub(1) {
+            if bytes[i] != b'$' || bytes[i + 1] != b'(' {
+                continue;
+            }
+            // A call on its own, not the tail of a longer identifier.
+            let prev = if i == 0 { ' ' } else { bytes[i - 1] as char };
+            if prev.is_ascii_alphanumeric() || prev == '_' || prev == '$' {
+                continue;
+            }
+            let Some(rest) = line.get(i + 2..) else { continue };
+            let Some(inner) = rest.strip_prefix('"') else { continue };
+            let Some(end) = inner.find('"') else { continue };
+            let id = &inner[..end];
+            if !html.contains(&format!("id=\"{id}\"")) {
+                missing.push((line_no + 1, id.to_string()));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "app.js refers to ids the page does not have: {missing:?}"
+    );
+}
+
+/// The page's strict rule: nothing is ever built as a string of markup. Every
+/// name and value goes in through textContent, so a scan of the two scripts
+/// keeps the rule true as the page grows.
+#[test]
+fn the_page_scripts_never_inject_markup() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for asset in ["src/web/assets/app.js", "src/web/assets/boot-error.js"] {
+        let path = root.join(asset);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        for forbidden in [
+            ".innerHTML",
+            ".outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "new Function(",
+        ] {
+            assert!(
+                !src.contains(forbidden),
+                "{asset} contains {forbidden:?}: the page is textContent only"
+            );
+        }
+    }
+}
+
+/// The video player is the page's own: no native controls attribute on any
+/// video element, no full-screen or AirPlay affordance anywhere in the page,
+/// and the icons stay inline SVG (strict CSP, no external assets).
+#[test]
+fn the_video_player_stays_a_page_player() {
+    let html = include_str!("assets/index.html");
+    let mut rest = html;
+    let mut videos = 0;
+    while let Some(at) = rest.find("<video") {
+        rest = &rest[at + 1..];
+        let Some(close) = rest.find('>') else { break };
+        let tag = &rest[..close];
+        videos += 1;
+        assert!(
+            !tag.to_ascii_lowercase().contains("controls"),
+            "a video element must not use the native controls: {tag}"
+        );
+        assert!(
+            !tag.to_ascii_lowercase().contains("fullscreen"),
+            "a video element must not offer full screen: {tag}"
+        );
+    }
+    assert!(videos >= 2, "the player carries one and a paired video");
+    let js = include_str!("assets/app.js");
+    for forbidden in ["Fullscreen", "fullscreen", "AirPlay", "airplay"] {
+        assert!(
+            !js.contains(forbidden),
+            "app.js mentions {forbidden:?}: the player offers no full screen or AirPlay"
+        );
+    }
+}
+
+/// The page's frame numbers follow the clip being shown's own frame rate:
+/// the Impact Vision clip is not the swing clip's, and counting it with
+/// the shot's one rate showed the wrong frames and slider.
+#[test]
+fn the_pages_frame_rate_is_the_shown_clips_own() {
+    let js = include_str!("assets/app.js");
+    let Some(at) = js.find("function clipFps()") else {
+        panic!("app.js has no clipFps()");
+    };
+    let body = js[at + "function clipFps()".len()..]
+        .split("function ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        body.contains("v.angle === videoAngle"),
+        "clipFps must read the shown clip's entry: {body}"
+    );
+    assert!(
+        body.contains("video.fps"),
+        "clipFps must read the clip's own fps: {body}"
+    );
+}
+
+/// Two regressions pinned together, both found on a real session:
+/// the shot row's tap view is filled when the row is created, so a past
+/// shot never opens empty (and a shot with no measured values says so), and
+/// the short-landscape overlay only fills the single view, so the pair keeps
+/// its two pictures side by side at 844x390.
+#[test]
+fn a_past_shot_tap_never_opens_empty_and_the_pair_keeps_two_pictures() {
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains("const details = element(\"div\", \"shot-details\");"),
+        "the shot row's details node must exist from row creation, not on tap"
+    );
+    assert!(
+        !js.contains("details: null,"),
+        "a row with details null can never be filled before the first tap"
+    );
+    assert!(
+        js.contains("No measured values for this shot."),
+        "a shot with nothing measured must say so instead of opening empty"
+    );
+    assert!(
+        js.contains("classList.add(\"paired\")") && js.contains("classList.remove(\"paired\")"),
+        "the modal must carry .paired for the pair and lose it for the single view"
+    );
+    let css = include_str!("assets/app.css");
+    assert!(
+        css.contains(".video-modal:not(.paired) video {"),
+        "the short-landscape overlay must not hit the pair's videos"
+    );
+    assert!(
+        !css.contains(".video-modal video { position: absolute;"),
+        "the unscoped overlay rule would stack the pair on top of itself"
+    );
+}
+
+/// A page left open across a computer restart reconnects but keeps running
+/// the script it loaded: the old behaviour would then never go away. The page
+/// therefore compares the script the server serves with its own once per
+/// successful state fetch (boot and reconnect) and reloads a single time per
+/// change — the sessionStorage mark is what turns "a time" into "once".
+#[test]
+fn the_page_reloads_once_when_the_server_serves_a_new_script() {
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains("const RUNNING_SCRIPT"),
+        "the running script must be captured at boot"
+    );
+    assert!(
+        js.contains("reloadOnceForNewScript();"),
+        "the check must run on every successful state fetch"
+    );
+    let start = js
+        .find("async function fetchState()")
+        .expect("fetchState exists");
+    let end = start + js[start..].find("function closeEvents").expect("closeEvents");
+    assert!(
+        js[start..end].contains("reloadOnceForNewScript();"),
+        "the reload check belongs inside fetchState, on boot and on reconnect"
+    );
+    assert!(
+        js.contains("mlm2pro-script-reload"),
+        "the once-mark is the sessionStorage key"
+    );
+    assert!(
+        js.contains("location.reload()"),
+        "a changed script reloads the page"
+    );
+}
+
+/// The page's wait for a preparing clip: the first retry comes quickly (the
+/// first request may have given up on a remux still running), then it backs
+/// off to every 2 s. The pair probes and retries each clip on its own, so a
+/// clip that needs a real conversion never holds back the other.
+#[test]
+fn a_preparing_clip_is_retried_quickly_then_slower_and_the_pair_never_waits() {
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains("prepAttempt === 0 ? 500 : 2000"),
+        "the single view's first retry must be quick"
+    );
+    assert!(
+        js.contains("attempt === 0 ? 500 : 2000"),
+        "the pair's first retry must be quick"
+    );
+    let start = js
+        .find("async function openVideoAuto(shot, want")
+        .expect("openVideoAuto exists");
+    let end = start + js[start..].find("function render()").expect("render exists");
+    let pair_section = &js[start..end];
+    assert!(
+        pair_section.contains("const setClip = async (index, angle)"),
+        "each clip of the pair must probe and retry on its own"
+    );
+    assert!(
+        pair_section.contains("setClip(0, 1)") && pair_section.contains("setClip(1, 2)"),
+        "both clips of the pair go through the per-clip path"
+    );
+    assert!(
+        !pair_section.contains("const probes = await Promise.all"),
+        "the pair must not gate both clips on one Promise of raw probes"
+    );
+}
+
+/// The video window's own gestures: a swipe down closes it through the same
+/// path as the ✕, a tap toggles play/pause through the same path as the round
+/// button, and neither may drag the page behind or start Safari's
+/// pull-to-refresh. The picture, its title and the black around them are the
+/// touch surface; the scrub bar, its buttons and pills keep their own touch.
+#[test]
+fn the_video_window_swipes_closed_and_taps_toggle_play() {
+    let js = include_str!("assets/app.js");
+    let css = include_str!("assets/app.css");
+    let html = include_str!("assets/index.html");
+
+    // The swipe's release closes through closeVideo — the ✕'s own path — or
+    // springs the picture home; nothing else may end the gesture.
+    let up_start = js
+        .find("$(\"video-modal\").addEventListener(\"pointerup\"")
+        .expect("the swipe tracks pointerup on the modal");
+    let up_end = up_start
+        + js[up_start..]
+            .find("$(\"video-modal\").addEventListener(\"pointercancel\"")
+            .expect("the swipe tracks pointercancel too");
+    let release = &js[up_start..up_end];
+    assert!(
+        release.contains("closeVideo();"),
+        "a swipe past the threshold must close through closeVideo, the ✕'s path"
+    );
+    assert!(
+        release.contains("springSwipeBack();"),
+        "a swipe released short must spring the picture home"
+    );
+
+    // The close threshold sits in the requested 80-100 px band.
+    assert!(
+        js.contains("const SWIPE_CLOSE_PX = 90;"),
+        "the swipe-close distance stays within 80-100 px"
+    );
+
+    // Vertical intent only, and one pointer at a time: a second finger is a
+    // pinch and cancels the gesture instead of steering it.
+    assert!(
+        js.contains("dy > 0 && dy > Math.abs(dx)"),
+        "only a clearly downward drag engages the swipe"
+    );
+    assert!(
+        js.contains("cancelSwipeGesture();"),
+        "a second finger (a pinch) must cancel the gesture"
+    );
+
+    // The controls keep their own touch: no gesture starts on the bar, its
+    // buttons and pills, or the ✕.
+    let guard_start = js
+        .find("function swipeCanStart(target)")
+        .expect("the swipe has a start-target guard");
+    let guard_end = guard_start
+        + js[guard_start..]
+            .find("\n}")
+            .expect("the guard function closes");
+    let guard = &js[guard_start..guard_end];
+    assert!(guard.contains("#video-bottom"), "no swipe may start on the control bar");
+    assert!(guard.contains("button"), "no swipe may start on a button");
+    assert!(guard.contains("input"), "no swipe may start on the scrubber");
+
+    // The tap is the play button's path, and the pair stays in step.
+    assert!(
+        js.contains("function toggleVideoPlayback()"),
+        "the tap and the round button share one play/pause path"
+    );
+    assert!(
+        js.contains("videos.some((video) => video.paused)"),
+        "the pair starts or pauses together, never splitting"
+    );
+    assert!(
+        js.contains("$(\"video\").addEventListener(\"click\", videoTapped);")
+            && js.contains("$(\"video-b\").addEventListener(\"click\", videoTapped);"),
+        "a tap on either picture of the pair toggles playback"
+    );
+    assert!(
+        js.contains("if (swipeMoved) return;"),
+        "a movement past the slop must not read as a tap"
+    );
+
+    // The page behind stays put: no browser gesture under the picture, and
+    // the scroll lock also stops overscroll and Safari's pull-to-refresh. The
+    // touch-action none sits on the swipe surfaces (picture, pair, title) and
+    // deliberately not on the control bar, so the scrubber still drags.
+    assert!(
+        css.contains(".video-modal video,") && css.contains(".video-pair,")
+            && css.contains(".video-title {") && css.contains("touch-action: none;"),
+        "the picture, pair and title must carry touch-action none"
+    );
+    assert!(
+        css.contains("html.page-locked { overflow: hidden; overscroll-behavior: none; }"),
+        "the scroll lock must also stop overscroll / pull-to-refresh"
+    );
+
+    // The flash node exists in the page and is drawn by the stylesheet —
+    // nothing is ever injected (the page's textContent-only rule).
+    assert!(
+        html.contains("id=\"video-flash\""),
+        "the play/pause flash node must exist in the page"
+    );
+    assert!(
+        css.contains(".video-flash") && css.contains("@keyframes video-flash-pop"),
+        "the flash must be styled and animated by the stylesheet"
+    );
+}
+
+/// The card levels the script cycles through and the styles that draw them
+/// are one contract: a level the CSS does not know would paint the Full page
+/// under a Compact or Dots name, and a style for a level the script never
+/// offers would be dead code.
+#[test]
+fn the_card_levels_match_the_styles_that_draw_them() {
+    let js = include_str!("assets/app.js");
+    let css = include_str!("assets/app.css");
+    let start = js
+        .find("const CARD_LEVELS = [")
+        .expect("app.js declares the card levels");
+    let end = js[start..].find(']').expect("the level list closes");
+    let mut offered = Vec::new();
+    let mut rest = &js[start..start + end];
+    while let Some(at) = rest.find('"') {
+        rest = &rest[at + 1..];
+        let Some(close) = rest.find('"') else { break };
+        offered.push(rest[..close].to_owned());
+        rest = &rest[close + 1..];
+    }
+    assert_eq!(offered, vec!["full", "compact", "dots"]);
+
+    let mut rest = css;
+    let mut styled = Vec::new();
+    while let Some(at) = rest.find("data-cards=\"") {
+        rest = &rest[at + "data-cards=\"".len()..];
+        let name: String = rest.chars().take_while(|c| *c != '"').collect();
+        rest = &rest[name.len()..];
+        if !styled.contains(&name) {
+            styled.push(name);
+        }
+    }
+    assert!(!styled.is_empty(), "app.css styles the card levels");
+    for name in &styled {
+        assert!(
+            offered.contains(name),
+            "app.css styles a card level the page never offers: {name}"
+        );
+    }
+    for needed in ["compact", "dots"] {
+        assert!(
+            styled.contains(&needed.to_string()),
+            "app.css never styles the {needed} level"
+        );
+    }
+}
+
+#[test]
+fn the_https_handoff_opens_only_when_the_secure_side_answers() {
+    let js = include_str!("assets/app.js");
+    let css = include_str!("assets/app.css");
+    let server = include_str!("server.rs");
+    let dto = include_str!("dto.rs");
+
+    // The offer exists only on the plain-HTTP page, and only when the
+    // computer says the secure half is answering. The HTTP-only page keeps
+    // its plain refusal: no link, no code request.
+    assert!(
+        js.contains("location.protocol === \"http:\" && !!state && state.https_available === true"),
+        "the handoff link is a plain-HTTP-page offer gated on https_available"
+    );
+    let helper_start = server
+        .find("fn https_available(&self) -> bool")
+        .expect("the server decides https_available");
+    let helper = &server[helper_start..helper_start + 400];
+    assert!(
+        helper.contains("WebTlsMode::HttpOnly") && helper.contains("tls_config().is_some()"),
+        "https_available refuses in HTTP-only mode and without a certificate"
+    );
+    assert!(
+        dto.contains("pub https_available: bool"),
+        "the read model carries the flag to the page"
+    );
+
+    // The code is asked for on the tap, never rendered into the page ahead
+    // of time: the button POSTs first and builds the link from the answer.
+    let open_start = js
+        .find("async function openOverHttps(button)")
+        .expect("the page has the handoff opener");
+    let exchange_start = js[open_start..]
+        .find("async function exchangeHandoff")
+        .map(|at| open_start + at)
+        .expect("the page has the handoff exchange");
+    let open = &js[open_start..exchange_start];
+    assert!(
+        open.contains("method: \"POST\"") && open.contains("\"/api/handoff\""),
+        "the code is requested with a POST when the link is tapped"
+    );
+    assert!(
+        open.contains("body.code") && open.contains("https://${location.host}/#handoff-"),
+        "the link is built from the freshly requested code, on the same host"
+    );
+
+    // A secure locked row over plain HTTP, and the HTTPS-only update hint,
+    // both carry the offer; the phone is told, next to the link, that it
+    // may warn once about the self-signed certificate.
+    assert!(
+        js.contains("field.secure && httpsHandoffAvailable()"),
+        "a secure locked row offers the handoff over plain HTTP"
+    );
+    assert!(
+        js.contains("Continue over HTTPS to update"),
+        "the HTTPS-only update hint offers the handoff too"
+    );
+    assert!(
+        js.contains("self-signed certificate"),
+        "the one-time certificate warning is noted beside the link"
+    );
+    assert!(css.contains(".https-handoff"), "the page styles the handoff link");
+
+    // The fragment is distinct from the pairing code's digits, is spent only
+    // on the secure scheme, and leaves the address before anything runs.
+    assert!(
+        js.contains("^#handoff-([0-9a-f]{64})-(home|shots|settings)$"),
+        "the handoff fragment carries the code and the view, distinct from the pairing digits"
+    );
+    assert!(
+        js.contains("location.protocol === \"https:\""),
+        "the fragment is spent only on the secure scheme"
+    );
+    let boot_start = js
+        .find("(async () => {")
+        .expect("the page boots");
+    let boot = &js[boot_start..boot_start + js[boot_start..].find("})()").unwrap()];
+    let replace = boot
+        .find("history.replaceState")
+        .expect("the boot clears the address");
+    let spend = boot
+        .find("await exchangeHandoff(handoff[1], handoff[2])")
+        .expect("the boot spends the code");
+    assert!(
+        replace < spend,
+        "the code leaves the address before the exchange runs"
+    );
+
+    // An expired or spent code lands on the normal pairing screen with a
+    // plain message: no separate error page, no silent retry.
+    assert!(
+        js.contains("showPair(body.error || \"That link has expired or was already used. Pair this device again.\")"),
+        "a dead code lands on the pairing screen with a plain message"
+    );
+
+    // The route sits before the authorized gate: the secure half spends a
+    // code without a session yet, and both halves keep the page's own
+    // Origin and JSON-POST checks.
+    let route = server
+        .find("if path == \"/api/handoff\"")
+        .expect("the server routes the handoff");
+    let gate = server
+        .find("if !self.authorized(req.headers())")
+        .expect("the server has the authorized gate");
+    assert!(
+        route < gate,
+        "the handoff route runs before the session gate: the exchange has no session yet"
+    );
+    let handler_start = server
+        .find("async fn handoff(self, req: Request<Incoming>)")
+        .expect("the server has the handoff handler");
+    let handler_end = server[handler_start..]
+        .find("async fn action(self, req: Request<Incoming>)")
+        .map(|at| handler_start + at)
+        .expect("the handoff handler ends before the action handler");
+    let handler = &server[handler_start..handler_end];
+    assert!(
+        handler.contains("net::origin_allowed(req.headers(), self.secure)"),
+        "the handoff keeps the Origin check of the page's own scheme"
+    );
+    assert!(
+        handler.contains("session_cookie_value(true, &token)"),
+        "the exchange answers with the Secure cookie"
+    );
+
+    // The code, the token and the address never reach the log: nothing in
+    // the handoff handler formats anything — every logged line is a plain
+    // string that names the event and nothing else.
+    assert!(
+        !handler.contains("format!"),
+        "the handoff logs never interpolate the code, the token or the address"
+    );
+}
+
+/// The whole handoff over the wire: a plain-HTTP device asks for its code,
+/// the HTTPS side spends it for a Secure session on the same device record,
+/// and the rules hold — single use, no code for an unpaired caller, no code
+/// from another site's Origin, and no offer at all when the secure half
+/// cannot answer.
+#[tokio::test]
+async fn the_handoff_continues_a_plain_session_over_https() {
+    let harness =
+        start_harness_in_mode("handoff-e2e", crate::settings::WebTlsMode::HttpsFallback).await;
+    let plain = client();
+    let http_cookie = pair(&harness).await;
+    // The first plain read builds the snapshot, which asks whether HTTPS can
+    // answer: that is when the certificate is made on the spot.
+    let tbase = tls_base(&harness);
+    let secure = tls_client(&harness);
+
+    // The plain page is told the secure half answers.
+    let state = plain
+        .get(harness.url("/api/state"))
+        .header(COOKIE, &http_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state.status(), reqwest::StatusCode::OK);
+    assert!(
+        state.text().await.unwrap().contains("\"https_available\":true"),
+        "the plain page is told HTTPS is available"
+    );
+
+    // An unpaired caller cannot ask for a code.
+    let unauthed = plain
+        .post(harness.url("/api/handoff"))
+        .header(ORIGIN, harness.base.clone())
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthed.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // The paired device asks for its code, from the page's own Origin.
+    let issued = plain
+        .post(harness.url("/api/handoff"))
+        .header(COOKIE, &http_cookie)
+        .header(ORIGIN, harness.base.clone())
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = issued.json().await.unwrap();
+    let code = body["code"].as_str().expect("the code");
+    assert_eq!(code.len(), 64, "the code is high-entropy, not a pairing code");
+    assert!(
+        code.bytes().all(|b| b.is_ascii_hexdigit()),
+        "the code is hex, unlike the pairing digits"
+    );
+
+    // The HTTPS side spends it for a Secure session: no cookie needed, only
+    // the code and this page's own Origin.
+    let spent = secure
+        .post(format!("{tbase}/api/handoff"))
+        .header(ORIGIN, tbase.clone())
+        .json(&serde_json::json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spent.status(), reqwest::StatusCode::OK);
+    let secure_cookie = spent
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .find_map(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("the secure cookie")
+        .to_string();
+    assert!(
+        secure_cookie.starts_with("__Host-"),
+        "the Secure cookie keeps its __Host- name"
+    );
+
+    // The Secure session works over HTTPS, and the plain session keeps
+    // working over HTTP: one device record, both schemes.
+    let over_tls = secure
+        .get(format!("{tbase}/api/state"))
+        .header(COOKIE, &secure_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_tls.status(), reqwest::StatusCode::OK);
+    let over_http = plain
+        .get(harness.url("/api/state"))
+        .header(COOKIE, &http_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_http.status(), reqwest::StatusCode::OK);
+
+    // The code is single use: spending it again is refused with the plain
+    // message the page shows on the pairing screen.
+    let again = secure
+        .post(format!("{tbase}/api/handoff"))
+        .header(ORIGIN, tbase.clone())
+        .json(&serde_json::json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let again_body: serde_json::Value = again.json().await.unwrap();
+    assert_eq!(
+        again_body["error"].as_str(),
+        Some("That link has expired or was already used.")
+    );
+
+    // An unknown code meets the same refusal.
+    let unknown = secure
+        .post(format!("{tbase}/api/handoff"))
+        .header(ORIGIN, tbase.clone())
+        .json(&serde_json::json!({ "code": "0".repeat(64) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // The Origin check holds on the plain half too: another site cannot
+    // drive it, code or no code.
+    let wrong_origin = plain
+        .post(harness.url("/api/handoff"))
+        .header(COOKIE, &http_cookie)
+        .header(ORIGIN, "https://evil.example")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // With the connection choice on HTTP-only, the offer disappears: the
+    // page is never told HTTPS is available.
+    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpOnly);
+    let fresh = client();
+    let plain_state = fresh
+        .get(harness.url("/api/state"))
+        .header(COOKIE, &http_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_state.status(), reqwest::StatusCode::OK);
+    assert!(
+        plain_state.text().await.unwrap().contains("\"https_available\":false"),
+        "HTTP-only mode offers no handoff"
+    );
+}
+
+/// The HEVC no-frame watchdog judges the pair, not only the first clip: a
+/// stuck picture in either clip is a failure, and the second clip is only
+/// judged once it actually has a src — one still preparing has its own
+/// retries and must not trigger the fallback.
+#[test]
+fn the_hevc_watchdog_judges_both_clips_of_the_pair() {
+    // A Windows checkout writes the assets with CRLF; the scan is LF-based.
+    let js = include_str!("assets/app.js").replace("\r\n", "\n");
+    let start = js
+        .find("function startHevcWatchdog()")
+        .expect("the page has the HEVC watchdog");
+    let end = start + js[start..].find("\n}\n").expect("the watchdog ends");
+    let body = &js[start..end];
+    assert!(
+        body.contains("stuck($(\"video\"))"),
+        "the watchdog judges the first clip"
+    );
+    assert!(
+        body.contains("second.hasAttribute(\"src\")") && body.contains("videoPaired"),
+        "the watchdog judges the second clip of the pair, once it has a src"
+    );
+    assert!(
+        body.contains("hevcFallback();"),
+        "a stuck picture in either clip falls back once"
+    );
 }

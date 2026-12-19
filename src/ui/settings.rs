@@ -6,7 +6,10 @@ use crate::launch_monitor::mlm2pro::ConnectionMode as Mlm2ProConnectionMode;
 use crate::launch_monitor::mlm2xpro::mode::ConnectionMode as Mlm2xProConnectionMode;
 use crate::logger::LogLevel;
 use crate::launch_monitor::LaunchMonitorKind;
-use crate::settings::{write_path, AppSettings, AppTheme, RapsodoModel, ReplayLayout, Simulator};
+use crate::settings::{
+    write_path, AppSettings, AppTheme, HomeCardsState, HomeDensity, HwAccelChoice, RapsodoModel,
+    ReplayLayout, Simulator, WebTlsMode,
+};
 use crate::state::{RelayStatus, UiState};
 use crate::ui::form::{
     self, changed_count, check_row, combo, note, record_undo, restore_in, setting_row,
@@ -33,6 +36,9 @@ enum Section {
     Monitor(usize),
     Putting,
     Video,
+    /// The Home page's own cards: the two lists' density and where the
+    /// status cards live.
+    Home,
     Tablet,
     Debug,
 }
@@ -49,6 +55,7 @@ impl Section {
         all.extend(placed(SectionPlacement::AfterLaunchMonitor));
         all.extend([Self::Putting, Self::Video]);
         all.extend(placed(SectionPlacement::AfterVideo));
+        all.push(Self::Home);
         all.push(Self::Tablet);
         all.push(Self::Debug);
         all
@@ -62,6 +69,7 @@ impl Section {
             Self::Monitor(i) => app.monitor_panel.settings_sections()[i].title,
             Self::Putting => "Putting",
             Self::Video => "Video",
+            Self::Home => "Home",
             Self::Tablet => "Phone & Tablet Page",
             Self::Debug => "Debug",
         }
@@ -89,6 +97,7 @@ impl Section {
             }
             Self::Putting => render_putting(app, ui, state),
             Self::Video => render_video(app, ui, state),
+            Self::Home => render_home(app, ui, state),
             Self::Tablet => render_tablet(app, ui, state),
             Self::Debug => render_debug(app, ui, state),
         }
@@ -105,6 +114,7 @@ impl Section {
             Self::Monitor(i) => app.monitor_panel.settings_sections()[i].restore,
             Self::Putting => PUTTING_RESTORE,
             Self::Video => VIDEO_RESTORE,
+            Self::Home => HOME_RESTORE,
             Self::Tablet => TABLET_RESTORE,
             Self::Debug => DEBUG_RESTORE,
         }
@@ -118,6 +128,7 @@ impl Section {
             Self::LaunchMonitor => Some(TextSection::LaunchMonitor),
             Self::Putting => Some(TextSection::Putting),
             Self::Monitor(i) => Some(TextSection::Monitor(i)),
+            Self::Application => Some(TextSection::Appearance),
             _ => None,
         }
     }
@@ -127,11 +138,19 @@ impl Section {
 pub(super) const APPLICATION_RESTORE: &[&str] = &[
     "/ApplicationSettings/Theme",
     "/ApplicationSettings/DarkTheme",
-    "/ApplicationSettings/HighContrast",
+    "/ApplicationSettings/ContrastLevel",
     "/ApplicationSettings/UiScalePercent",
+    // The custom theme names (typed boxes have no row of their own restore
+    // button; they count towards the section's "N changed" like the rest).
+    "/ApplicationSettings/CustomThemes/0/Name",
+    "/ApplicationSettings/CustomThemes/1/Name",
+    "/ApplicationSettings/CustomThemes/2/Name",
 ];
 pub(super) const SIMULATOR_RESTORE: &[&str] = &[
     "/OpenConnect/Simulator",
+    // What each choice remembers: restoring the section forgets it, and the
+    // choices take their defaults again.
+    "/OpenConnect/SimulatorSlots",
     "/OpenConnect/AutoConnect",
     "/OpenConnect/TournamentMode",
     "/OpenConnect/AutoStartGsPro",
@@ -146,7 +165,6 @@ pub(super) const SIMULATOR_RESTORE: &[&str] = &[
 ];
 pub(super) const LAUNCH_MONITOR_RESTORE: &[&str] = &[
     "/LaunchMonitor/AutoStartLaunchMonitor",
-    "/LaunchMonitor/AutoDisarm",
     "/LaunchMonitor/ReconnectInterval",
 ];
 pub(super) const PUTTING_RESTORE: &[&str] = &[
@@ -158,14 +176,112 @@ pub(super) const PUTTING_RESTORE: &[&str] = &[
     "/Putting/KeepPuttingCamOnTop",
     "/Putting/HideExeLogs",
 ];
+pub(super) const HOME_RESTORE: &[&str] = &[
+    "/HomePanels/LastShotPanel/Density",
+    "/HomePanels/ShotsTable/Density",
+    "/HomePanels/CardsState",
+];
+
+/// The Home page's own rows: the two cards' density and where the status
+/// cards live. The value lists are edited in each card's own Customize
+/// popup, on the page they change.
+fn render_home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let densities = HomeDensity::ALL.map(|d| (d, d.label()));
+    let current = app.settings_draft.home_panels.last_shot_panel.density.label();
+    let (_, slot) = setting_row(ui, "Last Shot size:", |ui| {
+        combo(ui, "home_panel_density", current, form::MENU_WIDTH, |ui| {
+            for (density, label) in densities {
+                if ui
+                    .selectable_value(
+                        &mut app.settings_draft.home_panels.last_shot_panel.density,
+                        density,
+                        label,
+                    )
+                    .changed()
+                {
+                    app.settings_dirty = true;
+                }
+            }
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/HomePanels/LastShotPanel/Density"],
+        "",
+    );
+    let current = app.settings_draft.home_panels.shots_table.density.label();
+    let (_, slot) = setting_row(ui, "Shot Data size:", |ui| {
+        combo(ui, "home_table_density", current, form::MENU_WIDTH, |ui| {
+            for (density, label) in densities {
+                if ui
+                    .selectable_value(
+                        &mut app.settings_draft.home_panels.shots_table.density,
+                        density,
+                        label,
+                    )
+                    .changed()
+                {
+                    app.settings_dirty = true;
+                }
+            }
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/HomePanels/ShotsTable/Density"],
+        "",
+    );
+    let states = HomeCardsState::ALL.map(|c| (c, c.label()));
+    let current = app.settings_draft.home_panels.cards_state.label();
+    let (_, slot) = setting_row(ui, "Status cards:", |ui| {
+        combo(ui, "home_cards_state", current, form::MENU_WIDTH, |ui| {
+            for (state_pick, label) in states {
+                if ui
+                    .selectable_value(&mut app.settings_draft.home_panels.cards_state, state_pick, label)
+                    .changed()
+                {
+                    app.settings_dirty = true;
+                }
+            }
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/HomePanels/CardsState"],
+        "",
+    );
+    note(ui, "The value lists of each card are edited in its own Customize popup");
+}
+
 pub(super) const VIDEO_RESTORE: &[&str] = &[
     "/Video/AlignmentGateEnabled",
+    "/Video/OptimizerEnabled",
     "/Video/AutoResumeTiltStream",
     "/Video/AutoDownloadShotVideos",
     "/Video/AutoOpenShotReplay",
     "/Video/AutoLoadShotHistory",
     "/Video/GroupShotsBySession",
     "/Video/ReduceLiveVideo",
+    "/Video/DecodeHardware",
+    "/Video/EncodeHardware",
     "/Video/ReplayAsPopup",
     "/Video/ReplayWaitForBoth",
     "/Video/ReplayView",
@@ -173,6 +289,7 @@ pub(super) const VIDEO_RESTORE: &[&str] = &[
     "/Video/PopupLayout",
     "/Video/PopupLingerSecs",
     "/Video/PopupWindow",
+    "/Video/LastShotLayout",
 ];
 pub(super) const TABLET_RESTORE: &[&str] = &[
     "/Web/Enabled",
@@ -232,41 +349,84 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         .inner_margin(egui::Margin::symmetric(12, 14)),
                 )
                 .show_inside(ui, |ui| {
-                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                        for (i, section) in sections.iter().enumerate() {
-                            let label = section.title(app);
-                            let resp = theme::pill_tab_button(ui, label, active == i, 36.0);
-                            if resp.clicked() {
-                                ui.ctx().data_mut(|d| {
-                                    d.insert_temp(egui::Id::new("settings_tree_active"), i);
-                                    d.insert_temp(egui::Id::new("settings_scroll_target"), i);
-                                });
-                            }
-                            // A dot: this section has text still being typed.
-                            if let Some(text_section) = section.text_section() {
-                                let live = app
-                                    .settings_json
-                                    .live(&state.settings);
-                                if app.text_edits.unsaved_in(live, |s| {
-                                    s == text_section
-                                }) {
-                                    let palette = theme::Palette::of(ui.ctx());
-                                    // Readable on the selected entry, whose
-                                    // fill is the accent itself.
-                                    let dot_color = if active == i {
-                                        palette.on_accent
-                                    } else {
-                                        palette.accent
-                                    };
-                                    let dot = egui::pos2(
-                                        resp.rect.max.x - 12.0,
-                                        resp.rect.center().y,
-                                    );
-                                    ui.painter().circle_filled(dot, 3.5, dot_color);
-                                }
-                            }
-                            ui.add_space(4.0);
-                        }
+                    // Bottom-up: the build line pinned to the column's
+                    // bottom — small, weak, never interactive, the hover
+                    // carrying the whole string — and the section list
+                    // above it in its own scroll area, so the line stays
+                    // visible without scrolling on every section while the
+                    // list scrolls (or tightens to two wrapped lines at a
+                    // narrow zoom) when the window is too short for all of
+                    // it. The line never overlaps a section button and
+                    // never widens the list.
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        let line = crate::updates::build_line();
+                        let muted = theme::Palette::of(ui.ctx()).muted;
+                        let resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(line.clone()).size(11.0).color(muted),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+                        resp.on_hover_text(line);
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_tree_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                // The scroll area's inner ui inherits the
+                                // outer bottom-up layout, which would list
+                                // the sections bottom-first; put them back
+                                // in the tree's own order.
+                                ui.with_layout(
+                                    egui::Layout::top_down_justified(egui::Align::LEFT),
+                                    |ui| {
+                                        for (i, section) in sections.iter().enumerate() {
+                                            let label = section.title(app);
+                                            let resp =
+                                                theme::pill_tab_button(ui, label, active == i, 36.0);
+                                            if resp.clicked() {
+                                                ui.ctx().data_mut(|d| {
+                                                    d.insert_temp(
+                                                        egui::Id::new("settings_tree_active"),
+                                                        i,
+                                                    );
+                                                    d.insert_temp(
+                                                        egui::Id::new("settings_scroll_target"),
+                                                        i,
+                                                    );
+                                                });
+                                            }
+                                            // A dot: this section has text still being typed.
+                                            if let Some(text_section) = section.text_section() {
+                                                let live = app
+                                                    .settings_json
+                                                    .live(&state.settings);
+                                                if app.text_edits.unsaved_in(live, |s| {
+                                                    s == text_section
+                                                }) {
+                                                    let palette = theme::Palette::of(ui.ctx());
+                                                    // Readable on the selected
+                                                    // entry, whose fill is the
+                                                    // accent itself.
+                                                    let dot_color = if active == i {
+                                                        palette.on_accent
+                                                    } else {
+                                                        palette.accent
+                                                    };
+                                                    let dot = egui::pos2(
+                                                        resp.rect.max.x - 12.0,
+                                                        resp.rect.center().y,
+                                                    );
+                                                    ui.painter()
+                                                        .circle_filled(dot, 3.5, dot_color);
+                                                }
+                                            }
+                                            ui.add_space(4.0);
+                                        }
+                                    },
+                                );
+                            });
                     });
                 });
 
@@ -434,10 +594,22 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             sub_heading(left, "Appearance");
             let live = &state.settings.application_settings;
             let mut theme_sel = live.theme;
+            let selected_name = live.theme_display_name(theme_sel);
             let (_, slot) = setting_row(left, "Color Theme:", |ui| {
-                combo(ui, "app_theme", theme_sel.name(), form::MENU_WIDTH, |ui| {
+                combo(ui, "app_theme", &selected_name, form::MENU_WIDTH, |ui| {
                     for option in AppTheme::ALL {
                         ui.selectable_value(&mut theme_sel, option, option.name());
+                    }
+                    // The three custom slots, named by the user; their
+                    // colours are edited in the editor below.
+                    ui.separator();
+                    for option in [AppTheme::Custom1, AppTheme::Custom2, AppTheme::Custom3] {
+                        if ui
+                            .selectable_label(theme_sel == option, live.theme_display_name(option))
+                            .clicked()
+                        {
+                            theme_sel = option;
+                        }
                     }
                 });
             });
@@ -455,13 +627,50 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 &["/ApplicationSettings/Theme"],
                 "",
             );
-            let dark = live.dark_theme;
-            let (_, slot) = check_row(left, |ui| {
-                let mut dark = dark;
-                if ui.checkbox(&mut dark, "Dark Mode").changed() {
-                    change_with_undo(app, |s| s.application_settings.dark_theme = dark);
-                }
+            if live.theme.is_builtin() {
+                let dark = live.dark_theme;
+                let (_, slot) = check_row(left, |ui| {
+                    let mut dark = dark;
+                    if ui.checkbox(&mut dark, "Dark Mode").changed() {
+                        change_with_undo(app, |s| s.application_settings.dark_theme = dark);
+                    }
+                });
+                restore_in(
+                    left,
+                    slot,
+                    &app.ctx,
+                    &state.settings,
+                    &mut app.settings_json,
+                    &mut app.settings_draft,
+                    &mut app.undo,
+                    &["/ApplicationSettings/DarkTheme"],
+                    "",
+                );
+            } else {
+                // A custom theme is one colour set: dark or light follows its
+                // background colour, so the switch has nothing to toggle.
+                left.add_space(6.0);
+                note(
+                    left,
+                    "Dark Mode applies to the built-in themes; a custom theme follows its \
+                     background colour.",
+                );
+            }
+            // The old High Contrast switch is the six-level control now; the
+            // level is the one setting, High the old black/white look.
+            let mut level = live.contrast_level;
+            let (_, slot) = setting_row(left, "Contrast:", |ui| {
+                combo(ui, "contrast_level", level.name(), form::MENU_WIDTH, |ui| {
+                    for option in crate::ui::theme::ContrastLevel::ALL {
+                        ui.selectable_value(&mut level, option, option.name());
+                    }
+                });
             });
+            if level != live.contrast_level {
+                change_with_undo(app, |s| {
+                    s.application_settings.contrast_level = level;
+                });
+            }
             restore_in(
                 left,
                 slot,
@@ -470,34 +679,7 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 &mut app.settings_json,
                 &mut app.settings_draft,
                 &mut app.undo,
-                &["/ApplicationSettings/DarkTheme"],
-                "",
-            );
-            let high_contrast = live.high_contrast;
-            let (_, slot) = check_row(left, |ui| {
-                let mut high_contrast = high_contrast;
-                if ui
-                    .checkbox(&mut high_contrast, "High Contrast")
-                    .on_hover_text(
-                        "Black or white backgrounds, full-strength text and bold outlines. \
-                         Works with every theme in dark and light mode.",
-                    )
-                    .changed()
-                {
-                    change_with_undo(app, |s| {
-                        s.application_settings.high_contrast = high_contrast
-                    });
-                }
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/HighContrast"],
+                &["/ApplicationSettings/ContrastLevel"],
                 "",
             );
         },
@@ -518,6 +700,257 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             });
         },
     );
+
+    // The custom theme editor, while one of the slots is active.
+    if let Some(slot) = state.settings.application_settings.theme.custom_slot() {
+        render_custom_theme_editor(app, ui, state, slot);
+    }
+}
+
+/// The custom theme editor of one slot: its name, its eight colours, the
+/// variant it was copied from and the reset back to it.
+///
+/// Everything the editor changes lands in the draft and saves with the page's
+/// own commit, so a dragged colour repaints every window live and saves once
+/// on release. The editor follows the current look like the other settings
+/// cards; only when the colours being picked would make its own labels
+/// unreadable does it swap in [`theme::editor_palette`]'s fixed fallback, so
+/// it stays readable even when a set collapses the theme around it.
+fn render_custom_theme_editor(
+    app: &mut AppShell,
+    ui: &mut egui::Ui,
+    state: &UiState,
+    slot: usize,
+) {
+    let live = &state.settings.application_settings;
+    let name_path: &'static str = form::CUSTOM_THEME_NAME_PATHS[slot];
+    // The slot as the draft holds it: what the editor shows and edits.
+    let mut draft_theme = app
+        .settings_draft
+        .application_settings
+        .custom_themes
+        .get(slot)
+        .cloned()
+        .unwrap_or_default();
+    let mut colors = draft_theme.base_colors();
+    let mut dirty = false;
+
+    // The editor's own frame and text colours: the live palette while its
+    // labels hold the contrast floor, the fixed readable fallback otherwise;
+    // the visuals swap below paints the widgets with the same set.
+    let live_palette = theme::Palette::of(ui.ctx());
+    let ed = theme::editor_palette(&live_palette);
+    let saved_visuals = ui.ctx().style().visuals.clone();
+    let fallback_visuals = theme::editor_visuals(&ed);
+    if ed != live_palette {
+        // Only a fallback swaps: a look that reads is drawn with the page's
+        // own visuals, like every other settings card. The context swap covers
+        // the popups and tooltips opened from the ctx.
+        ui.ctx()
+            .all_styles_mut(|style| style.visuals = fallback_visuals.clone());
+    }
+
+    ui.add_space(10.0);
+    egui::Frame::new()
+        .fill(ed.card)
+        .stroke(ed.border_stroke())
+        .corner_radius(theme::CORNER_RADIUS)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            // The frame's content Ui inherited the page's style at creation;
+            // set the editor's set here, before the first widget, so this Ui
+            // and every child it creates draw with it. In follow mode that is
+            // the page's own visuals already.
+            ui.style_mut().visuals = fallback_visuals.clone();
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("Custom Theme")
+                    .strong()
+                    .color(ed.strong)
+                    .size(15.0),
+            );
+            ui.add_space(4.0);
+
+            // The name, typed through the page's text-field rules: it reaches
+            // the draft on Save/Enter, never before.
+            let live_name = live
+                .custom_theme(slot)
+                .map(|stored| stored.name.trim().to_string())
+                .unwrap_or_default();
+            app.text_edits.field(
+                ui,
+                &format!("custom_theme_name_{slot}"),
+                "Theme Name",
+                TextSection::Appearance,
+                &live_name,
+                None,
+                name_path,
+                form::valid_theme_name,
+                false,
+                false,
+                true,
+                None,
+                None,
+                &mut app.settings_draft,
+                &mut app.settings_dirty,
+            );
+
+            // The eight colours, one row each like the settings rows above.
+            type Getter = fn(&theme::BaseColors) -> egui::Color32;
+            type Setter = fn(&mut theme::BaseColors, egui::Color32);
+            let rows: [(&str, Getter, Setter); 8] = [
+                ("Background:", |c| c.background, |c, v| c.background = v),
+                ("Card:", |c| c.card, |c, v| c.card = v),
+                ("Text:", |c| c.text, |c, v| c.text = v),
+                ("Secondary:", |c| c.secondary, |c, v| c.secondary = v),
+                ("Accent:", |c| c.accent, |c, v| c.accent = v),
+                ("Good:", |c| c.good, |c, v| c.good = v),
+                ("Warning:", |c| c.warning, |c, v| c.warning = v),
+                ("Error:", |c| c.error, |c, v| c.error = v),
+            ];
+            for (label, get, set) in rows {
+                let mut value = get(&colors);
+                setting_row(ui, label, |ui| {
+                    let resp = egui::widgets::color_picker::color_edit_button_srgba(
+                        ui,
+                        &mut value,
+                        egui::widgets::color_picker::Alpha::Opaque,
+                    );
+                    if resp.changed() {
+                        set(&mut colors, value);
+                        dirty = true;
+                    }
+                });
+            }
+
+            // Where the slot was copied from, and the reset back to it.
+            let copied_label = |cv: &crate::settings::CopiedVariant| {
+                format!(
+                    "{} ({})",
+                    cv.theme.name(),
+                    if cv.dark { "Dark" } else { "Light" }
+                )
+            };
+            let mut copy_pick = None;
+            setting_row(ui, "Copy from:", |ui| {
+                combo(
+                    ui,
+                    "custom_copy_from",
+                    &copied_label(&draft_theme.copied),
+                    form::MENU_WIDTH,
+                    |ui| {
+                        for variant in AppTheme::ALL {
+                            for dark in [true, false] {
+                                let label = format!(
+                                    "{} ({})",
+                                    variant.name(),
+                                    if dark { "Dark" } else { "Light" }
+                                );
+                                if ui
+                                    .selectable_label(
+                                        draft_theme.copied.theme == variant
+                                            && draft_theme.copied.dark == dark,
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    copy_pick = Some((variant, dark));
+                                }
+                            }
+                        }
+                    },
+                )
+            });
+            if let Some((variant, dark)) = copy_pick {
+                colors = theme::BaseColors::from_builtin(variant, dark);
+                dirty = true;
+                // The local copy follows at once, so the reset row below
+                // compares against the new source in this very frame.
+                draft_theme.copied = crate::settings::CopiedVariant {
+                    theme: variant,
+                    dark,
+                };
+                if let Some(stored) = app
+                    .settings_draft
+                    .application_settings
+                    .custom_themes
+                    .get_mut(slot)
+                {
+                    stored.copied = draft_theme.copied;
+                    stored.store_colors(&colors);
+                }
+            }
+
+            let copied_colors =
+                theme::BaseColors::from_builtin(draft_theme.copied.theme, draft_theme.copied.dark);
+            let differs = colors != copied_colors;
+            setting_row(ui, "", |ui| {
+                let reset = ui.add_enabled(
+                    differs,
+                    egui::Button::new("Reset to the copied theme"),
+                );
+                let hover = if differs {
+                    format!(
+                        "Back to the {} colours it was copied from.",
+                        copied_label(&draft_theme.copied)
+                    )
+                } else {
+                    "Already the copied theme's colours".to_string()
+                };
+                let reset = reset.on_hover_text(hover);
+                if differs && reset.clicked() {
+                    colors = copied_colors;
+                    dirty = true;
+                    if let Some(stored) = app
+                        .settings_draft
+                        .application_settings
+                        .custom_themes
+                        .get_mut(slot)
+                    {
+                        stored.store_colors(&colors);
+                    }
+                }
+            });
+
+            // Low contrast warns, never blocks: the pairs a picked set can
+            // actually get wrong, each named with its ratio.
+            let derived = colors.palette();
+            let mut warnings = Vec::new();
+            for (pair, a, b, floor) in [
+                ("Text on Card", derived.text, derived.card, 4.5),
+                ("Secondary on Card", derived.muted, derived.card, 3.0),
+                ("Accent on Background", derived.accent, derived.surface, 3.0),
+            ] {
+                let ratio = theme::contrast(a, b);
+                if ratio < floor {
+                    warnings.push(format!("{pair} {ratio:.1}:1"));
+                }
+            }
+            if !warnings.is_empty() {
+                ui.colored_label(
+                    theme::WARN,
+                    format!("Low contrast: {}.", warnings.join(", ")),
+                );
+            }
+        });
+
+    // The rest of the page keeps the theme it had.
+    ui.ctx()
+        .all_styles_mut(|style| style.visuals = saved_visuals.clone());
+
+    if dirty {
+        if let Some(stored) = app
+            .settings_draft
+            .application_settings
+            .custom_themes
+            .get_mut(slot)
+        {
+            stored.store_colors(&colors);
+        }
+        app.settings_dirty = true;
+        // Every window repaints with the new colours while the drag goes on.
+        ui.ctx().request_repaint();
+    }
 }
 
 /// "Restore Default Settings", in the row with Export and Import: a second
@@ -530,10 +963,10 @@ fn render_restore_defaults(app: &mut AppShell, ui: &mut egui::Ui) {
                 egui::vec2(200.0, 32.0),
                 egui::Button::new(
                     egui::RichText::new("Confirm Restore Defaults")
-                        .color(theme::on_status(ui.ctx(), theme::DANGER))
+                        .color(theme::on_status(ui.ctx(), theme::error(ui.ctx())))
                         .strong(),
                 )
-                .fill(theme::DANGER),
+                .fill(theme::error(ui.ctx())),
             )
             .clicked()
         {
@@ -688,6 +1121,30 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let live = &state.settings.web;
     let status = crate::web::desktop_status(live.enabled, live.port);
 
+    // A phone-triggered update left the page running for this run even though
+    // the saved setting is off (K3): say so where the setting is, and offer
+    // the one-click way out. The saved settings themselves are untouched.
+    if let Some(override_) = app.ctx.web_override() {
+        let mut turn_off = false;
+        setting_row(ui, "", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "On for this run, after an update from the phone (port {}).",
+                    override_.port
+                ));
+                turn_off = ui.button("Turn Off").clicked();
+            });
+        });
+        if turn_off {
+            app.ctx.send(crate::state::BackendCommand::ClearWebOverride);
+        }
+        note(
+            ui,
+            "The page runs once more on the port the phone update used; the saved setting \
+             below is unchanged.",
+        );
+    }
+
     let mut enabled = app.settings_draft.web.enabled;
     let (_, slot) = check_row(ui, |ui| {
         if ui
@@ -732,7 +1189,86 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     );
     note(ui, "Only devices on your home network can open this page.");
     if let Some(error) = &status.error {
-        ui.colored_label(theme::DANGER, error);
+        ui.colored_label(theme::error(ui.ctx()), error);
+    }
+
+    // The connection choice (ITEM I): one port, either scheme. The choice
+    // is desktop-only; the phone never changes it.
+    let mode_pick = app.settings_draft.web.tls;
+    let mut picked_mode = mode_pick;
+    let (_, slot) = setting_row(ui, "Connection:", |ui| {
+        egui::ComboBox::from_id_salt("web-tls-mode")
+            .selected_text(picked_mode.label())
+            .show_ui(ui, |ui| {
+                for candidate in WebTlsMode::ALL {
+                    if ui
+                        .selectable_label(picked_mode == candidate, candidate.label())
+                        .clicked()
+                    {
+                        picked_mode = candidate;
+                    }
+                }
+            });
+    });
+    app.settings_draft.web.tls = picked_mode;
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Web/Tls"],
+        "",
+    );
+    note(
+        ui,
+        "Your browser will warn about the certificate once. That is expected:          the app makes its own.",
+    );
+    if let Some(warning) = &status.tls_warning {
+        ui.colored_label(theme::warn(ui.ctx()), warning);
+    }
+    if picked_mode == WebTlsMode::HttpsFallback {
+        // With the fallback, the shown link and QR can be the plain one for
+        // a bookmark that must keep working; the same one-time pairing code
+        // rules apply either way.
+        let show_http = ui
+            .data(|d| d.get_temp::<bool>(egui::Id::new("web-use-http")))
+            .unwrap_or(false);
+        let label = if show_http {
+            "Show the HTTPS link instead"
+        } else {
+            "Use HTTP instead"
+        };
+        if ui.button(label).clicked() {
+            ui.data_mut(|d| {
+                d.insert_temp(egui::Id::new("web-use-http"), !show_http);
+            });
+        }
+    }
+    if let Some(fingerprint) = &status.tls_fingerprint {
+        let show_fingerprint = ui
+            .data(|d| d.get_temp::<bool>(egui::Id::new("web-show-fingerprint")))
+            .unwrap_or(false);
+        setting_row(ui, "Certificate:", |ui| {
+            let label = if show_fingerprint {
+                "Hide the fingerprint"
+            } else {
+                "Show the fingerprint"
+            };
+            if ui.button(label).clicked() {
+                ui.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("web-show-fingerprint"),
+                        !show_fingerprint,
+                    );
+                });
+            }
+            if show_fingerprint {
+                ui.weak(egui::RichText::new(fingerprint.clone()).monospace().size(12.0));
+            }
+        });
     }
 
     if live.enabled {
@@ -791,10 +1327,20 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 0 => status.addresses.first().map(|a| a.host.clone()),
                 n => status.addresses.get(n - 1).map(|a| a.host.clone()),
             };
-            match tablet_pair_url(&status, code, host.as_deref()) {
+            let show_http = ui
+                .data(|d| d.get_temp::<bool>(egui::Id::new("web-use-http")))
+                .unwrap_or(false);
+            let scheme = if live.tls == WebTlsMode::HttpOnly
+                || (live.tls == WebTlsMode::HttpsFallback && show_http)
+            {
+                "http"
+            } else {
+                "https"
+            };
+            match tablet_pair_url(&status, code, host.as_deref(), scheme) {
                 Some(url) => {
                     let url_without_code =
-                        format!("http://{}:{}", host.clone().unwrap_or_default(), status.port);
+                        format!("{scheme}://{}:{}", host.clone().unwrap_or_default(), status.port);
                     setting_row(ui, "Pairing Code:", |ui| {
                         ui.strong(egui::RichText::new(code).monospace().size(18.0));
                     });
@@ -836,7 +1382,10 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 for address in &status.addresses {
                     note(
                         ui,
-                        &format!("  http://{}:{}  ({})", address.host, status.port, address.adapter),
+                        &format!(
+                            "  {scheme}://{}:{}  ({})",
+                            address.host, status.port, address.adapter
+                        ),
                     );
                 }
             }
@@ -904,9 +1453,9 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     .add_sized(
                         egui::vec2(200.0, form::ROW_HEIGHT),
                         egui::Button::new(egui::RichText::new("Confirm Forget All Devices")
-                            .color(theme::on_status(ui.ctx(), theme::DANGER))
+                            .color(theme::on_status(ui.ctx(), theme::error(ui.ctx())))
                             .strong())
-                        .fill(theme::DANGER),
+                        .fill(theme::error(ui.ctx())),
                     )
                     .clicked()
                 {
@@ -963,9 +1512,10 @@ fn tablet_pair_url(
     status: &crate::web::DesktopStatus,
     code: &str,
     host: Option<&str>,
+    scheme: &str,
 ) -> Option<String> {
     let host = host.or_else(|| status.addresses.first().map(|a| a.host.as_str()))?;
-    Some(crate::web::net::pair_url_for_host(host, status.port, code))
+    Some(crate::web::net::pair_url_for_host(host, status.port, code, scheme))
 }
 
 /// The Linux firewall row of the Phone & Tablet Page section: read-only
@@ -1512,8 +2062,9 @@ fn render_simulator(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             });
             if picked_sim != current_sim {
                 // The choice brings what the old Presets buttons used to
-                // set: the kind and its usual port, and the GSPro program
-                // path with it.
+                // set: what it remembers (the path and the port), or its
+                // defaults the first time. What is in force is remembered
+                // for the choice being left.
                 app.settings_draft.apply_simulator(picked_sim);
                 app.settings_dirty = true;
             }
@@ -1704,13 +2255,13 @@ fn render_simulator(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 }
                 RelayStatus::Listening(port) => {
                     let text = format!("Relay running on port {port}");
-                    left.colored_label(palette.readable(theme::OK), text);
+                    left.colored_label(palette.readable(palette.good), text);
                 }
                 RelayStatus::Failed(reason) => {
                     let text = format!("Relay not running: {reason}");
                     left.add(
                         egui::Label::new(
-                            egui::RichText::new(text).color(palette.readable(theme::DANGER)),
+                            egui::RichText::new(text).color(palette.readable(palette.error)),
                         )
                         .wrap(),
                     );
@@ -2001,28 +2552,6 @@ fn render_launch_monitor(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
                 &cx,
                 &mut app.settings_draft,
                 &mut edit_state!(app),
-            );
-            let (_, slot) = check_row(left, |ui| {
-                if ui
-                    .checkbox(
-                        &mut app.settings_draft.launch_monitor.auto_disarm,
-                        "Auto-Disarm Between Shots (Not for Driving Range)",
-                    )
-                    .changed()
-                {
-                    app.settings_dirty = true;
-                }
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/LaunchMonitor/AutoDisarm"],
-                "",
             );
         },
         |right, app| {
@@ -2410,6 +2939,27 @@ fn render_putting(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     );
 }
 
+/// What the "Auto" choice would use for one job, from the stored detection:
+/// the hardware that measured fastest, or why software stands in.
+fn hw_detection_note(
+    result: Option<&crate::video::hardware::JobResult>,
+    what: &str,
+) -> String {
+    match result {
+        None => "Auto — nothing measured yet.".to_string(),
+        Some(result) if result.software_ms == 0 => {
+            format!("Auto could not measure {what}; the platform default stands in.")
+        }
+        Some(result) => match (&result.hardware, result.hardware_ms) {
+            (Some(hw), Some(hw_ms)) => format!(
+                "Auto found {hw} ({hw_ms} ms vs software {} ms).",
+                result.software_ms
+            ),
+            _ => format!("Auto found no faster {what} hardware; software is used."),
+        },
+    }
+}
+
 fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // What happens to the shots' files. The rows that need a Rapsodo unit —
     // the video download ("Shot Vision" and "Impact Vision" clips), the
@@ -2511,7 +3061,7 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         if ui
             .checkbox(
                 &mut app.settings_draft.video.last_shot_show_videos,
-                "Show Videos",
+                "Show Videos in Last Shot Window",
             )
             .on_hover_text(
                 "Play the shot's videos in the Last Shot window. The videos appear \
@@ -2532,6 +3082,35 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &mut app.settings_draft,
         &mut app.undo,
         &["/Video/LastShotShowVideos"],
+        "",
+    );
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.video.optimizer_enabled,
+                "Shot Optimizer",
+            )
+            .on_hover_text(
+                "Show the optimizer's rows in the Last Shot window's optimizer \
+                 area: where each number sits against the references good \
+                 ball-strikers land in. Pick the area in the window's \
+                 Customize; off by default, the window shows what it showed \
+                 before.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/OptimizerEnabled"],
         "",
     );
     let views = ReplayAngle::ALL.map(|view| (view, view.setting_label()));
@@ -2599,6 +3178,102 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         "How many times the Last Shot window plays the shot's videos; the first \
          play counts as one. A new shot starts its plays over.",
     );
+    let (_, _slot) = setting_row(ui, "Last Shot window:", |ui| {
+        if ui
+            .button("Customize...")
+            .on_hover_text("Choose the values and the layout in the Last Shot window")
+            .clicked()
+        {
+            app.open_last_shot_panel(ui.ctx());
+        }
+    });
+
+    ui.add_space(10.0);
+    sub_heading(ui, "Video Hardware");
+    let decode_choice = app.settings_draft.video.decode_hardware;
+    let (_, slot) = setting_row(ui, "Decode:", |ui| {
+        let mut picked = decode_choice;
+        combo(ui, "decode_hardware", picked.label(), form::MENU_WIDTH, |ui| {
+            for candidate in [HwAccelChoice::Auto, HwAccelChoice::Software] {
+                if ui
+                    .selectable_value(&mut picked, candidate, candidate.label())
+                    .changed()
+                {
+                    app.settings_draft.video.decode_hardware = picked;
+                    app.settings_dirty = true;
+                }
+            }
+        })
+        .on_hover_text(
+            "Auto uses the decode hardware this computer measured fastest; \
+             Software never uses hardware acceleration.",
+        );
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/DecodeHardware"],
+        "",
+    );
+    note(
+        ui,
+        &hw_detection_note(
+            state.settings.video.hw_detection.as_ref().map(|d| &d.decode),
+            "decoding",
+        ),
+    );
+    let encode_choice = app.settings_draft.video.encode_hardware;
+    let (_, slot) = setting_row(ui, "Encode:", |ui| {
+        let mut picked = encode_choice;
+        combo(ui, "encode_hardware", picked.label(), form::MENU_WIDTH, |ui| {
+            for candidate in [HwAccelChoice::Auto, HwAccelChoice::Software] {
+                if ui
+                    .selectable_value(&mut picked, candidate, candidate.label())
+                    .changed()
+                {
+                    app.settings_draft.video.encode_hardware = picked;
+                    app.settings_dirty = true;
+                }
+            }
+        })
+        .on_hover_text(
+            "Auto uses the encode hardware this computer measured fastest for \
+             the Impact Vision clip and the phone's re-encode; Software never \
+             does.",
+        );
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/EncodeHardware"],
+        "",
+    );
+    note(
+        ui,
+        &hw_detection_note(
+            state.settings.video.hw_detection.as_ref().map(|d| &d.impact_encode),
+            "encoding",
+        ),
+    );
+    let (check_again, _) = setting_row(ui, "", |ui| {
+        ui.button("Check Again").on_hover_text(
+            "Measure the decode and encode hardware again with this \
+             computer's ffmpeg, and remember the answer.",
+        )
+    });
+    if check_again.clicked() {
+        crate::video::hardware::ensure_detection(app.ctx.clone(), true);
+    }
 
     ui.add_space(4.0);
     ui.add(
@@ -2626,31 +3301,25 @@ fn render_replay(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &mut *app,
         |left, app| {
             sub_heading(left, "Replay Window");
-            let popup = app.settings_draft.video.replay_as_popup;
-            let selected = if popup { "Video Popup" } else { "Shot Replay Window" };
-            let (_, slot) = setting_row(left, "Show in:", |ui| {
-                combo(ui, "replay_kind", selected, form::MENU_WIDTH, |ui| {
-                    if ui
-                        .selectable_value(
-                            &mut app.settings_draft.video.replay_as_popup,
-                            false,
-                            "Shot Replay Window",
-                        )
-                        .changed()
-                    {
-                        app.settings_dirty = true;
+            let choice = crate::settings::AfterEachShot::of(&app.settings_draft.video);
+            let (_, slot) = setting_row(left, "After Each Shot:", |ui| {
+                let mut picked = choice;
+                combo(ui, "after_each_shot", picked.label(), form::MENU_WIDTH, |ui| {
+                    for candidate in crate::settings::AfterEachShot::ALL {
+                        if ui
+                            .selectable_value(&mut picked, candidate, candidate.label())
+                            .changed()
+                        {
+                            candidate.apply(&mut app.settings_draft.video);
+                            app.settings_dirty = true;
+                        }
                     }
-                    if ui
-                        .selectable_value(
-                            &mut app.settings_draft.video.replay_as_popup,
-                            true,
-                            "Video Popup",
-                        )
-                        .changed()
-                    {
-                        app.settings_dirty = true;
-                    }
-                });
+                })
+                .on_hover_text(
+                    "What opens when a new shot's video has been downloaded. Don't Show \
+                     opens nothing after any shot; the Last Shot window has its own video \
+                     setting.",
+                );
             });
             restore_in(
                 left,
@@ -2660,7 +3329,7 @@ fn render_replay(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 &mut app.settings_json,
                 &mut app.settings_draft,
                 &mut app.undo,
-                &["/Video/ReplayAsPopup"],
+                &["/Video/AutoOpenShotReplay", "/Video/ReplayAsPopup"],
                 "",
             );
             let (_, slot) = check_row(left, |ui| {
@@ -2670,9 +3339,10 @@ fn render_replay(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         "Wait for Both Videos",
                     )
                     .on_hover_text(
-                        "The second video arrives a few seconds after the first. On: both \
-                         start together once they are there. Off: the first one plays right \
-                         away, then both.",
+                        "The second video arrives a few seconds after the first. With Both \
+                         Videos chosen: on, both start together once they are there; off, the \
+                         first one plays right away, then both. A single video choice plays \
+                         that video and waits for it to arrive.",
                     )
                     .changed()
                 {
@@ -2800,7 +3470,7 @@ fn render_replay(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             // A typed number commits on Enter or leaving the box.
                             .update_while_editing(false),
                     )
-                    .on_hover_text("How long the popup stays after the video has ended.")
+                    .on_hover_text("How long the popup stays after the last video has finished playing.")
                     .changed()
                 {
                     app.settings_dirty = true;
@@ -2921,6 +3591,7 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.open_connect.gs_pro_ip = draft.open_connect.gs_pro_ip.clone();
     target.open_connect.gs_pro_port = draft.open_connect.gs_pro_port;
     target.open_connect.gs_pro_exe = draft.open_connect.gs_pro_exe.clone();
+    target.open_connect.simulator_slots = draft.open_connect.simulator_slots.clone();
     target.open_connect.enable_api_relay = draft.open_connect.enable_api_relay;
     target.open_connect.api_relay_port = draft.open_connect.api_relay_port;
     target.open_connect.split_packets = draft.open_connect.split_packets;
@@ -2955,6 +3626,9 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.putting.exe_path = draft.putting.exe_path.clone();
     target.putting.additional_exe_args = draft.putting.additional_exe_args.clone();
 
+    // Home cards: the two lists, their densities and the cards state.
+    target.home_panels = draft.home_panels.clone();
+
     // Video (preserve alignment_overlay_enabled; alignment_gate_enabled is
     // applied by the Alignment section as soon as it is toggled)
     target.video.auto_download_shot_videos = draft.video.auto_download_shot_videos;
@@ -2971,18 +3645,25 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.video.popup_linger_secs = draft.video.popup_linger_secs;
     target.video.last_shot_open_at_start = draft.video.last_shot_open_at_start;
     target.video.last_shot_show_videos = draft.video.last_shot_show_videos;
+    target.video.optimizer_enabled = draft.video.optimizer_enabled;
     target.video.last_shot_video = draft.video.last_shot_video;
     target.video.last_shot_loops = draft.video.last_shot_loops;
+    target.video.decode_hardware = draft.video.decode_hardware;
+    target.video.encode_hardware = draft.video.encode_hardware;
     target.web.enabled = draft.web.enabled;
     target.web.port = draft.web.port;
+    target.web.tls = draft.web.tls;
 
     // Application (preserve debug_console; dark_theme, theme,
-    // high_contrast and ui_scale_percent persist immediately when changed)
+    // contrast_level and ui_scale_percent persist immediately when changed).
+    // The custom theme slots belong to the page: its editor writes them into
+    // the draft, and they save with it, once on release.
     target.application_settings.log_level = draft.application_settings.log_level;
     target.application_settings.rotate_log_on_startup =
         draft.application_settings.rotate_log_on_startup;
     target.application_settings.backup_log_on_rotate =
         draft.application_settings.backup_log_on_rotate;
+    target.application_settings.custom_themes = draft.application_settings.custom_themes.clone();
 }
 
 /// A full-width stacked settings section card. When `scroll_target` matches
@@ -3046,11 +3727,13 @@ mod tests {
         "Monitors.SquareGolf.BallWindow",
         "Monitors.SquareGolf.TargetAngle",
         "OpenConnect.SimulatorWindow",
-        // Application: theme/scale/console persist immediately on toggle.
-        "ApplicationSettings.CheckPreviewUpdates",
+        // Application: theme/scale/console persist immediately on toggle;
+        // the update channel is picked in About and on the phone, and a
+        // fresh file carries no channel at all.
+        "ApplicationSettings.UpdateChannel",
         "ApplicationSettings.DarkTheme",
         "ApplicationSettings.Theme",
-        "ApplicationSettings.HighContrast",
+        "ApplicationSettings.ContrastLevel",
         "ApplicationSettings.DebugConsole",
         "ApplicationSettings.UiScalePercent",
         // OpenConnect: simulator-identity flags owned by the simulator
@@ -3078,6 +3761,15 @@ mod tests {
         // are saved with the rest of the page now.
         "Video.ReplayWindow",
         "Video.LastShotWindow",
+        // Edited in the Last Shot window itself, like its place.
+        "Video.LastShotLayout",
+        // Hidden with the flight line feature (preview 9): the key stays in
+        // the file, nothing edits it until the feature returns.
+        "Video.LastShotFlightLine",
+        // The hardware detection's stored result: written by the app itself,
+        // with the context it was measured in; the page only offers the
+        // Auto/Software choices and the "Check Again" button.
+        "Video.HwDetection",
         "Video.PopupWindow",
         "ApplicationSettings.MainWindow",
     ];
@@ -3215,14 +3907,15 @@ mod tests {
                 Section::Putting,
                 Section::Video,
                 Section::Monitor(0),
+                Section::Home,
                 Section::Tablet,
                 Section::Debug,
             ]
         );
         // With no monitor sections at all the page is still complete:
-        // Application, Simulator, Launch Monitor, Putting, Video, the Phone &
-        // Tablet Page and Debug.
-        assert_eq!(Section::all(&[]).len(), 7);
+        // Application, Simulator, Launch Monitor, Putting, Video, Home, the
+        // Phone & Tablet Page and Debug.
+        assert_eq!(Section::all(&[]).len(), 8);
     }
 
     /// Every text of one rendered frame with its position.
@@ -3332,7 +4025,8 @@ mod tests {
     fn rendered_simulator_section(
         with: impl FnOnce(&mut crate::settings::AppSettings),
     ) -> Vec<(String, egui::Pos2)> {
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("sim-section");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-sim-section-{}-{}",
             std::process::id(),
             rand::random::<u64>()
@@ -3445,9 +4139,76 @@ mod tests {
             .any(|(text, _)| text == "Keeps trying this address until it connects."));
     }
 
+    /// The Settings page's plain-text build line, pinned at the bottom of
+    /// the section list: the same source the update check reads, so the two
+    /// can never disagree — and a build nothing was tagged as never claims
+    /// a preview number it is not. The line belongs to the page, not to one
+    /// section: this renders the Application section and finds it there.
+    #[test]
+    fn the_settings_page_shows_the_build_line() {
+        // The line's shape for every case the workflow can bake in.
+        let version = crate::updates::parse_release_tag(env!("CARGO_PKG_VERSION")).unwrap();
+        let base = format!("{}.{}.{}", version.major, version.minor, version.patch);
+        assert_eq!(
+            crate::updates::build_line_from(None),
+            format!("Build: {base} (local build)")
+        );
+        assert_eq!(
+            crate::updates::build_line_from(Some("preview-2-0-0-9")),
+            "Build: 2.0.0 preview 9"
+        );
+        assert_eq!(crate::updates::build_line_from(Some("v2.0.0")), "Build: 2.0.0");
+
+        // The line shows on a section that is not the Debug one.
+        let temp_guard = crate::testdirs::TempDirGuard::new("debug-build");
+        let dir = temp_guard.path().join(format!(
+            "mlm2pro-debug-build-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = crate::state::SharedContext::new_in_dir(dir.clone(), tx);
+        let egui_ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        let mut app = crate::ui::AppShell::new(&cc, ctx.clone());
+        // The first section in the navigation tree: the line is pinned to
+        // the column beside it, on every section.
+        let sections = Section::all(app.monitor_panel.settings_sections());
+        let active = sections
+            .iter()
+            .position(|section| matches!(section, Section::Application))
+            .expect("the Application section");
+        egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_tree_active"), active));
+        let state = ctx.snapshot();
+        // Tall enough to show the whole page without scrolling.
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 6000.0),
+            )),
+            ..Default::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let output = egui_ctx.run(input.clone(), |egui_ctx| {
+                egui::CentralPanel::default()
+                    .show(egui_ctx, |ui| super::render(&mut app, ui, &state));
+            });
+            texts = rendered_texts(output.shapes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let line = crate::updates::build_line();
+        assert!(
+            texts.iter().any(|(text, _)| *text == line),
+            "the Settings page shows the build line {line:?}"
+        );
+    }
+
     /// Every text on the Settings page while `kind` is the active monitor.
     fn rendered_page(kind: LaunchMonitorKind) -> Vec<(String, egui::Pos2)> {
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("settings-order");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-settings-order-{}-{}",
             std::process::id(),
             rand::random::<u64>()
@@ -3501,7 +4262,6 @@ mod tests {
             &[
                 "Auto-Connect Launch Monitor",
                 "Wake Launch Monitor Automatically",
-                "Auto-Disarm Between Shots (Not for Driving Range)",
             ],
             &["Ball:", "Device Name:", "Reconnect Wait Time:"],
             // The Video page keeps the storage rows; the rows that need a
@@ -3509,7 +4269,6 @@ mod tests {
             &["Save Each Session in Its Own Folder", "Load Previous Shots on Startup"],
             &[
                 "Automatically Download Shot Videos",
-                "Open Shot Replay After Each Shot",
                 "Require Alignment Before Session",
                 "Keep Alignment Level Sensor Active",
                 "Reduce Live Video Quality (Slow Computers)",
@@ -3581,7 +4340,7 @@ mod tests {
         for expected in [
             "/ApplicationSettings/Theme",
             "/ApplicationSettings/DarkTheme",
-            "/ApplicationSettings/HighContrast",
+            "/ApplicationSettings/ContrastLevel",
             "/ApplicationSettings/UiScalePercent",
             "/ApplicationSettings/LogLevel",
             "/ApplicationSettings/RotateLogOnStartup",
@@ -3596,7 +4355,6 @@ mod tests {
             "/OpenConnect/WaitForClubData",
             "/OpenConnect/EnableApiRelay",
             "/LaunchMonitor/AutoStartLaunchMonitor",
-            "/LaunchMonitor/AutoDisarm",
             "/LaunchMonitor/ReconnectInterval",
             "/Putting/PuttingEnabled",
             "/Putting/UseNativePutting",
@@ -3605,6 +4363,8 @@ mod tests {
             "/Video/AutoResumeTiltStream",
             "/Video/AutoDownloadShotVideos",
             "/Video/AutoOpenShotReplay",
+            "/Video/DecodeHardware",
+            "/Video/EncodeHardware",
             "/Video/AutoLoadShotHistory",
             "/Video/GroupShotsBySession",
             "/Video/ReduceLiveVideo",
@@ -3636,7 +4396,8 @@ mod tests {
     /// number — and commits once, on release, with an Undo record.
     #[test]
     fn the_draft_commits_once_on_release() {
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("commit");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-commit-{}-{}",
             std::process::id(),
             rand::random::<u64>()
@@ -3685,11 +4446,12 @@ mod tests {
     /// The rows that need a Rapsodo unit moved out of the generic Video page
     /// into the driver's "Shot Videos" section: the Video page no longer
     /// draws them, the section draws them — under the same labels and keys.
+    /// The replay opening moved back: the one "After Each Shot" choice sits
+    /// on the Video page, next to the replay options.
     #[test]
     fn the_rapsodo_video_rows_live_in_the_shot_videos_section() {
-        const MOVED: [&str; 4] = [
+        const MOVED: [&str; 3] = [
             "Automatically Download Shot Videos",
-            "Open Shot Replay After Each Shot",
             "Reduce Live Video Quality (Slow Computers)",
             "Require Alignment Before Session",
         ];
@@ -3734,6 +4496,16 @@ mod tests {
             "the storage rows stay on the Video page: {:?}",
             saved[0]
         );
+        // The one "After Each Shot" choice sits on the Video page with the
+        // replay options — never in the driver's section.
+        let after: Vec<&(String, egui::Pos2)> =
+            page.iter().filter(|(t, _)| t == "After Each Shot:").collect();
+        assert_eq!(after.len(), 1, "the choice drawn {after:?}");
+        assert!(
+            after[0].1.y > video_y && after[0].1.y < tpa_y,
+            "the choice stays on the Video page: {:?}",
+            after[0]
+        );
 
         // Square Golf: no such section, so the rows are nowhere on its page.
         let sgo_video = rendered_page(LaunchMonitorKind::Sgo);
@@ -3743,6 +4515,11 @@ mod tests {
                 "{label} on the Square Golf page"
             );
         }
+        // The choice is generic: every monitor's Video page has it.
+        assert!(
+            sgo_video.iter().any(|(t, _)| t == "After Each Shot:"),
+            "the choice is missing from the Square Golf page"
+        );
     }
 
     /// Undo puts back exactly what the change altered, even after the driver
@@ -3751,7 +4528,8 @@ mod tests {
     fn undo_restores_exactly_the_change_after_an_unrelated_driver_write() {
         use crate::launch_monitor::mlm2pro::settings::{BallType, LinkProfile};
 
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("undo");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-undo-{}-{}",
             std::process::id(),
             rand::random::<u64>()
@@ -3808,7 +4586,8 @@ mod tests {
     fn boxes_of_gone_modes_drop_their_unsaved_texts() {
         use crate::launch_monitor::mlm2pro::ConnectionMode;
         use crate::ui::ActivePage;
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("gone-boxes");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-gone-boxes-{}-{}",
             std::process::id(),
             rand::random::<u64>()
@@ -3859,7 +4638,8 @@ mod tests {
         use super::apply_undo;
         use crate::launch_monitor::mlm2pro::Mlm2ProContext;
         use crate::ui::form::UndoRecord;
-        let dir = std::env::temp_dir().join(format!(
+        let temp_guard = crate::testdirs::TempDirGuard::new("gate-undo");
+        let dir = temp_guard.path().join(format!(
             "mlm2pro-gate-undo-{}-{}",
             std::process::id(),
             rand::random::<u64>()

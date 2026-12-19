@@ -33,6 +33,9 @@ pub enum LinkCommand {
     Resubscribe,
     /// End the session, disarm and disconnect, then answer.
     Stop(oneshot::Sender<()>),
+    /// Round end, simulator gone or user Disconnect: withdraw a retried ARM
+    /// so the unit stays disarmed until the next arm request.
+    CancelPendingArm,
 }
 
 pub struct Characteristics {
@@ -129,6 +132,9 @@ impl Link {
                     match command {
                         Some(LinkCommand::Update) => {
                             self.session.set_desired(self.shared.desired());
+                        }
+                        Some(LinkCommand::CancelPendingArm) => {
+                            self.session.cancel_pending_arm();
                         }
                         Some(LinkCommand::Resubscribe) => self.resubscribe().await,
                         Some(LinkCommand::Stop(ack)) => return End::Stopped(Some(ack)),

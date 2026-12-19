@@ -6,11 +6,17 @@ All of these settings are in **Settings** -> **Simulator**. Checkboxes and the s
 
 ## The Quick Way: the Simulator menu
 
-The **Simulator** menu picks the simulator. Each named choice fills in the usual port for that simulator, and the GSPro choice also restores its program path:
+The **Simulator** menu picks the simulator. Every choice remembers its own
+program path and port: the first time you pick a choice it takes the usual
+values for that simulator (GSPro's program path is
+`C:\GSProV1\Core\GSP\GSPro.exe`; the others start with an empty program
+path — the app never invents one), and switching away and back restores what
+you had set under that choice. **Auto** and **Custom** have no values of
+their own and keep whatever is in force:
 
-| Choice | Port it sets | Notes |
+| Choice | Usual port | Notes |
 | --- | --- | --- |
-| **GSPro** | **921** | Also sets the program path to `C:\GSProV1\Core\GSP\GSPro.exe` |
+| **GSPro** | **921** | Its program path starts at `C:\GSProV1\Core\GSP\GSPro.exe` |
 | **Infinite Tees** | **999** | |
 | **Muni Golf** | **9210** | |
 | **MaxBogey** | **921** | MaxBogey Sim (Windows, maxbogey.com). 921 is the usual port, inferred from its guide and **not confirmed** with the product; the port box changes it. Only one program can use a port at a time — close GSPro |
@@ -18,7 +24,13 @@ The **Simulator** menu picks the simulator. Each named choice fills in the usual
 | **Pureplay (OpenConnect)** | **921** | GSPro-style OpenConnect JSON, like the Custom choice; the Pureplay rules below apply |
 | **Auto** | — | Looks at every known port; no address of its own |
 
-The choice saves at once.
+The choice saves at once, with the path and port it brings.
+
+The same choice is on the Home screen, in the **Simulator** card: a dropdown
+under the status banner, with the choices in the same order. Picking there
+saves at once and both stay in sync. While the link is busy — looking,
+choosing, connecting or connected — the dropdown waits and its hover says
+what to do first; the Settings menu above stays available in every phase.
 
 > **What is a port?** Think of the IP address as a building's street address and the port as the apartment number. The simulator "listens" at one specific port, and this app has to knock on the right door.
 
@@ -108,7 +120,7 @@ When your simulator tells the app which club and which hand you are playing, the
 
 ## Testing Without Hitting a Ball
 
-Click **Send Test Shot** on the **Simulator Software** card to send a random test shot. It is a great way to confirm the connection before you set up the mat. Hold the button for 2 seconds (or right-click it) to open **Advanced Test Shot**, where you can enter exact numbers.
+Click **Send Test Shot** on the **Simulator Software** card to send a random test shot. It is a great way to confirm the connection before you set up the mat. Hold the button for 5 seconds to open **Advanced Test Shot**, where you can enter exact numbers; a normal click sends the shot, and letting go before the five seconds sends it as a click does.
 
 ### Testing Without a Simulator
 

@@ -3,9 +3,11 @@
 //! backend's shot path.
 
 use super::actions::{self, Action, Refusal};
+use super::cert;
 use super::dto::{self, PageDto};
 use super::net;
-use super::runtime::{WebRuntime, COOKIE_NAME, SESSION_TTL};
+use super::runtime::{cookie_name, HandoffError, WebRuntime, SESSION_TTL};
+use crate::settings::WebTlsMode;
 use super::video::{Clip, VideoService};
 use futures::stream::unfold;
 use futures::StreamExt as _;
@@ -16,6 +18,7 @@ use hyper::header::HeaderValue;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use tokio::io::{AsyncRead, AsyncWrite};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::future::Future;
@@ -44,6 +47,12 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause after a failing accept so the loop cannot spin.
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+/// The handshake budget: a connection that has not begun TLS within this is
+/// dropped, counted against the existing connection limits like any other.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the running server looks for a certificate to renew or a
+/// certificate the machine's addresses have outgrown.
+const CERT_REFRESH: Duration = Duration::from_secs(6 * 3600);
 const VIDEO_CHUNK: usize = 64 * 1024;
 
 type Body = BoxBody<Bytes, std::convert::Infallible>;
@@ -60,7 +69,75 @@ pub struct RunningServer {
 /// Bind first, so the desktop can show a clear message when a port is taken.
 pub fn start(app: Arc<App>, port: u16) -> Result<RunningServer, String> {
     let (listener, port) = bind(&app, port)?;
+    // The connection choice decides whether TLS is set up at all. With
+    // HTTPS only and no certificate, the page does not start: a clear
+    // message beats a silent fall back to clear text.
+    let mode = app.ctx.effective_web_tls();
+    if mode != WebTlsMode::HttpOnly {
+        let store = Arc::new(cert::CertStore::new(&app.ctx.data_dir));
+        let (current, error) = match store.refresh() {
+            Ok(state) => (Some(state), None),
+            Err(error) => (None, Some(error.clone())),
+        };
+        super::set_tls_info(Some(super::TlsInfo {
+            fingerprint: current.as_ref().map(|state| state.fingerprint.clone()),
+            warning: error.clone(),
+        }));
+        *app.tls.lock().unwrap_or_else(|e| e.into_inner()) = TlsState {
+            store: Some(store.clone()),
+            current,
+        };
+        if mode == WebTlsMode::HttpsOnly {
+            if let Some(error) = error {
+                return Err(format!("Phone & tablet page: {error}"));
+            }
+        }
+    }
     let (shutdown, shutdown_rx) = watch::channel(false);
+    // The running server re-checks the certificate every few hours: a new
+    // address or a near-expiry certificate is replaced here, so new
+    // connections pick the new one up without a restart.
+    if app.tls.lock().unwrap_or_else(|e| e.into_inner()).store.is_some() {
+        let refresh_app = app.clone();
+        let mut refresh_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(CERT_REFRESH);
+            loop {
+                tokio::select! {
+                    _ = refresh_rx.changed() => break,
+                    _ = tick.tick() => {
+                        let store = refresh_app
+                            .tls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .store
+                            .clone();
+                        let Some(store) = store else { break };
+                        match store.refresh() {
+                            Ok(state) => {
+                                let fingerprint = state.fingerprint.clone();
+                                *refresh_app
+                                    .tls
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = TlsState {
+                                    store: Some(store),
+                                    current: Some(state),
+                                };
+                                super::set_tls_info(Some(super::TlsInfo {
+                                    fingerprint: Some(fingerprint),
+                                    warning: None,
+                                }));
+                            }
+                            Err(error) => super::set_tls_info(Some(super::TlsInfo {
+                                fingerprint: None,
+                                warning: Some(error),
+                            })),
+                        }
+                    }
+                }
+            }
+        });
+    }
     let task = tokio::spawn(accept_loop(app, listener, shutdown_rx));
     Ok(RunningServer {
         task,
@@ -70,42 +147,75 @@ pub fn start(app: Arc<App>, port: u16) -> Result<RunningServer, String> {
 }
 
 fn bind(app: &App, port: u16) -> Result<(tokio::net::TcpListener, u16), String> {
+    // A port released a moment ago can still answer EADDRINUSE for a brief
+    // instant (a dying process's socket not fully gone); a few short retries
+    // keep a fresh start from failing on that window. TIME_WAIT is no longer
+    // one of those windows: the listener sets SO_REUSEADDR where that is safe
+    // (see try_bind_ipv6), so a restart binds straight over the sockets the
+    // previous instance left behind. Anything else is a real refusal and
+    // reported as such.
+    for attempt in 0..16 {
+        match bind_once(app, port) {
+            Ok(bound) => return Ok(bound),
+            Err(error) => {
+                if attempt < 15
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                    )
+                {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                return Err(bind_message(port, &error));
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn bind_once(app: &App, port: u16) -> Result<(tokio::net::TcpListener, u16), std::io::Error> {
     let listener = match app.bind_ip {
         // Tests and locked-down runs stay on the given address.
-        Some(std::net::IpAddr::V4(ip)) => std::net::TcpListener::bind((ip, port))
-            .map_err(|error| bind_message(port, &error))?,
-        Some(std::net::IpAddr::V6(ip)) => std::net::TcpListener::bind((ip, port))
-            .map_err(|error| bind_message(port, &error))?,
+        Some(std::net::IpAddr::V4(ip)) => std::net::TcpListener::bind((ip, port))?,
+        Some(std::net::IpAddr::V6(ip)) => std::net::TcpListener::bind((ip, port))?,
         None => match try_bind_ipv6(port) {
             Ok(listener) => listener,
             Err(error) => {
                 // Only a stack without IPv6 falls back to the IPv4 wildcard; a
                 // taken port or denied permission is reported, not retried.
                 if ipv6_unsupported(&error) && port >= 1024 {
-                    std::net::TcpListener::bind(("0.0.0.0", port))
-                        .map_err(|_| bind_message(port, &error))?
+                    std::net::TcpListener::bind(("0.0.0.0", port))?
                 } else {
-                    return Err(bind_message(port, &error));
+                    return Err(error);
                 }
             }
         },
     };
-    let port = listener
-        .local_addr()
-        .map_err(|_| "The phone or tablet page could not start.".to_string())?
-        .port();
-    listener
-        .set_nonblocking(true)
-        .map_err(|_| "The phone or tablet page could not start.".to_string())?;
-    let listener = tokio::net::TcpListener::from_std(listener)
-        .map_err(|_| "The phone or tablet page could not start.".to_string())?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     Ok((listener, port))
 }
 
-fn try_bind_ipv6(port: u16) -> Result<std::net::TcpListener, std::io::Error> {
+pub(crate) fn try_bind_ipv6(port: u16) -> Result<std::net::TcpListener, std::io::Error> {
+    // pub(crate): the port-refusal test in web/tests.rs holds the port the
+    // same way the server binds it, so the conflict is real on every
+    // platform (a v4-only loopback holder does not conflict with this
+    // dual-stack bind on Windows).
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::from(0)))?;
     socket.set_only_v6(false)?;
+    // A restart must not wait out the TIME_WAIT sockets the previous instance
+    // left on this port. On Linux those sockets only stop blocking a bind when
+    // both the old and the new socket carried SO_REUSEADDR — and accepted
+    // sockets inherit the option from their listener — so setting it here is
+    // what makes the *next* restart fast. On macOS the binding socket alone is
+    // enough. Windows must never set it: there SO_REUSEADDR lets a second
+    // process steal the port from a live listener, so Windows keeps its
+    // behaviour and reports the port as taken until the sockets expire.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     let address: SocketAddr = format!("[::]:{port}")
         .parse()
@@ -128,15 +238,26 @@ fn ipv6_unsupported(error: &std::io::Error) -> bool {
     ) || matches!(error.raw_os_error(), Some(92) | Some(47) | Some(97) | Some(192) | Some(10047) | Some(10049))
 }
 
+/// Whether a bind error means "this port is already taken". On Windows a
+/// bind over a **live** listener answers WSAEACCES (`PermissionDenied`)
+/// instead of `EADDRINUSE`, and for the page's high home-network port the
+/// two read the same to the user: the page runs as the user and has no
+/// extra privilege to gain, so a Windows "permission" error on the port is
+/// the port being taken. Taking the platform as an argument keeps the
+/// mapping platform-independent and unit-testable on any OS (the AGENTS
+/// rule: a local check that would have caught the Windows behaviour).
+fn bind_error_is_in_use(error: &std::io::Error, on_windows: bool) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::AddrInUse)
+        || (on_windows && matches!(error.kind(), std::io::ErrorKind::PermissionDenied))
+}
+
 fn bind_message(port: u16, error: &std::io::Error) -> String {
-    match error.kind() {
-        std::io::ErrorKind::AddrInUse => {
-            format!("Phone & tablet page: port {port} is already in use.")
-        }
-        std::io::ErrorKind::PermissionDenied => {
-            format!("Phone & tablet page: permission is needed for port {port}.")
-        }
-        _ => "Phone & tablet page: the port could not be opened.".to_string(),
+    if bind_error_is_in_use(error, std::env::consts::OS == "windows") {
+        format!("Phone & tablet page: port {port} is already in use.")
+    } else if matches!(error.kind(), std::io::ErrorKind::PermissionDenied) {
+        format!("Phone & tablet page: permission is needed for port {port}.")
+    } else {
+        "Phone & tablet page: the port could not be opened.".to_string()
     }
 }
 
@@ -148,7 +269,7 @@ pub struct App {
     connections: AtomicUsize,
     events: AtomicUsize,
     /// The page snapshot shared by every client, rebuilt only when the state
-    /// revision moves. Holds `(revision, snapshot)`.
+    /// revision or the scheme moves. Holds `(revision, secure, snapshot)`.
     snap_cache: std::sync::Mutex<Option<(u64, PageDto)>>,
     /// Test hook: how many snapshots were actually built.
     built: AtomicUsize,
@@ -167,9 +288,50 @@ pub struct App {
     pub(crate) page_loads: std::sync::Mutex<std::collections::HashMap<IpAddr, std::time::Instant>>,
     /// The last logged refused connection, rate-limited the same way.
     pub(crate) page_refused: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The page's TLS state: the certificate store and what it last served.
+    tls: std::sync::Mutex<TlsState>,
+}
+
+/// What one server instance holds for TLS: the store that makes and keeps
+/// the certificate, and the certificate the current connections use.
+struct TlsState {
+    store: Option<Arc<cert::CertStore>>,
+    current: Option<Arc<cert::CertState>>,
 }
 
 impl App {
+    /// The certificate config the connection choice needs right now. Made on
+    /// the spot when the listener started plain and the choice has since moved
+    /// to HTTPS — a PC edit, or the device's own row: the mode is read per
+    /// connection and the store is cheap, so neither waits for a restart and a
+    /// device changing its own connection mode keeps its session and its
+    /// reply. A failure is remembered like a success: the periodic re-check
+    /// belongs to the start that made the store, and a store made here lives
+    /// as long as the process.
+    fn tls_config(&self) -> Option<Arc<cert::CertState>> {
+        if self.ctx.effective_web_tls() == WebTlsMode::HttpOnly {
+            return None;
+        }
+        let mut guard = self.tls.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.store.is_some() {
+            return guard.current.clone();
+        }
+        let store = Arc::new(cert::CertStore::new(&self.ctx.data_dir));
+        let (current, error) = match store.refresh() {
+            Ok(state) => (Some(state), None),
+            Err(error) => (None, Some(error.clone())),
+        };
+        super::set_tls_info(Some(super::TlsInfo {
+            fingerprint: current.as_ref().map(|state| state.fingerprint.clone()),
+            warning: error,
+        }));
+        *guard = TlsState {
+            store: Some(store),
+            current: current.clone(),
+        };
+        current
+    }
+
     /// Refusals go to the log once a minute at most, with the reason and
     /// never the peer's address: a scan would otherwise fill the log.
     fn log_refused_once(&self) {
@@ -233,11 +395,17 @@ impl App {
             pair_fail: std::sync::atomic::AtomicU64::new(0),
             page_loads: std::sync::Mutex::new(std::collections::HashMap::new()),
             page_refused: std::sync::Mutex::new(None),
+            tls: std::sync::Mutex::new(TlsState {
+                store: None,
+                current: None,
+            }),
         }
     }
 
     /// The current page snapshot for all clients: built at most once per state
     /// revision, and the state lock is not held while the cache is consulted.
+    /// The settings model is not part of it — the page loads that from
+    /// `/api/settings` when Settings is opened, not with every shot.
     pub fn current_snapshot(&self) -> PageDto {
         let rev = self.ctx.state_revision();
         if let Some((cached, dto)) = self
@@ -254,6 +422,31 @@ impl App {
         self.built.fetch_add(1, Ordering::SeqCst);
         *self.snap_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((rev, dto.clone()));
         dto
+    }
+
+    /// The snapshot a client of this scheme may see: the cache stays shared
+    /// and scheme-free, and the secure-only update card is blanked here for a
+    /// plain-HTTP connection instead (K1). The handoff link's condition rides
+    /// along: whether this server can also be reached over HTTPS right now.
+    pub fn snapshot_for(&self, secure: bool) -> PageDto {
+        let mut dto = self.current_snapshot();
+        dto.https_available = self.https_available();
+        if !secure {
+            dto.update = dto::UpdateDto::hidden();
+        }
+        dto
+    }
+
+    /// Whether the page can offer its "continue over HTTPS" handoff: the
+    /// connection choice is not HTTP-only and a certificate is available, so
+    /// the HTTPS half of the port actually answers. Made per request, never
+    /// cached, because the choice and the certificate can move under a live
+    /// page.
+    fn https_available(&self) -> bool {
+        if self.ctx.effective_web_tls() == WebTlsMode::HttpOnly {
+            return false;
+        }
+        self.tls_config().is_some()
     }
 
     /// How many snapshots were built (test hook).
@@ -290,7 +483,12 @@ async fn accept_loop(
                     tokio::time::sleep(ACCEPT_RETRY).await;
                     continue;
                 };
-                if !net::allowed_peer(peer.ip()) {
+                // One canonical address before anything looks at it: the
+                // rules, the log tag, the rate keys and the handoff's address
+                // binding must not tell an IPv4-mapped peer and its IPv4 form
+                // apart (the same phone, two reports of it).
+                let peer_ip = net::normalize_peer(peer.ip());
+                if !net::allowed_peer(peer_ip) {
                     app.log_refused_once();
                     continue;
                 }
@@ -302,9 +500,16 @@ async fn accept_loop(
                 let builder = builder.clone();
                 let handle = tokio::spawn(async move {
                     let _guard = ConnectionGuard(app.clone());
+                    // One port, two schemes: the first byte decides. A
+                    // connection that never becomes readable, or whose TLS
+                    // fails, is dropped here without touching the page.
+                    let Some((stream, secure)) = upgrade(&app, stream).await else {
+                        return;
+                    };
                     let service = Router {
                         app: app.clone(),
-                        peer: peer.ip(),
+                        peer: peer_ip,
+                        secure,
                     };
                     let _ = builder.serve_connection(TokioIo::new(stream), service).await;
                 });
@@ -324,10 +529,97 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// The page a plain-HTTP request gets when the choice is HTTPS only: a short
+/// hint, no session, no settings, no data of any kind.
+const HTTPS_HINT: &str = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width, initial-scale=1'><title>HTTPS only</title><p style='font:16px system-ui;padding:24px'>This page is set to HTTPS only. Open the https:// address of the page instead.</p>";
+
+/// One port, two schemes. The first byte of a connection decides: 0x16 is a
+/// TLS handshake and gets one; anything else is plain HTTP. The peek is
+/// bounded by the handshake budget, so a garbage or a stalled client cannot
+/// hold a connection slot, and both schemes run inside the same limits.
+async fn upgrade(app: &Arc<App>, stream: tokio::net::TcpStream) -> Option<(Stream, bool)> {
+    // The mode and the certificate are read per connection: a listener that
+    // started plain serves HTTPS as soon as the choice moves to it, and one
+    // that started with a certificate drops it the moment the choice moves
+    // away, neither waiting for a restart.
+    let config = app.tls_config();
+    if config.is_none() {
+        return Some((Stream::Plain(stream), false));
+    }
+    let mut first = [0u8; 1];
+    let Ok(Ok(1)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await
+    else {
+        return None;
+    };
+    if first[0] != 0x16 {
+        return Some((Stream::Plain(stream), false));
+    }
+    let acceptor = tokio_rustls::TlsAcceptor::from(config.unwrap().config.clone());
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => Some((Stream::Tls(Box::new(tls)), true)),
+        _ => None,
+    }
+}
+
+/// The two halves of one accepted connection.
+enum Stream {
+    Plain(tokio::net::TcpStream),
+    // Boxed: the TLS stream is much larger than a plain socket, and the
+    // enum lives in every connection task.
+    Tls(Box<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Stream::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Stream::Tls(tls) => Pin::new(tls.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Stream::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Stream::Tls(tls) => Pin::new(tls.as_mut()).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Stream::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Stream::Tls(tls) => Pin::new(tls.as_mut()).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Stream::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Stream::Tls(tls) => Pin::new(tls.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Router {
     app: Arc<App>,
     peer: IpAddr,
+    /// Whether this connection arrived over TLS: the cookie, the Origin
+    /// check and the HTTPS-only values all follow it, never a header.
+    secure: bool,
 }
 
 impl hyper::service::Service<Request<Incoming>> for Router {
@@ -350,6 +642,13 @@ impl Router {
                 .logger
                 .warn("Phone & tablet page: refused a request whose Host is not this computer's");
             return error(&method, StatusCode::FORBIDDEN, "This address cannot open the phone or tablet page.");
+        }
+        // HTTPS only: a plain-HTTP request gets the hint and nothing else —
+        // no session, no settings, no data.
+        if !self.secure
+            && self.app.ctx.effective_web_tls() == WebTlsMode::HttpsOnly
+        {
+            return static_response(&method, "text/html; charset=utf-8", HTTPS_HINT);
         }
         let path = req.uri().path().to_string();
         if path.contains("..") || path.contains('%') {
@@ -381,41 +680,54 @@ impl Router {
             }
             return self.pair(req).await;
         }
+        if path == "/api/handoff" {
+            if method != Method::POST {
+                return error(&method, StatusCode::METHOD_NOT_ALLOWED, "Use POST for the handoff.");
+            }
+            return self.handoff(req).await;
+        }
         if !self.authorized(req.headers()) {
             return error(&method, StatusCode::UNAUTHORIZED, "Pair this device first.");
         }
         match path.as_str() {
             "/api/state" if method == Method::GET || method == Method::HEAD => {
-                let snapshot = json!(self.app.current_snapshot());
+                let snapshot = json!(self.app.snapshot_for(self.secure));
                 let mut response = json_response(&method, StatusCode::OK, &snapshot);
                 // Renew the session cookie while the device is in use.
-                if let Some(token) = cookie_token(req.headers(), COOKIE_NAME) {
-                    if let Ok(value) = HeaderValue::from_str(&session_cookie_value(&token)) {
+                if let Some(token) = cookie_token(req.headers(), cookie_name(self.secure)) {
+                    if let Ok(value) = HeaderValue::from_str(&session_cookie_value(self.secure, &token)) {
                         response.headers_mut().insert(hyper::header::SET_COOKIE, value);
                     }
                 }
                 response
+            }
+            // The settings model on its own: the page loads it when Settings
+            // is opened and while it is open, not with every shot.
+            "/api/settings" if method == Method::GET || method == Method::HEAD => {
+                let settings = json!(dto::settings_snapshot(&self.app.ctx, self.secure));
+                json_response(&method, StatusCode::OK, &settings)
             }
             "/events" if method == Method::GET => self.events(req.headers()),
             "/api/action" if method == Method::POST => self.action(req).await,
             _ if path.starts_with("/api/video/")
                 && (method == Method::GET || method == Method::HEAD) =>
             {
-                let retry = req
-                    .uri()
-                    .query()
-                    .is_some_and(|q| q.split('&').any(|p| p == "retry=1"));
-                self.video(&method, &path, req.headers(), retry).await
+                let query = req.uri().query().unwrap_or_default();
+                let retry = query.split('&').any(|p| p == "retry=1");
+                // The page says only which of the two copies it would like;
+                // the server decides what a source can actually be.
+                let hevc = query.split('&').any(|p| p == "hevc=1");
+                self.video(&method, &path, req.headers(), retry, hevc).await
             }
             _ => error(&method, StatusCode::NOT_FOUND, "That address is not on the phone or tablet page."),
         }
     }
 
     fn authorized(&self, headers: &HeaderMap) -> bool {
-        let Some(token) = cookie_token(headers, COOKIE_NAME) else {
+        let Some(token) = cookie_token(headers, cookie_name(self.secure)) else {
             return false;
         };
-        self.app.runtime.authenticate(&token)
+        self.app.runtime.authenticate(&token, self.secure)
     }
 
     async fn pair(self, req: Request<Incoming>) -> Response<Body> {
@@ -427,7 +739,7 @@ impl Router {
                 "Pairing must be a JSON POST from this page.",
             );
         }
-        if !net::origin_allowed(req.headers()) {
+        if !net::origin_allowed(req.headers(), self.secure) {
             self.app
                 .ctx
                 .logger
@@ -441,7 +753,7 @@ impl Router {
             code: String::new(),
             device: None,
         });
-        match self.app.runtime.pair(request.code.trim(), self.peer, request.device.as_deref()) {
+        match self.app.runtime.pair(request.code.trim(), self.peer, request.device.as_deref(), self.secure) {
             super::runtime::PairOutcome::Paired(token) => {
                 let total = self
                     .app
@@ -453,7 +765,7 @@ impl Router {
                 ));
                 let mut response =
                     json_response(&method, StatusCode::OK, &json!({ "ok": true }));
-                if let Ok(value) = HeaderValue::from_str(&session_cookie_value(&token)) {
+                if let Ok(value) = HeaderValue::from_str(&session_cookie_value(self.secure, &token)) {
                     response.headers_mut().insert(hyper::header::SET_COOKIE, value);
                 }
                 response
@@ -470,7 +782,7 @@ impl Router {
                 error(
                     &method,
                     StatusCode::UNAUTHORIZED,
-                    "That code is not correct any more. Ask for a new one.",
+                    "This code is wrong or has expired.",
                 )
             }
             super::runtime::PairOutcome::Limited(left) => {
@@ -495,6 +807,114 @@ impl Router {
         }
     }
 
+    /// The handoff, one path two schemes: over plain HTTP an authenticated
+    /// session asks for a one-time code to continue over HTTPS; over HTTPS the
+    /// page spends such a code for a Secure session on the same device record.
+    /// Both come from the page itself (the Origin check), and neither the code
+    /// nor the token ever reaches the log.
+    async fn handoff(self, req: Request<Incoming>) -> Response<Body> {
+        let method = Method::POST;
+        if !post_json(req.headers()) {
+            return error(
+                &method,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "The handoff must be a JSON POST from this page.",
+            );
+        }
+        if !net::origin_allowed(req.headers(), self.secure) {
+            self.app
+                .ctx
+                .logger
+                .warn("Phone & tablet page: refused a handoff request whose Origin is not this page's");
+            return error(&method, StatusCode::FORBIDDEN, "That request came from another site.");
+        }
+        // The plain-HTTP session rides the cookie; read it before the body
+        // consumes the request. The HTTPS side spends a code from the body.
+        let session_token = (!self.secure)
+            .then(|| cookie_token(req.headers(), cookie_name(false)))
+            .flatten();
+        let Ok(body) = read_json_body(req).await else {
+            return error(&method, StatusCode::BAD_REQUEST, "That handoff request is not valid.");
+        };
+        if self.secure {
+            self.handoff_exchange(&method, &body)
+        } else {
+            self.handoff_issue(&method, session_token.as_deref())
+        }
+    }
+
+    /// The plain-HTTP half: the signed-in device asks for its one-time code.
+    fn handoff_issue(&self, method: &Method, token: Option<&str>) -> Response<Body> {
+        let Some(token) = token else {
+            return error(method, StatusCode::UNAUTHORIZED, "Pair this device first.");
+        };
+        match self.app.runtime.issue_handoff(token, self.peer) {
+            Ok(code) => {
+                // The code is the answer, and nothing about it is logged.
+                self.app
+                    .ctx
+                    .logger
+                    .info("Phone & tablet page: handoff code issued for a secure sign-in");
+                json_response(method, StatusCode::OK, &json!({ "code": code }))
+            }
+            Err(HandoffError::NotAuthorized) => {
+                error(method, StatusCode::UNAUTHORIZED, "Pair this device first.")
+            }
+            Err(HandoffError::Limited(left)) => self.handoff_limited(method, left),
+            Err(_) => error(method, StatusCode::BAD_REQUEST, "The handoff is not available."),
+        }
+    }
+
+    /// The HTTPS half: the page spends its code for a Secure session on the
+    /// same device record, and the cookie carries it.
+    fn handoff_exchange(&self, method: &Method, body: &Value) -> Response<Body> {
+        let code = body.get("code").and_then(Value::as_str).unwrap_or("");
+        match self.app.runtime.exchange_handoff(code.trim(), self.peer) {
+            Ok(token) => {
+                self.app
+                    .ctx
+                    .logger
+                    .info("Phone & tablet page: handoff exchanged for a secure session");
+                let mut response = json_response(method, StatusCode::OK, &json!({ "ok": true }));
+                if let Ok(value) = HeaderValue::from_str(&session_cookie_value(true, &token)) {
+                    response.headers_mut().insert(hyper::header::SET_COOKIE, value);
+                }
+                response
+            }
+            Err(HandoffError::Expired) | Err(HandoffError::Invalid) => {
+                self.app
+                    .ctx
+                    .logger
+                    .warn("Phone & tablet page: handoff refused, the code is expired or spent");
+                error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "That link has expired or was already used.",
+                )
+            }
+            Err(HandoffError::Limited(left)) => self.handoff_limited(method, left),
+            Err(HandoffError::NotAuthorized) => {
+                error(method, StatusCode::UNAUTHORIZED, "Pair this device first.")
+            }
+        }
+    }
+
+    fn handoff_limited(&self, method: &Method, left: Duration) -> Response<Body> {
+        self.app
+            .ctx
+            .logger
+            .warn("Phone & tablet page: handoff refused, too many attempts");
+        let mut response = error(
+            method,
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts. Wait before trying again.",
+        );
+        if let Ok(value) = HeaderValue::from_str(&left.as_secs().to_string()) {
+            response.headers_mut().insert("retry-after", value);
+        }
+        response
+    }
+
     async fn action(self, req: Request<Incoming>) -> Response<Body> {
         let method = Method::POST;
         if !post_json(req.headers()) {
@@ -504,7 +924,7 @@ impl Router {
                 "Actions must be a JSON POST from this page.",
             );
         }
-        if !net::origin_allowed(req.headers()) {
+        if !net::origin_allowed(req.headers(), self.secure) {
             self.app
                 .ctx
                 .logger
@@ -528,7 +948,7 @@ impl Router {
             // Test hook: stands in for a refusal from a stale control list.
             return error(&method, StatusCode::CONFLICT, "That change was refused.");
         }
-        match actions::apply(&self.app.ctx, action) {
+        match actions::apply(&self.app.ctx, action, self.secure) {
             Ok(()) => json_response(&method, StatusCode::OK, &json!({ "ok": true })),
             Err(Refusal { status, message }) => {
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
@@ -547,7 +967,7 @@ impl Router {
             );
         }
         // The token stays in the producer task only; it is never logged.
-        let Some(token) = cookie_token(headers, COOKIE_NAME) else {
+        let Some(token) = cookie_token(headers, cookie_name(self.secure)) else {
             self.app.events.fetch_sub(1, Ordering::SeqCst);
             return error(
                 &Method::GET,
@@ -555,7 +975,7 @@ impl Router {
                 "Pair this device first.",
             );
         };
-        let last = self.app.current_snapshot();
+        let last = self.app.snapshot_for(self.secure);
         self.app.ctx.logger.info(format!(
             "Phone & tablet page: event stream opened from {}",
             net::log_peer_tag(self.peer)
@@ -566,6 +986,7 @@ impl Router {
         );
         let state = EventState {
             app: self.app.clone(),
+            secure: self.secure,
             token,
             generation: self.app.runtime.generation(),
             last,
@@ -612,6 +1033,7 @@ impl Router {
         path: &str,
         headers: &HeaderMap,
         retry: bool,
+        hevc: bool,
     ) -> Response<Body> {
         let mut parts = path.trim_start_matches("/api/video/").split('/');
         let (Some(id), Some(angle), None) = (parts.next(), parts.next(), parts.next()) else {
@@ -629,13 +1051,21 @@ impl Router {
             }
         };
         let prepared = if retry {
-            self.app.videos.retry(id, angle).await
+            self.app.videos.retry(id, angle, hevc).await
         } else {
-            self.app.videos.prepare(id, angle).await
+            self.app.videos.prepare(id, angle, hevc).await
         };
         match prepared {
-            Clip::Ready(path) => {
-                serve_video(method, &path, headers.get(hyper::header::RANGE)).await
+            Clip::Ready(path, codec) => {
+                let mut response =
+                    serve_video(method, &path, headers.get(hyper::header::RANGE)).await;
+                // Which copy was served, so the page can fall back once when
+                // a device claimed HEVC and then failed to play it.
+                response.headers_mut().insert(
+                    "x-mlm2pro-codec",
+                    HeaderValue::from_static(codec.label()),
+                );
+                response
             }
             Clip::Preparing => error(
                 method,
@@ -674,7 +1104,7 @@ async fn event_producer(mut state: EventState, tx: mpsc::Sender<Frame<Bytes>>) {
             }
             _ = state.state_timer.tick() => {
                 if state.expired() { break; }
-                let now = state.app.current_snapshot();
+                let now = state.app.snapshot_for(state.secure);
                 if now == state.last { continue; }
                 let patch = json_patch(&state.last, &now);
                 state.last = now;
@@ -705,6 +1135,7 @@ async fn send_frame(tx: &mpsc::Sender<Frame<Bytes>>, frame: Frame<Bytes>) -> boo
 struct EventState {
     app: Arc<App>,
     token: String,
+    secure: bool,
     generation: u64,
     last: PageDto,
     state_timer: tokio::time::Interval,
@@ -715,7 +1146,7 @@ struct EventState {
 impl EventState {
     fn expired(&self) -> bool {
         self.app.runtime.generation() != self.generation
-            || !self.app.runtime.authenticate(&self.token)
+            || !self.app.runtime.authenticate(&self.token, self.secure)
     }
 }
 
@@ -736,9 +1167,17 @@ impl Drop for EventGuard {
 
 /// The Set-Cookie value for a session token, renewed to the full lifetime so a
 /// device in use never expires while the page is open.
-fn session_cookie_value(token: &str) -> String {
+fn session_cookie_value(secure: bool, token: &str) -> String {
+    // The HTTPS cookie carries Secure and the __Host- name; the plain one
+    // keeps working for bookmarks.
+    let flags = if secure {
+        "; HttpOnly; SameSite=Strict; Path=/; Secure; Max-Age="
+    } else {
+        "; HttpOnly; SameSite=Strict; Path=/; Max-Age="
+    };
     format!(
-        "{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        "{}={token}{flags}{}",
+        cookie_name(secure),
         SESSION_TTL.as_secs()
     )
 }
@@ -789,6 +1228,9 @@ fn common_headers(headers: &mut HeaderMap) {
     insert(headers, "x-content-type-options", "nosniff");
     insert(headers, "x-frame-options", "DENY");
     insert(headers, "referrer-policy", "no-referrer");
+    // Never cached: after an update the page must load its own new assets
+    // (item K5), and a stale app.js must never outlive the app that serves it.
+    insert(headers, "cache-control", "no-store");
 }
 
 fn error(method: &Method, status: StatusCode, message: &'static str) -> Response<Body> {
@@ -1024,7 +1466,7 @@ async fn serve_video(
     response
 }
 
-fn json_patch(old: &PageDto, new: &PageDto) -> Value {
+pub(crate) fn json_patch(old: &PageDto, new: &PageDto) -> Value {
     let old = json!(old);
     let new = json!(new);
     let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else {
@@ -1075,5 +1517,95 @@ mod tests {
         assert!(!ipv6_unsupported(&Error::new(ErrorKind::PermissionDenied, "x")));
         // Windows: WSAEACCES — a permission problem, not a missing stack.
         assert!(!ipv6_unsupported(&Error::from_raw_os_error(10013)));
+    }
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    /// A restart must not wait out the sockets the previous instance left on
+    /// the port. On Linux a TIME_WAIT socket stops blocking a bind only when
+    /// both sides carried SO_REUSEADDR, and accepted sockets inherit the
+    /// option from their listener — so setting it on the listener is what
+    /// makes the *next* restart bind straight over the leftovers. (macOS
+    /// exempts them for the binding socket alone.) The plain-bind contrast
+    /// this test once made is not reliable across address families, so the
+    /// leftovers are held open instead: the rebind below is the production
+    /// path succeeding over a port that is genuinely still occupied.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_listener_rebinds_straight_over_the_sockets_a_restart_leaves() {
+        let port = free_port();
+        // One connection through the production path, closed the way a killed
+        // app's connection is: the app side sends FIN first and the socket
+        // ends up in TIME_WAIT on this port. It stays open until the end, so
+        // the port is still occupied when the rebind is attempted.
+        let listener = try_bind_ipv6(port).unwrap();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (server_side, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        };
+        server_side
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        drop(client);
+        drop(listener);
+        // Let the close settle into TIME_WAIT, like a restart leaves it.
+        std::thread::sleep(Duration::from_millis(300));
+
+        // The production path rebinds at once over the occupied port.
+        let rebound =
+            try_bind_ipv6(port).expect("the listener must rebind over a restart's leftovers");
+        drop(rebound);
+        drop(server_side);
+    }
+
+    /// A live listener is a different matter: SO_REUSEADDR never steals a
+    /// port, and the page must still report the port as in use. The report
+    /// is platform-independent: Linux and macOS answer the bind with
+    /// EADDRINUSE, Windows with WSAEACCES — the mapping above reads both as
+    /// "already in use", which is what this test pins on every platform.
+    #[test]
+    fn a_live_listener_still_blocks_the_bind_and_stays_reported() {
+        let port = free_port();
+        let blocker = try_bind_ipv6(port).unwrap();
+        let error = try_bind_ipv6(port).unwrap_err();
+        assert!(bind_message(port, &error).contains("already in use"));
+        drop(blocker);
+    }
+
+    /// The mapping itself, testable on any OS: "address in use" is in use
+    /// everywhere; "permission denied" is in use only on Windows, where a
+    /// live listener answers WSAEACCES and the page's high port has no
+    /// privilege to gain. Elsewhere permission stays permission.
+    #[test]
+    fn the_bind_error_mapping_reads_windows_permission_as_in_use() {
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let other = std::io::Error::from(std::io::ErrorKind::Unsupported);
+        assert!(bind_error_is_in_use(&in_use, true));
+        assert!(bind_error_is_in_use(&in_use, false));
+        assert!(bind_error_is_in_use(&denied, true));
+        assert!(!bind_error_is_in_use(&denied, false));
+        assert!(!bind_error_is_in_use(&other, true));
+        assert!(!bind_error_is_in_use(&other, false));
+        // And the production message follows the mapping: on Windows a
+        // permission error on the port reads as "already in use".
+        let message = bind_message(8099, &denied);
+        let expected_in_use = std::env::consts::OS == "windows";
+        assert_eq!(
+            message.contains("already in use"),
+            expected_in_use,
+            "bind_message followed the platform mapping"
+        );
     }
 }

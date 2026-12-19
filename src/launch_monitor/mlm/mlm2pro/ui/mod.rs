@@ -42,14 +42,14 @@ const SECTIONS: [MonitorSettingsSection; 3] = [
         restore: &[],
     },
     // The rows the generic Video page used to draw for a Rapsodo unit, under
-    // the same keys and labels: video download, replay opening, alignment
-    // gate, camera quality and the level sensor.
+    // the same keys and labels: video download, alignment gate, camera
+    // quality and the level sensor. The replay opening moved to the one
+    // "After Each Shot" choice on the Video page.
     MonitorSettingsSection {
         title: "Shot Videos",
         placement: SectionPlacement::AfterVideo,
         restore: &[
             "/Video/AutoDownloadShotVideos",
-            "/Video/AutoOpenShotReplay",
             "/Video/ReduceLiveVideo",
             "/Video/AlignmentGateEnabled",
             "/Video/AutoResumeTiltStream",
@@ -408,7 +408,8 @@ mod tests {
 
     #[test]
     fn each_toolbar_button_opens_switches_to_and_closes_its_own_tab() {
-        let dir = std::env::temp_dir().join(format!("mlm2pro-toolbar-{}", std::process::id()));
+        let temp_guard = crate::testdirs::TempDirGuard::new("toolbar");
+        let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);

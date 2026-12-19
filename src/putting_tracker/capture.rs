@@ -192,6 +192,7 @@ impl LowLight {
 
 /// Length of the JPEG at the start of `data`, `None` if there is no complete
 /// one. Its picture data cannot contain the end marker.
+#[cfg(any(target_os = "linux", test))]
 fn jpeg_len(data: &[u8]) -> Option<usize> {
     let find = |from: usize, marker: [u8; 2]| {
         let rest = data.get(from..)?;

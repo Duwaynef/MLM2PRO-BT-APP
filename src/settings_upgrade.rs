@@ -12,7 +12,7 @@
 use serde_json::{Map, Value};
 
 pub const VERSION_KEY: &str = "SettingsVersion";
-pub const CURRENT_VERSION: u64 = 3;
+pub const CURRENT_VERSION: u64 = 5;
 
 type Document = Map<String, Value>;
 
@@ -36,6 +36,114 @@ pub fn upgrade(document: &mut Document) {
     }
     if version < 3 {
         set_simulator_choice(document);
+    }
+    if version < 4 {
+        rename_nordic_theme(document);
+        set_contrast_level_from_legacy(document);
+    }
+    if version < 5 {
+        replace_check_preview_updates(document);
+        default_wait_for_both(document);
+        default_shot_table_columns(document);
+    }
+}
+
+/// Version 5 turned "Wait for Both Videos" on by default. A file that says
+/// nothing about the switch never saved a value and takes the new default —
+/// and so does a file that says `false`: preview 8 wrote `false` for every
+/// user (the default of the day, checkbox and all), so in an older file
+/// `false` is not a choice either and takes the new default like a key that
+/// was never saved. A saved `true` stays; files of the current version are
+/// never touched by the step — what they carry is what the user saved.
+fn default_wait_for_both(document: &mut Document) {
+    let Some(Value::Object(video)) = document.get_mut("Video") else {
+        return;
+    };
+    let not_chosen = !matches!(video.get("ReplayWaitForBoth"), Some(Value::Bool(true)));
+    if not_chosen {
+        video.insert("ReplayWaitForBoth".to_string(), Value::Bool(true));
+    }
+}
+
+/// Version 5 narrowed the Shot Data table's default columns from all twenty
+/// metrics to the nine most used. A file whose saved list is exactly the old
+/// default never chose its columns and moves to the new default; a list the
+/// user arranged — another order, another subset — is theirs and stays.
+/// Files without the section keep whatever the default is as they read it.
+fn default_shot_table_columns(document: &mut Document) {
+    let list = |ids: &[crate::ui::shot_metrics::MetricId]| {
+        ids.iter()
+            .map(|id| serde_json::to_value(id).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let old_default = list(&crate::ui::shot_metrics::TABLE_ORDER);
+    let new_default = list(&crate::ui::shot_metrics::TABLE_DEFAULT);
+    let Some(Value::Object(home)) = document.get_mut("HomePanels") else {
+        return;
+    };
+    let Some(Value::Object(table)) = home.get_mut("ShotsTable") else {
+        return;
+    };
+    if table.get("Values").and_then(Value::as_array) == Some(&old_default) {
+        table.insert("Values".to_string(), Value::Array(new_default));
+    }
+}
+
+/// Version 5 replaced the "Offer preview/test builds" switch with the update
+/// channel: a saved `CheckPreviewUpdates: true` becomes `UpdateChannel:
+/// "Preview"`; `false` or absent leaves the channel unset — the build's own
+/// channel — and the switch itself is dropped from the rewritten file.
+/// Version 4 never shipped, so the preview builds that carried the switch are
+/// covered by this step too.
+fn replace_check_preview_updates(document: &mut Document) {
+    let Some(Value::Object(app)) = document.get_mut("ApplicationSettings") else {
+        return;
+    };
+    if app.get("CheckPreviewUpdates") == Some(&Value::Bool(true))
+        && !app.contains_key("UpdateChannel")
+    {
+        app.insert(
+            "UpdateChannel".to_string(),
+            Value::String("Preview".to_string()),
+        );
+    }
+    app.remove("CheckPreviewUpdates");
+}
+
+/// Version 4 replaced the High Contrast switch with the contrast levels:
+/// a saved `HighContrast: true` becomes `ContrastLevel: "High"`, `false`
+/// (or absent-with-false) "Standard", and the switch itself is dropped from
+/// the rewritten file — the level is the one setting now. Files that never
+/// had the key keep the default.
+fn set_contrast_level_from_legacy(document: &mut Document) {
+    let Some(Value::Object(app)) = document.get_mut("ApplicationSettings") else {
+        return;
+    };
+    let Some(high) = app.get("HighContrast").and_then(Value::as_bool) else {
+        return;
+    };
+    let level = if high { "High" } else { "Standard" };
+    app.insert(
+        "ContrastLevel".to_string(),
+        Value::String(level.to_string()),
+    );
+    app.remove("HighContrast");
+}
+
+/// Version 4 renamed the "Nordic" theme to "Glacier": its colours are the
+/// MIT-licensed Nord palette, credited in `THIRD_PARTY_NOTICES.md`, and the
+/// name must not imply a trademark. A saved "Nordic" becomes "Glacier" so the
+/// user's choice survives the rename; any other value is left alone.
+fn rename_nordic_theme(document: &mut Document) {
+    let Some(Value::Object(app)) = document.get_mut("ApplicationSettings") else {
+        return;
+    };
+    let is_nordic = app
+        .get("Theme")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("nordic"));
+    if is_nordic {
+        app.insert("Theme".to_string(), Value::String("Glacier".to_string()));
     }
 }
 
@@ -110,7 +218,6 @@ const V0_KEYS: [(&str, &[&str]); 6] = [
         &[
             "AutoStartLaunchMonitor",
             "ReconnectInterval",
-            "AutoDisarm",
             "CustomExportPath",
             "ConnectionMode",
             "BluetoothDeviceName",
@@ -294,11 +401,14 @@ mod tests {
   }
 }"#;
 
-    fn temp_file(tag: &str) -> PathBuf {
-        let name = format!("settings-upgrade-{tag}-{}", rand::random::<u64>());
-        let dir = std::env::temp_dir().join(name);
+    /// The guard and the path together: the guard removes the folder when
+    /// the test drops it, panics included.
+    fn temp_file(tag: &str) -> (crate::testdirs::TempDirGuard, PathBuf) {
+        let temp_guard =
+            crate::testdirs::TempDirGuard::new(&format!("settings-upgrade-{tag}"));
+        let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("Settings.json")
+        (temp_guard, dir.join("Settings.json"))
     }
 
     fn assert_has_dotnet_values(s: &AppSettings) {
@@ -317,7 +427,6 @@ mod tests {
         let lm = &mut expected.launch_monitor;
         lm.auto_start_launch_monitor = false;
         lm.reconnect_interval = 25;
-        lm.auto_disarm = true;
         lm.custom_export_path = "MyExport".into();
         // The file names no model: it keeps the unit its active monitor is.
         expected.monitors.rapsodo_model = crate::settings::RapsodoModel::Mlm2Pro;
@@ -347,7 +456,7 @@ mod tests {
 
     #[test]
     fn a_dotnet_file_is_taken_over_cleaned_and_saved_in_the_new_format() {
-        let path = temp_file("dotnet");
+        let (_keep, path) = temp_file("dotnet");
         // Windows line ends, and the mark Notepad may add.
         let file = format!("\u{feff}{}", DOTNET.replace('\n', "\r\n"));
         std::fs::write(&path, &file).unwrap();
@@ -369,6 +478,7 @@ mod tests {
             sections,
             [
                 "ApplicationSettings",
+                "HomePanels",
                 "LaunchMonitor",
                 "Monitors",
                 "OpenConnect",
@@ -378,13 +488,23 @@ mod tests {
                 "Web"
             ]
         );
-        assert!(text.starts_with("{\n  \"SettingsVersion\": 3,"), "{text}");
-        for gone in [
-            "Accent",
-            "UseBackupManager",
-            "LogSquareGolfHeartbeatMessages",
-            "plain-code",
-        ] {
+        assert!(
+            text.starts_with(&format!("{{\n  \"SettingsVersion\": {},", super::CURRENT_VERSION)),
+            "{text}"
+        );
+        // The old keys are gone from the document. ("Accent" is checked by
+        // structure: the custom theme slots legitimately carry a colour of
+        // that name under `CustomThemes`.)
+        let app_keys = saved["ApplicationSettings"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>();
+        assert!(
+            !app_keys.iter().any(|key| key.eq_ignore_ascii_case("Accent")),
+            "{app_keys:?}"
+        );
+        for gone in ["UseBackupManager", "LogSquareGolfHeartbeatMessages", "plain-code"] {
             assert!(!text.contains(gone), "{gone}");
         }
         assert_eq!(text.matches("\"WebApiToken\": \"enc:").count(), 1);
@@ -404,7 +524,7 @@ mod tests {
 
     #[test]
     fn key_names_of_earlier_dotnet_releases_are_understood() {
-        let path = temp_file("names");
+        let (_keep, path) = temp_file("names");
         let old = json!({
             "OpenConnect": { "GSProEXE": "D:\\x.exe", "GSProPort": 999, "APIRelayPort": 1951 },
             "WebApiSettings": { "WebApiURL": "https://example.invalid/", "WebApiSecret": "x" },
@@ -423,7 +543,7 @@ mod tests {
 
     #[test]
     fn the_old_default_of_the_alignment_gate_is_replaced_once() {
-        let path = temp_file("gate");
+        let (_keep, path) = temp_file("gate");
         let gate_of = |version: u64, gate: bool| {
             let file = json!({
                 "SettingsVersion": version,
@@ -451,7 +571,7 @@ mod tests {
     #[test]
     fn only_users_of_the_external_tracker_stay_with_it() {
         let native = |putting: Value| {
-            let path = temp_file("putting");
+            let (_keep, path) = temp_file("putting");
             let file = json!({ "OpenConnect": {}, "Putting": putting });
             std::fs::write(&path, file.to_string()).unwrap();
             let (settings, _) = read_exported_settings(&path).unwrap();
@@ -465,6 +585,230 @@ mod tests {
         ));
     }
 
+    /// Version 4 renamed "Nordic" to "Glacier". A saved "Nordic" (any case)
+    /// loads as Glacier; any other theme is left alone; a file already in
+    /// version 4 is never touched.
+    #[test]
+    fn the_nordic_theme_rename_is_applied_once() {
+        let theme = |version: u64, stored: Value| {
+            let (_keep, path) = temp_file("theme");
+            let file = json!({ "SettingsVersion": version, "ApplicationSettings": { "Theme": stored } });
+            std::fs::write(&path, file.to_string()).unwrap();
+            let (settings, warning) = load_settings_with_warning(&path);
+            assert_eq!(warning, None);
+            let theme = settings.application_settings.theme;
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            theme
+        };
+        use crate::settings::AppTheme;
+        // An old file that chose Nordic keeps its choice under the new name.
+        assert_eq!(theme(3, json!("Nordic")), AppTheme::Glacier);
+        assert_eq!(theme(0, json!("nordic")), AppTheme::Glacier);
+        // Any other theme is untouched by the rename.
+        assert_eq!(theme(3, json!("Sunset")), AppTheme::Sunset);
+        assert_eq!(theme(3, json!("Glacier")), AppTheme::Glacier);
+        // A version 4 file is never touched by this step.
+        assert_eq!(theme(4, json!("Sunset")), AppTheme::Sunset);
+    }
+
+    /// Version 4 maps the legacy High Contrast switch onto the contrast
+    /// levels: true becomes High, false Standard, and the rewritten file no
+    /// longer carries the switch; a file without the key is left at the
+    /// default.
+    #[test]
+    fn the_high_contrast_switch_maps_onto_the_levels_once() {
+        let level = |version: u64, hc: Option<Value>| {
+            let (_keep, path) = temp_file("contrast");
+            let mut app = serde_json::Map::new();
+            let had_key = hc.is_some();
+            let was_high = hc == Some(json!(true));
+            if let Some(hc) = hc {
+                app.insert("HighContrast".to_string(), hc);
+            }
+            let file = json!({ "SettingsVersion": version, "ApplicationSettings": Value::Object(app) });
+            std::fs::write(&path, file.to_string()).unwrap();
+            let (settings, warning) = load_settings_with_warning(&path);
+            assert_eq!(warning, None);
+            let lvl = settings.application_settings.contrast_level;
+            // The switch is converted and dropped: the saved file carries the
+            // level and nothing of the old key.
+            if had_key {
+                let saved: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                assert_eq!(
+                    saved["ApplicationSettings"]["ContrastLevel"],
+                    json!(if was_high { "High" } else { "Standard" })
+                );
+                assert!(
+                    saved["ApplicationSettings"].get("HighContrast").is_none(),
+                    "the rewritten file must drop HighContrast"
+                );
+            }
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            lvl
+        };
+        use crate::ui::theme::ContrastLevel;
+        assert_eq!(level(3, Some(json!(true))), ContrastLevel::High);
+        assert_eq!(level(3, Some(json!(false))), ContrastLevel::Standard);
+        assert_eq!(level(3, None), ContrastLevel::Standard);
+        // A version 4 file is never touched by the step, whichever level it
+        // carries — including the new Strong.
+        assert_eq!(level(4, None), ContrastLevel::Standard);
+    }
+
+    /// Version 5 replaced the preview switch with the update channel: a saved
+    /// `true` becomes "Preview" and the switch is gone; `false` or absent
+    /// leaves the channel unset (no key in the rewritten file) and the switch
+    /// gone; a file of the current version is never touched by the step.
+    #[test]
+    fn the_preview_switch_becomes_the_channel_once() {
+        use crate::settings::UpdateChannel;
+        let migrated = |version: u64, old: Option<Value>| {
+            let (_keep, path) = temp_file("channel");
+            let mut app = serde_json::Map::new();
+            if let Some(old) = old {
+                app.insert("CheckPreviewUpdates".to_string(), old);
+            }
+            let file = json!({
+                "SettingsVersion": version,
+                "ApplicationSettings": Value::Object(app),
+            });
+            std::fs::write(&path, file.to_string()).unwrap();
+            let (settings, warning) = load_settings_with_warning(&path);
+            assert_eq!(warning, None);
+            let saved: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let channel = settings.application_settings.update_channel;
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            (channel, saved)
+        };
+        // The switch on: the channel becomes Preview, the switch is gone.
+        let (channel, saved) = migrated(4, Some(json!(true)));
+        assert_eq!(channel, Some(UpdateChannel::Preview));
+        assert_eq!(saved["ApplicationSettings"]["UpdateChannel"], json!("Preview"));
+        assert!(saved["ApplicationSettings"].get("CheckPreviewUpdates").is_none());
+        // The switch off: nothing is written, the channel stays unset.
+        let (channel, saved) = migrated(4, Some(json!(false)));
+        assert_eq!(channel, None);
+        assert!(saved["ApplicationSettings"].get("UpdateChannel").is_none());
+        assert!(saved["ApplicationSettings"].get("CheckPreviewUpdates").is_none());
+        // No switch at all: the channel stays unset.
+        let (channel, saved) = migrated(0, None);
+        assert_eq!(channel, None);
+        assert!(saved["ApplicationSettings"].get("UpdateChannel").is_none());
+        // A current-version file is never touched by the step and not
+        // rewritten at all: an old key a hand put there is simply unknown,
+        // dropped at the next save like any other.
+        let (channel, saved) = migrated(super::CURRENT_VERSION, Some(json!(true)));
+        assert_eq!(channel, None);
+        assert!(saved["ApplicationSettings"].get("UpdateChannel").is_none());
+    }
+
+    /// Version 5 turned "Wait for Both Videos" on by default, and older
+    /// files take the new default whether the key was never saved or says
+    /// `false` — what preview 8 wrote for every user — because that `false`
+    /// is the old default, not a choice. A saved `true` stays; a
+    /// current-version file is never rewritten by the step and keeps what
+    /// it carries.
+    #[test]
+    fn wait_for_both_takes_the_new_default_from_older_files() {
+        let migrated = |version: u64, key: Option<Value>| {
+            let (_keep, path) = temp_file("waitboth");
+            let mut video = serde_json::Map::new();
+            if let Some(key) = key {
+                video.insert("ReplayWaitForBoth".to_string(), key);
+            }
+            let file = json!({
+                "SettingsVersion": version,
+                "Video": Value::Object(video),
+            });
+            std::fs::write(&path, file.to_string()).unwrap();
+            let (settings, warning) = load_settings_with_warning(&path);
+            assert_eq!(warning, None);
+            let saved: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let value = settings.video.replay_wait_for_both;
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            (value, saved)
+        };
+        // Preview 8 wrote false for everyone: the old default, not a choice.
+        let (value, saved) = migrated(3, Some(json!(false)));
+        assert!(value, "preview 8's false is the old default");
+        assert_eq!(saved["Video"]["ReplayWaitForBoth"], json!(true));
+        let (value, _) = migrated(4, Some(json!(false)));
+        assert!(value, "a version-4 file's false is the old default too");
+        // Saved on: stays on.
+        let (value, _) = migrated(3, Some(json!(true)));
+        assert!(value);
+        // A Video section without the key: never saved, takes the default.
+        let (value, saved) = migrated(0, None);
+        assert!(value, "never saved takes the new default");
+        assert_eq!(saved["Video"]["ReplayWaitForBoth"], json!(true));
+        // A current-version file is not rewritten by the step: what it
+        // carries is what the user saved, off included.
+        let (value, saved) = migrated(super::CURRENT_VERSION, Some(json!(false)));
+        assert!(!value, "a v5 file stays as saved");
+        assert_eq!(saved["Video"]["ReplayWaitForBoth"], json!(false));
+        let (value, saved) = migrated(super::CURRENT_VERSION, None);
+        assert!(value, "the default of the build reads it on");
+        assert!(
+            saved["Video"].get("ReplayWaitForBoth").is_none(),
+            "the step must not write a current file"
+        );
+    }
+
+    /// Version 5 narrowed the Shot Data table's default columns: a saved
+    /// list exactly the old default moves to the new one; any list the user
+    /// arranged stays; a file without the section reads the new default.
+    #[test]
+    fn the_shot_table_columns_move_only_from_the_old_default() {
+        use crate::ui::shot_metrics::MetricId;
+        let ids = |list: &[MetricId]| -> Value {
+            Value::Array(list.iter().map(|id| json!(id)).collect())
+        };
+        let migrated = |version: u64, values: Option<Value>| {
+            let (_keep, path) = temp_file("tablecols");
+            let mut doc = serde_json::Map::new();
+            if let Some(values) = values {
+                doc.insert(
+                    "HomePanels".to_string(),
+                    json!({ "ShotsTable": { "Values": values, "Density": "Compact" } }),
+                );
+            }
+            doc.insert("SettingsVersion".to_string(), json!(version));
+            std::fs::write(&path, Value::Object(doc).to_string()).unwrap();
+            let (settings, warning) = load_settings_with_warning(&path);
+            assert_eq!(warning, None);
+            let saved: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let values = settings.home_panels.shots_table.values.clone();
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            (values, saved)
+        };
+        let old_default: Vec<MetricId> = crate::ui::shot_metrics::TABLE_ORDER.to_vec();
+        let new_default: Vec<MetricId> = crate::ui::shot_metrics::TABLE_DEFAULT.to_vec();
+        // The old default, exactly: moves to the new one, in the file.
+        let (values, saved) = migrated(3, Some(ids(&old_default)));
+        assert_eq!(values, new_default);
+        assert_eq!(saved["HomePanels"]["ShotsTable"]["Values"], ids(&new_default));
+        // A customised list — a subset — stays, even inside the file.
+        let custom = vec![MetricId::Carry, MetricId::BallSpeed];
+        let (values, saved) = migrated(3, Some(ids(&custom)));
+        assert_eq!(values, custom);
+        assert_eq!(saved["HomePanels"]["ShotsTable"]["Values"], ids(&custom));
+        // All twenty in another order: arranged by the user, stays.
+        let mut shuffled = old_default.clone();
+        shuffled.rotate_right(1);
+        let (values, _) = migrated(3, Some(ids(&shuffled)));
+        assert_eq!(values, shuffled);
+        // No section at all (preview 8 and earlier): the new default reads.
+        let (values, _) = migrated(3, None);
+        assert_eq!(values, new_default);
+        // A current-version file keeps whatever list it carries.
+        let (values, _) = migrated(super::CURRENT_VERSION, Some(ids(&old_default)));
+        assert_eq!(values, old_default);
+    }
+
     /// Version 3 gave the simulator a choice of its own. Old files only had
     /// an address and a port: a stock GSPro setup becomes Auto (no key), the
     /// rest keeps its address and port with the simulator that port belongs
@@ -472,7 +816,7 @@ mod tests {
     #[test]
     fn the_simulator_choice_is_guessed_once_from_address_and_port() {
         let choice = |version: u64, open_connect: Value| {
-            let path = temp_file("sim");
+            let (_keep, path) = temp_file("sim");
             let file = json!({ "SettingsVersion": version, "OpenConnect": open_connect });
             std::fs::write(&path, file.to_string()).unwrap();
             let (settings, warning) = load_settings_with_warning(&path);
@@ -499,7 +843,7 @@ mod tests {
             let _ = port;
         }
         // No OpenConnect section at all.
-        let path = temp_file("sim-missing");
+        let (_keep, path) = temp_file("sim-missing");
         std::fs::write(&path, json!({ "SettingsVersion": 2 }).to_string()).unwrap();
         assert_eq!(
             load_settings_with_warning(&path).0.open_connect.simulator,

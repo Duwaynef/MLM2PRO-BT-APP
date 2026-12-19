@@ -112,6 +112,10 @@ pub struct AlignmentWindowState {
     /// One UDP fallback attempt per URL / camera request.
     pub(super) rs_udp_tried: bool,
     pub(super) gs_udp_tried: bool,
+    /// While the unit is armed the device refuses the camera stream: the
+    /// view is stopped instead of retried (index 0 = RS, 1 = GS), and the
+    /// tile says so. Disarm brings it back while the window is open.
+    pub(super) paused_armed: [bool; 2],
     /// Cooldown for the automatic tilt-stream re-arm.
     last_auto_arm: Option<Instant>,
     /// When a level refresh turned the Impact camera off ([`TILT_REFRESH_HOLD`]).
@@ -154,6 +158,7 @@ impl Default for AlignmentWindowState {
             gs_was_failed: false,
             rs_udp_tried: false,
             gs_udp_tried: false,
+            paused_armed: [false, false],
             last_auto_arm: None,
             tilt_refresh_at: None,
             tex_rs: None,

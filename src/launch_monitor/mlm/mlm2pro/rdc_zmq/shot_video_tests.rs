@@ -133,7 +133,8 @@ impl Drop for Unit {
 }
 
 fn test_ctx(tag: &str) -> (SharedContext, UnboundedReceiver<BackendCommand>, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("mlm2pro-shot-video-{tag}-{}", std::process::id()));
+    let temp_guard = crate::testdirs::TempDirGuard::new(&format!("shot-video-{tag}"));
+    let dir = temp_guard.path().to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     (SharedContext::new_in_dir(dir.clone(), tx), rx, dir)

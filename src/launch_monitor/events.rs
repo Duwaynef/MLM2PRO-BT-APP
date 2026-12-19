@@ -42,6 +42,11 @@ pub enum MonitorCommand {
     Disconnect,
     Arm(ArmIntent),
     Disarm,
+    /// Round end, simulator gone or user Disconnect: withdraw an ARM still
+    /// queued, retried or waiting for the device's post-shot re-arm, without
+    /// sending a disarm packet. The unit stays disarmed until the next arm
+    /// request (201, SetDetect(1) or a manual ARM).
+    CancelPendingArm,
     Resubscribe,
     SyncPlayer {
         club: String,

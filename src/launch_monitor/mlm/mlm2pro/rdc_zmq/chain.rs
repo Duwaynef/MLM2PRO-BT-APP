@@ -124,10 +124,18 @@ pub(super) struct RdcChain {
     /// `CommandNumber` of the in-flight `10004`, used to correlate a
     /// `Status`-bearing reply (`8 SystemBusy`) with the ARM.
     pub(super) arm_cmd_number: Option<u32>,
+    /// The in-flight `10004` got any reply at all (even `8 SystemBusy`).
+    /// A `2007` ack window that expires without one means the unit did
+    /// not answer the ARM; a window that expires after a reply is only
+    /// the retry pause.
+    pub(super) arm_reply_seen: bool,
     /// GAP-11: `SetSessionInfo` params stashed before `Ready`.
     pub(super) pending_session_info: Option<SessionInfoParams>,
     /// GAP-11: `SetGolfClubType` club code stashed before `Ready`.
     pub(super) pending_club: Option<String>,
+    /// Events of an earlier session the unit replayed into this connection and
+    /// this chain ignored while it was not `Ready`; summarised once at `Ready`.
+    pub(super) ignored_replay: u32,
 }
 
 impl RdcChain {
@@ -154,8 +162,10 @@ impl RdcChain {
             arm_attempts: 0,
             arm_ack_due: None,
             arm_cmd_number: None,
+            arm_reply_seen: false,
             pending_session_info: None,
             pending_club: None,
+            ignored_replay: 0,
         }
     }
 }
@@ -218,6 +228,7 @@ pub(super) fn cancel_arm_retry(chain: &mut RdcChain) {
     chain.arm_attempts = 0;
     chain.arm_ack_due = None;
     chain.arm_cmd_number = None;
+    chain.arm_reply_seen = false;
 }
 
 /// Withdraw the ARM intent entirely: the in-flight sequence *and* any ARM still
@@ -276,6 +287,16 @@ pub(super) fn rf1d_auto_rearm(was_triggered: bool, chain: &RdcChain) -> bool {
         && !chain.user_disarmed
         && chain.stage == ChainStage::Ready
         && !chain.halted
+}
+
+/// [`RdcOutbound::CancelRearm`]: round end, simulator gone or user Disconnect
+/// withdraw the ARM intent entirely — a queued ARM, a retried one and the
+/// post-shot re-arm on `2008` all stop. The unit stays disarmed until the
+/// next arm request sets [`RdcChain::arm_requested`] again.
+pub(super) fn apply_cancel_rearm(chain: &mut RdcChain) {
+    chain.arm_requested = false;
+    chain.user_disarmed = true;
+    cancel_arm_request(chain);
 }
 
 /// Pure ARM retry decision. Retry `10004 ArmDevice` only while the attempt
@@ -608,6 +629,7 @@ impl RdcZmqClient {
     pub(super) fn start_chain(&self, chain: &mut RdcChain) {
         chain.stage = ChainStage::CommSeed;
         chain.retries = 0;
+        chain.ignored_replay = 0;
         chain.step_due = Some(tokio::time::Instant::now() + HANDSHAKE_SETTLE_DELAY);
         self.ctx.logger.info(
             "RDC: device ready - session chain starting (GetCommunicationKey -> APIAuthenticate -> SetSessionInfo -> StartSession)",
@@ -748,6 +770,12 @@ impl RdcZmqClient {
         }
         chain.in_session = true;
         self.ctx.set_lm_status("CONNECTED");
+        if chain.ignored_replay > 0 {
+            self.ctx.logger.debug(format!(
+                "RDC: ignored {} events from an earlier session",
+                chain.ignored_replay
+            ));
+        }
         self.ctx.logger.info(format!(
             "RDC: session ready ({reason}) - session chain complete"
         ));
@@ -997,6 +1025,7 @@ impl RdcZmqClient {
         outbox.push(packet);
         chain.arm_attempts = chain.arm_attempts.saturating_add(1);
         chain.arm_cmd_number = Some(number);
+        chain.arm_reply_seen = false;
         chain.arm_ack_due = Some(tokio::time::Instant::now() + self.arm_ack_window);
     }
 
@@ -1014,6 +1043,16 @@ impl RdcZmqClient {
     pub(super) fn handle_arm_ack_timeout(&self, chain: &mut RdcChain, outbox: &mut Vec<String>) {
         if chain.arm_attempts == 0 {
             return; // no arm in flight (already acked or never sent)
+        }
+        if !chain.arm_reply_seen {
+            // The unit did not answer the ARM at all. Message only: the
+            // retry ladder below is unchanged and nothing here sends a
+            // command. The warning clears on any confirmation, on disarm,
+            // on disconnect or on a new session.
+            self.ctx.set_arm_unconfirmed(true);
+            self.ctx.logger.warn(
+                "RDC: ARM not confirmed by the unit - telling the user to restart it",
+            );
         }
         if arm_retry_decision(
             chain.arm_attempts,
@@ -1040,6 +1079,7 @@ impl RdcZmqClient {
     /// `Status 0` (or none) keeps waiting for
     /// `2007`, which is what confirms the ARM.
     pub(super) fn handle_arm_reply(&self, chain: &mut RdcChain, status: Option<i64>) {
+        chain.arm_reply_seen = true;
         match status {
             None | Some(0) => {}
             Some(8) => {
@@ -1119,6 +1159,9 @@ impl RdcZmqClient {
         ble_session_seed: &[u8; 32],
     ) {
         self.ctx.set_lm_status("CONNECTED");
+        // A new session: the unit is answering again, the ARM warning is
+        // over whatever happened before it.
+        self.ctx.set_arm_unconfirmed(false);
         self.log_event("SessionStarted", message);
         self.complete_session_ready(
             chain,
@@ -1149,7 +1192,6 @@ impl RdcZmqClient {
                 chain.arm_ack_due = Some(tokio::time::Instant::now() + ARM_RETRY_PAUSE);
             }
         }
-        self.ctx.set_lm_status("REQUEST FAILED, TRY AGAIN");
         self.log_event("MLMCommandFailed", message);
 
         let pending = cameras.take_start_pending();
@@ -1181,15 +1223,23 @@ impl RdcZmqClient {
         }
 
         match apply_mlm_command_failed(chain) {
-            CommandFailedEffect::HandshakeRepair => self.ctx.logger.warn(
-                "RDC: MLMCommandFailed during APIAuthenticate - handshake repair scheduled (stage stays Handshake)",
-            ),
+            CommandFailedEffect::HandshakeRepair => {
+                // A repair is still to come: the steady setup text stays and
+                // "REQUEST FAILED, TRY AGAIN" would be a lie until the last
+                // attempt has failed.
+                self.ctx.logger.warn(
+                    "RDC: MLMCommandFailed during APIAuthenticate - handshake repair scheduled (stage stays Handshake)",
+                );
+            }
             CommandFailedEffect::Halt => {
                 self.ctx
                     .logger
                     .error("RDC: MLMCommandFailed during chain - halting");
+                self.ctx.set_lm_status("REQUEST FAILED, TRY AGAIN");
             }
-            CommandFailedEffect::None => {}
+            CommandFailedEffect::None => {
+                self.ctx.set_lm_status("REQUEST FAILED, TRY AGAIN");
+            }
         }
     }
 
@@ -1208,6 +1258,8 @@ impl RdcZmqClient {
         let was_triggered = chain.triggered;
         chain.triggered = false;
         cancel_arm_retry(chain);
+        // The unit answered a disarm: any ARM-unconfirmed warning is over.
+        self.ctx.set_arm_unconfirmed(false);
 
         let gs_started = cameras.take_gs_start_pending();
         if gs_started {

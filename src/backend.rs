@@ -9,13 +9,13 @@
 
 use crate::launch_monitor::mlm2pro::Mlm2ProView;
 use crate::launch_monitor::{
-    ChargeState, LaunchMonitorKind, MonitorCommand, MonitorEvent, MonitorFuture, MonitorHandle,
-    MonitorLinkState, MonitorRegistry, MonitorServices,
+    ArmIntent, ChargeState, LaunchMonitorKind, MonitorCommand, MonitorEvent, MonitorFuture,
+    MonitorHandle, MonitorLinkState, MonitorRegistry, MonitorServices,
 };
 use crate::open_connect::{OpenConnectApiMessage, OpenConnectManager, SIMULATOR_START_PATIENCE};
 use crate::putting::PuttingManager;
 use crate::putting_tracker::PuttClip;
-use crate::state::{BackendCommand, SharedContext, ShotSource, UpdateInstallState};
+use crate::state::{BackendCommand, SharedContext, ShotSource, UpdateInstallState, UpdateOutcome};
 use crate::updates;
 use crate::video::ShotClipDownload;
 use std::path::Path;
@@ -186,6 +186,9 @@ async fn handle_monitor_event(
             // resend 201 when the unit reconnects).
             if matches!(status.link, MonitorLinkState::Disconnected) {
                 open_connect.unit_link_ended();
+                // A clip of the current session that has not arrived will
+                // never arrive now: those shots read as not received.
+                ctx.mark_session_videos_failed();
             } else if !status.armed {
                 open_connect.unit_disarmed();
             }
@@ -202,8 +205,8 @@ async fn handle_monitor_event(
 }
 
 /// Attach a downloaded shot clip (a temporary file) to its shot in `shots/`,
-/// then — with "Open Shot Replay After Each Shot" on — prompt the GUI to show
-/// it. Runs the blocking store work on the worker pool.
+/// then — unless the "After Each Shot" choice is "Don't Show" — prompt the GUI
+/// to show it. Runs the blocking store work on the worker pool.
 fn handle_shot_clip_ready(ctx: &SharedContext, clip: ShotClipDownload) {
     let open_replay = ctx.get_settings().video.auto_open_shot_replay;
     let ctx = ctx.clone();
@@ -298,6 +301,25 @@ async fn run_with_registry(
     let putting = PuttingManager::new(ctx.clone());
     let mut web = crate::web::WebManager::new(ctx.clone());
 
+    // A phone-triggered update left the port and connection the page ran on
+    // for this run. The marker deletes itself as it is read, so one trigger
+    // serves one run even if the new version crash-loops; the saved settings
+    // stay as they are, and the saved `Web.Enabled` still wins over the
+    // override (the web manager prefers the settings).
+    if let Some(marker) = crate::update_marker::take_valid(
+        &ctx.data_dir,
+        &updates::current_version_display(),
+    ) {
+        ctx.set_web_override(Some(crate::state::WebOverride {
+            port: marker.port,
+            tls: marker.tls,
+        }));
+        ctx.logger.info(format!(
+            "Phone & tablet page: one run on port {} after an update from the phone",
+            marker.port
+        ));
+    }
+
     let settings = ctx.get_settings();
 
     ctx.logger.info("Application Started");
@@ -351,6 +373,11 @@ async fn run_with_registry(
         std::thread::spawn(updates::cleanup_old_update_artifacts);
         let logger = ctx.logger.clone();
         std::thread::spawn(move || crate::video::warm_up(&logger));
+
+        // The decode/encode hardware detection runs in the background: the
+        // stored result, or a fresh measurement, never blocks startup.
+        let ctx_hw = ctx.clone();
+        std::thread::spawn(move || crate::video::hardware::ensure_detection(ctx_hw, false));
 
         // Load persisted shot data off the async worker pool so startup never stalls.
         let ctx_shots = ctx.clone();
@@ -578,11 +605,25 @@ async fn run_with_registry(
                 inflight_disconnect = start_io(monitor.disconnect()).await;
             }
             BackendCommand::Monitor(command) => {
+                // A manual ARM or a disarm ends the simulator's hold on the
+                // arm: the simulator-gone grace must never override it.
+                if matches!(
+                    command,
+                    MonitorCommand::Arm(ArmIntent::User) | MonitorCommand::Disarm
+                ) {
+                    ctx.set_simulator_armed(false);
+                }
                 if let Some(io) = execute(&ctx, &monitor, command) {
                     start_io(io).await;
                 }
             }
             BackendCommand::MonitorDelayed(command) => {
+                if matches!(
+                    command,
+                    MonitorCommand::Arm(ArmIntent::User) | MonitorCommand::Disarm
+                ) {
+                    ctx.set_simulator_armed(false);
+                }
                 if let Some(io) = execute(&ctx, &monitor, command) {
                     let target = Arc::downgrade(&monitor);
                     tokio::spawn(async move {
@@ -715,6 +756,33 @@ async fn run_with_registry(
             }
             BackendCommand::CheckForUpdates => start_update_check(&ctx, true),
             BackendCommand::InstallUpdate => start_update_install(&ctx),
+            BackendCommand::PhoneInstallUpdate { version } => {
+                // The page sent the tag it saw; if what is available moved on
+                // since, installing the old one is refused (K1).
+                let offered = ctx.read_ui(|ui| ui.available_update.as_ref().map(|u| u.tag_name.clone()));
+                match offered {
+                    Some(tag) if updates::same_version(&tag, &version) => {
+                        ctx.set_phone_update_pending(true);
+                        start_update_install(&ctx);
+                    }
+                    Some(tag) => {
+                        ctx.set_update_install_state(UpdateInstallState::Error(format!(
+                            "The update available changed since the page loaded ({tag}). Check for updates again."
+                        )));
+                    }
+                    None => {
+                        ctx.set_update_install_state(UpdateInstallState::Error(
+                            "No update is available right now. Check for updates again.".to_string(),
+                        ));
+                    }
+                }
+            }
+            BackendCommand::ClearWebOverride => {
+                ctx.set_web_override(None);
+                if let Some(message) = web.sync() {
+                    ctx.logger.warn(message);
+                }
+            }
             BackendCommand::Shutdown => {
                 let _ = crate::video::kill_all_live_pumps();
                 web.shutdown().await;
@@ -735,37 +803,30 @@ async fn run_with_registry(
 
 /// Look for a newer release in the background. Nobody waits for the check at
 /// startup, so unlike one `requested` by the user it only speaks up if there is
-/// an update.
+/// an update — or, when the user asked, why the channel has nothing to offer.
 fn start_update_check(ctx: &SharedContext, requested: bool) {
     if !ctx.begin_update_check() {
         return;
     }
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        let include_previews = updates::is_preview_build()
-            || ctx.read_ui(|ui| ui.settings.application_settings.check_preview_updates);
-        let result = updates::check_for_updates(
-            "DuwayneF",
-            "MLM2PRO-BT-APP",
-            include_previews,
-            &ctx.logger,
-        )
-        .await;
-        match result {
-            Ok(update) => {
-                let message = match &update {
-                    Some(_) => Some("Application update available, click button on menu bar"),
-                    None if requested => Some("You have the newest version."),
-                    None => None,
-                };
+        let channel = ctx.read_ui(|ui| {
+            ui.settings.application_settings.effective_update_channel()
+        });
+        let result =
+            updates::check_for_updates("DuwayneF", "MLM2PRO-BT-APP", channel, &ctx.logger).await;
+        let outcome = match result {
+            Ok(updates::ChannelCheck::Update(update)) => {
                 ctx.update_ui(|ui| {
-                    ui.available_update = update;
+                    ui.available_update = Some(update);
+                    ui.update_outcome = None;
                     ui.update_install_state = UpdateInstallState::Idle;
                 });
-                if let Some(message) = message {
-                    ctx.show_snackbar(message, 5);
-                }
+                ctx.show_snackbar("Application update available, click button on menu bar", 5);
+                return;
             }
+            Ok(updates::ChannelCheck::UpToDate) => UpdateOutcome::UpToDate,
+            Ok(updates::ChannelCheck::NoReleaseOnChannel) => UpdateOutcome::NoReleaseOnChannel,
             Err(e) => {
                 ctx.logger.warn(format!("Update check failed: {e}"));
                 ctx.set_update_install_state(if requested {
@@ -773,9 +834,42 @@ fn start_update_check(ctx: &SharedContext, requested: bool) {
                 } else {
                     UpdateInstallState::Idle
                 });
+                return;
             }
+        };
+        ctx.update_ui(|ui| {
+            ui.available_update = None;
+            ui.update_outcome = Some(outcome);
+            ui.update_install_state = UpdateInstallState::Idle;
+        });
+        if requested {
+            let message = match outcome {
+                UpdateOutcome::UpToDate => "You have the newest version.",
+                // An empty channel is not "up to date": the app says so.
+                UpdateOutcome::NoReleaseOnChannel => "No stable release yet.",
+            };
+            ctx.show_snackbar(message, 5);
         }
     });
+}
+
+/// Write the one-run web marker for a phone-triggered install that succeeded:
+/// the port and connection the page ran on, so the run after the restart
+/// serves the page again even when the saved setting is off (K3). Only the
+/// phone path reaches this; a desktop install writes no marker.
+pub(crate) fn write_marker_for_phone(ctx: &SharedContext, tag: &str) {
+    ctx.set_phone_update_pending(false);
+    let web = ctx.get_settings().web;
+    let (port, tls) = match ctx.web_override() {
+        Some(override_) => (override_.port, override_.tls),
+        None => (web.port, web.tls),
+    };
+    match crate::update_marker::write(&ctx.data_dir, port, tls, tag) {
+        Ok(()) => ctx.logger.info(format!(
+            "Update installed from the phone; the page will run on port {port} for one run"
+        )),
+        Err(e) => ctx.logger.warn(format!("Could not write the update marker: {e}")),
+    }
 }
 
 /// Install the available update in the background, then have the GUI close.
@@ -790,6 +884,13 @@ fn start_update_install(ctx: &SharedContext) {
         let progress = move |state| progress_ctx.set_update_install_state(state);
         match updates::download_and_install_update(&update, progress, &ctx.logger).await {
             Ok(()) => {
+                // A phone-triggered install leaves the page's port and
+                // connection for the run after this one (K3). The marker is
+                // written only here: a failed install keeps running with no
+                // marker, exactly as the phone page reports.
+                if ctx.phone_update_pending() {
+                    write_marker_for_phone(&ctx, &update.tag_name);
+                }
                 ctx.show_snackbar("Update installed, restarting...", 10);
                 ctx.update_ui(|ui| {
                     ui.update_install_state = UpdateInstallState::Restarting;

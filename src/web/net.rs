@@ -7,6 +7,20 @@ use std::sync::OnceLock;
 
 /// Whether this computer's address may reach the page. Private covers IPv4
 /// RFC1918 and IPv6 unique-local; link-local covers 169.254/16 and fe80::/10.
+/// One canonical address for a peer: a dual-stack bind can report the same
+/// phone as `::ffff:192.168.1.5` or as `192.168.1.5`, and the rules, the
+/// log tag, the rate keys and the handoff's address binding must not tell
+/// those two forms apart. IPv4-mapped IPv6 is the same phone as its IPv4
+/// form; everything else is kept as it is.
+pub fn normalize_peer(ip: IpAddr) -> IpAddr {
+    if let IpAddr::V6(ip) = ip {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return IpAddr::V4(v4);
+        }
+    }
+    ip
+}
+
 /// A dual-stack bind delivers IPv4 peers as IPv4-mapped (`::ffff:a.b.c.d`), so
 /// those are unwrapped and held to the same IPv4 rules.
 pub fn allowed_peer(ip: IpAddr) -> bool {
@@ -183,6 +197,9 @@ pub fn local_interfaces() -> Vec<(String, IpAddr)> {
 /// the interface's own netmask: the scope a firewall rule should cover, so
 /// only the home network is allowed, not the whole world. None when the
 /// address is not a local IPv4 or the prefix is outside 16..=30.
+// The firewall row that asks for it is Linux-only; Windows and macOS ask
+// the user themselves (settings.rs), so the helper exists there only too.
+#[cfg(target_os = "linux")]
 pub fn subnet_of(host: &str) -> Option<(String, u8)> {
     let want: std::net::Ipv4Addr = host.parse().ok()?;
     let interfaces = if_addrs::get_if_addrs().ok()?;
@@ -216,9 +233,10 @@ pub fn pair_url(ip: IpAddr, port: u16, code: &str) -> String {
     format!("http://{}:{port}/#{code}", url_host(ip))
 }
 
-/// The same URL for an address already rendered as a host (brackets and all).
-pub fn pair_url_for_host(host: &str, port: u16, code: &str) -> String {
-    format!("http://{host}:{port}/#{code}")
+/// The same URL for an address already rendered as a host (brackets and
+/// all), on the scheme the connection choice asks the page to show.
+pub fn pair_url_for_host(host: &str, port: u16, code: &str, scheme: &str) -> String {
+    format!("{scheme}://{host}:{port}/#{code}")
 }
 
 /// Host headers accepted: a literal allowed IP, or this computer's own name.
@@ -235,7 +253,7 @@ pub fn host_allowed(headers: &hyper::HeaderMap) -> bool {
 
 /// State-changing requests must come from the page itself: same Host, plain
 /// HTTP, and no foreign scheme, user info or path in Origin.
-pub fn origin_allowed(headers: &hyper::HeaderMap) -> bool {
+pub fn origin_allowed(headers: &hyper::HeaderMap, secure: bool) -> bool {
     let Some(host) = headers
         .get(hyper::header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -248,7 +266,10 @@ pub fn origin_allowed(headers: &hyper::HeaderMap) -> bool {
     else {
         return false;
     };
-    let expected = format!("http://{}", host.to_ascii_lowercase());
+    // The Origin must match the scheme of the connection, so a page served
+    // over HTTPS cannot be driven by a plain-HTTP origin and vice versa.
+    let scheme = if secure { "https" } else { "http" };
+    let expected = format!("{scheme}://{}", host.to_ascii_lowercase());
     origin.eq_ignore_ascii_case(&expected)
 }
 
@@ -290,7 +311,7 @@ fn host_value_allowed(host: &str, names: &BTreeSet<String>) -> bool {
     !name.is_empty() && names.contains(&name)
 }
 
-fn own_hostnames() -> BTreeSet<String> {
+pub(crate) fn own_hostnames() -> BTreeSet<String> {
     static NAMES: OnceLock<BTreeSet<String>> = OnceLock::new();
     NAMES
         .get_or_init(|| {
@@ -375,6 +396,28 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv4_mapped_peer_is_the_same_phone_as_its_ipv4_form() {
+        let mapped = "::ffff:192.168.1.20".parse::<IpAddr>().unwrap();
+        let plain = "192.168.1.20".parse::<IpAddr>().unwrap();
+        assert_eq!(normalize_peer(mapped), plain);
+        assert_eq!(normalize_peer(plain), plain, "IPv4 stays as it is");
+        // Loopback too: the handoff's own-address tests must not tell the
+        // two reports of a loopback phone apart.
+        let mapped_loop = "::ffff:127.0.0.1".parse::<IpAddr>().unwrap();
+        let plain_loop = "127.0.0.1".parse::<IpAddr>().unwrap();
+        assert_eq!(normalize_peer(mapped_loop), plain_loop);
+        // Genuine IPv6 is left alone, ::1 included.
+        for ip in [
+            "fe80::1".parse::<IpAddr>().unwrap(),
+            "fd00::1".parse::<IpAddr>().unwrap(),
+            "::1".parse::<IpAddr>().unwrap(),
+            "2001:4860:4860::1".parse::<IpAddr>().unwrap(),
+        ] {
+            assert_eq!(normalize_peer(ip), ip, "{ip}");
+        }
+    }
+
+    #[test]
     fn host_must_be_an_allowed_ip_or_this_computers_name() {
         let names = own_hostnames();
         assert!(host_value_allowed("192.168.1.2:8099", &names));
@@ -391,18 +434,30 @@ mod tests {
 
     #[test]
     fn origin_must_match_the_host_on_plain_http() {
-        assert!(origin_allowed(&headers(
-            "192.168.1.2:8099",
-            Some("http://192.168.1.2:8099")
-        )));
-        assert!(!origin_allowed(&headers(
-            "192.168.1.2:8099",
-            Some("http://evil.example")
-        )));
-        assert!(!origin_allowed(&headers(
-            "192.168.1.2:8099",
-            Some("https://192.168.1.2:8099")
-        )));
-        assert!(!origin_allowed(&headers("192.168.1.2:8099", None)));
+        assert!(origin_allowed(
+            &headers("192.168.1.2:8099", Some("http://192.168.1.2:8099")),
+            false
+        ));
+        assert!(!origin_allowed(
+            &headers("192.168.1.2:8099", Some("http://evil.example")),
+            false
+        ));
+        assert!(!origin_allowed(
+            &headers("192.168.1.2:8099", Some("https://192.168.1.2:8099")),
+            false
+        ));
+        assert!(!origin_allowed(&headers("192.168.1.2:8099", None), false));
+    }
+
+    #[test]
+    fn origin_must_match_the_scheme_of_the_connection() {
+        assert!(origin_allowed(
+            &headers("192.168.1.2:8099", Some("https://192.168.1.2:8099")),
+            true
+        ));
+        assert!(!origin_allowed(
+            &headers("192.168.1.2:8099", Some("http://192.168.1.2:8099")),
+            true
+        ));
     }
 }

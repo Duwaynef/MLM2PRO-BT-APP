@@ -49,10 +49,11 @@ With **Open Shot Replay After Each Shot** ticked (default), the **Shot Replay** 
 1. On the **Home** page, find the shot in **Shot Data**.
 2. Click its **Replay** button. Hover over the button to see how many clips the shot has.
 3. A **Shot Replay** window opens with the shot's numbers and video controls:
-   - **Angle:** Pick **Angle 1**, **Angle 2**, or **Side by side**.
-   - **Play / Pause / Stop**, **Replay from start**, and the seek bar. The picture follows while you drag it.
+   - **Angle:** a full-rounded switch — **Shot Vision**, **Impact Vision**, or **Both**.
+   - The round **Play / Pause** button, **Stop**, **Replay from start**, and a slim seek bar across the full width of the video; the frame number sits in the readout at the row's end, not beside the bar. The picture follows while you drag the bar.
    - **Step one frame back / forward** to study impact frame by frame.
-   - **Speed:** **0.10x**, **0.25x**, **0.50x**, or **1.00x** for slow motion.
+   - **Speed:** one segmented pill — **0.1×**, **0.25×**, **0.5×**, or **1×** — for slow motion.
+   - The round **loop** toggle: on, the clip starts over at the end instead of stopping.
 
 **From the Alignment window**
 
@@ -66,15 +67,15 @@ In **Settings** -> **Video & Alignment**:
 | --- | --- |
 | **Require Alignment Before Session** | Opens Alignment before each Wi-Fi session (see above; default on). Applies immediately. |
 | **Automatically Download Shot Videos** | Saves each shot's clips so you can replay them. |
-| **Open Shot Replay After Each Shot** | Opens the Shot Replay window and plays the video by itself when it arrives (default on). |
-| **New Shots: Show in** | Where a new shot plays: the full **Shot Replay Window**, or the **Video Popup**, which is just the video above your simulator and closes by itself. |
-| **Wait for Both Videos** | The second video arrives a few seconds after the first. On: both start together. Off (default): the first plays right away, then both. |
+| **After Each Shot** | What opens when a new shot's video has been downloaded: the full **Shot Replay Window** (default), the **Video Popup** (just the video above your simulator, closing by itself), or **Don't Show**. |
+| **Wait for Both Videos** | The second video arrives a few seconds after the first. On (default): both start together. Off: the first plays right away, then both. |
 | **Shot Replay Window: Videos** | Video 1, video 2 or both. Also remembers what you choose in the window. |
 | **Video Popup** | Which videos it shows, side by side or top and bottom, how long it stays, and its screen, position and size. **Place and Resize by Hand...** lets you drag it where you want it. |
 | **Keep Alignment Level Sensor Active** | Keeps the level readout from pausing while you align. |
 | **Load Previous Shots on Startup** | Lists the shots of earlier sessions when the app starts. Off by default: the app opens a fresh session with an empty list (see [Shot History](shot-history.md)). |
 | **Save Each Session in Its Own Folder** | One folder per session instead of one per shot. |
 | **Reduce Live Video Quality (Slow Computers)** | Decodes the live alignment cameras smaller and less often than the unit sends (at most 640 x 360 and 15 fps, same picture). Shot replays are not affected. Off by default. |
+| **Video Hardware — Decode / Encode** | **Auto** (default) uses the hardware this computer measured fastest for playing videos back and for making the Impact Vision clip and the phone's copy; **Software** never uses hardware acceleration. The rows show what was measured, and **Check Again** measures again. |
 
 Shots and their videos are **never deleted automatically** — only an explicit delete (Clear All with "Delete ... From Disk", or a session's **Delete...**) removes them.
 
@@ -99,7 +100,7 @@ The exact location is shown at the bottom of **Settings** -> **Video & Alignment
 
 The MLM2PRO streams live video and stores clips in formats that need decoding. The app runs **FFmpeg** in the background to turn them into pictures it can draw, and to assemble the Impact Vision clip from the unit's high-speed frames. Nothing is uploaded anywhere; it all happens on your computer.
 
-Every release ships an **LGPL FFmpeg build** (`ffmpeg.exe` / `ffmpeg`) next to the app, macOS included and signed with it, with its license and attribution in **FFMPEG-LICENSE.txt**. When encoding (putt replays, Impact Vision clips), the app prefers your graphics card's encoder and otherwise uses the LGPL-compatible **OpenH264** software encoder, falling back to **libx264** only when that is unavailable — so the bundled build works out of the box.
+Every release ships an **LGPL FFmpeg build** (`ffmpeg.exe` / `ffmpeg`) next to the app, macOS included and signed with it, with its license and attribution in **FFMPEG-LICENSE.txt**. The app measures what your computer is fastest at — a short decode, an Impact Vision-sized encode and a longer re-encode, each piece of hardware against the software encoders — and uses the faster of the two; slower hardware is never chosen. The software baseline is the LGPL-compatible **OpenH264**, with **libx264** behind it where that is available. The measurement is remembered and re-checked when the app or FFmpeg changes, and a hardware job that fails switches to software for good. **Settings** -> **Video & Alignment** -> **Video Hardware** can force Software for decoding or encoding, shows what was measured, and re-measures with **Check Again** — so the bundled build works out of the box.
 
 The app looks for FFmpeg in this order:
 

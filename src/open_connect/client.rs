@@ -19,7 +19,9 @@ use super::relay::OpenConnectRelay;
 use crate::launch_monitor::{ArmIntent, MonitorCommand};
 use crate::pureplay::session::{self as pp_session, End as PureplayEnd, ShotIds};
 use crate::settings::Simulator;
-use crate::state::{SharedContext, SimulatorLink, SimulatorPhase, RELAYED_RESULT};
+use crate::state::{
+    BackendCommand, SharedContext, SimulatorLink, SimulatorPhase, RELAYED_RESULT,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,6 +51,12 @@ const CONFIRM_DELAY: Duration = Duration::from_secs(1);
 const LAUNCH_RETRY: Duration = Duration::from_secs(1);
 /// A session shorter than this counts as a failed connect and backs off.
 const SHORT_SESSION: Duration = Duration::from_secs(10);
+
+/// How long a simulator that vanished gets to come back before the unit it
+/// armed is disarmed. GSPro sends nothing after a reconnect, so a blip must
+/// not leave the player disarmed; ten seconds is long enough for a game to
+/// relink and short enough not to leave a closed game armed.
+const SIMULATOR_GONE_GRACE: Duration = Duration::from_secs(10);
 /// Backoff of a failed target or a short session.
 const BACKOFF_STEPS: [Duration; 5] = [
     Duration::from_secs(5),
@@ -120,6 +128,9 @@ struct SessionShared {
     is_putting: Arc<AtomicBool>,
     is_device_armed: Arc<AtomicBool>,
     last_armed_or_disarmed: Arc<Mutex<Instant>>,
+    /// Bumped by every new connection and every session end: a pending
+    /// simulator-gone disarm fires only while its sequence still matches.
+    disarm_seq: Arc<AtomicU64>,
     last_shot_time: Arc<Mutex<Instant>>,
     relay: OpenConnectRelay,
     /// The target the last session ran on; reconnects go back to it.
@@ -223,6 +234,10 @@ impl SessionShared {
             target.simulator,
             FoundSimulator::PureplayConnect | FoundSimulator::PureplayOpenConnect
         ));
+        // Any new connection cancels a pending simulator-gone disarm: the
+        // simulator is here again — or a different one took over, and the
+        // new session owns the arm from here.
+        self.disarm_seq.fetch_add(1, Ordering::SeqCst);
         // A fresh link starts with no ball announcement: our own provenance
         // rules apply until the host says otherwise.
         self.ctx.set_pureplay_markerless(false);
@@ -256,6 +271,22 @@ impl SessionShared {
             tx,
             target: target.clone(),
         })
+    }
+
+    /// A session ended on its own — the game closed, the link dropped. When
+    /// the simulator armed the unit, the grace period starts: if nothing
+    /// reconnects within [`SIMULATOR_GONE_GRACE`], the unit is disarmed.
+    /// GSPro sends nothing after a reconnect, so a blip must not leave the
+    /// player disarmed; a closed game must not stay armed either. A manual
+    /// ARM, a disarm, the unit reporting itself disarmed, or any new
+    /// connection in the meantime cancels it. Returns the sequence the
+    /// pending disarm belongs to for [`spawn_simulator_gone_disarm`], or
+    /// `None` when no disarm could be pending.
+    fn note_session_ended(&self) -> Option<u64> {
+        if !self.ctx.read_ui(|ui| ui.simulator_armed) {
+            return None;
+        }
+        Some(self.disarm_seq.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
     /// Clears the connection state iff `my_gen` is still current. The search
@@ -611,7 +642,7 @@ fn handle_incoming_gspro_message(
             incoming.player_info(response.player.as_ref());
             incoming.arm(now);
         }
-        203 => incoming.no_shot(now),
+        203 => incoming.round_ended(),
         _ => {}
     }
 }
@@ -868,10 +899,65 @@ async fn connect_and_run(
             .info("OpenConnectTCPClient: Disconnected from server.");
         shared.ctx.set_gspro_status("DISCONNECTED");
     }
+    // The session ended on its own: when the simulator armed the unit, the
+    // grace period starts here — a reconnect within it cancels the disarm.
+    if let Some(my_seq) = shared.note_session_ended() {
+        spawn_simulator_gone_disarm(shared.ctx.clone(), shared.disarm_seq.clone(), my_seq);
+    }
     SessionOutcome::Ended {
         duration,
         pureplay: outcome,
     }
+}
+
+/// The grace task: after [`SIMULATOR_GONE_GRACE`], disarm the unit only if
+/// nothing cancelled the pending disarm in the meantime.
+fn spawn_simulator_gone_disarm(
+    ctx: SharedContext,
+    disarm_seq: Arc<AtomicU64>,
+    my_seq: u64,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(SIMULATOR_GONE_GRACE).await;
+        if disarm_seq.load(Ordering::SeqCst) == my_seq
+            && ctx.read_ui(|ui| ui.simulator_armed)
+        {
+            // The simulator's arm ends with the session: any pending post-shot
+            // re-arm is withdrawn too, or the unit would come back armed with
+            // the simulator gone — even while it reports disarmed mid-shot.
+            ctx.send(BackendCommand::Monitor(MonitorCommand::CancelPendingArm));
+            if gone_disarms(
+                ctx.read_ui(|ui| ui.simulator_armed),
+                ctx.monitor_status().is_some_and(|s| s.armed),
+            ) {
+                ctx.logger
+                    .info("Simulator gone: disarming the launch monitor.");
+                ctx.send(BackendCommand::Monitor(MonitorCommand::Disarm));
+            }
+        }
+    });
+}
+
+/// Whether the disarm scheduled for a session that ended still applies:
+/// nothing reconnected since (the sequence still matches), the simulator
+/// still holds the arm (a manual ARM or a disarm took it away), and the
+/// unit still reports armed. The grace wait itself is the sleep in
+/// [`spawn_simulator_gone_disarm`] — a tokio sleep never fires early.
+#[cfg(test)]
+fn disarm_still_applies(
+    seq_now: u64,
+    seq_at_end: u64,
+    simulator_armed: bool,
+    unit_armed: bool,
+) -> bool {
+    seq_now == seq_at_end && simulator_armed && unit_armed
+}
+
+/// Whether a simulator that is gone disarms the unit: only when the
+/// simulator armed it and the unit is still armed. A manual ARM is never
+/// overridden.
+fn gone_disarms(simulator_armed: bool, unit_armed: bool) -> bool {
+    simulator_armed && unit_armed
 }
 
 /// The search: finds the simulators on this computer and connects to one.
@@ -1210,6 +1296,9 @@ pub struct OpenConnectManager {
     is_putting: Arc<AtomicBool>,
     is_device_armed: Arc<AtomicBool>,
     last_armed_or_disarmed: Arc<Mutex<Instant>>,
+    /// Bumped by every new connection and every session end: a pending
+    /// simulator-gone disarm fires only while its sequence still matches.
+    disarm_seq: Arc<AtomicU64>,
     last_shot_time: Arc<Mutex<Instant>>,
     relay: OpenConnectRelay,
     /// `(enabled, port)` last handed to the relay. Unrelated settings changes
@@ -1286,6 +1375,7 @@ impl OpenConnectManager {
             is_putting: Arc::new(AtomicBool::new(false)),
             is_device_armed: Arc::new(AtomicBool::new(false)),
             last_armed_or_disarmed: Arc::new(Mutex::new(now)),
+            disarm_seq: Arc::new(AtomicU64::new(0)),
             last_shot_time: Arc::new(Mutex::new(now)),
             relay,
             relay_applied: None,
@@ -1320,6 +1410,7 @@ impl OpenConnectManager {
             is_putting: self.is_putting.clone(),
             is_device_armed: self.is_device_armed.clone(),
             last_armed_or_disarmed: self.last_armed_or_disarmed.clone(),
+            disarm_seq: self.disarm_seq.clone(),
             last_shot_time: self.last_shot_time.clone(),
             relay: self.relay.clone(),
             last_target: self.last_target.clone(),
@@ -1516,6 +1607,24 @@ impl OpenConnectManager {
     }
 
     pub fn disconnect(&mut self) {
+        // The user's Disconnect: if the simulator armed the unit, disarm it
+        // at once — the same rule as the grace path (a manual ARM is never
+        // overridden), without the waiting. Any pending grace is cancelled.
+        let simulator_armed = self.ctx.read_ui(|ui| ui.simulator_armed);
+        let unit_armed = self.ctx.monitor_status().is_some_and(|s| s.armed);
+        self.disarm_seq.fetch_add(1, Ordering::SeqCst);
+        if simulator_armed {
+            // The simulator's arm ends with the connection: any pending
+            // post-shot re-arm is withdrawn too, or the unit would come back
+            // armed with the simulator gone.
+            self.ctx.send(MonitorCommand::CancelPendingArm);
+        }
+        if gone_disarms(simulator_armed, unit_armed) {
+            self.ctx
+                .logger
+                .info("Simulator disconnected: disarming the launch monitor.");
+            self.ctx.send(MonitorCommand::Disarm);
+        }
         let prev = {
             let mut guard = self.active_conn.lock().unwrap_or_else(|e| e.into_inner());
             self.conn_gen.fetch_add(1, Ordering::SeqCst);
@@ -1582,9 +1691,12 @@ impl OpenConnectManager {
 
     /// The unit reports disarmed: the armed flag goes, so a simulator ready
     /// that arrives now can arm it again. The remembered ready stays: it
-    /// names the simulator's ask, not the unit's state.
+    /// names the simulator's ask, not the unit's state. A pending
+    /// simulator-gone disarm is cancelled: there is nothing to disarm.
     pub fn unit_disarmed(&self) {
         self.is_device_armed.store(false, Ordering::SeqCst);
+        self.ctx.set_simulator_armed(false);
+        self.disarm_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn on_settings_updated(&mut self) {
@@ -1693,6 +1805,15 @@ impl OpenConnectManager {
             .record_shot(shot_record_from_msg(msg, &self.ctx, "Fail"));
         self.ctx
             .set_gspro_status("DISCONNECTED, FAILED TO SEND SHOT");
+    }
+
+    /// Whether a simulator was ever picked or connected to, so a send failure
+    /// knows whether a reconnect can ever help.
+    fn has_send_target(&self) -> bool {
+        self.last_target
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
     }
 
     pub fn send_raw_json(&self, json: &str) -> bool {
@@ -1933,6 +2054,13 @@ impl OpenConnectManager {
             return;
         }
 
+        if !self.is_connected() && !self.has_send_target() {
+            // Nothing was ever picked or connected: one quiet line instead of
+            // a warn plus a "second attempt" that can never succeed.
+            self.ctx.logger.info("Shot not sent: no simulator connected");
+            self.note_send_failed(&msg);
+            return;
+        }
         self.ctx
             .logger
             .warn("Error sending message: Going to attempt a connection with the simulator");
@@ -1976,6 +2104,11 @@ impl OpenConnectManager {
             PureplaySend::Failed => {}
         }
 
+        if !self.is_connected() && !self.has_send_target() {
+            self.ctx.logger.info("Shot not sent: no simulator connected");
+            self.note_send_failed(&msg);
+            return;
+        }
         self.ctx
             .logger
             .warn("Error sending message: Going to attempt a connection with the simulator");
@@ -3457,6 +3590,134 @@ mod tests {
         host.abort();
     }
 
+    /// The normal per-shot Pureplay sequence, two shots in a row: the
+    /// `SetDetect(0)` while the ball is in flight is an ack — no disarm and
+    /// no "Round ended" — and the next `SetDetect(1)` always arms again.
+    #[tokio::test]
+    async fn two_pureplay_shots_arm_again_without_a_round_end() {
+        use crate::pureplay::wire::{self, Decoded, FrameDecoder};
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let (listener, port) = listener_port().await;
+        let (_guard, ctx, mut cmd_rx) = test_ctx();
+        let (mut mgr, _fake) = manager_with(ctx.clone(), Vec::new());
+
+        // The host: acks the Hello, forwards everything the app sends, and
+        // writes the commands the test feeds it.
+        let (frame_tx, mut frame_rx) = mpsc::channel::<(u8, Vec<u8>)>(32);
+        let (cmd_tx, mut cmd_host_rx) = mpsc::channel::<wire::Message>(8);
+        let host = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .expect("the connect lands")
+                .unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut decoder = FrameDecoder::new();
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut acked = false;
+            loop {
+                tokio::select! {
+                    r = stream.read(&mut buf) => {
+                        let n = match r {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        decoder.push(&buf[..n], &mut out);
+                        for decoded in std::mem::take(&mut out) {
+                            let Decoded::Frame(kind, payload) = decoded;
+                            if kind == wire::HELLO && !acked {
+                                acked = true;
+                                let ack =
+                                    wire::encode(&wire::Message::HelloAck { version: 1 });
+                                let _ = stream.write_all(&ack).await;
+                            }
+                            if frame_tx.send((kind, payload)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    cmd = cmd_host_rx.recv() => {
+                        match cmd {
+                            Some(m) => {
+                                if stream.write_all(&wire::encode(&m)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            None => return,
+                        }
+                    }
+                }
+            }
+        });
+
+        mgr.choose(target(port, FoundSimulator::PureplayConnect, "Pureplay"));
+        wait_until("the Pureplay session", &ctx, || {
+            ctx.snapshot().pureplay_session.then_some(())
+        })
+        .await;
+
+        // Shot one: SetDetect(1) arms, the shot goes out, the in-flight
+        // SetDetect(0) is an ack, and the next SetDetect(1) arms again.
+        cmd_tx.send(wire::Message::SetDetect(1)).await.unwrap();
+        expect_monitor_cmd(&mut cmd_rx, |c| {
+            matches!(c, BackendCommand::Monitor(MonitorCommand::Arm(_)))
+        })
+        .await;
+        mgr.send_shot_data(test_shot(1)).await;
+        wait_for_kind(&mut frame_rx, wire::BALL_DATA).await;
+        cmd_tx.send(wire::Message::SetDetect(0)).await.unwrap();
+        cmd_tx.send(wire::Message::SetDetect(1)).await.unwrap();
+        expect_monitor_cmd(&mut cmd_rx, |c| {
+            matches!(c, BackendCommand::Monitor(MonitorCommand::Arm(_)))
+        })
+        .await;
+
+        // Shot two: the same sequence once more.
+        mgr.send_shot_data(test_shot(2)).await;
+        wait_for_kind(&mut frame_rx, wire::BALL_DATA).await;
+        cmd_tx.send(wire::Message::SetDetect(0)).await.unwrap();
+
+        // Nothing else: no disarm and no cancelled re-arm crossed the wire —
+        // an in-flight ack is not a round end, so no "Round ended" either
+        // (that line only ever goes out with a disarm).
+        let quiet = tokio::time::timeout(Duration::from_millis(500), cmd_rx.recv()).await;
+        assert!(
+            quiet.is_err(),
+            "an in-flight ack must not disarm or cancel: {quiet:?}"
+        );
+
+        mgr.disconnect();
+        host.abort();
+    }
+
+    /// Waits for the first monitor command matching `want`.
+    async fn expect_monitor_cmd(
+        rx: &mut mpsc::UnboundedReceiver<BackendCommand>,
+        want: impl Fn(&BackendCommand) -> bool,
+    ) {
+        let cmd = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("a monitor command arrives")
+            .expect("the backend is still up");
+        assert!(want(&cmd), "unexpected monitor command: {cmd:?}");
+    }
+
+    /// Waits for the first frame of `kind` the host received.
+    async fn wait_for_kind(rx: &mut mpsc::Receiver<(u8, Vec<u8>)>, kind: u8) {
+        for _ in 0..8 {
+            let frame = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("frames keep coming")
+                .expect("the host is still up");
+            if frame.0 == kind {
+                return;
+            }
+        }
+        panic!("no frame of kind {kind:#04x}");
+    }
+
     /// Changing the port while connected disconnects and follows the new
     /// choice; unrelated settings do not disturb anything.
     #[tokio::test]
@@ -4347,12 +4608,16 @@ mod tests {
         assert!(!ctx.take_simulator_ready_dropped(), "200 forgets it");
         ctx.remember_simulator_ready_dropped();
 
-        // A round end (203), doubled: forgotten even with auto-disarm off,
-        // where the disarm itself never happens.
-        ctx.update_settings(|s| s.launch_monitor.auto_disarm = false);
+        // A round end (203), doubled: with nothing armed (the 200 above
+        // cleared it), no disarm goes out either.
         send(r#"{"Code": 203, "Message": "IT round ended"}"#);
         send(r#"{"Code": 203, "Message": "IT round ended"}"#);
         assert!(!ctx.take_simulator_ready_dropped(), "203 forgets it");
+        assert!(
+            std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .all(|c| !matches!(c, BackendCommand::Monitor(MonitorCommand::Disarm))),
+            "nothing armed: the doubled 203 sends no disarm"
+        );
         ctx.remember_simulator_ready_dropped();
 
         // A simulator disconnect forgets it too.
@@ -4387,6 +4652,300 @@ mod tests {
         mgr.unit_disarmed();
         assert!(!mgr.is_device_armed.load(Ordering::SeqCst));
         assert!(ctx.take_simulator_ready_dropped(), "disarm keeps the memory");
+    }
+
+    /// A round end after the shot ack still cancels the pending re-arm: the
+    /// 200 cleared the armed bookkeeping and the unit reports disarmed
+    /// mid-shot, so no disarm goes out — but the driver's queued, retried and
+    /// post-shot re-arm must not survive the round. A doubled 203 sends the
+    /// cancel twice (idempotent in the driver) and still no disarm.
+    #[test]
+    fn a_round_end_after_the_shot_ack_cancels_the_pending_rearm() {
+        let (_guard, ctx, mut cmd_rx) = test_ctx();
+        let relay = OpenConnectRelay::new(ctx.clone());
+        let is_putting = Arc::new(AtomicBool::new(false));
+        let is_device_armed = Arc::new(AtomicBool::new(true));
+        let stamp = Arc::new(Mutex::new(Instant::now()));
+        let send = |raw: &'static str| {
+            handle_incoming_gspro_message(
+                raw,
+                &ctx,
+                &relay,
+                &is_putting,
+                &is_device_armed,
+                &stamp,
+                &stamp,
+            )
+        };
+        let mut drains = || {
+            let cmds: Vec<_> = std::iter::from_fn(|| cmd_rx.try_recv().ok()).collect();
+            let cancels = cmds
+                .iter()
+                .filter(|c| matches!(c, BackendCommand::Monitor(MonitorCommand::CancelPendingArm)))
+                .count();
+            let disarms = cmds
+                .iter()
+                .filter(|c| matches!(c, BackendCommand::Monitor(MonitorCommand::Disarm)))
+                .count();
+            (cancels, disarms)
+        };
+
+        // A shot in flight: the simulator armed the unit, then the ack
+        // (200) clears the bookkeeping.
+        send(
+            r#"{"Code": 201, "Message": "IT ready", "Player": {"DistanceToTarget": 150.0, "Club": "7I"}}"#,
+        );
+        send(r#"{"Code": 200, "Message": "IT shot"}"#);
+        assert!(!is_device_armed.load(Ordering::SeqCst));
+        assert_eq!(drains(), (0, 0), "the shot sends nothing");
+
+        // The round ends while the unit still reports disarmed: no disarm,
+        // but the cancel goes out — the doubled 203 sends it once more and
+        // still no disarm (the unit is not armed to disarm).
+        send(r#"{"Code": 203, "Message": "IT round ended"}"#);
+        assert_eq!(drains(), (1, 0), "the round end cancels the pending re-arm");
+        send(r#"{"Code": 203, "Message": "IT round ended"}"#);
+        assert_eq!(
+            drains(),
+            (1, 0),
+            "the doubled 203 sends its own cancel, and still no disarm"
+        );
+    }
+
+    /// Code 203 always disarms — whoever armed it. The real captures send 203
+    /// twice about two seconds
+    /// apart with 201s between and around them: the sequence 201, 203, 201,
+    /// 201, 203 must end disarmed, the doubled 203s send no second disarm,
+    /// and the next 201 arms again.
+    #[test]
+    fn round_end_always_disarms_and_doubles_send_nothing() {
+        {
+            let (_guard, ctx, mut cmd_rx) = test_ctx();
+            let relay = OpenConnectRelay::new(ctx.clone());
+            let is_putting = Arc::new(AtomicBool::new(false));
+            let is_device_armed = Arc::new(AtomicBool::new(false));
+            let stamp = Arc::new(Mutex::new(Instant::now()));
+            let send = |raw: &'static str| {
+                handle_incoming_gspro_message(
+                    raw,
+                    &ctx,
+                    &relay,
+                    &is_putting,
+                    &is_device_armed,
+                    &stamp,
+                    &stamp,
+                )
+            };
+            const ARM_201: &str =
+                r#"{"Code": 201, "Player": {"DistanceToTarget": 150.0, "Club": "7I"}}"#;
+            const END_203: &str = r#"{"Code": 203, "Message": "IT round ended"}"#;
+            // The capture sequence, with both 203s doubled.
+            send(ARM_201);
+            send(END_203);
+            send(ARM_201);
+            send(ARM_201);
+            send(END_203);
+            send(END_203);
+            let kinds: Vec<bool> = std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .filter(|c| {
+                    matches!(
+                        c,
+                        BackendCommand::Monitor(MonitorCommand::Arm(ArmIntent::Simulator))
+                            | BackendCommand::Monitor(MonitorCommand::Disarm)
+                    )
+                })
+                .map(|c| matches!(c, BackendCommand::Monitor(MonitorCommand::Disarm)))
+                .collect();
+            // false = Arm(Simulator), true = Disarm: arm, disarm, arm, disarm.
+            assert_eq!(
+                kinds,
+                vec![false, true, false, true],
+                "the doubled 201 adds no arm, \
+                 the doubled 203s add no disarm, and the second 201 re-armed"
+            );
+            assert!(
+                !is_device_armed.load(Ordering::SeqCst),
+                "the sequence ends disarmed"
+            );
+        }
+    }
+
+    /// The 203 decision: the simulator's own bookkeeping, or the unit
+    /// reporting armed however it was armed — a manual ARM then 203
+    /// disarms; a doubled 203 with the unit already disarmed sends nothing.
+    #[test]
+    fn round_end_disarms_by_the_simulator_bookkeeping_or_the_unit() {
+        assert!(crate::open_connect::incoming::round_end_disarms(true, false));
+        assert!(crate::open_connect::incoming::round_end_disarms(
+            false, true
+        ));
+        assert!(!crate::open_connect::incoming::round_end_disarms(false, false));
+    }
+
+    /// The grace is ten seconds; the decision after the wait is the
+    /// sequence, the simulator's arm and the unit's own state — nothing
+    /// else can cancel it. The wait itself runs on the simulated clock in
+    /// `the_grace_task_disarms_a_gone_simulators_unit_and_nothing_else`.
+    #[test]
+    fn the_grace_is_ten_seconds_and_decided_by_seq_and_flags() {
+        assert_eq!(SIMULATOR_GONE_GRACE, Duration::from_secs(10));
+        let seq = 7;
+        assert!(disarm_still_applies(seq, seq, true, true));
+        // A reconnect in the meantime (the sequence moved): cancelled.
+        assert!(!disarm_still_applies(seq + 1, seq, true, true));
+        // A manual ARM or a disarm took the arm away: cancelled.
+        assert!(!disarm_still_applies(seq, seq, false, true));
+        // The unit is already disarmed: nothing to do.
+        assert!(!disarm_still_applies(seq, seq, true, false));
+    }
+
+    /// A simulator that is gone disarms only the unit it armed: a manual
+    /// ARM is never overridden, and an already-disarmed unit is left alone.
+    #[test]
+    fn a_gone_simulator_disarms_only_its_own_arm() {
+        assert!(gone_disarms(true, true));
+        assert!(!gone_disarms(false, true), "a manual ARM is never overridden");
+        assert!(!gone_disarms(true, false), "already disarmed");
+    }
+
+    /// A session that ended schedules the grace only when the simulator
+    /// armed the unit; the sequence it returns is what a reconnect moves.
+    #[test]
+    fn the_grace_is_scheduled_only_for_the_simulators_own_arm() {
+        let (_guard, ctx, _cmd_rx) = test_ctx();
+        let mgr = OpenConnectManager::new(ctx.clone());
+        let shared = mgr.session_shared();
+        assert!(
+            shared.note_session_ended().is_none(),
+            "nothing armed: no grace"
+        );
+        ctx.set_simulator_armed(true);
+        let seq = shared
+            .note_session_ended()
+            .expect("the simulator armed it: a grace");
+        // A reconnect moves the sequence: the pending grace is cancelled.
+        shared.disarm_seq.fetch_add(1, Ordering::SeqCst);
+        assert_ne!(shared.disarm_seq.load(Ordering::SeqCst), seq);
+    }
+
+    /// A mock driver installed as the active monitor, so `monitor_status()`
+    /// answers like a real unit's.
+    fn mock_monitor_armed(ctx: &SharedContext, armed: bool) -> crate::launch_monitor::MonitorHandle {
+        use crate::launch_monitor::{mock_monitor::MockMonitor, MonitorHandle, MonitorServices};
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let mock = Arc::new(MockMonitor::new(MonitorServices {
+            ctx: ctx.clone(),
+            event_tx,
+        }));
+        mock.set_armed(armed);
+        let handle: MonitorHandle = mock;
+        ctx.set_active_monitor(&handle);
+        handle
+    }
+
+    /// The whole grace task with a simulated clock: ten seconds of virtual
+    /// time, then the disarm — unless a reconnect, a manual ARM or the unit
+    /// reporting disarmed cancelled it.
+    #[tokio::test(start_paused = true)]
+    async fn the_grace_task_disarms_a_gone_simulators_unit_and_nothing_else() {
+        // Case 1: everything in place — the disarm goes out.
+        let (_guard, ctx, mut cmd_rx) = test_ctx();
+        let _mock = mock_monitor_armed(&ctx, true);
+        ctx.set_simulator_armed(true);
+        let mgr = OpenConnectManager::new(ctx.clone());
+        let shared = mgr.session_shared();
+        let seq = shared.note_session_ended().expect("scheduled");
+        spawn_simulator_gone_disarm(shared.ctx.clone(), shared.disarm_seq.clone(), seq);
+        // The virtual clock runs the ten seconds for everyone.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .any(|c| matches!(c, BackendCommand::Monitor(MonitorCommand::Disarm))),
+            "the simulator stayed gone: the unit is disarmed"
+        );
+
+        // Case 2: a reconnect within the grace — cancelled.
+        let (_guard, ctx, mut cmd_rx) = test_ctx();
+        let _mock = mock_monitor_armed(&ctx, true);
+        ctx.set_simulator_armed(true);
+        let mgr = OpenConnectManager::new(ctx.clone());
+        let shared = mgr.session_shared();
+        let seq = shared.note_session_ended().expect("scheduled");
+        shared.disarm_seq.fetch_add(1, Ordering::SeqCst); // the reconnect
+        spawn_simulator_gone_disarm(shared.ctx.clone(), shared.disarm_seq.clone(), seq);
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .all(|c| !matches!(c, BackendCommand::Monitor(MonitorCommand::Disarm))),
+            "a reconnect within the grace keeps the arm"
+        );
+
+        // Case 3: a manual ARM took over — cancelled.
+        let (_guard, ctx, mut cmd_rx) = test_ctx();
+        let _mock = mock_monitor_armed(&ctx, true);
+        ctx.set_simulator_armed(true);
+        let mgr = OpenConnectManager::new(ctx.clone());
+        let shared = mgr.session_shared();
+        let seq = shared.note_session_ended().expect("scheduled");
+        ctx.set_simulator_armed(false); // the manual ARM
+        spawn_simulator_gone_disarm(shared.ctx.clone(), shared.disarm_seq.clone(), seq);
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .all(|c| !matches!(c, BackendCommand::Monitor(MonitorCommand::Disarm))),
+            "a manual ARM is never overridden"
+        );
+
+        // Case 4: the unit reports itself disarmed — nothing to do.
+        let (_guard, ctx, mut cmd_rx) = test_ctx();
+        let _mock = mock_monitor_armed(&ctx, false);
+        ctx.set_simulator_armed(true);
+        let mgr = OpenConnectManager::new(ctx.clone());
+        let shared = mgr.session_shared();
+        let seq = shared.note_session_ended().expect("scheduled");
+        spawn_simulator_gone_disarm(shared.ctx.clone(), shared.disarm_seq.clone(), seq);
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .all(|c| !matches!(c, BackendCommand::Monitor(MonitorCommand::Disarm))),
+            "the unit is already disarmed"
+        );
+    }
+
+    /// The user's Disconnect disarms at once — only when the simulator
+    /// armed the unit; a manual ARM is never overridden.
+    #[test]
+    fn disconnect_disarms_at_once_only_for_the_simulators_own_arm() {
+        // Armed by the simulator: the disarm goes out at once.
+        let (_guard, ctx, mut cmd_rx) = test_ctx();
+        let _mock = mock_monitor_armed(&ctx, true);
+        ctx.set_simulator_armed(true);
+        let mut mgr = OpenConnectManager::new(ctx.clone());
+        mgr.disconnect();
+        assert_eq!(
+            std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .filter(|c| matches!(c, BackendCommand::Monitor(MonitorCommand::Disarm)))
+                .count(),
+            1,
+            "simulator armed it: disarm at once"
+        );
+
+        // A manual ARM (the simulator never armed it): nothing goes out.
+        let (_guard, ctx, mut cmd_rx) = test_ctx();
+        let _mock = mock_monitor_armed(&ctx, true);
+        let mut mgr = OpenConnectManager::new(ctx.clone());
+        mgr.disconnect();
+        assert_eq!(
+            std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .filter(|c| matches!(c, BackendCommand::Monitor(MonitorCommand::Disarm)))
+                .count(),
+            0,
+            "a manual ARM is never overridden"
+        );
     }
 
     /// Toggling the relay setting alone starts and stops the listener.
