@@ -3766,6 +3766,10 @@ mod tests {
         // Edited in the Last Shot window's Customize panel and on the phone
         // page, like the window's arrangement above.
         "Video.LastShotFlightLine",
+        // Edited in the replay player's own drop-down, saved at once like the
+        // window places above.
+        "Video.PreloadMode",
+        "Video.LosslessCompression",
         // The hardware detection's stored result: written by the app itself,
         // with the context it was measured in; the page only offers the
         // Auto/Software choices and the "Check Again" button.

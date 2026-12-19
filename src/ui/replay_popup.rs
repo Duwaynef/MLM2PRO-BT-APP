@@ -207,6 +207,8 @@ impl ReplayPopup {
                 let dir = ctx.shots_dir();
                 // The popup carries neither borders nor labels: the video
                 // fills its window.
+                self.player.preload = settings.preload_mode;
+                self.player.lossless = settings.lossless_compression;
                 self.player
                     .show_bare(&mut ui, area, shot, &dir, settings.popup_layout, false);
             }

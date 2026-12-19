@@ -384,6 +384,8 @@ fn run_detection(
             "8",
             clip.to_str()?,
         ],
+        crate::video::memtrace::Job::Encode,
+        "test.mp4",
     );
     if made.is_none() {
         let _ = std::fs::remove_dir_all(&dir);
@@ -405,7 +407,13 @@ fn run_detection(
 }
 
 /// One timed run: `None` when it failed, crashed or hung past the limit.
-fn run_timed(exe: &Path, args: &[&str]) -> Option<Duration> {
+/// `job` and `clip` name the run in the memory log's per-process entries.
+fn run_timed(
+    exe: &Path,
+    args: &[&str],
+    job: crate::video::memtrace::Job,
+    clip: &str,
+) -> Option<Duration> {
     let mut command = std::process::Command::new(exe);
     #[cfg(windows)]
     {
@@ -419,12 +427,18 @@ fn run_timed(exe: &Path, args: &[&str]) -> Option<Duration> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = command.spawn().ok()?;
+    let pid = child.id();
+    crate::video::memtrace::track_spawn(pid, job, clip);
     // A hung ffmpeg must not hold the detection thread: the wait polls, and
     // the limit kills the child and ends the run.
     let started = Instant::now();
     loop {
+        // The peak is noted while the process still lives: the poll's own
+        // last look before the exit is near enough to the high-water mark.
+        crate::video::memtrace::track_reaping(pid);
         match child.try_wait() {
             Ok(Some(status)) => {
+                crate::video::memtrace::track_done(pid);
                 if !status.success() {
                     return None;
                 }
@@ -434,25 +448,34 @@ fn run_timed(exe: &Path, args: &[&str]) -> Option<Duration> {
                 if started.elapsed() > Duration::from_secs(60) {
                     let _ = child.kill();
                     let _ = child.wait();
+                    crate::video::memtrace::track_done(pid);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return None,
+            Err(_) => {
+                crate::video::memtrace::track_done(pid);
+                return None;
+            }
         }
     }
 }
 
 /// The fastest of two runs, so one noisy start does not decide.
-fn best_of_two(exe: &Path, args: &[&str]) -> Option<Duration> {
-    let first = run_timed(exe, args)?;
-    let second = run_timed(exe, args).unwrap_or(first);
+fn best_of_two(
+    exe: &Path,
+    args: &[&str],
+    job: crate::video::memtrace::Job,
+    clip: &str,
+) -> Option<Duration> {
+    let first = run_timed(exe, args, job, clip)?;
+    let second = run_timed(exe, args, job, clip).unwrap_or(first);
     Some(first.min(second))
 }
 
 fn measure_decode(exe: &Path, clip: &str, logger: &crate::logger::AppLogger) -> JobResult {
     let plain = ["-hide_banner", "-loglevel", "error", "-i", clip, "-f", "null", "-"];
-    let Some(software) = best_of_two(exe, &plain) else {
+    let Some(software) = best_of_two(exe, &plain, crate::video::memtrace::Job::Probe, clip) else {
         // The baseline itself fails: the decode jobs fall back to the
         // platform default, and there is nothing to measure against.
         return JobResult::software(0);
@@ -472,7 +495,7 @@ fn measure_decode(exe: &Path, clip: &str, logger: &crate::logger::AppLogger) -> 
             "null",
             "-",
         ];
-        match best_of_two(exe, &args) {
+        match best_of_two(exe, &args, crate::video::memtrace::Job::Probe, clip) {
             Some(duration) => {
                 let better = best.is_none_or(|(_, best_so_far)| duration < best_so_far);
                 if better {
@@ -516,7 +539,7 @@ fn measure_encode(
     for encoder in SOFTWARE_ENCODERS {
         let mut full = encode_args(&args, encoder);
         full.extend(["-f", "null", "-"]);
-        if let Some(duration) = best_of_two(exe, &full) {
+        if let Some(duration) = best_of_two(exe, &full, crate::video::memtrace::Job::Encode, clip) {
             software = Some((encoder, duration));
             break;
         }
@@ -528,7 +551,7 @@ fn measure_encode(
     for candidate in ENCODE_CANDIDATES {
         let mut full = encode_args(&args, candidate);
         full.extend(["-f", "null", "-"]);
-        match best_of_two(exe, &full) {
+        match best_of_two(exe, &full, crate::video::memtrace::Job::Encode, clip) {
             Some(duration) => {
                 let better = best.is_none_or(|(_, best_so_far)| duration < best_so_far);
                 if better {

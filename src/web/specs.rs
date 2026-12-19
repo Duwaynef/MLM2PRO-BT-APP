@@ -2460,6 +2460,11 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // with the context it was measured in; the two rows above are the
     // Auto/Software choices the page does offer.
     ("/Video/HwDetection", R_DRIVER),
+    // The scrub preload mode: chosen in the desktop replay player's own
+    // drop-down; the phone's player streams the file and holds nothing to
+    // choose for.
+    ("/Video/PreloadMode", R_PC),
+    ("/Video/LosslessCompression", R_PC),
     ("/Monitors/SquareGolf/BallWindow/Position", R_DRIVER),
     ("/Monitors/SquareGolf/BallWindow/Size", R_DRIVER),
     ("/Monitors/SquareGolf/AlignmentWindow/Position", R_DRIVER),

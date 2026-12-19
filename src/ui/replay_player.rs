@@ -19,7 +19,7 @@
 //! playback, dual-angle sync, paused stepping, click-seeking, and EOF restart
 //! behave identically.
 
-use crate::settings::ReplayLayout;
+use crate::settings::{PreloadMode, ReplayLayout};
 use crate::shot_store::{self, StoredShot, VideoFlag};
 use crate::ui::ffmpeg_notice::{self, FfmpegCheck};
 use crate::ui::shot_metrics::{self, ShotMetric};
@@ -28,6 +28,7 @@ use crate::ui::video_tiles::{
     combined_aspect, fit_aspect_inside, pack_two, paint_tile, pick_pack_mode, upload_texture,
     DUAL_TILE_MIN_H, DUAL_VIEW_GAP, PackMode,
 };
+use crate::video::memtrace::Job;
 use crate::video::{
     ClipFrames, ClipInfo, FramePump, PumpStatus, ReplayTimeline, DEFAULT_HEIGHT, DEFAULT_WIDTH,
     REPLAY_SPEEDS,
@@ -227,6 +228,22 @@ pub(crate) struct ReplayPlayer {
     preferred: ReplayAngle,
     /// The angle the user has just chosen, see [`Self::take_picked`].
     picked: Option<ReplayAngle>,
+    /// How much of the video scrubbing holds in memory, from the settings;
+    /// the drop-down in [`Self::render_transport`] changes it and
+    /// [`Self::take_picked_preload`] hands the choice to the window, which
+    /// saves it. The next [`Self::open_clips`] then reloads the open clips'
+    /// stores at once.
+    pub preload: PreloadMode,
+    /// Whether the stores hold their frames compressed, from the settings;
+    /// the check box beside the drop-down changes it,
+    /// [`Self::take_picked_lossless`] hands the choice to the window.
+    pub lossless: bool,
+    /// The preload mode the user has just chosen, see
+    /// [`Self::take_picked_preload`].
+    picked_preload: Option<PreloadMode>,
+    /// The lossless choice the user has just made, see
+    /// [`Self::take_picked_lossless`].
+    picked_lossless: Option<bool>,
     /// The slot of a clip that arrived while the shot is playing and whose
     /// pump is to start in its own pane, as soon as its properties are read.
     pending_join: Option<u8>,
@@ -256,8 +273,9 @@ pub(crate) struct ReplayPlayer {
     clip_b: Option<ClipFrames>,
     /// Shot shown last, and whether it had a clip for each angle.
     seen: Option<(String, [bool; 2])>,
-    /// What `clip_a` and `clip_b` were opened for: shot id and slots with a clip.
-    clips_of: Option<(String, [Option<u8>; 2])>,
+    /// What `clip_a` and `clip_b` were opened for: shot id, slots with a clip,
+    /// the preload mode and the lossless choice their stores were read with.
+    clips_of: Option<(String, [Option<u8>; 2], PreloadMode, bool)>,
     /// Both tiles are to show the frame at the current position as soon as it is
     /// in memory.
     still_wanted: bool,
@@ -292,6 +310,10 @@ impl ReplayPlayer {
             angle,
             preferred: ReplayAngle::default(),
             picked: None,
+            preload: PreloadMode::default(),
+            lossless: false,
+            picked_preload: None,
+            picked_lossless: None,
             pending_join: None,
             pending_join_since: None,
             stall_restarts: [0, 0],
@@ -364,6 +386,16 @@ impl ReplayPlayer {
     /// The angle the user has chosen since the last call, to be remembered.
     pub(crate) fn take_picked(&mut self) -> Option<ReplayAngle> {
         self.picked.take()
+    }
+
+    /// The preload mode the drop-down has just chosen, for the window to save.
+    pub(crate) fn take_picked_preload(&mut self) -> Option<PreloadMode> {
+        self.picked_preload.take()
+    }
+
+    /// The lossless choice the check box has just made, for the window to save.
+    pub(crate) fn take_picked_lossless(&mut self) -> Option<bool> {
+        self.picked_lossless.take()
     }
 
     /// Played to the end, with nothing more to come.
@@ -516,7 +548,7 @@ impl ReplayPlayer {
         self.tick(ui.ctx(), shot, shots_dir);
         render_metrics(ui, shot);
         ui.add_space(6.0);
-        self.render_angle_bar(ui, shot, shots_dir);
+        self.render_angle_bar(ui, shot, shots_dir, id_prefix);
         ui.separator();
         if self.render_tiles(ui, id_prefix) {
             self.toggle_play(shot, shots_dir);
@@ -672,19 +704,43 @@ impl ReplayPlayer {
             })
     }
 
-    /// Open the clips the current angle shows, unless they are.
+    /// Open the clips the current angle shows, unless they are. The preload
+    /// mode and the lossless choice are part of what they are opened for:
+    /// changing either reloads the open clips' stores at once, the old
+    /// reading ending with the last handle that held it.
     fn open_clips(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: Option<&egui::Context>) {
         let slots = self.slots_for_angle().map(|slot: Option<u8>| {
             slot.filter(|slot| shot_store::shot_video_path(shots_dir, shot, *slot).is_some())
         });
-        let wanted = (shot.id.clone(), slots);
+        let wanted = (shot.id.clone(), slots, self.preload, self.lossless);
         if self.clips_of.as_ref() == Some(&wanted) {
             return;
         }
+        // The drop-down or the check box changed the choice under an open
+        // clip: the stores reload, and the log says what they were and what
+        // they become.
+        if let Some((_, _, old_mode, old_lossless)) = self.clips_of.as_ref() {
+            if old_mode != &self.preload || old_lossless != &self.lossless {
+                crate::video::memtrace::log_store(
+                    "choice changed",
+                    0,
+                    &format!(
+                        "{}: {} preload lossless {} → {} preload lossless {}",
+                        shot.id,
+                        old_mode.label(),
+                        if *old_lossless { "on" } else { "off" },
+                        self.preload.label(),
+                        if self.lossless { "on" } else { "off" }
+                    ),
+                );
+            }
+        }
+        let mode = self.preload;
+        let lossless = self.lossless;
         let open = |slot: Option<u8>| {
             let path = shot_store::shot_video_path(shots_dir, shot, slot?)?;
             let ctx = ctx.cloned();
-            Some(ClipFrames::open(&path, move || {
+            Some(ClipFrames::open(&path, mode, lossless, move || {
                 if let Some(ctx) = &ctx {
                     ctx.request_repaint();
                 }
@@ -741,33 +797,39 @@ impl ReplayPlayer {
                 Some(frame) => {
                     upload_texture(ctx, id, &mut tile.tex, &mut tile.size, &frame);
                 }
-                None => missing = true,
+                // A reading that holds nothing (the no-preload mode) never
+                // delivers a frame: the last picture stays and the decoder
+                // shows the wanted one, instead of waiting for a cache that
+                // would never fill.
+                None => missing |= clip.has_store(),
             }
         }
         self.still_wanted = missing;
     }
 
-    /// The position was changed by the user and stays there for now.
-    fn settle(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: &egui::Context) {
+    /// The position was changed by the user and stays there for now. `job`
+    /// names the decode the rest of the position asks for: a step's one-shot
+    /// frame, or the sharp frame a scrub's rest shows.
+    fn settle(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: &egui::Context, job: Job) {
         self.reached_eof = false;
         if self.playing {
-            self.start_pumps(shot, shots_dir);
+            self.start_pumps(shot, shots_dir, Job::Playback);
             return;
         }
         self.open_clips(shot, shots_dir, Some(ctx));
         self.pump_a.stop();
         self.pump_b.stop();
         self.show_still(ctx);
-        self.sharpen(shot, shots_dir);
+        self.sharpen(shot, shots_dir, job);
     }
 
     /// Let a decoder show the current frame if the one in memory is too small.
-    fn sharpen(&mut self, shot: &StoredShot, shots_dir: &Path) {
+    fn sharpen(&mut self, shot: &StoredShot, shots_dir: &Path, job: Job) {
         self.sharpen_since = None;
         let width = self.shown_width();
         let clips = [&self.clip_a, &self.clip_b];
         if !clips.into_iter().flatten().all(|c| c.is_sharp(width)) {
-            self.start_pumps(shot, shots_dir);
+            self.start_pumps(shot, shots_dir, job);
         }
     }
 
@@ -868,7 +930,12 @@ impl ReplayPlayer {
     }
 
     /// (Re)start decoders for the current angle at `self.timeline.position`.
-    pub(crate) fn start_pumps(&mut self, shot: &StoredShot, shots_dir: &Path) {
+    pub(crate) fn start_pumps(
+        &mut self,
+        shot: &StoredShot,
+        shots_dir: &Path,
+        job: Job,
+    ) {
         self.open_clips(shot, shots_dir, None);
         let infos =
             [&self.clip_a, &self.clip_b].map(|c| c.as_ref().and_then(ClipFrames::wait_info));
@@ -895,7 +962,7 @@ impl ReplayPlayer {
                 },
             );
             started[i] = pump
-                .start_file(&path.to_string_lossy(), start, width, height, fps)
+                .start_file(&path.to_string_lossy(), start, width, height, fps, job)
                 .is_ok();
         }
         let [started_a, started_b] = started;
@@ -962,7 +1029,7 @@ impl ReplayPlayer {
             &mut self.pump_b
         };
         if pump
-            .start_file(&path.to_string_lossy(), 0.0, width, height, fps)
+            .start_file(&path.to_string_lossy(), 0.0, width, height, fps, Job::Playback)
             .is_err()
         {
             return;
@@ -981,7 +1048,7 @@ impl ReplayPlayer {
         self.timeline.seek(0.0);
         self.reached_eof = false;
         self.last_tick = None;
-        self.start_pumps(shot, shots_dir);
+        self.start_pumps(shot, shots_dir, Job::Playback);
     }
 
     /// Jump to `0.0` and start playing immediately.
@@ -991,7 +1058,7 @@ impl ReplayPlayer {
         self.timeline.playing = true;
         self.reached_eof = false;
         self.last_tick = None;
-        self.start_pumps(shot, shots_dir);
+        self.start_pumps(shot, shots_dir, Job::Playback);
     }
 
     /// Toggle Play/Pause, restarting from `0.0` if at EOF or relaunching if
@@ -1011,7 +1078,7 @@ impl ReplayPlayer {
         if restart_zero {
             self.timeline.seek(0.0);
             self.reached_eof = false;
-            self.start_pumps(shot, shots_dir);
+            self.start_pumps(shot, shots_dir, Job::Playback);
             return;
         }
 
@@ -1021,7 +1088,7 @@ impl ReplayPlayer {
             && shot.video_count() >= 2
             && self.pending_join.is_none();
         if !self.pump_a.is_running() || (need_b && !self.pump_b.is_running()) {
-            self.start_pumps(shot, shots_dir);
+            self.start_pumps(shot, shots_dir, Job::Playback);
         } else {
             self.pump_a.set_paused(false);
             self.pump_b.set_paused(false);
@@ -1105,7 +1172,7 @@ impl ReplayPlayer {
                     } else {
                         &mut self.pump_b
                     };
-                    let _ = pump.start_file(&path.to_string_lossy(), position, width, height, fps);
+                    let _ = pump.start_file(&path.to_string_lossy(), position, width, height, fps, Job::Playback);
                     pump.set_speed(speed);
                     pump.set_paused(false);
                     crate::crash::log_info(&format!(
@@ -1184,9 +1251,11 @@ impl ReplayPlayer {
         ui: &mut egui::Ui,
         shot: &StoredShot,
         shots_dir: &Path,
+        id_prefix: &str,
     ) {
         let palette = theme::Palette::of(ui.ctx());
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
             let mut picked = None;
             segmented_pill(ui, &palette, |ui| {
                 for angle in [
@@ -1219,7 +1288,7 @@ impl ReplayPlayer {
                 self.picked = Some(angle);
                 self.tile_a.clear_texture();
                 self.tile_b.clear_texture();
-                self.start_pumps(shot, shots_dir);
+                self.start_pumps(shot, shots_dir, Job::Playback);
             }
             ui.label(
                 egui::RichText::new(format!(
@@ -1229,6 +1298,49 @@ impl ReplayPlayer {
                 ))
                 .weak(),
             );
+            });
+            // The preload drop-down and the lossless check sit at the row's
+            // far right: the angle buttons and the clip info stay on the
+            // left, the scrub bar and the transport keep their whole space,
+            // and at narrow widths the controls wrap nothing — their labels
+            // stay short enough for the row's own line.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt(format!("preload_mode_{id_prefix}"))
+                    .selected_text(self.preload.short_label())
+                    .show_ui(ui, |ui| {
+                        for mode in PreloadMode::ALL {
+                            if ui
+                                .selectable_label(mode == self.preload, mode.label())
+                                .on_hover_text(mode.hint())
+                                .clicked()
+                            {
+                                chosen = Some(mode);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "How scrubbing preloads frames. Playback always streams the file at full quality.",
+                    );
+                if let Some(mode) = chosen {
+                    self.picked_preload = Some(mode);
+                }
+                ui.add_space(8.0);
+                // Nothing to compress with no preload: the check stands still.
+                let mut lossless_on = self.lossless;
+                let check = ui
+                    .add_enabled(
+                        self.preload != PreloadMode::NoPreload,
+                        egui::Checkbox::new(&mut lossless_on, "Lossless"),
+                    )
+                    .on_hover_text(
+                        "Lossless compression: the held frames are stored compressed — the same pictures in less memory, decompressed for the frame shown.",
+                    );
+                if check.clicked() && lossless_on != self.lossless {
+                    self.picked_lossless = Some(lossless_on);
+                }
+            });
         });
     }
 
@@ -1258,7 +1370,7 @@ impl ReplayPlayer {
         if crate::video::dims_recording_paused_for_tests() {
             return;
         }
-        let Some((_, slots)) = self.clips_of.as_ref() else {
+        let Some((_, slots, _, _)) = self.clips_of.as_ref() else {
             return;
         };
         for (i, clip) in [&self.clip_a, &self.clip_b].into_iter().enumerate() {
@@ -1460,7 +1572,7 @@ impl ReplayPlayer {
                 self.timeline
                     .seek(self.frame_index() as f64 / self.timeline.fps);
                 self.timeline.step_frames(-1);
-                self.settle(shot, shots_dir, ui.ctx());
+                self.settle(shot, shots_dir, ui.ctx(), Job::OneShot);
             }
 
             if ui
@@ -1471,7 +1583,7 @@ impl ReplayPlayer {
                 self.timeline
                     .seek(self.frame_index() as f64 / self.timeline.fps);
                 self.timeline.step_frames(1);
-                self.settle(shot, shots_dir, ui.ctx());
+                self.settle(shot, shots_dir, ui.ctx(), Job::OneShot);
             }
 
             if ui.button("Stop").clicked() {
@@ -1579,7 +1691,7 @@ impl ReplayPlayer {
             .sharpen_since
             .is_some_and(|t| t.elapsed() >= SHARPEN_AFTER)
         {
-            self.sharpen(shot, shots_dir);
+            self.sharpen(shot, shots_dir, Job::Sharp);
         }
         if self.scrubbing.is_some() && !pressed {
             self.end_scrub(shot, shots_dir, ui.ctx());
@@ -1606,7 +1718,7 @@ impl ReplayPlayer {
         let resume = self.scrubbing.take() == Some(true);
         // Nothing left to play at the end.
         self.playing = resume && self.timeline.position < self.timeline.duration;
-        self.settle(shot, shots_dir, ctx);
+        self.settle(shot, shots_dir, ctx, Job::Sharp);
     }
 }
 
@@ -2001,7 +2113,7 @@ mod tests {
         player.pump_a.set_ffmpeg_for_tests(stub);
         player
             .pump_a
-            .start_file("/fake.mp4", 0.0, 2, 2, 10)
+            .start_file("/fake.mp4", 0.0, 2, 2, 10, Job::Playback)
             .expect("stub spawns");
         let until = Instant::now() + Duration::from_secs(5);
         while !matches!(player.pump_a.status(), PumpStatus::Running) {
@@ -2064,8 +2176,9 @@ mod tests {
                 });
             });
             let (video, width, seek) = rects.unwrap();
-            // The scrubber takes the video's whole width: the frame number
-            // moved to the readout below the transport, not beside the bar.
+            // The scrubber takes the video's whole width again: the preload
+            // choice moved to the angle row, and the transport keeps its
+            // previous layout and size.
             assert!((seek.width() - width).abs() < 0.5, "{angle:?}: {seek:?}");
             assert!((seek.min.x - video.min.x).abs() < 0.5, "{angle:?}");
             assert!(seek.min.y >= video.max.y - 0.5, "below the video");

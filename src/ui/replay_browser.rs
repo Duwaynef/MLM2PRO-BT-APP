@@ -21,6 +21,16 @@ impl ReplayBrowser {
         self.player.take_picked()
     }
 
+    /// See [`ReplayPlayer::take_picked_preload`].
+    pub fn take_picked_preload(&mut self) -> Option<crate::settings::PreloadMode> {
+        self.player.take_picked_preload()
+    }
+
+    /// See [`ReplayPlayer::take_picked_lossless`].
+    pub fn take_picked_lossless(&mut self) -> Option<bool> {
+        self.player.take_picked_lossless()
+    }
+
     pub fn pause(&mut self) {
         self.player.pause();
     }
@@ -64,6 +74,8 @@ impl ReplayBrowser {
             self.player.prefer(preferred, first);
             self.player.configure_for_shot(first);
         }
+        self.player.preload = ui_state.settings.video.preload_mode;
+        self.player.lossless = ui_state.settings.video.lossless_compression;
         let selected = self.shot.as_deref();
         let current = candidates
             .iter()

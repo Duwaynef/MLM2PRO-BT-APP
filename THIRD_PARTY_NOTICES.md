@@ -47,6 +47,34 @@ to the phone and tablet page on your home network.
 - The **Support on Ko-fi** button in the About window uses Ko-fi's own button
   image, provided by Ko-fi for supporters' links.
 
+## Libraries
+
+- **lz4_flex** (https://crates.io/crates/lz4_flex) — the lossless compression
+  behind the video store's "Lossless compression" choice (`Video.LosslessCompression`),
+  compiled into the app; pure Rust, no C library. MIT-licensed, the license
+  text:
+
+      The MIT License (MIT)
+
+      Copyright (c) 2020 Pascal Seitz
+
+      Permission is hereby granted, free of charge, to any person obtaining a copy of
+      this software and associated documentation files (the "Software"), to deal in
+      the Software without restriction, including without limitation the rights to
+      use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+      the Software, and to permit persons to whom the Software is furnished to do so,
+      subject to the following conditions:
+
+      The above copyright notice and this permission notice shall be included in all
+      copies or substantial portions of the Software.
+
+      THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+      IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+      FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+      COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+      IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+      CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ## Colour palettes
 
 - **Glacier** — the app theme renamed from "Nordic" — uses the colours of the

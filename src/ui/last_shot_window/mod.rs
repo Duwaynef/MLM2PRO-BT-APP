@@ -317,6 +317,8 @@ fn render_body(
                     // orientation by the real clip aspects and the area's
                     // shape, so two 16:9 clips in a tall slot come out larger
                     // stacked than the old width-vs-height guess made them.
+                    state.player.preload = ui_state.settings.video.preload_mode;
+                    state.player.lossless = ui_state.settings.video.lossless_compression;
                     show_videos_here(ctx, state, &mut child, &rect, shot, ReplayLayout::Automatic);
                 } else if ffmpeg_missing && video_present {
                     crate::ui::ffmpeg_notice::show(&mut child);

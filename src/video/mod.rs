@@ -25,6 +25,7 @@
 mod clip;
 mod ffmpeg;
 pub mod hardware;
+pub mod memtrace;
 mod pump;
 mod source;
 mod timeline;
@@ -112,7 +113,9 @@ pub use ffmpeg::{
     default_ffmpeg_fallback_dirs, file_args, live_args, resolve_ffmpeg, RtspTransport,
 };
 #[allow(unused_imports)]
-pub use pump::{kill_all_live_pumps, Frame, FramePump, FrameQueue, PumpStatus};
+pub use pump::{
+    kill_all_live_pumps, yuv420_to_rgb, Frame, FramePump, FrameQueue, PumpStatus, YuvColor,
+};
 pub use source::{
     CameraSpec, LiveStreamInfo, LiveVideoSource, ShotClipAnnouncement, ShotClipDownload,
     ShotClipSource, VideoFuture,

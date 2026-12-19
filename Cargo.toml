@@ -65,6 +65,8 @@ if-addrs = "0.7"
 # Log export (`src/log_export.rs`) and, on Windows, release archives.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+# Lossless compression of the video scrubbing store (`src/video/clip.rs`).
+lz4_flex = "0.11"
 
 # Webcam settings (`src/putting_tracker/controls/linux.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]

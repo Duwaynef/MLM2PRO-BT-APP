@@ -2,14 +2,16 @@
 //! of them at once instead of waiting for a decoder to seek.
 
 use super::ffmpeg::{file_args, find_ffmpeg_for_host, hwaccel_failed, hwaccel_name, mark_hwaccel_failed};
+use super::pump::YuvColor;
 use super::Frame;
+use crate::settings::PreloadMode;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Memory one clip's frames may take. Longer or larger clips are kept in a
 /// lower resolution, and only a decoder shows them sharp.
@@ -68,6 +70,130 @@ fn cache_size(info: &ClipInfo) -> (u32, u32) {
     let scale = (MAX_CLIP_BYTES / bytes).sqrt();
     let scaled = |side: u32| ((side as f64 * scale) as u32).max(2);
     (scaled(info.width), scaled(info.height))
+}
+
+/// A clip whose full-size frames would fit in this is "short": short clips
+/// are held at their full size in every preload mode that holds anything
+/// (the Impact Vision camera's 480x640 clip, a few tens of MB).
+const SMALL_CLIP_BYTES: f64 = 256.0 * 1024.0 * 1024.0;
+
+/// What the clip's own `rgb24` decode would use for colour, as read from
+/// the probe: the range (`pc`/`yuvj420p` full, else studio), the matrix
+/// (`bt709`/`bt601`, else the resolution's default) and the clip's native
+/// YUV packing, which the compact store asks ffmpeg for by name so the
+/// stored values are the ones the conversion was read from.
+#[derive(Clone, Copy)]
+struct ColorMeta {
+    full: bool,
+    bt709: bool,
+    native_j: bool,
+}
+
+fn parse_color_meta(text: &str, info: &ClipInfo) -> ColorMeta {
+    let line = text.lines().find(|l| l.contains("Video: ")).unwrap_or("");
+    let native_j = line.contains("yuvj420p");
+    // The range and the matrix sit in the pixel format's parentheses, as
+    // in "yuv420p(tv, bt709, progressive)"; an untagged stream keeps the
+    // defaults: studio range, and BT.601 below HD, BT.709 at or above it.
+    let full = native_j || line.contains("(pc") || line.contains(", pc");
+    let bt709 = if line.contains("bt709") {
+        true
+    } else if line.contains("bt601") {
+        false
+    } else {
+        info.height >= 720
+    };
+    ColorMeta {
+        full,
+        bt709,
+        native_j,
+    }
+}
+
+/// How one clip's frames are held under a preload mode: `None` holds
+/// nothing, the rest give the size, the pixel format and the colour of
+/// every stored frame. `compress` is the "Lossless compression" choice: the
+/// same resolution and packing, held compressed in memory and decompressed
+/// for the frame shown — the mode's size in memory is what the choice caps,
+/// compression only changes how the bytes sit.
+struct StorePlan {
+    width: u32,
+    height: u32,
+    pix: &'static str,
+    yuv: Option<YuvColor>,
+    compress: bool,
+}
+
+fn store_plan(info: &ClipInfo, mode: PreloadMode, color: &ColorMeta, lossless: bool) -> Option<StorePlan> {
+    let frames = (info.duration * info.fps as f64).ceil() + 1.0;
+    let full_bytes = info.width as f64 * info.height as f64 * 3.0 * frames;
+    let short = full_bytes <= SMALL_CLIP_BYTES;
+    let even = |side: u32| (side / 2) * 2;
+    match mode {
+        PreloadMode::NoPreload => None,
+        PreloadMode::FullFrame => Some(StorePlan {
+            width: info.width,
+            height: info.height,
+            pix: "rgb24",
+            yuv: None,
+            compress: lossless,
+        }),
+        PreloadMode::Preload512 => {
+            let (width, height) = cache_size(info);
+            Some(StorePlan {
+                width,
+                height,
+                pix: "rgb24",
+                yuv: None,
+                compress: lossless,
+            })
+        }
+        PreloadMode::QuarterFull => {
+            if short {
+                return Some(StorePlan {
+                    width: info.width,
+                    height: info.height,
+                    pix: "rgb24",
+                    yuv: None,
+                    compress: lossless,
+                });
+            }
+            Some(StorePlan {
+                width: (info.width / 4).max(4),
+                height: (info.height / 4).max(4),
+                pix: "rgb24",
+                yuv: None,
+                compress: lossless,
+            })
+        }
+        PreloadMode::SmallCompact => {
+            // The size today's preload uses, held in the clip's own YUV
+            // packing; YUV 4:2:0 needs even sides.
+            let (width, height) = if short {
+                (even(info.width), even(info.height))
+            } else {
+                let (width, height) = cache_size(info);
+                (even(width), even(height))
+            };
+            Some(StorePlan {
+                width,
+                height,
+                pix: if color.native_j { "yuvj420p" } else { "yuv420p" },
+                yuv: Some(YuvColor {
+                    full: color.full,
+                    bt709: color.bt709,
+                }),
+                compress: lossless,
+            })
+        }
+    }
+}
+
+/// What every clip store holds right now, in bytes: the registry's one entry
+/// per file and mode, each its stored frames as they sit in memory.
+pub(crate) fn stores_total_bytes() -> usize {
+    let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    registry.values().map(|shared| shared.stored_bytes()).sum()
 }
 
 /// The sizes the clips of each angle slot measured in this run of the app.
@@ -242,11 +368,15 @@ struct State {
     done: bool,
 }
 
-/// The clips being read now, by file. Every window that shows a shot clip
-/// shares the one reading of it: one `ffmpeg` per file feeds every player's
-/// cache, so the popup, the Last Shot window and the replay window on the
-/// same shot cost one decode between them, not one each.
-static REGISTRY: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<Shared>>>> =
+/// The clips being read now, by file, preload mode and the lossless choice.
+/// Every window that shows a shot clip shares the one reading of it: one
+/// `ffmpeg` per file feeds every player's cache, so the popup, the Last Shot
+/// window and the replay window on the same shot cost one decode between
+/// them, not one each. A mode or lossless change asks for another reading:
+/// the old one is dropped with its handles and the new size takes its place.
+type RegistryKey = (PathBuf, PreloadMode, bool);
+
+static REGISTRY: std::sync::LazyLock<Mutex<HashMap<RegistryKey, Arc<Shared>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// One holder's wake callback, with the id to give it up by.
@@ -282,6 +412,11 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The bytes every stored frame occupies right now, compressed or not.
+    fn stored_bytes(&self) -> usize {
+        self.lock().frames.iter().map(|f| f.rgb.len()).sum()
     }
 
     fn child(&self) -> MutexGuard<'_, Option<std::process::Child>> {
@@ -321,9 +456,11 @@ impl Shared {
 /// dropped stops it.
 pub struct ClipFrames {
     shared: Arc<Shared>,
-    /// The file this handle stands for in the registry, for handles opened
-    /// through [`ClipFrames::open`]; `None` for the test hook's own reading.
-    key: Option<PathBuf>,
+    /// The registry entry this handle holds: file, preload mode and the
+    /// lossless choice, so a change of either opens a reading of its own and
+    /// the last handle of the old reading gives its entry up. `None` for the
+    /// test hook's own reading.
+    registry_key: Option<RegistryKey>,
     /// This handle's wake callback in the shared reading, while it has one.
     waker: Option<usize>,
     /// Whether this handle has a display pump showing the file, which holds
@@ -341,12 +478,25 @@ impl Drop for ClipFrames {
             self.shared.pumpers.fetch_sub(1, Ordering::SeqCst);
             self.shared.decoded.notify_all();
         }
-        let last = match self.key.take() {
+        let last = match self.registry_key.take() {
             Some(key) => {
                 let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
                 let holders = self.shared.holders.fetch_sub(1, Ordering::SeqCst);
                 if holders == 1 {
                     registry.remove(&key);
+                    // The store is released: the last window let go, a new
+                    // shot replaced it, or the mode changed under it. The
+                    // figure after this is what the choice gave back.
+                    super::memtrace::log_store(
+                        "store released",
+                        self.shared.stored_bytes(),
+                        &format!(
+                            "{}, {} preload, lossless {}",
+                            key.0.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                            key.1.label(),
+                            if key.2 { "on" } else { "off" }
+                        ),
+                    );
                     true
                 } else {
                     false
@@ -364,6 +514,7 @@ impl Drop for ClipFrames {
         // clip holder: killing the child unblocks its pipe, and the notify
         // wakes it from the hold so it ends and reaps the child.
         let killed = if let Some(c) = self.shared.child().as_mut() {
+            super::memtrace::track_reaping(c.id());
             let _ = c.kill();
             true
         } else {
@@ -378,10 +529,17 @@ impl Drop for ClipFrames {
 
 impl ClipFrames {
     /// `wake` is called whenever there is something new to show. Handles for
-    /// the same file share the one reading: the file is decoded once, for
-    /// every window that shows it, and the reading ends with the last handle.
-    pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Self {
-        Self::open_inner(path, wake, None)
+    /// the same file, mode and lossless choice share the one reading: the
+    /// file is decoded once, for every window that shows it, and the reading
+    /// ends with the last handle. Changing the preload mode or the lossless
+    /// choice opens a reading of its own.
+    pub fn open(
+        path: &Path,
+        mode: PreloadMode,
+        lossless: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
+        Self::open_inner(path, mode, lossless, wake, None)
     }
 
     /// Test hook: read the clip with this `ffmpeg` instead of the host's.
@@ -390,10 +548,12 @@ impl ClipFrames {
     #[cfg(test)]
     pub(crate) fn open_with_ffmpeg(
         path: &Path,
+        mode: PreloadMode,
+        lossless: bool,
         wake: impl Fn() + Send + 'static,
         exe: &Path,
     ) -> Self {
-        Self::open_with(path, wake, Some(exe))
+        Self::open_with(path, mode, lossless, wake, Some(exe))
     }
 
     /// Test hook: a registered reading — shared with every other handle of
@@ -401,29 +561,33 @@ impl ClipFrames {
     #[cfg(test)]
     pub(crate) fn open_shared_with_ffmpeg(
         path: &Path,
+        mode: PreloadMode,
+        lossless: bool,
         wake: impl Fn() + Send + 'static,
         exe: &Path,
     ) -> Self {
-        Self::open_inner(path, wake, Some(exe))
+        Self::open_inner(path, mode, lossless, wake, Some(exe))
     }
 
     fn open_inner(
         path: &Path,
+        mode: PreloadMode,
+        lossless: bool,
         wake: impl Fn() + Send + 'static,
         exe: Option<&Path>,
     ) -> Self {
-        let key = path.to_path_buf();
+        let key = (path.to_path_buf(), mode, lossless);
         let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         let shared = match registry.get(&key) {
             Some(shared) => shared.clone(),
             None => {
                 let shared = Arc::new(Shared::default());
-                let (thread_shared, thread_path) = (shared.clone(), key.clone());
+                let (thread_shared, thread_path) = (shared.clone(), key.0.clone());
                 let exe = exe.map(|p| p.to_path_buf());
                 let spawned = std::thread::Builder::new()
                     .name("clip-frames".into())
                     .spawn(move || {
-                        load(&thread_path, &thread_shared, exe.as_deref());
+                        load(&thread_path, &thread_shared, exe.as_deref(), mode, lossless);
                         let mut state = thread_shared.lock();
                         (state.probed, state.done) = (true, true);
                         drop(state);
@@ -443,7 +607,7 @@ impl ClipFrames {
         let waker = shared.add_waker(wake);
         Self {
             shared,
-            key: Some(key),
+            registry_key: Some(key),
             waker: Some(waker),
             pumping: AtomicBool::new(false),
         }
@@ -452,7 +616,13 @@ impl ClipFrames {
     /// The unregistered reading the test hook's stubs get: this handle
     /// alone, so tests on the same stand-in path stay apart.
     #[cfg(test)]
-    fn open_with(path: &Path, wake: impl Fn() + Send + 'static, exe: Option<&Path>) -> Self {
+    fn open_with(
+        path: &Path,
+        mode: PreloadMode,
+        lossless: bool,
+        wake: impl Fn() + Send + 'static,
+        exe: Option<&Path>,
+    ) -> Self {
         let shared = Arc::new(Shared::default());
         let waker = shared.add_waker(wake);
         let (thread_shared, thread_path) = (shared.clone(), path.to_path_buf());
@@ -460,7 +630,7 @@ impl ClipFrames {
         let spawned = std::thread::Builder::new()
             .name("clip-frames".into())
             .spawn(move || {
-                load(&thread_path, &thread_shared, exe.as_deref());
+                load(&thread_path, &thread_shared, exe.as_deref(), mode, lossless);
                 let mut state = thread_shared.lock();
                 (state.probed, state.done) = (true, true);
                 drop(state);
@@ -473,7 +643,7 @@ impl ClipFrames {
         }
         Self {
             shared,
-            key: None,
+            registry_key: None,
             waker: Some(waker),
             pumping: AtomicBool::new(false),
         }
@@ -529,6 +699,28 @@ impl ClipFrames {
         enough && !(state.done && state.frames.is_empty())
     }
 
+    /// Whether this reading holds frames at all: a preload mode that holds
+    /// nothing reads the probe only, and the players then take every picture
+    /// from the file's decoder instead of waiting for a cache that never fills.
+    pub fn has_store(&self) -> bool {
+        self.shared.lock().width > 0
+    }
+
+    /// Test hook: whether every frame was read.
+    #[cfg(test)]
+    pub fn done(&self) -> bool {
+        self.shared.lock().done
+    }
+
+    /// Test hook: what the store costs — the frames' unpacked bytes and the
+    /// bytes they actually take, compressed or not.
+    #[cfg(test)]
+    pub fn store_stats(&self) -> (usize, usize) {
+        let state = self.shared.lock();
+        let raw: usize = state.frames.iter().map(|f| f.raw_len()).sum();
+        (raw, state.frames.iter().map(|f| f.rgb.len()).sum())
+    }
+
     /// Test hook: how many frames are read so far.
     #[cfg(test)]
     pub fn frames_read(&self) -> usize {
@@ -554,7 +746,18 @@ impl ClipFrames {
     }
 }
 
-fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
+fn load(
+    path: &Path,
+    shared: &Shared,
+    exe_override: Option<&Path>,
+    mode: PreloadMode,
+    lossless: bool,
+) {
+    let started = Instant::now();
+    let clip_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
     let Some(exe) = exe_override.map(Path::to_path_buf).or_else(find_ffmpeg_for_host) else {
         return;
     };
@@ -582,16 +785,48 @@ fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
     let Some(mut stderr) = probe.stderr.take() else {
         return;
     };
+    let probe_pid = probe.id();
     *shared.child() = Some(probe);
+    super::memtrace::track_spawn(probe_pid, super::memtrace::Job::Probe, &clip_name);
     let mut text = String::new();
     let _ = stderr.read_to_string(&mut text);
     let mut probe = shared.child().take().expect("the probe is registered");
+    super::memtrace::track_reaping(probe.id());
     let _ = probe.wait();
+    super::memtrace::track_done(probe.id());
     let Some(info) = parse_clip_info(&text) else {
         return;
     };
-    let (width, height) = cache_size(&info);
-    let Some(frame_len) = Frame::checked_byte_len(width, height) else {
+    let color = parse_color_meta(&text, &info);
+    let Some(plan) = store_plan(&info, mode, &color, lossless) else {
+        // No preload: the probe ran and nothing is held; every picture comes
+        // from the file's decoder when it is wanted.
+        crate::crash::log_info(&format!(
+            "Video: {} preload: nothing held for {}, {} ms",
+            mode.label(),
+            clip_name,
+            started.elapsed().as_millis()
+        ));
+        super::memtrace::log_store(
+            "load start",
+            0,
+            &format!("{clip_name}, {} preload, lossless off", mode.label()),
+        );
+        return;
+    };
+    super::memtrace::log_store(
+        "load start",
+        0,
+        &format!(
+            "{clip_name}, {} preload, lossless {}, {}x{} planned",
+            mode.label(),
+            if plan.compress { "on" } else { "off" },
+            plan.width,
+            plan.height
+        ),
+    );
+    let (width, height) = (plan.width, plan.height);
+    let Some(frame_len) = Frame::store_byte_len(width, height, plan.yuv.is_some()) else {
         return;
     };
     {
@@ -612,6 +847,9 @@ fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
     // The attempt running now is the retry without -hwaccel.
     let mut was_retry = false;
     let mut seq = 0u64;
+    // What the frames cost unpacked and as they sit in memory, for the log.
+    let mut raw_bytes = 0usize;
+    let mut stored_bytes = 0usize;
     'attempt: loop {
         // Wait until no display pump shows the file: the same file is not
         // decoded twice at once, and a clip opened while its shot plays costs
@@ -631,6 +869,7 @@ fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
                 height,
                 info.fps,
                 hwaccel,
+                plan.pix,
             ))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -640,7 +879,9 @@ fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
         // Registered while it reads, so dropping the clip kills a child hung
         // on a pipe; the reading goes on from here when it is released.
         let stdout = child.stdout.take();
+        let reader_pid = child.id();
         *shared.child() = Some(child);
+        super::memtrace::track_spawn(reader_pid, super::memtrace::Job::StoreRead, &clip_name);
         // Set when a pump took the file mid-read: the child was let go, so
         // there is no status to reap and no retry to decide — the reading
         // simply starts again from where the frames stopped.
@@ -654,8 +895,10 @@ fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
                     // stopped: the reading goes on from there when the pump
                     // is done, and the frames already read stay in the cache.
                     if let Some(mut child) = shared.child().take() {
+                        super::memtrace::track_reaping(child.id());
                         let _ = child.kill();
                         let _ = child.wait();
+                        super::memtrace::track_done(child.id());
                     }
                     offset = seq as f64 / info.fps as f64;
                     released = true;
@@ -666,10 +909,22 @@ fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
                     break;
                 }
                 seq += 1;
+                raw_bytes += frame_len;
+                // The lossless choice compresses what the mode chose: the
+                // same resolution and packing, held compressed and decompressed
+                // for the frame shown.
+                let stored = if plan.compress {
+                    super::pump::compress_pixels(&rgb, width, height, plan.yuv.is_some())
+                } else {
+                    rgb
+                };
+                stored_bytes += stored.len();
                 shared.lock().frames.push(Arc::new(Frame {
                     width,
                     height,
-                    rgb,
+                    rgb: stored,
+                    yuv: plan.yuv,
+                    compressed: plan.compress,
                     seq,
                 }));
             }
@@ -684,8 +939,10 @@ fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
         let exit = match shared.child().take() {
             Some(mut child) => {
                 if shared.stop.load(Ordering::SeqCst) {
+                    super::memtrace::track_reaping(child.id());
                     let _ = child.kill();
                     child.wait().ok();
+                    super::memtrace::track_done(child.id());
                     None
                 } else {
                     super::pump::reap_child(&mut child)
@@ -709,6 +966,34 @@ fn load(path: &Path, shared: &Shared, exe_override: Option<&Path>) {
         // Continue where the frames stopped: no frame twice, none missing.
         offset = seq as f64 / info.fps as f64;
     }
+    let held = shared.stored_bytes();
+    let ratio = if stored_bytes > 0 {
+        raw_bytes as f64 / stored_bytes as f64
+    } else {
+        1.0
+    };
+    crate::crash::log_info(&format!(
+        "Video: {} preload{}: {}x{}, {:.0} MB raw, {:.0} MB held ({:.2}x) for {}, {} ms",
+        mode.label(),
+        if plan.compress { ", lossless" } else { "" },
+        width,
+        height,
+        raw_bytes as f64 / (1024.0 * 1024.0),
+        held as f64 / (1024.0 * 1024.0),
+        ratio,
+        clip_name,
+        started.elapsed().as_millis()
+    ));
+    super::memtrace::log_store(
+        "load finished",
+        held,
+        &format!(
+            "{clip_name}, {} preload, lossless {}, {:.0} MB raw",
+            mode.label(),
+            if plan.compress { "on" } else { "off" },
+            raw_bytes as f64 / (1024.0 * 1024.0)
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -810,7 +1095,7 @@ At least one output file must be specified";
         let Some(path) = sample_clip(_guard.path(), "cache", "320x240", 20, 25) else {
             return;
         };
-        let clip = ClipFrames::open(&path, || {});
+        let clip = ClipFrames::open(&path, PreloadMode::Preload512, false, || {});
         let info = clip.wait_info().expect("probed");
         assert_eq!((info.width, info.height, info.fps), (320, 240, 25));
         wait_done(&clip);
@@ -826,7 +1111,7 @@ At least one output file must be specified";
 
     #[test]
     fn unreadable_clips_report_nothing() {
-        let clip = ClipFrames::open(Path::new("/definitely/not/a/clip.mp4"), || {});
+        let clip = ClipFrames::open(Path::new("/definitely/not/a/clip.mp4"), PreloadMode::Preload512, false, || {});
         assert_eq!(clip.wait_info(), None);
         wait_done(&clip);
         assert!(clip.frame(0).is_none() && !clip.is_sharp(1));
@@ -892,7 +1177,7 @@ At least one output file must be specified";
         let guard = crate::testdirs::TempDirGuard::new("clip-hold");
         let dir = guard.path().to_path_buf();
         let stub = stub_ffmpeg_script(&dir, "stub", 0, 150, 0, 0, false, &dir.join("log.txt"));
-        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), || {}, &stub);
+        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), PreloadMode::Preload512, false, || {}, &stub);
         // Held from the start, as a playing shot holds it.
         clip.set_decoding(false);
         std::thread::sleep(Duration::from_millis(300));
@@ -937,7 +1222,7 @@ At least one output file must be specified";
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), || {}, &stub);
+        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), PreloadMode::Preload512, false, || {}, &stub);
         let alive = |pid: u32| {
             std::process::Command::new("kill")
                 .arg("-0")
@@ -1036,8 +1321,8 @@ At least one output file must be specified";
         let stub = sharing_stub(&dir, false);
         let path = dir.join("shot.mp4");
         std::fs::write(&path, b"clip").unwrap();
-        let a = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
-        let b = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let a = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
+        let b = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
         let until = Instant::now() + Duration::from_secs(5);
         let pids = loop {
             let pids = stub_pids(&dir);
@@ -1087,8 +1372,8 @@ At least one output file must be specified";
         let stub = sharing_stub(&dir, true);
         let path = dir.join("shot.mp4");
         std::fs::write(&path, b"clip").unwrap();
-        let a = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
-        let b = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let a = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
+        let b = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
         let until = Instant::now() + Duration::from_secs(5);
         while a.frames_read() < 2 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
@@ -1150,7 +1435,7 @@ At least one output file must be specified";
         let stub = sharing_stub(&dir, false);
         let path = dir.join("shot.mp4");
         std::fs::write(&path, b"clip").unwrap();
-        let a = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let a = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
         let until = Instant::now() + Duration::from_secs(5);
         while stub_pids(&dir).is_empty() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
@@ -1168,7 +1453,7 @@ At least one output file must be specified";
             !pid_alive(first[0]),
             "the old reading outlived its last handle"
         );
-        let b = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &stub);
+        let b = ClipFrames::open_shared_with_ffmpeg(&path, PreloadMode::Preload512, false, || {}, &stub);
         let until = Instant::now() + Duration::from_secs(5);
         while stub_pids(&dir).len() < 2 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
@@ -1197,7 +1482,7 @@ At least one output file must be specified";
         let guard = crate::testdirs::TempDirGuard::new("clip-retry");
         let dir = guard.path().to_path_buf();
         let stub = stub_ffmpeg_script(&dir, "stub", 3, 6, 1, 0, false, &dir.join("log.txt"));
-        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), || {}, &stub);
+        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), PreloadMode::Preload512, false, || {}, &stub);
         let info = clip.wait_info().expect("probed");
         assert_eq!((info.width, info.height, info.fps), (2, 2, 10));
         wait_done(&clip);
@@ -1239,7 +1524,7 @@ At least one output file must be specified";
         let guard = crate::testdirs::TempDirGuard::new("clip-broken");
         let dir = guard.path().to_path_buf();
         let stub = stub_ffmpeg_script(&dir, "stub", 0, 0, 1, 1, false, &dir.join("log.txt"));
-        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), || {}, &stub);
+        let clip = ClipFrames::open_with_ffmpeg(Path::new("/fake.mp4"), PreloadMode::Preload512, false, || {}, &stub);
         clip.wait_info().expect("probed");
         wait_done(&clip);
         assert!(
@@ -1247,5 +1532,147 @@ At least one output file must be specified";
             "a broken file must not switch hardware decoding off"
         );
         // The guard removes the folder, pass or fail.
+    }
+
+    #[test]
+    fn store_plan_sizes_ignore_the_lossless_choice() {
+        // The swing camera's clip: 8 s at 30 fps, the shape the mode sizes
+        // are quoted for.
+        let swing = ClipInfo {
+            width: 1536,
+            height: 1440,
+            fps: 30,
+            duration: 8.0,
+        };
+        // The Impact Vision camera's clip: short, and held full in every
+        // mode that holds anything.
+        let impact = ClipInfo {
+            width: 480,
+            height: 640,
+            fps: 25,
+            duration: 3.0,
+        };
+        let swing_color = ColorMeta {
+            full: true,
+            bt709: true,
+            native_j: true,
+        };
+        let impact_color = ColorMeta {
+            full: false,
+            bt709: false,
+            native_j: false,
+        };
+        let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+        for mode in PreloadMode::ALL {
+            let off = store_plan(&swing, mode, &swing_color, false);
+            let on = store_plan(&swing, mode, &swing_color, true);
+            match (off, on) {
+                (None, None) => assert!(matches!(mode, PreloadMode::NoPreload)),
+                (Some(a), Some(b)) => {
+                    // Compression only changes how the bytes sit: the same
+                    // resolution, the same packing, the same mode.
+                    assert_eq!(
+                        (a.width, a.height, a.pix),
+                        (b.width, b.height, b.pix),
+                        "{mode:?}: the lossless choice must not change the plan's size or format"
+                    );
+                    assert!(!a.compress && b.compress, "{mode:?}");
+                }
+                _ => panic!("{mode:?}: one plan exists, one does not"),
+            }
+        }
+        // The sizes themselves, in the mode's own words.
+        let quarter = store_plan(&swing, PreloadMode::QuarterFull, &swing_color, false).unwrap();
+        assert_eq!((quarter.width, quarter.height), (384, 360), "a quarter of each side");
+        let quarter_mb = mb(384 * 360 * 3 * 241);
+        assert!(
+            (90.0..110.0).contains(&quarter_mb),
+            "quarter size is about 100 MB, got {quarter_mb:.0}"
+        );
+        let small = store_plan(&swing, PreloadMode::SmallCompact, &swing_color, false).unwrap();
+        assert_eq!(small.pix, "yuvj420p", "the clip's own packing");
+        assert_eq!(small.width % 2, 0, "YUV needs even sides");
+        assert_eq!(small.height % 2, 0);
+        let small_mb = mb(small.width as usize * small.height as usize * 3 / 2 * 241);
+        assert!(
+            (230.0..290.0).contains(&small_mb),
+            "compact colour is about 260 MB, got {small_mb:.0}"
+        );
+        let capped = store_plan(&swing, PreloadMode::Preload512, &swing_color, false).unwrap();
+        let capped_mb = mb(capped.width as usize * capped.height as usize * 3 * 241);
+        assert!(
+            capped_mb <= 512.0 * 1.02,
+            "today's cap still caps: {capped_mb:.0}"
+        );
+        let full = store_plan(&swing, PreloadMode::FullFrame, &swing_color, false).unwrap();
+        assert_eq!((full.width, full.height), (1536, 1440), "no cap at all");
+        let full_mb = mb(1536 * 1440 * 3 * 241);
+        assert!(full_mb > 1500.0, "full frame is about 1.6 GB, got {full_mb:.0}");
+        // Short clips stay at their full size in every holding mode.
+        for mode in [
+            PreloadMode::QuarterFull,
+            PreloadMode::SmallCompact,
+            PreloadMode::Preload512,
+            PreloadMode::FullFrame,
+        ] {
+            let plan = store_plan(&impact, mode, &impact_color, false).unwrap();
+            assert_eq!(
+                (plan.width, plan.height),
+                (480, 640),
+                "{mode:?}: a short clip is held full"
+            );
+        }
+        assert!(store_plan(&impact, PreloadMode::NoPreload, &impact_color, false).is_none());
+    }
+
+    /// The measured table: every mode with the lossless choice on and off on
+    /// a real clip. Not part of the suite — run it with
+    /// `MLM2PRO_BENCH_CLIP=<clip> cargo test --release -- --ignored bench_preload`.
+    #[test]
+    #[ignore]
+    fn bench_preload_modes_on_a_real_clip() {
+        let Ok(path) = std::env::var("MLM2PRO_BENCH_CLIP") else {
+            eprintln!("MLM2PRO_BENCH_CLIP is not set: no clip to measure");
+            return;
+        };
+        let path = std::path::PathBuf::from(path);
+        assert!(path.is_file(), "{} is not a clip", path.display());
+        for mode in PreloadMode::ALL {
+            for lossless in [false, true] {
+                let started = Instant::now();
+                let clip = ClipFrames::open(&path, mode, lossless, || {});
+                while !clip.done() && started.elapsed() < Duration::from_secs(300) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let (raw, stored) = clip.store_stats();
+                let load_ms = started.elapsed().as_millis();
+                let frames = clip.frames_read();
+                // The decompress cost of the frames shown: every stored frame
+                // decompressed once, timed.
+                let mut decomp_ns = 0_u128;
+                let mut shown = 0_usize;
+                let mut buf = Vec::new();
+                for i in 0..frames {
+                    if let Some(frame) = clip.frame(i) {
+                        let t = Instant::now();
+                        if frame.decompress_into(&mut buf) {
+                            decomp_ns += t.elapsed().as_nanos();
+                            shown += 1;
+                        }
+                    }
+                }
+                println!(
+                    "BENCH {:?} lossless={lossless}: frames={frames} raw={:.1}MB stored={:.1}MB ratio={:.2} load={load_ms}ms decompress_avg={:.2}ms",
+                    mode,
+                    mb(raw),
+                    mb(stored),
+                    if stored > 0 { raw as f64 / stored as f64 } else { 1.0 },
+                    if shown > 0 { decomp_ns as f64 / shown as f64 / 1e6 } else { 0.0 },
+                );
+            }
+        }
+        fn mb(bytes: usize) -> f64 {
+            bytes as f64 / (1024.0 * 1024.0)
+        }
     }
 }

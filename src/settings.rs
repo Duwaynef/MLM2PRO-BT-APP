@@ -1028,6 +1028,84 @@ impl HwAccelChoice {
     }
 }
 
+/// How much of a shot's video scrubbing keeps in memory, chosen in the
+/// replay player's controls. Playback always streams the file at full
+/// quality whatever this says; it is only the scrubbing cache that changes,
+/// and stopping or stepping always shows the sharp full-quality frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PreloadMode {
+    /// Nothing held: scrubbing decodes the wanted position from the file,
+    /// one at a time, and the last picture stays until the next arrives.
+    NoPreload,
+    /// A quarter of each side in full colour — about 100 MB for the swing
+    /// camera's clip. Short clips are held at their full size.
+    QuarterFull,
+    /// The preload size in compact colour (YUV 4:2:0): about half the
+    /// memory of the 512 MB choice, converted to full colour on display.
+    SmallCompact,
+    /// Up to 512 MB of full-colour frames, the size today's preload uses.
+    #[default]
+    Preload512,
+    /// Every frame at the camera's full size — about 1.6 GB for the swing
+    /// camera's clip. No cap.
+    FullFrame,
+}
+
+impl PreloadMode {
+    /// The choices in the order the drop-down lists them.
+    pub const ALL: [PreloadMode; 5] = [
+        PreloadMode::NoPreload,
+        PreloadMode::QuarterFull,
+        PreloadMode::SmallCompact,
+        PreloadMode::Preload512,
+        PreloadMode::FullFrame,
+    ];
+
+    /// The name the drop-down shows, plain to a golfer.
+    pub fn label(self) -> &'static str {
+        match self {
+            PreloadMode::NoPreload => "No preload",
+            PreloadMode::QuarterFull => "Quarter size, full colour",
+            PreloadMode::SmallCompact => "Small, compact colour",
+            PreloadMode::Preload512 => "512 MB preload",
+            PreloadMode::FullFrame => "Full frame preload",
+        }
+    }
+
+    /// The short name the closed drop-down shows beside the angle buttons:
+    /// the row keeps its line at every window width.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PreloadMode::NoPreload => "No preload",
+            PreloadMode::QuarterFull => "Quarter size",
+            PreloadMode::SmallCompact => "Small, compact",
+            PreloadMode::Preload512 => "512 MB",
+            PreloadMode::FullFrame => "Full frame",
+        }
+    }
+
+    /// What the choice does, for the drop-down's hover.
+    pub fn hint(self) -> &'static str {
+        match self {
+            PreloadMode::NoPreload => {
+                "Nothing held: scrubbing decodes each stop from the file. Playback is unaffected."
+            }
+            PreloadMode::QuarterFull => {
+                "A quarter of each side in full colour, about 100 MB for the swing camera. Playback is unaffected."
+            }
+            PreloadMode::SmallCompact => {
+                "Today's preload size in compact colour, about half the memory. Playback is unaffected."
+            }
+            PreloadMode::Preload512 => {
+                "Up to 512 MB of full-colour frames held for scrubbing. The default."
+            }
+            PreloadMode::FullFrame => {
+                "Every frame at the camera's full size, about 1.6 GB for the swing camera. No cap."
+            }
+        }
+    }
+}
+
 /// Alignment / live-video / shot-replay preferences (see
 /// `crate::launch_monitor::mlm2pro::alignment`,
 /// `crate::launch_monitor::mlm2pro::file_transfer`,
@@ -1035,6 +1113,13 @@ impl HwAccelChoice {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct VideoSettings {
+    /// How much of a shot's video scrubbing keeps in memory; chosen in the
+    /// replay player's controls, saved with the rest of the settings.
+    pub preload_mode: PreloadMode,
+    /// Whether the stored frames are kept compressed: the same resolution
+    /// and pictures the preload mode chose, decompressed for the frame
+    /// shown. Chosen beside the drop-down, off by default.
+    pub lossless_compression: bool,
     /// Hold a Native Wi-Fi (FW 4.x) session disarmed and open the Alignment
     /// window until the user starts it. The device is never armed
     /// automatically at session-ready either way: only an explicit ARM from
@@ -1435,6 +1520,8 @@ impl LastShotLayout {
 impl Default for VideoSettings {
     fn default() -> Self {
         Self {
+            preload_mode: PreloadMode::default(),
+            lossless_compression: false,
             optimizer_enabled: false,
             last_shot_flight_line: false,
             alignment_gate_enabled: true,
@@ -2115,6 +2202,8 @@ pub fn setting_label(pointer: &str) -> String {
         "/Video/ReplayAsPopup" => "After Each Shot (place)",
         "/Video/ReplayWaitForBoth" => "Wait for Both Videos",
         "/Video/ReplayView" => "Shot Replay Videos",
+        "/Video/PreloadMode" => "Scrub Preload",
+        "/Video/LosslessCompression" => "Lossless Compression",
         "/Video/PopupView" => "Video Popup Videos",
         "/Video/PopupLayout" => "Popup Arrangement",
         "/Video/PopupLingerSecs" => "Popup Closes After",
@@ -2650,6 +2739,8 @@ pub(crate) mod distinctive {
         s.video.group_shots_by_session = false;
         s.video.auto_resume_tilt_stream = false;
         s.video.alignment_overlay_enabled = false;
+        s.video.preload_mode = PreloadMode::FullFrame;
+        s.video.lossless_compression = true;
         s.video.replay_view = ReplayAngle::Angle1;
         s.video.replay_window.maximized = true;
         s.video.last_shot_open_at_start = true;
@@ -4117,6 +4208,10 @@ mod tests {
             "/Video/AutoLoadShotHistory",
             "/Video/GroupShotsBySession",
             "/Video/AutoOpenShotReplay",
+            // The scrub preload mode arrived later; the old file keeps the
+            // default, which is today's behaviour.
+            "/Video/PreloadMode",
+            "/Video/LosslessCompression",
             // The hardware detection arrived after version 0.
             "/Video/DecodeHardware",
             "/Video/EncodeHardware",

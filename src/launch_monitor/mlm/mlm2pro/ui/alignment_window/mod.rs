@@ -513,6 +513,12 @@ fn render_inner(
             if let Some(angle) = state.replay.take_picked() {
                 ctx.update_settings(|s| s.video.replay_view = angle);
             }
+            if let Some(mode) = state.replay.take_picked_preload() {
+                ctx.update_settings(|s| s.video.preload_mode = mode);
+            }
+            if let Some(lossless) = state.replay.take_picked_lossless() {
+                ctx.update_settings(|s| s.video.lossless_compression = lossless);
+            }
         }
     }
 

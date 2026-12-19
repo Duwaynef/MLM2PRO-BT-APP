@@ -110,6 +110,12 @@ pub fn render(
     if let Some(angle) = state.player.take_picked() {
         ctx.update_settings(|s| s.video.replay_view = angle);
     }
+    if let Some(mode) = state.player.take_picked_preload() {
+        ctx.update_settings(|s| s.video.preload_mode = mode);
+    }
+    if let Some(lossless) = state.player.take_picked_lossless() {
+        ctx.update_settings(|s| s.video.lossless_compression = lossless);
+    }
     if first && still_open {
         ctx.logger.info(format!(
             "Shot Replay: {} is on screen, {} ms after it was asked for",
@@ -158,6 +164,8 @@ fn render_body(
     });
     ui.separator();
 
+    state.player.preload = ui_state.settings.video.preload_mode;
+    state.player.lossless = ui_state.settings.video.lossless_compression;
     state
         .player
         .show(ui, &shot, &shots_dir, "standalone_replay");

@@ -399,6 +399,7 @@ pub fn file_args(
     height: u32,
     fps: u32,
     hwaccel: bool,
+    pix_fmt: &str,
 ) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
@@ -421,14 +422,14 @@ pub fn file_args(
     args.push(format!(
         "scale={width}:{height}:force_original_aspect_ratio=decrease\
          :flags=bicubic+accurate_rnd+full_chroma_int,\
-         pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=rgb24"
+         pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format={pix_fmt}"
     ));
     args.push("-r".to_string());
     args.push(fps.to_string());
     args.push("-f".to_string());
     args.push("rawvideo".to_string());
     args.push("-pix_fmt".to_string());
-    args.push("rgb24".to_string());
+    args.push(pix_fmt.to_string());
     args.push("pipe:1".to_string());
     args
 }
@@ -514,7 +515,7 @@ mod tests {
 
     #[test]
     fn file_args_seek_without_re_so_the_pump_paces() {
-        let args = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, true);
+        let args = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, true, "rgb24");
         assert_eq!(args[0], "-hide_banner");
         // The platform's decoder by name, never the probing `auto`, until a
         // hardware decode has failed once.
@@ -532,7 +533,7 @@ mod tests {
             !args.windows(2).any(|w| w[1] == "auto"),
             "the probing `auto` costs seconds of start-up: {args:?}"
         );
-        let without = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, false);
+        let without = file_args("/tmp/clip.mp4", 3.5, 160, 90, 10, false, "rgb24");
         assert!(!without.windows(2).any(|w| w[0] == "-hwaccel"));
         let ss = args.windows(2).position(|w| w[0] == "-ss");
         assert!(ss.is_some(), "seek offset must be emitted");
@@ -556,11 +557,11 @@ mod tests {
 
     #[test]
     fn file_args_omits_seek_at_zero_or_non_finite() {
-        assert!(!file_args("/tmp/clip.mp4", 0.0, 160, 90, 10, true).contains(&"-ss".to_string()));
-        assert!(!file_args("/tmp/clip.mp4", -1.0, 160, 90, 10, true).contains(&"-ss".to_string()));
-        assert!(!file_args("/tmp/clip.mp4", f64::NAN, 160, 90, 10, true).contains(&"-ss".to_string()));
+        assert!(!file_args("/tmp/clip.mp4", 0.0, 160, 90, 10, true, "rgb24").contains(&"-ss".to_string()));
+        assert!(!file_args("/tmp/clip.mp4", -1.0, 160, 90, 10, true, "rgb24").contains(&"-ss".to_string()));
+        assert!(!file_args("/tmp/clip.mp4", f64::NAN, 160, 90, 10, true, "rgb24").contains(&"-ss".to_string()));
         assert!(
-            !file_args("/tmp/clip.mp4", f64::INFINITY, 160, 90, 10, true)
+            !file_args("/tmp/clip.mp4", f64::INFINITY, 160, 90, 10, true, "rgb24")
                 .contains(&"-ss".to_string())
         );
     }

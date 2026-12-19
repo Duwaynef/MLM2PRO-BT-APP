@@ -117,6 +117,28 @@ pub fn log_info(text: &str) {
     }
 }
 
+/// [`log_info`] for the finest detail, only ever written when the log level
+/// is Debug or finer — the expensive measurements guard on
+/// [`debug_enabled`] first. Trace is left for the connection chatter: the
+/// memory figures stay readable at Debug.
+pub fn log_debug(text: &str) {
+    #[cfg(test)]
+    capture::record(text);
+    if let Some(logger) = LOGGER.get() {
+        logger.debug(text);
+    }
+}
+
+/// Whether Debug lines are written, so a measurement that costs something
+/// (reading process memory, for instance) is only made when someone will see
+/// the result.
+pub fn debug_enabled() -> bool {
+    LOGGER
+        .get()
+        .map(|logger| logger.is_enabled(crate::logger::LogLevel::Debug))
+        .unwrap_or(false)
+}
+
 /// Run `f` and return its panic instead of crashing. Only for library code that
 /// leaves nothing half-done behind.
 pub fn guard<T>(f: impl FnOnce() -> T) -> Result<T, Box<dyn Any + Send>> {

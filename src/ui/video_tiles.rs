@@ -133,7 +133,10 @@ pub fn truncate_label(text: &str, max_w: f32) -> String {
 }
 
 /// Upload one frame into an egui texture, recreating it on a size change.
-/// Short/corrupt RGB buffers are skipped instead of panicking inside egui.
+/// Short/corrupt pixel buffers are skipped instead of panicking inside egui.
+/// A stored YUV frame is converted to full colour here — at display time,
+/// only for the frames actually shown — with the clip's own range and
+/// matrix, so the sharp frame swaps in without a colour jump.
 pub fn upload_texture(
     ctx: &egui::Context,
     id: &str,
@@ -145,7 +148,29 @@ pub fn upload_texture(
         return false;
     }
     let dims = [frame.width as usize, frame.height as usize];
-    let image = egui::ColorImage::from_rgb(dims, &frame.rgb);
+    // A compressed frame is decompressed for the frame shown; a stored YUV
+    // frame is converted to full colour here — at display time, only for the
+    // frames actually shown — with the clip's own range and matrix, so the
+    // sharp frame swaps in without a colour jump.
+    let mut raw: Vec<u8> = Vec::new();
+    let stored: &[u8] = if frame.compressed {
+        if !frame.decompress_into(&mut raw) {
+            return false;
+        }
+        &raw
+    } else {
+        &frame.rgb
+    };
+    let converted: Option<Vec<u8>> = frame.yuv.map(|color| {
+        let mut rgb = Vec::with_capacity(dims[0] * dims[1] * 3);
+        crate::video::yuv420_to_rgb(stored, frame.width, frame.height, color, &mut rgb);
+        rgb
+    });
+    let pixels = converted.as_deref().unwrap_or(stored);
+    if pixels.len() != dims[0] * dims[1] * 3 {
+        return false;
+    }
+    let image = egui::ColorImage::from_rgb(dims, pixels);
     let tuning = egui::TextureOptions::LINEAR;
     match handle.as_mut() {
         Some(tex) if *size == dims => tex.set(image, tuning),

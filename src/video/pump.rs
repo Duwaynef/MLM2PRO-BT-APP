@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::process::{Child, Command as StdCommand, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -23,10 +23,32 @@ const STDERR_RING_CAP: usize = 1024;
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    /// Packed `rgb24`, `width * height * 3` bytes.
+    /// The frame's pixels: packed `rgb24` (`width * height * 3` bytes), or a
+    /// `yuv420p`/`yuvj420p` buffer (`width * height * 3 / 2` bytes) when
+    /// [`Self::yuv`] says so. When [`Self::compressed`], these bytes are the
+    /// lossless compression of that buffer instead, and
+    /// [`Frame::decompress_into`] gives the pixels back.
     pub rgb: Vec<u8>,
+    /// How colour is read out of the pixels when they are not plain RGB:
+    /// the range and matrix the file's own `rgb24` decode would use, so the
+    /// compact store and the sharp decode cannot jump in colour.
+    pub yuv: Option<YuvColor>,
+    /// Whether [`Self::rgb`] holds the lossless compression of the frame's
+    /// pixels rather than the pixels themselves (the "Lossless compression"
+    /// choice in the replay player).
+    pub compressed: bool,
     /// Monotonic production counter (used to spot a stalled decoder).
     pub seq: u64,
+}
+
+/// The colour a stored YUV frame carries: full or studio range, and the
+/// BT.601 or BT.709 matrix — exactly what the clip's `rgb24` decode uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YuvColor {
+    /// `true` for full range (`yuvj420p`, `color_range=pc`).
+    pub full: bool,
+    /// `true` for the BT.709 matrix, `false` for BT.601.
+    pub bt709: bool,
 }
 
 impl Frame {
@@ -38,20 +60,202 @@ impl Frame {
             .and_then(|px| px.checked_mul(3))
     }
 
+    /// Bytes one frame of this geometry occupies in the given packing
+    /// (`0` on overflow): `yuv420p` holds one and a half bytes per pixel,
+    /// RGB all three.
+    pub(crate) fn store_byte_len(width: u32, height: u32, yuv: bool) -> Option<usize> {
+        Self::checked_byte_len(width, height).map(|len| if yuv { len / 2 } else { len })
+    }
+
     /// Bytes a single frame of this geometry occupies (`0` on overflow).
     #[cfg(test)]
     pub fn byte_len(width: u32, height: u32) -> usize {
         Self::checked_byte_len(width, height).unwrap_or(0)
     }
 
-    /// `true` when the RGB buffer matches the declared geometry exactly.
-    /// Guards every `egui::ColorImage::from_rgb` call — a short buffer would
-    /// panic deep inside egui instead of here.
+    /// `true` when the pixel buffer matches the declared geometry exactly,
+    /// in whichever packing [`Self::yuv`] names. A compressed frame's buffer
+    /// is only checked to be there: its exact size is verified when it is
+    /// decompressed. Guards every `egui::ColorImage::from_rgb` call — a short
+    /// buffer would panic deep inside egui instead of here.
     pub fn geometry_ok(&self) -> bool {
-        self.width > 0
-            && self.height > 0
-            && Self::checked_byte_len(self.width, self.height)
-                .is_some_and(|len| self.rgb.len() == len)
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        if self.compressed {
+            return !self.rgb.is_empty();
+        }
+        Self::store_byte_len(self.width, self.height, self.yuv.is_some())
+            .is_some_and(|len| self.rgb.len() == len)
+    }
+
+    /// Bytes the frame's pixels occupy unpacked.
+    pub fn raw_len(&self) -> usize {
+        Self::store_byte_len(self.width, self.height, self.yuv.is_some()).unwrap_or(0)
+    }
+
+    /// The frame's unpacked pixels into `out`: the stored bytes when they are
+    /// the pixels, the lossless decompression when they are not. `false` on a
+    /// corrupted compressed buffer, which the caller skips instead of showing.
+    /// The decompress time of every shown frame is counted, and the average
+    /// logged now and then, so the cost of the choice is visible in the log.
+    pub fn decompress_into(&self, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        if !self.compressed {
+            out.extend_from_slice(&self.rgb);
+            return true;
+        }
+        let started = std::time::Instant::now();
+        out.resize(self.raw_len(), 0);
+        let result = match lz4_flex::decompress_into(&self.rgb, out) {
+            Ok(_) => {
+                delta_decode_pixels(out, self.width, self.height, self.yuv.is_some());
+                true
+            }
+            Err(_) => false,
+        };
+        if result {
+            let millis = started.elapsed().as_nanos() as u64;
+            DECOMP_NANOS.fetch_add(millis, Ordering::SeqCst);
+            let shown = DECOMP_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+            if shown.is_multiple_of(25) {
+                let total = DECOMP_NANOS.load(Ordering::SeqCst);
+                crate::crash::log_debug(&format!(
+                    "Video mem: preload decompress: average {:.1} ms per shown frame over {} frames",
+                    total as f64 / shown as f64 / 1_000_000.0,
+                    shown
+                ));
+            }
+        }
+        result
+    }
+}
+
+/// How many frames were shown from the stores, and how long their
+/// decompressions took in total (nanoseconds), for the average the log gives.
+static DECOMP_COUNT: AtomicU64 = AtomicU64::new(0);
+static DECOMP_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// The delta filter the compression runs first: every byte becomes its
+/// difference from the byte before it in the same row, the row's first byte
+/// unchanged. Exactly reversible by the prefix sum, and it keeps the runs
+/// lz4 looks for short and many — video rows are nearly flat between
+/// details, so the filter clearly earns its keep. Rows follow the pixel
+/// packing: interleaved RGB rows of `width * 3` bytes, or, for a YUV frame,
+/// each plane's own rows (the luma plane at full width, the chroma planes at
+/// half).
+pub fn delta_encode_pixels(pixels: &mut [u8], width: u32, height: u32, yuv: bool) {
+    if yuv {
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w / 2, h / 2);
+        delta_encode(&mut pixels[0..w * h], w);
+        delta_encode(&mut pixels[w * h..w * h + cw * ch], cw);
+        delta_encode(&mut pixels[w * h + cw * ch..], cw);
+    } else {
+        delta_encode(pixels, width as usize * 3);
+    }
+}
+
+/// [`delta_encode_pixels`] backwards, byte for byte.
+pub fn delta_decode_pixels(pixels: &mut [u8], width: u32, height: u32, yuv: bool) {
+    if yuv {
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w / 2, h / 2);
+        delta_decode(&mut pixels[0..w * h], w);
+        delta_decode(&mut pixels[w * h..w * h + cw * ch], cw);
+        delta_decode(&mut pixels[w * h + cw * ch..], cw);
+    } else {
+        delta_decode(pixels, width as usize * 3);
+    }
+}
+
+fn delta_encode(pixels: &mut [u8], row_len: usize) {
+    for row in pixels.chunks_mut(row_len.max(1)) {
+        for i in (1..row.len()).rev() {
+            row[i] = row[i].wrapping_sub(row[i - 1]);
+        }
+    }
+}
+
+fn delta_decode(pixels: &mut [u8], row_len: usize) {
+    for row in pixels.chunks_mut(row_len.max(1)) {
+        for i in 1..row.len() {
+            row[i] = row[i].wrapping_add(row[i - 1]);
+        }
+    }
+}
+
+/// One frame's pixels, losslessly compressed for the store: the delta filter
+/// first, then lz4 (pure Rust, no C). The same resolution and packing the
+/// mode chose — compression only changes how the bytes sit in memory.
+pub fn compress_pixels(pixels: &[u8], width: u32, height: u32, yuv: bool) -> Vec<u8> {
+    let mut delta = pixels.to_vec();
+    delta_encode_pixels(&mut delta, width, height, yuv);
+    // A plain block, not the size-prefixed frame: the geometry already says
+    // how big the pixels are, and `decompress_into` fills exactly that.
+    lz4_flex::compress(&delta)
+}
+
+/// Convert a `yuv420p`/`yuvj420p` buffer to packed `rgb24`, the way the
+/// file's own `rgb24` decode does: studio range scales luma by 255/219 and
+/// chroma by 255/224 after the offsets, full range is linear; the BT.601 or
+/// BT.709 matrix picks the coefficients. Chroma is upsampled bilinearly
+/// between its 2x2 samples, the cheap display-time conversion.
+pub fn yuv420_to_rgb(yuv: &[u8], width: u32, height: u32, color: YuvColor, out: &mut Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    out.clear();
+    out.reserve(w * h * 3);
+    if w == 0 || h == 0 || yuv.len() < w * h * 3 / 2 {
+        return;
+    }
+    let cw = w / 2;
+    let ch = h / 2;
+    let (u_at, v_at) = (w * h, w * h + cw * ch);
+    // Range scaling: studio keeps 16..235 luma and 16..240 chroma.
+    let (yl, cl) = if color.full {
+        (1.0_f32, 1.0_f32)
+    } else {
+        (255.0 / 219.0, 255.0 / 224.0)
+    };
+    let yo = if color.full { 0.0 } else { 16.0 };
+    // Matrix coefficients on the scaled, offset chroma.
+    let (ru, gv, gu, bv) = if color.bt709 {
+        (1.5748_f32, 0.4681_f32, 0.1873_f32, 1.8556_f32)
+    } else {
+        (1.402_f32, 0.714136_f32, 0.344136_f32, 1.772_f32)
+    };
+    out.resize(w * h * 3, 0);
+    for y in 0..h {
+        // Bilinear chroma rows: sample (i, j) sits over pixel (2i, 2j).
+        let cy = (y as f32) * 0.5;
+        let j0 = (cy.floor() as usize).min(ch.saturating_sub(1));
+        let j1 = (j0 + 1).min(ch.saturating_sub(1));
+        let fy = cy - j0 as f32;
+        let row_u = y * w;
+        for x in 0..w {
+            let cx = (x as f32) * 0.5;
+            let i0 = (cx.floor() as usize).min(cw.saturating_sub(1));
+            let i1 = (i0 + 1).min(cw.saturating_sub(1));
+            let fx = cx - i0 as f32;
+            let u00 = yuv[u_at + j0 * cw + i0] as f32;
+            let u10 = yuv[u_at + j0 * cw + i1] as f32;
+            let u01 = yuv[u_at + j1 * cw + i0] as f32;
+            let u11 = yuv[u_at + j1 * cw + i1] as f32;
+            let v00 = yuv[v_at + j0 * cw + i0] as f32;
+            let v10 = yuv[v_at + j0 * cw + i1] as f32;
+            let v01 = yuv[v_at + j1 * cw + i0] as f32;
+            let v11 = yuv[v_at + j1 * cw + i1] as f32;
+            let du = (u00 * (1.0 - fx) + u10 * fx) * (1.0 - fy) + (u01 * (1.0 - fx) + u11 * fx) * fy;
+            let dv = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy;
+            let yy = ((yuv[row_u + x] as f32) - yo) * yl;
+            let uu = (du - 128.0) * cl;
+            let vv = (dv - 128.0) * cl;
+            let at = (y * w + x) * 3;
+            out[at] = (yy + ru * vv).clamp(0.0, 255.0) as u8;
+            out[at + 1] = (yy - gu * uu - gv * vv).clamp(0.0, 255.0) as u8;
+            out[at + 2] = (yy + bv * uu).clamp(0.0, 255.0) as u8;
+        }
     }
 }
 
@@ -102,6 +306,15 @@ impl PumpStatus {
 /// then a short poll so a child that is somehow still alive at EOF is killed
 /// instead of hanging the reader. `None` when it had to be killed.
 pub(crate) fn reap_child(child: &mut Child) -> Option<std::process::ExitStatus> {
+    // The peak is read while the process still exists: a short-lived child's
+    // high-water mark is not lost with it.
+    crate::video::memtrace::track_reaping(child.id());
+    let status = reap_child_inner(child);
+    crate::video::memtrace::track_done(child.id());
+    status
+}
+
+fn reap_child_inner(child: &mut Child) -> Option<std::process::ExitStatus> {
     if let Ok(Some(status)) = child.try_wait() {
         return Some(status);
     }
@@ -112,6 +325,7 @@ pub(crate) fn reap_child(child: &mut Child) -> Option<std::process::ExitStatus> 
             return Some(status);
         }
     }
+    crate::video::memtrace::track_reaping(child.id());
     let _ = child.kill();
     let _ = child.wait();
     None
@@ -351,7 +565,7 @@ impl FramePump {
             guard.is_live = true;
         }
         let args = live_args(url, width, height, fps, transport);
-        self.spawn(args, width, height, true, None)
+        self.spawn(args, width, height, true, None, crate::video::memtrace::Job::Playback)
     }
 
     /// Restart the last live pump on the other RTSP transport (TCP ↔ UDP).
@@ -378,8 +592,9 @@ impl FramePump {
         width: u32,
         height: u32,
         fps: u32,
+        job: crate::video::memtrace::Job,
     ) -> Result<(), String> {
-        let args = file_args(path, start_secs, width, height, fps, !hwaccel_failed());
+        let args = file_args(path, start_secs, width, height, fps, !hwaccel_failed(), "rgb24");
         self.last_live = None;
         {
             let mut guard = lock(&self.inner);
@@ -398,6 +613,7 @@ impl FramePump {
                 start_secs,
                 fps,
             }),
+            job,
         )
     }
 
@@ -445,6 +661,7 @@ impl FramePump {
         height: u32,
         is_live: bool,
         retry: Option<RetryFile>,
+        job: crate::video::memtrace::Job,
     ) -> Result<(), String> {
         if width == 0 || height == 0 {
             let msg = "invalid frame dimensions (width and height must be non-zero)".to_string();
@@ -484,11 +701,23 @@ impl FramePump {
 
         // The reader thread starts the child: once for the given arguments,
         // and once more without `-hwaccel` when a file's hardware decode
-        // failed, at the offset below.
+        // failed, at the offset below. The clip's name comes from the args'
+        // own `-i`, so the memory log names the file the child reads.
+        let job_name = args
+            .iter()
+            .position(|arg| arg == "-i")
+            .and_then(|pos| args.get(pos + 1))
+            .map(|path| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.clone())
+            })
+            .unwrap_or_default();
         let launch = move |offset: Option<f64>| -> std::io::Result<Child> {
             let args: Vec<String> = match (&retry, offset) {
                 (Some(file), Some(offset)) => {
-                    file_args(&file.path, offset, width, height, file.fps, false)
+                    file_args(&file.path, offset, width, height, file.fps, false, "rgb24")
                 }
                 _ => args.clone(),
             };
@@ -502,7 +731,9 @@ impl FramePump {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            cmd.spawn()
+            let child = cmd.spawn()?;
+            crate::video::memtrace::track_spawn(child.id(), job, &job_name);
+            Ok(child)
         };
 
         self.run(
@@ -585,8 +816,10 @@ impl FramePump {
                     let launched = launch(attempt_offset).and_then(|mut child| match child.stdout.take() {
                         Some(stdout) => Ok((child, stdout)),
                         None => {
+                            crate::video::memtrace::track_reaping(child.id());
                             let _ = child.kill();
                             let _ = child.wait();
+                            crate::video::memtrace::track_done(child.id());
                             Err(std::io::Error::other("no stdout pipe"))
                         }
                     });
@@ -689,6 +922,8 @@ impl FramePump {
                                 width,
                                 height,
                                 rgb: frame_rgb,
+                                yuv: None,
+                                compressed: false,
                                 seq,
                             };
                             guard.queue.push(frame);
@@ -768,8 +1003,10 @@ impl FramePump {
                     let exit = match child {
                         Some(mut c) => {
                             if stop.load(Ordering::SeqCst) {
+                                crate::video::memtrace::track_reaping(c.id());
                                 let _ = c.kill();
                                 c.wait().ok();
+                                crate::video::memtrace::track_done(c.id());
                                 None
                             } else {
                                 reap_child(&mut c)
@@ -899,6 +1136,7 @@ impl FramePump {
         self.cvar.notify_all();
         if let Ok(mut slot) = self.child_slot.lock() {
             if let Some(c) = slot.as_mut() {
+                crate::video::memtrace::track_reaping(c.id());
                 let _ = c.kill();
             }
         }
@@ -1064,6 +1302,7 @@ pub fn kill_all_live_pumps() -> usize {
             let mut slot = run.child.lock().unwrap_or_else(|e| e.into_inner());
             match slot.as_mut() {
                 Some(child) => {
+                    crate::video::memtrace::track_reaping(child.id());
                     let _ = child.kill();
                     true
                 }
@@ -1136,6 +1375,8 @@ mod tests {
             width: 2,
             height: 2,
             rgb: vec![0; 12],
+            yuv: None,
+            compressed: false,
             seq: 1,
         };
         assert!(ok.geometry_ok());
@@ -1156,6 +1397,8 @@ mod tests {
             width: 0,
             height: 2,
             rgb: Vec::new(),
+            yuv: None,
+            compressed: false,
             seq: 1,
         };
         assert!(!zero.geometry_ok());
@@ -1164,6 +1407,8 @@ mod tests {
             width: u32::MAX,
             height: u32::MAX,
             rgb: Vec::new(),
+            yuv: None,
+            compressed: false,
             seq: 1,
         };
         assert!(!overflow.geometry_ok());
@@ -1176,6 +1421,8 @@ mod tests {
             width: 1,
             height: 1,
             rgb: vec![seq as u8, 0, 0],
+            yuv: None,
+            compressed: false,
             seq,
         };
         q.push(mk(1));
@@ -1198,6 +1445,8 @@ mod tests {
             width: 1,
             height: 1,
             rgb: vec![seq as u8, 0, 0],
+            yuv: None,
+            compressed: false,
             seq,
         };
         q.push(mk(1));
@@ -1211,12 +1460,71 @@ mod tests {
     }
 
     #[test]
+    fn lossless_round_trip_is_byte_exact_for_rgb_and_yuv() {
+        let (w, h) = (64_u32, 48_u32);
+        let mut rng = 0x1234_5678_u32;
+        let mut next = move || {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 8) as u8
+        };
+        // RGB: interleaved rows, the filter's own row length.
+        let rgb: Vec<u8> = (0..w as usize * h as usize * 3).map(|_| next()).collect();
+        let mut delta = rgb.clone();
+        delta_encode_pixels(&mut delta, w, h, false);
+        delta_decode_pixels(&mut delta, w, h, false);
+        assert_eq!(delta, rgb, "the delta filter alone must be exactly reversible");
+        let compressed = compress_pixels(&rgb, w, h, false);
+        let frame = Frame {
+            width: w,
+            height: h,
+            rgb: compressed,
+            yuv: None,
+            compressed: true,
+            seq: 1,
+        };
+        let mut back = Vec::new();
+        assert!(frame.decompress_into(&mut back), "the frame must decompress");
+        assert_eq!(back, rgb, "RGB round trip must be byte exact");
+
+        // YUV: the planes' own rows, one and a half bytes per pixel.
+        let yuv: Vec<u8> = (0..w as usize * h as usize * 3 / 2).map(|_| next()).collect();
+        let compressed = compress_pixels(&yuv, w, h, true);
+        let frame = Frame {
+            width: w,
+            height: h,
+            rgb: compressed,
+            yuv: Some(YuvColor {
+                full: true,
+                bt709: false,
+            }),
+            compressed: true,
+            seq: 2,
+        };
+        let mut back = Vec::new();
+        assert!(frame.decompress_into(&mut back), "the frame must decompress");
+        assert_eq!(back, yuv, "YUV round trip must be byte exact");
+
+        // A truncated buffer is refused, never shown as wrong pixels.
+        let intact = compress_pixels(&rgb, w, h, false);
+        let truncated = intact[..intact.len() / 2].to_vec();
+        let frame = Frame {
+            rgb: truncated,
+            compressed: true,
+            ..frame
+        };
+        let mut back = Vec::new();
+        assert!(!frame.decompress_into(&mut back), "truncation must be caught");
+    }
+
+    #[test]
     fn queue_cap_is_at_least_one() {
         let mut q = FrameQueue::new(0);
         q.push(Frame {
             width: 1,
             height: 1,
             rgb: vec![0, 0, 0],
+            yuv: None,
+            compressed: false,
             seq: 7,
         });
         assert_eq!(q.len(), 1);
@@ -1247,7 +1555,7 @@ mod tests {
         assert!(matches!(pump.status(), PumpStatus::Failed(_)));
 
         let err2 = pump
-            .start_file("/tmp/clip.mp4", 0.0, 16, 0, 10)
+            .start_file("/tmp/clip.mp4", 0.0, 16, 0, 10, crate::video::memtrace::Job::Playback)
             .expect_err("zero height must be rejected");
         assert!(err2.contains("non-zero"), "{err2}");
         assert!(matches!(pump.status(), PumpStatus::Failed(_)));
@@ -1441,7 +1749,7 @@ mod tests {
     #[test]
     fn pump_reports_stopped_after_stop() {
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 5);
+        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 5, crate::video::memtrace::Job::Playback);
         pump.stop();
         assert_eq!(pump.status(), PumpStatus::Stopped);
         assert_eq!(pump.produced(), 0);
@@ -1454,7 +1762,7 @@ mod tests {
         // work from any bare thread.
         let handle = std::thread::spawn(|| {
             let mut pump = FramePump::default();
-            let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 10);
+            let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 10, crate::video::memtrace::Job::Playback);
             pump.stop();
             assert_eq!(pump.status(), PumpStatus::Stopped);
         });
@@ -1464,7 +1772,7 @@ mod tests {
     #[test]
     fn pump_speed_and_pause_state_round_trip() {
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 2.0, 16, 16, 20);
+        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 2.0, 16, 16, 20, crate::video::memtrace::Job::Playback);
         // Speed + pause bookkeeping survives a (here failing) spawn.
         assert!(!pump.is_paused());
         pump.set_speed(0.5);
@@ -1481,7 +1789,7 @@ mod tests {
     #[test]
     fn start_live_clears_previous_file_pacing() {
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 30);
+        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 30, crate::video::memtrace::Job::Playback);
         assert!(lock(&pump.inner).frame_interval.is_some());
         let _ = pump.start_live_with("rtsp://127.0.0.1:1/live", 16, 16, 15, RtspTransport::Tcp);
         {
@@ -1655,7 +1963,7 @@ mod tests {
     fn file_pump_does_not_register_in_live_runs() {
         let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 10);
+        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 10, crate::video::memtrace::Job::Playback);
         let registered = live_runs()
             .lock()
             .map(|r| r.iter().any(|e| Arc::ptr_eq(&e.child, &pump.child_slot)))
@@ -1710,7 +2018,7 @@ mod tests {
         let log = dir.join("log1.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub1", 0, 6, 1, 0, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
+        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
         let patterns = drain_patterns(&pump, Instant::now() + Duration::from_secs(10));
         assert_eq!(patterns, vec![b'B'; 6], "the retry's frames, in order");
         let text = std::fs::read_to_string(&log).unwrap();
@@ -1727,7 +2035,7 @@ mod tests {
         let log = dir.join("log2.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub2", 3, 6, 1, 0, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
+        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
         let patterns = drain_patterns(&pump, Instant::now() + Duration::from_secs(10));
         assert_eq!(
             patterns,
@@ -1749,7 +2057,7 @@ mod tests {
         let log = dir.join("log3.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub3", 0, 0, 1, 1, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
+        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
         let until = Instant::now() + Duration::from_secs(10);
         let status = loop {
             let status = pump.status();
@@ -1770,7 +2078,7 @@ mod tests {
         let log = dir.join("log4.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub4", 0, 9, 1, 0, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
+        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
         let patterns = drain_patterns(&pump, Instant::now() + Duration::from_secs(10));
         assert_eq!(patterns, vec![b'B'; 9]);
         let text = std::fs::read_to_string(&log).unwrap();
@@ -1783,7 +2091,7 @@ mod tests {
         let log = dir.join("log5.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub5", 3, 6, 1, 0, true, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10).unwrap();
+        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while pump.produced() < 3 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
