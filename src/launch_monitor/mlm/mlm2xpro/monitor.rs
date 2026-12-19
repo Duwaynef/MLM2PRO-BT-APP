@@ -1239,16 +1239,31 @@ impl LaunchMonitor for Mlm2xProMonitor {
                 Some('R' | 'r') => inner.left_handed = false,
                 _ => {}
             }
-            let club = normalize_club_code(club);
-            if !club.is_empty() {
-                inner.club = Some(club);
-            }
+            // The unit always hears a club: before any simulator said one it
+            // is the driver, and the putter rides as the driver too — the
+            // same rule the MLM2PRO's map follows. Only the code on the wire
+            // changes; the app's own club (current_club) stays what the
+            // simulator said, so shots and the putting camera keep PT.
+            inner.club = Some(wire_club(club));
         }
         self.shared.update_unit();
     }
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// The club code that goes to the unit: this driver's own driver code,
+/// "DR". The putter never travels as a putter — "PT", and an unknown or
+/// empty club, all ride as the driver, the rule the MLM2PRO's wire map
+/// follows. The app's club is separate and untouched by this.
+fn wire_club(club: &str) -> String {
+    let trimmed = normalize_club_code(club);
+    if trimmed.is_empty() || trimmed == "PT" {
+        "DR".to_string()
+    } else {
+        trimmed
     }
 }
 
@@ -1341,6 +1356,29 @@ mod tests {
         assert!(f.shot().is_some());
         ctx.set_putting_enabled(true);
         assert!(f.shot().is_none(), "the camera reports it");
+    }
+
+    /// The putter never goes to the unit — the XPRO hears the driver for
+    /// "PT" and for an unknown club — while the app's own club, and with it
+    /// the stored shot and the putting camera, stay the putter.
+    #[tokio::test]
+    async fn the_putter_rides_as_the_driver_and_the_app_still_calls_it_pt() {
+        let mut f = Fixture::new();
+        let (monitor, shared) = (&f.monitor, &f.monitor.shared);
+        let ctx = f.monitor.shared.ctx.clone();
+        ctx.set_gspro_club("PT");
+        monitor.sync_player("PT", "RH");
+        assert_eq!(shared.desired().club.as_deref(), Some("DR"));
+        assert_eq!(f.ctx.current_club(), "PT", "the app still calls it the putter");
+        monitor.sync_player("", "");
+        assert_eq!(shared.desired().club.as_deref(), Some("DR"), "an unknown club goes as the driver");
+        monitor.sync_player("7i", "");
+        assert_eq!(shared.desired().club.as_deref(), Some("7I"));
+        // A PT-selected shot, with the unit told the driver, stores PT.
+        monitor.sync_player("PT", "");
+        let message = f.shot().expect("the shot goes out");
+        let record = crate::open_connect::shot_record_from_msg(&message, &f.ctx, "Success");
+        assert_eq!(record.club, "PT");
     }
 
     /// No club wait (the default) and no split packets: the shot goes out at
@@ -1460,7 +1498,8 @@ mod tests {
             s.monitors.mlm2xpro.sleep_seconds = 600;
         });
         let desired = shared.desired();
-        assert_eq!(desired.club.as_deref(), Some("PT"));
+        // The putter never goes to the unit: "_pt" rode as the driver.
+        assert_eq!(desired.club.as_deref(), Some("DR"));
         assert_eq!((desired.info.handedness, desired.info.ball_type), (0, 5));
         assert_eq!((desired.armed, desired.arm_requests), (true, 0));
         assert_eq!(desired.sleep, None, "needs both times");
