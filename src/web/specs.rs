@@ -630,6 +630,36 @@ fn build() -> Vec<Spec> {
             stored: Stored::Text(""),
         })
         .collect();
+    // The replay windows' stats band: the two rows that are not measurements
+    // first, then every measured value in the tiles' order. The ids are the
+    // plain strings the settings store.
+    let replay_stats_values: Vec<Choice> = {
+        let mut values = vec![
+            Choice {
+                id: "Result",
+                label: "Result",
+                label_path: None,
+                stored: Stored::Text(""),
+            },
+            Choice {
+                id: "Club",
+                label: "Club",
+                label_path: None,
+                stored: Stored::Text(""),
+            },
+        ];
+        values.extend(metrics.iter().cloned());
+        values
+    };
+    let replay_stats_size: Vec<Choice> = crate::settings::ReplayStatsSize::ALL
+        .into_iter()
+        .map(|size| Choice {
+            id: size.label(),
+            label: size.label(),
+            label_path: None,
+            stored: Stored::Text(size.label()),
+        })
+        .collect();
     let ball_presets: Vec<Choice> = crate::putting_tracker::preset_names()
         .iter()
         .map(|name| Choice {
@@ -1961,6 +1991,31 @@ fn build() -> Vec<Spec> {
             None,
             false,
             "Also remembers what you choose in the window, and where you put it.",
+        ),
+        spec(
+            "replayStatsSize",
+            "/Video/ReplayStats/Size",
+            "Replay Stats Size:",
+            Kind::Choice(replay_stats_size.clone()),
+            "video",
+            None,
+            None,
+            false,
+            "How much room one stat takes in the Shot Replay windows. On the computer.",
+        ),
+        spec(
+            "replayStatsValues",
+            "/Video/ReplayStats/Stats",
+            "Replay Stats Values",
+            Kind::ValueList {
+                options: replay_stats_values,
+                big: false,
+            },
+            "video",
+            None,
+            None,
+            false,
+            "The stats the replay windows show, in order. On the computer.",
         ),
         spec(
             "replayWaitForBoth",

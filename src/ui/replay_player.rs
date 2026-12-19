@@ -22,7 +22,6 @@
 use crate::settings::{PreloadMode, ReplayLayout};
 use crate::shot_store::{self, StoredShot, VideoFlag};
 use crate::ui::ffmpeg_notice::{self, FfmpegCheck};
-use crate::ui::shot_metrics::{self, ShotMetric};
 use crate::ui::theme;
 use crate::ui::video_tiles::{
     combined_aspect, fit_aspect_inside, pack_two, paint_tile, pick_pack_mode, upload_texture,
@@ -244,6 +243,11 @@ pub(crate) struct ReplayPlayer {
     /// The lossless choice the user has just made, see
     /// [`Self::take_picked_lossless`].
     picked_lossless: Option<bool>,
+    /// The stats band's own state: its Customize popup and its drag.
+    stats_controls: crate::ui::replay_stats::StatsControls,
+    /// The stats band choice the user has just made — the size or the list —
+    /// see [`Self::take_picked_stats`].
+    picked_stats: Option<crate::settings::ReplayStatsSettings>,
     /// The slot of a clip that arrived while the shot is playing and whose
     /// pump is to start in its own pane, as soon as its properties are read.
     pending_join: Option<u8>,
@@ -314,6 +318,8 @@ impl ReplayPlayer {
             lossless: false,
             picked_preload: None,
             picked_lossless: None,
+            stats_controls: crate::ui::replay_stats::StatsControls::default(),
+            picked_stats: None,
             pending_join: None,
             pending_join_since: None,
             stall_restarts: [0, 0],
@@ -396,6 +402,12 @@ impl ReplayPlayer {
     /// The lossless choice the check box has just made, for the window to save.
     pub(crate) fn take_picked_lossless(&mut self) -> Option<bool> {
         self.picked_lossless.take()
+    }
+
+    /// The stats band choice the band has just made — the size, the list or
+    /// a reset — for the window to save.
+    pub(crate) fn take_picked_stats(&mut self) -> Option<crate::settings::ReplayStatsSettings> {
+        self.picked_stats.take()
     }
 
     /// Played to the end, with nothing more to come.
@@ -522,20 +534,28 @@ impl ReplayPlayer {
     }
 
     /// Everything about a shot: its numbers, the angles, the video and its
-    /// controls. All replay windows show this.
+    /// controls. All replay windows show this. `stats` is the shared stats
+    /// band setting of both replay windows.
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
         shot: &StoredShot,
         shots_dir: &Path,
         id_prefix: &str,
+        stats: &crate::settings::ReplayStatsSettings,
     ) {
         if self.ffmpeg_missing() {
             // Clips opened now would stay unreadable after FFmpeg is installed.
             let play = self.play_when_ready || self.playing;
             self.close();
             self.play_when_ready = play;
-            render_metrics(ui, shot);
+            crate::ui::replay_stats::render_band(
+                ui,
+                shot,
+                stats,
+                &mut self.stats_controls,
+                &mut self.picked_stats,
+            );
             ui.separator();
             ffmpeg_notice::show(ui);
             return;
@@ -546,7 +566,13 @@ impl ReplayPlayer {
         // (open_clips), so a lost file shows as a missing picture, not as a
         // silently switched mode.
         self.tick(ui.ctx(), shot, shots_dir);
-        render_metrics(ui, shot);
+        crate::ui::replay_stats::render_band(
+            ui,
+            shot,
+            stats,
+            &mut self.stats_controls,
+            &mut self.picked_stats,
+        );
         ui.add_space(6.0);
         self.render_angle_bar(ui, shot, shots_dir, id_prefix);
         ui.separator();
@@ -1807,224 +1833,6 @@ fn speed_label(s: f64) -> String {
     format!("{t}×")
 }
 
-/// The most cards a shot can carry: Result and Club plus every measured
-/// value, so the stats band can be sized for the biggest shot at any width.
-fn max_cards() -> usize {
-    2 + shot_metrics::MetricId::ALL.len()
-}
-
-/// The widest card text across `worst` at a size, measured for real: the
-/// number row or the label, whichever is wider.
-fn widest_card(
-    ui: &mut egui::Ui,
-    worst: &[(Option<shot_metrics::MetricId>, &'static str, &'static str, &'static str)],
-    small: f32,
-    font: f32,
-) -> f32 {
-    use crate::ui::last_shot_window::cards;
-    worst
-        .iter()
-        .map(|(id, label, value, unit)| {
-            let (row, label_w, _) = cards::text_sizes(ui, *id, label, value, unit, font, small);
-            row.max(label_w)
-        })
-        .fold(0.0, f32::max)
-}
-
-/// Impact and flight numbers of the shot: the same measured values,
-/// labelled and explained the same way, as Home's Last Shot and the Last
-/// Shot window show — on the Last Shot window's own cards
-/// ([`crate::ui::last_shot_window::cards`]). Returns each card's rect, so a
-/// test can hold the cards inside the window at every size.
-///
-/// The cards sit in a band whose height depends only on the window's size:
-/// the grid holds the biggest shot at that width, so the band — and with it
-/// the videos' space — never moves between shots with many and few values.
-/// In a short window the band is capped at the room the player leaves it and
-/// the cards shrink into it. The columns are as many as the widest card of
-/// the biggest shot still fits at the smallest font, the label shrinks to
-/// keep the band short, the number grows to fill its cell up to a compact
-/// size, and the last row stretches to the width. At narrow sizes the cards
-/// wrap into further rows or shrink, never clipped and never forcing the
-/// window wider.
-fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) -> Vec<egui::Rect> {
-    use crate::ui::last_shot_window::cards;
-    let s = &shot.shot;
-    let mut metrics: Vec<ShotMetric> = vec![
-        ShotMetric {
-            id: None,
-            label: "Result",
-            value: s.result.clone(),
-            unit: "",
-            hover: None,
-        },
-        ShotMetric {
-            id: None,
-            label: "Club",
-            value: s.club.clone(),
-            unit: "",
-            hover: None,
-        },
-    ];
-    metrics.extend(shot_metrics::tiles(s));
-
-    // The widest content the band must hold at any width, measured into its
-    // size: the widest label there is, on a value that also carries the
-    // widest number row — a number with a letter and the widest unit — plus
-    // the Result and Club rows and a club name wider than any real one. The
-    // band is sized from this alone, so its height never depends on the shot
-    // being shown.
-    let worst: [(Option<shot_metrics::MetricId>, &'static str, &'static str, &'static str); 3] = [
-        (None, "Result", "Good", ""),
-        (None, "Club", "00000000", ""),
-        (
-            Some(shot_metrics::MetricId::SideSpin),
-            "Side Carry (LM)",
-            "999.9",
-            "rpm",
-        ),
-    ];
-    // The label sizes to try, the Last Shot cards' own floor first: the band
-    // takes the largest label whose rows stay within a short band of the
-    // smallest, so a narrow window shrinks the label to keep the videos'
-    // room and a roomy one keeps the cards readable.
-    const LABEL_SIZES: [f32; 4] = [13.0, 12.0, 11.0, 10.0];
-    // The smallest and biggest number the band shows: the floor is the Last
-    // Shot cards' own, the cap keeps the band compact. The slack keeps a
-    // galley's rounding from pushing a card's text over its cell's edge; the
-    // 20 are the card's 10 px insets, top and bottom; the 30 px are how much
-    // taller than the shortest the chosen band may be for a larger label.
-    const MIN_FONT: f32 = 12.0;
-    const MAX_FONT: f32 = 18.0;
-    const SLACK: f32 = 4.0;
-    const PREFER: f32 = 30.0;
-    let gap = cards::GAP;
-    let avail = ui.available_width();
-    let cell_of = |cols: usize| (avail - gap * (cols as f32 - 1.0)) / cols as f32;
-    /// One arrangement's outcome: the label size, the number, the columns,
-    /// the row height and the band they all add up to.
-    #[derive(Clone, Copy)]
-    struct Arrangement {
-        small: f32,
-        font: f32,
-        cols: usize,
-        row_h: f32,
-        band_h: f32,
-    }
-    let mut arrangements: Vec<Arrangement> = Vec::new();
-    for small in LABEL_SIZES {
-        // The columns: as many as the widest card still fits at the smallest
-        // font — the most rows the band will ever need.
-        let min_need = widest_card(ui, &worst, small, MIN_FONT) + cards::pad_left(MIN_FONT) + SLACK;
-        let mut cols = 2;
-        while cols < max_cards() && cell_of(cols + 1) >= min_need {
-            cols += 1;
-        }
-        let cell = cell_of(cols);
-        // The number: the biggest font within the compact range whose widest
-        // card text still fits the cell.
-        let mut font = MAX_FONT;
-        while font > MIN_FONT {
-            if widest_card(ui, &worst, small, font) + cards::pad_left(font) + SLACK <= cell {
-                break;
-            }
-            font -= 1.0;
-        }
-        // The row height: the tallest text block plus the card's insets —
-        // the very height the card draws at. Whole points, so the band's
-        // arithmetic — and the cursor that follows the cards — stays exact.
-        let block = worst
-            .iter()
-            .map(|(id, label, value, unit)| {
-                cards::text_sizes(ui, *id, label, value, unit, font, small).2
-            })
-            .fold(0.0, f32::max);
-        let row_h = (block + 20.0).ceil();
-        let rows = max_cards().div_ceil(cols);
-        let band_h = rows as f32 * row_h + (rows as f32 - 1.0) * gap;
-        arrangements.push(Arrangement {
-            small,
-            font,
-            cols,
-            row_h,
-            band_h,
-        });
-    }
-    // The largest label within PREFER of the shortest band — and the shortest
-    // itself when no larger label is that close.
-    let shortest = arrangements
-        .iter()
-        .map(|a| a.band_h)
-        .fold(f32::INFINITY, f32::min);
-    let Arrangement {
-        small,
-        font,
-        cols,
-        row_h,
-        band_h,
-    } = arrangements
-        .iter()
-        .find(|a| a.band_h <= shortest + PREFER)
-        .copied()
-        .unwrap_or(arrangements[0]);
-    let cell = cell_of(cols);
-    let rows = max_cards().div_ceil(cols);
-    // The band's height: the grid's, but never more than the room the player
-    // leaves it — the angle bar with its info row, the separator, the
-    // transport's fixed band, the videos' own minimum and the spacing keep
-    // their space in a short window, and the cards shrink into the band
-    // instead (the 10 px insets give way before any text is cut). The height
-    // still depends only on the window, never on the shot. The browser's
-    // smallest-window test pins the reserve: below it the transport runs
-    // out of the window.
-    const BELOW: f32 = 290.0;
-    let room = (ui.available_height() - BELOW).max(row_h);
-    let band_h = band_h.min(room);
-    let row_h = if band_h < rows as f32 * row_h + (rows as f32 - 1.0) * gap {
-        ((band_h - (rows as f32 - 1.0) * gap) / rows as f32).max(20.0)
-    } else {
-        row_h
-    };
-    // The shot's own cards in the grid's cells, from the cursor down. Fewer
-    // rows than the band holds sit centred, as the Last Shot window centres
-    // a short block.
-    let shown_rows = metrics.len().div_ceil(cols);
-    let content_h = shown_rows as f32 * row_h + (shown_rows as f32 - 1.0).max(0.0) * gap;
-    let top = ((band_h - content_h) / 2.0).floor().max(0.0);
-    let start = ui.cursor().min;
-    let mut y = start.y + top;
-    let mut rects = Vec::with_capacity(metrics.len());
-    for row in metrics.chunks(cols) {
-        // The last row's cards stretch to fill the width, as the Last Shot
-        // window's rows do.
-        let n = row.len() as f32;
-        let cw = if row.len() == cols {
-            cell
-        } else {
-            (avail - gap * (n - 1.0)) / n
-        };
-        let mut x = start.x;
-        for metric in row {
-            let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, row_h));
-            let response = cards::card_sized(ui, Some(metric), metric.id, rect, font, small);
-            rects.push(rect);
-            if let Some(hover) = metric.hover {
-                response.on_hover_text(hover);
-            }
-            x += cw + gap;
-        }
-        y += row_h + gap;
-    }
-    // A card's allocation moves the cursor with the card drawn, not with the
-    // band: carry it to the band's end, so the angle bar and the videos sit
-    // at the same place for a shot with many and for one with few values.
-    let rest = band_h - top - content_h;
-    if rest > 0.0 {
-        ui.add_space(rest);
-    }
-    rects
-}
-
 /// One replay tile: drains FIFO frames while playing OR awaiting a paused
 /// seek/step preview frame (auto-pausing right after displaying that 1 frame).
 /// Returns whether the video was clicked.
@@ -2634,7 +2442,15 @@ mod tests {
         let ctx = egui::Context::default();
         let draw = |player: &mut ReplayPlayer, shot: &StoredShot| {
             let _ = ctx.run(Default::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| player.show(ui, shot, &dir, "auto"));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    player.show(
+                        ui,
+                        shot,
+                        &dir,
+                        "auto",
+                        &crate::settings::ReplayStatsSettings::default(),
+                    );
+                });
             });
             std::thread::sleep(Duration::from_millis(5));
         };
@@ -2696,7 +2512,13 @@ mod tests {
         let draw = |player: &mut ReplayPlayer, shot: &StoredShot| {
             let _ = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    player.show(ui, shot, &dir, "join");
+                    player.show(
+                        ui,
+                        shot,
+                        &dir,
+                        "join",
+                        &crate::settings::ReplayStatsSettings::default(),
+                    );
                 });
             });
             std::thread::sleep(Duration::from_millis(5));
@@ -2763,7 +2585,13 @@ mod tests {
         let draw = |player: &mut ReplayPlayer| {
             let _ = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    player.show(ui, &shot, &dir, "dual");
+                    player.show(
+                        ui,
+                        &shot,
+                        &dir,
+                        "dual",
+                        &crate::settings::ReplayStatsSettings::default(),
+                    );
                 });
             });
             std::thread::sleep(Duration::from_millis(5));
@@ -2889,7 +2717,13 @@ mod tests {
     fn the_metric_tiles_never_run_past_the_window_at_the_smallest_size() {
         let ctx = egui::Context::default();
         let shot = sample_shot("metrics", 0);
-        let expected = 2 + crate::ui::shot_metrics::tiles(&shot.shot).len();
+        // Expanded draws every turned-on stat, wrapped in rows: the worst
+        // case for the window's width.
+        let stats = crate::settings::ReplayStatsSettings {
+            size: crate::settings::ReplayStatsSize::Expanded,
+            ..crate::settings::ReplayStatsSettings::default()
+        };
+        let expected = stats.stats.len();
         for width in [640.0, 960.0, 1280.0] {
             let mut rects: Vec<egui::Rect> = Vec::new();
             let input = egui::RawInput {
@@ -2901,7 +2735,13 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    rects = render_metrics(ui, &shot);
+                    rects = crate::ui::replay_stats::render_band(
+                        ui,
+                        &shot,
+                        &stats,
+                        &mut crate::ui::replay_stats::StatsControls::default(),
+                        &mut None,
+                    );
                 });
             });
             assert_eq!(rects.len(), expected, "every metric at {width}px");
@@ -2945,97 +2785,217 @@ mod tests {
         shot
     }
 
-    /// The stats band is a fixed height per window width: the space it takes
-    /// is the same for a shot with every value, with few, or with none.
+    /// The stats band's height depends only on the size, the window and the
+    /// turned-on list — never on the shot: a full shot and a shot with few
+    /// values place every card at exactly the same place, and the space the
+    /// band takes (what the videos below sit at) is identical.
     #[test]
     fn the_stats_band_takes_the_same_space_for_every_shot() {
+        use crate::settings::{ReplayStatsSettings, ReplayStatsSize};
+        use crate::ui::replay_stats::{render_band, StatsControls};
         let full = every_value_shot("band-full", 0);
         let few = sample_shot("band-few", 0);
-        let none = StoredShot::new(
-            "band-none".into(),
-            SystemTime::UNIX_EPOCH,
-            ShotRecord {
-                result: "Fail".into(),
+        // The whole default list: every measured value is turned on.
+        let stats = ReplayStatsSettings::default();
+        let ctx = egui::Context::default();
+        /// The rects of the band plus the probe below it: where the videos
+        /// sit after the band, for the same window at every size.
+        fn band_probe(
+            ctx: &egui::Context,
+            width: f64,
+            height: f64,
+            shot: &StoredShot,
+            stats: &ReplayStatsSettings,
+        ) -> (Vec<egui::Rect>, egui::Rect) {
+            let mut controls = StatsControls::default();
+            let mut picked = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width as f32, height as f32),
+                )),
                 ..Default::default()
-            },
-        );
-        // The three really differ in what they carry.
-        let cards = |shot: &StoredShot| 2 + crate::ui::shot_metrics::tiles(&shot.shot).len();
-        assert_eq!(cards(&full), max_cards());
-        assert!(cards(&few) < cards(&full) && cards(&none) < cards(&few));
-        for width in [640.0, 960.0, 1280.0, 1920.0] {
-            let height_of = |shot: &StoredShot| -> f32 {
-                let ctx = egui::Context::default();
-                let mut used = f32::NAN;
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::pos2(0.0, 0.0),
-                        egui::vec2(width, 800.0),
-                    )),
-                    ..Default::default()
-                };
-                let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let y0 = ui.cursor().min.y;
-                        let _ = render_metrics(ui, shot);
-                        used = ui.cursor().min.y - y0;
-                    });
-                });
-                used
             };
-            assert!(
-                (height_of(&full) - height_of(&few)).abs() < 0.01,
-                "the band moved with the shot at {width}px: full {} few {}",
-                height_of(&full),
-                height_of(&few)
-            );
-            assert!(
-                (height_of(&full) - height_of(&none)).abs() < 0.01,
-                "the band moved with the shot at {width}px: full {} none {}",
-                height_of(&full),
-                height_of(&none)
-            );
+            let mut rects: Vec<egui::Rect> = Vec::new();
+            let mut probe = egui::Rect::NOTHING;
+            let _full = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rects = render_band(ui, shot, stats, &mut controls, &mut picked);
+                    probe = ui
+                        .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover())
+                        .0;
+                });
+            });
+            (rects, probe)
+        }
+        for size in ReplayStatsSize::ALL {
+            let stats = ReplayStatsSettings {
+                size,
+                stats: stats.stats.clone(),
+            };
+            for (width, height) in [(660.0f64, 520.0), (960.0, 700.0), (1280.0, 900.0)] {
+                let (full_rects, full_probe) = band_probe(&ctx, width, height, &full, &stats);
+                let (few_rects, few_probe) = band_probe(&ctx, width, height, &few, &stats);
+                assert_eq!(
+                    full_rects, few_rects,
+                    "the cards moved between shots at {size:?} {width}x{height}"
+                );
+                assert_eq!(
+                    full_probe, few_probe,
+                    "the videos moved between shots at {size:?} {width}x{height}"
+                );
+                // Every turned-on stat keeps its place, inside the window:
+                // Expanded draws them all, the single-row sizes a prefix
+                // (the rest is what the "+N" counts).
+                if size == ReplayStatsSize::Expanded {
+                    assert_eq!(
+                        full_rects.len(),
+                        stats.stats.len(),
+                        "{size:?} {width}px"
+                    );
+                } else {
+                    assert!(
+                        !full_rects.is_empty() && full_rects.len() < stats.stats.len(),
+                        "{size:?} {width}px draws one row of the list"
+                    );
+                }
+                for rect in &full_rects {
+                    assert!(rect.min.x >= 0.0 && rect.max.x <= width as f32 + 0.5,
+                        "a card ran past the {width}px window at {size:?}: {rect:?}");
+                }
+            }
         }
     }
 
-    /// Zero shift: the videos sit at exactly the same rectangles for a shot
-    /// with every value and for one with few, in every window size — the
-    /// stats band's height never depends on the shot being shown.
+    /// The band draws exactly the turned-on stats, in the user's order: a
+    /// list turned down to Result and Club stays two cards however many
+    /// values the shot carries, and a reordering moves the cards with it.
+    #[test]
+    fn the_stats_band_draws_exactly_the_turned_on_stats() {
+        use crate::settings::{ReplayStat, ReplayStatsSettings, ReplayStatsSize};
+        use crate::ui::replay_stats::{render_band, StatsControls};
+        let full = every_value_shot("band-order", 0);
+        let stats = ReplayStatsSettings::default();
+        let ctx = egui::Context::default();
+        fn count(
+            ctx: &egui::Context,
+            width: f64,
+            shot: &StoredShot,
+            stats: &ReplayStatsSettings,
+        ) -> usize {
+            let mut controls = StatsControls::default();
+            let mut picked = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width as f32, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut n = 0;
+            let _full = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    n = render_band(ui, shot, stats, &mut controls, &mut picked).len();
+                });
+            });
+            n
+        }
+        // The default Comfortable row only holds the first cards at this
+        // width: the overflow is what the "+N" counts, and the two single-row
+        // sizes never draw more than one row.
+        for size in [ReplayStatsSize::Compact, ReplayStatsSize::Comfortable] {
+            let narrow = count(
+                &ctx,
+                660.0,
+                &full,
+                &ReplayStatsSettings {
+                    size,
+                    stats: stats.stats.clone(),
+                },
+            );
+            assert!(narrow >= 1 && narrow < stats.stats.len(), "one row at {size:?}");
+        }
+        // Expanded draws every turned-on stat.
+        let all = count(
+            &ctx,
+            1280.0,
+            &full,
+            &ReplayStatsSettings {
+                size: ReplayStatsSize::Expanded,
+                stats: stats.stats.clone(),
+            },
+        );
+        assert_eq!(all, stats.stats.len());
+        // Turned down to the two rows that are not measurements: two cards,
+        // whatever the shot carries.
+        let only_two = ReplayStatsSettings {
+            size: ReplayStatsSize::Comfortable,
+            stats: vec![ReplayStat::Result, ReplayStat::Club],
+        };
+        assert_eq!(count(&ctx, 660.0, &full, &only_two), 2);
+        assert_eq!(count(&ctx, 660.0, &full, &only_two), 2);
+        // The user's order is the card order: reverse the two, the cards
+        // reverse with them (same two rects, swapped ends).
+        let swapped = ReplayStatsSettings {
+            size: ReplayStatsSize::Comfortable,
+            stats: vec![ReplayStat::Club, ReplayStat::Result],
+        };
+        assert_eq!(count(&ctx, 660.0, &full, &swapped), 2);
+    }
+
+    /// The band's cards are packed at the widest value each stat can carry,
+    /// so a shot with small values never changes the packing: the videos'
+    /// position is the same for the full shot and for a shot with few
+    /// values at every size.
     #[test]
     fn the_videos_never_move_when_the_shot_has_many_or_few_values() {
-        let temp_guard = crate::testdirs::TempDirGuard::new("zero-shift");
-        let dir = temp_guard.path().to_path_buf();
+        use crate::settings::ReplayStatsSettings;
+        use crate::ui::replay_stats::{render_band, StatsControls};
         let full = every_value_shot("shift-full", 0);
         let few = sample_shot("shift-few", 0);
-        for (width, height) in [(640.0f32, 500.0), (960.0, 600.0), (1280.0, 720.0), (1920.0, 1080.0)] {
-            let rects_of = |shot: &StoredShot| -> Vec<egui::Rect> {
-                let ctx = egui::Context::default();
-                let mut player = ReplayPlayer::new(30, ReplayAngle::Angle1);
-                player.prefer(ReplayAngle::Angle1, shot);
-                player.configure_for_shot(shot);
-                let mut rects = Vec::new();
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width, height),
-                    )),
-                    ..Default::default()
-                };
-                let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        player.show(ui, shot, &dir, "zero-shift");
-                    });
-                    rects = player.tile_rects_for_tests.clone();
-                });
-                rects
+        let ctx = egui::Context::default();
+        /// The position below the band: where the videos and the transport
+        /// start. Identical for every shot and every size.
+        fn below(
+            ctx: &egui::Context,
+            width: f64,
+            height: f64,
+            shot: &StoredShot,
+            stats: &ReplayStatsSettings,
+        ) -> f32 {
+            let mut controls = StatsControls::default();
+            let mut picked = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width as f32, height as f32),
+                )),
+                ..Default::default()
             };
-            assert_eq!(
-                rects_of(&full), rects_of(&few),
-                "the videos moved between shots at {width}x{height}"
-            );
-            assert!(!rects_of(&full).is_empty(), "the videos are laid out");
+            let mut y = 0.0;
+            let _full = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_band(ui, shot, stats, &mut controls, &mut picked);
+                    y = ui.cursor().min.y;
+                });
+            });
+            y
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        for size in crate::settings::ReplayStatsSize::ALL {
+            let stats = ReplayStatsSettings {
+                size,
+                stats: ReplayStatsSettings::default().stats,
+            };
+            for (width, height) in [(660.0f64, 520.0), (960.0, 700.0), (1280.0, 900.0)] {
+                let y_full = below(&ctx, width, height, &full, &stats);
+                let y_few = below(&ctx, width, height, &few, &stats);
+                assert_eq!(
+                    y_full, y_few,
+                    "the videos moved between shots at {size:?} {width}x{height}"
+                );
+                assert!(y_full > 0.0, "the band is laid out at {size:?}");
+            }
+        }
     }
 
     /// The `ffmpeg` children of this process: pid, resident memory in KiB

@@ -3640,6 +3640,7 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.video.replay_as_popup = draft.video.replay_as_popup;
     target.video.replay_wait_for_both = draft.video.replay_wait_for_both;
     target.video.replay_view = draft.video.replay_view;
+    target.video.replay_stats = draft.video.replay_stats.clone();
     target.video.popup_view = draft.video.popup_view;
     target.video.popup_layout = draft.video.popup_layout;
     target.video.popup_linger_secs = draft.video.popup_linger_secs;

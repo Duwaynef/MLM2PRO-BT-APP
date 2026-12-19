@@ -1106,6 +1106,145 @@ impl PreloadMode {
     }
 }
 
+/// The size of the replay windows' stats band: how much room one value
+/// takes there. Compact is about half a card high with label and value side
+/// by side, Comfortable a full card, Expanded full cards on as many rows as
+/// the list needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum ReplayStatsSize {
+    /// One row of about half-height cards: label and value side by side.
+    Compact,
+    /// One row of full cards: the label over the value.
+    #[default]
+    Comfortable,
+    /// Full cards on as many rows as the turned-on list needs.
+    Expanded,
+}
+
+impl ReplayStatsSize {
+    pub const ALL: [ReplayStatsSize; 3] = [
+        ReplayStatsSize::Compact,
+        ReplayStatsSize::Comfortable,
+        ReplayStatsSize::Expanded,
+    ];
+
+    /// The name the size drop-down shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            ReplayStatsSize::Compact => "Compact",
+            ReplayStatsSize::Comfortable => "Comfortable",
+            ReplayStatsSize::Expanded => "Expanded",
+        }
+    }
+}
+
+/// One stat of the replay windows' band: a measured value, or one of the two
+/// rows that are not measurements (the replay player's Result and Club).
+/// Stored as the plain string — "Result", "Club", or the metric's own name —
+/// the way the metric lists are stored, so the phone page's value-list row
+/// reads and writes it with the ids it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayStat {
+    Result,
+    Club,
+    Metric(crate::ui::shot_metrics::MetricId),
+}
+
+impl Serialize for ReplayStat {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ReplayStat::Result => serializer.serialize_str("Result"),
+            ReplayStat::Club => serializer.serialize_str("Club"),
+            ReplayStat::Metric(id) => id.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReplayStat {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(de)?;
+        match &*text {
+            "Result" => Ok(ReplayStat::Result),
+            "Club" => Ok(ReplayStat::Club),
+            other => serde_json::from_value::<crate::ui::shot_metrics::MetricId>(
+                serde_json::Value::String(other.to_string()),
+            )
+            .map(ReplayStat::Metric)
+            .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+/// The stats band the replay window and the replay browser share: one size
+/// and one list of the turned-on stats, in the user's order — first the
+/// leftmost. The default is what the replay shows: Result and Club, then
+/// every measured value in the order the tiles come in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayStatsSettings {
+    pub size: ReplayStatsSize,
+    pub stats: Vec<ReplayStat>,
+}
+
+impl Default for ReplayStatsSettings {
+    fn default() -> Self {
+        let mut stats = vec![ReplayStat::Result, ReplayStat::Club];
+        stats.extend(
+            crate::ui::shot_metrics::TILE_ORDER
+                .iter()
+                .map(|id| ReplayStat::Metric(*id)),
+        );
+        Self {
+            size: ReplayStatsSize::Comfortable,
+            stats,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReplayStatsSettings {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Ok(Self::sanitize(serde_json::Value::deserialize(de)?))
+    }
+}
+
+impl Serialize for ReplayStatsSettings {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("Size", &self.size)?;
+        map.serialize_entry("Stats", &self.stats)?;
+        map.end()
+    }
+}
+
+impl ReplayStatsSettings {
+    /// The tolerant read: unknown or repeated stats drop, a damaged size
+    /// falls back to the default, and a list missing from the file keeps its
+    /// default — never a failure. An empty list is a user's choice (nothing
+    /// turned on) and stays empty.
+    pub fn sanitize(value: serde_json::Value) -> Self {
+        let default = ReplayStatsSettings::default();
+        let obj = value.as_object().cloned().unwrap_or_default();
+        let size =
+            serde_json::from_value::<ReplayStatsSize>(obj.get("Size").cloned().unwrap_or_default())
+                .unwrap_or(default.size);
+        let mut stats = Vec::new();
+        match obj.get("Stats") {
+            Some(serde_json::Value::Array(list)) => {
+                for entry in list {
+                    if let Ok(stat) = serde_json::from_value::<ReplayStat>(entry.clone()) {
+                        if !stats.contains(&stat) {
+                            stats.push(stat);
+                        }
+                    }
+                }
+            }
+            _ => stats = default.stats.clone(),
+        }
+        Self { size, stats }
+    }
+}
+
 /// Alignment / live-video / shot-replay preferences (see
 /// `crate::launch_monitor::mlm2pro::alignment`,
 /// `crate::launch_monitor::mlm2pro::file_transfer`,
@@ -1167,6 +1306,10 @@ pub struct VideoSettings {
     pub replay_view: ReplayAngle,
     /// Where the user left the Shot Replay window.
     pub replay_window: WindowGeometry,
+    /// The stats band the replay window and the replay browser share: its
+    /// size and the turned-on stats in the user's order. Chosen in the band's
+    /// own Customize popup and the size drop-down beside it.
+    pub replay_stats: ReplayStatsSettings,
     /// Open the Last Shot window (big values, drawings and looping videos)
     /// when the app starts.
     pub last_shot_open_at_start: bool,
@@ -1534,6 +1677,7 @@ impl Default for VideoSettings {
             alignment_overlay_enabled: true,
             replay_view: ReplayAngle::default(),
             replay_window: WindowGeometry::default(),
+            replay_stats: ReplayStatsSettings::default(),
             last_shot_open_at_start: false,
             last_shot_show_videos: true,
             last_shot_video: ReplayAngle::default(),
@@ -2576,6 +2720,10 @@ pub(crate) mod distinctive {
                 rev
             },
             density: HomeDensity::Spacious,
+        };
+        s.video.replay_stats = ReplayStatsSettings {
+            size: ReplayStatsSize::Expanded,
+            stats: vec![ReplayStat::Club, ReplayStat::Result],
         };
 
         s.application_settings.dark_theme = false;
@@ -5328,3 +5476,4 @@ mod tests {
         assert_eq!(seven.last_shot_loops, 7, "saved counts stay counts");
     }
 }
+

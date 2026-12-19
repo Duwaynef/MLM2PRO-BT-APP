@@ -116,6 +116,9 @@ pub fn render(
     if let Some(lossless) = state.player.take_picked_lossless() {
         ctx.update_settings(|s| s.video.lossless_compression = lossless);
     }
+    if let Some(stats) = state.player.take_picked_stats() {
+        ctx.update_settings(|s| s.video.replay_stats = stats);
+    }
     if first && still_open {
         ctx.logger.info(format!(
             "Shot Replay: {} is on screen, {} ms after it was asked for",
@@ -166,9 +169,13 @@ fn render_body(
 
     state.player.preload = ui_state.settings.video.preload_mode;
     state.player.lossless = ui_state.settings.video.lossless_compression;
-    state
-        .player
-        .show(ui, &shot, &shots_dir, "standalone_replay");
+    state.player.show(
+        ui,
+        &shot,
+        &shots_dir,
+        "standalone_replay",
+        &ui_state.settings.video.replay_stats,
+    );
 }
 
 #[cfg(test)]

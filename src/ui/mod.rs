@@ -29,6 +29,7 @@ mod putting_settings;
 mod putting_window;
 pub mod replay_player;
 mod replay_popup;
+mod replay_stats;
 mod replay_window;
 mod sessions;
 pub(crate) mod shot_metrics;
@@ -4911,7 +4912,9 @@ mod tests {
         for (width, height) in SIZES {
             test.resize(width, height);
             let (size, texts) = test.window("Shot Replay");
-            for label in ["+1f", "Stop", "Impact Vision", "Launch V", "0.25×"] {
+            // "Result" is the band's first card: the probe for the band
+            // staying in the window (the rest are the transport's).
+            for label in ["+1f", "Stop", "Impact Vision", "Result", "0.25×"] {
                 let text = texts.iter().find(|t| t.text == label);
                 let rect = text
                     .unwrap_or_else(|| panic!("no {label} at {size:?}"))

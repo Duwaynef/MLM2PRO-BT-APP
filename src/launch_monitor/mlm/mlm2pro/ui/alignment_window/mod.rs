@@ -519,6 +519,9 @@ fn render_inner(
             if let Some(lossless) = state.replay.take_picked_lossless() {
                 ctx.update_settings(|s| s.video.lossless_compression = lossless);
             }
+            if let Some(stats) = state.replay.take_picked_stats() {
+                ctx.update_settings(|s| s.video.replay_stats = stats);
+            }
         }
     }
 

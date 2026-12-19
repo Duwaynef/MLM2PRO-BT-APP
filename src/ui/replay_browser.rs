@@ -31,6 +31,11 @@ impl ReplayBrowser {
         self.player.take_picked_lossless()
     }
 
+    /// See [`ReplayPlayer::take_picked_stats`].
+    pub fn take_picked_stats(&mut self) -> Option<crate::settings::ReplayStatsSettings> {
+        self.player.take_picked_stats()
+    }
+
     pub fn pause(&mut self) {
         self.player.pause();
     }
@@ -89,7 +94,13 @@ impl ReplayBrowser {
             self.player.configure_for_shot(shot);
             self.player.restart_from_zero(shot, shots_dir);
         }
-        self.player.show(ui, shot, shots_dir, "inline_replay");
+        self.player.show(
+            ui,
+            shot,
+            shots_dir,
+            "inline_replay",
+            &ui_state.settings.video.replay_stats,
+        );
     }
 }
 
@@ -194,6 +205,11 @@ mod tests {
         let mut state = SharedContext::new_in_dir(dir.clone(), tx).snapshot();
         // Newest first; 4 has no video, so it is skipped.
         state.shot_store = vec![stored(4, 0), stored(3, 1), stored(2, 2), stored(1, 2)].into();
+        // The band draws every turned-on stat, so the test can look for the
+        // shot's own values rather than only the first row's.
+        let mut settings = (*state.settings).clone();
+        settings.video.replay_stats.size = crate::settings::ReplayStatsSize::Expanded;
+        state.settings = std::sync::Arc::new(settings);
         put_clip_files(&state.shot_store, &dir);
         let ctx = egui::Context::default();
         let mut browser = ReplayBrowser::default();
@@ -342,7 +358,10 @@ mod tests {
                     continue;
                 };
                 let (label, rect) = (text.galley.text(), text.visual_bounding_rect());
-                found += usize::from(["-1f", "Impact Vision", "Launch V", "0.25×"].contains(&label));
+                // "Result" is the band's first card: the probe for the band
+                // staying in the window (the other three are the transport
+                // and the video's own labels).
+                found += usize::from(["-1f", "Impact Vision", "Result", "0.25×"].contains(&label));
                 assert!(
                     !rect.is_positive() || screen.contains_rect(rect),
                     "{label:?} {rect:?} at {size:?}"

@@ -121,6 +121,7 @@ impl MetricId {
 }
 
 /// One measured value of a shot, ready to draw as a tile.
+#[derive(Clone)]
 pub struct ShotMetric {
     /// Which measured value this is; the settings and the window pick by it.
     /// `None` for the rows that are not measurements (the replay player's

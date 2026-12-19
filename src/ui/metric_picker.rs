@@ -192,16 +192,39 @@ pub fn pick_rows(
     values: &mut Vec<MetricId>,
     reorder: &mut Option<usize>,
 ) {
+    pick_rows_generic(
+        ui,
+        values,
+        reorder,
+        MetricId::ALL,
+        &|id: &MetricId| metric_name(*id),
+    );
+}
+
+/// [`pick_rows`] over any stat list: the replay windows' stats band shares
+/// the very same rows — tick on/off, drag or arrows to reorder — for its own
+/// list of [`crate::settings::ReplayStat`]. `all` is every stat there is, in
+/// the order the off list follows; `name` is the row's label.
+pub fn pick_rows_generic<T>(
+    ui: &mut egui::Ui,
+    values: &mut Vec<T>,
+    reorder: &mut Option<usize>,
+    all: &[T],
+    name: &dyn Fn(&T) -> &'static str,
+) where
+    T: PartialEq + Clone,
+{
     let mut row_rects: Vec<egui::Rect> = Vec::new();
-    let mut pending_order: Option<Vec<MetricId>> = None;
-    let selected: Vec<MetricId> = values.clone();
-    let unselected: Vec<MetricId> = MetricId::ALL
+    let mut pending_order: Option<Vec<T>> = None;
+    let selected: Vec<T> = values.clone();
+    let unselected: Vec<T> = all
         .iter()
-        .copied()
-        .filter(|id| !selected.contains(id))
+        .filter(|id| !selected.contains(*id))
+        .cloned()
         .collect();
     for (index, id) in selected.iter().enumerate() {
-        ui.push_id(("home_vrow", id), |ui| {
+        let id = id.clone();
+        ui.push_id(("pick_vrow", name(&id)), |ui| {
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), 32.0),
                 egui::Sense::hover(),
@@ -214,19 +237,19 @@ pub fn pick_rows(
                 let up = arrow_button(ui, true);
                 let down = arrow_button(ui, false);
                 let mut on = true;
-                let unchecked = ui.checkbox(&mut on, metric_name(*id)).changed() && !on;
+                let unchecked = ui.checkbox(&mut on, name(&id)).changed() && !on;
                 if unchecked {
-                    values.retain(|v| *v != *id);
+                    values.retain(|v| *v != id);
                 }
                 if up && index > 0 {
                     let mut order = pending_order.take().unwrap_or_else(|| values.clone());
-                    let pos = order.iter().position(|v| *v == *id).unwrap_or(index);
+                    let pos = order.iter().position(|v| *v == id).unwrap_or(index);
                     order.swap(pos, pos - 1);
                     pending_order = Some(order);
                 }
                 if down && index + 1 < selected.len() {
                     let mut order = pending_order.take().unwrap_or_else(|| values.clone());
-                    let pos = order.iter().position(|v| *v == *id).unwrap_or(index);
+                    let pos = order.iter().position(|v| *v == id).unwrap_or(index);
                     if pos + 1 < order.len() {
                         order.swap(pos, pos + 1);
                     }
@@ -242,7 +265,7 @@ pub fn pick_rows(
                         .position(|r| r.contains(pointer))
                         .unwrap_or(index);
                     let mut order = pending_order.take().unwrap_or_else(|| values.clone());
-                    let pos = order.iter().position(|v| *v == *id).unwrap_or(index);
+                    let pos = order.iter().position(|v| *v == id).unwrap_or(index);
                     if pos != target {
                         let item = order.remove(pos);
                         order.insert(target.clamp(0, order.len()), item);
@@ -259,9 +282,9 @@ pub fn pick_rows(
         *values = order;
     }
     for id in unselected {
-        ui.push_id(("home_unpicked", id), |ui| row(ui, |ui| {
+        ui.push_id(("pick_unpicked", name(&id)), |ui| row(ui, |ui| {
             let mut off = false;
-            let checked = ui.checkbox(&mut off, metric_name(id)).changed() && off;
+            let checked = ui.checkbox(&mut off, name(&id)).changed() && off;
             if checked {
                 values.push(id);
             }

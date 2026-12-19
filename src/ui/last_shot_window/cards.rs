@@ -146,17 +146,22 @@ pub fn card(
     card_sized(ui, metric, id, rect, font, small_size(font))
 }
 
-/// [`card`] with the label and unit size spelled out: the Last Shot cards
-/// draw at [`small_size`], while the replay windows' compact band shrinks
-/// the label when its cells are tight. A number never shrinks below 12 px.
-pub fn card_sized(
+/// The card's own chrome: the fill, the stroke, the group accent stripe and
+/// the value's pieces — shared by [`card_sized`] and [`card_row`] so both
+/// read the same. `None` is the dim dash of a value that was not measured;
+/// `id` `None` is the rows that are not measurements.
+fn chrome(
     ui: &mut egui::Ui,
     metric: Option<&ShotMetric>,
     id: Option<MetricId>,
     rect: egui::Rect,
-    font: f32,
-    small: f32,
-) -> egui::Response {
+) -> (
+    egui::Response,
+    String,
+    ValueParts,
+    theme::Palette,
+    egui::Color32,
+) {
     let palette = theme::Palette::of(ui.ctx());
     let dark = theme::is_dark(ui.ctx());
     let response = ui.allocate_rect(rect, egui::Sense::hover());
@@ -178,11 +183,11 @@ pub fn card_sized(
     ui.painter()
         .rect_filled(stripe, egui::CornerRadius::same(2), accent);
     let (label, parts) = match metric {
-        Some(m) => (m.label, value_parts_of(id, &m.value, m.unit)),
+        Some(m) => (m.label.to_string(), value_parts_of(id, &m.value, m.unit)),
         // A value that was not measured keeps its place and its name: the
         // dash says the number is missing, the label says of what.
         None => (
-            id.map(label_of).unwrap_or(""),
+            id.map(label_of).unwrap_or("").to_string(),
             ValueParts {
                 number: "—".into(),
                 degree: false,
@@ -192,6 +197,21 @@ pub fn card_sized(
         ),
     };
     let strong = if metric.is_some() { palette.strong } else { palette.muted };
+    (response, label, parts, palette, strong)
+}
+
+/// [`card`] with the label and unit size spelled out: the Last Shot cards
+/// draw at [`small_size`], while the replay windows' compact band shrinks
+/// the label when its cells are tight. A number never shrinks below 12 px.
+pub fn card_sized(
+    ui: &mut egui::Ui,
+    metric: Option<&ShotMetric>,
+    id: Option<MetricId>,
+    rect: egui::Rect,
+    font: f32,
+    small: f32,
+) -> egui::Response {
+    let (response, label, parts, palette, strong) = chrome(ui, metric, id, rect);
     // The galleys first, so the two rows are laid out from the heights they
     // really take: the number row is taller than its font size. The size
     // estimate can drift from the font's real metrics, so a block taller
@@ -204,65 +224,107 @@ pub fn card_sized(
         // number takes its small text with it, and a fixed small (the compact
         // band's) stays.
         small = small.min(small_size(font));
-        let label_galley = egui::WidgetText::from(egui::RichText::new(label).size(small))
-            .into_galley(ui, None, f32::INFINITY, egui::FontSelection::Default);
-        let num_galley =
-            egui::WidgetText::from(egui::RichText::new(&parts.number).size(font).strong())
-                .into_galley(ui, None, f32::INFINITY, egui::FontSelection::Default);
-        let deg_galley = if parts.degree {
-            Some(
-                egui::WidgetText::from(egui::RichText::new("°").size(font).strong())
-                    .into_galley(ui, None, f32::INFINITY, egui::FontSelection::Default),
-            )
-        } else {
-            None
-        };
-        let side_galley = parts.side.map(|side| {
-            let letter = if side == Side::L { "L" } else { "R" };
-            egui::WidgetText::from(egui::RichText::new(letter).size(side_size(font)).strong())
-                .into_galley(ui, None, f32::INFINITY, egui::FontSelection::Default)
-        });
-        let unit_galley = if parts.unit.is_empty() {
-            None
-        } else {
-            Some(
-                egui::WidgetText::from(egui::RichText::new(&parts.unit).size(small))
-                    .into_galley(ui, None, f32::INFINITY, egui::FontSelection::Default),
-            )
-        };
-        let block = label_galley.size().y + 4.0 + num_galley.size().y;
-        if block <= avail || font <= 12.0 {
-            break (label_galley, num_galley, deg_galley, side_galley, unit_galley);
+        let g = value_galleys(ui, &label, &parts, font, small);
+        if g.block_h() <= avail || font <= 12.0 {
+            break g;
         }
         font -= 1.0;
     };
-    let (label_galley, num_galley, deg_galley, side_galley, unit_galley) = built;
+    let g = built;
     let text_x = rect.min.x + pad_left(font);
-    let block = label_galley.size().y + 4.0 + num_galley.size().y;
-    let top = rect.center().y - block / 2.0;
-    let label_h = label_galley.size().y;
-    ui.painter().galley(egui::pos2(text_x, top), label_galley, palette.muted);
-    let mut x = text_x;
-    let y = top + label_h + 4.0;
-    let num_h = num_galley.size().y;
-    let num_w = num_galley.size().x;
-    ui.painter().galley(egui::pos2(x, y), num_galley, strong);
-    x += num_w + 2.0;
-    if let Some(deg) = deg_galley {
-        let (w, h) = (deg.size().x, deg.size().y);
-        ui.painter().galley(egui::pos2(x, y + num_h - h), deg, strong);
-        x += w + 1.0;
-    }
-    if let Some(unit) = unit_galley {
-        let (w, h) = (unit.size().x, unit.size().y);
-        ui.painter().galley(egui::pos2(x, y + num_h - h), unit, palette.muted);
-        x += w + 3.0;
-    }
-    if let Some(side) = side_galley {
-        let h = side.size().y;
-        ui.painter().galley(egui::pos2(x, y + num_h - h), side, strong);
-    }
+    let top = rect.center().y - g.block_h() / 2.0;
+    let label_h = g.label.size().y;
+    ui.painter()
+        .galley(egui::pos2(text_x, top), g.label.clone(), palette.muted);
+    paint_value_row(
+        ui,
+        &g,
+        text_x,
+        top + label_h + 4.0,
+        strong,
+        palette.muted,
+    );
     response
+}
+
+/// One compact card: label and value side by side on one line — the replay
+/// windows' Compact size. The same fill, stripe and pieces as [`card_sized`].
+pub fn card_row(
+    ui: &mut egui::Ui,
+    metric: Option<&ShotMetric>,
+    id: Option<MetricId>,
+    rect: egui::Rect,
+    font: f32,
+    small: f32,
+) -> egui::Response {
+    let (response, label, parts, palette, strong) = chrome(ui, metric, id, rect);
+    let g = value_galleys(ui, &label, &parts, font, small);
+    let text_x = rect.min.x + pad_left(font);
+    let cy = rect.center().y;
+    let label_w = g.label.size().x;
+    ui.painter().galley(
+        egui::pos2(text_x, cy - g.label.size().y / 2.0),
+        g.label.clone(),
+        palette.muted,
+    );
+    paint_value_row(
+        ui,
+        &g,
+        text_x + label_w + 8.0,
+        cy - g.num.size().y / 2.0,
+        strong,
+        palette.muted,
+    );
+    response
+}
+
+/// What a compact row card wants at its sizes: the width — label and value
+/// side by side with the card's insets — and the height, the taller of the
+/// two texts plus the 7 px insets top and bottom: about half a card high.
+pub fn row_card_size(
+    ui: &mut egui::Ui,
+    id: Option<MetricId>,
+    label: &str,
+    value: &str,
+    unit: &str,
+    font: f32,
+    small: f32,
+) -> (f32, f32) {
+    let parts = value_parts_of(id, value, unit);
+    let g = value_galleys(ui, label, &parts, font, small);
+    (
+        pad_left(font) + g.label.size().x + 8.0 + g.row_w() + 10.0,
+        g.line_h() + 14.0,
+    )
+}
+
+/// The number row at `y`: number, degree sign, unit and letter with the gaps
+/// the cards draw between them, the last pieces bottom-aligned to the number.
+fn paint_value_row(
+    ui: &mut egui::Ui,
+    g: &ValueGalleys,
+    mut x: f32,
+    y: f32,
+    strong: egui::Color32,
+    muted: egui::Color32,
+) {
+    let num_h = g.num.size().y;
+    ui.painter().galley(egui::pos2(x, y), g.num.clone(), strong);
+    x += g.num.size().x + 2.0;
+    if let Some(deg) = &g.deg {
+        ui.painter()
+            .galley(egui::pos2(x, y + num_h - deg.size().y), deg.clone(), strong);
+        x += deg.size().x + 1.0;
+    }
+    if let Some(unit) = &g.unit {
+        ui.painter()
+            .galley(egui::pos2(x, y + num_h - unit.size().y), unit.clone(), muted);
+        x += unit.size().x + 3.0;
+    }
+    if let Some(side) = &g.side {
+        ui.painter()
+            .galley(egui::pos2(x, y + num_h - side.size().y), side.clone(), strong);
+    }
 }
 
 fn galley(ui: &mut egui::Ui, text: egui::RichText) -> std::sync::Arc<egui::Galley> {
@@ -285,25 +347,69 @@ pub fn text_sizes(
     font: f32,
     small: f32,
 ) -> (f32, f32, f32) {
-    let label_g = galley(ui, egui::RichText::new(label).size(small));
     let parts = value_parts_of(id, value, unit);
-    let num_g = galley(ui, egui::RichText::new(&parts.number).size(font).strong());
-    // The row from the number on: the degree sign, the unit and the letter
-    // follow with the gaps the card draws, the last piece without a tail.
-    let mut row = num_g.size().x + 2.0;
-    if parts.degree {
-        row += galley(ui, egui::RichText::new("°").size(font).strong()).size().x + 1.0;
+    let g = value_galleys(ui, label, &parts, font, small);
+    (g.row_w(), g.label.size().x, g.block_h())
+}
+
+/// The galleys of one value's two texts at their sizes: the label, and the
+/// number row (number, degree sign, unit, letter) as [`card_sized`] and
+/// [`card_row`] draw them.
+#[derive(Clone)]
+struct ValueGalleys {
+    label: std::sync::Arc<egui::Galley>,
+    num: std::sync::Arc<egui::Galley>,
+    deg: Option<std::sync::Arc<egui::Galley>>,
+    unit: Option<std::sync::Arc<egui::Galley>>,
+    side: Option<std::sync::Arc<egui::Galley>>,
+}
+
+impl ValueGalleys {
+    /// The width of the number row with the gaps [`paint_value_row`] draws
+    /// between the pieces.
+    fn row_w(&self) -> f32 {
+        let mut row = self.num.size().x + 2.0;
+        if let Some(deg) = &self.deg {
+            row += deg.size().x + 1.0;
+        }
+        if let Some(unit) = &self.unit {
+            row += unit.size().x + 3.0;
+        }
+        if let Some(side) = &self.side {
+            row += side.size().x;
+        }
+        row
     }
-    if !parts.unit.is_empty() {
-        row += galley(ui, egui::RichText::new(&parts.unit).size(small)).size().x + 3.0;
+    /// The height of the two stacked rows as [`card_sized`] draws them.
+    fn block_h(&self) -> f32 {
+        self.label.size().y + 4.0 + self.num.size().y
     }
-    if let Some(side) = parts.side {
-        let letter = if side == Side::L { "L" } else { "R" };
-        row += galley(ui, egui::RichText::new(letter).size(side_size(font)).strong())
-            .size()
-            .x;
+    /// The height of the one line as [`card_row`] draws them.
+    fn line_h(&self) -> f32 {
+        self.label.size().y.max(self.num.size().y)
     }
-    (row, label_g.size().x, label_g.size().y + 4.0 + num_g.size().y)
+}
+
+fn value_galleys(
+    ui: &mut egui::Ui,
+    label: &str,
+    parts: &ValueParts,
+    font: f32,
+    small: f32,
+) -> ValueGalleys {
+    ValueGalleys {
+        label: galley(ui, egui::RichText::new(label).size(small)),
+        num: galley(ui, egui::RichText::new(&parts.number).size(font).strong()),
+        deg: parts
+            .degree
+            .then(|| galley(ui, egui::RichText::new("°").size(font).strong())),
+        unit: (!parts.unit.is_empty())
+            .then(|| galley(ui, egui::RichText::new(&parts.unit).size(small))),
+        side: parts.side.map(|side| {
+            let letter = if side == Side::L { "L" } else { "R" };
+            galley(ui, egui::RichText::new(letter).size(side_size(font)).strong())
+        }),
+    }
 }
 
 #[cfg(test)]
