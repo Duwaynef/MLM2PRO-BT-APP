@@ -255,11 +255,12 @@ pub fn panel(
                 if ui
                     .checkbox(&mut flight_line, "Estimated Flight Line")
                     .on_hover_text(
-                        "Draw the estimated ball flight line in the Last Shot window's \
-                         drawings: a dashed line from the ball along the launch direction, \
-                         bending to the side the spin axis points at. An estimate, never a \
-                         measured value; with it off the drawings show only what was \
-                         measured.",
+                        "Draw the ball flight line in the Last Shot window's drawings: \
+                         the path the unit measured when the shot carries one, otherwise \
+                         a dashed estimate from the ball along the launch direction, \
+                         bending to the side the spin axis points at. The estimate is \
+                         named here, never on the drawing; with it off the drawings show \
+                         only what was measured.",
                     )
                     .changed()
                 {

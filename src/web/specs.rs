@@ -2113,11 +2113,11 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The estimated ball flight line in the Last Shot window's drawings: a \
-             dashed line from the ball along the launch direction, bending to the side \
-             the spin axis points at. An estimate, never a measured value; the word is \
-             said here, never on the drawing. The window's Customize carries the same \
-             checkbox.",
+            "The ball flight line in the Last Shot window's drawings: the path the \
+             unit measured when the shot carries one, otherwise a dashed estimate from \
+             the ball along the launch direction, bending to the side the spin axis \
+             points at. The estimate is named here, never on the drawing. The window's \
+             Customize carries the same checkbox.",
         ),
         spec(
             "lastShotVideo",
