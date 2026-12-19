@@ -946,14 +946,33 @@ mod tests {
     }
 
     /// Starting a program for the first time can take Windows many seconds.
+    ///
+    /// The child must stay quiet for its whole life: a child that writes to
+    /// its stdout hands the reader bytes it can call frames, and a pump that
+    /// has produced a frame is not a silent start, so the assert below would
+    /// race it. Plain `ping` did exactly that — its first line reaches the
+    /// reader within a millisecond and under CI load the pump had already
+    /// produced when the silent-start check ran (one failed run, preview-10,
+    /// the same commit green elsewhere). The Windows child is a 31 s
+    /// `Start-Sleep` in powershell — quiet on stdout, piped like before;
+    /// `cmd` is forbidden by the external-open scan and `sleep` is quiet by
+    /// itself. The Windows-native check is the garage PC's `cargo test`;
+    /// this test passed there and in repeated local runs after the change.
     #[test]
     fn a_slow_launch_neither_blocks_nor_counts_as_silent() {
         let slow = |gate: std::sync::mpsc::Receiver<()>| {
             move || {
                 let _ = gate.recv();
-                let mut cmd = StdCommand::new(if cfg!(windows) { "ping" } else { "sleep" });
-                let args: &[&str] = if cfg!(windows) { &["-n", "31", "127.0.0.1"] } else { &["30"] };
-                cmd.args(args).stdout(Stdio::piped()).spawn()
+                let mut cmd = if cfg!(windows) {
+                    let mut c = StdCommand::new("powershell");
+                    c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 31"]);
+                    c
+                } else {
+                    let mut c = StdCommand::new("sleep");
+                    c.args(["30"]);
+                    c
+                };
+                cmd.stdout(Stdio::piped()).spawn()
             }
         };
         let wait = |what: &str, done: &dyn Fn() -> bool| {
