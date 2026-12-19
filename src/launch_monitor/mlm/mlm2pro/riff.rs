@@ -287,12 +287,25 @@ fn read_entry_data(data: &[u8], entry: &Entry) -> Result<Vec<u8>, String> {
     Ok(payload)
 }
 
-/// Read the shot's quality flags out of the RIFF zip's `algoResult.json`:
-/// the unit's own `IsRadarInterfered` and `isSpinConfident` flags, and
-/// nothing else. The device id and serial that file also carries are never
+/// Read the shot's Impact extras out of the RIFF zip's `algoResult.json`:
+/// the unit's own `IsRadarInterfered` and `isSpinConfident` flags, and the
+/// per-frame ball detections — mapped into the Impact Vision video's pixel
+/// space ([`crate::impact_overlay::logical_to_video`]) and onto the video's
+/// frame indexes, so a view never has to know the coordinate traps again.
+///
+/// The frame mapping is the video assembly's own: [`extract_riff_zip`]
+/// sorts the `gscamOuts` frames by their number and renames them `00.png`
+/// upwards, so the video's frame `i` is the `i`-th frame number in order. A
+/// detection whose frame number is not among the frames the zip holds is
+/// dropped — it maps to nothing.
+///
+/// The device id and serial that `algoResult.json` also carries are never
 /// read out, logged or stored. A zip without a readable `algoResult.json`
 /// is an error; the caller treats it as "no extras for this shot".
 pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOverlay, String> {
+    use crate::impact_overlay::{logical_to_video, BallDot, ImpactOverlay, OverlayFrame};
+    use std::collections::BTreeMap;
+
     let data = std::fs::read(zip).map_err(|e| format!("cannot read {}: {e}", zip.display()))?;
     let entries = read_central_directory(&data)?;
     let entry = entries
@@ -303,10 +316,57 @@ pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOve
     let value: serde_json::Value = serde_json::from_slice(&payload)
         .map_err(|e| format!("algoResult.json does not parse: {e}"))?;
     let summary = value.get("ShotSummary").unwrap_or(&value);
-    Ok(crate::impact_overlay::ImpactOverlay {
+
+    // The zip's frame numbers in the order the video was assembled from.
+    let numbers: Vec<u32> = impact_frames(&entries)
+        .iter()
+        .filter_map(|e| frame_number(&e.name))
+        .collect();
+
+    // The ball detections, keyed by their video frame index.
+    let mut by_index: BTreeMap<u32, OverlayFrame> = BTreeMap::new();
+    if let Some(dets) = summary.get("gs Detections").and_then(|v| v.as_array()) {
+        for det in dets {
+            let Some(dr) = det.get("DetectionResult") else {
+                continue;
+            };
+            let num = dr
+                .get("frame")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+            let (Some(x), Some(y), Some(r)) = (
+                dr.get("x").and_then(|v| v.as_f64()),
+                dr.get("y").and_then(|v| v.as_f64()),
+                dr.get("r").and_then(|v| v.as_f64()),
+            ) else {
+                continue;
+            };
+            let Some(num) = num else { continue };
+            // The detection's frame number to the video's frame index: the
+            // position of that number in the sorted list. A number the zip
+            // does not hold maps to nothing and is dropped.
+            let Some(index) = numbers.iter().position(|&n| n == num as u32) else {
+                continue;
+            };
+            let [u, v] = logical_to_video(x, y);
+            by_index
+                .entry(index as u32)
+                .or_insert_with(|| OverlayFrame {
+                    frame: index as u32,
+                    ball: None,
+                })
+                .ball = Some(BallDot {
+                u,
+                v,
+                r: r as f32,
+            });
+        }
+    }
+
+    Ok(ImpactOverlay {
         version: crate::impact_overlay::VERSION,
         radar_interfered: summary.get("IsRadarInterfered").and_then(|v| v.as_bool()),
         spin_confident: summary.get("isSpinConfident").and_then(|v| v.as_bool()),
+        frames: by_index.into_values().collect(),
     })
 }
 
@@ -660,10 +720,54 @@ mod tests {
         let overlay = parse_riff_overlay(&zip).expect("parse");
         assert_eq!(overlay.radar_interfered, Some(true));
         assert_eq!(overlay.spin_confident, Some(false));
+        // No detections in this summary: no frames.
+        assert!(overlay.frames.is_empty());
         // The serial and device id are stored nowhere: the side car holds
         // only the flags.
         let json = serde_json::to_string(&overlay).unwrap();
         assert!(!json.contains("must-not-appear"), "{json}");
+    }
+
+    /// The ball detections map onto the video's own frames and pixel space:
+    /// the video's frame `i` is the `i`-th sorted frame number — exactly
+    /// what [`extract_riff_zip`] renames them to — and the mirrored logical
+    /// coordinates become the video's (`u = 479 − y`, `v = x`). A detection
+    /// whose frame number the zip does not hold is dropped.
+    #[test]
+    fn the_ball_detections_map_onto_the_video() {
+        let (_guard, dir) = temp_dir("overlay-ball");
+        let algo = r#"{
+            "ShotSummary": {
+                "gs Detections": [
+                    {"DetectionResult": {"frame": 0,  "x": 494.5, "y": 236.5, "r": 25.0}},
+                    {"DetectionResult": {"frame": 11, "x": 435.0, "y": 239.0, "r": 25.0}},
+                    {"DetectionResult": {"frame": 99, "x": 100.0, "y": 100.0, "r": 5.0}},
+                    {"DetectionResult": {"frame": 2,  "x": 460.0, "y": 237.0, "r": 24.0}}
+                ]
+            }
+        }"#;
+        // The frames out of archive order, as the device writes them.
+        let payloads: Vec<(&str, &[u8], u16)> = vec![
+            ("RIFF_test/gscamOuts/frame_11_exp_8_gain_1.png", b"p11", METHOD_STORED),
+            ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_STORED),
+            ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"p0", METHOD_STORED),
+            ("RIFF_test/gscamOuts/frame_2_exp_8_gain_1.png", b"p2", METHOD_STORED),
+            ("RIFF_test/gscamOuts/frame_1_exp_8_gain_1.png", b"p1", METHOD_STORED),
+        ];
+        let zip = build_zip(&dir, &payloads);
+        let overlay = parse_riff_overlay(&zip).expect("parse");
+        // Sorted frame numbers [0, 1, 2, 11]: the detections land on video
+        // indexes 0, 2 and 3; the frame-99 detection maps to nothing.
+        assert_eq!(overlay.frames.len(), 3);
+        assert_eq!(overlay.frames[0].frame, 0);
+        let b = overlay.frames[0].ball.expect("ball at frame 0");
+        assert!((b.u - 242.5).abs() < 0.01 && (b.v - 494.5).abs() < 0.01 && (b.r - 25.0).abs() < 0.01, "{b:?}");
+        assert_eq!(overlay.frames[1].frame, 2);
+        let b = overlay.frames[1].ball.expect("ball at frame 2");
+        assert!((b.u - 242.0).abs() < 0.01 && (b.v - 460.0).abs() < 0.01, "{b:?}");
+        assert_eq!(overlay.frames[2].frame, 3);
+        let b = overlay.frames[2].ball.expect("ball at frame 11");
+        assert!((b.u - 240.0).abs() < 0.01 && (b.v - 435.0).abs() < 0.01, "{b:?}");
     }
 
     /// A zip whose `algoResult.json` is missing, damaged or carries no flags

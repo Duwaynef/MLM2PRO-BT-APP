@@ -154,6 +154,7 @@ mod tests {
             version: crate::impact_overlay::VERSION,
             radar_interfered: radar,
             spin_confident: spin,
+            frames: Vec::new(),
         }
     }
 

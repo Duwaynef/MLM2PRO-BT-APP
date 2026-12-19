@@ -28,6 +28,7 @@
 //! behave identically.
 
 use crate::impact_overlay::{ImpactOverlay, Toggles};
+use crate::launch_monitor::mlm2pro::riff;
 use crate::settings::{PreloadMode, ReplayLayout};
 use crate::shot_store::{self, StoredShot, VideoFlag};
 use crate::ui::ffmpeg_notice::{self, FfmpegCheck};
@@ -481,6 +482,44 @@ impl ReplayPlayer {
         self.overlays_on = toggles;
     }
 
+    /// The Impact Vision overlay data for one tile: the shot's side car and
+    /// the clip frame index at the playhead — when that tile shows the
+    /// Impact clip, a toggle is on and the shot carries the data. The frame
+    /// index comes from the tile's own clip's rate (the Impact clip is 3 fps
+    /// whatever the timeline runs at), the very mapping the paused stills
+    /// use, so the trail follows play, scrubbing and stepping alike.
+    fn tile_impact(&self, idx: usize) -> Option<(std::sync::Arc<ImpactOverlay>, usize)> {
+        let slot: Option<u8> = match &self.compare {
+            Some(_) => Some(self.compare_slot()),
+            None => self.slots_for_angle()[idx],
+        };
+        if slot != Some(2) || !(self.overlays_on.ball_tracer || self.overlays_on.clubhead) {
+            return None;
+        }
+        let overlay = if idx == 0 {
+            self.overlay_a.clone()?
+        } else {
+            self.overlay_b.clone()?
+        };
+        if overlay.frames.is_empty() {
+            return None;
+        }
+        let clip = if idx == 0 { &self.clip_a } else { &self.clip_b };
+        let fps = clip
+            .as_ref()
+            .and_then(ClipFrames::info)
+            .map_or(riff::IMPACT_VIDEO_FPS as f64, |info| info.fps as f64)
+            .max(1.0);
+        let secs = match &self.compare {
+            Some(_) => {
+                let t_a = self.timeline.position + self.compare_zero();
+                if idx == 0 { t_a } else { self.compare_b_time(t_a) }
+            }
+            None => self.timeline.position,
+        };
+        Some((overlay, frame_at(secs, fps)))
+    }
+
     /// Play the shot without being asked to, and again from the start if its
     /// second clip arrives after the first one has ended.
     pub(crate) fn autoplay(&mut self) {
@@ -808,6 +847,9 @@ impl ReplayPlayer {
         // an empty pane a loading one; nothing at all makes it "No video".
         let has_video = shot.video_count() > 0 || shot.video == VideoFlag::Expected;
         let playing = self.playing;
+        // The Impact Vision overlays' data per tile, computed up front: the
+        // panes below borrow the player's tiles mutably while they draw.
+        let impact = [self.tile_impact(0), self.tile_impact(1)];
         let tiles = [
             (&mut self.tile_a, &self.pump_a, a, "popup_a"),
             (&mut self.tile_b, &self.pump_b, b, "popup_b"),
@@ -858,6 +900,16 @@ impl ReplayPlayer {
             if index == 0 && self.overlays_on.badge && has_picture {
                 let lines = quality_badge::lines(&shot.shot, self.overlay_a.as_deref());
                 quality_badge::draw(ui.painter(), ui.ctx(), video_rect, &lines);
+            }
+            // The Impact Vision overlays over the picture itself.
+            if let Some((overlay, frame)) = &impact[index] {
+                crate::impact_overlay::draw_tile(
+                    ui.painter(),
+                    rect,
+                    overlay,
+                    *frame,
+                    self.overlays_on,
+                );
             }
         }
         self.play_if_ready(shot, shots_dir);
@@ -2043,6 +2095,10 @@ impl ReplayPlayer {
         } else {
             None
         };
+        // The Impact Vision overlays' data per tile, computed up front: the
+        // tiles below borrow the player mutably while they draw.
+        let impact = [self.tile_impact(0), self.tile_impact(1)];
+        let toggles = self.overlays_on;
         // The video gives way to a fixed band for the controls below, so the
         // tiles' space is final from the first frame and the transport never
         // moves them (it is drawn within the same band).
@@ -2087,6 +2143,8 @@ impl ReplayPlayer {
                             TileExtras {
                                 missing: self.tile_empty[0],
                                 badge: badge.as_deref(),
+                                impact: impact[0].clone(),
+                                toggles,
                             },
                         );
                     });
@@ -2102,6 +2160,8 @@ impl ReplayPlayer {
                             TileExtras {
                                 missing: self.tile_empty[1],
                                 badge: None,
+                                impact: impact[1].clone(),
+                                toggles,
                             },
                         );
                     });
@@ -2124,6 +2184,8 @@ impl ReplayPlayer {
                             TileExtras {
                                 missing: self.tile_empty[0],
                                 badge: badge.as_deref(),
+                                impact: impact[0].clone(),
+                                toggles,
                             },
                         );
                     });
@@ -2139,6 +2201,8 @@ impl ReplayPlayer {
                             TileExtras {
                                 missing: self.tile_empty[1],
                                 badge: None,
+                                impact: impact[1].clone(),
+                                toggles,
                             },
                         );
                     });
@@ -2164,6 +2228,8 @@ impl ReplayPlayer {
                 TileExtras {
                     missing: self.tile_empty[0],
                     badge: badge.as_deref(),
+                    impact: impact[0].clone(),
+                    toggles,
                 },
             );
         }
@@ -2591,13 +2657,18 @@ pub(crate) fn render_compare_button(
 }
 
 /// What one tile's drawing needs beyond the pump: whether its clip is
-/// missing, and the quality badge's lines (the first tile only).
+/// missing, the quality badge's lines (the first tile only), and the Impact
+/// Vision overlays (the tile showing the Impact clip).
 struct TileExtras<'a> {
     /// The clip is not on disk: the tile reads "No video".
     missing: bool,
     /// The quality badge's lines, painted over the tile's picture, never
     /// laid out.
     badge: Option<&'a [quality_badge::BadgeLine]>,
+    /// The shot's side car and the clip frame index at the playhead.
+    impact: Option<(std::sync::Arc<ImpactOverlay>, usize)>,
+    /// The three overlay toggles.
+    toggles: Toggles,
 }
 
 /// One replay tile: drains FIFO frames while playing OR awaiting a paused
@@ -2622,16 +2693,38 @@ fn replay_tile_ui(
                 let idle = !playing && !tile.preview_pending && pump.produced() == 0;
                 let resp = paint_tile(ui, &tile.tex, pump, area, idle, extras.missing);
                 clicked = resp.clicked();
-                // The badge over the tile's pane: only once the tile carries
-                // a picture, and only with lines the shot carries.
-                if let Some(lines) = extras.badge {
-                    let has_picture = tile
-                        .tex
-                        .as_ref()
-                        .is_some_and(|t| t.size()[0] > 0 && t.size()[1] > 0);
-                    if has_picture && !lines.is_empty() {
+                let has_picture = tile
+                    .tex
+                    .as_ref()
+                    .is_some_and(|t| t.size()[0] > 0 && t.size()[1] > 0);
+                if !has_picture {
+                    return;
+                }
+                // The picture's own rect inside the tile: the overlays are
+                // mapped to the video, which the tile letterboxes.
+                let picture = match tile.tex.as_ref() {
+                    Some(t) => {
+                        let [tw, th] = t.size();
+                        fit_aspect_inside(resp.rect, tw as f32 / th.max(1) as f32)
+                    }
+                    None => resp.rect,
+                };
+                // The badge over the tile's pane: only with lines the shot
+                // carries.
+                if let Some(lines) = &extras.badge {
+                    if !lines.is_empty() {
                         quality_badge::draw(ui.painter(), ui.ctx(), resp.rect, lines);
                     }
+                }
+                // The Impact Vision overlays over the picture itself.
+                if let Some((overlay, frame)) = &extras.impact {
+                    crate::impact_overlay::draw_tile(
+                        ui.painter(),
+                        picture,
+                        overlay,
+                        *frame,
+                        extras.toggles,
+                    );
                 }
             });
     });

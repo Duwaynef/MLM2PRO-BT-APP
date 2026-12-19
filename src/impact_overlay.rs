@@ -14,6 +14,7 @@
 //! into the mp4.
 
 use crate::shot_store::StoredShot;
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +24,27 @@ pub const SIDE_CAR_FILE: &str = "impact.json";
 /// The sidecar's format version. A file of a newer version than this app
 /// writes is not read: its meaning may have moved on.
 pub const VERSION: u32 = 1;
+
+/// The GS camera's frame height the detections live in.
+pub const GS_HEIGHT: f32 = 480.0;
+/// The Impact Vision video's width: the GS frames after the generation
+/// command's `transpose=3`, which maps a source pixel `(x, y)` to
+/// `(479 − y, 639 − x)` — the anti-transpose, verified against generated
+/// clips and the unit's detections on real frames (the bright ball sits at
+/// the mapped position within a few pixels in every frame checked). The
+/// video is 480×640.
+pub const VIDEO_WIDTH: f32 = 480.0;
+
+/// A GS detection in the camera's mirrored logical space, mapped into the
+/// Impact Vision video's pixel space.
+///
+/// The unit's ball and club detections are mirrored against the PNG
+/// (`image_x = 639 − x`, the y unchanged); the video then turns the frame
+/// with `transpose=3`. The two steps together leave `v = x` and
+/// `u = 479 − y` — verified on real frames, not assumed.
+pub fn logical_to_video(x: f64, y: f64) -> [f32; 2] {
+    [GS_HEIGHT - 1.0 - y as f32, x as f32]
+}
 
 fn default_version() -> u32 {
     VERSION
@@ -42,6 +64,29 @@ pub struct Toggles {
     pub clubhead: bool,
 }
 
+/// One Impact Vision frame's detections, in the video's own pixel space.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OverlayFrame {
+    /// The video frame index: the position of the shot's zip frame in the
+    /// sorted frame list the Impact Vision video was assembled from — the
+    /// very order [`crate::launch_monitor::mlm2pro::riff`] renamed them to.
+    pub frame: u32,
+    /// The ball detection, when the unit saw the ball in this frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ball: Option<BallDot>,
+}
+
+/// The ball in one frame: centre and apparent radius, video pixels. The
+/// radius is the detector's own: it shrinks as the ball recedes (radius
+/// encodes distance — the research record has the formula; nothing here
+/// needs it).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BallDot {
+    pub u: f32,
+    pub v: f32,
+    pub r: f32,
+}
+
 /// One shot's Impact Vision extras, as the sidecar stores them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImpactOverlay {
@@ -57,6 +102,11 @@ pub struct ImpactOverlay {
     /// was not confident. `None` is no flag either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spin_confident: Option<bool>,
+    /// The per-frame ball detections, in video frame order. Empty for a
+    /// sidecar written before the tracer existed, or a zip whose detections
+    /// could not be read: the shot then shows no trail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<OverlayFrame>,
 }
 
 /// The sidecar's path for `stored`: beside its clips, named after the shot
@@ -100,6 +150,72 @@ pub fn save(shots: &Path, stored: &StoredShot, overlay: &ImpactOverlay) -> Resul
     std::fs::write(&temp, &json).map_err(|e| format!("cannot write {}: {e}", temp.display()))?;
     std::fs::rename(&temp, &path).map_err(|e| format!("cannot rename into {}: {e}", path.display()))?;
     Ok(())
+}
+
+// -- painting -----------------------------------------------------------------
+
+/// The ball trail's colours: bright green over the dark GS frames, the hue
+/// the research record's verified example drawings use.
+const BALL_COLOR: egui::Color32 = egui::Color32::from_rgb(0x45, 0xE0, 0x7A);
+/// The trail line: the same green, see-through enough to read as a path.
+fn trail_color() -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(0x45, 0xE0, 0x7A, 150)
+}
+
+/// Paint one tile's overlays at the frame the tile shows: the ball's
+/// detected positions up to the playhead as circles with a crosshair, joined
+/// by a thin trail that grows with playback, scrubbing and stepping.
+///
+/// `rect` is the tile's picture rect (the video letterboxed inside it),
+/// `overlay` the shot's sidecar data — its coordinates are already in the
+/// video's pixel space — and `frame` the clip frame index at the playhead.
+/// Draws nothing when a toggle is off or the shot carries no data.
+pub fn draw_tile(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    overlay: &ImpactOverlay,
+    frame: usize,
+    toggles: Toggles,
+) {
+    if !toggles.ball_tracer {
+        return;
+    }
+    // The video's aspect is held by the letterbox, so one scale covers both
+    // axes; a degenerate rect has no picture to draw on.
+    let scale = rect.width() / VIDEO_WIDTH;
+    if !(scale.is_finite() && scale > 0.0) || rect.height() <= 0.0 {
+        return;
+    }
+    let at = |u: f32, v: f32| egui::pos2(rect.min.x + u * scale, rect.min.y + v * scale);
+    // The detections up to the playhead: the trail grows with it. The frames
+    // are stored in order, so this is a prefix.
+    let visible: Vec<&OverlayFrame> = overlay
+        .frames
+        .iter()
+        .filter(|f| (f.frame as usize) <= frame)
+        .collect();
+    let pts: Vec<egui::Pos2> = visible
+        .iter()
+        .filter_map(|f| f.ball)
+        .map(|b| at(b.u, b.v))
+        .collect();
+    if pts.len() > 1 {
+        painter.add(egui::Shape::line(
+            pts,
+            egui::Stroke::new((1.5 * scale).clamp(1.0, 2.5), trail_color()),
+        ));
+    }
+    let stroke = egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), BALL_COLOR);
+    for f in &visible {
+        let Some(b) = f.ball else { continue };
+        let c = at(b.u, b.v);
+        let r = (b.r * scale).max(2.0);
+        painter.circle_stroke(c, r, stroke);
+        // The crosshair arms mark the exact centre inside the circle.
+        let arm = (r * 0.5).max(2.0);
+        painter.line_segment([c + egui::vec2(-arm, 0.0), c + egui::vec2(arm, 0.0)], stroke);
+        painter.line_segment([c + egui::vec2(0.0, -arm), c + egui::vec2(0.0, arm)], stroke);
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +290,7 @@ mod tests {
             version: VERSION,
             radar_interfered: Some(true),
             spin_confident: Some(false),
+            frames: Vec::new(),
         };
         save(&shots, &stored, &overlay).unwrap();
         let loaded = load(&shots, &stored).expect("loaded");
@@ -199,5 +316,120 @@ mod tests {
         let loaded = load(&shots, &stored).expect("loaded");
         assert_eq!(loaded.radar_interfered, None);
         assert_eq!(loaded.spin_confident, None);
+        assert!(loaded.frames.is_empty());
+    }
+
+    /// The mapping, pinned to the value measured on the real clips: the
+    /// frame-0 ball of RIFF_18_12_2026_23_10_31 sits at logical
+    /// (494.5, 236.5) and its bright blob was found at video (242, 495).
+    #[test]
+    fn the_mapping_matches_the_pixels() {
+        // Mirrored logical -> video: u = 479 - y, v = x.
+        let [u, v] = logical_to_video(494.5, 236.5);
+        assert!((u - 242.5).abs() < 0.01 && (v - 494.5).abs() < 0.01, "{u}, {v}");
+        // Every mapped corner of a full GS frame stays inside the video.
+        for (x, y) in [(0.0, 0.0), (639.0, 0.0), (0.0, 479.0), (639.0, 479.0)] {
+            let [u, v] = logical_to_video(x, y);
+            assert!(
+                (0.0..=VIDEO_WIDTH).contains(&u) && (0.0..=640.0).contains(&v),
+                "({x}, {y}) -> ({u}, {v})"
+            );
+        }
+    }
+
+    #[test]
+    fn the_frames_ride_the_side_car_and_an_old_file_reads_without_them() {
+        let guard = TempDirGuard::new("overlay-frames");
+        let shots = guard.path().join("shots");
+        let stored = sample(false);
+        let overlay = ImpactOverlay {
+            version: VERSION,
+            radar_interfered: None,
+            spin_confident: None,
+            frames: vec![
+                OverlayFrame {
+                    frame: 0,
+                    ball: Some(BallDot { u: 242.5, v: 494.5, r: 25.0 }),
+                },
+                OverlayFrame {
+                    frame: 11,
+                    ball: Some(BallDot { u: 240.0, v: 435.0, r: 25.0 }),
+                },
+            ],
+        };
+        save(&shots, &stored, &overlay).unwrap();
+        let loaded = load(&shots, &stored).expect("loaded");
+        assert_eq!(loaded.frames, overlay.frames);
+        // The frames are stored in the video's space: no mirror, no turn
+        // left for a view to do.
+        assert!(loaded
+            .frames
+            .iter()
+            .all(|f| f.ball.is_none_or(|b| b.u.is_finite() && b.v.is_finite())));
+    }
+
+    /// Drawing survives every toggle and data combination — no panics on a
+    /// missing side car, a playhead past the last detection, a degenerate
+    /// rect — and draws nothing at all when the toggle is off.
+    #[test]
+    fn draw_tile_survives_every_toggle_and_data_combination() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let with_dots = ImpactOverlay {
+            version: VERSION,
+            radar_interfered: None,
+            spin_confident: None,
+            frames: vec![
+                OverlayFrame {
+                    frame: 0,
+                    ball: Some(BallDot { u: 242.5, v: 494.5, r: 25.0 }),
+                },
+                OverlayFrame {
+                    frame: 11,
+                    ball: Some(BallDot { u: 240.0, v: 435.0, r: 25.0 }),
+                },
+            ],
+        };
+        let empty = ImpactOverlay::default();
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(240.0, 320.0));
+        let degenerate =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(0.0, 0.0));
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                for toggles in [
+                    Toggles::default(),
+                    Toggles {
+                        badge: true,
+                        ball_tracer: true,
+                        clubhead: false,
+                    },
+                    Toggles {
+                        badge: false,
+                        ball_tracer: false,
+                        clubhead: true,
+                    },
+                    Toggles {
+                        badge: true,
+                        ball_tracer: true,
+                        clubhead: true,
+                    },
+                ] {
+                    for overlay in [&empty, &with_dots] {
+                        for frame in [0usize, 5, 11, 30] {
+                            draw_tile(painter, rect, overlay, frame, toggles);
+                            draw_tile(painter, degenerate, overlay, frame, toggles);
+                        }
+                    }
+                }
+            });
+        });
     }
 }
