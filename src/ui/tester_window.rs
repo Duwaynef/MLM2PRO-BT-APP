@@ -2,7 +2,8 @@
 //! shows what the app sends and lets the user pick the club.
 
 use crate::open_connect::tester::{
-    lock, AckMode, Command, Direction, LogEntry, Shot, State, Status, Tester, MIN_DISTANCE,
+    lock, AckMode, Command, Direction, LogEntry, Shot, State, Status, Tester,
+    DEFAULT_CLUB, MIN_DISTANCE,
 };
 use crate::open_connect::{BallData, OpenConnectApiMessage};
 use crate::settings::{OpenConnectSettings, SIMULATOR_PORTS};
@@ -20,7 +21,7 @@ const PORT_PRESETS: [(u16, &str); 3] = [
 ];
 const CLUBS: [(&str, &str); 6] = [
     ("PT", "PT (Putter)"),
-    ("DR", "DR"),
+    (DEFAULT_CLUB, "DR"),
     ("3W", "3W"),
     ("7I", "7I"),
     ("PW", "PW"),
