@@ -6,8 +6,9 @@ use anyhow::{anyhow, Result};
 use std::fmt::Write as _;
 
 /// Conversion factor from meters per second to miles per hour used by the MLM
-/// MLM2PRO BLE and Wi-Fi telemetry.
-pub const MS_TO_MPH: f64 = 2.2375;
+/// MLM2PRO BLE and Wi-Fi telemetry: the exact 1 m/s value (1609.344 m per
+/// mile, 3600 s per hour).
+pub const MS_TO_MPH: f64 = 2.236_936_292_054_4;
 
 /// Metres to yards. The Rapsodo units report speeds in m/s (confirmed) and
 /// their distances in metres (NOT confirmed on hardware — the protocol only
@@ -273,8 +274,8 @@ mod tests {
     #[test]
     fn parse_16_byte_measurement() {
         let mut raw = Vec::new();
-        raw.extend_from_slice(&450_i16.to_le_bytes()); // 45.0 * 2.2375 = 100.69 mph club
-        raw.extend_from_slice(&650_i16.to_le_bytes()); // 65.0 * 2.2375 = 145.44 mph ball
+        raw.extend_from_slice(&450_i16.to_le_bytes()); // 45.0 * 2.2369362920544 = 100.66 mph club
+        raw.extend_from_slice(&650_i16.to_le_bytes()); // 65.0 * 2.2369362920544 = 145.4 mph ball
         raw.extend_from_slice(&(-15_i16).to_le_bytes()); // -1.5 hla
         raw.extend_from_slice(&145_i16.to_le_bytes()); // 14.5 vla
         raw.extend_from_slice(&(-30_i16).to_le_bytes()); // -3.0 spin axis
@@ -283,8 +284,8 @@ mod tests {
         raw.extend_from_slice(&255_u16.to_le_bytes());
 
         let parsed = parse_measurement_bytes(&raw).unwrap();
-        assert_eq!(parsed.club_head_speed, 100.69);
-        assert_eq!(parsed.ball_speed, 145.44);
+        assert_eq!(parsed.club_head_speed, 100.66);
+        assert_eq!(parsed.ball_speed, 145.4);
         assert_eq!(parsed.hla, -1.5);
         assert_eq!(parsed.vla, 14.5);
         assert_eq!(parsed.spin_axis, -3.0);
@@ -308,8 +309,8 @@ mod tests {
         raw.extend_from_slice(&240_u16.to_le_bytes());
         raw.extend_from_slice(&255_u16.to_le_bytes());
         let parsed = parse_measurement_bytes(&raw).unwrap();
-        assert_eq!(parsed.club_head_speed, 100.69);
-        assert_eq!(parsed.ball_speed, 145.44);
+        assert_eq!(parsed.club_head_speed, 100.66);
+        assert_eq!(parsed.ball_speed, 145.4);
         assert_eq!(some_if_measured(0.0), None);
         assert_eq!(some_if_measured(-5.0), None);
         assert_eq!(some_if_measured(f64::NAN), None);
