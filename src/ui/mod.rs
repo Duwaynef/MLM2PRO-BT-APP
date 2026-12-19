@@ -12,6 +12,7 @@ pub mod place_controls;
 pub mod replay_browser;
 pub mod theme;
 pub mod video_tiles;
+pub mod window_chrome;
 pub mod window_place;
 
 pub(crate) mod about;
@@ -90,10 +91,17 @@ impl Drop for VideoWaitGuard {
     }
 }
 
-/// Opens the main window where the user left it.
+/// Opens the main window where the user left it. The "Hide the title bar"
+/// setting decides the chrome the window is opened with — it applies after
+/// restarting the app, so the value is read here, once, at the start.
 pub fn main_window_memory(ctx: &SharedContext) -> WindowMemory {
-    let saved = ctx.get_settings().application_settings.main_window;
-    WindowMemory::open(None, saved, [1280.0, 720.0], MIN_MAIN_SIZE)
+    let settings = ctx.get_settings();
+    let saved = settings.application_settings.main_window;
+    if settings.application_settings.hide_title_bar {
+        WindowMemory::open_without_title_bar(None, saved, [1280.0, 720.0], MIN_MAIN_SIZE)
+    } else {
+        WindowMemory::open(None, saved, [1280.0, 720.0], MIN_MAIN_SIZE)
+    }
 }
 
 /// A new shot whose video is to be shown.
@@ -224,6 +232,17 @@ pub struct AppShell {
     replay_popup: Option<replay_popup::ReplayPopup>,
     popup_place: place_controls::PlaceControls,
     main_window: WindowMemory,
+    /// The main window's chrome: the "Hide the title bar" setting as it was
+    /// when the app started. The window is already open with the chrome it
+    /// was opened with, so a change applies after restarting the app.
+    hide_title_bar: bool,
+    /// The drawn close button was pressed: the update treats it exactly like
+    /// a close request from the window manager — see [`window_chrome`].
+    chrome_close_pressed: bool,
+    /// The drag of the frameless main window: the offset of the pointer from
+    /// the window's outer top left, from the moment the bar's empty space was
+    /// grabbed until the button is released.
+    chrome_drag_grab: Option<egui::Vec2>,
     /// Last [`UiState::replay_prompt_seq`] this shell has acted on.
     last_replay_prompt: u64,
     pending_replay: Option<PendingReplay>,
@@ -270,6 +289,9 @@ impl AppShell {
         // The Last Shot window at start, if the setting says so. Read before
         // `initial_settings` moves into the draft below.
         let open_last_shot_at_start = initial_settings.video.last_shot_open_at_start;
+        // The main window's chrome, as it starts: read before
+        // `initial_settings` moves into the draft below.
+        let hide_title_bar = initial_settings.application_settings.hide_title_bar;
 
         Self {
             ctx,
@@ -328,6 +350,9 @@ impl AppShell {
             replay_popup: None,
             popup_place: Default::default(),
             main_window,
+            hide_title_bar,
+            chrome_close_pressed: false,
+            chrome_drag_grab: None,
             last_replay_prompt,
             pending_replay: None,
             replayed_shot: None,
@@ -964,17 +989,25 @@ impl eframe::App for AppShell {
         // unsaved text: it is discarded.
         let forced_exit =
             ui_state.should_exit || ui_state.update_install_state.is_installing();
+        // The frameless main window's drawn close button asks exactly what
+        // the system close button asks: the same unsaved-text question and
+        // the same close after it.
+        let os_close = egui_ctx.input(|i| i.viewport().close_requested());
+        let chrome_close = std::mem::take(&mut self.chrome_close_pressed);
         if forced_exit {
             self.discard_unsaved();
             egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if egui_ctx.input(|i| i.viewport().close_requested())
-            && self.has_unsaved_text(&ui_state)
-        {
+        } else if (os_close || chrome_close) && self.has_unsaved_text(&ui_state) {
             // The window close button: ask about unsaved text first.
-            egui_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if os_close {
+                egui_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
             if self.unsaved.is_none() {
                 self.open_unsaved_dialog(UnsavedThen::Close);
             }
+        } else if chrome_close {
+            // No unsaved text: close, as the system close button does.
+            egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // Rapsodo Auto detection's switch: only while the unit is down, and
         // through the same pick as a manual switch, so unsaved text is
@@ -1017,20 +1050,37 @@ impl eframe::App for AppShell {
         }
 
         let nav_height = 54.0;
+        let chrome_on = self.hide_title_bar;
         egui::TopBottomPanel::top("top_toolbar")
             .exact_height(nav_height)
             .frame(
                 egui::Frame::new()
                     .fill(theme::panel_fill(egui_ctx))
-                    .inner_margin(egui::Margin::symmetric(14, 10)),
+                    .inner_margin(egui::Margin::symmetric(
+                        window_chrome::BAR_MARGIN.left,
+                        window_chrome::BAR_MARGIN.top,
+                    )),
             )
             .show(egui_ctx, |ui| {
+                // The frameless main window: the bar's empty space drags the
+                // window and a double click on it maximizes or restores. The
+                // drag rect sits behind every widget of the bar, so the
+                // buttons keep their own clicks.
+                if chrome_on && window_chrome::draws_window_buttons() {
+                    window_chrome::bar_interactions(self, egui_ctx, ui);
+                }
                 // Horizontal scroll so the many toolbar buttons never
                 // overflow the window at high UI scales.
                 egui::ScrollArea::horizontal()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            // macOS keeps its native traffic lights inside
+                            // the bar: the left-side buttons start after
+                            // them, so nothing sits under them.
+                            if chrome_on && cfg!(target_os = "macos") {
+                                ui.add_space(window_chrome::MACOS_TRAFFIC_LIGHTS);
+                            }
                             let exit_resp = ui.add(
                                 theme::toolbar_button("", None)
                                     .min_size(egui::vec2(30.0, theme::TOOLBAR_HEIGHT)),
@@ -1176,8 +1226,13 @@ impl eframe::App for AppShell {
                                 // this frame and size themselves against it.
                                 home::chips(self, egui_ctx, ui, &ui_state);
                             } else {
+                                // No chips in the bar to shrink: the Ko-fi
+                                // icon stage is the bar's only shrinker, or
+                                // at the minimum width the right group's
+                                // buttons reach over the tabs.
+                                let kofi_on = home::kofi_icon_stage(ui, egui_ctx);
                                 egui_ctx
-                                    .data_mut(|d| d.insert_temp(egui::Id::new("home_kofi_icon"), false));
+                                    .data_mut(|d| d.insert_temp(egui::Id::new("home_kofi_icon"), kofi_on));
                             }
 
                             // The real width of the right button group,
@@ -1188,6 +1243,17 @@ impl eframe::App for AppShell {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
+
+                                    // The frameless main window's own window
+                                    // buttons, at the very right of the bar.
+                                    // Added first in the right-to-left group
+                                    // they sit at the right end, and the
+                                    // group's measured width — which the
+                                    // chips size themselves against —
+                                    // includes them.
+                                    if chrome_on && window_chrome::draws_window_buttons() {
+                                        window_chrome::window_buttons(self, egui_ctx, ui);
+                                    }
 
                                     update_button(&self.ctx, ui, &ui_state);
 
@@ -1468,6 +1534,13 @@ impl eframe::App for AppShell {
             } else {
                 self.ctx.clear_expired_snackbar();
             }
+        }
+
+        // The frameless main window resizes from its edges and corners: the
+        // thin strips at the very edge are the front layer, so a press there
+        // resizes the window instead of reaching the content under it.
+        if self.hide_title_bar && window_chrome::draws_window_buttons() {
+            window_chrome::edge_resize_zones(egui_ctx);
         }
 
         // The switch and unsaved-text questions, last so they sit on top.
@@ -3273,6 +3346,207 @@ mod tests {
         }
     }
 
+    /// The frameless main window ("Hide the title bar"): off, the top bar is
+    /// exactly today's; on, it carries the minimize, maximize/restore and
+    /// close buttons at its right end — the close button asking what the
+    /// system close button asks — the empty bar space drags the window, a
+    /// double click there maximizes or restores, and the edges and corners
+    /// resize it. At the minimum window in every cards state the bar stays
+    /// one row and nothing is pushed out of it.
+    #[test]
+    fn the_frameless_main_window_draws_and_handles_its_own_chrome() {
+        let press = |pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let release = |pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let move_to = |pos: egui::Pos2| egui::Event::PointerMoved(pos);
+        let button_rects = |test: &WindowTest| -> Option<[egui::Rect; 3]> {
+            test.egui_ctx
+                .data(|d| d.get_temp::<[egui::Rect; 3]>(egui::Id::new("window_button_rects")))
+        };
+        let click = |test: &mut WindowTest, pos: egui::Pos2| {
+            test.frame(vec![move_to(pos)]);
+            test.frame(vec![press(pos)]);
+            test.frame(vec![release(pos)]);
+        };
+
+        // Off: the top bar is exactly today's — no window buttons.
+        let mut test = WindowTest::new("chrome-off");
+        test.resize(1280.0, 720.0);
+        assert!(
+            button_rects(&test).is_none(),
+            "off draws no window buttons"
+        );
+
+        // On: the shell starts with the setting, as it does in the app.
+        let mut test = WindowTest::new("chrome-on");
+        test.ctx
+            .update_settings(|s| s.application_settings.hide_title_bar = true);
+        test.app.hide_title_bar = true;
+        test.viewport.inner_rect =
+            Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+        test.viewport.outer_rect =
+            Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 752.0)));
+        test.resize(1280.0, 720.0);
+
+        // The three buttons at the right end of the bar, in their order:
+        // minimize, maximize, close from left to right, inside the one row.
+        let rects = button_rects(&test).expect("the window buttons were drawn");
+        for r in rects {
+            assert!(
+                r.min.y >= 0.0 && r.max.y <= 54.0 && r.min.x >= 0.0 && r.max.x <= 1280.0,
+                "a window button left the toolbar row: {r:?}"
+            );
+        }
+        assert!(
+            rects[0].max.x <= rects[1].min.x && rects[1].max.x <= rects[2].min.x,
+            "the buttons do not read minimize, maximize, close: {rects:?}"
+        );
+
+        // The close button asks what the system close button asks: with no
+        // unsaved text it closes. The flag waits for the next frame, exactly
+        // as a close request does.
+        click(&mut test, rects[2].center());
+        test.frame(Vec::new());
+        assert!(
+            test.view_cmds().contains(&egui::ViewportCommand::Close),
+            "the close button closes: {:?}",
+            test.view_cmds()
+        );
+
+        // Minimize minimizes; maximize maximizes (the window is not
+        // maximized in the frame's window information). Both go out on the
+        // click itself.
+        click(&mut test, rects[0].center());
+        assert!(
+            test.view_cmds()
+                .contains(&egui::ViewportCommand::Minimized(true)),
+            "the minimize button minimizes: {:?}",
+            test.view_cmds()
+        );
+        click(&mut test, rects[1].center());
+        assert!(
+            test.view_cmds()
+                .contains(&egui::ViewportCommand::Maximized(true)),
+            "the maximize button maximizes: {:?}",
+            test.view_cmds()
+        );
+
+        // The empty bar space drags the window: the outer top left follows
+        // the pointer, keeping the grab from the moment of the press. The
+        // point is in the empty stretch of the bar — left of the right
+        // button group's content, right of the tabs — where no widget of
+        // the bar takes a click.
+        let grab_at = egui::pos2(450.0, 27.0);
+        test.frame(vec![move_to(grab_at)]);
+        test.frame(vec![press(grab_at)]);
+        for x in [470.0, 510.0, 550.0] {
+            test.frame(vec![move_to(egui::pos2(x, 27.0))]);
+        }
+        let dragged = test
+            .view_cmds()
+            .iter()
+            .filter_map(|c| match c {
+                egui::ViewportCommand::OuterPosition(p) => Some(*p),
+                _ => None,
+            })
+            .next_back()
+            .expect("the bar dragged the window");
+        // The grab is (450, 27) + inner.min - outer.min = (450, 27); the
+        // window goes to pointer - grab = (550, 27) - (450, 27).
+        assert!(
+            (dragged - egui::pos2(100.0, 0.0)).length() < 0.5,
+            "the window did not follow the pointer: {dragged:?}"
+        );
+        test.frame(vec![release(egui::pos2(550.0, 27.0))]);
+        test.frame(Vec::new());
+
+        // A double click on the empty bar maximizes or restores. The command
+        // goes out on the second release itself.
+        let dbl = egui::pos2(450.0, 27.0);
+        let t0 = 100.0;
+        test.frame_at(t0, vec![move_to(dbl)]);
+        test.frame_at(t0 + 0.05, vec![press(dbl)]);
+        test.frame_at(t0 + 0.10, vec![release(dbl)]);
+        test.frame_at(t0 + 0.15, vec![move_to(dbl)]);
+        test.frame_at(t0 + 0.20, vec![press(dbl)]);
+        test.frame_at(t0 + 0.25, vec![release(dbl)]);
+        assert!(
+            test.view_cmds()
+                .contains(&egui::ViewportCommand::Maximized(true)),
+            "a double click maximizes: {:?}",
+            test.view_cmds()
+        );
+
+        // The edges and corners resize the window: the pointer shows the
+        // resize cursor over them, and a press starts the resize.
+        test.frame(vec![move_to(egui::pos2(1277.0, 360.0))]);
+        assert_eq!(
+            test.cursor,
+            egui::CursorIcon::ResizeHorizontal,
+            "the east edge shows the resize cursor"
+        );
+        test.frame(vec![press(egui::pos2(1277.0, 360.0))]);
+        assert!(
+            test.view_cmds().contains(&egui::ViewportCommand::BeginResize(
+                egui::viewport::ResizeDirection::East
+            )),
+            "the east edge resizes: {:?}",
+            test.view_cmds()
+        );
+        test.frame(vec![release(egui::pos2(1277.0, 360.0))]);
+        test.frame(vec![move_to(egui::pos2(1277.0, 3.0))]);
+        assert_eq!(
+            test.cursor,
+            egui::CursorIcon::ResizeNeSw,
+            "the north-east corner shows its resize cursor"
+        );
+        test.frame(vec![press(egui::pos2(1277.0, 3.0))]);
+        assert!(
+            test.view_cmds().contains(&egui::ViewportCommand::BeginResize(
+                egui::viewport::ResizeDirection::NorthEast
+            )),
+            "the corner resizes: {:?}",
+            test.view_cmds()
+        );
+
+        // The minimum window in every cards state: one toolbar row, the
+        // window buttons inside it, and nothing pushed out of it.
+        test.resize(960.0, 560.0);
+        for state in crate::settings::HomeCardsState::ALL {
+            test.ctx.update_settings(|s| s.home_panels.cards_state = state);
+            test.resize(960.0, 560.0);
+            let rects = button_rects(&test).expect("the window buttons were drawn");
+            for r in rects {
+                assert!(
+                    r.min.y >= 0.0 && r.max.y <= 54.0 && r.min.x >= 0.0 && r.max.x <= 960.0,
+                    "a window button left the one toolbar row in {state:?}: {r:?}"
+                );
+            }
+            let screen = test.screen.borrow();
+            let (_, drawn, _) = &screen.windows[MAIN];
+            for needle in ["Shot Window", "Putting Cam", "Home"] {
+                let r = drawn
+                    .iter()
+                    .find(|d| d.text == needle)
+                    .map(|d| d.rect)
+                    .unwrap_or_else(|| panic!("no \"{needle}\" in {state:?}"));
+                assert!(
+                    r.min.y >= 0.0 && r.max.y <= 54.0 && r.max.x <= 960.0,
+                    "{needle} left the one toolbar row in {state:?}: {r:?}"
+                );
+            }
+        }
+    }
+
     /// The collapsed cards' names are the buttons that open their sections:
     /// the popup carries the card's own controls under the name, the layout
     /// behind never moves, the cards stay collapsed, and the X, Escape, a
@@ -3486,6 +3760,13 @@ mod tests {
         frame: eframe::Frame,
         /// The backend commands the app sent, for the tests to drain.
         cmds: tokio::sync::mpsc::UnboundedReceiver<BackendCommand>,
+        /// The window information the frames carry (place, maximized state):
+        /// the chrome tests set it, the rest keeps the default.
+        viewport: egui::ViewportInfo,
+        /// The root viewport's commands of the last frame, and the cursor
+        /// icon it asked for.
+        view_cmds: Vec<egui::ViewportCommand>,
+        cursor: egui::CursorIcon,
     }
 
     impl WindowTest {
@@ -3513,7 +3794,26 @@ mod tests {
                 app,
                 frame: eframe::Frame::_new_kittest(),
                 cmds,
+                viewport: egui::ViewportInfo::default(),
+                view_cmds: Vec::new(),
+                cursor: egui::CursorIcon::Default,
             }
+        }
+
+        /// The root viewport's commands of the last frame.
+        fn view_cmds(&self) -> &[egui::ViewportCommand] {
+            &self.view_cmds
+        }
+
+        /// Record the frame's viewport output: the root viewport's commands
+        /// and the cursor icon it asked for.
+        fn record_output(&mut self, output: &egui::FullOutput) {
+            self.view_cmds = output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.commands.clone())
+                .unwrap_or_default();
+            self.cursor = output.platform_output.cursor_icon;
         }
 
         /// The backend commands sent since the last drain.
@@ -3620,14 +3920,18 @@ mod tests {
             let (app, frame) = (&mut self.app, &mut self.frame);
             let size = self.screen.borrow().size;
             let size = size.map(|size| size.max(MIN_MAIN_SIZE.into()));
+            let viewports =
+                std::iter::once((egui::ViewportId::ROOT, self.viewport.clone())).collect();
             let input = egui::RawInput {
                 screen_rect: size.map(|s| egui::Rect::from_min_size(egui::Pos2::ZERO, s)),
                 events,
+                viewports,
                 ..Default::default()
             };
             let output = self.egui_ctx.run(input, |egui_ctx| {
                 eframe::App::update(app, egui_ctx, frame);
             });
+            self.record_output(&output);
             if let Some(size) = size {
                 let drawn = (size, Drawn::all(&output), Framed::all(&output));
                 self.screen
@@ -3721,15 +4025,19 @@ mod tests {
             let (app, frame) = (&mut self.app, &mut self.frame);
             let size = self.screen.borrow().size;
             let size = size.map(|size| size.max(MIN_MAIN_SIZE.into()));
+            let viewports =
+                std::iter::once((egui::ViewportId::ROOT, self.viewport.clone())).collect();
             let input = egui::RawInput {
                 screen_rect: size.map(|s| egui::Rect::from_min_size(egui::Pos2::ZERO, s)),
                 events,
                 time,
+                viewports,
                 ..Default::default()
             };
             let output = self.egui_ctx.run(input, |egui_ctx| {
                 eframe::App::update(app, egui_ctx, frame);
             });
+            self.record_output(&output);
             if let Some(size) = size {
                 let drawn = (size, Drawn::all(&output), Framed::all(&output));
                 self.screen

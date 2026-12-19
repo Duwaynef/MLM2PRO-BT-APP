@@ -2490,6 +2490,9 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // Positions stored from dragging the windows themselves.
     ("/ApplicationSettings/MainWindow", R_DRIVER),
     ("/OpenConnect/SimulatorWindow", R_DRIVER),
+    // The main window's own chrome: a choice about the computer's window
+    // itself, picked on the computer's Settings page, where the window is.
+    ("/ApplicationSettings/HideTitleBar", R_PC),
     // The path and port each simulator choice remembers: written by the app
     // when the choice changes (on the desktop or from the phone's own
     // simulator row), and the page never shows a program path — not the one

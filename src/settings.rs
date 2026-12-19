@@ -374,6 +374,14 @@ pub struct ApplicationSettings {
     pub custom_themes: Vec<CustomTheme>,
     /// Where the user left the main window.
     pub main_window: WindowGeometry,
+    /// The main window hides the system title bar: on Windows and Linux it
+    /// has no decorations and its top bar draws the minimize, maximize and
+    /// close buttons, and the window drags from the bar and resizes from its
+    /// edges; on macOS the native traffic lights move inside the top bar.
+    /// Off by default; applies after restarting the app. Only the main
+    /// window — every other window keeps its title bar.
+    #[serde(default)]
+    pub hide_title_bar: bool,
 }
 
 fn default_ui_scale() -> u32 {
@@ -494,6 +502,7 @@ impl Default for ApplicationSettings {
             update_channel: None,
             custom_themes: default_custom_themes(),
             main_window: WindowGeometry::default(),
+            hide_title_bar: false,
         }
     }
 }
@@ -2759,6 +2768,7 @@ pub(crate) mod distinctive {
         s.application_settings.backup_log_on_rotate = true;
         s.application_settings.ui_scale_percent = 137;
         s.application_settings.update_channel = Some(UpdateChannel::Stable);
+        s.application_settings.hide_title_bar = true;
 
         s.open_connect.simulator = Simulator::Custom;
         s.open_connect.auto_connect = false;
@@ -3305,6 +3315,34 @@ mod tests {
         ] {
             assert_eq!(read(raw).application_settings.update_channel, None, "{raw}");
         }
+    }
+
+    /// The hidden title bar switch: a file without the key keeps today's
+    /// behaviour (off); `true` loads as on; the restore default is off.
+    #[test]
+    fn the_hidden_title_bar_switch_loads_and_restores() {
+        assert!(!read(r#"{"ApplicationSettings": {}}"#)
+            .application_settings
+            .hide_title_bar);
+        assert!(!AppSettings::default().application_settings.hide_title_bar);
+        assert!(
+            read(r#"{"ApplicationSettings": {"HideTitleBar": true}}"#)
+                .application_settings
+                .hide_title_bar
+        );
+        // A damaged value is the default, not an error.
+        assert!(!read(r#"{"ApplicationSettings": {"HideTitleBar": 3}}"#)
+            .application_settings
+            .hide_title_bar);
+        let restored = AppSettings {
+            application_settings: ApplicationSettings {
+                hide_title_bar: true,
+                ..ApplicationSettings::default()
+            },
+            ..AppSettings::default()
+        }
+        .restored_defaults();
+        assert!(!restored.application_settings.hide_title_bar);
     }
 
     /// Item 7: the user's port wins for every choice except Auto. The scan
@@ -4415,6 +4453,9 @@ mod tests {
             "/Web/Tls",
             // Added after version 0: the three custom theme slots.
             "/ApplicationSettings/CustomThemes",
+            // Added after version 0: the main window's hidden title bar,
+            // off until the user picks it on.
+            "/ApplicationSettings/HideTitleBar",
             // Added after version 0: the path and port each simulator
             // choice remembers.
             "/OpenConnect/SimulatorSlots",
@@ -4490,6 +4531,7 @@ mod tests {
                 update_channel: None,
                 custom_themes: default_custom_themes(),
                 main_window: WindowGeometry::default(),
+                hide_title_bar: false,
             }
         );
         assert_eq!(

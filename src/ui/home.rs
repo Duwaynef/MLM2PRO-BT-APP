@@ -1273,6 +1273,21 @@ pub fn kofi_saving(ui: &egui::Ui) -> f32 {
     (w + 24.0 - 28.0).max(60.0)
 }
 
+/// Whether the Ko-fi text button becomes the small cup icon because the
+/// right button group does not fit with its text: the group measures itself
+/// as it draws it (`home_right_w_full`) and the space really left for it is
+/// read here. Used when the chips are not in the bar and so nothing else can
+/// shrink — at the minimum width the group's buttons would otherwise reach
+/// over the tabs.
+pub fn kofi_icon_stage(ui: &egui::Ui, ctx: &egui::Context) -> bool {
+    let room = ui.available_width();
+    let right_full = ctx
+        .data(|d| d.get_temp::<f32>(egui::Id::new("home_right_w_full")))
+        .filter(|w| *w > 60.0)
+        .unwrap_or(470.0);
+    (room - right_full) < 8.0
+}
+
 pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: &UiState) {
     let palette = theme::Palette::of(ctx);
     // The button group on the right is pinned to the toolbar's right edge, so

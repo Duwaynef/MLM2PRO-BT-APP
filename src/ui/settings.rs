@@ -140,6 +140,7 @@ pub(super) const APPLICATION_RESTORE: &[&str] = &[
     "/ApplicationSettings/DarkTheme",
     "/ApplicationSettings/ContrastLevel",
     "/ApplicationSettings/UiScalePercent",
+    "/ApplicationSettings/HideTitleBar",
     // The custom theme names (typed boxes have no row of their own restore
     // button; they count towards the section's "N changed" like the rest).
     "/ApplicationSettings/CustomThemes/0/Name",
@@ -682,6 +683,37 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 &["/ApplicationSettings/ContrastLevel"],
                 "",
             );
+            // The main window's own title bar. Like the log handling in the
+            // Debug section, it applies when the app starts: the window is
+            // already open with the chrome it was opened with.
+            let (_, slot) = check_row(left, |ui| {
+                if ui
+                    .checkbox(
+                        &mut app.settings_draft.application_settings.hide_title_bar,
+                        "Hide the title bar",
+                    )
+                    .on_hover_text(
+                        "The main window draws the window buttons in its own top bar \
+                         instead of the system title bar, and drags and resizes from \
+                         them. Every other window keeps its title bar.",
+                    )
+                    .changed()
+                {
+                    app.settings_dirty = true;
+                }
+            });
+            restore_in(
+                left,
+                slot,
+                &app.ctx,
+                &state.settings,
+                &mut app.settings_json,
+                &mut app.settings_draft,
+                &mut app.undo,
+                &["/ApplicationSettings/HideTitleBar"],
+                "",
+            );
+            note(left, "Applies after restarting the app");
         },
         |right, app| {
             // Right: zoom, then the export / import / restore block. Log file
@@ -3657,14 +3689,16 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
 
     // Application (preserve debug_console; dark_theme, theme,
     // contrast_level and ui_scale_percent persist immediately when changed).
-    // The custom theme slots belong to the page: its editor writes them into
-    // the draft, and they save with it, once on release.
+    // The custom theme slots and the hidden title bar belong to the page:
+    // they save with the draft, once on release. The title bar applies after
+    // restarting the app.
     target.application_settings.log_level = draft.application_settings.log_level;
     target.application_settings.rotate_log_on_startup =
         draft.application_settings.rotate_log_on_startup;
     target.application_settings.backup_log_on_rotate =
         draft.application_settings.backup_log_on_rotate;
     target.application_settings.custom_themes = draft.application_settings.custom_themes.clone();
+    target.application_settings.hide_title_bar = draft.application_settings.hide_title_bar;
 }
 
 /// A full-width stacked settings section card. When `scroll_target` matches

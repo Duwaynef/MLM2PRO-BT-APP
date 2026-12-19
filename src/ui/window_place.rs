@@ -513,6 +513,10 @@ pub struct WindowMemory {
     reported_offset: egui::Vec2,
     /// The latest change, and since when.
     changed: Option<(WindowGeometry, f64)>,
+    /// The window has no title bar of its own (the main window with the
+    /// hidden title bar on): no frame above the content, and no frame to
+    /// correct for while the window manager places it.
+    borderless: bool,
 }
 
 impl WindowMemory {
@@ -522,6 +526,28 @@ impl WindowMemory {
         saved: WindowGeometry,
         default_size: [f32; 2],
         min_size: [f32; 2],
+    ) -> Self {
+        Self::open_with_title_bar(ctx, saved, default_size, min_size, true)
+    }
+
+    /// Like [`Self::open`], for a window without a title bar of its own: it
+    /// is placed without one, and nothing is corrected for a frame that is
+    /// not there.
+    pub fn open_without_title_bar(
+        ctx: Option<&egui::Context>,
+        saved: WindowGeometry,
+        default_size: [f32; 2],
+        min_size: [f32; 2],
+    ) -> Self {
+        Self::open_with_title_bar(ctx, saved, default_size, min_size, false)
+    }
+
+    fn open_with_title_bar(
+        ctx: Option<&egui::Context>,
+        saved: WindowGeometry,
+        default_size: [f32; 2],
+        min_size: [f32; 2],
+        titled: bool,
     ) -> Self {
         let native = ctx.and_then(|ctx| ctx.native_pixels_per_point());
         let native = native.unwrap_or(1.0);
@@ -536,7 +562,7 @@ impl WindowMemory {
             &wanted,
             default_size,
             min_size,
-            TITLE_BAR,
+            if titled { TITLE_BAR } else { 0.0 },
             |m| units_per_point(1.0, m.scale.unwrap_or(native)),
         );
         // Never opened before: the desktop knows best.
@@ -551,6 +577,7 @@ impl WindowMemory {
             corrections: 0,
             reported_offset: egui::Vec2::ZERO,
             changed: None,
+            borderless: !titled,
         }
     }
 
@@ -578,7 +605,13 @@ impl WindowMemory {
         if now - since < SETTLE_SECS {
             if let (Some(at), Some(wanted), false) = (outer, self.position, maximized) {
                 let off = at.min - wanted;
-                self.reported_offset = title_bar_offset(off, units);
+                // A window without a title bar has no frame: the corner it
+                // reports is the corner that was asked for.
+                self.reported_offset = if self.borderless {
+                    egui::Vec2::ZERO
+                } else {
+                    title_bar_offset(off, units)
+                };
                 if (off - self.reported_offset).length() > 2.0
                     && may_correct(self.corrections, now - since)
                 {
@@ -941,6 +974,7 @@ mod tests {
             corrections: 0,
             reported_offset: egui::Vec2::ZERO,
             changed: None,
+            borderless: false,
         }
     }
 

@@ -295,8 +295,15 @@ fn main() -> eframe::Result<()> {
     let backend_handle =
         runtime.spawn(backend::run(ctx.clone(), cmd_rx, BackendOptions::default()));
 
+    // The main window's chrome follows the "Hide the title bar" setting as
+    // it was saved: the window is opened with it, and a change applies after
+    // restarting the app.
+    let hide_title_bar = ctx.get_settings().application_settings.hide_title_bar;
     let viewport = ui::main_window_memory(&ctx)
-        .configure(ui::theme::viewport_builder(), 1.0)
+        .configure(
+            ui::window_chrome::main_viewport(ui::theme::viewport_builder(), hide_title_bar),
+            1.0,
+        )
         .with_min_inner_size(ui::MIN_MAIN_SIZE);
 
     #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
