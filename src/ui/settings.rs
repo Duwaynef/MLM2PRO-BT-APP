@@ -3056,6 +3056,106 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
 
     render_replay(app, ui, state);
 
+    // The overlays drawn over the shot's videos: three switches, all off by
+    // default — off is exactly what the app showed before they existed. They
+    // apply to the shots already saved at once: everything is drawn from the
+    // shot's stored data at display time, never burned into the mp4.
+    ui.add_space(10.0);
+    sub_heading(ui, "Overlays");
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.video.show_quality_badge,
+                "Shot Quality Badge",
+            )
+            .on_hover_text(
+                "Show a small badge over the replay and Last Shot videos \
+                 with what the unit says about the shot: whether the club \
+                 data was measured or estimated, how many club readings it \
+                 was measured from, and the unit's own warning flags (radar \
+                 interference, spin not confident). Off by default; shots \
+                 without the data show nothing.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/ShowQualityBadge"],
+        "",
+    );
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.video.show_ball_tracer,
+                "Ball Tracer",
+            )
+            .on_hover_text(
+                "Draw the ball's detected positions over the Impact Vision \
+                 video as a trail that grows with playback, scrubbing and \
+                 stepping — in the replay windows, the Last Shot window and \
+                 the compare view alike. Off by default; shots without the \
+                 unit's detections show nothing.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/ShowBallTracer"],
+        "",
+    );
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.video.show_clubhead_overlay,
+                "Clubhead Overlay",
+            )
+            .on_hover_text(
+                "Draw the clubhead's contour and its keypoints over the \
+                 Impact Vision video through the swing and impact. Off by \
+                 default; shots without the unit's club detections show \
+                 nothing.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/ShowClubheadOverlay"],
+        "",
+    );
+    note(
+        ui,
+        "The overlays apply to the shots already saved: they are drawn from \
+         each shot's stored data when it is shown, and never change the \
+         videos themselves.",
+    );
+
     // The Last Shot window: its own OS window with the newest shot's numbers
     // big, drawings of what the unit measured, and looping videos. Its place
     // is the window's own; these choices save with the rest of the page.
@@ -3681,6 +3781,9 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.video.optimizer_enabled = draft.video.optimizer_enabled;
     target.video.last_shot_video = draft.video.last_shot_video;
     target.video.last_shot_loops = draft.video.last_shot_loops;
+    target.video.show_quality_badge = draft.video.show_quality_badge;
+    target.video.show_ball_tracer = draft.video.show_ball_tracer;
+    target.video.show_clubhead_overlay = draft.video.show_clubhead_overlay;
     target.video.decode_hardware = draft.video.decode_hardware;
     target.video.encode_hardware = draft.video.encode_hardware;
     target.web.enabled = draft.web.enabled;

@@ -243,6 +243,7 @@ fn render_body(
     if state.compare_with.is_some() && !state.player.comparing() {
         state.compare_with = None;
     }
+    state.player.set_overlays(ui_state.settings.video.overlay_toggles());
     state.player.show(
         ui,
         &shot,

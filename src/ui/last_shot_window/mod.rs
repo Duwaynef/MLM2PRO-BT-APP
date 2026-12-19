@@ -432,6 +432,7 @@ fn show_videos_here(
         return;
     }
     let shots_dir = ctx.shots_dir();
+    state.player.set_overlays(ctx.get_settings().video.overlay_toggles());
     state.player.show_bare(
         ui,
         *rect,

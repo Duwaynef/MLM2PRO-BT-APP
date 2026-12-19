@@ -1715,12 +1715,18 @@ impl SharedContext {
     /// and its source file is deleted in every case, so nothing ever piles up
     /// outside `shots/`. Returns the id of the shot the clip was attached to,
     /// `None` when there was none to attach it to.
+    ///
+    /// `overlay` is the shot's Impact Vision extras that came with the same
+    /// RIFF zip: it is written beside the clips — before the clip itself
+    /// becomes visible, so a view that picks the clip up always finds the
+    /// extras with it. A write failure is logged and never blocks the clip.
     pub fn attach_shot_video(
         &self,
         shot_id: Option<&str>,
         clip_fps: u32,
         clip: &Path,
         angle: Option<u8>,
+        overlay: Option<&crate::impact_overlay::ImpactOverlay>,
     ) -> Option<String> {
         // Pending shot writes land first: the lists and the disk must not
         // be worked on while a queued write is still coming.
@@ -1735,6 +1741,15 @@ impl SharedContext {
             self.discard_temp_clip(clip);
             return None;
         };
+        if let Some(overlay) = overlay {
+            match crate::impact_overlay::save(&shots_dir, stored, overlay) {
+                Ok(()) => self.logger.debug(format!(
+                    "ShotStore: saved the shot's Impact extras beside shot {}",
+                    stored.id
+                )),
+                Err(e) => self.logger.error(format!("ShotStore: {e}")),
+            }
+        }
         let attached = match shot_store::attach_shot_video(&shots_dir, stored, clip_fps, clip, angle)
         {
             Ok(Some(name)) => {
@@ -2256,7 +2271,7 @@ mod tests {
 
         let clip = dir.join("clip4.mp4");
         std::fs::write(&clip, b"clip").unwrap();
-        ctx.attach_shot_video(None, 15, &clip, Some(1));
+        ctx.attach_shot_video(None, 15, &clip, Some(1), None);
         ctx.drain_shot_store();
 
         let shot = ctx.read_ui(|ui| ui.shot_store[0].clone());
@@ -2300,8 +2315,8 @@ mod tests {
         let ctx1 = ctx.clone();
         let ctx2 = ctx.clone();
         let (c1_for_task, c2_for_task) = (c1.clone(), c2.clone());
-        let t1 = std::thread::spawn(move || ctx1.attach_shot_video(None, 30, &c1_for_task, Some(1)));
-        let t2 = std::thread::spawn(move || ctx2.attach_shot_video(None, 30, &c2_for_task, Some(2)));
+        let t1 = std::thread::spawn(move || ctx1.attach_shot_video(None, 30, &c1_for_task, Some(1), None));
+        let t2 = std::thread::spawn(move || ctx2.attach_shot_video(None, 30, &c2_for_task, Some(2), None));
         t1.join().unwrap();
         t2.join().unwrap();
 
@@ -2369,7 +2384,7 @@ mod tests {
 
         let clip = dir.join("clip.mp4");
         std::fs::write(&clip, b"video").unwrap();
-        let attached = ctx.attach_shot_video(Some(&first), 40, &clip, Some(1));
+        let attached = ctx.attach_shot_video(Some(&first), 40, &clip, Some(1), None);
         assert_eq!(attached.as_ref(), Some(&first));
         let videos = |id: &str| {
             let store = ctx.snapshot().shot_store;
@@ -2380,7 +2395,7 @@ mod tests {
 
         // Its shot was deleted: the clip must not end up on another one.
         std::fs::write(&clip, b"video").unwrap();
-        assert_eq!(ctx.attach_shot_video(Some("gone"), 40, &clip, Some(1)), None);
+        assert_eq!(ctx.attach_shot_video(Some("gone"), 40, &clip, Some(1), None), None);
         assert!(!clip.exists());
         assert_eq!(videos(&ctx.latest_shot_id().unwrap()), 0);
     }
@@ -2760,7 +2775,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(ctx.shots_dir()).unwrap().count(), 0);
 
         // No clip for a shot that is gone.
-        ctx.attach_shot_video(None, 30, &clip.path, None);
+        ctx.attach_shot_video(None, 30, &clip.path, None, None);
         assert!(listed(&ctx).is_empty());
     }
 

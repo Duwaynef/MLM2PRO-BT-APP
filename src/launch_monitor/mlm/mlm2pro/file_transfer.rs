@@ -626,6 +626,7 @@ impl ShotClipSource for ZmqClipSource {
                 fps: clip.fps,
                 angle: None,
                 shot_id: None,
+                overlay: None,
             })
         })
     }

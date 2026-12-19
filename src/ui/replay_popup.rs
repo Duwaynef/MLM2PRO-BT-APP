@@ -209,6 +209,7 @@ impl ReplayPopup {
                 // fills its window.
                 self.player.preload = settings.preload_mode;
                 self.player.lossless = settings.lossless_compression;
+                self.player.set_overlays(settings.overlay_toggles());
                 self.player
                     .show_bare(&mut ui, area, shot, &dir, settings.popup_layout, false);
             }

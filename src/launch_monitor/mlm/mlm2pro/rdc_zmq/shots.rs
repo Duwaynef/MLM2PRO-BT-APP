@@ -99,6 +99,16 @@ pub struct RdcClubData {
     pub club_path: Option<f64>,
     #[serde(rename = "ClubDataEstType", alias = "clubDataEstType")]
     pub club_data_est_type: Option<i64>,
+    /// The GS club observations behind the club data. The unit sends it with
+    /// every `9046`; it rides along to the stored shot for the quality badge
+    /// and goes to no simulator.
+    #[serde(rename = "ClubDataNumGsObs", alias = "clubDataNumGsObs")]
+    pub club_data_num_gs_obs: Option<f64>,
+    /// The club fit's projection error. Its unit is unknown (the research
+    /// record leaves it open), so it is stored with the shot but never
+    /// displayed anywhere.
+    #[serde(rename = "ClubDataProjError", alias = "clubDataProjError")]
+    pub club_data_proj_error: Option<f64>,
     #[serde(rename = "ClubSpeed", alias = "clubSpeed")]
     pub club_speed: Option<f64>,
 }
@@ -115,6 +125,20 @@ pub struct RdcDrySwing {
 
 /// `ClubDataEstType` of club data without any.
 const CLUB_NOT_SEEN: i64 = 3;
+
+/// The quality of one `9046` club reading, carried in process only to the
+/// stored shot's quality badge: never serialized to a simulator.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ClubQuality {
+    /// The unit's `ClubDataEstType`: 0 measured, 3 club not seen, anything
+    /// else an estimate.
+    pub est_type: Option<i64>,
+    /// `ClubDataNumGsObs`: the GS club observations behind the reading.
+    pub num_gs_obs: Option<i64>,
+    /// `ClubDataProjError`: the club fit's projection error, unit unknown —
+    /// stored, never displayed.
+    pub proj_error: Option<f64>,
+}
 
 /// Where the club values of a shot came from, for provenance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -284,6 +308,18 @@ pub fn build_rdc_open_connect_shot(
     let club_speed_ms = club_from_event.unwrap_or(shot.club_speed);
     let club_speed_mph = round1(club_speed_ms * MS_TO_MPH);
 
+    // The club data's quality, taken before the "club not seen" filter below
+    // drops the reading: the badge shows measured vs estimated for every
+    // shot a `9046` touched, and a club the unit never saw is an estimate.
+    let club_quality = club.map(|c| ClubQuality {
+        est_type: c.club_data_est_type,
+        num_gs_obs: c
+            .club_data_num_gs_obs
+            .filter(|n| n.is_finite())
+            .map(|n| n.round() as i64),
+        proj_error: c.club_data_proj_error.filter(|e| e.is_finite()),
+    });
+
     let total_spin = shot.spin_rate.round();
     let unit_sent_spin = shot.back_spin != 0.0 || shot.side_spin != 0.0;
     let (back_spin, side_spin) = if unit_sent_spin {
@@ -391,6 +427,9 @@ pub fn build_rdc_open_connect_shot(
         Some(ClubData {
             angle_of_attack,
             path,
+            est_type: club_quality.and_then(|q| q.est_type),
+            num_gs_obs: club_quality.and_then(|q| q.num_gs_obs),
+            proj_error: club_quality.and_then(|q| q.proj_error),
             ..ClubData::from_speed(club_speed_mph)
         }),
         true,
@@ -548,9 +587,20 @@ impl RdcZmqClient {
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(|s| round1(s * MS_TO_MPH))
             .unwrap_or(0.0);
+        let quality = ClubQuality {
+            est_type: club.club_data_est_type,
+            num_gs_obs: club
+                .club_data_num_gs_obs
+                .filter(|n| n.is_finite())
+                .map(|n| n.round() as i64),
+            proj_error: club.club_data_proj_error.filter(|e| e.is_finite()),
+        };
         ClubData {
             angle_of_attack: club.attack_angle,
             path: club.club_path,
+            est_type: quality.est_type,
+            num_gs_obs: quality.num_gs_obs,
+            proj_error: quality.proj_error,
             ..ClubData::from_speed(speed)
         }
     }
@@ -1035,13 +1085,27 @@ impl RdcZmqClient {
             // Extract + ffmpeg run off the async worker pool; every temporary
             // file is removed afterwards, whatever the outcome.
             let zip_for_task = zip_path.clone();
+            let ctx_for_task = ctx.clone();
+            let stem_for_task = stem.clone();
             let generated = tokio::task::spawn_blocking(move || {
+                // The zip's own quality flags ride along with the shot; a zip
+                // whose data cannot be read leaves the shot without them and
+                // never blocks the video.
+                let overlay = match riff::parse_riff_overlay(&zip_for_task) {
+                    Ok(overlay) => Some(overlay),
+                    Err(e) => {
+                        ctx_for_task
+                            .logger
+                            .warn(format!("RDC: Impact Vision {stem_for_task} extras not read: {e}"));
+                        None
+                    }
+                };
                 let frames = riff::extract_riff_zip(&zip_for_task, &frames_dir)?;
                 if let Err(e) = riff::generate_impact_video(&frames_dir, &video) {
                     let _ = std::fs::remove_file(&video);
                     return Err(e);
                 }
-                Ok((video, frames))
+                Ok((video, frames, overlay))
             })
             .await;
 
@@ -1049,7 +1113,7 @@ impl RdcZmqClient {
             let _ = std::fs::remove_dir_all(&work_dir);
 
             match generated {
-                Ok(Ok((video, frames))) => {
+                Ok(Ok((video, frames, overlay))) => {
                     ctx.logger.info(format!(
                         "FileTransfer: Impact Vision {stem} generated from {frames} frames ({bytes} byte zip) in {} ms",
                         started.elapsed().as_millis()
@@ -1062,6 +1126,7 @@ impl RdcZmqClient {
                         fps: riff::IMPACT_VIDEO_FPS,
                         angle: Some(IMPACT_ANGLE),
                         shot_id: shot_id.await,
+                        overlay,
                     }));
                 }
                 Ok(Err(e)) => {

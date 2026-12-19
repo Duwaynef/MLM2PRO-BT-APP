@@ -36,7 +36,7 @@ pub struct ShotClipAnnouncement {
 }
 
 /// A clip that was completely downloaded.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ShotClipDownload {
     pub path: PathBuf,
     pub bytes: u64,
@@ -48,6 +48,11 @@ pub struct ShotClipDownload {
     /// Id of the stored shot the clip was announced for. `None` means the newest
     /// one, which may be another by the time a download is finished.
     pub shot_id: Option<String>,
+    /// The shot's Impact Vision extras read from the same RIFF zip (the
+    /// quality flags, and once stored, the per-frame detections): written
+    /// beside the shot's clips, never into the mp4. `None` when the zip
+    /// carried no readable data.
+    pub overlay: Option<crate::impact_overlay::ImpactOverlay>,
 }
 
 /// Live video control. Starting and stopping are requests: the outcome shows up

@@ -2120,6 +2120,43 @@ fn build() -> Vec<Spec> {
              checkbox.",
         ),
         spec(
+            "showQualityBadge",
+            "/Video/ShowQualityBadge",
+            "Shot Quality Badge",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "A small badge over the replay and Last Shot videos with what the unit says \
+             about the shot: club data measured or estimated, the number of club readings, \
+             and the unit's own warning flags. On the computer.",
+        ),
+        spec(
+            "showBallTracer",
+            "/Video/ShowBallTracer",
+            "Ball Tracer",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "The ball's detected positions drawn over the Impact Vision video as a trail \
+             that grows with playback. On the computer.",
+        ),
+        spec(
+            "showClubheadOverlay",
+            "/Video/ShowClubheadOverlay",
+            "Clubhead Overlay",
+            Kind::Bool,
+            "video",
+            None,
+            None,
+            false,
+            "The clubhead's contour and keypoints drawn over the Impact Vision video. \
+             On the computer.",
+        ),
+        spec(
             "lastShotVideo",
             "/Video/LastShotVideo",
             "Video:",

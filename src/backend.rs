@@ -212,8 +212,15 @@ fn handle_shot_clip_ready(ctx: &SharedContext, clip: ShotClipDownload) {
     let ctx = ctx.clone();
     tokio::task::spawn_blocking(move || {
         // Moves the temporary download into `shots/` (and deletes the
-        // temp file either way), then offers the replay window.
-        let attached = ctx.attach_shot_video(clip.shot_id.as_deref(), clip.fps, &clip.path, clip.angle);
+        // temp file either way), then offers the replay window. The clip's
+        // Impact extras, if the zip carried any, go beside it first.
+        let attached = ctx.attach_shot_video(
+            clip.shot_id.as_deref(),
+            clip.fps,
+            &clip.path,
+            clip.angle,
+            clip.overlay.as_ref(),
+        );
         if let (true, Some(shot_id)) = (open_replay, attached) {
             ctx.update_ui(|ui| {
                 ui.replay_prompt_seq += 1;

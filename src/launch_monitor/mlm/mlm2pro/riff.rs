@@ -287,6 +287,29 @@ fn read_entry_data(data: &[u8], entry: &Entry) -> Result<Vec<u8>, String> {
     Ok(payload)
 }
 
+/// Read the shot's quality flags out of the RIFF zip's `algoResult.json`:
+/// the unit's own `IsRadarInterfered` and `isSpinConfident` flags, and
+/// nothing else. The device id and serial that file also carries are never
+/// read out, logged or stored. A zip without a readable `algoResult.json`
+/// is an error; the caller treats it as "no extras for this shot".
+pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOverlay, String> {
+    let data = std::fs::read(zip).map_err(|e| format!("cannot read {}: {e}", zip.display()))?;
+    let entries = read_central_directory(&data)?;
+    let entry = entries
+        .iter()
+        .find(|e| e.name.rsplit(['/', '\\']).next() == Some("algoResult.json"))
+        .ok_or_else(|| "RIFF zip holds no algoResult.json".to_string())?;
+    let payload = read_entry_data(&data, entry)?;
+    let value: serde_json::Value = serde_json::from_slice(&payload)
+        .map_err(|e| format!("algoResult.json does not parse: {e}"))?;
+    let summary = value.get("ShotSummary").unwrap_or(&value);
+    Ok(crate::impact_overlay::ImpactOverlay {
+        version: crate::impact_overlay::VERSION,
+        radar_interfered: summary.get("IsRadarInterfered").and_then(|v| v.as_bool()),
+        spin_confident: summary.get("isSpinConfident").and_then(|v| v.as_bool()),
+    })
+}
+
 /// Arguments for the official app's command with `encoder`, run in the directory
 /// of the frames: a `%` in its path would be taken for part of the pattern.
 fn impact_video_args(encoder: &str, out: &Path) -> Vec<std::ffi::OsString> {
@@ -610,5 +633,67 @@ mod tests {
             riff_stem("/userdata/riff/RIFF_16_12_2026_9_26_12.zip"),
             "RIFF_16_12_2026_9_26_12"
         );
+    }
+
+    /// The overlay reader takes only the two quality flags out of
+    /// `algoResult.json` — the device id and serial that file also carries
+    /// never leave it.
+    #[test]
+    fn the_overlay_reads_only_the_quality_flags() {
+        let (_guard, dir) = temp_dir("overlay");
+        let algo = r#"{
+            "ShotSummary": {
+                "IsRadarInterfered": true,
+                "isSpinConfident": false,
+                "deviceId": "must-not-appear",
+                "deviceSerial": "must-not-appear"
+            },
+            "ClubDataSummary": { "gsImpactFrame": 9.5 }
+        }"#;
+        let zip = build_zip(
+            &dir,
+            &[
+                ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED),
+                ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_DEFLATE),
+            ],
+        );
+        let overlay = parse_riff_overlay(&zip).expect("parse");
+        assert_eq!(overlay.radar_interfered, Some(true));
+        assert_eq!(overlay.spin_confident, Some(false));
+        // The serial and device id are stored nowhere: the side car holds
+        // only the flags.
+        let json = serde_json::to_string(&overlay).unwrap();
+        assert!(!json.contains("must-not-appear"), "{json}");
+    }
+
+    /// A zip whose `algoResult.json` is missing, damaged or carries no flags
+    /// is an error or empty flags — never a panic, and never a wrong flag.
+    #[test]
+    fn the_overlay_survives_a_zip_without_readable_data() {
+        let (_guard, dir) = temp_dir("overlay-missing");
+        // No algoResult.json at all.
+        let zip = build_zip(
+            &dir,
+            &[("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED)],
+        );
+        assert!(parse_riff_overlay(&zip).is_err());
+        // algoResult.json that does not parse.
+        let zip = build_zip(
+            &dir,
+            &[("RIFF_test/algoResult.json", b"{not json", METHOD_STORED)],
+        );
+        assert!(parse_riff_overlay(&zip).is_err());
+        // A summary without the flags: both read as no flag.
+        let zip = build_zip(
+            &dir,
+            &[(
+                "RIFF_test/algoResult.json",
+                br#"{"ShotSummary": {"BallSpeed": 20.0}}"#,
+                METHOD_STORED,
+            )],
+        );
+        let overlay = parse_riff_overlay(&zip).expect("parse");
+        assert_eq!(overlay.radar_interfered, None);
+        assert_eq!(overlay.spin_confident, None);
     }
 }

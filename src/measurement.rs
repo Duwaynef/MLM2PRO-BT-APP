@@ -88,6 +88,22 @@ pub struct ShotRecord {
     pub impact_horizontal: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact_vertical: Option<f64>,
+    /// The unit's `ClubDataEstType` for the shot's club values: 0 is club
+    /// data measured from GS observations, 3 is a club never seen, any other
+    /// value stays an estimate. `None` when no `9046` club data arrived.
+    /// The quality badge reads it; older files carry no such key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub club_est_type: Option<i64>,
+    /// How many GS club observations the club data was measured from (the
+    /// unit's `ClubDataNumGsObs`). The quality badge reads it; older files
+    /// carry no such key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub club_num_gs_obs: Option<i64>,
+    /// The club fit's projection error (the unit's `ClubDataProjError`). Its
+    /// unit is unknown, so nothing displays it — it is stored for the record
+    /// only. Older files carry no such key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub club_proj_error: Option<f64>,
 }
 
 impl ShotRecord {
@@ -104,6 +120,11 @@ impl ShotRecord {
         self.dynamic_loft = club.loft.or(self.dynamic_loft);
         self.impact_horizontal = club.impact_horizontal.or(self.impact_horizontal);
         self.impact_vertical = club.impact_vertical.or(self.impact_vertical);
+        // The club data's provenance and quality come with it; what this
+        // reading does not carry stays as it is.
+        self.club_est_type = club.est_type.or(self.club_est_type);
+        self.club_num_gs_obs = club.num_gs_obs.or(self.club_num_gs_obs);
+        self.club_proj_error = club.proj_error.or(self.club_proj_error);
     }
 }
 
@@ -351,6 +372,9 @@ mod tests {
             dynamic_loft: None,
             impact_horizontal: None,
             impact_vertical: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
         };
         let csv = format_shots_csv(std::slice::from_ref(&shot));
         // The new columns trail the original ones; absent values are empty
