@@ -1053,7 +1053,7 @@ async fn video_ranges_and_traversal_are_safe() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1))
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1), None)
         .unwrap()
         .expect("clip attached");
     harness.ctx.load_shot_store();
@@ -1135,7 +1135,7 @@ async fn incomplete_clip_is_never_ready() {
     // A zero-length "clip" (as a still-being-written file would be).
     let empty = harness.dir.join("empty.mp4");
     std::fs::write(&empty, []).unwrap();
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &empty, Some(1))
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &empty, Some(1), None)
         .unwrap()
         .expect("attached");
     harness.ctx.load_shot_store();
@@ -1173,7 +1173,7 @@ async fn incomplete_clip_is_never_ready() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(3),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut partial, 10, &junk, Some(1))
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut partial, 10, &junk, Some(1), None)
         .unwrap()
         .expect("attached");
     harness.ctx.load_shot_store();
@@ -1214,7 +1214,7 @@ async fn timeout_failure_offers_one_manual_retry() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 15, &clip, Some(1))
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 15, &clip, Some(1), None)
         .unwrap()
         .expect("clip attached");
     harness.ctx.load_shot_store();
@@ -1307,7 +1307,7 @@ async fn the_first_request_answers_a_clip_that_needs_no_re_encode() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &swing, Some(1))
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &swing, Some(1), None)
         .unwrap()
         .expect("clip attached");
     harness.ctx.load_shot_store();
@@ -1333,7 +1333,7 @@ async fn the_first_request_answers_a_clip_that_needs_no_re_encode() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(2),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut convert, 10, &swing, Some(1))
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut convert, 10, &swing, Some(1), None)
         .unwrap()
         .expect("clip attached");
     harness.ctx.load_shot_store();
@@ -1564,7 +1564,7 @@ async fn parallel_range_requests_probe_once_and_serve_all_206() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1))
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1), None)
         .unwrap()
         .expect("clip attached");
     harness.ctx.load_shot_store();
@@ -2219,12 +2219,12 @@ async fn e2e_web_server_harness() {
             std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i as u64),
             shot_record(i as i32 + 1),
         );
-        let _ = shot_store::attach_shot_video(&shots_dir, &mut stored, 15, source, Some(1));
+        let _ = shot_store::attach_shot_video(&shots_dir, &mut stored, 15, source, Some(1), None);
         // The first shot gets both angles for the quick-angle-change test;
         // with a second source in the clips dir the two angles differ.
         if i == 0 {
             let second = sources.get(1).unwrap_or(source);
-            let _ = shot_store::attach_shot_video(&shots_dir, &mut stored, 15, second, Some(2));
+            let _ = shot_store::attach_shot_video(&shots_dir, &mut stored, 15, second, Some(2), None);
         }
         shot_store::save_shot(&shots_dir, &stored).unwrap();
         shot_ids.push(stored.id.clone());
@@ -2932,7 +2932,7 @@ async fn video_ranges_work_over_https_too() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1))
+    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1), None)
         .unwrap()
         .expect("clip attached");
     harness.ctx.load_shot_store();

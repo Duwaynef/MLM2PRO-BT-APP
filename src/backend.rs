@@ -213,7 +213,13 @@ fn handle_shot_clip_ready(ctx: &SharedContext, clip: ShotClipDownload) {
     tokio::task::spawn_blocking(move || {
         // Moves the temporary download into `shots/` (and deletes the
         // temp file either way), then offers the replay window.
-        let attached = ctx.attach_shot_video(clip.shot_id.as_deref(), clip.fps, &clip.path, clip.angle);
+        let attached = ctx.attach_shot_video(
+            clip.shot_id.as_deref(),
+            clip.fps,
+            &clip.path,
+            clip.angle,
+            clip.impact_frame,
+        );
         if let (true, Some(shot_id)) = (open_replay, attached) {
             ctx.update_ui(|ui| {
                 ui.replay_prompt_seq += 1;

@@ -48,6 +48,13 @@ pub struct ShotClipDownload {
     /// Id of the stored shot the clip was announced for. `None` means the newest
     /// one, which may be another by the time a download is finished.
     pub shot_id: Option<String>,
+    /// The swing video's impact frame, as the unit announced it with the clip
+    /// (`9012` ShotFrame): a 0-based index into the stored clip's own frames
+    /// — the stored clip is the announced file, copied verbatim. The compare
+    /// view lines two shots up at it instead of guessing the middle frame.
+    /// `None` when the announcement carried none, or the clip is not the
+    /// swing video, or the source cannot say which frame is the impact.
+    pub impact_frame: Option<u32>,
 }
 
 /// Live video control. Starting and stopping are requests: the outcome shows up

@@ -912,6 +912,9 @@ impl RdcZmqClient {
         let sem = Arc::clone(&self.file_transfer_sem);
         let ports = self.transfer_ports;
         let file_name = announcement.file_name.clone();
+        // The announced impact frame of this very file: the download carries
+        // it to the shot store, and the compare view lines the shots up at it.
+        let impact_frame = announcement.shot_frame;
         let shot_id = self.announced_shot_id();
 
         tokio::spawn(async move {
@@ -943,6 +946,7 @@ impl RdcZmqClient {
                     ctx.send(BackendCommand::ShotClipReady(ShotClipDownload {
                         angle: Some(SWING_ANGLE),
                         shot_id: shot_id.await,
+                        impact_frame: Some(impact_frame),
                         ..download
                     }));
                 }
@@ -1071,6 +1075,9 @@ impl RdcZmqClient {
                         fps: riff::IMPACT_VIDEO_FPS,
                         angle: Some(IMPACT_ANGLE),
                         shot_id: shot_id.await,
+                        // Generated locally from the zip's frames: the
+                        // announced frame is the swing video's, not this.
+                        impact_frame: None,
                     }));
                 }
                 Ok(Err(e)) => {

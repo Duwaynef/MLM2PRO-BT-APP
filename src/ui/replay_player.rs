@@ -18,10 +18,11 @@
 //! **Compare** puts a second shot beside the first — [`Self::set_compare_shot`]:
 //! the same angle of both shots, shot A left and shot B right, one set of
 //! controls moving both, lined up at their impacts as closely as the saved
-//! data allows (see [`impact_secs`] — nothing per shot says where impact is,
-//! so the position rests on one documented assumption per slot, and the
-//! nudge buttons shift shot B off it). Both is off while comparing; the
-//! stats band shows both shots' values and their difference.
+//! data allows (see [`impact_secs`]: the swing video lines up at the frame
+//! the unit announced for it when the shot stores one, the middle frame for
+//! the shots that have none, and the nudge buttons shift shot B off it).
+//! Both is off while comparing; the stats band shows both shots' values and
+//! their difference.
 //!
 //! The standalone replay window and [`crate::ui::replay_browser`] share it, so
 //! playback, dual-angle sync, paused stepping, click-seeking, and EOF restart
@@ -131,19 +132,25 @@ pub const NOMINAL_CLIP_SECS: f64 = shot_store::DEFAULT_CLIP_SECS;
 /// The frame the Impact Vision clip's impact is assumed at: the GS camera's
 /// 30-frame burst puts it at frames 7 to 12 on the saved clips (measured on
 /// the bright spike of the struck ball), and frame 9 stands for all of them.
-/// Nothing is stored per shot that says where impact is — the swing video's
-/// impact frame is announced by the unit and only logged, never saved — so
-/// this is an assumption, and the nudge buttons shift shot B off it.
+/// The swing video does not need an assumption: the unit announces the frame
+/// its impact is on, and the shot stores it ([`StoredShot::swing_impact_frame`])
+/// when the clip arrives with one — the middle frame is the estimate for the
+/// shots that have none, and the nudge buttons shift shot B off either.
 pub const IMPACT_VISION_IMPACT_FRAME: f64 = 9.0;
 
-/// Seconds from the start of a clip of this slot to its impact, per the
-/// assumptions above: the swing video's impact at the clip's middle frame
-/// (the unit's announced impact frame sits within a few frames of it on the
-/// saved clips), the Impact Vision clip's at [`IMPACT_VISION_IMPACT_FRAME`],
-/// never past the clip's own end.
-fn impact_secs(slot: u8, fps: f64, duration: f64) -> f64 {
+/// Seconds from the start of a clip of this slot to its impact: the swing
+/// video at the frame the unit announced for it when the shot stores one —
+/// a 0-based index into the stored clip's own frames (the stored clip is the
+/// announced file, copied verbatim; checked on 49 stored clips, the announced
+/// frame is always inside the clip and within a few frames of its middle) —
+/// else at the clip's middle frame; the Impact Vision clip at
+/// [`IMPACT_VISION_IMPACT_FRAME`]; never past the clip's own end.
+fn impact_secs(slot: u8, fps: f64, duration: f64, impact_frame: Option<u32>) -> f64 {
     match slot {
-        1 => duration / 2.0,
+        1 => match impact_frame {
+            Some(frame) => ((frame as f64) / fps.max(1.0)).min(duration),
+            None => duration / 2.0,
+        },
         _ => (IMPACT_VISION_IMPACT_FRAME / fps.max(1.0)).min(duration),
     }
 }
@@ -326,6 +333,11 @@ pub(crate) struct ReplayPlayer {
     clips_of: Option<ClipsOf>,
     /// The shot being compared against, see [`Self::set_compare_shot`].
     compare: Option<CompareState>,
+    /// The swing impact frame shot A's stored record carries, for the
+    /// compare alignment ([`impact_secs`]); kept up to date by
+    /// [`Self::open_clips`], which runs with the shot every frame. `None`
+    /// while the shot has none: the middle frame stands in.
+    impact_frame_a: Option<u32>,
     /// The aligned start is to be sought as soon as the clips are measured:
     /// set when the comparing starts, shot B changes or shot A changes.
     compare_start_pending: bool,
@@ -387,6 +399,7 @@ impl ReplayPlayer {
             seen: None,
             clips_of: None,
             compare: None,
+            impact_frame_a: None,
             compare_start_pending: false,
             tile_empty: [false, false],
             still_wanted: false,
@@ -581,16 +594,21 @@ impl ReplayPlayer {
     }
 
     /// Where each side's impact sits in its clip, in seconds, for the slot
-    /// both shots show — the assumptions of [`impact_secs`]. `None` while a
-    /// clip is not probed yet.
+    /// both shots show — [`impact_secs`] at each side's announced swing
+    /// frame, or the middle-frame estimate for the side that has none.
+    /// `None` while a clip is not probed yet.
     fn compare_impacts(&self, slot: u8) -> (Option<f64>, Option<f64>) {
-        let side = |clip: &Option<ClipFrames>| {
+        let frame_b = self.compare.as_ref().and_then(|c| c.shot.swing_impact_frame);
+        let side = |clip: &Option<ClipFrames>, frame: Option<u32>| {
             let clip = clip.as_ref()?;
             let info = clip.info()?;
             let duration = clip.duration()?;
-            Some(impact_secs(slot, info.fps as f64, duration))
+            Some(impact_secs(slot, info.fps as f64, duration, frame))
         };
-        (side(&self.clip_a), side(&self.clip_b))
+        (
+            side(&self.clip_a, self.impact_frame_a),
+            side(&self.clip_b, frame_b),
+        )
     }
 
     /// The seconds shot B's video is shifted by: the nudge buttons in frames
@@ -1003,6 +1021,10 @@ impl ReplayPlayer {
     /// same slot of both shots with the one choice, so both shots are held
     /// the same way.
     fn open_clips(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: Option<&egui::Context>) {
+        // The shot's announced swing impact frame, for the compare alignment
+        // (shot B's rides in its own record). Set before the early return:
+        // it is the current shot's, whether or not anything below changes.
+        self.impact_frame_a = shot.swing_impact_frame;
         let targets = self.clip_targets(shot, shots_dir);
         // A slot counts only while its file is really there, as before: a
         // lost file shows as a missing picture, not as an open clip.
@@ -2559,7 +2581,7 @@ mod tests {
         let mut shot = sample_shot("single", 0);
         let swing = dir.join("swing.mp4");
         std::fs::write(&swing, b"clip").unwrap();
-        shot_store::attach_shot_video(&dir, &mut shot, 25, &swing, Some(1)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &swing, Some(1), None).unwrap();
 
         // Impact only, a shot with only the down-the-line clip: the view
         // stays on the picked video's no-video state.
@@ -2575,7 +2597,7 @@ mod tests {
         player.playing = true;
         let impact = dir.join("impact.mp4");
         std::fs::write(&impact, b"clip").unwrap();
-        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2), None).unwrap();
         player.show_new_clips(&shot, &dir);
         assert_eq!(player.angle, ReplayAngle::Angle2, "no switch, no join");
         assert_eq!(player.pending_join, None);
@@ -2585,7 +2607,7 @@ mod tests {
         let mut one = sample_shot("single-1", 0);
         let only = dir.join("only.mp4");
         std::fs::write(&only, b"clip").unwrap();
-        shot_store::attach_shot_video(&dir, &mut one, 25, &only, Some(1)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut one, 25, &only, Some(1), None).unwrap();
         let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
         player.prefer(ReplayAngle::SideBySide, &one);
         assert_eq!(player.angle, ReplayAngle::Angle1);
@@ -2808,7 +2830,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut shot = sample_shot("stall", 0);
-        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip, Some(1)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip, Some(1), None).unwrap();
         let ctx = egui::Context::default();
         let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
         player.pump_a.set_ffmpeg_for_tests(stub);
@@ -2991,7 +3013,7 @@ mod tests {
             return;
         };
         let mut shot = sample_shot("shot-0001-1", 0);
-        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip, Some(1)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip, Some(1), None).unwrap();
 
         let ctx = egui::Context::default();
         let mut player = ReplayPlayer::new(30, ReplayAngle::Angle1);
@@ -3054,7 +3076,7 @@ mod tests {
             return;
         };
         let mut shot = sample_shot("shot-0001-1", 0);
-        shot_store::attach_shot_video(&dir, &mut shot, 40, &swing, Some(1)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 40, &swing, Some(1), None).unwrap();
 
         let ctx = egui::Context::default();
         let draw = |player: &mut ReplayPlayer, shot: &StoredShot| {
@@ -3091,7 +3113,7 @@ mod tests {
         draw(&mut player, &shot);
         assert!(!player.playing, "once");
 
-        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2), None).unwrap();
         play_through(&mut player, &shot);
         assert_eq!(player.angle, ReplayAngle::SideBySide);
 
@@ -3118,7 +3140,7 @@ mod tests {
         };
         let mut shot = sample_shot("shot-0001-1", 0);
         shot.video = VideoFlag::Expected;
-        shot_store::attach_shot_video(&dir, &mut shot, 25, &swing, Some(1)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &swing, Some(1), None).unwrap();
 
         let ctx = egui::Context::default();
         let mut player = ReplayPlayer::new(25, ReplayAngle::Angle1);
@@ -3146,7 +3168,7 @@ mod tests {
             draw(&mut player, &shot);
         }
         // The second clip arrives while the first plays.
-        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2), None).unwrap();
         draw(&mut player, &shot);
         assert!(player.playing, "the first clip goes on");
         // Its pump starts in its own pane, from its own start...
@@ -3193,8 +3215,8 @@ mod tests {
             return;
         };
         let mut shot = sample_shot("shot-0001-1", 0);
-        shot_store::attach_shot_video(&dir, &mut shot, 25, &swing, Some(1)).unwrap();
-        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &swing, Some(1), None).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2), None).unwrap();
 
         let ctx = egui::Context::default();
         let mut player = ReplayPlayer::new(25, ReplayAngle::SideBySide);
@@ -3899,7 +3921,7 @@ mod tests {
                     for slot in [1u8, 2] {
                         let file = dir.join(format!("clip{slot}-{tag}-{preferred:?}.mp4"));
                         std::fs::write(&file, b"clip").unwrap();
-                        crate::shot_store::attach_shot_video(dir, &mut shot, 25, &file, Some(slot))
+                        crate::shot_store::attach_shot_video(dir, &mut shot, 25, &file, Some(slot), None)
                             .unwrap();
                         player.show_new_clips(&shot, dir);
                         assert_eq!(
@@ -4068,13 +4090,33 @@ mod tests {
     /// never past the clip's own end.
     #[test]
     fn the_impact_assumptions_put_the_swing_at_its_middle_and_the_burst_at_frame_nine() {
-        // 6.2 s of swing: impact at the middle, 3.1 s in.
-        assert!((impact_secs(1, 40.0, 6.2) - 3.1).abs() < 1e-9);
+        // 6.2 s of swing without an announced frame: impact at the middle,
+        // 3.1 s in.
+        assert!((impact_secs(1, 40.0, 6.2, None) - 3.1).abs() < 1e-9);
         // The 30-frame Impact Vision burst at 3 fps: frame 9, 3.0 s in.
-        assert!((impact_secs(2, 3.0, 10.0) - 3.0).abs() < 1e-9);
+        assert!((impact_secs(2, 3.0, 10.0, None) - 3.0).abs() < 1e-9);
         // Never past the clip's own end.
-        assert!((impact_secs(2, 3.0, 2.0) - 2.0).abs() < 1e-9);
-        assert!((impact_secs(1, 40.0, 0.0)).abs() < 1e-9);
+        assert!((impact_secs(2, 3.0, 2.0, None) - 2.0).abs() < 1e-9);
+        assert!((impact_secs(1, 40.0, 0.0, None)).abs() < 1e-9);
+    }
+
+    /// The swing video's announced impact frame: a 0-based index into the
+    /// stored clip's own frames, so its time is the frame over the clip's
+    /// rate — the middle-frame estimate only for the shots without one.
+    #[test]
+    fn the_announced_swing_frame_beats_the_middle_estimate() {
+        // Frame 121 of a 40 fps clip: 3.025 s in — a frame short of the
+        // middle of the 6.1 s clip the unit announced it on.
+        assert!((impact_secs(1, 40.0, 6.1, Some(121)) - 3.025).abs() < 1e-9);
+        // Frame 0 is the clip's first frame.
+        assert!((impact_secs(1, 40.0, 6.1, Some(0))).abs() < 1e-9);
+        // Never past the clip's own end, whatever the frame says.
+        assert!((impact_secs(1, 40.0, 2.0, Some(500)) - 2.0).abs() < 1e-9);
+        // A zero-rate clip cannot divide by zero.
+        assert!((impact_secs(1, 0.0, 2.0, Some(80)) - 2.0).abs() < 1e-9);
+        // The Impact Vision slot keeps its own frame-9 assumption, announced
+        // frame or not.
+        assert!((impact_secs(2, 3.0, 10.0, Some(121)) - 3.0).abs() < 1e-9);
     }
 
     /// A shot without the compared slot's clip leaves that side empty: its
@@ -4125,10 +4167,10 @@ mod tests {
             return;
         };
         let mut shot_a = sample_shot("shot-a", 0);
-        shot_store::attach_shot_video(&dir, &mut shot_a, 25, &swing_a, Some(1)).unwrap();
-        shot_store::attach_shot_video(&dir, &mut shot_a, 25, &swing_a2, Some(2)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot_a, 25, &swing_a, Some(1), None).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot_a, 25, &swing_a2, Some(2), None).unwrap();
         let mut shot_b = sample_shot("shot-b", 0);
-        shot_store::attach_shot_video(&dir, &mut shot_b, 25, &swing_b, Some(1)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot_b, 25, &swing_b, Some(1), None).unwrap();
 
         let ctx = egui::Context::default();
         let mut player = ReplayPlayer::new(25, ReplayAngle::SideBySide);
@@ -4187,6 +4229,82 @@ mod tests {
         let _ = std::fs::remove_file(&swing_a);
         let _ = std::fs::remove_file(&swing_b);
         let _ = std::fs::remove_file(&swing_a2);
+    }
+
+    /// Runs the real ffmpeg; skipped where it is missing. A shot that stores
+    /// its swing video's announced impact frame lines the compare up at that
+    /// frame, not the middle: shot A's timeline start sits at frame 15 of 20
+    /// (0.6 s in, its middle would be 0.4 s), shot B without a frame keeps
+    /// the middle estimate, and each side stands at its own impact.
+    #[test]
+    fn the_compare_lines_up_at_the_announced_frame_when_the_shot_has_one() {
+        use crate::video::clip_tests::sample_clip;
+        let temp_guard = crate::testdirs::TempDirGuard::new("compare-announced");
+        let dir = temp_guard.path().to_path_buf();
+        // 0.8 s of A against 1.2 s of B, like two swings of different length.
+        let (Some(swing_a), Some(swing_b)) = (
+            sample_clip(&dir, "ann-a", "320x240", 20, 25),
+            sample_clip(&dir, "ann-b", "320x240", 30, 25),
+        ) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        // Shot A announces its impact at frame 15 of the 25 fps clip: 0.6 s
+        // in — its middle would be 0.4 s.
+        let mut shot_a = sample_shot("shot-a", 0);
+        shot_store::attach_shot_video(&dir, &mut shot_a, 25, &swing_a, Some(1), Some(15)).unwrap();
+        assert_eq!(shot_a.swing_impact_frame, Some(15));
+        // Shot B stores no frame: the middle estimate stands for it.
+        let mut shot_b = sample_shot("shot-b", 0);
+        shot_store::attach_shot_video(&dir, &mut shot_b, 25, &swing_b, Some(1), None).unwrap();
+        assert_eq!(shot_b.swing_impact_frame, None);
+
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(25, ReplayAngle::Angle1);
+        player.set_compare_shot(Some(&shot_b));
+        player.open_clips(&shot_a, &dir, None);
+        crate::video::clip_tests::wait_done(player.clip_a.as_ref().unwrap());
+        crate::video::clip_tests::wait_done(player.clip_b.as_ref().unwrap());
+        let _ = ctx.run(Default::default(), |ctx| player.tick(ctx, &shot_a, &dir));
+        // The aligned start: shot A at its announced frame (0.6 s), not its
+        // middle; shot B at its own middle impact (0.6 s), so the timeline's
+        // zero is 0 and its length runs to B's end.
+        assert!(
+            (player.timeline.position - 0.6).abs() < 1e-6,
+            "at A's announced impact: {}",
+            player.timeline.position
+        );
+        assert!(
+            (player.timeline.duration - 1.2).abs() < 1e-6,
+            "to the longer side's end: {}",
+            player.timeline.duration
+        );
+        let t_b = player.compare_b_time(player.timeline.position + player.compare_zero());
+        assert!((t_b - 0.6).abs() < 1e-6, "B at its own impact: {t_b}");
+
+        // Shot B with a frame of its own: frame 10 of 25 fps is 0.4 s in,
+        // 0.2 s before A's — the zero shifts back and B stands at 0.4.
+        player.close();
+        let mut shot_b2 = sample_shot("shot-b2", 0);
+        shot_store::attach_shot_video(&dir, &mut shot_b2, 25, &swing_b, Some(1), Some(10)).unwrap();
+        let mut player2 = ReplayPlayer::new(25, ReplayAngle::Angle1);
+        player2.set_compare_shot(Some(&shot_b2));
+        player2.open_clips(&shot_a, &dir, None);
+        crate::video::clip_tests::wait_done(player2.clip_a.as_ref().unwrap());
+        crate::video::clip_tests::wait_done(player2.clip_b.as_ref().unwrap());
+        let _ = ctx.run(Default::default(), |ctx| player2.tick(ctx, &shot_a, &dir));
+        assert!(
+            (player2.compare_zero() - 0.2).abs() < 1e-6,
+            "zero at A's impact minus B's: {}",
+            player2.compare_zero()
+        );
+        let t_b = player2.compare_b_time(player2.timeline.position + player2.compare_zero());
+        assert!((t_b - 0.4).abs() < 1e-6, "B at its announced impact: {t_b}");
+
+        player2.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&swing_a);
+        let _ = std::fs::remove_file(&swing_b);
     }
 
     /// The compare band draws the turned-on stats of both shots with their
