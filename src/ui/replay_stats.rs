@@ -40,7 +40,7 @@ const FULL_SMALL: f32 = 13.0;
 const SLIM_FONT: f32 = 12.0;
 const SLIM_SMALL: f32 = 10.0;
 /// The scrollbar the scrolled band keeps for itself.
-const SCROLLBAR_W: f32 = 10.0;
+pub(crate) const SCROLLBAR_W: f32 = 10.0;
 /// The room the rest of the player keeps below the band in a short window:
 /// the angle bar with its info row, the separator, the transport's fixed
 /// band, the videos' own minimum and the spacing. The browser's
@@ -66,19 +66,36 @@ fn stat_name(stat: ReplayStat) -> &'static str {
 
 /// One turned-on stat as a card: the shot's value — or `None`, the dim dash,
 /// when the shot lacks it, so the positions never move — and the widest
-/// value the stat can carry, which is what the band packs at.
-struct StatCard {
+/// value the stat can carry, which is what the band packs at. The Home panel's
+/// collapsed bar and expanded rows build the same cards for the same packing
+/// ([`metric_card`]), so one packing draws every band in the app.
+#[derive(Clone)]
+pub(crate) struct StatCard {
     /// The card's label, measured and drawn.
-    label: &'static str,
+    pub label: &'static str,
     /// The card's value as drawn; `None` is the dash.
-    metric: Option<ShotMetric>,
+    pub metric: Option<ShotMetric>,
     /// The id the stripe and the letter follow; `None` for the rows that are
     /// not measurements.
-    id: Option<MetricId>,
+    pub id: Option<MetricId>,
     /// The widest value this stat can carry: the placeholder, never the
     /// shot's own, so the band's height never depends on the shot.
-    worst_value: &'static str,
-    worst_unit: &'static str,
+    pub worst_value: &'static str,
+    /// The widest unit, with the value above.
+    pub worst_unit: &'static str,
+}
+
+/// One measured value as a band card, at the widest value its kind carries:
+/// what the Home panel's bar builds from its picked list.
+pub(crate) fn metric_card(id: MetricId, metric: Option<ShotMetric>) -> StatCard {
+    let (_, label, worst_value, worst_unit) = worst_spec(&ReplayStat::Metric(id));
+    StatCard {
+        label,
+        metric,
+        id: Some(id),
+        worst_value,
+        worst_unit,
+    }
 }
 
 /// What one stat is: its id, its label and the widest value and unit it can
@@ -156,7 +173,7 @@ fn card_label(card: &StatCard) -> &'static str {
 
 /// What one card wants at the size's fonts: its width and its height, at the
 /// widest value the stat can carry.
-fn card_sizes(ui: &mut egui::Ui, card: &StatCard, slim: bool) -> (f32, f32) {
+fn card_sizes(ui: &mut egui::Ui, card: &StatCard, slim: bool, scale: f32) -> (f32, f32) {
     let label = card_label(card);
     if slim {
         cards::row_card_size(
@@ -165,23 +182,21 @@ fn card_sizes(ui: &mut egui::Ui, card: &StatCard, slim: bool) -> (f32, f32) {
             label,
             card.worst_value,
             card.worst_unit,
-            SLIM_FONT,
-            SLIM_SMALL,
+            SLIM_FONT * scale,
+            SLIM_SMALL * scale,
         )
     } else {
+        let font = FULL_FONT * scale;
         let (row_w, label_w, block) = cards::text_sizes(
             ui,
             card.id,
             label,
             card.worst_value,
             card.worst_unit,
-            FULL_FONT,
-            FULL_SMALL,
+            font,
+            FULL_SMALL * scale,
         );
-        (
-            row_w.max(label_w) + cards::pad_left(FULL_FONT) + 10.0,
-            block + 20.0,
-        )
+        (row_w.max(label_w) + cards::pad_left(font) + 10.0, block + 20.0)
     }
 }
 
@@ -192,19 +207,20 @@ fn card_sizes(ui: &mut egui::Ui, card: &StatCard, slim: bool) -> (f32, f32) {
 /// runs past its card and the rows line up. `one_row` keeps a single row —
 /// the cards that do not fit are what the "+N" counts; otherwise the cards
 /// fall to further rows of the same columns.
-fn pack(
+pub(crate) fn pack(
     ui: &mut egui::Ui,
     cards: &[StatCard],
     slim: bool,
     width: f32,
     one_row: bool,
+    scale: f32,
 ) -> (Vec<Vec<(usize, f32)>>, f32 /*row_h*/) {
     let gap = cards::GAP;
     let mut row_h: f32 = 0.0;
     let min_need = cards
         .iter()
         .map(|card| {
-            let (w, h) = card_sizes(ui, card, slim);
+            let (w, h) = card_sizes(ui, card, slim, scale);
             row_h = row_h.max(h);
             w
         })
@@ -252,7 +268,7 @@ pub fn render_band(
 
     // The packing: one row for the two single-row sizes, rows for Expanded,
     // capped and scrolled in a short window so the videos keep their room.
-    let (mut rows, row_h) = pack(ui, &cards, slim, cards_w, one_row);
+    let (mut rows, row_h) = pack(ui, &cards, slim, cards_w, one_row, 1.0);
     let rows_h = rows.len() as f32 * row_h + (rows.len() as f32 - 1.0).max(0.0) * gap;
     let mut band_h = rows_h.max(row_h);
     let mut capped = false;
@@ -260,7 +276,7 @@ pub fn render_band(
         let cap = (avail_h - BELOW).max(row_h);
         if rows_h > cap {
             capped = true;
-            rows = pack(ui, &cards, slim, (cards_w - SCROLLBAR_W).max(40.0), false).0;
+            rows = pack(ui, &cards, slim, (cards_w - SCROLLBAR_W).max(40.0), false, 1.0).0;
             band_h = cap;
         }
     }
@@ -278,9 +294,9 @@ pub fn render_band(
                     .scroll_bar_visibility(
                         egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                     )
-                    .show(ui, |ui| draw_rows(ui, &cards, &rows, row_h, slim, &mut rects));
+                    .show(ui, |ui| draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, 1.0));
             } else {
-                draw_rows(ui, &cards, &rows, row_h, slim, &mut rects);
+                draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, 1.0);
             }
         },
     );
@@ -297,11 +313,23 @@ pub fn overflow(ui: &mut egui::Ui, stats: &ReplayStatsSettings) -> usize {
     }
     let cards = worst_cards(&stats.stats);
     let slim = stats.size == ReplayStatsSize::Slim;
-    let width = ui.available_width();
+    overflow_cards(ui, &cards, ui.available_width(), slim, 1.0)
+}
+
+/// How many of `cards` one row at `width` cannot hold: what a "+N" counts.
+/// Measured at the widest value each card can carry, so it never depends on
+/// the shot being shown.
+pub(crate) fn overflow_cards(
+    ui: &mut egui::Ui,
+    cards: &[StatCard],
+    width: f32,
+    slim: bool,
+    scale: f32,
+) -> usize {
     let gap = cards::GAP;
     let min_need = cards
         .iter()
-        .map(|card| card_sizes(ui, card, slim).0)
+        .map(|card| card_sizes(ui, card, slim, scale).0)
         .fold(0.0, f32::max);
     let fits = |n: usize| width - (n as f32 - 1.0) * gap >= min_need * n as f32;
     let per_row = (1..=cards.len()).rev().find(|n| fits(*n)).unwrap_or(1);
@@ -419,13 +447,14 @@ pub fn render_controls(
 }
 
 /// The band's cards, row by row, in the turned-on order.
-fn draw_rows(
+pub(crate) fn draw_rows(
     ui: &mut egui::Ui,
     cards: &[StatCard],
     rows: &[Vec<(usize, f32)>],
     row_h: f32,
     slim: bool,
     rects: &mut Vec<egui::Rect>,
+    scale: f32,
 ) {
     let gap = cards::GAP;
     // The rows' own gap is the space added between them; the layout's own
@@ -448,8 +477,8 @@ fn draw_rows(
                         card.metric.as_ref(),
                         card.id,
                         rect,
-                        SLIM_FONT,
-                        SLIM_SMALL,
+                        SLIM_FONT * scale,
+                        SLIM_SMALL * scale,
                     )
                 } else {
                     cards::card_sized(
@@ -457,8 +486,8 @@ fn draw_rows(
                         card.metric.as_ref(),
                         card.id,
                         rect,
-                        FULL_FONT,
-                        FULL_SMALL,
+                        FULL_FONT * scale,
+                        FULL_SMALL * scale,
                     )
                 };
                 rects.push(rect);

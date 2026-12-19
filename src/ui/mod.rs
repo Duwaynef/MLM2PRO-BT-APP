@@ -3089,6 +3089,86 @@ mod tests {
         );
     }
 
+    /// The status cards' state and the Last Shot panel's own open state stay
+    /// separate, in every combination: the top-bar cards button's three
+    /// states never move the panel, and the panel's chevron opens or closes
+    /// it in all three. The regression let the cards' Collapsed state mask
+    /// the panel's own flag, so the chevron did nothing and switching the
+    /// cards state closed the panel over the user's choice.
+    #[test]
+    fn the_cards_button_and_the_last_shot_chevron_stay_separate() {
+        let mut test = WindowTest::new("last-shot-chevron");
+        let click_at = |test: &mut WindowTest, pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            // egui's own clock: the frames keep moving forward, so the
+            // pointer history never sees time go backwards.
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            test.frame(vec![button(true)]);
+            test.frame(vec![button(false)]);
+            test.frame(Vec::new());
+        };
+        let texts = |test: &WindowTest| -> Vec<String> {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts.iter().map(|d| d.text.clone()).collect()
+        };
+        let chevron = |test: &WindowTest| -> egui::Pos2 {
+            let screen = test.screen.borrow();
+            let (_, drawn, _) = &screen.windows[MAIN];
+            drawn
+                .iter()
+                .find(|d| d.text == "v" || d.text == "^")
+                .map(|d| d.rect.center())
+                .expect("the Last Shot panel draws its chevron")
+        };
+        for state in crate::settings::HomeCardsState::ALL {
+            for start_open in [true, false] {
+                test.ctx.update_settings(|s| s.home_panels.cards_state = state);
+                test.egui_ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("home_last_shot_open"), start_open);
+                });
+                test.resize(1280.0, 720.0);
+                let want = if start_open { "v" } else { "^" };
+                let shown = texts(&test);
+                assert!(
+                    shown.iter().any(|t| t == want),
+                    "cards state {state:?} open {start_open}: the chevron reads {want}, got {shown:?}"
+                );
+                // The chevron flips the panel — in every cards state.
+                let pos = chevron(&test);
+                click_at(&mut test, pos);
+                let flipped = if start_open { "^" } else { "v" };
+                let shown = texts(&test);
+                assert!(
+                    shown.iter().any(|t| t == flipped),
+                    "cards state {state:?}: the chevron does not flip the panel, got {shown:?}"
+                );
+                // The cards button's three states never move it: the panel
+                // keeps the open state the chevron chose, and the flag it
+                // remembers stays the panel's own.
+                for other in crate::settings::HomeCardsState::ALL {
+                    test.ctx.update_settings(|s| s.home_panels.cards_state = other);
+                    test.resize(1280.0, 720.0);
+                    let shown = texts(&test);
+                    assert!(
+                        shown.iter().any(|t| t == flipped),
+                        "the cards state {other:?} moved the Last Shot panel (was {state:?}, {flipped})"
+                    );
+                }
+                let kept = test
+                    .egui_ctx
+                    .data(|d| d.get_temp::<bool>(egui::Id::new("home_last_shot_open")));
+                assert_eq!(kept, Some(!start_open), "the panel's flag was overwritten");
+                test.ctx.update_settings(|s| s.home_panels.cards_state = state);
+            }
+        }
+    }
+
     /// The collapsed cards' names are the buttons that open their sections:
     /// the popup carries the card's own controls under the name, the layout
     /// behind never moves, the cards stay collapsed, and the X, Escape, a

@@ -398,16 +398,6 @@ pub fn stripe(ctx: &egui::Context) -> egui::Color32 {
     Palette::of(ctx).stripe
 }
 
-/// Subtle inner tile background (used inside cards, e.g. metric tiles).
-pub fn tile(ctx: &egui::Context) -> egui::Color32 {
-    let p = Palette::of(ctx);
-    if p.dark {
-        p.surface
-    } else {
-        p.stripe
-    }
-}
-
 /// What the app draws with: a built-in variant, or a custom slot's colour
 /// set. The custom form carries the colours themselves, so editing one
 /// repaints every window while the picker is dragged.
@@ -1323,56 +1313,9 @@ pub fn tile_stroke(palette: &Palette) -> egui::Stroke {
     }
 }
 
-/// Width a [`metric_tile`] adds around its content (both sides).
-pub fn tile_chrome(ctx: &egui::Context) -> f32 {
-    2.0 * (TILE_MARGIN_X as f32 + tile_stroke(&Palette::of(ctx)).width)
-}
-
-const TILE_MARGIN_X: i8 = 10;
 
 /// Compact metric card tile used in Last Shot summary and Shot Replay metrics.
 /// Returns the tile's response, so callers can put a hover text over the
-/// whole tile with `.on_hover_text`.
-pub fn metric_tile(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &str,
-    unit: &str,
-    min_width: f32,
-    scale: f32,
-) -> egui::Response {
-    let bg = tile(ui.ctx());
-    let palette = Palette::of(ui.ctx());
-    egui::Frame::new()
-        .fill(bg)
-        .stroke(tile_stroke(&palette))
-        .corner_radius(CORNER_RADIUS)
-        .inner_margin(egui::Margin::symmetric(TILE_MARGIN_X, (4.0 * scale) as i8))
-        .show(ui, |ui| {
-            ui.set_min_width(min_width);
-            ui.spacing_mut().interact_size.y = COMPACT_ROW_H * scale;
-            ui.vertical(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(label).size(11.0 * scale).color(palette.muted),
-                    )
-                    .truncate(),
-                );
-                // One line: the value with its unit close beside it.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(egui::RichText::new(value).size(16.0 * scale).strong());
-                    if !unit.is_empty() {
-                        ui.label(
-                            egui::RichText::new(unit).size(11.0 * scale).color(palette.muted),
-                        );
-                    }
-                });
-            });
-        })
-        .response
-}
-
 /// Reusable state for "hold button for N seconds to open hidden panel".
 #[derive(Debug, Default)]
 pub struct HoldButtonState {

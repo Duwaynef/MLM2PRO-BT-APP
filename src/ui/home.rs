@@ -125,7 +125,7 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     }
 
     // ── Hero metrics + Shot Data ────────────────────────────────────────
-    render_hero_metrics(app, ui, state, collapsed);
+    render_hero_metrics(app, ui, state);
     ui.add_space(12.0);
     render_shot_card(app, ui, state);
 }
@@ -642,7 +642,6 @@ fn render_hero_metrics(
     app: &mut AppShell,
     ui: &mut egui::Ui,
     state: &UiState,
-    collapsed: bool,
 ) {
     // Not the one of an earlier session that is merely being looked at.
     let latest_shot = state
@@ -651,15 +650,16 @@ fn render_hero_metrics(
         .or_else(|| state.shot_store.first().map(|s| &s.shot));
 
     theme::card(ui).show(ui, |ui| {
-        // At the minimum window height there is no room for both tile rows
-        // and the shot table's rows, so the card starts collapsed there and
-        // the chevron opens it; everywhere else it starts open.
+        // At the minimum window height there is no room for both the cards
+        // and the shot table's rows, so the panel starts collapsed there and
+        // the chevron opens it; everywhere else it starts open. The state is
+        // the panel's alone: the status cards' own state — drawn, collapsed
+        // or in the top bar — never touches it, in any of its three states.
         let default_open = ui.ctx().screen_rect().height() >= 640.0;
-        let open = !collapsed
-            && ui
-                .ctx()
-                .data(|d| d.get_temp::<bool>(egui::Id::new("home_last_shot_open")))
-                .unwrap_or(default_open);
+        let open = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(egui::Id::new("home_last_shot_open")))
+            .unwrap_or(default_open);
         ui.horizontal(|ui| {
             if ui
                 .small_button(if open { "v" } else { "^" })
@@ -701,98 +701,150 @@ fn render_hero_metrics(
             home_customize_popup(ui.ctx(), &app.ctx, state, HomeCard::Panel);
         }
         if !open {
+            render_collapsed_bar(ui, state, latest_shot);
             return;
         }
         ui.add_space(8.0);
+        render_expanded_rows(ui, state, latest_shot);
+    });
+}
 
-        // The picked values in their order — the same list the Customize
-        // popup edits. A value that was not measured gets no tile; a shot
-        // without any says so instead of filling the card.
-        let pick = &state.settings.home_panels.last_shot_panel;
-        let scale = pick.density.scale();
-        let tiles: Vec<shot_metrics::ShotMetric> =
-            latest_shot.map(shot_metrics::tiles).unwrap_or_default();
-        let ordered: Vec<&shot_metrics::ShotMetric> = pick
-            .values
-            .iter()
-            .filter_map(|id| tiles.iter().find(|t| t.id == Some(*id)))
-            .collect();
-        let metrics: Vec<&shot_metrics::ShotMetric> = ordered;
-        if metrics.is_empty() {
-            if latest_shot.is_some() {
-                ui.weak("No measured values for this shot.");
-            }
-            return;
+/// The picked values in their order as band cards: the shot's value, or the
+/// dim dash when the shot lacks it, packed at the widest value each card can
+/// carry — so neither the rows nor the "+N" ever depend on the shot.
+fn panel_cards(state: &UiState, latest_shot: Option<&ShotRecord>) -> Vec<crate::ui::replay_stats::StatCard> {
+    let tiles: Vec<shot_metrics::ShotMetric> =
+        latest_shot.map(shot_metrics::tiles).unwrap_or_default();
+    state
+        .settings
+        .home_panels
+        .last_shot_panel
+        .values
+        .iter()
+        .map(|id| {
+            crate::ui::replay_stats::metric_card(
+                *id,
+                tiles.iter().find(|t| t.id == Some(*id)).cloned(),
+            )
+        })
+        .collect()
+}
+
+/// The collapsed panel: one row of the picked values in their order, as many
+/// as fit, stretched evenly over the width like the replay band's row, and
+/// the rest behind the "+N" — which expands the panel.
+fn render_collapsed_bar(
+    ui: &mut egui::Ui,
+    state: &UiState,
+    latest_shot: Option<&ShotRecord>,
+) {
+    let cards = panel_cards(state, latest_shot);
+    if cards.is_empty() {
+        if latest_shot.is_some() {
+            ui.weak("No measured values for this shot.");
         }
-
-        let available = ui.available_width();
-        // About 150 px per tile at today's density and more columns as the
-        // width allows; the density scales the tile and its room. The tile
-        // grid never grows past three rows of its own: the shot table below
-        // keeps its rows, so anything past the cap scrolls inside this card
-        // and no value is lost.
-        let cols = ((available / (152.0 * scale)).round() as usize).clamp(4, 10);
-        let cell_w = (((available - 8.0 * scale * (cols as f32 - 1.0)) / cols as f32)
-            - theme::tile_chrome(ui.ctx()))
-        .max(40.0);
-        let rows = metrics.len().div_ceil(cols);
-        // The shot card keeps at least this many table rows visible: five on
-        // a normal window, three on the minimum height.
-        let table_rows = if ui.ctx().screen_rect().height() >= 640.0 {
-            5.0
-        } else {
-            3.0
-        };
-        let table_scale = state.settings.home_panels.shots_table.density.scale();
-        let reserve = 36.0 + table_rows * 32.0 * table_scale + 28.0 + 6.0;
-        let max_h = (ui.available_height() - reserve).max(96.0);
-        let tile_grid = |ui: &mut egui::Ui, count: usize| {
-            for (row, chunk) in metrics.chunks(cols).take(count).enumerate() {
-                if row > 0 {
-                    ui.add_space(6.0 * scale);
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0 * scale;
-                    for metric in chunk {
-                        let response = theme::metric_tile(
-                            ui,
-                            metric.label,
-                            &metric.value,
-                            metric.unit,
-                            cell_w,
-                            scale,
-                        );
-                        if let Some(hover) = metric.hover {
-                            response.on_hover_text(hover);
-                        }
-                    }
-                });
-            }
-        };
-        // A tile row costs 52 px: the ~46 px tile plus the 6 px gap. Only
-        // whole rows fit the cap — the clip must never show half a tile —
-        // and the rows past the cap stay behind "Show all", so no value is
-        // lost and the shot table keeps its rows.
-        let whole = (((max_h + 6.0 * scale) / (52.0 * scale)).floor() as usize).clamp(1, rows);
-        let show_all = ui.ctx().data_mut(|d| {
-            *d.get_temp::<bool>(egui::Id::new("home_tiles_show_all"))
-                .get_or_insert(false)
-        });
-        let visible = if show_all { rows } else { whole };
-        tile_grid(ui, visible);
-        if rows > visible {
-            let hidden = metrics.len() - visible * cols;
-            let label = if show_all {
-                "Show fewer values".to_string()
-            } else {
-                format!("Show all {hidden} more values")
-            };
-            if ui.button(label).clicked() {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(egui::Id::new("home_tiles_show_all"), !show_all));
-            }
+        return;
+    }
+    let scale = state.settings.home_panels.last_shot_panel.density.scale();
+    let width = ui.available_width();
+    // The "+N" button's own room, kept clear of the row so nothing clips.
+    let btn_room = 46.0 + crate::ui::last_shot_window::cards::GAP;
+    let row_w = (width - btn_room).max(40.0);
+    let hidden = crate::ui::replay_stats::overflow_cards(ui, &cards, row_w, true, scale);
+    let (rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, true, row_w, true, scale);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(row_w, row_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                let mut rects = Vec::new();
+                crate::ui::replay_stats::draw_rows(ui, &cards, &rows, row_h, true, &mut rects, scale);
+            },
+        );
+        if hidden > 0
+            && ui
+                .button(format!("+{hidden}"))
+                .on_hover_text("More values — click to expand the panel")
+                .clicked()
+        {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("home_last_shot_open"), true));
         }
     });
+}
+
+/// The open panel: every picked value as a full card in even aligned rows,
+/// stretched like the replay band — capped and scrolled in a short window so
+/// the shot table below keeps its rows.
+fn render_expanded_rows(
+    ui: &mut egui::Ui,
+    state: &UiState,
+    latest_shot: Option<&ShotRecord>,
+) {
+    let cards = panel_cards(state, latest_shot);
+    if cards.is_empty() {
+        if latest_shot.is_some() {
+            ui.weak("No measured values for this shot.");
+        }
+        return;
+    }
+    let scale = state.settings.home_panels.last_shot_panel.density.scale();
+    let width = ui.available_width();
+    let (mut rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, false, width, false, scale);
+    let gap = crate::ui::last_shot_window::cards::GAP;
+    let rows_h =
+        rows.len() as f32 * row_h + (rows.len() as f32 - 1.0).max(0.0) * gap;
+    // The shot card keeps at least this many table rows visible: five on a
+    // normal window, three on the minimum height; the rows past the cap
+    // scroll inside the panel, so no value is lost.
+    let table_rows = if ui.ctx().screen_rect().height() >= 640.0 {
+        5.0
+    } else {
+        3.0
+    };
+    let table_scale = state.settings.home_panels.shots_table.density.scale();
+    let reserve = 36.0 + table_rows * 32.0 * table_scale + 28.0 + 6.0;
+    let cap = (ui.available_height() - reserve).max(row_h);
+    let mut capped = false;
+    if rows_h > cap {
+        capped = true;
+        rows = crate::ui::replay_stats::pack(
+            ui,
+            &cards,
+            false,
+            (width - crate::ui::replay_stats::SCROLLBAR_W).max(40.0),
+            false,
+            scale,
+        )
+        .0;
+    }
+    let band_h = rows_h.min(cap);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, band_h),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            if capped {
+                egui::ScrollArea::vertical()
+                    .id_salt("home_last_shot_rows")
+                    .auto_shrink([false, true])
+                    .max_height(band_h)
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
+                    .show(ui, |ui| {
+                        let mut rects = Vec::new();
+                        crate::ui::replay_stats::draw_rows(
+                            ui, &cards, &rows, row_h, false, &mut rects, scale,
+                        );
+                    });
+            } else {
+                let mut rects = Vec::new();
+                crate::ui::replay_stats::draw_rows(
+                    ui, &cards, &rows, row_h, false, &mut rects, scale,
+                );
+            }
+        },
+    );
 }
 
 fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
