@@ -25,15 +25,16 @@ pub const SIDE_CAR_FILE: &str = "impact.json";
 /// writes is not read: its meaning may have moved on.
 pub const VERSION: u32 = 1;
 
-/// The GS camera's frame height the detections live in.
+/// The GS camera's frame size the detections and the contour live in.
+pub const GS_WIDTH: f32 = 640.0;
 pub const GS_HEIGHT: f32 = 480.0;
-/// The Impact Vision video's width: the GS frames after the generation
+/// The Impact Vision video's own size: the GS frames after the generation
 /// command's `transpose=3`, which maps a source pixel `(x, y)` to
 /// `(479 − y, 639 − x)` — the anti-transpose, verified against generated
 /// clips and the unit's detections on real frames (the bright ball sits at
-/// the mapped position within a few pixels in every frame checked). The
-/// video is 480×640.
+/// the mapped position within a few pixels in every frame checked).
 pub const VIDEO_WIDTH: f32 = 480.0;
+pub const VIDEO_HEIGHT: f32 = 640.0;
 
 /// A GS detection in the camera's mirrored logical space, mapped into the
 /// Impact Vision video's pixel space.
@@ -44,6 +45,13 @@ pub const VIDEO_WIDTH: f32 = 480.0;
 /// `u = 479 − y` — verified on real frames, not assumed.
 pub fn logical_to_video(x: f64, y: f64) -> [f32; 2] {
     [GS_HEIGHT - 1.0 - y as f32, x as f32]
+}
+
+/// A point in the GS camera's true image space — the clubhead contour —
+/// mapped into the Impact Vision video's pixel space. The contour is **not**
+/// mirrored; mixing the two spaces is the main coordinate trap.
+pub fn image_to_video(x: f64, y: f64) -> [f32; 2] {
+    [GS_HEIGHT - 1.0 - y as f32, GS_WIDTH - 1.0 - x as f32]
 }
 
 fn default_version() -> u32 {
@@ -74,6 +82,9 @@ pub struct OverlayFrame {
     /// The ball detection, when the unit saw the ball in this frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ball: Option<BallDot>,
+    /// The clubhead pose, when the unit saw the club in this frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub club: Option<ClubPose>,
 }
 
 /// The ball in one frame: centre and apparent radius, video pixels. The
@@ -85,6 +96,26 @@ pub struct BallDot {
     pub u: f32,
     pub v: f32,
     pub r: f32,
+}
+
+/// The clubhead pose in one frame: the three keypoints and the contour,
+/// all in the video's pixel space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClubPose {
+    /// The head centre; `None` when the detector did not see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<[f32; 2]>,
+    /// The toe keypoint; `None` when the detector did not see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toe: Option<[f32; 2]>,
+    /// The shaft-head joint keypoint; `None` when the detector did not see
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<[f32; 2]>,
+    /// The head contour: the unit's fifty points in order, closed. It is
+    /// the one detection in true image space, mapped as such.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contour: Vec<[f32; 2]>,
 }
 
 /// One shot's Impact Vision extras, as the sidecar stores them.
@@ -161,10 +192,19 @@ const BALL_COLOR: egui::Color32 = egui::Color32::from_rgb(0x45, 0xE0, 0x7A);
 fn trail_color() -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(0x45, 0xE0, 0x7A, 150)
 }
+/// The clubhead contour: magenta, as in the verified example drawings.
+const CONTOUR_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE8, 0x6C, 0xE8);
+/// The head centre: red.
+const HEAD_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x5A, 0x5A);
+/// The toe keypoint: the app's GS ring amber.
+const TOE_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFC, 0xD3, 0x4D);
+/// The shaft-head joint: cyan.
+const JOINT_COLOR: egui::Color32 = egui::Color32::from_rgb(0x67, 0xE8, 0xF0);
 
 /// Paint one tile's overlays at the frame the tile shows: the ball's
 /// detected positions up to the playhead as circles with a crosshair, joined
-/// by a thin trail that grows with playback, scrubbing and stepping.
+/// by a thin trail that grows with playback, scrubbing and stepping; and the
+/// clubhead's contour and keypoints at the playhead's very frame.
 ///
 /// `rect` is the tile's picture rect (the video letterboxed inside it),
 /// `overlay` the shot's sidecar data — its coordinates are already in the
@@ -180,9 +220,10 @@ pub fn draw_tile(
     if !toggles.ball_tracer {
         return;
     }
-    // The video's aspect is held by the letterbox, so one scale covers both
-    // axes; a degenerate rect has no picture to draw on.
-    let scale = rect.width() / VIDEO_WIDTH;
+    // The video's aspect is held by the letterbox, so both axes give the
+    // same scale; the smaller of the two is the guard against a degenerate
+    // rect. A rect with no picture has no overlay to draw.
+    let scale = (rect.width() / VIDEO_WIDTH).min(rect.height() / VIDEO_HEIGHT);
     if !(scale.is_finite() && scale > 0.0) || rect.height() <= 0.0 {
         return;
     }
@@ -215,6 +256,49 @@ pub fn draw_tile(
         let arm = (r * 0.5).max(2.0);
         painter.line_segment([c + egui::vec2(-arm, 0.0), c + egui::vec2(arm, 0.0)], stroke);
         painter.line_segment([c + egui::vec2(0.0, -arm), c + egui::vec2(0.0, arm)], stroke);
+    }
+    if toggles.clubhead {
+        // The clubhead pose of the frame at the playhead: the contour and
+        // the keypoints of that very frame — a pose, not a trail.
+        if let Some(f) = overlay.frames.iter().find(|f| (f.frame as usize) == frame) {
+            if let Some(club) = &f.club {
+                let at_p = |p: [f32; 2]| at(p[0], p[1]);
+                if club.contour.len() > 2 {
+                    let mut pts: Vec<egui::Pos2> =
+                        club.contour.iter().map(|p| at_p(*p)).collect();
+                    pts.push(pts[0]); // closed
+                    painter.add(egui::Shape::line(
+                        pts,
+                        egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), CONTOUR_COLOR),
+                    ));
+                }
+                // The head reaches the toe and the joint, as the unit sees
+                // the club's geometry.
+                let line = |a: [f32; 2], b: [f32; 2], color: egui::Color32| {
+                    painter.line_segment(
+                        [at_p(a), at_p(b)],
+                        egui::Stroke::new((1.5 * scale).clamp(1.0, 2.5), color),
+                    );
+                };
+                if let (Some(h), Some(t)) = (club.head, club.toe) {
+                    line(h, t, TOE_COLOR);
+                }
+                if let (Some(h), Some(j)) = (club.head, club.joint) {
+                    line(h, j, JOINT_COLOR);
+                }
+                let dot_r = (3.0 * scale).clamp(2.0, 5.0);
+                for (p, color) in [
+                    (club.head, HEAD_COLOR),
+                    (club.toe, TOE_COLOR),
+                    (club.joint, JOINT_COLOR),
+                ]
+                .into_iter()
+                .filter_map(|(p, color)| p.map(|p| (p, color)))
+                {
+                    painter.circle_filled(at_p(p), dot_r, color);
+                }
+            }
+        }
     }
 }
 
@@ -319,21 +403,26 @@ mod tests {
         assert!(loaded.frames.is_empty());
     }
 
-    /// The mapping, pinned to the value measured on the real clips: the
-    /// frame-0 ball of RIFF_18_12_2026_23_10_31 sits at logical
-    /// (494.5, 236.5) and its bright blob was found at video (242, 495).
+    /// The two mappings, pinned to the values measured on the real clips:
+    /// the frame-0 ball of RIFF_18_12_2026_23_10_31 sits at logical
+    /// (494.5, 236.5) and its bright blob was found at video (242, 495);
+    /// the marker test put image (10, 20) at video (459, 629).
     #[test]
-    fn the_mapping_matches_the_pixels() {
+    fn the_mappings_match_the_pixels() {
         // Mirrored logical -> video: u = 479 - y, v = x.
         let [u, v] = logical_to_video(494.5, 236.5);
         assert!((u - 242.5).abs() < 0.01 && (v - 494.5).abs() < 0.01, "{u}, {v}");
+        // True image -> video: u = 479 - y, v = 639 - x.
+        let [u, v] = image_to_video(10.0, 20.0);
+        assert!((u - 459.0).abs() < 0.01 && (v - 629.0).abs() < 0.01, "{u}, {v}");
         // Every mapped corner of a full GS frame stays inside the video.
         for (x, y) in [(0.0, 0.0), (639.0, 0.0), (0.0, 479.0), (639.0, 479.0)] {
-            let [u, v] = logical_to_video(x, y);
-            assert!(
-                (0.0..=VIDEO_WIDTH).contains(&u) && (0.0..=640.0).contains(&v),
-                "({x}, {y}) -> ({u}, {v})"
-            );
+            for [u, v] in [logical_to_video(x, y), image_to_video(x, y)] {
+                assert!(
+                    (0.0..=VIDEO_WIDTH).contains(&u) && (0.0..=VIDEO_HEIGHT).contains(&v),
+                    "({x}, {y}) -> ({u}, {v})"
+                );
+            }
         }
     }
 
@@ -350,10 +439,12 @@ mod tests {
                 OverlayFrame {
                     frame: 0,
                     ball: Some(BallDot { u: 242.5, v: 494.5, r: 25.0 }),
+                    club: None,
                 },
                 OverlayFrame {
                     frame: 11,
                     ball: Some(BallDot { u: 240.0, v: 435.0, r: 25.0 }),
+                    club: None,
                 },
             ],
         };
@@ -366,6 +457,35 @@ mod tests {
             .frames
             .iter()
             .all(|f| f.ball.is_none_or(|b| b.u.is_finite() && b.v.is_finite())));
+    }
+
+    #[test]
+    fn the_club_pose_rides_the_side_car() {
+        let guard = TempDirGuard::new("overlay-club");
+        let shots = guard.path().join("shots");
+        let stored = sample(false);
+        let overlay = ImpactOverlay {
+            version: VERSION,
+            radar_interfered: None,
+            spin_confident: None,
+            frames: vec![OverlayFrame {
+                frame: 9,
+                ball: None,
+                club: Some(ClubPose {
+                    head: Some([159.8, 224.4]),
+                    toe: Some([203.5, 260.1]),
+                    joint: None,
+                    contour: vec![[117.0, 224.0], [118.0, 225.0], [119.0, 224.0]],
+                }),
+            }],
+        };
+        save(&shots, &stored, &overlay).unwrap();
+        let loaded = load(&shots, &stored).expect("loaded");
+        assert_eq!(loaded.frames, overlay.frames);
+        let club = loaded.frames[0].club.as_ref().expect("club");
+        assert_eq!(club.head, Some([159.8, 224.4]));
+        assert_eq!(club.joint, None);
+        assert_eq!(club.contour.len(), 3);
     }
 
     /// Drawing survives every toggle and data combination — no panics on a
@@ -389,10 +509,22 @@ mod tests {
                 OverlayFrame {
                     frame: 0,
                     ball: Some(BallDot { u: 242.5, v: 494.5, r: 25.0 }),
+                    club: None,
                 },
                 OverlayFrame {
                     frame: 11,
                     ball: Some(BallDot { u: 240.0, v: 435.0, r: 25.0 }),
+                    club: Some(ClubPose {
+                        head: Some([159.8, 224.4]),
+                        toe: Some([203.5, 260.1]),
+                        joint: Some([170.0, 230.0]),
+                        contour: vec![
+                            [117.0, 224.0],
+                            [160.0, 260.0],
+                            [210.0, 224.0],
+                            [160.0, 190.0],
+                        ],
+                    }),
                 },
             ],
         };

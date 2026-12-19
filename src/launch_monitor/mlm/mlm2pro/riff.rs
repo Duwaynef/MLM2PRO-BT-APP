@@ -288,10 +288,13 @@ fn read_entry_data(data: &[u8], entry: &Entry) -> Result<Vec<u8>, String> {
 }
 
 /// Read the shot's Impact extras out of the RIFF zip's `algoResult.json`:
-/// the unit's own `IsRadarInterfered` and `isSpinConfident` flags, and the
-/// per-frame ball detections — mapped into the Impact Vision video's pixel
-/// space ([`crate::impact_overlay::logical_to_video`]) and onto the video's
-/// frame indexes, so a view never has to know the coordinate traps again.
+/// the unit's own `IsRadarInterfered` and `isSpinConfident` flags, the
+/// per-frame ball detections and the per-frame clubhead poses — all mapped
+/// into the Impact Vision video's pixel space
+/// ([`crate::impact_overlay::logical_to_video`] for the mirrored
+/// detections, [`crate::impact_overlay::image_to_video`] for the contour,
+/// which is in true image space) and onto the video's frame indexes, so a
+/// view never has to know the coordinate traps again.
 ///
 /// The frame mapping is the video assembly's own: [`extract_riff_zip`]
 /// sorts the `gscamOuts` frames by their number and renames them `00.png`
@@ -303,7 +306,9 @@ fn read_entry_data(data: &[u8], entry: &Entry) -> Result<Vec<u8>, String> {
 /// read out, logged or stored. A zip without a readable `algoResult.json`
 /// is an error; the caller treats it as "no extras for this shot".
 pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOverlay, String> {
-    use crate::impact_overlay::{logical_to_video, BallDot, ImpactOverlay, OverlayFrame};
+    use crate::impact_overlay::{
+        image_to_video, logical_to_video, BallDot, ClubPose, ImpactOverlay, OverlayFrame,
+    };
     use std::collections::BTreeMap;
 
     let data = std::fs::read(zip).map_err(|e| format!("cannot read {}: {e}", zip.display()))?;
@@ -322,17 +327,32 @@ pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOve
         .iter()
         .filter_map(|e| frame_number(&e.name))
         .collect();
+    // A detection's frame number to the video's frame index: the position
+    // of that number in the sorted list. A number the zip does not hold
+    // maps to nothing.
+    let video_index = |num: u64| numbers.iter().position(|&n| n == num as u32);
+    // One detection result's frame number, when it carries one.
+    let frame_of = |dr: &serde_json::Value| {
+        dr.get("frame")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+    };
 
-    // The ball detections, keyed by their video frame index.
     let mut by_index: BTreeMap<u32, OverlayFrame> = BTreeMap::new();
+    // The frame's entry, made when a detection first names it.
+    fn frame_at(by_index: &mut BTreeMap<u32, OverlayFrame>, index: u32) -> &mut OverlayFrame {
+        by_index.entry(index).or_insert_with(|| OverlayFrame {
+            frame: index,
+            ball: None,
+            club: None,
+        })
+    }
+
+    // The ball detections, from the ShotSummary's own list.
     if let Some(dets) = summary.get("gs Detections").and_then(|v| v.as_array()) {
         for det in dets {
             let Some(dr) = det.get("DetectionResult") else {
                 continue;
             };
-            let num = dr
-                .get("frame")
-                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
             let (Some(x), Some(y), Some(r)) = (
                 dr.get("x").and_then(|v| v.as_f64()),
                 dr.get("y").and_then(|v| v.as_f64()),
@@ -340,25 +360,61 @@ pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOve
             ) else {
                 continue;
             };
-            let Some(num) = num else { continue };
-            // The detection's frame number to the video's frame index: the
-            // position of that number in the sorted list. A number the zip
-            // does not hold maps to nothing and is dropped.
-            let Some(index) = numbers.iter().position(|&n| n == num as u32) else {
-                continue;
-            };
+            let Some(num) = frame_of(dr) else { continue };
+            let Some(index) = video_index(num) else { continue };
             let [u, v] = logical_to_video(x, y);
-            by_index
-                .entry(index as u32)
-                .or_insert_with(|| OverlayFrame {
-                    frame: index as u32,
-                    ball: None,
-                })
-                .ball = Some(BallDot {
+            frame_at(&mut by_index, index as u32).ball = Some(BallDot {
                 u,
                 v,
                 r: r as f32,
             });
+        }
+    }
+
+    // The clubhead poses, from the ClubDataSummary's own list. The three
+    // keypoints are mirrored logical space; the contour is true image
+    // space. A keypoint at -1 is the detector's "not seen".
+    if let Some(dets) = value
+        .get("ClubDataSummary")
+        .and_then(|c| c.get("gs Detections"))
+        .and_then(|v| v.as_array())
+    {
+        for det in dets {
+            let Some(dr) = det.get("DetectionResult") else {
+                continue;
+            };
+            let Some(num) = frame_of(dr) else { continue };
+            let Some(index) = video_index(num) else { continue };
+            let keypoint = |x_name: &str, y_name: &str| -> Option<[f32; 2]> {
+                let x = dr.get(x_name)?.as_f64()?;
+                let y = dr.get(y_name)?.as_f64()?;
+                (x >= 0.0 && y >= 0.0).then(|| logical_to_video(x, y))
+            };
+            let mut contour = Vec::new();
+            if let Some(pts) = dr.get("BoundaryPts").and_then(|v| v.as_array()) {
+                for p in pts {
+                    if let (Some(x), Some(y)) = (
+                        p.get("BoundaryPt")
+                            .and_then(|b| b.get("x"))
+                            .and_then(|v| v.as_f64()),
+                        p.get("BoundaryPt")
+                            .and_then(|b| b.get("y"))
+                            .and_then(|v| v.as_f64()),
+                    ) {
+                        contour.push(image_to_video(x, y));
+                    }
+                }
+            }
+            let club = ClubPose {
+                head: keypoint("HeadCenterKpntX", "HeadCenterKpntY"),
+                toe: keypoint("headToeKpntX", "headToeKpntY"),
+                joint: keypoint("ShaftHeadJointKpntX", "ShaftHeadJointKpntY"),
+                contour,
+            };
+            // An empty pose carries nothing: drop it rather than store it.
+            if club.head.is_some() || club.toe.is_some() || club.joint.is_some() || !club.contour.is_empty() {
+                frame_at(&mut by_index, index as u32).club = Some(club);
+            }
         }
     }
 
@@ -770,6 +826,68 @@ mod tests {
         assert!((b.u - 240.0).abs() < 0.01 && (b.v - 435.0).abs() < 0.01, "{b:?}");
     }
 
+    /// The clubhead poses map onto the video the same way: the keypoints
+    /// are mirrored logical (u = 479 − y, v = x), the contour true image
+    /// (u = 479 − y, v = 639 − x), a keypoint at -1 is "not seen", and a
+    /// ball and a club detection of one frame share that frame.
+    #[test]
+    fn the_club_poses_map_onto_the_video() {
+        let (_guard, dir) = temp_dir("overlay-club");
+        let algo = r#"{
+            "ShotSummary": {
+                "gs Detections": [
+                    {"DetectionResult": {"frame": 2, "x": 460.0, "y": 237.0, "r": 24.0}}
+                ]
+            },
+            "ClubDataSummary": {
+                "gs Detections": [
+                    {"DetectionResult": {
+                        "frame": 2,
+                        "time": -0.008,
+                        "HeadCenterKpntX": 224.4,
+                        "HeadCenterKpntY": 319.2,
+                        "headToeKpntX": -1.0,
+                        "headToeKpntY": -1.0,
+                        "ShaftHeadJointKpntX": 241.0,
+                        "ShaftHeadJointKpntY": 380.0,
+                        "BoundaryPts": [
+                            {"BoundaryPt": {"x": 407.0, "y": 370.0}},
+                            {"BoundaryPt": {"x": 411.0, "y": 365.0}},
+                            {"BoundaryPt": {"x": 417.0, "y": 359.0}}
+                        ]
+                    }}
+                ]
+            }
+        }"#;
+        let payloads: Vec<(&str, &[u8], u16)> = vec![
+            ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_STORED),
+            ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"p0", METHOD_STORED),
+            ("RIFF_test/gscamOuts/frame_1_exp_8_gain_1.png", b"p1", METHOD_STORED),
+            ("RIFF_test/gscamOuts/frame_2_exp_8_gain_1.png", b"p2", METHOD_STORED),
+        ];
+        let zip = build_zip(&dir, &payloads);
+        let overlay = parse_riff_overlay(&zip).expect("parse");
+        assert_eq!(overlay.frames.len(), 1);
+        let frame = &overlay.frames[0];
+        assert_eq!(frame.frame, 2);
+        // The ball and the club of frame 2 share the one video frame.
+        let b = frame.ball.expect("ball");
+        assert!((b.u - 242.0).abs() < 0.01 && (b.v - 460.0).abs() < 0.01, "{b:?}");
+        let club = frame.club.as_ref().expect("club");
+        // Head: logical (224.4, 319.2) -> video (159.8, 224.4).
+        let h = club.head.expect("head");
+        assert!((h[0] - 159.8).abs() < 0.01 && (h[1] - 224.4).abs() < 0.01, "{h:?}");
+        // A toe at -1 is the detector's "not seen".
+        assert_eq!(club.toe, None);
+        // Joint: logical (241.0, 380.0) -> video (99.0, 241.0).
+        let j = club.joint.expect("joint");
+        assert!((j[0] - 99.0).abs() < 0.01 && (j[1] - 241.0).abs() < 0.01, "{j:?}");
+        // Contour: image (407.0, 370.0) -> video (109.0, 232.0).
+        assert_eq!(club.contour.len(), 3);
+        let c0 = club.contour[0];
+        assert!((c0[0] - 109.0).abs() < 0.01 && (c0[1] - 232.0).abs() < 0.01, "{c0:?}");
+    }
+
     /// A zip whose `algoResult.json` is missing, damaged or carries no flags
     /// is an error or empty flags — never a panic, and never a wrong flag.
     #[test]
@@ -799,5 +917,79 @@ mod tests {
         let overlay = parse_riff_overlay(&zip).expect("parse");
         assert_eq!(overlay.radar_interfered, None);
         assert_eq!(overlay.spin_confident, None);
+    }
+
+    /// The parser against a **real** RIFF zip — a manual check, never run
+    /// in CI: the zip carries the unit's serial, so it never comes near the
+    /// repository. Set `MLM2PRO_REAL_RIFF_ZIP` to a zip's path (a copy, the
+    /// research ones are read-only) and the test parses it and asserts the
+    /// invariants the pixel verification established on real frames: every
+    /// mapped detection inside the video's bounds, the frames in order, the
+    /// clubhead inside its own contour. With `MLM2PRO_REAL_RIFF_OUT` set,
+    /// the parsed side car is written there for a GUI check.
+    #[test]
+    fn a_real_zip_parses_into_video_space() {
+        let Ok(zip) = std::env::var("MLM2PRO_REAL_RIFF_ZIP") else {
+            eprintln!("skipped: MLM2PRO_REAL_RIFF_ZIP not set");
+            return;
+        };
+        let overlay = parse_riff_overlay(Path::new(&zip)).expect("a real zip parses");
+        assert_eq!(overlay.version, crate::impact_overlay::VERSION);
+        assert!(
+            !overlay.frames.is_empty(),
+            "a real shot carries detections"
+        );
+        let mut last: Option<u32> = None;
+        let mut with_ball = 0;
+        let mut with_club = 0;
+        for f in &overlay.frames {
+            if let Some(l) = last {
+                assert!(f.frame > l, "the frames stay in video order");
+            }
+            last = Some(f.frame);
+            if let Some(b) = f.ball {
+                with_ball += 1;
+                assert!(b.u.is_finite() && b.v.is_finite() && b.r > 0.0, "{b:?}");
+                assert!(
+                    (0.0..=crate::impact_overlay::VIDEO_WIDTH).contains(&b.u)
+                        && (0.0..=crate::impact_overlay::VIDEO_HEIGHT).contains(&b.v),
+                    "the ball stays inside the video: {b:?}"
+                );
+            }
+            if let Some(club) = &f.club {
+                with_club += 1;
+                assert!(!club.contour.is_empty(), "a pose carries a contour");
+                for p in &club.contour {
+                    assert!(
+                        (0.0..=crate::impact_overlay::VIDEO_WIDTH).contains(&p[0])
+                            && (0.0..=crate::impact_overlay::VIDEO_HEIGHT).contains(&p[1]),
+                        "the contour stays inside the video: {p:?}"
+                    );
+                }
+                // The head centre is the contour's own middle: inside it.
+                if let Some(h) = club.head {
+                    let xs: Vec<f32> = club.contour.iter().map(|p| p[0]).collect();
+                    let ys: Vec<f32> = club.contour.iter().map(|p| p[1]).collect();
+                    let (min_x, max_x) = (
+                        xs.iter().cloned().fold(f32::INFINITY, f32::min),
+                        xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+                    );
+                    let (min_y, max_y) = (
+                        ys.iter().cloned().fold(f32::INFINITY, f32::min),
+                        ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+                    );
+                    assert!(
+                        h[0] >= min_x && h[0] <= max_x && h[1] >= min_y && h[1] <= max_y,
+                        "the head sits inside its contour: {h:?} in [{min_x},{max_x}]x[{min_y},{max_y}]"
+                    );
+                }
+            }
+        }
+        assert!(with_ball > 0 || with_club > 0, "the shot carries detections");
+        if let Ok(out) = std::env::var("MLM2PRO_REAL_RIFF_OUT") {
+            let json = serde_json::to_vec_pretty(&overlay).expect("serialize");
+            std::fs::write(&out, json).expect("write the side car for the GUI check");
+            eprintln!("side car written to {out}");
+        }
     }
 }
