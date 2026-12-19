@@ -480,10 +480,23 @@ impl Drop for ClipFrames {
         }
         let last = match self.registry_key.take() {
             Some(key) => {
-                let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-                let holders = self.shared.holders.fetch_sub(1, Ordering::SeqCst);
-                if holders == 1 {
-                    registry.remove(&key);
+                let released = {
+                    let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                    let holders = self.shared.holders.fetch_sub(1, Ordering::SeqCst);
+                    if holders == 1 {
+                        registry.remove(&key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                // The registry lock is released before this log: logging the
+                // released store measures every store, and measuring takes
+                // the registry lock again. Logging from under the lock froze
+                // the window for good — the thread waited on a mutex it
+                // already held — which is how closing a replay window with
+                // Debug logging on froze the whole app.
+                if released {
                     // The store is released: the last window let go, a new
                     // shot replaced it, or the mode changed under it. The
                     // figure after this is what the choice gave back.
@@ -497,10 +510,8 @@ impl Drop for ClipFrames {
                             if key.2 { "on" } else { "off" }
                         ),
                     );
-                    true
-                } else {
-                    false
                 }
+                released
             }
             // The test hook's reading has this handle alone.
             None => true,
@@ -1306,6 +1317,46 @@ At least one output file must be specified";
             .arg(pid.to_string())
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    /// Dropping the last handle of a registered store must not freeze while
+    /// DEBUG logging is on: logging the released store measures every store,
+    /// and measuring takes the registry lock. The drop used to log from under
+    /// that same lock — a thread locking a mutex it already holds waits for
+    /// ever — which froze the whole app whenever a replay window was closed,
+    /// re-angled or re-sized with Debug logging on. The drop runs here on its
+    /// own thread, so a freeze fails this test instead of hanging the suite.
+    #[test]
+    #[cfg(unix)]
+    fn dropping_the_last_store_handle_with_debug_logging_on_does_not_freeze() {
+        use crate::video::lock_for_tests;
+        let _hw = lock_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("clip-drop-debug");
+        let dir = guard.path().to_path_buf();
+        let stub = sharing_stub(&dir, false);
+        let path = dir.join("shot.mp4");
+        std::fs::write(&path, b"clip").unwrap();
+        // The measuring only happens with Debug on, which is how the app ran
+        // when the windows froze.
+        crate::crash::set_debug_for_tests(true);
+        let handle = ClipFrames::open_shared_with_ffmpeg(
+            &path,
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
+        let (done, reply) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(handle);
+            let _ = done.send(());
+        });
+        let finished = reply.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+        crate::crash::set_debug_for_tests(false);
+        assert!(
+            finished,
+            "dropping the last clip store froze: the registry lock was taken twice"
+        );
     }
 
     /// Two windows on the same file share the one reading: one `ffmpeg`

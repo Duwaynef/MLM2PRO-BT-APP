@@ -10,6 +10,13 @@ use std::time::Duration;
 
 static LOGGER: OnceLock<AppLogger> = OnceLock::new();
 
+/// Test hook's switch for [`debug_enabled`]: the unit-test binary installs no
+/// app logger, so code that only measures with Debug on would never run its
+/// measuring path under a test.
+#[cfg(test)]
+static DEBUG_FOR_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 thread_local! {
     /// Inside [`guard`], outside of [`unguarded`].
     static GUARDED: Cell<bool> = const { Cell::new(false) };
@@ -133,10 +140,21 @@ pub fn log_debug(text: &str) {
 /// (reading process memory, for instance) is only made when someone will see
 /// the result.
 pub fn debug_enabled() -> bool {
+    #[cfg(test)]
+    if DEBUG_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
     LOGGER
         .get()
         .map(|logger| logger.is_enabled(crate::logger::LogLevel::Debug))
         .unwrap_or(false)
+}
+
+/// Test hook: [`debug_enabled`] on for exactly the tests that ask, so the
+/// measuring paths (the video memory accounting) run under a test too.
+#[cfg(test)]
+pub(crate) fn set_debug_for_tests(on: bool) {
+    DEBUG_FOR_TESTS.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Run `f` and return its panic instead of crashing. Only for library code that
