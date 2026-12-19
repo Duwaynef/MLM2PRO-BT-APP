@@ -2154,7 +2154,21 @@ impl ReplayPlayer {
                     .monospace()
                     .strong(),
             );
-            ui.label(egui::RichText::new(self.timeline.frame_label()).weak());
+            // The frame counter is the first to go when the row gets narrow:
+            // wrapped onto a second line the fixed transport band cuts it
+            // off, so it is drawn only when it fits on this line.
+            let frame_text = self.timeline.frame_label();
+            let galley = egui::WidgetText::from(egui::RichText::new(frame_text.clone()).weak())
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::FontSelection::Default,
+                );
+            let room = ui.available_rect_before_wrap().width();
+            if galley.size().x + ui.spacing().item_spacing.x <= room {
+                ui.label(egui::RichText::new(frame_text).weak());
+            }
         });
     }
 
@@ -3957,7 +3971,9 @@ mod tests {
 
     /// The transport is drawn within the band the tiles reserve: at every
     /// window width its rows fit [`DEFAULT_TRANSPORT_H`], so the fixed space
-    /// is enough and the video never gives or takes room for it.
+    /// is enough and the video never gives or takes room for it. The narrow
+    /// end is the readout's: the frame counter hides itself when the row is
+    /// too narrow for it, so the row never wraps out of the band.
     #[test]
     fn the_transport_fits_the_space_the_tiles_reserve() {
         let temp_guard = crate::testdirs::TempDirGuard::new("player-transport-fit");
@@ -3965,7 +3981,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let shot = sample_shot("transport-fit", 1);
-        for width in [800.0f32, 1100.0, 1280.0, 1920.0, 2560.0, 3840.0] {
+        // 640 is the replay window's own minimum width; the frame counter is
+        // what gives way first on the way down to it.
+        for width in [640.0f32, 660.0, 800.0, 1100.0, 1280.0, 1920.0, 2560.0, 3840.0] {
             let mut player = ReplayPlayer::new(40, ReplayAngle::SideBySide);
             player.prefer(ReplayAngle::SideBySide, &shot);
             let ctx = egui::Context::default();
