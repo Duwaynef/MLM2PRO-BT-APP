@@ -2109,4 +2109,111 @@ mod tests {
         assert_eq!(calls.len(), 1, "the retry never started: {calls:?}");
         // The guard removes the folder, pass or fail.
     }
+
+    /// Decodes a clip's raw planes (`rgb24` or the YUV packing) through ffmpeg.
+    fn raw_planes(ffmpeg: &std::path::Path, clip: &std::path::Path, pix_fmt: &str) -> Vec<u8> {
+        let out = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(clip)
+            .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "decode to {pix_fmt} failed");
+        out.stdout
+    }
+
+    /// Mean and largest per-channel difference between two raw buffers.
+    fn channel_diff(a: &[u8], b: &[u8]) -> (f64, u8) {
+        let mut sum = 0_u64;
+        let mut max = 0_u8;
+        for (x, y) in a.iter().zip(b) {
+            let d = x.abs_diff(*y);
+            sum += d as u64;
+            max = max.max(d);
+        }
+        (sum as f64 / a.len().max(1) as f64, max)
+    }
+
+    /// The YUV→RGB conversion must land on the pixels ffmpeg's own swscale
+    /// produces for the same clip: a gentle colour-ramp field is encoded with
+    /// explicit colour metadata, decoded once to `rgb24` (ffmpeg's answer) and
+    /// once to the raw YUV planes the store holds, the planes are converted
+    /// with [`yuv420_to_rgb`], and the two are compared. The ramp keeps the
+    /// chroma gentle, so the bilinear chroma rows and swscale's nearest-chroma
+    /// rows agree to a level or two (on real footage the measured mean is
+    /// 0.77); a conversion that ignored the clip's range or matrix would land
+    /// several levels away on at least one of the three cases below, which is
+    /// what this test pins down. Skipped without ffmpeg.
+    #[test]
+    fn the_yuv_conversion_matches_ffmpegs_own_rgb_decode() {
+        let Some(ffmpeg) = crate::video::ffmpeg::find_ffmpeg_for_host() else {
+            eprintln!("no ffmpeg on this host: the pixel match is not measured");
+            return;
+        };
+        let guard = crate::testdirs::TempDirGuard::new("yuv-match");
+        let dir = guard.path().to_path_buf();
+        for (name, encode, packing, right) in [
+            (
+                "pc-bt709",
+                vec![
+                    "-pix_fmt", "yuvj420p",
+                    "-color_range", "pc",
+                    "-colorspace", "bt709",
+                ],
+                "yuvj420p",
+                YuvColor { full: true, bt709: true },
+            ),
+            // x264 spells BT.601 as `smpte170m`; the app's rules resolve it
+            // to the same limited-range, BT.601 matrix swscale then uses.
+            (
+                "tv-601",
+                vec![
+                    "-pix_fmt", "yuv420p",
+                    "-color_range", "tv",
+                    "-colorspace", "smpte170m",
+                ],
+                "yuv420p",
+                YuvColor { full: false, bt709: false },
+            ),
+            // An untagged SD clip keeps the resolution default: limited range,
+            // BT.601 — the same answer ffmpeg's swscale gives for it.
+            ("untagged", vec!["-pix_fmt", "yuv420p"], "yuv420p", YuvColor { full: false, bt709: false }),
+        ] {
+            let clip = dir.join(format!("{name}.mp4"));
+            let status = std::process::Command::new(&ffmpeg)
+                .args([
+                    "-y", "-v", "error", "-f", "lavfi",
+                    "-i", "color=c=black:s=64x48:r=10,geq=r='128+X':g='128+Y':b='128+(X+Y)/2'",
+                ])
+                .args(["-frames:v", "2"])
+                .args(&encode)
+                .arg(&clip)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{name}: the encode failed");
+            let rgb = raw_planes(&ffmpeg, &clip, "rgb24");
+            let yuv = raw_planes(&ffmpeg, &clip, packing);
+            let rgb_frame = 64 * 48 * 3;
+            let yuv_frame = rgb_frame / 2;
+            assert_eq!(rgb.len() % rgb_frame, 0, "{name}: geometry");
+            assert_eq!(yuv.len() % yuv_frame, 0, "{name}: geometry");
+            let frames = rgb.len() / rgb_frame;
+            let mut right_sum = 0_f64;
+            let mut right_max = 0_u8;
+            let mut mine = Vec::new();
+            for i in 0..frames {
+                yuv420_to_rgb(&yuv[i * yuv_frame..(i + 1) * yuv_frame], 64, 48, right, &mut mine);
+                let (m, x) = channel_diff(&rgb[i * rgb_frame..(i + 1) * rgb_frame], &mine);
+                right_sum += m;
+                right_max = right_max.max(x);
+            }
+            let right_mean = right_sum / frames as f64;
+            eprintln!("{name}: mean {right_mean:.2}, max {right_max}");
+            assert!(
+                right_mean <= 1.0,
+                "{name}: mean channel diff {right_mean:.2} against ffmpeg's rgb24"
+            );
+            assert!(right_max <= 4, "{name}: max channel diff {right_max}");
+        }
+    }
 }
