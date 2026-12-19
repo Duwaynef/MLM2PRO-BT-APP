@@ -1211,6 +1211,120 @@ fn the_units_own_distances_are_converted_and_never_sent() {
     assert!(!payload.contains("Carry") && !payload.contains("Apex"), "{payload}");
 }
 
+/// The unit's measured flight trace: when the `9044` event carries
+/// `TracePolyCoeffsXYZ` and a valid `TraceLastTime`, the shot's extras hold
+/// the measured path — in yards, like every other distance — and none of it
+/// reaches the simulator's JSON. Anything malformed, missing or durationless
+/// stays "no measured path", and the app draws what it drew before.
+#[test]
+fn the_measured_flight_trace_rides_along_and_is_never_sent() {
+    // A real shot's coefficients (a 7-iron from the 2026-12-18 session
+    // logs; the payload carries no device identity).
+    let coeffs = json!([
+        [-0.05474882945418358, 1.8920297622680664, -0.46176019310951233,
+         0.11686696857213974, -0.03519054129719734, 0.0070266579277813435,
+         -0.0005752862780354917],
+        [-0.3064577877521515, 5.563354969024658, -4.065065860748291,
+         -0.043347783386707306, 0.06105310097336769, -0.01007175538688898,
+         0.0004518457571975887],
+        [2.350374460220337, 18.62295913696289, -1.600282907485962,
+         0.3832522928714752, -0.07876066863536835, 0.013290522620081902,
+         -0.0010374371195212009]
+    ]);
+    let envelope = json!({
+        "EventID": 9044,
+        "Data": {
+            "BallSpeed": 19.07605743408203,
+            "ClubSpeed": 13.0,
+            "LaunchAngle": 16.589488983154297,
+            "LaunchDirection": -5.515398025512695,
+            "SpinRate": 3997.0,
+            "SpinAxis": 13.71433925628662,
+            "BackSpin": 3883.0,
+            "SideSpin": 947.0,
+            "Carry": 23.505056381225582,
+            "CarryTotal": 36.60356140136719,
+            "SideCarry": -1.9415355920791624,
+            "Apex": 1.901486873626709,
+            "DecentAngle": 18.948516845703125,
+            "TraceLastIndex": 55,
+            "TraceLastTime": 1.375,
+            "TracePolyCoeffsXYZ": coeffs,
+            "ValidShotParams": true
+        }
+    });
+    let shot: RdcShotParameters =
+        serde_json::from_value(rdc_payload_of(&envelope)).expect("object Data parses");
+    let msg = build_rdc_open_connect_shot(
+        12,
+        false,
+        &shot,
+        None,
+        crate::launch_monitor::mlm2pro::settings::BallType::default(),
+        super::shots::ClubSource::Shot,
+    );
+    let path = msg.lm_extras.flight_path.expect("the trace becomes a measured path");
+    assert!((path.duration_secs - 1.375).abs() < 1e-12);
+    // Yards, not metres: the wire's 2.35 m ball distance is 2.57 yd.
+    assert!((path.z[0] - 2.350374460220337 * M_TO_YD).abs() < 1e-9);
+    // The path agrees with the same event's own numbers: its landing is the
+    // carry, its highest point the apex, its sideways end the side carry
+    // (right-positive: the wire's x sign runs opposite the app's).
+    let pts = path.points(1024);
+    let end = *pts.last().unwrap();
+    let apex = pts.iter().fold(0.0_f64, |top, p| top.max(p.1));
+    assert!((end.0 - 23.505056381225582 * M_TO_YD).abs() < 0.6 * M_TO_YD);
+    assert!((apex - 1.901486873626709 * M_TO_YD).abs() < 0.01 * M_TO_YD);
+    assert!((end.2 - (-1.9415355920791624) * M_TO_YD).abs() < 0.05 * M_TO_YD);
+
+    // No trace, no duration, a malformed set: no measured path, and the
+    // shot's other values stay.
+    let mut no_trace = shot.clone();
+    no_trace.trace_poly_coeffs_xyz = None;
+    let none = build_rdc_open_connect_shot(
+        12,
+        false,
+        &no_trace,
+        None,
+        crate::launch_monitor::mlm2pro::settings::BallType::default(),
+        super::shots::ClubSource::Shot,
+    );
+    assert_eq!(none.lm_extras.flight_path, None);
+    assert_eq!(none.lm_extras.carry, msg.lm_extras.carry, "the rest stays");
+    let mut no_time = shot.clone();
+    no_time.trace_last_time = 0.0;
+    let durationless = build_rdc_open_connect_shot(
+        12,
+        false,
+        &no_time,
+        None,
+        crate::launch_monitor::mlm2pro::settings::BallType::default(),
+        super::shots::ClubSource::Shot,
+    );
+    assert_eq!(durationless.lm_extras.flight_path, None);
+    let mut malformed = shot.clone();
+    let two_rows = serde_json::Value::Array(vec![
+        serde_json::Value::Array(vec![0.0_f64; 7].into_iter().map(serde_json::Value::from).collect()),
+        serde_json::Value::Array(vec![0.0_f64; 7].into_iter().map(serde_json::Value::from).collect()),
+    ]);
+    malformed.trace_poly_coeffs_xyz = Some(two_rows);
+    let broken = build_rdc_open_connect_shot(
+        12,
+        false,
+        &malformed,
+        None,
+        crate::launch_monitor::mlm2pro::settings::BallType::default(),
+        super::shots::ClubSource::Shot,
+    );
+    assert_eq!(broken.lm_extras.flight_path, None);
+
+    // The simulator's JSON never sees the coefficients: byte for byte the
+    // message of a shot without the trace.
+    let payload = msg.build_payload(false).unwrap();
+    assert!(!payload.contains("Trace") && !payload.contains("Poly"), "{payload}");
+    assert_eq!(payload, none.build_payload(false).unwrap());
+}
+
 /// Calls production `handle_dry_swing`: sets `triggered`, disarms, clears
 /// `recent_club`, and never emits `BackendCommand::SendShot`.
 #[test]

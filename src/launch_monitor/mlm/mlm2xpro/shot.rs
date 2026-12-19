@@ -104,6 +104,8 @@ pub fn message(
             .and_then(some_if_measured)
             .map(|m| round1(m * METERS_TO_YARDS)),
         descent_angle: shot.decent_angle.and_then(some_if_measured).map(round1),
+        // This driver's shots carry no flight trace: no measured path.
+        flight_path: None,
     };
     OpenConnectApiMessage::new_shot(shot_number, pretend_sgo, ball, club, has_club)
         .with_provenance(provenance)

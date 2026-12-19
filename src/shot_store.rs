@@ -89,6 +89,16 @@ pub struct StoredShot {
     /// without a clip. Older files carry no such key and read as `None`.
     #[serde(default)]
     pub video: VideoFlag,
+    /// The swing video's impact frame, as the unit announced it with the
+    /// clip (`9012` ShotFrame): a 0-based index into the stored clip's own
+    /// frames — the stored clip is the announced file, copied verbatim, and
+    /// on every checked shot the announced frame sits within a few frames of
+    /// the clip's middle. The compare view lines two shots' Shot Vision up
+    /// at this frame instead of guessing the middle; `None` for shots
+    /// without one — older files, clips announced without it, other
+    /// sources — and those keep the middle-frame estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swing_impact_frame: Option<u32>,
     /// The shot lies in the folder of its session. Follows from where it was
     /// found, so it is not stored.
     #[serde(skip)]
@@ -112,6 +122,7 @@ impl StoredShot {
             session: String::new(),
             grouped: false,
             video: VideoFlag::None,
+            swing_impact_frame: None,
         }
     }
 
@@ -488,12 +499,19 @@ fn summarize(shots: &Path, id: String, stored: &[StoredShot]) -> (i64, SessionSu
 /// `2` = Impact Vision); `None` fills the first free slot. One shot's `9012`
 /// swing video and `9002` Impact Vision clip carry the two angles; a clip
 /// whose slot is already taken is ignored (`Ok(None)`), never overwritten.
+///
+/// `impact_frame` is the swing video's announced impact frame (the `9012`
+/// `ShotFrame`): stored with the shot when the swing clip attaches, for the
+/// compare view's alignment. `None` — no announcement, a putt, another
+/// source — leaves the shot without one, and the compare keeps its
+/// middle-frame estimate.
 pub fn attach_shot_video(
     shots: &Path,
     stored: &mut StoredShot,
     clip_fps: u32,
     cache_clip: &Path,
     angle: Option<u8>,
+    impact_frame: Option<u32>,
 ) -> Result<Option<String>, String> {
     if stored.angle1.is_some() && stored.angle2.is_some() {
         return Ok(None);
@@ -553,6 +571,12 @@ pub fn attach_shot_video(
     match slot {
         1 => updated.angle1 = Some(file_name.clone()),
         _ => updated.angle2 = Some(file_name.clone()),
+    }
+    // The swing clip's announced impact frame, when it has one: the compare
+    // view lines the shots up at it. The Impact Vision clip's impact rests
+    // on its own assumption, never on this.
+    if slot == 1 {
+        updated.swing_impact_frame = impact_frame;
     }
     if let Err(e) = save_shot(shots, &updated) {
         let _ = std::fs::remove_file(&dest_path);
@@ -645,7 +669,7 @@ mod tests {
             save_shot(&shots, shot).unwrap();
             let csv = session_csv_path(&shots, SESSION, true);
             append_session_csv(&csv, std::slice::from_ref(&shot.shot)).unwrap();
-            let name = attach_shot_video(&shots, shot, 30, &clip, None).unwrap();
+            let name = attach_shot_video(&shots, shot, 30, &clip, None, None).unwrap();
             assert_eq!(name, Some(format!("{}_angle_1.mp4", shot.id)));
         }
         let legacy = sample_shot(9, 86_400 * 3);
@@ -797,6 +821,83 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The measured flight path is stored with the shot and comes back; a
+    /// shot without one writes no key at all, and a file from before the key
+    /// existed loads as "no measured path" — old shots and other monitors
+    /// read exactly as before.
+    #[test]
+    fn the_measured_flight_path_is_stored_and_old_files_load_without_it() {
+        let (_keep, dir) = temp_shots_dir("flight-path");
+        let shots = shots_dir(&dir);
+
+        let mut with_path = sample_shot(1, 10);
+        with_path.shot.flight_path = Some(crate::flight_path::FlightPath {
+            x: [0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            y: [0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            z: [2.35, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            duration_secs: 1.375,
+        });
+        let without = sample_shot(2, 900);
+        save_shot(&shots, &with_path).expect("save with path");
+        save_shot(&shots, &without).expect("save without");
+
+        let loaded = load_shots(&shots);
+        assert_eq!(loaded.len(), 2);
+        // Newest first: the shot without a path is the newer one.
+        assert_eq!(loaded[0].shot.flight_path, None);
+        assert_eq!(loaded[1].shot.flight_path, with_path.shot.flight_path);
+
+        // The file of a shot without a path carries no key; the one with it
+        // carries the full path.
+        let plain_json =
+            std::fs::read_to_string(shots.join(&without.id).join(SHOT_META_FILE)).unwrap();
+        assert!(!plain_json.contains("flight_path"), "{plain_json}");
+        let path_json =
+            std::fs::read_to_string(shots.join(&with_path.id).join(SHOT_META_FILE)).unwrap();
+        assert!(path_json.contains("\"flight_path\""), "{path_json}");
+
+        // A hand-written file from before the key existed: it loads, and the
+        // shot reads as having no measured path.
+        let legacy_dir = shots.join("shot-20200101-000000-3");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy = serde_json::json!({
+            "id": "shot-20200101-000000-3",
+            "created_at": 1_577_836_800_i64,
+            "shot": {
+                "shot_number": 3,
+                "result": "Good",
+                "club": "7I",
+                "smash_factor": 1.2,
+                "club_speed": 90.0,
+                "ball_speed": 108.0,
+                "spin_axis": 5.0,
+                "spin_rate": 2900.0,
+                "hla": -1.0,
+                "vla": 15.0,
+                "back_spin": 2890.0,
+                "side_spin": 253.0,
+            },
+            "clip_fps": 40,
+            "angle1": null,
+            "angle2": null,
+            "session": "",
+            "video": "none",
+        });
+        std::fs::write(
+            legacy_dir.join(SHOT_META_FILE),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let all = load_shots(&shots);
+        let legacy = all
+            .iter()
+            .find(|s| s.id == "shot-20200101-000000-3")
+            .expect("the old file loads");
+        assert_eq!(legacy.shot.flight_path, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn load_shots_skips_corrupt_entries() {
         let (_keep, dir) = temp_shots_dir("corrupt");
@@ -839,7 +940,7 @@ mod tests {
 
         let clip1 = cache.join("SWING_A.mp4");
         std::fs::write(&clip1, b"fake-clip-one").unwrap();
-        let name1 = attach_shot_video(&shots, &mut stored, 30, &clip1, Some(1))
+        let name1 = attach_shot_video(&shots, &mut stored, 30, &clip1, Some(1), None)
             .expect("attach 1")
             .expect("some name");
         assert_eq!(name1, "angle_1.mp4");
@@ -848,7 +949,7 @@ mod tests {
 
         let clip2 = cache.join("SWING_B.mp4");
         std::fs::write(&clip2, b"fake-clip-two").unwrap();
-        let name2 = attach_shot_video(&shots, &mut stored, 30, &clip2, Some(2))
+        let name2 = attach_shot_video(&shots, &mut stored, 30, &clip2, Some(2), None)
             .expect("attach 2")
             .expect("some name");
         assert_eq!(name2, "angle_2.mp4");
@@ -856,7 +957,7 @@ mod tests {
         // A third clip is ignored (two angles max per shot).
         let clip3 = cache.join("SWING_C.mp4");
         std::fs::write(&clip3, b"fake-clip-three").unwrap();
-        assert!(attach_shot_video(&shots, &mut stored, 30, &clip3, None)
+        assert!(attach_shot_video(&shots, &mut stored, 30, &clip3, None, None)
             .expect("attach 3")
             .is_none());
         assert_eq!(stored.video_count(), 2);
@@ -888,7 +989,7 @@ mod tests {
 
         let impact = dir.join("RIFF_x_impact.mp4");
         std::fs::write(&impact, b"impact").unwrap();
-        let name = attach_shot_video(&shots, &mut stored, 3, &impact, Some(2))
+        let name = attach_shot_video(&shots, &mut stored, 3, &impact, Some(2), None)
             .expect("attach impact")
             .expect("some name");
         assert_eq!(name, "angle_2.mp4");
@@ -896,7 +997,7 @@ mod tests {
 
         let swing = dir.join("RIFF_x.mp4");
         std::fs::write(&swing, b"swing").unwrap();
-        let name = attach_shot_video(&shots, &mut stored, 40, &swing, Some(1))
+        let name = attach_shot_video(&shots, &mut stored, 40, &swing, Some(1), None)
             .expect("attach swing")
             .expect("some name");
         assert_eq!(name, "angle_1.mp4");
@@ -904,7 +1005,7 @@ mod tests {
         assert_eq!(stored.clip_fps, 40, "the rate of the swing video");
 
         // A duplicate swing clip is ignored, not written over angle 1.
-        assert!(attach_shot_video(&shots, &mut stored, 40, &swing, Some(1))
+        assert!(attach_shot_video(&shots, &mut stored, 40, &swing, Some(1), None)
             .expect("attach dup")
             .is_none());
         assert_eq!(std::fs::read(shot_video_path(&shots, &stored, 1).unwrap()).unwrap(), b"swing");
@@ -922,7 +1023,7 @@ mod tests {
         save_shot(&shots, &stored).expect("save");
         let clip = dir.join("RIFF_x.mp4");
         std::fs::write(&clip, b"clip").unwrap();
-        let mut attach = |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle);
+        let mut attach = |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle, None);
 
         assert!(attach(40, Some(1)).unwrap().is_some());
         assert!(attach(40, Some(1)).unwrap().is_none());
@@ -944,7 +1045,7 @@ mod tests {
         let clip = dir.join("RIFF_x.mp4");
         std::fs::write(&clip, b"clip").unwrap();
         assert_eq!(stored.angle2_clip_fps, None, "a fresh shot has none");
-        let mut attach = |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle);
+        let mut attach = |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle, None);
 
         assert!(attach(40, Some(1)).unwrap().is_some());
         assert!(attach(3, Some(2)).unwrap().is_some());
@@ -969,11 +1070,66 @@ mod tests {
         let shots = shots_dir(&dir);
         let mut stored = sample_shot(11, 1);
         save_shot(&shots, &stored).expect("save");
-        let err = attach_shot_video(&shots, &mut stored, 15, Path::new("/nonexistent/x.mp4"), None)
+        let err = attach_shot_video(&shots, &mut stored, 15, Path::new("/nonexistent/x.mp4"), None, None)
             .expect_err("must fail");
         assert!(err.contains("not a file"), "{err}");
         assert!(stored.angle1.is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The swing clip's announced impact frame is stored with the shot and
+    /// survives the round trip through the file; the Impact Vision slot
+    /// never takes one, a clip announced without one leaves the shot without
+    /// it, and a file from before the key existed reads as none.
+    #[test]
+    fn the_swing_clip_stores_its_announced_impact_frame() {
+        let (_keep, dir) = temp_shots_dir("impact-frame");
+        let shots = shots_dir(&dir);
+        let mut stored = sample_shot(13, 5);
+        save_shot(&shots, &stored).expect("save");
+        assert_eq!(stored.swing_impact_frame, None, "a fresh shot has none");
+
+        // The swing clip (slot 1) with its announced frame.
+        let swing = dir.join("RIFF_x.mp4");
+        std::fs::write(&swing, b"swing").unwrap();
+        assert!(attach_shot_video(&shots, &mut stored, 40, &swing, Some(1), Some(121))
+            .unwrap()
+            .is_some());
+        assert_eq!(stored.swing_impact_frame, Some(121));
+
+        // It survives the file.
+        let loaded = load_shots(&shots)
+            .into_iter()
+            .find(|s| s.id == stored.id)
+            .expect("loaded");
+        assert_eq!(loaded.swing_impact_frame, Some(121));
+
+        // A file from before the key existed reads as none.
+        let mut json = serde_json::to_value(&loaded).unwrap();
+        json.as_object_mut().unwrap().remove("swing_impact_frame");
+        let old: StoredShot = serde_json::from_value(json).unwrap();
+        assert_eq!(old.swing_impact_frame, None, "an older file reads as none");
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Another shot: the Impact Vision slot never takes an announced
+        // frame, and a swing clip announced without one leaves none.
+        let (_keep2, dir2) = temp_shots_dir("impact-frame-none");
+        let shots2 = shots_dir(&dir2);
+        let mut stored2 = sample_shot(14, 5);
+        save_shot(&shots2, &stored2).expect("save");
+        let impact = dir2.join("RIFF_x_impact.mp4");
+        std::fs::write(&impact, b"impact").unwrap();
+        assert!(attach_shot_video(&shots2, &mut stored2, 3, &impact, Some(2), Some(7))
+            .unwrap()
+            .is_some());
+        assert_eq!(stored2.swing_impact_frame, None, "slot 2 takes no frame");
+        let swing2 = dir2.join("RIFF_y.mp4");
+        std::fs::write(&swing2, b"swing").unwrap();
+        assert!(attach_shot_video(&shots2, &mut stored2, 40, &swing2, Some(1), None)
+            .unwrap()
+            .is_some());
+        assert_eq!(stored2.swing_impact_frame, None, "no announcement, no frame");
+        std::fs::remove_dir_all(&dir2).ok();
     }
 
     #[test]

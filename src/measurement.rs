@@ -88,6 +88,12 @@ pub struct ShotRecord {
     pub impact_horizontal: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact_vertical: Option<f64>,
+    /// The unit's measured flight path for this shot, when it sent one with
+    /// the shot: the Last Shot window's flight line draws it instead of its
+    /// estimate. `None` for shots without one — older files, other monitors,
+    /// a unit that sent no trace — and they read and draw as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flight_path: Option<crate::flight_path::FlightPath>,
 }
 
 impl ShotRecord {
@@ -351,6 +357,7 @@ mod tests {
             dynamic_loft: None,
             impact_horizontal: None,
             impact_vertical: None,
+            flight_path: None,
         };
         let csv = format_shots_csv(std::slice::from_ref(&shot));
         // The new columns trail the original ones; absent values are empty

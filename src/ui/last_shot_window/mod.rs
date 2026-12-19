@@ -8,9 +8,10 @@
 //! Only measured values are shown or drawn — nothing is estimated, and a
 //! value the unit did not measure gets no tile, no line and no label. The
 //! one exception is opt-in: `Video.LastShotFlightLine` (the Customize
-//! checkbox and the phone page's row, default off) draws the estimated ball
-//! flight line in the drawings; the setting's text is where the estimate is
-//! said, never the drawing.
+//! checkbox and the phone page's row, default off) draws the ball flight line
+//! in the drawings — the unit's measured path when the shot carries one, its
+//! estimate otherwise; the setting's text is where the estimate is said,
+//! never the drawing.
 //!
 //! What it shows and how is the user's: the Customize panel picks the
 //! values, their order and size, the arrangement of the three areas and the

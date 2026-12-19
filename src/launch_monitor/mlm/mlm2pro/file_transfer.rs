@@ -626,6 +626,9 @@ impl ShotClipSource for ZmqClipSource {
                 fps: clip.fps,
                 angle: None,
                 shot_id: None,
+                // The caller that knows the clip's meaning (the `9012` swing
+                // video, say) sets the impact frame; this is only the bytes.
+                impact_frame: None,
             })
         })
     }
