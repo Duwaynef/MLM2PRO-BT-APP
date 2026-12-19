@@ -1088,34 +1088,45 @@ impl eframe::App for AppShell {
                             }) {
                                 let mut chosen = None;
                                 let mut close = false;
+                                let mut menu_rect = egui::Rect::NOTHING;
                                 egui::Area::new(egui::Id::new("home_cards_menu"))
                                     .fixed_pos(egui::pos2(anchor.min.x, anchor.max.y + 4.0))
                                     .order(egui::Order::Tooltip)
                                     .show(egui_ctx, |ui| {
-                                        egui::Frame::popup(&egui_ctx.style()).show(ui, |ui| {
-                                            ui.set_width(170.0);
-                                            for option in crate::settings::HomeCardsState::ALL {
-                                                if ui
-                                                    .selectable_label(
-                                                        option == cards_state,
-                                                        option.label(),
-                                                    )
-                                                    .clicked()
+                                        menu_rect = egui::Frame::popup(&egui_ctx.style())
+                                            .show(ui, |ui| {
+                                                ui.set_width(170.0);
+                                                for option in crate::settings::HomeCardsState::ALL
                                                 {
-                                                    chosen = Some(option);
-                                                    close = true;
+                                                    if ui
+                                                        .selectable_label(
+                                                            option == cards_state,
+                                                            option.label(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        chosen = Some(option);
+                                                        close = true;
+                                                    }
                                                 }
-                                            }
-                                        });
+                                            })
+                                            .response
+                                            .rect
                                     });
+                                // Close only when the click *completes* outside
+                                // the menu: closing on the press frame would
+                                // swallow every option click — an option is
+                                // clicked on release, a frame or two after its
+                                // press. The same rule the Compare menu follows.
                                 let outside = egui_ctx.input(|i| {
+                                    let pos = i
+                                        .pointer
+                                        .interact_pos()
+                                        .unwrap_or(egui::pos2(-99.0, -99.0));
                                     i.key_pressed(egui::Key::Escape)
-                                        || (i.pointer.any_pressed()
-                                            && !anchor.contains(
-                                                i.pointer
-                                                    .interact_pos()
-                                                    .unwrap_or(egui::pos2(-99.0, -99.0)),
-                                            ))
+                                        || (i.pointer.any_released()
+                                            && !anchor.contains(pos)
+                                            && !menu_rect.contains(pos))
                                 });
                                 if close {
                                     if let Some(option) = chosen {
@@ -3469,6 +3480,71 @@ mod tests {
                 b.0
             );
         }
+    }
+
+    /// The top-bar cards menu closes only on a click that *completes* outside
+    /// it — the Compare menu's own rule, and the stats size menu's. Closing on
+    /// the press frame swallows the option's click: an option is clicked on
+    /// release, a frame or two after its press. So the press keeps the menu
+    /// open and the release applies the picked state.
+    #[test]
+    fn the_top_bar_cards_menu_applies_the_pick_on_release() {
+        let mut test = WindowTest::new("cards-menu");
+        test.resize(1280.0, 720.0);
+        // Open the menu under a known anchor, as the toolbar button does: the
+        // menu draws below the anchor, so an option is never inside it.
+        let anchor =
+            egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(28.0, 28.0));
+        test.egui_ctx
+            .data_mut(|d| d.insert_temp(egui::Id::new("home_cards_menu"), anchor));
+        // The Area needs a frame to register before its content is drawn.
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+
+        let current = test.ctx.get_settings().home_panels.cards_state;
+        let target = crate::settings::HomeCardsState::ALL
+            .iter()
+            .find(|o| **o != current)
+            .expect("another state exists");
+        // The option's text, in the menu below the anchor.
+        let rect_of = |test: &WindowTest, needle: &str| -> Option<egui::Rect> {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts
+                .iter()
+                .filter(|d| d.rect.min.y > anchor.max.y)
+                .find(|d| d.text == needle)
+                .map(|d| d.rect)
+        };
+        let rect = rect_of(&test, target.label()).expect("the menu lists the states");
+        let pos = rect.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        // Move onto the option, then press: the menu must stay open.
+        test.frame(vec![egui::Event::PointerMoved(pos)]);
+        test.frame(vec![button(true)]);
+        assert!(
+            test.egui_ctx
+                .data(|d| d
+                    .get_temp::<egui::Rect>(egui::Id::new("home_cards_menu")))
+                .is_some(),
+            "the press closed the menu before the option's click completed"
+        );
+        // Release: the click completes, the state applies, the menu closes.
+        test.frame(vec![button(false)]);
+        test.frame(Vec::new());
+        assert_eq!(test.ctx.get_settings().home_panels.cards_state, *target);
+        assert!(
+            test.egui_ctx
+                .data(|d| d
+                    .get_temp::<egui::Rect>(egui::Id::new("home_cards_menu")))
+                .is_none(),
+            "the menu closes once the pick is applied"
+        );
     }
 
     /// An app whose windows are drawn by [`use_fake_windows`].
