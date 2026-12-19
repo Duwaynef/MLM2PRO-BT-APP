@@ -1,13 +1,7 @@
-//! Shared [`ReplayPlayer`] engine for persisted shot clips: the one reading
-//! of each clip's file — the [`ClipFrames`] the registry shares between every
-//! window that shows it — is the only frame source. A player is a **cursor**
-//! over those frames: playback walks the clip's own frame interval through
-//! the store, every window that shows the shot draws the same frames from the
-//! same decode, and a window that is paused or scrubbed keeps its own
-//! playhead without touching the others or starting another process.
+//! Shared 2-pump [`ReplayPlayer`] engine for persisted shot clips.
 //!
-//! * both video angles (Shot Vision / Impact Vision / both), read from the
-//!   `shots/<id>/angle_*.mp4` clips by one `ffmpeg` subprocess each,
+//! * both video angles (Shot Vision / Impact Vision / both), decoded from the
+//!   `shots/<id>/angle_*.mp4` clips by `ffmpeg` subprocesses,
 //! * the phone player's controls, in the theme's colours: a round
 //!   **Play / Pause** button, a slim seek bar with the played part filled and
 //!   a round handle (the whole row is the drag area); the frame number lives
@@ -16,13 +10,10 @@
 //!   scrubbing through impact, the speeds (0.1x / 0.25x / 0.5x / 1.0x) as one
 //!   segmented pill, and a round **loop** toggle.
 //!
-//! Playback starts with the first frame the decode delivers, not with the
-//! whole file: while the decoder is still behind the playhead the tile holds
-//! its last picture and the clock waits for a clip that has not begun. A clip
-//! too large for the store's 512 MiB cap is kept in a lower resolution — the
-//! one reading shows it at that resolution — and a window that is paused,
-//! stopped, stepped or scrubbed on it gets its one frame again sharp, from a
-//! short-lived single-frame decode ([`crate::video::SharpFrame`]).
+//! Playback comes from the pumps, in the clip's own resolution. Scrubbing and
+//! stepping show the frames [`ClipFrames`] holds in memory, so the picture
+//! follows the seek bar while it is dragged. If a clip is too large to be held
+//! in full resolution, a pump adds the sharp frame once the bar stands still.
 //!
 //! The standalone replay window and [`crate::ui::replay_browser`] share it, so
 //! playback, dual-angle sync, paused stepping, click-seeking, and EOF restart
@@ -39,7 +30,8 @@ use crate::ui::video_tiles::{
     TILE_HEADER_H,
 };
 use crate::video::{
-    ClipFrames, ClipInfo, ClipReading, PumpStatus, ReplayTimeline, REPLAY_SPEEDS, SharpFrame,
+    ClipFrames, ClipInfo, FramePump, PumpStatus, ReplayTimeline, DEFAULT_HEIGHT, DEFAULT_WIDTH,
+    REPLAY_SPEEDS,
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -194,73 +186,57 @@ fn frame_at(seconds: f64, fps: f64) -> usize {
     (seconds * fps + 1e-6).floor().max(0.0) as usize
 }
 
-/// A replay tile's texture and geometry.
+/// A replay tile's texture, geometry, and paused-preview gate.
 #[derive(Default)]
 struct ReplayTile {
     tex: Option<egui::TextureHandle>,
     size: [usize; 2],
+    /// When paused and seeking/stepping, allow the newly spawned decoder to
+    /// upload one frame at the target timestamp and then pause automatically.
+    preview_pending: bool,
 }
 
 impl ReplayTile {
     fn clear_texture(&mut self) {
         self.tex = None;
         self.size = [0, 0];
+        self.preview_pending = false;
     }
 
-    /// Put the frame of `clip` at `seconds` on the tile, when the reading has
-    /// it. The one reading of the file is the tile's only source: playback
-    /// and scrubbing alike walk its frames. Returns whether the frame was
-    /// missing, so the caller can wait for it.
-    fn show_frame(
-        &mut self,
-        ctx: &egui::Context,
-        id: &str,
-        clip: Option<&ClipFrames>,
-        seconds: f64,
-        fallback_fps: f64,
-    ) -> bool {
-        let Some(clip) = clip else {
-            return true;
+    /// Take the next frame while playing, or the one a paused seek or step
+    /// waits for, and then pause again.
+    fn next_picture(&mut self, ctx: &egui::Context, id: &str, pump: &FramePump, playing: bool) {
+        if !playing && !self.preview_pending {
+            return;
+        }
+        let Some(frame) = pump.next_replay_frame() else {
+            return;
         };
-        // The two clips have different frame rates: 40 and 3 fps.
-        let fps = clip.info().map_or(fallback_fps, |info| info.fps as f64);
-        match clip.frame(frame_at(seconds, fps)) {
-            Some(frame) => {
-                upload_texture(ctx, id, &mut self.tex, &mut self.size, &frame);
-                false
-            }
-            None => true,
+        upload_texture(ctx, id, &mut self.tex, &mut self.size, &frame);
+        if !playing && self.preview_pending {
+            self.preview_pending = false;
+            pump.set_paused(true);
         }
     }
 }
 
-/// The tile's status line, in the pump's words: what the clip's reading is
-/// doing until the first picture is up.
-fn tile_status(clip: Option<&ClipFrames>) -> PumpStatus {
-    match clip.map(ClipFrames::reading) {
-        Some(ClipReading::Failed) => PumpStatus::Failed("the clip could not be read".into()),
-        Some(ClipReading::Read) | Some(ClipReading::Reading) => PumpStatus::Running,
-        Some(ClipReading::Starting) => PumpStatus::Starting,
-        None => PumpStatus::Stopped,
-    }
-}
-
-/// Shared replay playback controller used by both the standalone Shot Replay
-/// viewport and the inline Shot Replays tab: a cursor over the one reading of
-/// each clip's file.
+/// Shared 2-pump replay playback controller used by both the standalone
+/// Shot Replay viewport and the inline Shot Replays tab.
 pub(crate) struct ReplayPlayer {
     pub angle: ReplayAngle,
     /// What to show of shots that have it.
     preferred: ReplayAngle,
     /// The angle the user has just chosen, see [`Self::take_picked`].
     picked: Option<ReplayAngle>,
-    /// The slot of a clip that arrived while the shot is playing, as soon as
-    /// its properties are read: the store reads it by itself from the moment
-    /// it opens, so joining is only a matter of waiting for that reading.
+    /// The slot of a clip that arrived while the shot is playing and whose
+    /// pump is to start in its own pane, as soon as its properties are read.
     pending_join: Option<u8>,
     /// When [`Self::pending_join`] was asked for: the probe is a short
     /// `ffmpeg -i`, and a hang must not hold the join forever.
     pending_join_since: Option<Instant>,
+    /// How often each pump has been restarted from its position after a
+    /// stall; past two the pump fails and the playback ends cleanly.
+    stall_restarts: [u8; 2],
     pub playing: bool,
     /// The round loop toggle: at the end the clip starts over instead of
     /// stopping (off, as it always was, until asked for).
@@ -270,9 +246,13 @@ pub(crate) struct ReplayPlayer {
     /// Start playing as soon as the clip can be read.
     play_when_ready: bool,
     pub timeline: ReplayTimeline,
+    /// Angle 1 (or single-view Angle 2) decoder.
+    pump_a: FramePump,
+    /// Angle 2 decoder (Side by side).
+    pump_b: FramePump,
     tile_a: ReplayTile,
     tile_b: ReplayTile,
-    /// The clips of `tile_a` and `tile_b`: the shared readings of their files.
+    /// The clips of `tile_a` and `tile_b`.
     clip_a: Option<ClipFrames>,
     clip_b: Option<ClipFrames>,
     /// Shot shown last, and whether it had a clip for each angle.
@@ -286,13 +266,6 @@ pub(crate) struct ReplayPlayer {
     scrubbing: Option<bool>,
     /// When the seek bar last moved, until the frame there was sharpened.
     sharpen_since: Option<Instant>,
-    /// The one-shot sharp decodes of the tiles' frames, while they run: the
-    /// sharp picture of a clip too large for the store to hold at full
-    /// resolution.
-    sharp: [Option<SharpFrame>; 2],
-    /// Set when the window paused out of sight (the alignment window's tab
-    /// switch): the sharp frame is due the next time the player renders.
-    sharpen_on_render: bool,
     /// Size of a tile on the screen, in pixels.
     tile_px: egui::Vec2,
     /// True once playback ended at EOF (even if the clip finished earlier than
@@ -320,11 +293,14 @@ impl ReplayPlayer {
             picked: None,
             pending_join: None,
             pending_join_since: None,
+            stall_restarts: [0, 0],
             playing: false,
             looping: false,
             autoplay: false,
             play_when_ready: false,
             timeline: ReplayTimeline::new(NOMINAL_CLIP_SECS, fps.max(1) as f64),
+            pump_a: FramePump::default(),
+            pump_b: FramePump::default(),
             tile_a: ReplayTile::default(),
             tile_b: ReplayTile::default(),
             clip_a: None,
@@ -334,8 +310,6 @@ impl ReplayPlayer {
             still_wanted: false,
             scrubbing: None,
             sharpen_since: None,
-            sharp: [None, None],
-            sharpen_on_render: false,
             tile_px: egui::Vec2::ZERO,
             reached_eof: false,
             last_tick: None,
@@ -399,14 +373,11 @@ impl ReplayPlayer {
     }
 
     /// A decoder is producing frames or is about to: the popup's safety cap
-    /// never cuts this off, however long the popup has been open. A clip the
-    /// reading failed on never comes back, so it does not hold the cap off.
+    /// never cuts this off, however long the popup has been open.
     pub(crate) fn playing_frames(&self) -> bool {
         self.playing
-            && [&self.clip_a, &self.clip_b]
-                .into_iter()
-                .flatten()
-                .any(|clip| clip.reading() != ClipReading::Failed)
+            && (self.pump_a.status().is_live()
+                || (self.angle == ReplayAngle::SideBySide && self.pump_b.status().is_live()))
     }
 
     /// Only the video, filling `area`, for [`crate::ui::replay_popup`].
@@ -419,7 +390,7 @@ impl ReplayPlayer {
         layout: ReplayLayout,
     ) {
         self.show_new_clips(shot, shots_dir);
-        // The angle stays what the user or the record picked; the readings
+        // The angle stays what the user or the record picked; the pumps
         // themselves only ever open clips whose files are really there
         // (open_clips), so a lost file shows as a missing picture, not as a
         // silently switched mode.
@@ -441,16 +412,12 @@ impl ReplayPlayer {
         };
         self.tile_px = a.size() * ui.ctx().pixels_per_point();
         let playing = self.playing;
-        let seconds = self.timeline.position;
-        let fps = self.timeline.fps;
         let tiles = [
-            (&mut self.tile_a, self.clip_a.as_ref(), a, "popup_a"),
-            (&mut self.tile_b, self.clip_b.as_ref(), b, "popup_b"),
+            (&mut self.tile_a, &self.pump_a, a, "popup_a"),
+            (&mut self.tile_b, &self.pump_b, b, "popup_b"),
         ];
-        for (tile, clip, rect, id) in tiles.into_iter().take(if both { 2 } else { 1 }) {
-            if playing {
-                tile.show_frame(ui.ctx(), id, clip, seconds, fps);
-            }
+        for (tile, pump, rect, id) in tiles.into_iter().take(if both { 2 } else { 1 }) {
+            tile.next_picture(ui.ctx(), id, pump, playing);
             let Some(tex) = &tile.tex else { continue };
             let [w, h] = tex.size();
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
@@ -491,7 +458,7 @@ impl ReplayPlayer {
             return;
         }
         self.show_new_clips(shot, shots_dir);
-        // The angle stays what the user or the record picked; the readings
+        // The angle stays what the user or the record picked; the pumps
         // themselves only ever open clips whose files are really there
         // (open_clips), so a lost file shows as a missing picture, not as a
         // silently switched mode.
@@ -544,12 +511,14 @@ impl ReplayPlayer {
             if !self.playing {
                 self.tile_a.clear_texture();
                 self.tile_b.clear_texture();
+                self.pump_a.stop();
+                self.pump_b.stop();
                 self.still_wanted = true;
                 self.play_when_ready |= self.autoplay && self.reached_eof;
                 return;
             }
             // Playing: the picture goes on and the panes re-pack around it;
-            // nothing is cleared and the running reading is not restarted.
+            // nothing is cleared and the running pump is not restarted.
         }
         if !self.playing {
             // A clip that arrives after the end replays the shot from the
@@ -579,35 +548,32 @@ impl ReplayPlayer {
         self.angle = self.opening_angle(self.preferred, shot);
     }
 
-    /// Pause playback without tearing down the reading or losing the timeline
-    /// position: the one decode of each file goes on for the other windows,
-    /// and this window keeps its playhead where it is.
+    /// Pause playback without tearing down decoders or losing the timeline position.
     pub(crate) fn pause(&mut self) {
         self.playing = false;
         self.timeline.playing = false;
+        self.tile_a.preview_pending = false;
+        self.tile_b.preview_pending = false;
+        self.pump_a.set_paused(true);
+        self.pump_b.set_paused(true);
         self.last_tick = None;
     }
 
-    /// Pause while out of sight — the alignment window's tab switch: no
-    /// decode for a window nobody sees; the sharp frame is due the next time
-    /// the player renders.
-    pub(crate) fn pause_hidden(&mut self) {
-        self.pause();
-        self.sharpen_on_render = true;
-    }
-
-    /// Stop playback and reset the position to `0.0`. The readings stay open
-    /// for the other windows that show the same files.
+    /// Stop both decoders and reset playback position to `0.0`.
     pub(crate) fn stop(&mut self) {
+        self.pump_a.stop();
+        self.pump_b.stop();
         self.playing = false;
         self.pending_join = None;
         self.pending_join_since = None;
-        self.cancel_sharp();
-        self.sharpen_on_render = false;
+        self.stall_restarts = [0, 0];
         self.timeline.playing = false;
+        self.tile_a.preview_pending = false;
+        self.tile_b.preview_pending = false;
         self.still_wanted = false;
         self.play_when_ready = false;
         self.scrubbing = None;
+        self.sharpen_since = None;
         self.reached_eof = false;
         self.last_tick = None;
         self.timeline.seek(0.0);
@@ -619,7 +585,7 @@ impl ReplayPlayer {
         (self.clip_a, self.clip_b, self.clips_of) = (None, None, None);
     }
 
-    /// The clip slot each tile shows for the current angle.
+    /// The clip slot each pump shows for the current angle.
     fn slots_for_angle(&self) -> [Option<u8>; 2] {
         match self.angle {
             ReplayAngle::Angle1 => [Some(1), None],
@@ -628,68 +594,26 @@ impl ReplayPlayer {
         }
     }
 
-    /// How the reading of every clip the current angle shows stands: a slot
-    /// whose clip file is not there shows nothing and is not a reading.
-    fn shown_readings(&self, shot: &StoredShot, shots_dir: &Path) -> Vec<ClipReading> {
+    /// Whether every clip the current angle shows has ended: a pump that
+    /// finished (or can no longer produce frames) with nothing buffered, or a
+    /// slot whose clip file is not there. Side by side ends with the longer
+    /// clip; the one that finished first holds its last frame until then.
+    fn all_pumps_done(&self, shot: &StoredShot, shots_dir: &Path) -> bool {
+        let pumps = [&self.pump_a, &self.pump_b];
         self.slots_for_angle()
             .into_iter()
-            .zip([&self.clip_a, &self.clip_b])
-            .filter(|(slot, _)| slot.is_some_and(|slot| shot.clip_available(shots_dir, slot)))
-            .filter_map(|(_, clip)| clip.as_ref().map(ClipFrames::reading))
-            .collect()
-    }
-
-    /// Whether the clock runs: any clip the angle shows can still put a
-    /// picture up — reading or read. A clip that has not started yet holds
-    /// the clock, as a pump that was still Starting did; a failed one never
-    /// lets it run. Side by side keeps going after the shorter clip has
-    /// ended: the one that ended first holds its last frame.
-    fn clock_runs(&self, shot: &StoredShot, shots_dir: &Path) -> bool {
-        self.shown_readings(shot, shots_dir)
-            .iter()
-            .any(|r| matches!(r, ClipReading::Reading | ClipReading::Read))
-    }
-
-    /// Whether playback has ended: every clip of the angle has settled and
-    /// the position is at the end of the longest clip that can still show
-    /// picture — or every clip of the angle failed. A failed clip holds no
-    /// frames, and the playback does not wait for its nominal end: as the
-    /// pumps' ended set did, a failed one was done at once while the healthy
-    /// clip went on to its own end. A decoder still behind the playhead holds
-    /// the end back, as a pump that had not finished did.
-    fn playback_ended(&self, shot: &StoredShot, shots_dir: &Path) -> bool {
-        let shown: Vec<&ClipFrames> = self
-            .slots_for_angle()
-            .into_iter()
-            .zip([&self.clip_a, &self.clip_b])
-            .filter(|(slot, _)| slot.is_some_and(|slot| shot.clip_available(shots_dir, slot)))
-            .filter_map(|(_, clip)| clip.as_ref())
-            .collect();
-        if shown.is_empty() {
-            // Nothing shown: as before, the playback ends at once.
-            return true;
-        }
-        if shown.iter().all(|c| c.reading() == ClipReading::Failed) {
-            return true;
-        }
-        let settled = shown
-            .iter()
-            .all(|c| matches!(c.reading(), ClipReading::Read | ClipReading::Failed));
-        if !settled {
-            return false;
-        }
-        // The end is the longest clip that can show picture.
-        let end = shown
-            .iter()
-            .filter(|c| c.reading() != ClipReading::Failed)
-            .filter_map(|c| c.duration())
-            .reduce(f64::max);
-        match end {
-            Some(end) => self.timeline.position >= end,
-            // A settled, non-failed clip always has a length; without one
-            // there is no picture to hold the end.
-            None => true,
-        }
+            .zip(pumps)
+            .all(|(slot, pump)| {
+                let present =
+                    slot.is_some_and(|slot| shot.clip_available(shots_dir, slot));
+                !present
+                    || (matches!(
+                        pump.status(),
+                        PumpStatus::Finished
+                            | PumpStatus::Failed(_)
+                            | PumpStatus::FfmpegMissing
+                    ) && pump.buffered().0 == 0)
+            })
     }
 
     /// Open the clips the current angle shows, unless they are.
@@ -712,6 +636,13 @@ impl ReplayPlayer {
         };
         (self.clip_a, self.clip_b) = (open(slots[0]), open(slots[1]));
         self.clips_of = Some(wanted);
+        // A clip opened while the shot plays is held from its first frame:
+        // the pump shows it, and the cache must not decode the same file a
+        // second time at once.
+        let decoding = !self.playing && !self.play_when_ready;
+        for clip in [&self.clip_a, &self.clip_b].into_iter().flatten() {
+            clip.set_decoding(decoding);
+        }
     }
 
     /// Give the timeline the clips' real length and frame rate. Side by side
@@ -760,27 +691,28 @@ impl ReplayPlayer {
         self.still_wanted = missing;
     }
 
-    /// The position was changed by the user and stays there for now: the
-    /// still at it comes from the store, and playing goes on from there. A
-    /// clip too large for the store gets its frame sharp, from a short-lived
-    /// single-frame decode.
+    /// The position was changed by the user and stays there for now.
     fn settle(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: &egui::Context) {
         self.reached_eof = false;
         if self.playing {
-            self.start_playback(shot, shots_dir);
+            self.start_pumps(shot, shots_dir);
             return;
         }
-        self.cancel_sharp();
         self.open_clips(shot, shots_dir, Some(ctx));
+        self.pump_a.stop();
+        self.pump_b.stop();
         self.show_still(ctx);
-        self.sharpen(shot, shots_dir, Some(ctx));
+        self.sharpen(shot, shots_dir);
     }
 
-    /// Stop the sharp decodes that run: the position or the playback moved
-    /// on, and the store's frame stands in until the next settle.
-    fn cancel_sharp(&mut self) {
-        self.sharp = [None, None];
+    /// Let a decoder show the current frame if the one in memory is too small.
+    fn sharpen(&mut self, shot: &StoredShot, shots_dir: &Path) {
         self.sharpen_since = None;
+        let width = self.shown_width();
+        let clips = [&self.clip_a, &self.clip_b];
+        if !clips.into_iter().flatten().all(|c| c.is_sharp(width)) {
+            self.start_pumps(shot, shots_dir);
+        }
     }
 
     /// Pixels a clip's width takes on the screen, at most.
@@ -791,8 +723,8 @@ impl ReplayPlayer {
         }
     }
 
-    /// Size to decode a clip in: its own, or what the window shows of it.
-    /// 1080p at least, so that enlarging the window does no harm.
+    /// Size to decode a clip in: its own, or what the window shows of it. 1080p
+    /// at least, so that enlarging the window does no harm.
     fn decode_size(&self, info: ClipInfo) -> (u32, u32) {
         let (w, h) = (info.width as f32, info.height as f32);
         let shown = (self.tile_px.x / w).min(self.tile_px.y / h);
@@ -804,71 +736,39 @@ impl ReplayPlayer {
         (even(w), even(h))
     }
 
-    /// Let a one-shot decode show the current frame when the one in memory is
-    /// too small: the sharp picture a paused, stopped, stepped or scrubbed
-    /// window shows for a clip too large for the store. The bar's own debounce
-    /// lives in [`Self::render_transport`]; a settle sharpens at once.
-    fn sharpen(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: Option<&egui::Context>) {
-        self.sharpen_since = None;
-        let shown = self.shown_width();
-        for (i, slot) in self.slots_for_angle().into_iter().enumerate() {
-            // A decode of this tile already runs: its frame is on its way.
-            if self.sharp[i].is_some() {
-                continue;
-            }
-            let Some(slot) = slot else { continue };
-            let held = if i == 0 { &self.clip_a } else { &self.clip_b };
-            let Some(clip) = held.as_ref() else { continue };
-            // The store's frame is sharp enough for the tile: nothing to add.
-            if clip.is_sharp(shown) {
-                continue;
-            }
-            let Some(info) = clip.info() else { continue };
-            let Some(path) = shot_store::shot_video_path(shots_dir, shot, slot) else {
-                continue;
-            };
-            let (width, height) = self.decode_size(info);
-            let fps = info.fps;
-            let index = frame_at(self.timeline.position, fps as f64);
-            let ctx = ctx.cloned();
-            let preview = SharpFrame::open(&path, index, width, height, fps, move || {
-                if let Some(ctx) = &ctx {
-                    ctx.request_repaint();
-                }
-            });
-            if i == 0 {
-                self.sharp[0] = preview;
-            } else {
-                self.sharp[1] = preview;
-            }
-        }
-    }
-
-    /// `true` when the next Play press should rewind to `0.0` before starting
-    /// (nominal end, or an earlier end the playback reached).
+    /// `true` when the next Play press should rewind to `0.0` before launching
+    /// decoders (nominal end, pump `Finished`, or an earlier clip EOF).
     pub(crate) fn should_restart_from_zero(&self) -> bool {
-        self.reached_eof || self.timeline.position >= self.timeline.duration
+        self.reached_eof
+            || self.timeline.position >= self.timeline.duration
+            || matches!(self.pump_a.status(), PumpStatus::Finished)
+            || (self.angle == ReplayAngle::SideBySide
+                && matches!(self.pump_b.status(), PumpStatus::Finished))
     }
 
-    /// `true` while the playback can still change the picture: playing,
-    /// waiting to start, waiting for a frame the reading has not reached, or
-    /// waiting for a sharp frame or a settled seek bar.
+    /// `true` while decoders are actively producing frames or waiting for a
+    /// paused seek/step preview frame.
     pub(crate) fn needs_repaint(&self) -> bool {
         self.playing
             || self.play_when_ready
             || self.still_wanted
             || self.sharpen_since.is_some()
-            || self.sharp.iter().any(Option::is_some)
+            || self.tile_a.preview_pending
+            || self.tile_b.preview_pending
+            || (self.pump_a.is_running() && !self.pump_a.is_paused())
+            || (self.pump_b.is_running() && !self.pump_b.is_paused())
     }
 
     /// How long to wait before the next repaint while [`Self::needs_repaint`]:
-    /// the clip's own frame interval while it plays, and the fast minimum
-    /// while a frame is still missing or a sharp frame is on its way — those
-    /// appear the moment the decoder delivers them, not one frame later.
+    /// the clip's own frame interval while it plays or waits for a picture,
+    /// and the fast minimum while a frame is still missing, a preview is
+    /// pending or a sharpen is due — those appear the moment the decoder
+    /// delivers them, not one frame later.
     fn repaint_after(&self) -> Duration {
         if self.still_wanted
             || self.sharpen_since.is_some()
-            || self.sharp.iter().any(Option::is_some)
+            || self.tile_a.preview_pending
+            || self.tile_b.preview_pending
         {
             return REPAINT_MIN;
         }
@@ -881,72 +781,151 @@ impl ReplayPlayer {
         self.playing = false;
         self.timeline.playing = false;
         self.reached_eof = true;
+        self.tile_a.preview_pending = false;
+        self.tile_b.preview_pending = false;
+        self.pump_a.set_paused(true);
+        self.pump_b.set_paused(true);
         self.last_tick = None;
     }
 
-    /// Pure timeline advancement helper: the caller decides whether the clock
-    /// runs (a clip of the angle can show a picture), the timeline plays.
-    fn advance_timeline(&mut self, dt: f64) {
+    /// Pure timeline advancement helper: advances only when playing AND a
+    /// pump of the angle has delivered at least one frame (`PumpStatus::Running`).
+    fn advance_timeline_if_running(&mut self, dt: f64, pump_a_running: bool) -> bool {
+        if !self.playing || !pump_a_running {
+            return false;
+        }
         self.timeline.playing = true;
-        self.timeline.advance(dt);
+        self.timeline.advance(dt)
     }
 
-    /// Set up playback of the current angle at `self.timeline.position`: the
-    /// clips open — the one reading of each file is already running or starts
-    /// now — and the timeline takes their real length. There is nothing to
-    /// launch: the picture walks the frames the reading fills. Playback walks
-    /// the store: the sharp decodes of a paused window end, and a reading
-    /// that failed starts over, as the pump did when Play found it not
-    /// running.
-    pub(crate) fn start_playback(&mut self, shot: &StoredShot, shots_dir: &Path) {
-        self.cancel_sharp();
-        self.retry_failed_readings(shot, shots_dir);
+    /// Arm paused-preview state for newly spawned decoders when seeking or
+    /// stepping while paused.
+    fn arm_paused_preview(&mut self, started_a: bool, started_b: bool) {
+        self.tile_a.preview_pending = started_a;
+        self.tile_b.preview_pending = started_b;
+        if !started_a {
+            self.pump_a.set_paused(true);
+        }
+        if !started_b {
+            self.pump_b.set_paused(true);
+        }
+    }
+
+    /// (Re)start decoders for the current angle at `self.timeline.position`.
+    pub(crate) fn start_pumps(&mut self, shot: &StoredShot, shots_dir: &Path) {
         self.open_clips(shot, shots_dir, None);
+        let infos =
+            [&self.clip_a, &self.clip_b].map(|c| c.as_ref().and_then(ClipFrames::wait_info));
+        let sizes = infos.map(|info| info.map(|info| self.decode_size(info)));
         self.sync_timeline();
         self.still_wanted = false;
-        // A full restart covers any clip that was waiting to join.
+        // A little early, so that rounding cannot skip the frame.
+        let start = ((self.frame_index() as f64 - 0.25) / self.timeline.fps).max(0.0);
+
+        let slots = self.slots_for_angle();
+        let pumps = [&mut self.pump_a, &mut self.pump_b];
+        let mut started = [false; 2];
+        for (i, pump) in pumps.into_iter().enumerate() {
+            let path = slots[i].and_then(|slot| shot_store::shot_video_path(shots_dir, shot, slot));
+            let Some(path) = path else {
+                pump.stop();
+                continue;
+            };
+            let (width, height, fps) = infos[i].map_or(
+                (DEFAULT_WIDTH, DEFAULT_HEIGHT, shot.clip_fps.max(1)),
+                |info| {
+                    let (width, height) = sizes[i].unwrap_or((info.width, info.height));
+                    (width, height, info.fps)
+                },
+            );
+            started[i] = pump
+                .start_file(&path.to_string_lossy(), start, width, height, fps)
+                .is_ok();
+        }
+        let [started_a, started_b] = started;
+
+        self.pump_a.set_speed(self.timeline.speed);
+        self.pump_b.set_speed(self.timeline.speed);
+
+        if self.playing {
+            self.tile_a.preview_pending = false;
+            self.tile_b.preview_pending = false;
+            self.pump_a.set_paused(false);
+            self.pump_b.set_paused(false);
+        } else {
+            self.arm_paused_preview(started_a, started_b);
+        }
+
+        // A full restart covers any clip that was waiting to join, and the
+        // stall restarts start over with the new run.
         self.pending_join = None;
         self.pending_join_since = None;
+        self.stall_restarts = [0, 0];
         self.reached_eof = false;
         self.last_tick = None;
     }
 
-    /// A reading that failed is terminal for the handles holding it; playback
-    /// starts the file again, as the pump did: the failed handles give way to
-    /// fresh readings, the working ones stay.
-    fn retry_failed_readings(&mut self, shot: &StoredShot, shots_dir: &Path) {
-        let failed = |clip: &Option<ClipFrames>| {
-            clip.as_ref().is_some_and(|c| c.reading() == ClipReading::Failed)
-        };
-        if !(failed(&self.clip_a) || failed(&self.clip_b)) {
-            return;
-        }
-        for (i, slot) in self.slots_for_angle().into_iter().enumerate() {
-            let held = if i == 0 { &self.clip_a } else { &self.clip_b };
-            if !failed(held) {
-                continue;
-            }
-            let Some(slot) = slot else { continue };
-            let Some(path) = shot_store::shot_video_path(shots_dir, shot, slot) else {
-                continue;
-            };
-            // open starts the file again: a failed reading is never adopted.
-            let fresh = ClipFrames::open(&path, || {});
-            if i == 0 {
-                self.clip_a = Some(fresh);
-            } else {
-                self.clip_b = Some(fresh);
-            }
-        }
+    /// Start the pump of a clip that arrived while the shot was playing, in
+    /// the pane the side-by-side layout gives its slot, from its own start:
+    /// the pump that is running is not touched, so the picture goes on. A
+    /// clip that cannot be read fails into the ended set, and the playback
+    /// ends with the clip that can.
+    /// The geometry a pump for `slot` starts with: what the clip measured,
+    /// else this run's defaults and the shot's rate.
+    fn pump_geometry(&self, shot: &StoredShot, slot: u8) -> (u32, u32, u32) {
+        (if slot == 1 { &self.clip_a } else { &self.clip_b })
+            .as_ref()
+            .and_then(ClipFrames::info)
+            .map_or(
+                (DEFAULT_WIDTH, DEFAULT_HEIGHT, shot.clip_fps.max(1)),
+                |info| {
+                    let (width, height) = self.decode_size(info);
+                    (width, height, info.fps)
+                },
+            )
     }
 
-    /// The loop toggle sent the clip to its end: start it over and go on. The
-    /// frames are all in the store; nothing is re-decoded.
+    fn start_join_pump(&mut self, shot: &StoredShot, shots_dir: &Path, slot: u8) {
+        let Some(path) = shot_store::shot_video_path(shots_dir, shot, slot) else {
+            return;
+        };
+        let running = if slot == 1 {
+            self.pump_a.is_running()
+        } else {
+            self.pump_b.is_running()
+        };
+        if running {
+            // Its pane is already showing a clip: the running picture is
+            // never blanked for a late one.
+            return;
+        }
+        let (width, height, fps) = self.pump_geometry(shot, slot);
+        let pump = if slot == 1 {
+            &mut self.pump_a
+        } else {
+            &mut self.pump_b
+        };
+        if pump
+            .start_file(&path.to_string_lossy(), 0.0, width, height, fps)
+            .is_err()
+        {
+            return;
+        }
+        pump.set_speed(self.timeline.speed);
+        if self.playing {
+            pump.set_paused(false);
+        }
+        self.stall_restarts[(slot - 1) as usize] = 0;
+        self.reached_eof = false;
+        self.last_tick = None;
+    }
+
+    /// The loop toggle sent the clip to its end: start it over and go on.
     fn loop_from_start(&mut self, shot: &StoredShot, shots_dir: &Path) {
         self.timeline.seek(0.0);
         self.reached_eof = false;
         self.last_tick = None;
-        self.start_playback(shot, shots_dir);
+        self.start_pumps(shot, shots_dir);
     }
 
     /// Jump to `0.0` and start playing immediately.
@@ -956,39 +935,60 @@ impl ReplayPlayer {
         self.timeline.playing = true;
         self.reached_eof = false;
         self.last_tick = None;
-        self.start_playback(shot, shots_dir);
+        self.start_pumps(shot, shots_dir);
     }
 
-    /// Toggle Play/Pause, restarting from `0.0` if at EOF. Pausing leaves the
-    /// reading alone: it goes on for the other windows, and this window keeps
-    /// its playhead — with the frame sharp, when the store's is not.
+    /// Toggle Play/Pause, restarting from `0.0` if at EOF or relaunching if
+    /// decoders are not yet running.
     pub(crate) fn toggle_play(&mut self, shot: &StoredShot, shots_dir: &Path) {
         if self.playing {
             self.pause();
-            self.sharpen(shot, shots_dir, None);
             return;
         }
-        if self.should_restart_from_zero() {
-            self.timeline.seek(0.0);
-            self.reached_eof = false;
-        }
+        let restart_zero = self.should_restart_from_zero();
         self.playing = true;
         self.timeline.playing = true;
+        self.tile_a.preview_pending = false;
+        self.tile_b.preview_pending = false;
         self.last_tick = None;
-        self.start_playback(shot, shots_dir);
+
+        if restart_zero {
+            self.timeline.seek(0.0);
+            self.reached_eof = false;
+            self.start_pumps(shot, shots_dir);
+            return;
+        }
+
+        // A clip waiting to join starts in its own pane from the tick; it
+        // must not trigger a full restart of the picture that is playing.
+        let need_b = self.angle == ReplayAngle::SideBySide
+            && shot.video_count() >= 2
+            && self.pending_join.is_none();
+        if !self.pump_a.is_running() || (need_b && !self.pump_b.is_running()) {
+            self.start_pumps(shot, shots_dir);
+        } else {
+            self.pump_a.set_paused(false);
+            self.pump_b.set_paused(false);
+        }
     }
 
-    /// Advance timeline bookkeeping, handle EOF, and keep a clip that arrived
-    /// mid-play joining within its bounded wait.
+    /// Advance timeline bookkeeping, handle EOF, clear exhausted previews, and
+    /// keep both pumps' pause gates synchronized with `self.playing`.
     pub(crate) fn tick(&mut self, ctx: &egui::Context, shot: &StoredShot, shots_dir: &Path) {
         self.open_clips(shot, shots_dir, Some(ctx));
         self.sync_timeline();
         self.remember_clip_dims();
-        // A clip that arrived while the shot plays is open in its own handle
-        // and its one reading starts filling frames at once; the join only
-        // waits for its properties to be read. Until then the running clip
-        // goes on, and the probe is a short `ffmpeg -i`, not a decode. A
-        // probe that hangs does not hold the join: the pane stays empty.
+        // The cache reads only while no pump shows the clip: the same file
+        // is not decoded twice at once. The first play starts with the pump;
+        // the cache catches up when playback is paused or done.
+        let decoding = !self.playing && !self.play_when_ready;
+        for clip in [&self.clip_a, &self.clip_b].into_iter().flatten() {
+            clip.set_decoding(decoding);
+        }
+        // A clip that arrived while the shot plays starts in its own pane as
+        // soon as its properties are read; until then the running clip goes
+        // on, and the probe is a short `ffmpeg -i`, not a decode. A probe that
+        // hangs does not hold the join: the pane stays empty.
         if let Some(since) = self.pending_join_since {
             if since.elapsed() > pending_join_wait() {
                 self.pending_join = None;
@@ -1002,62 +1002,122 @@ impl ReplayPlayer {
         if let Some(slot) = self.pending_join {
             let clip = if slot == 1 { &self.clip_a } else { &self.clip_b };
             if clip.as_ref().is_some_and(ClipFrames::is_probed) {
-                // The clip's reading is already filling its frames: nothing
-                // to start, its pane fills as the reading delivers.
                 self.pending_join = None;
                 self.pending_join_since = None;
+                self.start_join_pump(shot, shots_dir, slot);
+            }
+        }
+        // Silent starts and stalls: a decoder that starts silent fails, and a
+        // decoder that goes quiet mid-play is restarted from its position
+        // twice before it fails — the playback then ends with what played
+        // instead of freezing on a picture that is not coming.
+        if self.playing {
+            let now = Instant::now();
+            let slots = self.slots_for_angle();
+            for i in 0..2 {
+                let paused = if i == 0 {
+                    self.pump_a.is_paused()
+                } else {
+                    self.pump_b.is_paused()
+                };
+                if !paused {
+                    if i == 0 {
+                        self.pump_a.fail_if_silent_start(now);
+                    } else {
+                        self.pump_b.fail_if_silent_start(now);
+                    }
+                }
+                let Some(slot) = slots[i] else { continue };
+                let stalled = if i == 0 {
+                    matches!(self.pump_a.status(), PumpStatus::Stalled)
+                } else {
+                    matches!(self.pump_b.status(), PumpStatus::Stalled)
+                };
+                if !stalled || !shot.clip_available(shots_dir, slot) {
+                    continue;
+                }
+                if self.stall_restarts[i] < 2 {
+                    self.stall_restarts[i] += 1;
+                    let (width, height, fps) = self.pump_geometry(shot, slot);
+                    let position = self.timeline.position;
+                    let speed = self.timeline.speed;
+                    let Some(path) = shot_store::shot_video_path(shots_dir, shot, slot) else {
+                        continue;
+                    };
+                    let pump = if i == 0 {
+                        &mut self.pump_a
+                    } else {
+                        &mut self.pump_b
+                    };
+                    let _ = pump.start_file(&path.to_string_lossy(), position, width, height, fps);
+                    pump.set_speed(speed);
+                    pump.set_paused(false);
+                    crate::crash::log_info(&format!(
+                        "Shot replay: the picture went silent; restarted from {}s (attempt {} of 2)",
+                        position, self.stall_restarts[i]
+                    ));
+                } else {
+                    let pump = if i == 0 {
+                        &mut self.pump_a
+                    } else {
+                        &mut self.pump_b
+                    };
+                    pump.fail_now("the picture went silent and stayed silent");
+                }
             }
         }
         if self.still_wanted {
             self.show_still(ctx);
         }
-        // The sharp frame of a paused window, when the one-shot decode has
-        // it: it replaces the store's still until the position or the
-        // playback moves on. A decode that ends without one leaves the
-        // store's still standing.
-        for i in 0..2 {
-            let Some(preview) = self.sharp[i].take() else {
-                continue;
-            };
-            if let Some(frame) = preview.frame() {
-                let (tile, id) = if i == 0 {
-                    (&mut self.tile_a, "replay_still_a")
-                } else {
-                    (&mut self.tile_b, "replay_still_b")
-                };
-                upload_texture(ctx, id, &mut tile.tex, &mut tile.size, &frame);
-            } else if !preview.done() {
-                // Still decoding: it stays for the next repaint.
-                self.sharp[i] = Some(preview);
-            }
-        }
         let now = Instant::now();
-        // The clock runs while any clip of the angle can show a picture:
-        // side by side keeps going after the shorter one has ended. A clip
-        // that has not started yet, or one that failed, does not run it.
-        if self.playing && self.clock_runs(shot, shots_dir) {
+        // The clock runs while any clip of the angle is producing frames:
+        // side by side keeps going after the shorter one has ended.
+        let any_running = matches!(self.pump_a.status(), PumpStatus::Running)
+            || (self.angle == ReplayAngle::SideBySide
+                && matches!(self.pump_b.status(), PumpStatus::Running));
+        if self.playing && any_running {
             let dt = self
                 .last_tick
                 .map(|t| now.saturating_duration_since(t).as_secs_f64())
                 .unwrap_or(0.0);
             self.last_tick = Some(now);
-            self.advance_timeline(dt);
+            self.advance_timeline_if_running(dt, true);
         } else {
-            // Do not advance while paused, while the reading has not begun,
-            // or while every clip of the angle has failed.
+            // Do not advance while paused or while ffmpeg is still Starting.
             self.last_tick = None;
         }
-        // Playback ends when every clip of the angle has settled — or when
-        // every one of them failed: the playback then ends with what played
-        // instead of freezing on a picture that is not coming. A reading
-        // still behind the playhead holds the end back, as a pump that had
-        // not finished did.
-        if self.playing && self.playback_ended(shot, shots_dir) {
+        // Playback ends when every clip of the angle has ended, not when the
+        // first one does; the finished one holds its last frame until then.
+        if self.playing && self.all_pumps_done(shot, shots_dir) {
             if self.looping {
                 self.loop_from_start(shot, shots_dir);
             } else {
                 self.mark_eof();
             }
+        }
+
+        // If a paused preview seek landed past real clip EOF (or failed) with
+        // no frame left to drain, stop waiting so the UI stops spinning.
+        if self.tile_a.preview_pending && !self.pump_a.is_running() && self.pump_a.buffered().0 == 0
+        {
+            self.tile_a.preview_pending = false;
+            self.pump_a.set_paused(true);
+        }
+        if self.tile_b.preview_pending && !self.pump_b.is_running() && self.pump_b.buffered().0 == 0
+        {
+            self.tile_b.preview_pending = false;
+            self.pump_b.set_paused(true);
+        }
+
+        // Self-heal pause gate for BOTH pump_a and pump_b (without fighting an
+        // in-flight paused preview frame).
+        let want_paused_a = !self.playing && !self.tile_a.preview_pending;
+        if self.pump_a.produced() > 0 && self.pump_a.is_paused() != want_paused_a {
+            self.pump_a.set_paused(want_paused_a);
+        }
+        let want_paused_b = !self.playing && !self.tile_b.preview_pending;
+        if self.pump_b.produced() > 0 && self.pump_b.is_paused() != want_paused_b {
+            self.pump_b.set_paused(want_paused_b);
         }
     }
 
@@ -1103,12 +1163,7 @@ impl ReplayPlayer {
                 self.picked = Some(angle);
                 self.tile_a.clear_texture();
                 self.tile_b.clear_texture();
-                // The new angle's clips open and their readings fill; the
-                // picture comes from the store at the current position.
-                self.open_clips(shot, shots_dir, Some(ui.ctx()));
-                if !self.playing {
-                    self.show_still(ui.ctx());
-                }
+                self.start_pumps(shot, shots_dir);
             }
             ui.label(
                 egui::RichText::new(format!(
@@ -1219,9 +1274,6 @@ impl ReplayPlayer {
         let avail_h = (frame.y - self.transport_h - spacing).max(DUAL_TILE_MIN_H);
         let tiles = if two_up { 2.0 } else { 1.0 };
         self.tile_px = egui::vec2(frame.x / tiles, avail_h) * ui.ctx().pixels_per_point();
-        let playing = self.playing;
-        let seconds = self.timeline.position;
-        let fps = self.timeline.fps;
         if two_up {
             let id_a = format!("{id_prefix}_angle1");
             let id_b = format!("{id_prefix}_angle2");
@@ -1248,10 +1300,8 @@ impl ReplayPlayer {
                             ui,
                             &id_a,
                             &mut self.tile_a,
-                            self.clip_a.as_ref(),
-                            playing,
-                            seconds,
-                            fps,
+                            &self.pump_a,
+                            self.playing,
                             ReplayAngle::Angle1.label(),
                             size_a,
                         );
@@ -1262,10 +1312,8 @@ impl ReplayPlayer {
                             ui,
                             &id_b,
                             &mut self.tile_b,
-                            self.clip_b.as_ref(),
-                            playing,
-                            seconds,
-                            fps,
+                            &self.pump_b,
+                            self.playing,
                             ReplayAngle::Angle2.label(),
                             size_b,
                         );
@@ -1283,10 +1331,8 @@ impl ReplayPlayer {
                             ui,
                             &id_a,
                             &mut self.tile_a,
-                            self.clip_a.as_ref(),
-                            playing,
-                            seconds,
-                            fps,
+                            &self.pump_a,
+                            self.playing,
                             ReplayAngle::Angle1.label(),
                             size_a,
                         );
@@ -1297,10 +1343,8 @@ impl ReplayPlayer {
                             ui,
                             &id_b,
                             &mut self.tile_b,
-                            self.clip_b.as_ref(),
-                            playing,
-                            seconds,
-                            fps,
+                            &self.pump_b,
+                            self.playing,
                             ReplayAngle::Angle2.label(),
                             size_b,
                         );
@@ -1318,10 +1362,8 @@ impl ReplayPlayer {
                 ui,
                 &id_a,
                 &mut self.tile_a,
-                self.clip_a.as_ref(),
-                playing,
-                seconds,
-                fps,
+                &self.pump_a,
+                self.playing,
                 label,
                 egui::vec2(frame.x.max(200.0), avail_h),
             );
@@ -1392,9 +1434,6 @@ impl ReplayPlayer {
 
             if ui.button("Stop").clicked() {
                 self.stop();
-                // Stopped at the start: the still at 0.0, sharp for a clip
-                // too large for the store.
-                self.settle(shot, shots_dir, ui.ctx());
             }
 
             ui.separator();
@@ -1412,6 +1451,8 @@ impl ReplayPlayer {
             });
             if let Some(s) = picked {
                 self.timeline.set_speed(s);
+                self.pump_a.set_speed(s);
+                self.pump_b.set_speed(s);
             }
 
             // The round loop toggle.
@@ -1498,16 +1539,11 @@ impl ReplayPlayer {
                 }
             }
         });
-        // A window that paused out of sight owes its sharp frame now.
-        if std::mem::take(&mut self.sharpen_on_render) && !self.playing {
-            self.sharpen(shot, shots_dir, Some(ui.ctx()));
-        }
-        // The bar has stood still long enough: the frame there goes sharp.
         if self
             .sharpen_since
             .is_some_and(|t| t.elapsed() >= SHARPEN_AFTER)
         {
-            self.sharpen(shot, shots_dir, Some(ui.ctx()));
+            self.sharpen(shot, shots_dir);
         }
         if self.scrubbing.is_some() && !pressed {
             self.end_scrub(shot, shots_dir, ui.ctx());
@@ -1515,17 +1551,15 @@ impl ReplayPlayer {
         seek
     }
 
-    /// The picture follows the bar from the store: the frames the one reading
-    /// of the file holds are already there, so the drag shows them at once
-    /// and no decoder is started or stopped for it. Once the bar stands still,
-    /// a clip too large for the store gets its frame sharp.
     fn scrub_to(&mut self, secs: f64, ctx: &egui::Context) {
         if self.scrubbing.is_none() {
             self.scrubbing = Some(self.playing);
             self.pause();
         }
-        // The position moved: the sharp decode of the old one ends.
-        self.cancel_sharp();
+        self.pump_a.stop();
+        self.pump_b.stop();
+        self.tile_a.preview_pending = false;
+        self.tile_b.preview_pending = false;
         self.sharpen_since = Some(Instant::now());
         self.reached_eof = false;
         self.timeline.seek(secs);
@@ -1730,17 +1764,15 @@ fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) -> Vec<egui::Rect> {
     rects
 }
 
-/// One replay tile: draws the frame the shared reading holds at this
-/// window's playhead. Returns whether the video was clicked.
-#[allow(clippy::too_many_arguments)]
+/// One replay tile: drains FIFO frames while playing OR awaiting a paused
+/// seek/step preview frame (auto-pausing right after displaying that 1 frame).
+/// Returns whether the video was clicked.
 fn replay_tile_ui(
     ui: &mut egui::Ui,
     id: &str,
     tile: &mut ReplayTile,
-    clip: Option<&ClipFrames>,
+    pump: &FramePump,
     playing: bool,
-    seconds: f64,
-    fps: f64,
     label: &str,
     max_size: egui::Vec2,
 ) -> bool {
@@ -1760,11 +1792,9 @@ fn replay_tile_ui(
                     ui.ctx().style().visuals.strong_text_color(),
                 );
                 let area = ui.available_size();
-                if playing {
-                    tile.show_frame(ui.ctx(), id, clip, seconds, fps);
-                }
-                let idle = !playing && tile.tex.is_none();
-                clicked = paint_tile(ui, &tile.tex, &tile_status(clip), area, idle).clicked();
+                tile.next_picture(ui.ctx(), id, pump, playing);
+                let idle = !playing && !tile.preview_pending && pump.produced() == 0;
+                clicked = paint_tile(ui, &tile.tex, pump, area, idle).clicked();
             });
     });
     clicked
@@ -1775,24 +1805,6 @@ impl ReplayPlayer {
     pub(crate) fn set_ffmpeg_missing(&mut self, missing: bool) {
         self.ffmpeg.missing_in_test = missing;
         self.ffmpeg.recheck();
-    }
-
-    /// Test hook: put these handles in the player's slots, as if they were
-    /// opened for the shot's angles, so a test can stand a reading of its own
-    /// — stubbed or real — under the playback state machine.
-    pub(crate) fn set_clips_for_tests(
-        &mut self,
-        shot: &StoredShot,
-        shots_dir: &Path,
-        a: ClipFrames,
-        b: Option<ClipFrames>,
-    ) {
-        let slots = self.slots_for_angle().map(|slot: Option<u8>| {
-            slot.filter(|slot| shot_store::shot_video_path(shots_dir, shot, *slot).is_some())
-        });
-        self.clip_a = Some(a);
-        self.clip_b = b;
-        self.clips_of = Some((shot.id.clone(), slots));
     }
 }
 
@@ -1905,365 +1917,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Repaint waits while the playback can still change the picture: it is
-    /// playing, it is about to start, or it waits for a frame the reading has
-    /// not reached; a settled still needs nothing.
     #[test]
-    fn repaint_waits_while_the_picture_can_still_change() {
+    fn paused_preview_arms_repaint_and_clears_after_frame_display() {
         let mut player = ReplayPlayer::new(30, ReplayAngle::SideBySide);
         assert!(!player.playing);
         assert!(!player.needs_repaint());
 
-        player.playing = true;
-        assert!(player.needs_repaint(), "playing repaints");
-        player.playing = false;
+        // Seeking/stepping while paused arms 1-frame preview on both pumps.
+        player.arm_paused_preview(true, true);
+        assert!(player.tile_a.preview_pending);
+        assert!(player.tile_b.preview_pending);
+        assert!(player.needs_repaint());
 
-        // A still the reading has not delivered yet keeps the fast repaint.
-        player.still_wanted = true;
-        assert!(player.needs_repaint(), "a missing still repaints");
-        assert_eq!(player.repaint_after(), Duration::from_millis(8));
-        player.still_wanted = false;
-        assert!(!player.needs_repaint(), "a settled still is idle");
+        // Simulating frame arrival on tile A then tile B clears preview & pauses.
+        player.tile_a.preview_pending = false;
+        player.pump_a.set_paused(true);
+        assert!(player.needs_repaint(), "still waiting on tile B preview");
 
-        // Playing waits for the clip's own frame interval, not the minimum.
-        player.timeline.fps = 25.0;
-        player.playing = true;
-        assert_eq!(player.repaint_after(), Duration::from_secs_f64(1.0 / 25.0));
-    }
-
-    /// A stub `ffmpeg` for the player tests: the probe branch always reports
-    /// a 2x2 clip at 10 fps; the decode branch does what `decode` says.
-    #[cfg(unix)]
-    fn player_test_stub(dir: &std::path::Path, name: &str, decode: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let stub = dir.join(name);
-        std::fs::write(
-            &stub,
-            format!(
-                "#!/bin/sh\n\
-                 case \" $* \" in\n\
-                 *\" pipe:1 \"*)\n\
-                 {decode}\n\
-                 ;;\n\
-                 *)\n\
-                 echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
-                 echo \"  Stream #0:0: Video: h264, yuv420p, 2x2, 10 fps\" >&2\n\
-                 ;;\n\
-                 esac\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        stub
-    }
-
-    /// The clock and the end follow the readings: a clip that has not begun
-    /// holds the clock, as a pump that was still Starting did; a reading that
-    /// fills or filled frames runs it to the end; a clip that failed ends the
-    /// playback with what played instead of freezing on a picture that is not
-    /// coming.
-    #[test]
-    #[cfg(unix)]
-    fn the_clock_and_the_end_follow_the_readings() {
-        use crate::video::lock_for_tests;
-        let _hw = lock_for_tests();
-        // The stub's 2x2 must not land in the process-wide dims cache under
-        // a test of the layout that sizes itself from it.
-        let _pause = crate::video::pause_dims_recording_for_tests();
-        let _timeouts = crate::video::shorten_timeouts_for_tests(
-            Duration::from_secs(6),
-            Duration::from_secs(3),
-        );
-        let guard = crate::testdirs::TempDirGuard::new("player-clock");
-        let dir = guard.path().to_path_buf();
-        let silent = player_test_stub(&dir, "silent", "exec sleep 60");
-        let dead = player_test_stub(&dir, "dead", "exit 1");
-        let full = player_test_stub(
-            &dir,
-            "full",
-            &format!("{}exit 0", "printf 'AAAAAAAAAAAA'; ".repeat(20)),
-        );
-        let ctx = egui::Context::default();
-
-        // A clip that has not begun holds the clock.
-        let shot = sample_shot("clock", 1);
-        // The clip file is there for the shot record; the reading itself is
-        // the stub's, whatever the file holds.
-        let shot_dir = dir.join("clock");
-        std::fs::create_dir_all(&shot_dir).unwrap();
-        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
-        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
-        let starting = ClipFrames::open_shared_with_ffmpeg(
-            std::path::Path::new("/fake-starting.mp4"),
-            || {},
-            &silent,
-        );
-        player.set_clips_for_tests(&shot, &dir, starting, None);
-        player.playing = true;
-        player.tick(&ctx, &shot, &dir);
+        player.tile_b.preview_pending = false;
+        player.pump_b.set_paused(true);
         assert!(
-            !player.clock_runs(&shot, &dir),
-            "a clip that has not begun holds the clock"
+            !player.needs_repaint(),
+            "idle once both paused preview frames landed"
         );
+    }
+
+    #[test]
+    fn timeline_does_not_advance_while_pump_is_starting() {
+        let mut player = ReplayPlayer::new(30, ReplayAngle::Angle1);
+        player.playing = true;
+        player.timeline.playing = true;
+
+        // Pump still Starting -> must NOT advance position.
+        assert!(!player.advance_timeline_if_running(1.0, false));
         assert_eq!(player.timeline.position, 0.0);
-        player.close();
 
-        // A clip that fails ends the playback, once its reading has failed.
-        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
-        let broken = ClipFrames::open_shared_with_ffmpeg(
-            std::path::Path::new("/fake-broken.mp4"),
-            || {},
-            &dead,
-        );
-        player.set_clips_for_tests(&shot, &dir, broken, None);
-        player.playing = true;
-        let until = Instant::now() + Duration::from_secs(5);
-        while player.playing {
-            assert!(Instant::now() < until, "the playback never ended");
-            player.tick(&ctx, &shot, &dir);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(player.reached_eof, "a failed clip ends the playback");
-        player.close();
-
-        // A clip that fills runs the clock to the end, then ends it.
-        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
-        let whole = ClipFrames::open_shared_with_ffmpeg(
-            std::path::Path::new("/fake-whole.mp4"),
-            || {},
-            &full,
-        );
-        player.set_clips_for_tests(&shot, &dir, whole, None);
-        player.playing = true;
-        let mut saw_position = false;
-        let until = Instant::now() + Duration::from_secs(10);
-        while player.playing {
-            assert!(Instant::now() < until, "the playback never ended");
-            player.tick(&ctx, &shot, &dir);
-            saw_position |= player.timeline.position > 0.0;
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(saw_position, "the clock never ran");
-        assert!(player.reached_eof);
-        // The whole clip is 20 frames at 10 fps: the timeline ran its length.
-        assert!((player.timeline.duration - 2.0).abs() < 1e-9);
-        player.close();
+        // Once Running -> advances normally.
+        assert!(!player.advance_timeline_if_running(1.0, true));
+        assert!((player.timeline.position - 1.0).abs() < 1e-9);
     }
 
-    /// Side by side, a clip that failed does not end the playback while the
-    /// other still has picture to give: playback goes on with the healthy
-    /// clip to its length, then ends — as the pump's ended-set did, where a
-    /// failed pump was done but a running one held the end back.
+    /// The popup's safety cap never cuts off a video that is playing: a pump
+    /// producing frames (or about to) counts as playing, and a paused or
+    /// stopped one does not.
     #[test]
     #[cfg(unix)]
-    fn a_partial_failure_ends_with_the_healthy_clip() {
-        use crate::video::lock_for_tests;
+    fn playing_frames_counts_a_pump_that_is_producing() {
+        use crate::video::{lock_for_tests, reset_hwaccel_failed_for_tests, stub_ffmpeg_script};
         let _hw = lock_for_tests();
-        let _pause = crate::video::pause_dims_recording_for_tests();
-        let _timeouts = crate::video::shorten_timeouts_for_tests(
-            Duration::from_secs(6),
-            Duration::from_secs(3),
-        );
-        let guard = crate::testdirs::TempDirGuard::new("player-partial-eof");
+        reset_hwaccel_failed_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("player-frames");
         let dir = guard.path().to_path_buf();
-        let dead = player_test_stub(&dir, "dead", "exit 1");
-        let full = player_test_stub(
-            &dir,
-            "full",
-            &format!("{}exit 0", "printf 'AAAAAAAAAAAA'; ".repeat(20)),
-        );
-        let ctx = egui::Context::default();
-        // Both clip files are there; the readings are the stubs'.
-        let shot = sample_shot("partial", 2);
-        let shot_dir = dir.join("partial");
-        std::fs::create_dir_all(&shot_dir).unwrap();
-        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
-        std::fs::write(shot_dir.join("angle_2.mp4"), b"clip").unwrap();
-
-        let mut player = ReplayPlayer::new(10, ReplayAngle::SideBySide);
-        let healthy = ClipFrames::open_shared_with_ffmpeg(
-            std::path::Path::new("/fake-healthy.mp4"),
-            || {},
-            &full,
-        );
-        let broken = ClipFrames::open_shared_with_ffmpeg(
-            std::path::Path::new("/fake-broken2.mp4"),
-            || {},
-            &dead,
-        );
-        player.set_clips_for_tests(&shot, &dir, healthy, Some(broken));
+        let stub = stub_ffmpeg_script(&dir, "stub", 3, 6, 1, 0, false, &dir.join("log.txt"));
+        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
+        assert!(!player.playing_frames(), "nothing started");
         player.playing = true;
-
-        // Wait for both readings to settle: the healthy one read, the broken
-        // one failed.
-        let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            let settled = player
-                .clip_a
-                .as_ref()
-                .is_some_and(|c| c.reading() == ClipReading::Read)
-                && player
-                    .clip_b
-                    .as_ref()
-                    .is_some_and(|c| c.reading() == ClipReading::Failed);
-            if settled || Instant::now() > until {
-                break;
-            }
-            player.tick(&ctx, &shot, &dir);
+        assert!(!player.playing_frames(), "no pump started yet");
+        player.pump_a.set_ffmpeg_for_tests(stub);
+        player
+            .pump_a
+            .start_file("/fake.mp4", 0.0, 2, 2, 10)
+            .expect("stub spawns");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !matches!(player.pump_a.status(), PumpStatus::Running) {
+            assert!(Instant::now() < until, "the pump never ran");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(player.playing, "a failed clip must not end the playback");
-        assert!(
-            !player.reached_eof,
-            "the healthy clip still has picture to give"
-        );
-
-        // Playback goes on with the healthy clip to its length, then ends.
-        let until = Instant::now() + Duration::from_secs(10);
-        while player.playing {
-            assert!(Instant::now() < until, "the playback never ended");
-            player.tick(&ctx, &shot, &dir);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(player.reached_eof, "the healthy clip ends the playback");
-        // The playback ended with the healthy clip — 20 frames at 10 fps —
-        // not at the broken clip's nominal end: the timeline's length is the
-        // longer of the two (the seek bar runs to it, as the pumps' did), but
-        // the end is the picture's.
-        assert!((player.timeline.duration - 9.0).abs() < 1e-9);
-        assert!(
-            player.timeline.position < 3.0,
-            "the playback ran on to the broken clip's nominal end"
-        );
-        player.close();
-    }
-
-    /// A clip too large for the store shows its paused frame sharp: the
-    /// one-shot decode starts when the store's frame is too small for the
-    /// tile, and playback ends it — the store's frames are the playback.
-    #[test]
-    #[cfg(unix)]
-    fn the_paused_window_gets_its_frame_sharp() {
-        use crate::video::clip_tests::sample_clip;
-        let _hw = crate::video::lock_for_tests();
-        let _pause = crate::video::pause_dims_recording_for_tests();
-        if crate::video::find_ffmpeg_for_host().is_none() {
-            return;
-        }
-        let guard = crate::testdirs::TempDirGuard::new("sharp-pause");
-        let dir = guard.path().to_path_buf();
-        let ctx = egui::Context::default();
-
-        // A small clip is sharp at any window size: the store's frame is the
-        // picture, and no decode is started for it.
-        let Some(clip) = sample_clip(&dir, "sharp", "320x240", 20, 25) else {
-            return;
-        };
-        let mut shot = sample_shot("sharp", 0);
-        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip, Some(1)).unwrap();
-        let real = ClipFrames::open(&shot_store::shot_video_path(&dir, &shot, 1).unwrap(), || {});
-        crate::video::clip_tests::wait_done(&real);
-        let mut player = ReplayPlayer::new(25, ReplayAngle::Angle1);
-        player.prefer(ReplayAngle::Angle1, &shot);
-        player.set_clips_for_tests(&shot, &dir, real, None);
-        player.tile_px = egui::vec2(640.0, 480.0);
-        player.settle(&shot, &dir, &ctx);
-        assert!(
-            player.sharp[0].is_none(),
-            "a small clip needs no sharp decode"
-        );
-        player.close();
-
-        // A clip whose frames are not sharp enough — read to nothing, as a
-        // capped clip's store is small — gets the one-shot decode; playback
-        // ends it, the store's frames are the playback.
-        let shot_dir = dir.join("notsharp");
-        std::fs::create_dir_all(&shot_dir).unwrap();
-        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
-        let mut shot = sample_shot("notsharp", 0);
-        shot.angle1 = Some("angle_1.mp4".to_string());
-        let empty = player_test_stub(&dir, "empty", "exit 0");
-        let stubbed = ClipFrames::open_shared_with_ffmpeg(
-            &shot_store::shot_video_path(&dir, &shot, 1).unwrap(),
-            || {},
-            &empty,
-        );
-        // The reading ends with nothing to show: the store's frame at any
-        // position is missing, and the tile owes a sharp one.
-        let until = Instant::now() + Duration::from_secs(10);
-        while stubbed.reading() == ClipReading::Starting && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let mut player = ReplayPlayer::new(25, ReplayAngle::Angle1);
-        player.prefer(ReplayAngle::Angle1, &shot);
-        player.set_clips_for_tests(&shot, &dir, stubbed, None);
-        player.tile_px = egui::vec2(640.0, 480.0);
-        player.settle(&shot, &dir, &ctx);
-        assert!(
-            player.sharp[0].is_some(),
-            "a clip too small for the tile gets the one-shot decode"
-        );
-        player.restart_from_zero(&shot, &dir);
-        assert!(
-            player.sharp[0].is_none(),
-            "playback ends the sharp decode"
-        );
-        player.close();
-    }
-
-    /// Play starts a file whose reading failed again, as the pump did when it
-    /// found the decoder not running: the failed handle gives way to a fresh
-    /// reading of the file.
-    #[test]
-    #[cfg(unix)]
-    fn play_starts_a_failed_reading_again() {
-        use crate::video::clip_tests::sample_clip;
-        let _hw = crate::video::lock_for_tests();
-        let _pause = crate::video::pause_dims_recording_for_tests();
-        if crate::video::find_ffmpeg_for_host().is_none() {
-            return;
-        }
-        let guard = crate::testdirs::TempDirGuard::new("sharp-retry");
-        let dir = guard.path().to_path_buf();
-        let Some(clip) = sample_clip(&dir, "retry", "320x240", 20, 25) else {
-            return;
-        };
-        let mut shot = sample_shot("retry", 0);
-        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip, Some(1)).unwrap();
-        let path = shot_store::shot_video_path(&dir, &shot, 1).unwrap();
-
-        // The registered reading of the file fails, as a broken decode does.
-        let dead = player_test_stub(&dir, "dead", "exit 1");
-        let failed = ClipFrames::open_shared_with_ffmpeg(&path, || {}, &dead);
-        let mut player = ReplayPlayer::new(25, ReplayAngle::Angle1);
-        player.prefer(ReplayAngle::Angle1, &shot);
-        player.set_clips_for_tests(&shot, &dir, failed, None);
-        let until = Instant::now() + Duration::from_secs(10);
-        while player
-            .clip_a
-            .as_ref()
-            .is_none_or(|clip| clip.reading() != ClipReading::Failed)
-        {
-            assert!(Instant::now() < until, "the stub reading never failed");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        // Play starts the file again: a fresh reading takes the handle over.
-        player.toggle_play(&shot, &dir);
-        assert!(player.playing);
-        let until = Instant::now() + Duration::from_secs(10);
-        while player
-            .clip_a
-            .as_ref()
-            .is_none_or(|clip| clip.reading() == ClipReading::Failed)
-        {
-            assert!(
-                Instant::now() < until,
-                "Play did not start the failed reading again"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        player.close();
+        assert!(player.playing_frames(), "a pump producing frames is playing");
+        player.playing = false;
+        assert!(!player.playing_frames(), "paused is not playing");
     }
 
     #[test]
@@ -2368,6 +2090,123 @@ mod tests {
             player.show_new_clips(&two, &dir);
             assert_eq!(player.angle, ReplayAngle::Angle1);
         }
+    }
+
+    /// A decoder that starts and then goes silent: the pump is restarted from
+    /// its position twice and then fails, so the playback ends with what
+    /// played instead of freezing on a picture that is not coming.
+    #[test]
+    #[cfg(unix)]
+    fn a_silent_pump_is_restarted_twice_and_then_fails() {
+        use crate::video::lock_for_tests;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+        let _hw = lock_for_tests();
+        let _timeouts = crate::video::shorten_timeouts_for_tests(
+            Duration::from_millis(300),
+            Duration::from_secs(8),
+        );
+        let guard = crate::testdirs::TempDirGuard::new("player-stall");
+        let dir = guard.path().to_path_buf();
+        // A real clip so the cache measures it, and a stub that delivers two
+        // frames of that size and then hangs.
+        let Some(clip) = crate::video::clip_tests::sample_clip(&dir, "stall", "320x240", 20, 25)
+        else {
+            return;
+        };
+        let stub = dir.join("stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+             *\" pipe:1 \"*)\n\
+             head -c 460800 /dev/zero\n\
+             exec sleep 60\n\
+             ;;\n\
+             *)\n\
+             echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+             echo \"  Stream #0:0: Video: h264, yuv420p, 320x240, 25 fps\" >&2\n\
+             ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut shot = sample_shot("stall", 0);
+        shot_store::attach_shot_video(&dir, &mut shot, 25, &clip, Some(1)).unwrap();
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
+        player.pump_a.set_ffmpeg_for_tests(stub);
+        player.prefer(ReplayAngle::Angle1, &shot);
+        player.restart_from_zero(&shot, &dir);
+        assert!(player.playing);
+        let until = Instant::now() + Duration::from_secs(10);
+        while player.playing {
+            assert!(Instant::now() < until, "the playback never ended");
+            player.tick(&ctx, &shot, &dir);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(player.stall_restarts, [2, 0], "restarted twice, then not");
+        assert!(
+            matches!(player.pump_a.status(), PumpStatus::Failed(_)),
+            "{:?}",
+            player.pump_a.status()
+        );
+    }
+
+    /// A decoder that starts silent is failed instead of hanging the playback
+    /// in "Starting": the shot ends with what played.
+    #[test]
+    #[cfg(unix)]
+    fn a_decoder_that_starts_silent_fails_the_playback() {
+        use crate::video::lock_for_tests;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+        let _hw = lock_for_tests();
+        let _timeouts = crate::video::shorten_timeouts_for_tests(
+            Duration::from_secs(6),
+            Duration::from_millis(150),
+        );
+        let guard = crate::testdirs::TempDirGuard::new("player-silent");
+        let dir = guard.path().to_path_buf();
+        // A stub that never delivers a frame.
+        let stub = dir.join("stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+             *\" pipe:1 \"*)\n\
+             exec sleep 60\n\
+             ;;\n\
+             *)\n\
+             echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+             echo \"  Stream #0:0: Video: h264, yuv420p, 2x2, 10 fps\" >&2\n\
+             ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shot_dir = dir.join("silent");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
+        let mut shot = sample_shot("silent", 1);
+        shot.clip_fps = 10;
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
+        player.pump_a.set_ffmpeg_for_tests(stub);
+        player.prefer(ReplayAngle::Angle1, &shot);
+        player.restart_from_zero(&shot, &dir);
+        let until = Instant::now() + Duration::from_secs(5);
+        while player.playing {
+            assert!(Instant::now() < until, "the playback never ended");
+            player.tick(&ctx, &shot, &dir);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(player.stall_restarts, [0, 0], "a silent start is not a stall");
+        assert!(
+            matches!(player.pump_a.status(), PumpStatus::Failed(_)),
+            "{:?}",
+            player.pump_a.status()
+        );
     }
 
     /// A clip that arrived mid-play but never becomes readable does not hold
@@ -2486,27 +2325,25 @@ mod tests {
         assert!((player.timeline.duration - 0.8).abs() < 1e-9);
         assert_eq!(player.timeline.fps, 25.0);
 
-        // While dragging: the frame is there at once, from the store, with no
-        // decoder started or stopped for it.
+        // While dragging: the frame is there at once, without any decoder.
         player.playing = true;
         let _ = ctx.run(Default::default(), |ctx| player.scrub_to(0.4, ctx));
         assert_eq!(player.tile_a.size, [320, 240], "in the clip's own size");
         assert!(!player.still_wanted && !player.playing);
+        assert!(!player.pump_a.is_running());
         assert_eq!(player.frame_index(), 10);
 
-        // Released: goes on playing from there, from the very same frame —
-        // the clock runs on the store, no pump is launched.
+        // Released: goes on playing from there, from the very same frame.
+        let expected = player.clip_a.as_ref().unwrap().frame(10).unwrap();
         player.end_scrub(&shot, &dir, &ctx);
         assert!(player.playing);
-        let before = player.timeline.position;
-        let until = Instant::now() + Duration::from_secs(2);
-        while player.timeline.position <= before {
-            assert!(Instant::now() < until, "playback never moved on");
-            let _ = ctx.run(Default::default(), |ctx| player.tick(ctx, &shot, &dir));
+        let first = (0..500).find_map(|_| {
             std::thread::sleep(Duration::from_millis(10));
-        }
-        let shown = player.clip_a.as_ref().unwrap().frame(player.frame_index()).unwrap();
-        assert_eq!((shown.width, shown.height), (320, 240));
+            player.pump_a.next_replay_frame()
+        });
+        let first = first.expect("playback starts");
+        assert_eq!((first.width, first.height), (320, 240));
+        assert_eq!(first.rgb[0], expected.rgb[0]);
 
         // Paused: no decoder is needed, and Play starts where the bar is even
         // after the clip had ended.
@@ -2622,16 +2459,14 @@ mod tests {
         shot_store::attach_shot_video(&dir, &mut shot, 3, &impact, Some(2)).unwrap();
         draw(&mut player, &shot);
         assert!(player.playing, "the first clip goes on");
-        // Its reading starts in its own pane, from its own start...
+        // Its pump starts in its own pane, from its own start...
         let until = Instant::now() + Duration::from_secs(10);
-        while !matches!(
-            player.clip_b.as_ref().map(ClipFrames::reading),
-            Some(ClipReading::Reading) | Some(ClipReading::Read)
-        ) {
-            assert!(Instant::now() < until, "the late clip's reading never started");
+        while !player.pump_b.is_running() {
+            assert!(Instant::now() < until, "the late clip's pump never started");
             assert!(
-                player.clip_b.as_ref().map(ClipFrames::reading) != Some(ClipReading::Failed),
-                "the late clip's reading failed"
+                !matches!(player.pump_b.status(), PumpStatus::Failed(_)),
+                "{:?}",
+                player.pump_b.status()
             );
             draw(&mut player, &shot);
         }
@@ -2687,9 +2522,11 @@ mod tests {
             assert!(Instant::now() < until, "playback never started");
             draw(&mut player);
         }
-        // The shorter clip is fully read first, and the playback goes on.
-        while player.clip_a.as_ref().map(ClipFrames::reading) != Some(ClipReading::Read) {
-            assert!(Instant::now() < until, "the swing clip never finished reading");
+        // The shorter clip ends first, drained, and the playback goes on.
+        while !(matches!(player.pump_a.status(), PumpStatus::Finished)
+            && player.pump_a.buffered().0 == 0)
+        {
+            assert!(Instant::now() < until, "the swing clip never ended");
             draw(&mut player);
         }
         assert!(player.playing, "the longer clip keeps playing");
@@ -2749,6 +2586,26 @@ mod tests {
         assert!(!player.may_take_shape(), "a shown picture keeps the size");
     }
 
+    #[test]
+    fn large_clips_are_decoded_for_the_window() {
+        let mut player = ReplayPlayer::default();
+        let info = |width, height| ClipInfo {
+            width,
+            height,
+            fps: 60,
+            duration: 2.6,
+        };
+        player.tile_px = egui::vec2(900.0, 600.0);
+        assert_eq!(player.decode_size(info(640, 480)), (640, 480));
+        assert_eq!(player.decode_size(info(1920, 1080)), (1920, 1080));
+        assert_eq!(player.decode_size(info(1080, 1920)), (1080, 1920));
+        assert_eq!(player.decode_size(info(3840, 2160)), (1920, 1080));
+        player.tile_px = egui::vec2(3000.0, 2000.0);
+        assert_eq!(player.decode_size(info(3840, 2160)), (3000, 1688));
+        player.tile_px = egui::vec2(3840.0, 2160.0);
+        assert_eq!(player.decode_size(info(3840, 2160)), (3840, 2160));
+    }
+
     /// The angles carry the phone player's names and the speeds its pill.
     #[test]
     fn the_controls_read_like_the_phone_player() {
@@ -2806,122 +2663,15 @@ mod tests {
         }
     }
 
-    /// Three windows that can show the shot, started together, draw the same
-    /// frame index at the same moment: the one reading of each file serves
-    /// all of them, and no window costs a decode of its own. The three
-    /// timelines are driven with one shared clock, as one repaint of the app
-    /// drives the three windows together.
-    #[test]
-    #[cfg(unix)]
-    fn the_three_windows_draw_the_same_frames_together() {
-        use crate::video::clip_tests::sample_clip;
-        // The stub-to-real dims must not land in the process-wide cache
-        // under the tests that compare layouts.
-        let _pause = crate::video::pause_dims_recording_for_tests();
-        let guard = crate::testdirs::TempDirGuard::new("same-frame");
-        let dir = guard.path().to_path_buf();
-        // Long enough that the reading is still running while it is watched.
-        let Some(cache) = sample_clip(&dir, "same", "320x240", 120, 25) else {
-            return;
-        };
-        let mut shot = sample_shot("same-frame", 0);
-        shot_store::attach_shot_video(&dir, &mut shot, 25, &cache, Some(1)).unwrap();
-        // The shot's own copy: the file the reading decodes.
-        let decoded = shot_store::shot_video_path(&dir, &shot, 1).expect("the shot's copy");
-
-        let ctx = egui::Context::default();
-        // Three players stand in for the popup, the Last Shot window and the
-        // replay window.
-        let mut players = [
-            ReplayPlayer::new(25, ReplayAngle::Angle1),
-            ReplayPlayer::new(25, ReplayAngle::Angle1),
-            ReplayPlayer::new(25, ReplayAngle::Angle1),
-        ];
-        for player in &mut players {
-            player.prefer(ReplayAngle::Angle1, &shot);
-            player.restart_from_zero(&shot, &dir);
-        }
-        // The reading begins; until it does the clock is held, as it is for
-        // every window.
-        let until = Instant::now() + Duration::from_secs(20);
-        while !players[0].clock_runs(&shot, &dir) {
-            assert!(Instant::now() < until, "the reading never began");
-            for player in &mut players {
-                player.tick(&ctx, &shot, &dir);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // One decode serves the three windows, however many there are: the
-        // clip's one reading is the only ffmpeg decoding it.
-        let children = ffmpeg_children_with(Some(&decoded));
-        assert!(
-            children.len() <= 1,
-            "the three windows cost {} ffmpeg children decoding it: {children:?}",
-            children.len()
-        );
-        // The store is ahead of the playhead before the rounds begin, so the
-        // frames they compare are read whatever the machine's speed.
-        let rounds = 40;
-        let until = Instant::now() + Duration::from_secs(20);
-        while players[0]
-            .clip_a
-            .as_ref()
-            .is_none_or(|clip| clip.frames_read() <= rounds)
-        {
-            assert!(Instant::now() < until, "the reading never got ahead");
-            for player in &mut players {
-                player.tick(&ctx, &shot, &dir);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // One shared clock, one shared frame: every window is on the same
-        // frame of the same reading.
-        let frame = 1.0 / 25.0;
-        for round in 1..=rounds {
-            for player in &mut players {
-                player.advance_timeline(frame);
-            }
-            let index = players[0].frame_index();
-            assert_eq!(index, round, "round {round}");
-            for player in &players[1..] {
-                assert_eq!(
-                    player.frame_index(),
-                    index,
-                    "the windows drifted apart at frame {index}"
-                );
-            }
-            let shown = players[0]
-                .clip_a
-                .as_ref()
-                .and_then(|clip| clip.frame(index))
-                .expect("the store has the frame");
-            for player in &players[1..] {
-                let same = player
-                    .clip_a
-                    .as_ref()
-                    .and_then(|clip| clip.frame(index))
-                    .expect("the store has the frame");
-                assert_eq!(shown.rgb[0], same.rgb[0], "frame {index} differs");
-            }
-        }
-        for player in &mut players {
-            player.close();
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// The `ffmpeg` children of this process: pid, resident memory in KiB
-    /// and CPU ticks (user + system). With a clip path, only the children
-    /// decoding that file — one test's own decode, and no other's.
-    /// Measurement runs only.
+    /// and CPU ticks (user + system). Measurement runs only.
     #[cfg(unix)]
-    fn ffmpeg_children_with(path: Option<&std::path::Path>) -> Vec<(u32, u64, u64)> {
+    fn ffmpeg_children() -> Vec<(u32, u64, u64)> {
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return out;
         };
         let parent = std::process::id().to_string();
-        let needle = path.map(|path| path.to_string_lossy().into_owned());
         for entry in entries.flatten() {
             let Some(pid) = entry.file_name().to_string_lossy().parse::<u32>().ok() else {
                 continue;
@@ -2945,11 +2695,6 @@ mod tests {
             };
             if !cmdline.contains("ffmpeg") {
                 continue;
-            }
-            if let Some(needle) = &needle {
-                if !cmdline.contains(needle) {
-                    continue;
-                }
             }
             let rss = std::fs::read_to_string(format!("/proc/{pid}/status"))
                 .ok()
@@ -2975,12 +2720,6 @@ mod tests {
         out
     }
 
-    /// Every `ffmpeg` child of this process, whichever file it decodes.
-    #[cfg(unix)]
-    fn ffmpeg_children() -> Vec<(u32, u64, u64)> {
-        ffmpeg_children_with(None)
-    }
-
     /// Ticks the players for `secs`, as the window's repaint loop would.
     #[cfg(unix)]
     fn tick_players(
@@ -2999,27 +2738,8 @@ mod tests {
         }
     }
 
-    /// The test process's own resident memory in KiB: the read frames live
-    /// here now, not only in the children.
-    #[cfg(unix)]
-    fn app_rss_kib() -> u64 {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| {
-                status
-                    .lines()
-                    .find(|line| line.starts_with("VmRSS:"))
-                    .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
-            })
-            .unwrap_or(0)
-    }
-
-    /// One measured phase: keep ticking the players while the children and
-    /// this process are sampled twice, then print what they cost at their
-    /// peak. A file's one reading decodes when a window first shows it and
-    /// ends with the read: the phase's process count is the decode's, and
-    /// steady playback from the read frames costs no process — the memory
-    /// line carries the frames this process holds.
+    /// One measured phase: keep ticking the players for a second while the
+    /// children are sampled twice, then print what they cost.
     #[cfg(unix)]
     fn report_phase(
         label: &str,
@@ -3028,24 +2748,18 @@ mod tests {
         dir: &std::path::Path,
         ctx: &egui::Context,
     ) {
-        let sample = || {
-            let children = ffmpeg_children();
-            let rss: u64 = children.iter().map(|(_, rss, _)| rss).sum::<u64>() + app_rss_kib();
-            let cpu: u64 = children.iter().map(|(_, _, cpu)| cpu).sum();
-            (children.len(), rss, cpu)
-        };
-        // The first sample comes early: a short clip's one reading can be
-        // read and gone within the phase, and the decode is what is measured.
-        tick_players(players, shot, dir, ctx, 0.1);
-        let before = sample();
+        tick_players(players, shot, dir, ctx, 0.3);
+        let before = ffmpeg_children();
         tick_players(players, shot, dir, ctx, 1.0);
-        let after = sample();
-        let procs = before.0.max(after.0);
-        let rss = before.1.max(after.1);
-        let cpu_pct = after.2.saturating_sub(before.2) as f64;
+        let after = ffmpeg_children();
+        let rss: u64 = after.iter().map(|(_, rss, _)| rss).sum();
+        let cpu_before: u64 = before.iter().map(|(_, _, cpu)| cpu).sum();
+        let cpu_after: u64 = after.iter().map(|(_, _, cpu)| cpu).sum();
         // 100 ticks per second per core on Linux.
+        let cpu_pct = (cpu_after.saturating_sub(cpu_before)) as f64;
         eprintln!(
-            "{label:<30} processes: {procs}  memory: {:>7.1} MiB  cpu: {:>4.0}% of one core",
+            "{label:<30} processes: {}  memory: {:>7.1} MiB  cpu: {:>4.0}% of one core",
+            after.len(),
             rss as f64 / 1024.0,
             cpu_pct
         );
@@ -3125,18 +2839,11 @@ mod tests {
         );
 
         // The encode-starvation case: an impact-size encode (30 frames at
-        // the clip's rate, 4 Mbit) while a decode runs, then again with
+        // the clip's rate, 4 Mbit) while the decoders run, then again with
         // every window closed. Three runs each: the first encode after a
         // decode phase warms the page cache and the CPU clocks, and a single
         // run in each state would read as an order effect, not a cost.
-        // The read frames are in this process by now, so the windows reopen
-        // the file to put a decode back under the encode; the one decode of
-        // the file ends as fast as it can, so only the first run competes.
         let clip = crate::shot_store::shot_video_path(&dir, &shot, 1).expect("the clip");
-        for player in [&mut popup, &mut last_shot, &mut replay_window] {
-            player.close();
-        }
-        popup.restart_from_zero(&shot, &dir);
         let encode = |label: &str| {
             for run in 1..=3 {
                 let start = Instant::now();
@@ -3160,40 +2867,5 @@ mod tests {
         drop(replay_window);
         std::thread::sleep(Duration::from_millis(500));
         encode("windows closed");
-
-        // The shot's both videos, the same three windows, measured last with
-        // the encode case done so nothing else decodes under it. The count
-        // the phases print is the criterion: two ffmpeg children between
-        // them — one per video, however many windows show it.
-        let mut popup = ReplayPlayer::new(fps, ReplayAngle::SideBySide);
-        let mut last_shot = ReplayPlayer::new(fps, ReplayAngle::SideBySide);
-        let mut replay_window = ReplayPlayer::new(fps, ReplayAngle::SideBySide);
-        for player in [&mut popup, &mut last_shot, &mut replay_window] {
-            player.prefer(ReplayAngle::SideBySide, &shot);
-        }
-        report_phase(
-            "both videos, all still",
-            &mut [&mut popup, &mut last_shot, &mut replay_window],
-            &shot,
-            &dir,
-            &ctx,
-        );
-        popup.restart_from_zero(&shot, &dir);
-        report_phase(
-            "both videos, popup playing",
-            &mut [&mut popup, &mut last_shot, &mut replay_window],
-            &shot,
-            &dir,
-            &ctx,
-        );
-        last_shot.restart_from_zero(&shot, &dir);
-        replay_window.restart_from_zero(&shot, &dir);
-        report_phase(
-            "both videos, all three playing",
-            &mut [&mut popup, &mut last_shot, &mut replay_window],
-            &shot,
-            &dir,
-            &ctx,
-        );
     }
 }
