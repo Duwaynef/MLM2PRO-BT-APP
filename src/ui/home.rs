@@ -1,7 +1,7 @@
 use crate::launch_monitor::{ArmIntent, MonitorAction, MonitorCommand, MonitorUiContext};
 use crate::measurement::{format_shots_csv, ShotRecord};
 use crate::state::{BackendCommand, SimulatorPhase, Tournament, UiState};
-use crate::ui::{sessions, shot_metrics, theme};
+use crate::ui::{sessions, shot_filters, shot_metrics, theme};
 use crate::ui::AppShell;
 use chrono::Local;
 use eframe::egui;
@@ -884,6 +884,19 @@ fn render_expanded_rows(
 
 fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     theme::card(ui).show(ui, |ui| {
+        // The rows the filters leave: indexes into the store, newest first.
+        let filtering = app.shot_filters.is_filtering();
+        let shown = shot_filters::matching(&state.shot_store, &app.shot_filters);
+        // The filter controls join the header when they fit beside its other
+        // controls, and take their own stable row when they do not: a narrow
+        // window never clips them, and the row never appears or disappears
+        // with the filters' state.
+        let inline = filter_row_fits_inline(ui, filtering, state);
+        let export_label = match app.export_feedback {
+            Some((true, _)) => "Exported!",
+            Some((false, _)) => "Export Failed",
+            None => "Export CSV",
+        };
         ui.horizontal(|ui| {
             theme::section_title(ui, "Shot Data");
             if ui
@@ -895,28 +908,21 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             {
                 toggle_home_customize(ui.ctx(), HomeCard::Table);
             }
+            if inline {
+                filter_controls(app, ui, state, &shown);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let export_label = match app.export_feedback {
-                    Some((true, _)) => "Exported!",
-                    Some((false, _)) => "Export Failed",
-                    None => "Export CSV",
-                };
                 if ui
                     .button(export_label)
                     .on_hover_text("Export displayed shots to CSV")
                     .clicked()
                 {
-                    match export_shots_csv(app, state) {
-                        Ok(path) => {
-                            app.export_feedback = Some((true, Instant::now()));
-                            app.ctx.show_snackbar(
-                                format!("Saved successfully to {}", path.display()),
-                                3,
-                            );
-                        }
-                        Err(e) => {
-                            app.export_feedback = Some((false, Instant::now()));
-                            app.ctx.show_snackbar(format!("Export failed: {e}"), 3);
+                    match shot_filters::export_choice(&state.shot_store, &app.shot_filters) {
+                        shot_filters::ExportChoice::Direct => run_export(app, state, false),
+                        shot_filters::ExportChoice::Question { .. } => {
+                            // With filters on, the choice is asked: the
+                            // filtered list or the whole one.
+                            app.ask_export = true;
                         }
                     }
                 }
@@ -942,6 +948,13 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 sessions::picker(ui, &app.ctx, state);
             });
         });
+        if !inline {
+            // The stable second row: the same controls, always here at this
+            // width, so nothing shifts when a filter turns on or off.
+            ui.horizontal(|ui| {
+                filter_controls(app, ui, state, &shown);
+            });
+        }
         let asked_for = app.confirm_clear_shots.as_ref();
         if asked_for.is_some_and(|list| !Arc::ptr_eq(list, &state.shot_store)) {
             app.confirm_clear_shots = None;
@@ -961,9 +974,138 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         egui::ScrollArea::horizontal()
             .id_salt("shot_table_hscroll")
             .show(ui, |ui| {
-                render_shot_table(app, ui, state);
+                render_shot_table(app, ui, state, &shown);
             });
     });
+}
+
+/// The filter controls: the club menu, the Show menu, the Advanced button
+/// with its active-rule count, the "shown of total" count and, while
+/// filtering, Clear filters. The same controls in the header or in their own
+/// row.
+fn filter_controls(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, shown: &[usize]) {
+    // The chosen club is gone from the list (another session was loaded):
+    // back to All, never a filter that matches nothing by accident.
+    let clubs = shot_filters::clubs_in(&state.shot_store);
+    if !app.shot_filters.club.is_empty() && !clubs.contains(&app.shot_filters.club) {
+        app.shot_filters.club = String::new();
+    }
+    let club_label = if app.shot_filters.club.is_empty() {
+        "Club: All".to_string()
+    } else {
+        format!("Club: {}", club_menu_label(&app.shot_filters.club))
+    };
+    let mut pick: Option<String> = None;
+    egui::ComboBox::from_id_salt("shot_filter_club")
+        .width(150.0)
+        .selected_text(club_label)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(app.shot_filters.club.is_empty(), "All")
+                .clicked()
+            {
+                pick = Some(String::new());
+            }
+            for club in &clubs {
+                let selected = *club == app.shot_filters.club;
+                if ui.selectable_label(selected, club_menu_label(club)).clicked() {
+                    pick = Some(club.clone());
+                }
+            }
+        })
+        .response
+        .on_hover_text("Show one club's shots, or all of them");
+    if let Some(club) = pick {
+        app.shot_filters.club = club;
+    }
+
+    // The Show menu: the choice lives in the filters, the menu only changes it.
+    egui::ComboBox::from_id_salt("shot_filter_kind")
+        .width(150.0)
+        .selected_text(app.shot_filters.kind.label())
+        .show_ui(ui, |ui| {
+            for option in shot_filters::ShotKind::ALL {
+                ui.selectable_value(&mut app.shot_filters.kind, option, option.option());
+            }
+        })
+        .response
+        .on_hover_text("Show the full swings, the putts, or both");
+
+    let rules = app.shot_filters.active_rules();
+    let label = if rules > 0 {
+        format!("Advanced ({rules})")
+    } else {
+        "Advanced".to_string()
+    };
+    if ui
+        .button(label)
+        .on_hover_text("Filter by any column's value, shown or hidden")
+        .clicked()
+    {
+        app.open_shot_filters(ui.ctx());
+    }
+    ui.weak(format!("{} of {}", shown.len(), state.shot_store.len()));
+    if app.shot_filters.is_filtering()
+        && ui
+            .button("Clear filters")
+            .on_hover_text("Back to every shot: the club, the Show choice and every rule")
+            .clicked()
+    {
+        app.shot_filters.clear();
+    }
+}
+
+/// A club as the menu shows it: the empty one reads "(none)".
+fn club_menu_label(club: &str) -> String {
+    if club.is_empty() {
+        "(none)".to_string()
+    } else {
+        club.to_string()
+    }
+}
+
+/// Whether the filter controls fit beside the header's other controls at
+/// this width — measured the way the table measures its columns, so a wide
+/// window keeps the one row and a narrow one gets the stable second row
+/// instead of clipped controls.
+fn filter_row_fits_inline(ui: &egui::Ui, filtering: bool, state: &UiState) -> bool {
+    let body_size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let button_size = egui::TextStyle::Button.resolve(ui.style()).size;
+    let text_w = |text: &str, size: f32| -> f32 {
+        let text = text.to_owned();
+        ui.fonts(|f| {
+            f.layout_no_wrap(text, egui::FontId::proportional(size), egui::Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    // A button's chrome: its padding twice and a border's worth of slack.
+    let pad = ui.spacing().button_padding.x * 2.0 + 4.0;
+    let mut need = 0.0;
+    // Left: the title and Customize.
+    need += text_w("Shot Data", 18.0) + 6.0;
+    need += text_w("Customize", button_size) + pad;
+    // The filter controls: the two menus at their fixed widths, Advanced,
+    // the count and, while filtering, Clear filters.
+    need += 150.0 + 8.0;
+    need += 150.0 + 8.0;
+    need += text_w("Advanced (0)", button_size) + pad + 8.0;
+    need += text_w("000 of 000", body_size) + 8.0;
+    if filtering {
+        need += text_w("Clear filters", button_size) + pad + 8.0;
+    }
+    // Right: the export button, Clear All, the Sessions button and the
+    // session picker.
+    need += text_w("Export CSV", button_size) + pad;
+    need += text_w("Clear All", button_size) + pad;
+    if state.settings.video.group_shots_by_session {
+        need += text_w("Sessions", button_size) + pad;
+    }
+    need += 210.0;
+    // The gaps between the row's widgets, and slack for the estimate: a row
+    // that might not fit takes the second one, never the clipping.
+    need += ui.spacing().item_spacing.x * 8.0 + 24.0;
+    need <= ui.available_width()
 }
 
 /// What "Clear All" is to clear. Deleting takes this second click.
@@ -1957,7 +2099,7 @@ fn smallest_for(
         .collect()
 }
 
-fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, shown: &[usize]) {
     let scale = state.settings.home_panels.shots_table.density.scale();
     let header_height = 32.0 * scale;
     // Down to the bottom of the window, if that is not too little: at least
@@ -2026,9 +2168,11 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         .body(|body| {
             columns.track(body.widths());
             // Rows come from the persistent shot store (newest first), so
-            // previous sessions' shots stay listed across restarts.
-            body.rows(32.0 * scale, state.shot_store.len(), |mut row| {
-                let idx = row.index();
+            // previous sessions' shots stay listed across restarts. The
+            // filters narrow the list: `shown` holds the store's indexes that
+            // pass them, in the store's order.
+            body.rows(32.0 * scale, shown.len(), |mut row| {
+                let idx = shown[row.index()];
                 let stored = &state.shot_store[idx];
                 let s = &stored.shot;
                 // One column per spec, in order.
@@ -2108,8 +2252,37 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     }
 }
 
-fn export_shots_csv(app: &AppShell, state: &UiState) -> anyhow::Result<PathBuf> {
-    let custom = state.settings.launch_monitor.custom_export_path.trim();
+/// The export the Shot Data card runs: the filtered list or the whole one.
+/// The persistent shot store when there is one, falling back to the
+/// in-memory session shots as today.
+pub(crate) fn run_export(app: &mut AppShell, state: &UiState, filtered: bool) {
+    let store = &state.shot_store;
+    let records: Vec<ShotRecord> = if filtered && !store.is_empty() {
+        store
+            .iter()
+            .filter(|stored| app.shot_filters.matches(&stored.shot))
+            .map(|stored| stored.shot.clone())
+            .collect()
+    } else if !store.is_empty() {
+        store.iter().map(|stored| stored.shot.clone()).collect()
+    } else {
+        state.shots.as_ref().clone()
+    };
+    match export_shots_csv(app, &records) {
+        Ok(path) => {
+            app.export_feedback = Some((true, Instant::now()));
+            app.ctx.show_snackbar(format!("Saved successfully to {}", path.display()), 3);
+        }
+        Err(e) => {
+            app.export_feedback = Some((false, Instant::now()));
+            app.ctx.show_snackbar(format!("Export failed: {e}"), 3);
+        }
+    }
+}
+
+fn export_shots_csv(app: &AppShell, records: &[ShotRecord]) -> anyhow::Result<PathBuf> {
+    let settings = app.ctx.get_settings();
+    let custom = settings.launch_monitor.custom_export_path.trim();
     let folder = if custom.is_empty() {
         app.ctx.data_dir.join("Export")
     } else {
@@ -2123,14 +2296,7 @@ fn export_shots_csv(app: &AppShell, state: &UiState) -> anyhow::Result<PathBuf> 
     fs::create_dir_all(&folder)?;
     let filename = format!("ShotData_{}.csv", Local::now().format("%Y%m%d_%H%M%S"));
     let full_path = folder.join(filename);
-    // Match the Shot Data table: export persisted shot_store when present,
-    // falling back to in-memory session shots otherwise.
-    let csv = if !state.shot_store.is_empty() {
-        let records: Vec<ShotRecord> = state.shot_store.iter().map(|s| s.shot.clone()).collect();
-        format_shots_csv(&records)
-    } else {
-        format_shots_csv(&state.shots)
-    };
+    let csv = format_shots_csv(records);
     fs::write(&full_path, csv)?;
     Ok(full_path)
 }

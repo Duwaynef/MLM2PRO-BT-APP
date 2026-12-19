@@ -32,6 +32,7 @@ mod replay_popup;
 pub(crate) mod replay_stats;
 mod replay_window;
 mod sessions;
+pub(crate) mod shot_filters;
 pub(crate) mod shot_metrics;
 pub(crate) mod shot_videos;
 mod settings;
@@ -213,6 +214,14 @@ pub struct AppShell {
     /// "Clear All" was pressed for this list and waits for what to clear. A shot
     /// that arrives meanwhile changes the list, which withdraws the question.
     confirm_clear_shots: Option<Arc<Vec<StoredShot>>>,
+    /// The Shot Data table's filters: UI state only, never a setting — a
+    /// restart starts from no filters.
+    shot_filters: shot_filters::ShotFilters,
+    /// The advanced rules window, while it is open.
+    show_shot_filters: bool,
+    /// "Export CSV" was pressed with filters on and waits for the choice
+    /// between the filtered list and the whole one.
+    ask_export: bool,
     shot_replay_state: Option<replay_window::ShotReplayWindowState>,
     /// Where its window is, while it is open.
     shot_replay_window: Option<WindowMemory>,
@@ -316,6 +325,9 @@ impl AppShell {
             sessions_window: None,
             chooser_window: None,
             confirm_clear_shots: None,
+            shot_filters: Default::default(),
+            show_shot_filters: false,
+            ask_export: false,
             shot_replay_state: None,
             shot_replay_window: None,
             // The Last Shot window at start, if the setting says so.
@@ -439,6 +451,12 @@ impl AppShell {
     fn open_sessions(&mut self, egui_ctx: &egui::Context) {
         self.sessions_window.get_or_insert_default();
         theme::focus_window(egui_ctx, sessions::viewport_id());
+    }
+
+    /// Open or focus the advanced shot-filter rules window.
+    fn open_shot_filters(&mut self, egui_ctx: &egui::Context) {
+        self.show_shot_filters = true;
+        theme::focus_window(egui_ctx, shot_filters::viewport_id());
     }
 
     /// Open the chooser while the search waits for a pick; close it when the
@@ -781,6 +799,75 @@ impl AppShell {
         // The draft must not roll the switch back if it is dirty.
         if let Some(updated) = write_path(&self.settings_draft, path, &value) {
             self.settings_draft = updated;
+        }
+    }
+
+    /// The question "Export CSV" asks with filters on: the filtered list or
+    /// the whole one. Drawn with the other questions, so it sits on top of
+    /// the table.
+    fn render_export_choice(&mut self, ui_state: &UiState, egui_ctx: &egui::Context) {
+        if !self.ask_export {
+            return;
+        }
+        let (filtered, all) =
+            match shot_filters::export_choice(&ui_state.shot_store, &self.shot_filters) {
+                shot_filters::ExportChoice::Question { filtered, all } => (filtered, all),
+                // Nothing to choose between any more: the question closes.
+                shot_filters::ExportChoice::Direct => {
+                    self.ask_export = false;
+                    return;
+                }
+            };
+        #[derive(Clone, Copy, PartialEq)]
+        enum Answer {
+            Filtered,
+            All,
+            Cancel,
+        }
+        let mut answer = None;
+        egui::Modal::new(egui::Id::new("export_choice_dialog"))
+            .frame(egui::Frame::new())
+            .show(egui_ctx, |ui| {
+                dialog_frame(egui_ctx, ui, 520.0, |ui| {
+                    ui.label("The shot list is filtered. What should the CSV hold?");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(theme::accent_button(
+                                egui_ctx,
+                                &format!(
+                                    "Export filtered ({})",
+                                    sessions::count(filtered, "shot")
+                                ),
+                            ))
+                            .clicked()
+                        {
+                            answer = Some(Answer::Filtered);
+                        }
+                        if ui
+                            .button(format!("Export all ({})", sessions::count(all, "shot")))
+                            .clicked()
+                        {
+                            answer = Some(Answer::All);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            answer = Some(Answer::Cancel);
+                        }
+                    });
+                });
+            });
+        match answer {
+            Some(Answer::Filtered) => {
+                self.ask_export = false;
+                home::run_export(self, ui_state, true);
+            }
+            Some(Answer::All) => {
+                self.ask_export = false;
+                home::run_export(self, ui_state, false);
+            }
+            Some(Answer::Cancel) => self.ask_export = false,
+            // The question stays until it is answered.
+            None => {}
         }
     }
 
@@ -1431,6 +1518,16 @@ impl eframe::App for AppShell {
                 self.sessions_window = None;
             }
         }
+        if self.show_shot_filters
+            && !shot_filters::render_window(
+                &mut self.shot_filters,
+                &ui_state,
+                scale_percent,
+                egui_ctx,
+            )
+        {
+            self.show_shot_filters = false;
+        }
         if let Some(window) = &mut self.chooser_window {
             if !window.render(&self.ctx, &ui_state, egui_ctx) {
                 self.chooser_window = None;
@@ -1471,6 +1568,7 @@ impl eframe::App for AppShell {
         }
 
         // The switch and unsaved-text questions, last so they sit on top.
+        self.render_export_choice(&ui_state, egui_ctx);
         self.render_dialogs(egui_ctx);
     }
 
@@ -3569,6 +3667,8 @@ mod tests {
             self.app.open_putting_window(&self.egui_ctx);
             self.app.open_tester(&self.egui_ctx);
             self.app.open_sessions(&self.egui_ctx);
+            // The advanced shot-filter rules window, as the Advanced button opens it.
+            self.app.open_shot_filters(&self.egui_ctx);
             // The chooser, as a round with two simulators waits for a pick.
             // The ports are stand-ins only: nothing is bound to them.
             self.ctx.update_ui(|ui| {
@@ -3695,6 +3795,50 @@ mod tests {
                     },
                 ]);
             }
+        }
+
+        /// Stores the shots `(id, club, result, number)` and loads them into
+        /// the table, newest first.
+        fn store_shots(&mut self, shots: &[(&str, &str, &str, i32)]) {
+            self.ctx
+                .update_settings(|s| s.video.auto_load_shot_history = true);
+            for (id, club, result, number) in shots {
+                let at = std::time::UNIX_EPOCH
+                    + Duration::from_secs(1_700_000_000 + *number as u64);
+                let shot = crate::measurement::ShotRecord {
+                    shot_number: *number,
+                    result: (*result).into(),
+                    club: (*club).into(),
+                    ball_speed: 148.0,
+                    ..Default::default()
+                };
+                let stored = crate::shot_store::StoredShot::new((*id).into(), at, shot);
+                crate::shot_store::save_shot(&self.ctx.shots_dir(), &stored).unwrap();
+            }
+            self.ctx.load_shot_store();
+        }
+
+        /// Wheels the Home page down until the Shot Data table is drawn, the
+        /// way a user reaches it at the smaller sizes.
+        fn scroll_to_shot_table(&mut self) {
+            for _ in 0..60 {
+                let (drawn, texts) = self.window(MAIN);
+                if texts.iter().any(|t| t.text == "Shot") {
+                    return;
+                }
+                self.frame(vec![
+                    egui::Event::PointerMoved(egui::pos2(
+                        drawn.x / 2.0,
+                        drawn.y / 2.0,
+                    )),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -120.0),
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]);
+            }
+            panic!("the Shot Data table never came into view");
         }
 
         /// Resize all windows and draw until they have settled.
@@ -5210,6 +5354,176 @@ mod tests {
         }
     }
 
+    /// The filters narrow the Shot Data table and nothing else: the count in
+    /// the header says what shows of what, the table carries only the
+    /// matching shots, and Clear filters brings every one back.
+    #[test]
+    fn the_shot_filters_narrow_the_table() {
+        let mut test = WindowTest::new("filters-table");
+        test.store_shots(&[
+            ("f4", "7I", "Good", 4),
+            ("f3", "PT", "Good", 3),
+            ("f2", "7I", "Bad", 2),
+            ("f1", "DR", "Good", 1),
+        ]);
+        test.resize(1280.0, 720.0);
+        test.scroll_to_shot_table();
+        // No filters: everything shows, the count says so, and there is
+        // nothing to clear.
+        assert!(main_has(&test, "4 of 4"));
+        assert!(main_has(&test, "Club: All"));
+        assert!(main_has(&test, "Show: All"));
+        assert!(main_has(&test, "Advanced"));
+        assert!(!main_has(&test, "Clear filters"));
+        assert!(main_has(&test, "DR"));
+        assert!(main_has(&test, "PT"));
+
+        // One club: only its shots stay listed.
+        test.app.shot_filters.club = "7I".into();
+        test.resize(1280.0, 720.0);
+        assert!(main_has(&test, "2 of 4"));
+        assert!(main_has(&test, "Club: 7I"));
+        assert!(main_has(&test, "Clear filters"));
+        assert!(!main_has(&test, "DR"));
+        assert!(!main_has(&test, "PT"));
+
+        // The putts on their own.
+        test.app.shot_filters.clear();
+        test.app.shot_filters.kind = shot_filters::ShotKind::Putts;
+        test.resize(1280.0, 720.0);
+        assert!(main_has(&test, "1 of 4"));
+        assert!(main_has(&test, "Show: Putts"));
+        assert!(main_has(&test, "PT"));
+        assert!(!main_has(&test, "DR"));
+
+        // Clear filters brings every shot back.
+        test.app.shot_filters.clear();
+        test.resize(1280.0, 720.0);
+        assert!(main_has(&test, "4 of 4"));
+        assert!(main_has(&test, "DR"));
+        assert!(!main_has(&test, "Clear filters"));
+    }
+
+    /// The filter controls stay inside the window at the smallest size, with
+    /// and without a filter on: nothing clips and nothing leaves the card.
+    #[test]
+    fn the_filter_controls_stay_inside_the_smallest_window() {
+        let mut test = WindowTest::new("filters-min");
+        test.store_shots(&[("f2", "7I", "Good", 2), ("f1", "PT", "Good", 1)]);
+        for filtering in [false, true] {
+            if filtering {
+                test.app.shot_filters.kind = shot_filters::ShotKind::Putts;
+            }
+            test.resize(960.0, 560.0);
+            test.scroll_to_shot_table();
+            let (size, texts) = test.window(MAIN);
+            let at = |needle: &str| {
+                texts
+                    .iter()
+                    .find(|t| t.text == needle)
+                    .unwrap_or_else(|| panic!("no {needle} at {size:?}"))
+                    .rect
+            };
+            let count = if filtering { "1 of 2" } else { "2 of 2" };
+            let show = if filtering { "Show: Putts" } else { "Show: All" };
+            for needle in ["Club: All", show, "Advanced", count] {
+                let rect = at(needle);
+                assert!(
+                    rect.min.x >= 0.0 && rect.max.x <= size.x,
+                    "{needle} {rect:?} leaves the window at {size:?}"
+                );
+            }
+            if filtering {
+                let rect = at("Clear filters");
+                assert!(
+                    rect.min.x >= 0.0 && rect.max.x <= size.x,
+                    "Clear filters {rect:?} leaves the window at {size:?}"
+                );
+            }
+        }
+    }
+
+    /// With a filter on, "Export CSV" asks which list the CSV holds — the
+    /// filtered one or the whole one — and Cancel keeps both. With no filter
+    /// it exports straight away, as today.
+    #[test]
+    fn export_csv_asks_between_the_filtered_and_the_whole() {
+        let mut test = WindowTest::new("filters-export");
+        test.store_shots(&[("f2", "7I", "Good", 2), ("f1", "PT", "Good", 1)]);
+        test.resize(1280.0, 720.0);
+        test.scroll_to_shot_table();
+        let click_at = |test: &mut WindowTest, pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            test.frame(vec![button(true)]);
+            test.frame(vec![button(false)]);
+            test.frame(Vec::new());
+        };
+        let at = |test: &WindowTest, needle: &str| -> egui::Rect {
+            let (_, texts) = test.window(MAIN);
+            texts
+                .iter()
+                .find(|t| t.text == needle)
+                .map(|t| t.rect)
+                .unwrap_or_else(|| panic!("no \"{needle}\" drawn"))
+        };
+        // The newest CSV in the export folder.
+        let newest_csv = |test: &WindowTest| -> String {
+            let dir = test.ctx.data_dir.join("Export");
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "csv"))
+                .collect();
+            files.sort_by_key(|e| e.metadata().unwrap().modified().unwrap());
+            std::fs::read_to_string(files.last().expect("an export").path()).unwrap()
+        };
+
+        // No filter: the export runs straight away, no question.
+        {
+            let pos = at(&test, "Export CSV").center();
+            click_at(&mut test, pos);
+            assert!(!main_shows(&test, "What should the CSV hold"));
+            let csv = newest_csv(&test);
+            assert!(csv.contains("7I") && csv.contains("PT"), "the whole list");
+            // The feedback label stands in for the button for two seconds;
+            // the test does not wait them out.
+            test.app.export_feedback = None;
+        }
+
+        // With a filter on, the question comes — and Cancel leaves it all.
+        test.app.shot_filters.club = "7I".into();
+        test.resize(1280.0, 720.0);
+        test.scroll_to_shot_table();
+        {
+            let pos = at(&test, "Export CSV").center();
+            click_at(&mut test, pos);
+            assert!(main_has(&test, "Export filtered (1 shot)"));
+            assert!(main_has(&test, "Export all (2 shots)"));
+            let pos = at(&test, "Cancel").center();
+            click_at(&mut test, pos);
+            assert!(!main_shows(&test, "What should the CSV hold"));
+            assert!(main_has(&test, "Export CSV"));
+        }
+
+        // The filtered export writes only the matching shots.
+        {
+            let pos = at(&test, "Export CSV").center();
+            click_at(&mut test, pos);
+            let pos = at(&test, "Export filtered (1 shot)").center();
+            click_at(&mut test, pos);
+            assert!(!main_shows(&test, "What should the CSV hold"));
+            let csv = newest_csv(&test);
+            assert!(csv.contains("7I"), "the filtered shot is in");
+            assert!(!csv.contains("PT"), "the filtered-out shot is not");
+        }
+    }
+
     /// What a window looks like depends on its size, not on the ones before.
     #[test]
     fn resizing_back_and_forth_leaves_no_traces() {
@@ -6210,16 +6524,16 @@ mod tests {
         test.open_all();
         for _ in 0..3 {
             let windows = test.draw();
-            assert_eq!(windows.len(), 9, "{windows:?}");
+            assert_eq!(windows.len(), 10, "{windows:?}");
             assert!(windows.iter().all(Option::is_some), "{windows:?}");
         }
         // And while nothing is drawn for them: closed by the user, reopened.
         test.app.tester = None;
-        assert_eq!(test.draw().len(), 8);
+        assert_eq!(test.draw().len(), 9);
         test.app.open_tester(&test.egui_ctx);
         test.app.open_tester(&test.egui_ctx);
         let windows = test.draw();
-        assert!(windows.len() == 9 && windows.iter().all(Option::is_some));
+        assert!(windows.len() == 10 && windows.iter().all(Option::is_some));
         assert_eq!(test.empty.get(), 0, "empty windows");
     }
 
