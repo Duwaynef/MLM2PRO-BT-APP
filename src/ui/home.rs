@@ -649,7 +649,14 @@ fn render_hero_metrics(
         .first()
         .or_else(|| state.shot_store.first().map(|s| &s.shot));
 
-    theme::card(ui).show(ui, |ui| {
+    // The panel's fill is the page's, not a card's: the value cards inside
+    // wear the cards.rs fill, the one the replay and Last Shot windows draw
+    // on their own backgrounds — on a card-filled panel they were the panel,
+    // and only the accent bars and the text showed. The stroke, corner and
+    // margin stay theme::card's, so the panel still reads as a panel.
+    theme::card(ui)
+        .fill(theme::Palette::of(ui.ctx()).surface)
+        .show(ui, |ui| {
         // At the minimum window height there is no room for both the cards
         // and the shot table's rows, so the panel starts collapsed there and
         // the chevron opens it; everywhere else it starts open. The state is
@@ -795,18 +802,25 @@ fn render_expanded_rows(
     let rows_h =
         rows.len() as f32 * row_h + (rows.len() as f32 - 1.0).max(0.0) * gap;
     // The shot card keeps at least this many table rows visible: five on a
-    // normal window, three on the minimum height; the rows past the cap
-    // scroll inside the panel, so no value is lost.
-    let table_rows = if ui.ctx().screen_rect().height() >= 640.0 {
+    // normal window, three on the minimum height — but never more than the
+    // table can show, so a short list does not hold room empty. The rows
+    // past the cap scroll inside the panel, so no value is lost.
+    let table_rows: f32 = if ui.ctx().screen_rect().height() >= 640.0 {
         5.0
     } else {
         3.0
     };
+    let listed = state.shot_store.len().max(1) as f32;
     let table_scale = state.settings.home_panels.shots_table.density.scale();
-    let reserve = 36.0 + table_rows * 32.0 * table_scale + 28.0 + 6.0;
+    let reserve = 36.0 + table_rows.min(listed) * 32.0 * table_scale + 28.0 + 6.0;
+    // The cap ends on a whole card row: a scroll area that begins mid-card
+    // showed half a card's text with no way to reach it without scrolling
+    // past it. As many whole rows as fit; the rest scroll.
     let cap = (ui.available_height() - reserve).max(row_h);
+    let whole = ((cap + gap) / (row_h + gap)).floor().max(1.0) as usize;
+    let band_h = whole as f32 * row_h + (whole as f32 - 1.0) * gap;
     let mut capped = false;
-    if rows_h > cap {
+    if rows_h > band_h + 0.5 {
         capped = true;
         rows = crate::ui::replay_stats::pack(
             ui,
@@ -818,7 +832,6 @@ fn render_expanded_rows(
         )
         .0;
     }
-    let band_h = rows_h.min(cap);
     ui.allocate_ui_with_layout(
         egui::vec2(width, band_h),
         egui::Layout::top_down(egui::Align::LEFT),
