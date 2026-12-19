@@ -338,11 +338,14 @@ impl ReplayPlayer {
     /// see. Both videos stays what it is when the record still expects the
     /// missing clip, so both panes are laid out from the start and a clip
     /// that arrives late joins in its own pane instead of switching the view
-    /// mid-playback; otherwise it opens with what there is.
+    /// mid-playback; and when the shot has no video at all it keeps the
+    /// choice too — the empty pair is the shot's shape, the same rectangles
+    /// a loading or a loaded shot lays out. Otherwise it opens with what
+    /// there is.
     fn opening_angle(&self, wanted: ReplayAngle, shot: &StoredShot) -> ReplayAngle {
         match wanted {
             ReplayAngle::SideBySide => {
-                if shot.video == VideoFlag::Expected {
+                if shot.video == VideoFlag::Expected || shot.video_count() == 0 {
                     ReplayAngle::SideBySide
                 } else {
                     wanted.or_available(shot, None)
@@ -385,9 +388,11 @@ impl ReplayPlayer {
 
     /// Only the video, filling `area`, for [`crate::ui::replay_popup`].
     /// Only the video, filling `area`, for the Last Shot window and the shot
-    /// popup. `borders` marks the space an empty or still-loading pane holds
-    /// with a soft, theme-aware frame (and says "No video" when the shot has
-    /// none): the Last Shot window asks for it, the popup has no borders.
+    /// popup. `framed` is the held-space styling the Last Shot window asks
+    /// for and the popup does not: every pane keeps the replay window's tile
+    /// label inside its own reserved space, an empty or still-loading pane
+    /// keeps a soft frame, and a shot with no video reads "No video" in
+    /// every pane — the very rectangles a loading or a loaded shot lays out.
     /// The layout is the slots' preset space — final from the first frame,
     /// whatever the clips' real sizes turn out to be.
     pub(crate) fn show_bare(
@@ -397,7 +402,7 @@ impl ReplayPlayer {
         shot: &StoredShot,
         shots_dir: &Path,
         layout: ReplayLayout,
-        borders: bool,
+        framed: bool,
     ) {
         self.show_new_clips(shot, shots_dir);
         // The angle stays what the user or the record picked; the pumps
@@ -430,17 +435,51 @@ impl ReplayPlayer {
         // an empty pane a loading one; nothing at all makes it "No video".
         let has_video = shot.video_count() > 0 || shot.video == VideoFlag::Expected;
         let playing = self.playing;
+        // The label each pane carries, as the replay window's tiles do.
+        let labels = [ReplayAngle::Angle1.label(), ReplayAngle::Angle2.label()];
+        let slots = self.slots_for_angle();
         let tiles = [
             (&mut self.tile_a, &self.pump_a, a, "popup_a"),
             (&mut self.tile_b, &self.pump_b, b, "popup_b"),
         ];
-        for (tile, pump, rect, id) in tiles.into_iter().take(if both { 2 } else { 1 }) {
+        for (i, (tile, pump, rect, id)) in tiles
+            .into_iter()
+            .enumerate()
+            .take(if both { 2 } else { 1 })
+        {
             tile.next_picture(ui.ctx(), id, pump, playing);
-            let Some(tex) = &tile.tex else {
-                if borders {
+            // The tile's label band sits inside the pane's own reserved
+            // space, as in the replay window: nothing shifts when a picture
+            // lands. The picture keeps the room below the band.
+            let video_rect = if framed {
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x, rect.min.y + TILE_HEADER_H),
+                    rect.max,
+                )
+            } else {
+                rect
+            };
+            let has_picture = tile
+                .tex
+                .as_ref()
+                .is_some_and(|t| t.size()[0] > 0 && t.size()[1] > 0);
+            if framed {
+                let palette = theme::Palette::of(ui.ctx());
+                let label = match slots[i] {
+                    Some(1) => labels[0],
+                    Some(2) => labels[1],
+                    _ => "",
+                };
+                ui.painter().text(
+                    egui::pos2(rect.min.x + 2.0, rect.min.y + TILE_HEADER_H / 2.0),
+                    egui::Align2::LEFT_CENTER,
+                    truncate_label(label, rect.width() - 8.0),
+                    egui::FontId::proportional(14.0),
+                    ui.ctx().style().visuals.strong_text_color(),
+                );
+                if !has_picture {
                     // The soft frame reads as held video space while the pane
                     // has no picture yet, in the theme's own colours.
-                    let palette = theme::Palette::of(ui.ctx());
                     ui.painter().rect_stroke(
                         rect,
                         6.0,
@@ -449,7 +488,7 @@ impl ReplayPlayer {
                     );
                     if !has_video {
                         ui.painter().text(
-                            rect.center(),
+                            video_rect.center(),
                             egui::Align2::CENTER_CENTER,
                             "No video",
                             egui::FontId::proportional(15.0),
@@ -457,11 +496,13 @@ impl ReplayPlayer {
                         );
                     }
                 }
+            }
+            let Some(tex) = &tile.tex else {
                 continue;
             };
             let [w, h] = tex.size();
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-            let rect = fit_aspect_inside(rect, w as f32 / h.max(1) as f32);
+            let rect = fit_aspect_inside(video_rect, w as f32 / h.max(1) as f32);
             ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
         }
         self.play_if_ready(shot, shots_dir);
@@ -2926,9 +2967,8 @@ mod tests {
             for &(width, height) in &[(1280.0f32, 720.0f32), (900.0, 1400.0), (1920.0, 1080.0)] {
                 for preferred in ReplayAngle::ALL {
                     let mut shot = sample_shot(&format!("preset-{tag}-{preferred:?}"), 0);
-                    // The record still expects the clips: the window opens
-                    // with the layout the choice asks for, before any file.
-                    shot.video = VideoFlag::Expected;
+                    // No video at all yet: the empty pair (or single) is the
+                    // shot's shape from the first frame.
                     let mut player = ReplayPlayer::new(40, preferred);
                     player.prefer(preferred, &shot);
                     player.configure_for_shot(&shot);
@@ -2974,6 +3014,21 @@ mod tests {
                     let tiled = draw_tiled(&mut player);
                     let bare: Vec<Vec<egui::Rect>> =
                         layouts.iter().map(|l| draw_bare(&mut player, &shot, *l)).collect();
+
+                    // The record starts expecting the clips: the very same
+                    // rectangles — loading lays out like no-video, and like
+                    // loaded.
+                    shot.video = VideoFlag::Expected;
+                    assert_eq!(
+                        draw_tiled(&mut player), tiled,
+                        "{width}x{height} {preferred:?} {tag}: loading moved the tiles"
+                    );
+                    for (i, l) in layouts.iter().enumerate() {
+                        assert_eq!(
+                            draw_bare(&mut player, &shot, *l), bare[i],
+                            "{width}x{height} {preferred:?} {tag} {l:?}: loading moved the bare panes"
+                        );
+                    }
 
                     // The first clip arrives, then the second: nothing moves.
                     for slot in [1u8, 2] {
@@ -3130,10 +3185,11 @@ mod tests {
             (frames, no_video)
         };
 
-        // The Last Shot window asks for the frames: the one empty pane of the
-        // no-video state keeps its frame and says "No video".
+        // The Last Shot window asks for the frames: every empty pane of the
+        // no-video state keeps its frame, its label and its "No video" — the
+        // pair the choice picks, laid out like loading and loaded.
         let (frames, no_video) = painted(true);
-        assert_eq!(frames, 1, "the empty pane keeps a frame");
+        assert_eq!(frames, 2, "the empty panes keep their frames");
         assert!(no_video, "a shot with no video reads it");
         // The popup asks for no borders: the same space, nothing drawn on it.
         let (frames, no_video) = painted(false);

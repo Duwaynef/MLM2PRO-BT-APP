@@ -3602,9 +3602,17 @@ mod tests {
                 .map(|(c, _)| c)
                 .collect()
         };
-        let has_no_video_text = |test: &WindowTest, t: &str| -> bool {
+        let no_video_count = |test: &WindowTest, t: &str| -> usize {
             let (_, drawn) = test.window(t);
-            drawn.iter().any(|d| d.text == "No video")
+            drawn.iter().filter(|d| d.text == "No video").count()
+        };
+        let labels = |test: &WindowTest, t: &str| -> Vec<String> {
+            let (_, drawn) = test.window(t);
+            ["Shot Vision", "Impact Vision"]
+                .iter()
+                .filter(|l| drawn.iter().any(|d| d.text == **l))
+                .map(|l| l.to_string())
+                .collect()
         };
 
         let mut number = 16;
@@ -3620,9 +3628,21 @@ mod tests {
             test.ctx.refresh_sessions();
             test.resize(w, h);
             let frames = video_frames(&test, &t);
-            assert_eq!(frames.len(), 1, "{w}x{h}: the empty frame is not one");
-            let area = frames[0];
-            assert!(has_no_video_text(&test, &t), "{w}x{h}: the empty frame does not read it");
+            assert_eq!(
+                frames.len(),
+                2,
+                "{w}x{h}: the no-video shot does not lay out the chosen pair"
+            );
+            assert_eq!(
+                no_video_count(&test, &t),
+                2,
+                "{w}x{h}: every pane reads it"
+            );
+            assert_eq!(
+                labels(&test, &t),
+                vec!["Shot Vision".to_string(), "Impact Vision".to_string()],
+                "{w}x{h}: the panes carry the replay window's labels"
+            );
             let cards_novideo = cards();
 
             // The next shot — videos on the record, their files not there —
@@ -3642,25 +3662,39 @@ mod tests {
                 cards(), cards_novideo,
                 "{w}x{h}: the layout moved between the two shots"
             );
-            assert!(!has_no_video_text(&test, &t2), "{w}x{h}: a shot with videos");
+            assert_eq!(
+                no_video_count(&test, &t2),
+                0,
+                "{w}x{h}: a shot with videos reads no-video"
+            );
+            assert_eq!(
+                labels(&test, &t2),
+                vec!["Shot Vision".to_string(), "Impact Vision".to_string()],
+                "{w}x{h}: the panes carry the replay window's labels"
+            );
+            // The very same rectangles the no-video shot held: the layout is
+            // identical between shots with and without video.
             let panes = video_frames(&test, &t2);
-            assert!(!panes.is_empty(), "{w}x{h}: no framed video space");
-            // The pack fills the area to the pixel, so allow the half point
-            // of a float edge.
-            let held = area.expand(0.5);
-            for p in &panes {
-                assert!(
-                    held.contains_rect(*p),
-                    "{w}x{h}: a pane left the held space: {p:?} outside {area:?}"
-                );
-            }
+            let key = |r: &egui::Rect| (r.min.x, r.min.y);
+            let mut a = frames;
+            a.sort_by(|x, y| key(x).partial_cmp(&key(y)).unwrap());
+            let mut b = panes.clone();
+            b.sort_by(|x, y| key(x).partial_cmp(&key(y)).unwrap());
+            assert_eq!(
+                a, b,
+                "{w}x{h}: the video space moved between the two shots"
+            );
 
             // The videos off: the space goes to the other areas, the frame
             // is gone with it.
             test.ctx
                 .update_settings(|s| s.video.last_shot_show_videos = false);
             test.resize(w, h);
-            assert!(!has_no_video_text(&test, &t2), "{w}x{h}: videos off, frame still there");
+            assert_eq!(
+                no_video_count(&test, &t2),
+                0,
+                "{w}x{h}: videos off, frame still there"
+            );
             assert!(
                 video_frames(&test, &t2).is_empty(),
                 "{w}x{h}: videos off, the video space still framed"
