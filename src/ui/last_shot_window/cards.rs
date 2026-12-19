@@ -115,15 +115,47 @@ pub fn side_size(font: f32) -> f32 {
     font * 0.6
 }
 
+/// The pieces of a card's value. With the metric's id the sign letters and
+/// the unit split follow [`value_parts`]; a row that is not a measurement
+/// (no id — the replay player's Result and Club) keeps its value as it is:
+/// no letter, and the unit only split off a degree sign.
+fn value_parts_of(id: Option<MetricId>, value: &str, unit: &str) -> ValueParts {
+    match id {
+        Some(id) => value_parts(id, value, unit),
+        None => ValueParts {
+            number: value.to_string(),
+            degree: unit.starts_with('°'),
+            side: None,
+            unit: unit.trim_start_matches('°').trim_start().to_string(),
+        },
+    }
+}
+
 /// One card: the accent stripe inside the rounded card, the label on top,
 /// the number with its degree sign at the number's size, the letter and the
 /// unit beside it. `None` is the dim dash of a value that was not measured.
-fn card(
+/// `id` is `None` for the rows that are not measurements: they get no letter
+/// and the theme's own accent as their stripe, since no group colours them.
+pub fn card(
     ui: &mut egui::Ui,
     metric: Option<&ShotMetric>,
-    id: MetricId,
+    id: Option<MetricId>,
     rect: egui::Rect,
     font: f32,
+) -> egui::Response {
+    card_sized(ui, metric, id, rect, font, small_size(font))
+}
+
+/// [`card`] with the label and unit size spelled out: the Last Shot cards
+/// draw at [`small_size`], while the replay windows' compact band shrinks
+/// the label when its cells are tight. A number never shrinks below 12 px.
+pub fn card_sized(
+    ui: &mut egui::Ui,
+    metric: Option<&ShotMetric>,
+    id: Option<MetricId>,
+    rect: egui::Rect,
+    font: f32,
+    small: f32,
 ) -> egui::Response {
     let palette = theme::Palette::of(ui.ctx());
     let dark = theme::is_dark(ui.ctx());
@@ -142,18 +174,22 @@ fn card(
     );
     #[cfg(test)]
     CARDS.with(|cards| cards.borrow_mut().push((rect, stripe)));
+    let accent = id.map_or(palette.accent, |id| group_color(id.group(), dark));
     ui.painter()
-        .rect_filled(stripe, egui::CornerRadius::same(2), group_color(id.group(), dark));
+        .rect_filled(stripe, egui::CornerRadius::same(2), accent);
     let (label, parts) = match metric {
-        Some(m) => (m.label, value_parts(id, &m.value, m.unit)),
+        Some(m) => (m.label, value_parts_of(id, &m.value, m.unit)),
         // A value that was not measured keeps its place and its name: the
         // dash says the number is missing, the label says of what.
-        None => (label_of(id), ValueParts {
-            number: "—".into(),
-            degree: false,
-            side: None,
-            unit: String::new(),
-        }),
+        None => (
+            id.map(label_of).unwrap_or(""),
+            ValueParts {
+                number: "—".into(),
+                degree: false,
+                side: None,
+                unit: String::new(),
+            },
+        ),
     };
     let strong = if metric.is_some() { palette.strong } else { palette.muted };
     // The galleys first, so the two rows are laid out from the heights they
@@ -162,8 +198,12 @@ fn card(
     // than the card allows shrinks its number — the 10 px insets hold.
     let avail = (rect.height() - 20.0).max(8.0);
     let mut font = font;
+    let mut small = small;
     let built = loop {
-        let small = small_size(font);
+        // The label and unit never outgrow the card's own ratio: a shrinking
+        // number takes its small text with it, and a fixed small (the compact
+        // band's) stays.
+        small = small.min(small_size(font));
         let label_galley = egui::WidgetText::from(egui::RichText::new(label).size(small))
             .into_galley(ui, None, f32::INFINITY, egui::FontSelection::Default);
         let num_galley =
@@ -223,6 +263,47 @@ fn card(
         ui.painter().galley(egui::pos2(x, y + num_h - h), side, strong);
     }
     response
+}
+
+fn galley(ui: &mut egui::Ui, text: egui::RichText) -> std::sync::Arc<egui::Galley> {
+    egui::WidgetText::from(text).into_galley(ui, None, f32::INFINITY, egui::FontSelection::Default)
+}
+
+/// What one card's text wants at `font`, measured for real: the number row's
+/// width (number, degree sign, letter and unit at their own sizes, the gaps
+/// [`card_sized`] leaves between them), the label's width, and the text
+/// block's height (the label row, the 4 px gap and the number row). `small`
+/// is the label and unit size the card draws at. A grid sizes its cells and
+/// its rows from this, so a card's text never runs past its card and the
+/// rows are exactly as tall as the cards' content.
+pub fn text_sizes(
+    ui: &mut egui::Ui,
+    id: Option<MetricId>,
+    label: &str,
+    value: &str,
+    unit: &str,
+    font: f32,
+    small: f32,
+) -> (f32, f32, f32) {
+    let label_g = galley(ui, egui::RichText::new(label).size(small));
+    let parts = value_parts_of(id, value, unit);
+    let num_g = galley(ui, egui::RichText::new(&parts.number).size(font).strong());
+    // The row from the number on: the degree sign, the unit and the letter
+    // follow with the gaps the card draws, the last piece without a tail.
+    let mut row = num_g.size().x + 2.0;
+    if parts.degree {
+        row += galley(ui, egui::RichText::new("°").size(font).strong()).size().x + 1.0;
+    }
+    if !parts.unit.is_empty() {
+        row += galley(ui, egui::RichText::new(&parts.unit).size(small)).size().x + 3.0;
+    }
+    if let Some(side) = parts.side {
+        let letter = if side == Side::L { "L" } else { "R" };
+        row += galley(ui, egui::RichText::new(letter).size(side_size(font)).strong())
+            .size()
+            .x;
+    }
+    (row, label_g.size().x, label_g.size().y + 4.0 + num_g.size().y)
 }
 
 #[cfg(test)]
@@ -571,7 +652,7 @@ pub fn render(ui: &mut egui::Ui, layout: &crate::settings::LastShotLayout, tiles
                                 egui::Sense::hover(),
                             );
                             let rect = egui::Rect::from_min_size(rect.min, egui::vec2(cw, row_h));
-                            let response = card(ui, metric, pick.id, rect, font);
+                            let response = card(ui, metric, Some(pick.id), rect, font);
                             if let Some(hover) = metric.and_then(|m| m.hover) {
                                 response.on_hover_text(hover);
                             }

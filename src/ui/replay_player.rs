@@ -1807,12 +1807,48 @@ fn speed_label(s: f64) -> String {
     format!("{t}×")
 }
 
+/// The most cards a shot can carry: Result and Club plus every measured
+/// value, so the stats band can be sized for the biggest shot at any width.
+fn max_cards() -> usize {
+    2 + shot_metrics::MetricId::ALL.len()
+}
+
+/// The widest card text across `worst` at a size, measured for real: the
+/// number row or the label, whichever is wider.
+fn widest_card(
+    ui: &mut egui::Ui,
+    worst: &[(Option<shot_metrics::MetricId>, &'static str, &'static str, &'static str)],
+    small: f32,
+    font: f32,
+) -> f32 {
+    use crate::ui::last_shot_window::cards;
+    worst
+        .iter()
+        .map(|(id, label, value, unit)| {
+            let (row, label_w, _) = cards::text_sizes(ui, *id, label, value, unit, font, small);
+            row.max(label_w)
+        })
+        .fold(0.0, f32::max)
+}
+
 /// Impact and flight numbers of the shot: the same measured values,
 /// labelled and explained the same way, as Home's Last Shot and the Last
-/// Shot window show.
-/// The shot's numbers as compact tiles. Returns each tile's rect, so a test
-/// can hold the tiles inside the window at every size.
+/// Shot window show — on the Last Shot window's own cards
+/// ([`crate::ui::last_shot_window::cards`]). Returns each card's rect, so a
+/// test can hold the cards inside the window at every size.
+///
+/// The cards sit in a band whose height depends only on the window's size:
+/// the grid holds the biggest shot at that width, so the band — and with it
+/// the videos' space — never moves between shots with many and few values.
+/// In a short window the band is capped at the room the player leaves it and
+/// the cards shrink into it. The columns are as many as the widest card of
+/// the biggest shot still fits at the smallest font, the label shrinks to
+/// keep the band short, the number grows to fill its cell up to a compact
+/// size, and the last row stretches to the width. At narrow sizes the cards
+/// wrap into further rows or shrink, never clipped and never forcing the
+/// window wider.
 fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) -> Vec<egui::Rect> {
+    use crate::ui::last_shot_window::cards;
     let s = &shot.shot;
     let mut metrics: Vec<ShotMetric> = vec![
         ShotMetric {
@@ -1831,83 +1867,160 @@ fn render_metrics(ui: &mut egui::Ui, shot: &StoredShot) -> Vec<egui::Rect> {
         },
     ];
     metrics.extend(shot_metrics::tiles(s));
-    // One row per packing of the tiles at their measured widths: a fixed
-    // row of content-sized tiles ran past the window's edge in the small
-    // windows and its last labels were cut off. Packed greedily against the
-    // room there is, the tiles fall to a further row instead, at every
-    // width, and no metric is dropped to make the rows fit.
-    const GAP: f32 = 8.0;
-    const MIN_WIDTH: f32 = 84.0;
-    let chrome = theme::tile_chrome(ui.ctx());
-    let available = ui.available_width();
-    let inner = |columns: usize| {
-        let columns = columns as f32;
-        ((available - GAP * (columns - 1.0)) / columns - chrome).floor()
-    };
-    let one_row = inner(metrics.len()) >= MIN_WIDTH;
-    let columns = if one_row {
-        metrics.len()
-    } else {
-        metrics.len().div_ceil(2)
-    };
-    let floor = inner(columns).max(40.0);
-    // The width each tile will take: its floor, or its label and value at
-    // their fonts, whichever is wider. A few points of slack so rounding in
-    // the galley never pushes a tile over the edge.
-    let text_width = |text: &str, size: f32| -> f32 {
-        ui.fonts(|fonts| {
-            fonts
-                .layout(
-                    text.to_owned(),
-                    egui::FontId::proportional(size),
-                    egui::Color32::WHITE,
-                    f32::INFINITY,
-                )
-                .rect
-                .width()
-        })
-    };
-    let widths: Vec<f32> = metrics
-        .iter()
-        .map(|metric| {
-            let content = text_width(metric.label, 11.0)
-                .max(text_width(&metric.value, 16.0) + 3.0 + text_width(metric.unit, 11.0));
-            // The tile takes the floor or its content, whichever is wider,
-            // plus its margins and stroke.
-            (content + 10.0).max(floor) + chrome
-        })
-        .collect();
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut row: Vec<usize> = Vec::new();
-    let mut row_w = 0.0;
-    for (index, width) in widths.iter().enumerate() {
-        if !row.is_empty() && row_w + GAP + width > available {
-            rows.push(std::mem::take(&mut row));
-            row_w = 0.0;
-        }
-        row_w += if row.is_empty() { *width } else { GAP + width };
-        row.push(index);
+
+    // The widest content the band must hold at any width, measured into its
+    // size: the widest label there is, on a value that also carries the
+    // widest number row — a number with a letter and the widest unit — plus
+    // the Result and Club rows and a club name wider than any real one. The
+    // band is sized from this alone, so its height never depends on the shot
+    // being shown.
+    let worst: [(Option<shot_metrics::MetricId>, &'static str, &'static str, &'static str); 3] = [
+        (None, "Result", "Good", ""),
+        (None, "Club", "00000000", ""),
+        (
+            Some(shot_metrics::MetricId::SideSpin),
+            "Side Carry (LM)",
+            "999.9",
+            "rpm",
+        ),
+    ];
+    // The label sizes to try, the Last Shot cards' own floor first: the band
+    // takes the largest label whose rows stay within a short band of the
+    // smallest, so a narrow window shrinks the label to keep the videos'
+    // room and a roomy one keeps the cards readable.
+    const LABEL_SIZES: [f32; 4] = [13.0, 12.0, 11.0, 10.0];
+    // The smallest and biggest number the band shows: the floor is the Last
+    // Shot cards' own, the cap keeps the band compact. The slack keeps a
+    // galley's rounding from pushing a card's text over its cell's edge; the
+    // 20 are the card's 10 px insets, top and bottom; the 30 px are how much
+    // taller than the shortest the chosen band may be for a larger label.
+    const MIN_FONT: f32 = 12.0;
+    const MAX_FONT: f32 = 18.0;
+    const SLACK: f32 = 4.0;
+    const PREFER: f32 = 30.0;
+    let gap = cards::GAP;
+    let avail = ui.available_width();
+    let cell_of = |cols: usize| (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+    /// One arrangement's outcome: the label size, the number, the columns,
+    /// the row height and the band they all add up to.
+    #[derive(Clone, Copy)]
+    struct Arrangement {
+        small: f32,
+        font: f32,
+        cols: usize,
+        row_h: f32,
+        band_h: f32,
     }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    let mut rects = Vec::with_capacity(metrics.len());
-    for (row_index, row) in rows.iter().enumerate() {
-        if row_index > 0 {
-            ui.add_space(6.0);
+    let mut arrangements: Vec<Arrangement> = Vec::new();
+    for small in LABEL_SIZES {
+        // The columns: as many as the widest card still fits at the smallest
+        // font — the most rows the band will ever need.
+        let min_need = widest_card(ui, &worst, small, MIN_FONT) + cards::pad_left(MIN_FONT) + SLACK;
+        let mut cols = 2;
+        while cols < max_cards() && cell_of(cols + 1) >= min_need {
+            cols += 1;
         }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
-            for index in row {
-                let metric = &metrics[*index];
-                let response =
-                    theme::metric_tile(ui, metric.label, &metric.value, metric.unit, floor, 1.0);
-                rects.push(response.rect);
-                if let Some(hover) = metric.hover {
-                    response.on_hover_text(hover);
-                }
+        let cell = cell_of(cols);
+        // The number: the biggest font within the compact range whose widest
+        // card text still fits the cell.
+        let mut font = MAX_FONT;
+        while font > MIN_FONT {
+            if widest_card(ui, &worst, small, font) + cards::pad_left(font) + SLACK <= cell {
+                break;
             }
+            font -= 1.0;
+        }
+        // The row height: the tallest text block plus the card's insets —
+        // the very height the card draws at. Whole points, so the band's
+        // arithmetic — and the cursor that follows the cards — stays exact.
+        let block = worst
+            .iter()
+            .map(|(id, label, value, unit)| {
+                cards::text_sizes(ui, *id, label, value, unit, font, small).2
+            })
+            .fold(0.0, f32::max);
+        let row_h = (block + 20.0).ceil();
+        let rows = max_cards().div_ceil(cols);
+        let band_h = rows as f32 * row_h + (rows as f32 - 1.0) * gap;
+        arrangements.push(Arrangement {
+            small,
+            font,
+            cols,
+            row_h,
+            band_h,
         });
+    }
+    // The largest label within PREFER of the shortest band — and the shortest
+    // itself when no larger label is that close.
+    let shortest = arrangements
+        .iter()
+        .map(|a| a.band_h)
+        .fold(f32::INFINITY, f32::min);
+    let Arrangement {
+        small,
+        font,
+        cols,
+        row_h,
+        band_h,
+    } = arrangements
+        .iter()
+        .find(|a| a.band_h <= shortest + PREFER)
+        .copied()
+        .unwrap_or(arrangements[0]);
+    let cell = cell_of(cols);
+    let rows = max_cards().div_ceil(cols);
+    // The band's height: the grid's, but never more than the room the player
+    // leaves it — the angle bar with its info row, the separator, the
+    // transport's fixed band, the videos' own minimum and the spacing keep
+    // their space in a short window, and the cards shrink into the band
+    // instead (the 10 px insets give way before any text is cut). The height
+    // still depends only on the window, never on the shot. The browser's
+    // smallest-window test pins the reserve: below it the transport runs
+    // out of the window.
+    const BELOW: f32 = 290.0;
+    let room = (ui.available_height() - BELOW).max(row_h);
+    let band_h = band_h.min(room);
+    let row_h = if band_h < rows as f32 * row_h + (rows as f32 - 1.0) * gap {
+        ((band_h - (rows as f32 - 1.0) * gap) / rows as f32).max(20.0)
+    } else {
+        row_h
+    };
+    // The shot's own cards in the grid's cells, from the cursor down. Fewer
+    // rows than the band holds sit centred, as the Last Shot window centres
+    // a short block.
+    let shown_rows = metrics.len().div_ceil(cols);
+    let content_h = shown_rows as f32 * row_h + (shown_rows as f32 - 1.0).max(0.0) * gap;
+    let top = ((band_h - content_h) / 2.0).floor().max(0.0);
+    let start = ui.cursor().min;
+    let mut y = start.y + top;
+    let mut rects = Vec::with_capacity(metrics.len());
+    for row in metrics.chunks(cols) {
+        // The last row's cards stretch to fill the width, as the Last Shot
+        // window's rows do.
+        let n = row.len() as f32;
+        let cw = if row.len() == cols {
+            cell
+        } else {
+            (avail - gap * (n - 1.0)) / n
+        };
+        let mut x = start.x;
+        for metric in row {
+            let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw, row_h));
+            let response = cards::card_sized(ui, Some(metric), metric.id, rect, font, small);
+            rects.push(rect);
+            if let Some(hover) = metric.hover {
+                response.on_hover_text(hover);
+            }
+            x += cw + gap;
+        }
+        y += row_h + gap;
+    }
+    // A card's allocation moves the cursor with the card drawn, not with the
+    // band: carry it to the band's end, so the angle bar and the videos sit
+    // at the same place for a shot with many and for one with few values.
+    let rest = band_h - top - content_h;
+    if rest > 0.0 {
+        ui.add_space(rest);
     }
     rects
 }
@@ -2799,6 +2912,130 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A shot with every value the unit can measure.
+    fn every_value_shot(id: &str, angles: usize) -> StoredShot {
+        let mut shot = sample_shot(id, angles);
+        shot.shot = ShotRecord {
+            shot_number: 1,
+            result: "Good".into(),
+            club: "Driver".into(),
+            smash_factor: 1.48,
+            club_speed: 115.2,
+            ball_speed: 170.5,
+            spin_axis: -2.5,
+            spin_rate: 2600.0,
+            hla: 1.2,
+            vla: 12.4,
+            back_spin: 2590.0,
+            side_spin: -150.0,
+            attack_angle: Some(2.5),
+            club_path: Some(-1.2),
+            carry: Some(265.0),
+            total: Some(285.4),
+            side_carry: Some(-8.2),
+            apex: Some(85.3),
+            descent_angle: Some(38.6),
+            face_angle: Some(0.5),
+            dynamic_loft: Some(11.8),
+            impact_horizontal: Some(0.42),
+            impact_vertical: Some(-0.31),
+        };
+        shot
+    }
+
+    /// The stats band is a fixed height per window width: the space it takes
+    /// is the same for a shot with every value, with few, or with none.
+    #[test]
+    fn the_stats_band_takes_the_same_space_for_every_shot() {
+        let full = every_value_shot("band-full", 0);
+        let few = sample_shot("band-few", 0);
+        let none = StoredShot::new(
+            "band-none".into(),
+            SystemTime::UNIX_EPOCH,
+            ShotRecord {
+                result: "Fail".into(),
+                ..Default::default()
+            },
+        );
+        // The three really differ in what they carry.
+        let cards = |shot: &StoredShot| 2 + crate::ui::shot_metrics::tiles(&shot.shot).len();
+        assert_eq!(cards(&full), max_cards());
+        assert!(cards(&few) < cards(&full) && cards(&none) < cards(&few));
+        for width in [640.0, 960.0, 1280.0, 1920.0] {
+            let height_of = |shot: &StoredShot| -> f32 {
+                let ctx = egui::Context::default();
+                let mut used = f32::NAN;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(width, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let y0 = ui.cursor().min.y;
+                        let _ = render_metrics(ui, shot);
+                        used = ui.cursor().min.y - y0;
+                    });
+                });
+                used
+            };
+            assert!(
+                (height_of(&full) - height_of(&few)).abs() < 0.01,
+                "the band moved with the shot at {width}px: full {} few {}",
+                height_of(&full),
+                height_of(&few)
+            );
+            assert!(
+                (height_of(&full) - height_of(&none)).abs() < 0.01,
+                "the band moved with the shot at {width}px: full {} none {}",
+                height_of(&full),
+                height_of(&none)
+            );
+        }
+    }
+
+    /// Zero shift: the videos sit at exactly the same rectangles for a shot
+    /// with every value and for one with few, in every window size — the
+    /// stats band's height never depends on the shot being shown.
+    #[test]
+    fn the_videos_never_move_when_the_shot_has_many_or_few_values() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("zero-shift");
+        let dir = temp_guard.path().to_path_buf();
+        let full = every_value_shot("shift-full", 0);
+        let few = sample_shot("shift-few", 0);
+        for (width, height) in [(640.0f32, 500.0), (960.0, 600.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+            let rects_of = |shot: &StoredShot| -> Vec<egui::Rect> {
+                let ctx = egui::Context::default();
+                let mut player = ReplayPlayer::new(30, ReplayAngle::Angle1);
+                player.prefer(ReplayAngle::Angle1, shot);
+                player.configure_for_shot(shot);
+                let mut rects = Vec::new();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        player.show(ui, shot, &dir, "zero-shift");
+                    });
+                    rects = player.tile_rects_for_tests.clone();
+                });
+                rects
+            };
+            assert_eq!(
+                rects_of(&full), rects_of(&few),
+                "the videos moved between shots at {width}x{height}"
+            );
+            assert!(!rects_of(&full).is_empty(), "the videos are laid out");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The `ffmpeg` children of this process: pid, resident memory in KiB
