@@ -561,9 +561,11 @@ impl NativeWifiManager {
                     handedness,
                 );
             }
-            if !club.is_empty() {
-                self.rdc.sync_club_info(club);
-            }
+            // The unit always hears a club: before any simulator said one it
+            // is the driver (the map turns "" into "D"), and PT rides as the
+            // driver too. Only the wire code changes; the app still treats PT
+            // as the putter.
+            self.rdc.sync_club_info(club);
             return;
         }
         // Legacy FW 3.x RHost path (4003 MLMSessionInfo / 4004 MLMClubInfo).
@@ -575,9 +577,8 @@ impl NativeWifiManager {
             self.rhost
                 .send_session_info(settings.monitors.mlm2pro.native_wifi.algo_mode, handed);
         }
-        if !club.is_empty() {
-            self.rhost.send_club_info(club);
-        }
+        // Same rule as the RDC path above: an unknown club goes as the driver.
+        self.rhost.send_club_info(club);
     }
 
     pub async fn resubscribe(&self) {

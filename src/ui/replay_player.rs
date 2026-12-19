@@ -212,6 +212,57 @@ const HANDLE_R: f32 = 9.0;
 /// Side of the round play and loop buttons.
 const ROUND_BTN: f32 = 36.0;
 
+/// Which form of the replay readout fits the space left on the transport
+/// row: everything, the frame counter gone, or the current time alone. The
+/// readout must stay on one line — the fixed transport band cuts off a
+/// wrapped second line — so on a narrow row it gives way piece by piece
+/// instead of wrapping.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Readout {
+    /// `0:00.0 / 0:08.0 frame 0/120` — everything on the line.
+    Full,
+    /// `0:00.0 / 0:08.0` — the frame counter gave way.
+    TimeOnly,
+    /// `0:00.0` — only the current time fits.
+    Compact,
+}
+
+/// The choice for measured widths and the room left. The frame counter is
+/// the first to go (the agreed narrow-window fix), then the total; the
+/// current time is the last thing standing.
+fn readout_choice(room: f32, spacing: f32, time_w: f32, frame_w: f32, compact_w: f32) -> Readout {
+    if time_w <= room && time_w + spacing + frame_w <= room {
+        Readout::Full
+    } else if time_w <= room {
+        Readout::TimeOnly
+    } else {
+        // The total does not fit either; the compact form (or, below the
+        // window's own minimum, nothing) is all the row can hold.
+        let _ = compact_w;
+        Readout::Compact
+    }
+}
+
+/// The rendered width of one readout piece, measured with the same galley
+/// the label itself uses: monospace + strong for the times, weak for the
+/// frame counter.
+fn readout_width(ui: &egui::Ui, text: &str, time_style: bool) -> f32 {
+    let rich = if time_style {
+        egui::RichText::new(text).monospace().strong()
+    } else {
+        egui::RichText::new(text).weak()
+    };
+    egui::WidgetText::from(rich)
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+        .size()
+        .x
+}
+
 /// The fastest repaint while [`ReplayPlayer::needs_repaint`]: used while a
 /// frame is still missing or a preview is pending, so it appears the moment
 /// the decoder delivers it. Playing draws at the clip's own frame interval
@@ -2149,12 +2200,32 @@ impl ReplayPlayer {
             }
 
             ui.separator();
-            ui.label(
-                egui::RichText::new(self.timeline.label())
-                    .monospace()
-                    .strong(),
-            );
-            ui.label(egui::RichText::new(self.timeline.frame_label()).weak());
+            // The readout gives way before the band does, and the choice is
+            // made before anything is placed: a label that wraps hands the
+            // next widget a full fresh line — a false "room" that would put
+            // the frame counter back on the second line the band cuts off.
+            // First to go is the frame counter, then the total; the current
+            // time is the last thing standing, so the readout never wraps.
+            let room = ui.available_rect_before_wrap().width();
+            let spacing = ui.spacing().item_spacing.x;
+            let time_text = self.timeline.label();
+            let frame_text = self.timeline.frame_label();
+            let compact_text = self.timeline.compact_label();
+            let time_w = readout_width(ui, &time_text, true);
+            let frame_w = readout_width(ui, &frame_text, false);
+            let compact_w = readout_width(ui, &compact_text, true);
+            match readout_choice(room, spacing, time_w, frame_w, compact_w) {
+                Readout::Full => {
+                    ui.label(egui::RichText::new(&time_text).monospace().strong());
+                    ui.label(egui::RichText::new(&frame_text).weak());
+                }
+                Readout::TimeOnly => {
+                    ui.label(egui::RichText::new(&time_text).monospace().strong());
+                }
+                Readout::Compact => {
+                    ui.label(egui::RichText::new(&compact_text).monospace().strong());
+                }
+            }
         });
     }
 
@@ -3955,9 +4026,34 @@ mod tests {
         );
     }
 
+    /// The readout gives way in the agreed order on a narrow row: the frame
+    /// counter first, then the total, the current time last — never a wrap.
+    #[test]
+    fn the_readout_gives_way_in_the_right_order() {
+        // Everything on the line, including exactly-full.
+        assert_eq!(readout_choice(200.0, 8.0, 110.0, 70.0, 50.0), Readout::Full);
+        assert_eq!(readout_choice(188.0, 8.0, 110.0, 70.0, 50.0), Readout::Full);
+        // The counter is the first to go.
+        assert_eq!(
+            readout_choice(150.0, 8.0, 110.0, 70.0, 50.0),
+            Readout::TimeOnly
+        );
+        // Then the total; the current time is the last thing standing.
+        assert_eq!(
+            readout_choice(100.0, 8.0, 110.0, 70.0, 50.0),
+            Readout::Compact
+        );
+        assert_eq!(
+            readout_choice(40.0, 8.0, 110.0, 70.0, 50.0),
+            Readout::Compact
+        );
+    }
+
     /// The transport is drawn within the band the tiles reserve: at every
     /// window width its rows fit [`DEFAULT_TRANSPORT_H`], so the fixed space
-    /// is enough and the video never gives or takes room for it.
+    /// is enough and the video never gives or takes room for it. The narrow
+    /// end is the readout's: the frame counter hides itself when the row is
+    /// too narrow for it, so the row never wraps out of the band.
     #[test]
     fn the_transport_fits_the_space_the_tiles_reserve() {
         let temp_guard = crate::testdirs::TempDirGuard::new("player-transport-fit");
@@ -3965,7 +4061,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let shot = sample_shot("transport-fit", 1);
-        for width in [800.0f32, 1100.0, 1280.0, 1920.0, 2560.0, 3840.0] {
+        // 640 is the replay window's own minimum width; the frame counter is
+        // what gives way first on the way down to it.
+        for width in [640.0f32, 660.0, 800.0, 1100.0, 1280.0, 1920.0, 2560.0, 3840.0] {
             let mut player = ReplayPlayer::new(40, ReplayAngle::SideBySide);
             player.prefer(ReplayAngle::SideBySide, &shot);
             let ctx = egui::Context::default();

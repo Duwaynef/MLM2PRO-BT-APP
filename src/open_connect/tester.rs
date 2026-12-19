@@ -21,6 +21,10 @@ const MAX_SHOTS: usize = 1000;
 pub const MIN_DISTANCE: f32 = 0.1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The club the tester starts on: the driver, with the code the tester
+/// window's club list uses for it (`ui::tester_window::CLUBS`).
+pub const DEFAULT_CLUB: &str = "DR";
+
 /// Data flags win over `IsHeartBeat`: the "pretend SGO" payload sends
 /// real shots with `IsHeartBeat: true`.
 fn is_shot(message: &OpenConnectApiMessage) -> bool {
@@ -135,7 +139,9 @@ impl Default for State {
         Self {
             status: Status::Stopped,
             left_handed: false,
-            club: "PT",
+            // Starts on the driver, so a session that never touches the club
+            // list is not a putting one.
+            club: DEFAULT_CLUB,
             distance: 15.0,
             auto_send_player: true,
             ack_mode: AckMode::Ok,
@@ -526,7 +532,10 @@ mod tests {
         let v: Value = serde_json::from_str(&state.player_info()).unwrap();
         assert_eq!(v["Code"], 201);
         assert_eq!(v["Player"]["Handed"], "RH");
-        assert_eq!(v["Player"]["Club"], "PT");
+        // The tester starts on the driver — the code the window's club list
+        // uses for it — not on the putter.
+        assert_eq!(DEFAULT_CLUB, "DR");
+        assert_eq!(v["Player"]["Club"], DEFAULT_CLUB);
         assert!(v["Player"]["DistanceToTarget"].as_f64().unwrap() > 0.0);
         state.left_handed = true;
         state.distance = 15.0;

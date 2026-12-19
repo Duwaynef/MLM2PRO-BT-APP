@@ -711,31 +711,40 @@ pub fn render_controls(
         {
             let mut chosen = None;
             let mut close = false;
+            let mut menu_rect = egui::Rect::NOTHING;
             egui::Area::new(egui::Id::new("replay_stats_menu"))
                 .fixed_pos(egui::pos2(anchor.min.x, anchor.max.y + 4.0))
                 .order(egui::Order::Tooltip)
                 .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(&ui.ctx().style()).show(ui, |ui| {
-                        ui.set_width(170.0);
-                        for option in ReplayStatsSize::ALL {
-                            if ui
-                                .selectable_label(option == stats.size, option.label())
-                                .clicked()
-                            {
-                                chosen = Some(option);
-                                close = true;
+                    menu_rect = egui::Frame::popup(&ui.ctx().style())
+                        .show(ui, |ui| {
+                            ui.set_width(170.0);
+                            for option in ReplayStatsSize::ALL {
+                                if ui
+                                    .selectable_label(option == stats.size, option.label())
+                                    .clicked()
+                                {
+                                    chosen = Some(option);
+                                    close = true;
+                                }
                             }
-                        }
-                    });
+                        })
+                        .response
+                        .rect
                 });
+            // Close only when the click *completes* outside the menu: closing
+            // on the press frame would swallow every option click — an option
+            // is clicked on release, a frame or two after its press. The same
+            // rule the Compare menu follows.
             let outside = ui.ctx().input(|i| {
+                let pos = i
+                    .pointer
+                    .interact_pos()
+                    .unwrap_or(egui::pos2(-99.0, -99.0));
                 i.key_pressed(egui::Key::Escape)
-                    || (i.pointer.any_pressed()
-                        && !anchor.contains(
-                            i.pointer
-                                .interact_pos()
-                                .unwrap_or(egui::pos2(-99.0, -99.0)),
-                        ))
+                    || (i.pointer.any_released()
+                        && !anchor.contains(pos)
+                        && !menu_rect.contains(pos))
             });
             if close {
                 if let Some(option) = chosen {
@@ -970,5 +979,68 @@ mod tests {
         assert_eq!(cards[0].b.as_ref().unwrap().value, "Fail");
         assert_eq!(cards[1].label, "Ball Speed");
         assert_eq!(cards[1].diff.as_deref(), Some("+4.8"));
+    }
+
+    /// The size menu closes only on a click that *completes* outside it — the
+    /// Compare menu's own rule. Closing on the press frame swallows the
+    /// option's click: an option is clicked on release, a frame or two after
+    /// its press. So a press in the menu's area keeps it open, and a click
+    /// that completes outside closes it.
+    #[test]
+    fn the_size_menu_closes_only_on_a_completed_outside_click() {
+        let ctx = egui::Context::default();
+        // The menu opens under the size button; the anchor is all it needs.
+        let anchor = egui::Rect::from_min_size(egui::pos2(30.0, 30.0), egui::vec2(28.0, 28.0));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("replay_stats_menu"), anchor));
+        let stats = ReplayStatsSettings::default();
+        let mut controls = StatsControls::default();
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(660.0, 500.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>| {
+            ctx.run(input(events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_controls(ui, &stats, &mut controls, 0);
+                });
+            })
+        };
+        let menu_open = |ctx: &egui::Context| {
+            ctx.data(|d| d
+                .get_temp::<egui::Rect>(egui::Id::new("replay_stats_menu")))
+                .is_some()
+        };
+        let button = |pressed, pos| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        // A press in the menu's area — where an option sits — must not close
+        // the menu: the option is clicked on release, a frame or two after
+        // this press. Closing here is the bug this fixes.
+        let in_menu = egui::pos2(60.0, 80.0);
+        frame(
+            &ctx,
+            vec![egui::Event::PointerMoved(in_menu), button(true, in_menu)],
+        );
+        assert!(
+            menu_open(&ctx),
+            "the press closed the menu before the option's click completed"
+        );
+        // A click that completes well outside the menu closes it.
+        let outside = egui::pos2(400.0, 400.0);
+        frame(
+            &ctx,
+            vec![egui::Event::PointerMoved(outside), button(false, outside)],
+        );
+        assert!(
+            !menu_open(&ctx),
+            "a completed outside click must close the menu"
+        );
     }
 }

@@ -115,6 +115,12 @@ impl ReplayTimeline {
             self.frame_count()
         )
     }
+
+    /// `m:ss.t` — the current time alone, for rows too narrow for the full
+    /// `current / total` label (the replay transport's last resort).
+    pub fn compact_label(&self) -> String {
+        fmt_secs(self.position)
+    }
 }
 
 /// `m:ss.d` formatting for the timeline label.
@@ -234,6 +240,8 @@ mod tests {
         t.set_speed(0.25);
         assert_eq!(t.label(), "0:03.0 / 0:08.0");
         assert_eq!(t.frame_label(), "frame 45/120");
+        // The compact form is the current time alone.
+        assert_eq!(t.compact_label(), "0:03.0");
     }
 
     #[test]
