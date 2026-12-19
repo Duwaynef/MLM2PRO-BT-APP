@@ -146,22 +146,27 @@ pub fn card(
     card_sized(ui, metric, id, rect, font, small_size(font))
 }
 
-/// The card's own chrome: the fill, the stroke, the group accent stripe and
-/// the value's pieces — shared by [`card_sized`] and [`card_row`] so both
-/// read the same. `None` is the dim dash of a value that was not measured;
-/// `id` `None` is the rows that are not measurements.
+/// The gap the compare cards leave between the two sides' values and the
+/// difference, and between a side's letter and its value.
+const COMPARE_GAP: f32 = 12.0;
+const MARK_GAP: f32 = 4.0;
+
+/// The letter that marks one side of a compare card's value.
+fn mark(text: &str, font: f32) -> egui::RichText {
+    egui::RichText::new(text).size(font).strong()
+}
+
+/// The card's own chrome: the fill, the stroke and the group accent stripe,
+/// with the name of what the card shows taken as given. Shared by
+/// [`card_sized`], [`card_row`] and the compare cards, so every card in the
+/// app is built the same way. `present` says whether the card carries a
+/// value at all: without one the text reads in the muted colour.
 fn chrome(
     ui: &mut egui::Ui,
-    metric: Option<&ShotMetric>,
     id: Option<MetricId>,
     rect: egui::Rect,
-) -> (
-    egui::Response,
-    String,
-    ValueParts,
-    theme::Palette,
-    egui::Color32,
-) {
+    present: bool,
+) -> (egui::Response, theme::Palette, egui::Color32) {
     let palette = theme::Palette::of(ui.ctx());
     let dark = theme::is_dark(ui.ctx());
     let response = ui.allocate_rect(rect, egui::Sense::hover());
@@ -182,6 +187,26 @@ fn chrome(
     let accent = id.map_or(palette.accent, |id| group_color(id.group(), dark));
     ui.painter()
         .rect_filled(stripe, egui::CornerRadius::same(2), accent);
+    let strong = if present { palette.strong } else { palette.muted };
+    (response, palette, strong)
+}
+
+/// [`chrome`] plus the value's pieces, for the one-value cards: `None` is
+/// the dim dash of a value that was not measured; `id` `None` is the rows
+/// that are not measurements.
+fn chrome_metric(
+    ui: &mut egui::Ui,
+    metric: Option<&ShotMetric>,
+    id: Option<MetricId>,
+    rect: egui::Rect,
+) -> (
+    egui::Response,
+    String,
+    ValueParts,
+    theme::Palette,
+    egui::Color32,
+) {
+    let (response, palette, strong) = chrome(ui, id, rect, metric.is_some());
     let (label, parts) = match metric {
         Some(m) => (m.label.to_string(), value_parts_of(id, &m.value, m.unit)),
         // A value that was not measured keeps its place and its name: the
@@ -196,7 +221,6 @@ fn chrome(
             },
         ),
     };
-    let strong = if metric.is_some() { palette.strong } else { palette.muted };
     (response, label, parts, palette, strong)
 }
 
@@ -211,7 +235,7 @@ pub fn card_sized(
     font: f32,
     small: f32,
 ) -> egui::Response {
-    let (response, label, parts, palette, strong) = chrome(ui, metric, id, rect);
+    let (response, label, parts, palette, strong) = chrome_metric(ui, metric, id, rect);
     // The galleys first, so the two rows are laid out from the heights they
     // really take: the number row is taller than its font size. The size
     // estimate can drift from the font's real metrics, so a block taller
@@ -257,7 +281,7 @@ pub fn card_row(
     font: f32,
     small: f32,
 ) -> egui::Response {
-    let (response, label, parts, palette, strong) = chrome(ui, metric, id, rect);
+    let (response, label, parts, palette, strong) = chrome_metric(ui, metric, id, rect);
     let g = value_galleys(ui, &label, &parts, font, small);
     let text_x = rect.min.x + pad_left(font);
     let cy = rect.center().y;
@@ -292,6 +316,234 @@ pub fn row_card_size(
 ) -> (f32, f32) {
     let parts = value_parts_of(id, value, unit);
     let g = value_galleys(ui, label, &parts, font, small);
+    (
+        pad_left(font) + g.label.size().x + 8.0 + g.row_w() + 10.0,
+        g.line_h() + 14.0,
+    )
+}
+
+/// The galleys of one compare card's value row: the two sides' value pieces
+/// with their side marks and the difference. A side without a value is the
+/// dim dash; the difference without one is the dash of a difference that
+/// cannot be computed.
+struct CompareGalleys {
+    label: std::sync::Arc<egui::Galley>,
+    a: ValueGalleys,
+    b: ValueGalleys,
+    mark_a: std::sync::Arc<egui::Galley>,
+    mark_b: std::sync::Arc<egui::Galley>,
+    diff: Option<std::sync::Arc<egui::Galley>>,
+}
+
+impl CompareGalleys {
+    /// The width of the value row with the gaps the compare cards draw
+    /// between the marks, the two values and the difference.
+    fn row_w(&self) -> f32 {
+        let mut row = self.mark_a.size().x
+            + MARK_GAP
+            + self.a.row_w()
+            + COMPARE_GAP
+            + self.mark_b.size().x
+            + MARK_GAP
+            + self.b.row_w();
+        if let Some(diff) = &self.diff {
+            row += COMPARE_GAP + diff.size().x;
+        }
+        row
+    }
+    /// The height of the two stacked rows as [`card_compare`] draws them.
+    fn block_h(&self) -> f32 {
+        self.label.size().y + 4.0 + self.a.num.size().y.max(self.b.num.size().y)
+    }
+    /// The height of the one line as [`card_compare_row`] draws them.
+    fn line_h(&self) -> f32 {
+        self.label
+            .size()
+            .y
+            .max(self.a.num.size().y)
+            .max(self.b.num.size().y)
+    }
+}
+
+/// One side of a compare card's value row; a side that was not measured
+/// keeps its place as the dim dash.
+fn compare_side(
+    ui: &mut egui::Ui,
+    id: Option<MetricId>,
+    v: Option<(&str, &str)>,
+    font: f32,
+    small: f32,
+) -> ValueGalleys {
+    let (value, unit) = v.unwrap_or(("—", ""));
+    value_galleys(ui, "", &value_parts_of(id, value, unit), font, small)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_galleys(
+    ui: &mut egui::Ui,
+    label: &str,
+    id: Option<MetricId>,
+    a: Option<(&str, &str)>,
+    b: Option<(&str, &str)>,
+    diff: Option<&str>,
+    font: f32,
+    small: f32,
+) -> CompareGalleys {
+    let a = compare_side(ui, id, a, font, small);
+    let b = compare_side(ui, id, b, font, small);
+    CompareGalleys {
+        label: galley(ui, egui::RichText::new(label).size(small)),
+        mark_a: galley(ui, mark("A", small)),
+        a,
+        mark_b: galley(ui, mark("B", small)),
+        b,
+        diff: diff.map(|d| galley(ui, egui::RichText::new(d).size(font).strong())),
+    }
+}
+
+/// One compare card, the full card's shape: the label on top, then shot A's
+/// value, shot B's value and their difference on one row — each side marked
+/// with its letter, the difference in the muted text. The same chrome,
+/// stripe, fonts and value pieces as [`card_sized`]; `None` values are the
+/// dim dash.
+#[allow(clippy::too_many_arguments)]
+pub fn card_compare(
+    ui: &mut egui::Ui,
+    id: Option<MetricId>,
+    rect: egui::Rect,
+    label: &str,
+    a: Option<(&str, &str)>,
+    b: Option<(&str, &str)>,
+    diff: Option<&str>,
+    font: f32,
+    small: f32,
+) -> egui::Response {
+    let (response, palette, strong) = chrome(ui, id, rect, a.is_some() || b.is_some());
+    // The galleys first, and a block taller than the card allows shrinks its
+    // number — the 10 px insets hold, as in [`card_sized`].
+    let avail = (rect.height() - 20.0).max(8.0);
+    let mut font = font;
+    let mut small = small;
+    let g = loop {
+        small = small.min(small_size(font));
+        let g = compare_galleys(ui, label, id, a, b, diff, font, small);
+        if g.block_h() <= avail || font <= 12.0 {
+            break g;
+        }
+        font -= 1.0;
+    };
+    let text_x = rect.min.x + pad_left(font);
+    let top = rect.center().y - g.block_h() / 2.0;
+    ui.painter()
+        .galley(egui::pos2(text_x, top), g.label.clone(), palette.muted);
+    let y = top + g.label.size().y + 4.0;
+    paint_compare_row(ui, &g, text_x, y, strong, palette);
+    response
+}
+
+/// One compare card on one line — the Slim size's shape: the label, then
+/// shot A's value, shot B's value and their difference, side by side like
+/// [`card_row`].
+#[allow(clippy::too_many_arguments)]
+pub fn card_compare_row(
+    ui: &mut egui::Ui,
+    id: Option<MetricId>,
+    rect: egui::Rect,
+    label: &str,
+    a: Option<(&str, &str)>,
+    b: Option<(&str, &str)>,
+    diff: Option<&str>,
+    font: f32,
+    small: f32,
+) -> egui::Response {
+    let (response, palette, strong) = chrome(ui, id, rect, a.is_some() || b.is_some());
+    let g = compare_galleys(ui, label, id, a, b, diff, font, small);
+    let text_x = rect.min.x + pad_left(font);
+    let cy = rect.center().y;
+    let label_w = g.label.size().x;
+    ui.painter().galley(
+        egui::pos2(text_x, cy - g.label.size().y / 2.0),
+        g.label.clone(),
+        palette.muted,
+    );
+    let row_h = g.a.num.size().y.max(g.b.num.size().y);
+    paint_compare_row(
+        ui,
+        &g,
+        text_x + label_w + 8.0,
+        cy - row_h / 2.0,
+        strong,
+        palette,
+    );
+    response
+}
+
+/// The value row of a compare card at `x`, `y`: the A mark and value, the B
+/// mark and value, and the difference, bottom-aligned to the number row the
+/// way [`paint_value_row`] aligns the pieces of one value.
+fn paint_compare_row(
+    ui: &mut egui::Ui,
+    g: &CompareGalleys,
+    mut x: f32,
+    y: f32,
+    strong: egui::Color32,
+    palette: theme::Palette,
+) {
+    let num_h = g.a.num.size().y.max(g.b.num.size().y);
+    for (mark, side) in [(&g.mark_a, &g.a), (&g.mark_b, &g.b)] {
+        ui.painter().galley(
+            egui::pos2(x, y + num_h - mark.size().y),
+            mark.clone(),
+            palette.muted,
+        );
+        x += mark.size().x + MARK_GAP;
+        paint_value_row(ui, side, x, y, strong, palette.muted);
+        x += side.row_w() + COMPARE_GAP;
+    }
+    if let Some(diff) = &g.diff {
+        ui.painter().galley(
+            egui::pos2(x, y + num_h - diff.size().y),
+            diff.clone(),
+            palette.muted,
+        );
+    }
+}
+
+/// What a full compare card wants at the size's fonts: the width of the two
+/// sides' values with their marks and the difference at the widest values
+/// the sides can carry, and the height of the two stacked rows.
+#[allow(clippy::too_many_arguments)]
+pub fn compare_card_size(
+    ui: &mut egui::Ui,
+    id: Option<MetricId>,
+    label: &str,
+    a: Option<(&str, &str)>,
+    b: Option<(&str, &str)>,
+    diff: Option<&str>,
+    font: f32,
+    small: f32,
+) -> (f32, f32) {
+    let g = compare_galleys(ui, label, id, a, b, diff, font, small);
+    (
+        pad_left(font) + g.row_w() + 10.0,
+        g.block_h() + 20.0,
+    )
+}
+
+/// What a slim compare card wants at its sizes: the one-line width with the
+/// label beside the values, and the height of the one line.
+#[allow(clippy::too_many_arguments)]
+pub fn compare_row_card_size(
+    ui: &mut egui::Ui,
+    id: Option<MetricId>,
+    label: &str,
+    a: Option<(&str, &str)>,
+    b: Option<(&str, &str)>,
+    diff: Option<&str>,
+    font: f32,
+    small: f32,
+) -> (f32, f32) {
+    let g = compare_galleys(ui, label, id, a, b, diff, font, small);
     (
         pad_left(font) + g.label.size().x + 8.0 + g.row_w() + 10.0,
         g.line_h() + 14.0,

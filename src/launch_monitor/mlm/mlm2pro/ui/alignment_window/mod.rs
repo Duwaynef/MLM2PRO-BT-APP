@@ -485,12 +485,19 @@ fn render_inner(
     }
 
     // --- top tab bar --------------------------------------------------------
-    // The stats controls sit in this bar, just left of the tabs, and only on
-    // the Shot Replays page; the tabs are right-anchored, so they never move
-    // between pages. The "+N" is measured at the band's full width, the same
-    // width the browser's band packs at.
-    let stats_overflow =
-        crate::ui::replay_stats::overflow(ui, &ui_state.settings.video.replay_stats);
+    // The stats controls and the Compare control sit in this bar, just left
+    // of the tabs, and only on the Shot Replays page; the tabs are
+    // right-anchored, so they never move between pages. The "+N" is measured
+    // at the band's full width, the same width the browser's band packs at —
+    // the compare band's while comparing.
+    let stats_overflow = if state.tab == VideoTab::Replay && state.replay.comparing() {
+        crate::ui::replay_stats::compare_overflow(
+            ui,
+            &ui_state.settings.video.replay_stats,
+        )
+    } else {
+        crate::ui::replay_stats::overflow(ui, &ui_state.settings.video.replay_stats)
+    };
     // The row is the toolbar's own height on both tabs, so the tabs and
     // everything below them never move between pages.
     ui.allocate_ui_with_layout(
@@ -531,6 +538,8 @@ fn render_inner(
                     ) {
                         ctx.update_settings(|s| s.video.replay_stats = stats);
                     }
+                    // The compare control, beside the stats controls.
+                    state.replay.render_compare_control(ui, ui_state);
                 }
             });
         },

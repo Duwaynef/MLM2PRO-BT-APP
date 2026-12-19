@@ -183,13 +183,15 @@ pub fn upload_texture(
 }
 
 /// Paint a replay tile into an explicit fixed-size rect, centring the frame
-/// with its aspect ratio preserved. It can be clicked.
+/// with its aspect ratio preserved. It can be clicked. `missing` is a tile
+/// whose clip is not on disk: it reads "No video" whatever the decoder says.
 pub fn paint_tile(
     ui: &mut egui::Ui,
     tex: &Option<egui::TextureHandle>,
     pump: &FramePump,
     max_size: egui::Vec2,
     idle: bool,
+    missing: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(max_size.x.max(1.0), max_size.y.max(1.0)),
@@ -222,7 +224,9 @@ pub fn paint_tile(
             return response;
         }
     }
-    let text = if idle {
+    let text = if missing {
+        "No video"
+    } else if idle {
         "Press Play"
     } else {
         &pump.status().label()
