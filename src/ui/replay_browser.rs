@@ -13,6 +13,8 @@ pub struct ReplayBrowser {
     /// Id of the selected shot.
     shot: Option<String>,
     player: ReplayPlayer,
+    /// The shot the Compare control has picked, while comparing.
+    compare_with: Option<String>,
     /// The stats band's own state: its Customize popup and its drag, held
     /// here so the host window's top bar and the band share one popup.
     stats_controls: crate::ui::replay_stats::StatsControls,
@@ -22,6 +24,33 @@ impl ReplayBrowser {
     /// See [`ReplayPlayer::take_picked`].
     pub fn take_picked(&mut self) -> Option<ReplayAngle> {
         self.player.take_picked()
+    }
+
+    /// Whether the page is comparing two shots.
+    pub fn comparing(&self) -> bool {
+        self.player.comparing()
+    }
+
+    /// The host window's top bar Compare control for this page: every saved
+    /// shot with clips beside the selected one; the pick starts or stops the
+    /// comparing, and [`ReplayBrowser::ui`] feeds it to the player.
+    pub fn render_compare_control(&mut self, ui: &mut egui::Ui, ui_state: &UiState) {
+        let selected = self.shot.as_deref();
+        let candidates: Vec<&StoredShot> = ui_state
+            .shot_store
+            .iter()
+            .filter(|s| s.video_count() > 0 && Some(s.id.as_str()) != selected)
+            .collect();
+        match crate::ui::replay_player::render_compare_button(
+            ui,
+            &candidates,
+            self.compare_with.as_deref(),
+            "compare_menu_shot_replays",
+        ) {
+            crate::ui::replay_player::ComparePick::Start(id) => self.compare_with = Some(id),
+            crate::ui::replay_player::ComparePick::Stop => self.compare_with = None,
+            crate::ui::replay_player::ComparePick::None => {}
+        }
     }
 
     /// See [`ReplayPlayer::take_picked_preload`].
@@ -96,6 +125,16 @@ impl ReplayBrowser {
             self.shot = Some(shot.id.clone());
             self.player.configure_for_shot(shot);
             self.player.restart_from_zero(shot, shots_dir);
+        }
+        // The shot compared against, resolved fresh every frame: a shot
+        // that was deleted ends the comparing, as does the Stop button.
+        let compare_b = self
+            .compare_with
+            .as_deref()
+            .and_then(|id| ui_state.shot_store.iter().find(|s| s.id == id));
+        self.player.set_compare_shot(compare_b);
+        if self.compare_with.is_some() && !self.player.comparing() {
+            self.compare_with = None;
         }
         self.player.show(
             ui,
@@ -374,6 +413,108 @@ mod tests {
             // video any more.
             assert_eq!(found, 4, "at {size:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The top bar's Compare control: it opens the saved shots with clips
+    /// beside the selected one, the pick compares the two — the band shows
+    /// both shots' values and their difference, the angle bar names the
+    /// sides — and "Stop comparing" returns to the one shot.
+    #[test]
+    fn the_compare_control_picks_a_second_shot_and_stops() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("browser-compare");
+        let dir = temp_guard.path().to_path_buf();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = SharedContext::new_in_dir(dir.clone(), tx).snapshot();
+        state.shot_store = vec![stored(2, 2), stored(1, 2)].into();
+        put_clip_files(&state.shot_store, &dir);
+        let ctx = egui::Context::default();
+        let app = &state.settings.application_settings;
+        crate::ui::theme::apply(&ctx, crate::ui::theme::theme_key(app));
+        let mut browser = ReplayBrowser::default();
+
+        // Draws frames of the page with its host's top bar control. The
+        // list under the button is an Area whose content reaches the output
+        // one frame after it opens, so the clicks land on odd frames: the
+        // first on `targets[0]`, the next on `targets[1]`, and so on.
+        // Returns the last frame's texts.
+        let flow = |browser: &mut ReplayBrowser,
+                    state: &UiState,
+                    targets: &[&str]|
+         -> Vec<String> {
+            let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
+            for pass in 0..6 {
+                let target = (pass >= 1 && pass % 2 == 1)
+                    .then(|| targets.get((pass - 1) / 2).copied())
+                    .flatten();
+                let at = target.and_then(|label| {
+                    texts
+                        .iter()
+                        .find(|(t, _)| t.contains(label))
+                        .map(|(_, p)| *p)
+                });
+                let button = |pos, pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                let events = at.map_or(Vec::new(), |at| {
+                    vec![
+                        egui::Event::PointerMoved(at),
+                        button(at, true),
+                        button(at, false),
+                    ]
+                });
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1080.0, 760.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        browser.render_compare_control(ui, state);
+                        browser.ui(ui, state, &dir);
+                    });
+                });
+                texts = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((
+                            t.galley.text().to_string(),
+                            t.visual_bounding_rect().center(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            texts.into_iter().map(|(t, _)| t).collect()
+        };
+        let has = |texts: &[String], wanted: &[&str]| {
+            for text in wanted {
+                assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+            }
+        };
+
+        // Compare, then the second shot's row in the list.
+        let texts = flow(&mut browser, &state, &["Compare", "#1 7I"]);
+        assert!(browser.comparing(), "the pick compares the two shots");
+        has(&texts, &["Stop comparing", "A #2 7I 112 · B #1 7I 111"]);
+        // The band shows both shots' ball speeds and their difference.
+        has(&texts, &["112.0", "111.0", "+1.0"]);
+
+        // Stopping returns to the one shot.
+        let texts = flow(&mut browser, &state, &["Stop comparing"]);
+        assert!(!browser.comparing());
+        has(&texts, &["Compare"]);
+        assert!(
+            !texts.iter().any(|t| t == "Stop comparing"),
+            "{texts:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

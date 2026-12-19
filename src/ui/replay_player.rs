@@ -15,6 +15,14 @@
 //! follows the seek bar while it is dragged. If a clip is too large to be held
 //! in full resolution, a pump adds the sharp frame once the bar stands still.
 //!
+//! **Compare** puts a second shot beside the first — [`Self::set_compare_shot`]:
+//! the same angle of both shots, shot A left and shot B right, one set of
+//! controls moving both, lined up at their impacts as closely as the saved
+//! data allows (see [`impact_secs`] — nothing per shot says where impact is,
+//! so the position rests on one documented assumption per slot, and the
+//! nudge buttons shift shot B off it). Both is off while comparing; the
+//! stats band shows both shots' values and their difference.
+//!
 //! The standalone replay window and [`crate::ui::replay_browser`] share it, so
 //! playback, dual-angle sync, paused stepping, click-seeking, and EOF restart
 //! behave identically.
@@ -34,7 +42,7 @@ use crate::video::{
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Which camera angle(s) a replay shows. Stored by name in the settings.
@@ -119,6 +127,41 @@ impl ReplayAngle {
 
 /// Length of the seek bar until the clip's own is known.
 pub const NOMINAL_CLIP_SECS: f64 = shot_store::DEFAULT_CLIP_SECS;
+
+/// The frame the Impact Vision clip's impact is assumed at: the GS camera's
+/// 30-frame burst puts it at frames 7 to 12 on the saved clips (measured on
+/// the bright spike of the struck ball), and frame 9 stands for all of them.
+/// Nothing is stored per shot that says where impact is — the swing video's
+/// impact frame is announced by the unit and only logged, never saved — so
+/// this is an assumption, and the nudge buttons shift shot B off it.
+pub const IMPACT_VISION_IMPACT_FRAME: f64 = 9.0;
+
+/// Seconds from the start of a clip of this slot to its impact, per the
+/// assumptions above: the swing video's impact at the clip's middle frame
+/// (the unit's announced impact frame sits within a few frames of it on the
+/// saved clips), the Impact Vision clip's at [`IMPACT_VISION_IMPACT_FRAME`],
+/// never past the clip's own end.
+fn impact_secs(slot: u8, fps: f64, duration: f64) -> f64 {
+    match slot {
+        1 => duration / 2.0,
+        _ => (IMPACT_VISION_IMPACT_FRAME / fps.max(1.0)).min(duration),
+    }
+}
+
+/// The second shot of the compare mode, and the alignment nudge for it.
+pub(crate) struct CompareState {
+    /// Shot B, as the host read it this frame.
+    shot: StoredShot,
+    /// The angle showing when the comparing started, for "Stop comparing"
+    /// to restore.
+    angle_before: ReplayAngle,
+    /// Whether the user changed the angle while comparing: that choice is
+    /// kept when the comparing ends.
+    angle_changed: bool,
+    /// Frames shot B's video is shifted by (the nudge buttons), in B's clip
+    /// frames for the slot both shots show.
+    nudge_frames: i64,
+}
 
 /// How long a clip that arrived mid-play may take to become readable before
 /// its join is given up on: the probe is a short `ffmpeg -i`, and a hang
@@ -219,6 +262,11 @@ impl ReplayTile {
     }
 }
 
+/// What `clip_a` and `clip_b` were opened for: shot A's id, shot B's id
+/// while comparing, the slots with a clip, the preload mode and the lossless
+/// choice their stores were read with.
+type ClipsOf = (String, Option<String>, [Option<u8>; 2], PreloadMode, bool);
+
 /// Shared 2-pump replay playback controller used by both the standalone
 /// Shot Replay viewport and the inline Shot Replays tab.
 pub(crate) struct ReplayPlayer {
@@ -272,9 +320,18 @@ pub(crate) struct ReplayPlayer {
     clip_b: Option<ClipFrames>,
     /// Shot shown last, and whether it had a clip for each angle.
     seen: Option<(String, [bool; 2])>,
-    /// What `clip_a` and `clip_b` were opened for: shot id, slots with a clip,
-    /// the preload mode and the lossless choice their stores were read with.
-    clips_of: Option<(String, [Option<u8>; 2], PreloadMode, bool)>,
+    /// What `clip_a` and `clip_b` were opened for: shot A's id, shot B's id
+    /// while comparing, the slots with a clip, the preload mode and the
+    /// lossless choice their stores were read with.
+    clips_of: Option<ClipsOf>,
+    /// The shot being compared against, see [`Self::set_compare_shot`].
+    compare: Option<CompareState>,
+    /// The aligned start is to be sought as soon as the clips are measured:
+    /// set when the comparing starts, shot B changes or shot A changes.
+    compare_start_pending: bool,
+    /// Whether a compared side's clip is missing on disk: its tile reads
+    /// "No video" instead of the decoder's status.
+    tile_empty: [bool; 2],
     /// Both tiles are to show the frame at the current position as soon as it is
     /// in memory.
     still_wanted: bool,
@@ -329,6 +386,9 @@ impl ReplayPlayer {
             clip_b: None,
             seen: None,
             clips_of: None,
+            compare: None,
+            compare_start_pending: false,
+            tile_empty: [false, false],
             still_wanted: false,
             scrubbing: None,
             sharpen_since: None,
@@ -379,7 +439,17 @@ impl ReplayPlayer {
     /// they are there, a single video only if the shot has that one.
     pub(crate) fn prefer(&mut self, angle: ReplayAngle, shot: &StoredShot) {
         self.preferred = angle;
-        self.angle = self.opening_angle(angle, shot);
+        self.angle = self.single_view_angle(self.opening_angle(angle, shot));
+    }
+
+    /// The angle to show: comparing shows one angle of both shots, so Both
+    /// never shows while comparing.
+    fn single_view_angle(&self, angle: ReplayAngle) -> ReplayAngle {
+        if self.compare.is_some() && angle == ReplayAngle::SideBySide {
+            ReplayAngle::Angle1
+        } else {
+            angle
+        }
     }
 
     /// The angle the user has chosen since the last call, to be remembered.
@@ -395,6 +465,204 @@ impl ReplayPlayer {
     /// The lossless choice the check box has just made, for the window to save.
     pub(crate) fn take_picked_lossless(&mut self) -> Option<bool> {
         self.picked_lossless.take()
+    }
+
+    /// Whether the player is comparing two shots, see [`Self::set_compare_shot`].
+    pub(crate) fn comparing(&self) -> bool {
+        self.compare.is_some()
+    }
+
+    /// The shot compared against, as the host reads it: `Some` to compare
+    /// against it, `None` to stop. The host calls this every frame with the
+    /// shot its control has picked; the entry and the exit happen once.
+    ///
+    /// Entering remembers the angle showing — coming in from **Both** shows
+    /// Shot Vision, since Both is off while comparing — and leaving restores
+    /// it, unless the user picked another angle while comparing. The clips of
+    /// both shots open with the same preload mode and lossless choice, so
+    /// the memory holds roughly twice what a single shot held.
+    pub(crate) fn set_compare_shot(&mut self, other: Option<&StoredShot>) {
+        let wanted = other.map(|s| s.id.clone());
+        let switching = self
+            .compare
+            .as_ref()
+            .is_some_and(|c| wanted.as_deref() != Some(c.shot.id.as_str()));
+        match (&mut self.compare, other) {
+            // Entering the compare: remember the angle, lay the panes out
+            // for the slot both shots show.
+            (None, Some(b)) => {
+                let angle_before = self.angle;
+                self.pause();
+                self.compare = Some(CompareState {
+                    shot: b.clone(),
+                    angle_before,
+                    angle_changed: false,
+                    nudge_frames: 0,
+                });
+                self.compare_start_pending = true;
+                if self.angle == ReplayAngle::SideBySide {
+                    // Both is off while comparing: Shot Vision takes over.
+                    self.angle = ReplayAngle::Angle1;
+                    self.tile_a.clear_texture();
+                    self.tile_b.clear_texture();
+                }
+            }
+            // A different shot: the alignment starts over for it.
+            (Some(c), Some(b)) if switching => {
+                c.shot = b.clone();
+                c.nudge_frames = 0;
+                self.compare_start_pending = true;
+                self.tile_a.clear_texture();
+                self.tile_b.clear_texture();
+            }
+            // The same shot: keep it fresh — a clip may have arrived.
+            (Some(c), Some(b)) => {
+                c.shot = b.clone();
+            }
+            // Stopping: back to the one shot, the angle as it was. The
+            // timeline keeps shot A's rate; its length goes back to the
+            // nominal until the clips are measured again.
+            (Some(c), None) => {
+                let angle_before = c.angle_before;
+                let angle_changed = c.angle_changed;
+                self.compare = None;
+                self.compare_start_pending = false;
+                self.stop();
+                self.tile_a.clear_texture();
+                self.tile_b.clear_texture();
+                self.timeline.duration = NOMINAL_CLIP_SECS;
+                self.timeline.seek(0.0);
+                if !angle_changed {
+                    self.angle = angle_before;
+                }
+                self.still_wanted = true;
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// The nudge buttons: shift shot B's video by `frames` of its clip —
+    /// `+1` one frame ahead, `-1` one frame behind — clamped so shot B's
+    /// impact stays inside its clip. The position stays and both sides are
+    /// re-shown at the new alignment.
+    pub(crate) fn nudge_compare(
+        &mut self,
+        shot: &StoredShot,
+        shots_dir: &Path,
+        ctx: &egui::Context,
+        frames: i64,
+    ) {
+        if self.compare.is_none() {
+            return;
+        }
+        let fps_b = self
+            .clip_b
+            .as_ref()
+            .and_then(ClipFrames::info)
+            .map_or(self.timeline.fps, |i| i.fps as f64)
+            .max(1.0);
+        let (_, impact_b) = self.compare_impacts(self.compare_slot());
+        let dur_b = self.clip_b.as_ref().and_then(ClipFrames::duration);
+        let impact_b = impact_b.unwrap_or(0.0);
+        let min_frames = -(impact_b * fps_b) as i64;
+        let max_frames = dur_b.map_or(i64::MAX, |d| ((d - impact_b) * fps_b) as i64);
+        if let Some(c) = self.compare.as_mut() {
+            c.nudge_frames = (c.nudge_frames + frames).clamp(min_frames, max_frames);
+        }
+        self.settle(shot, shots_dir, ctx, Job::OneShot);
+    }
+
+    /// The slot both shots show while comparing: the single angle's.
+    fn compare_slot(&self) -> u8 {
+        match self.angle {
+            ReplayAngle::Angle2 => 2,
+            _ => 1,
+        }
+    }
+
+    /// Where each side's impact sits in its clip, in seconds, for the slot
+    /// both shots show — the assumptions of [`impact_secs`]. `None` while a
+    /// clip is not probed yet.
+    fn compare_impacts(&self, slot: u8) -> (Option<f64>, Option<f64>) {
+        let side = |clip: &Option<ClipFrames>| {
+            let clip = clip.as_ref()?;
+            let info = clip.info()?;
+            let duration = clip.duration()?;
+            Some(impact_secs(slot, info.fps as f64, duration))
+        };
+        (side(&self.clip_a), side(&self.clip_b))
+    }
+
+    /// The seconds shot B's video is shifted by: the nudge buttons in frames
+    /// of B's clip.
+    fn compare_nudge_secs(&self) -> f64 {
+        let Some(c) = &self.compare else {
+            return 0.0;
+        };
+        let fps = self
+            .clip_b
+            .as_ref()
+            .and_then(ClipFrames::info)
+            .map_or(self.timeline.fps, |i| i.fps as f64)
+            .max(1.0);
+        c.nudge_frames as f64 / fps
+    }
+
+    /// The timeline's zero in compare mode: the position from where both
+    /// clips have content — shot A's time `p` shows shot B at
+    /// `p - (impact_a - impact_b) + nudge`, which is at or after B's start
+    /// only from here on. Before it, shot B would hold its first frame and a
+    /// decoder started there would run ahead of the alignment. Until both
+    /// impacts are known there is no alignment to line up with: the zero
+    /// stays at the top of the clips.
+    fn compare_zero(&self) -> f64 {
+        let (impact_a, impact_b) = self.compare_impacts(self.compare_slot());
+        let (Some(impact_a), Some(impact_b)) = (impact_a, impact_b) else {
+            return 0.0;
+        };
+        (impact_a - impact_b - self.compare_nudge_secs()).max(0.0)
+    }
+
+    /// The timeline position that puts both shots at their impact: shot A at
+    /// its impact, shot B at its own plus the nudge.
+    fn compare_playback_start(&self) -> f64 {
+        let (impact_a, _) = self.compare_impacts(self.compare_slot());
+        impact_a
+            .map_or(0.0, |ia| (ia - self.compare_zero()).max(0.0))
+            .min(self.timeline.duration)
+    }
+
+    /// Shot B's time in its clip at the timeline position `p` (shot A's time
+    /// from [`Self::compare_zero`]): the two lined up at their impacts, plus
+    /// the nudge. Until both impacts are known, shot B runs from its own top.
+    fn compare_b_time(&self, p: f64) -> f64 {
+        let (impact_a, impact_b) = self.compare_impacts(self.compare_slot());
+        let shift = match (impact_a, impact_b) {
+            (Some(a), Some(b)) => a - b,
+            _ => 0.0,
+        };
+        p - shift + self.compare_nudge_secs()
+    }
+
+    /// The clip each pump shows: its slot and the file's path, `None` when
+    /// the file is not there. Comparing puts the same slot of both shots side
+    /// by side; the single view puts the angle's slots of the one shot.
+    fn clip_targets(
+        &self,
+        shot: &StoredShot,
+        shots_dir: &Path,
+    ) -> [(Option<u8>, Option<PathBuf>); 2] {
+        if let Some(c) = &self.compare {
+            let slot = self.compare_slot();
+            let path = |s: &StoredShot| shot_store::shot_video_path(shots_dir, s, slot);
+            return [(Some(slot), path(shot)), (Some(slot), path(&c.shot))];
+        }
+        let slots = self.slots_for_angle();
+        let paths = slots.map(|slot| {
+            slot.and_then(|slot| shot_store::shot_video_path(shots_dir, shot, slot))
+        });
+        let [path_a, path_b] = paths;
+        [(slots[0], path_a), (slots[1], path_b)]
     }
 
     /// Played to the end, with nothing more to come.
@@ -547,7 +815,13 @@ impl ReplayPlayer {
         // (open_clips), so a lost file shows as a missing picture, not as a
         // silently switched mode.
         self.tick(ui.ctx(), shot, shots_dir);
-        crate::ui::replay_stats::render_band(ui, shot, stats);
+        // The compare band shows both shots' values and their difference;
+        // the single band the one shot's.
+        if let Some(c) = self.compare.as_ref() {
+            crate::ui::replay_stats::render_compare_band(ui, shot, &c.shot, stats);
+        } else {
+            crate::ui::replay_stats::render_band(ui, shot, stats);
+        }
         ui.add_space(6.0);
         self.render_angle_bar(ui, shot, shots_dir, id_prefix);
         ui.separator();
@@ -580,6 +854,16 @@ impl ReplayPlayer {
         let before = seen.as_ref().map(|(_, b)| *b).unwrap_or([false, false]);
         let arrived = same && before != clips;
         if !arrived {
+            return;
+        }
+        if self.compare.is_some() {
+            // Comparing: a clip that arrives or goes is picked up by the
+            // open clips' key at the next open, and nothing switches the
+            // angle — Both stays off while comparing. A clip that arrives
+            // while paused is shown at once at the current position.
+            if !self.playing {
+                self.still_wanted = true;
+            }
             return;
         }
         // A single video choice is that video, whatever else arrives: the
@@ -626,7 +910,8 @@ impl ReplayPlayer {
     }
 
     /// Re-initialize timeline and angle for a newly selected shot while
-    /// preserving the user's chosen playback speed.
+    /// preserving the user's chosen playback speed. Comparing keeps its
+    /// second shot: a new shot A lines the alignment up anew for it.
     pub(crate) fn configure_for_shot(&mut self, shot: &StoredShot) {
         self.stop();
         self.tile_a.clear_texture();
@@ -634,7 +919,13 @@ impl ReplayPlayer {
         let speed = self.timeline.speed;
         self.timeline = ReplayTimeline::new(NOMINAL_CLIP_SECS, shot.clip_fps.max(1) as f64);
         self.timeline.set_speed(speed);
-        self.angle = self.opening_angle(self.preferred, shot);
+        self.angle = self.single_view_angle(self.opening_angle(self.preferred, shot));
+        if self.compare.is_some() {
+            if let Some(c) = &mut self.compare {
+                c.nudge_frames = 0;
+            }
+            self.compare_start_pending = true;
+        }
     }
 
     /// Pause playback without tearing down decoders or losing the timeline position.
@@ -685,16 +976,16 @@ impl ReplayPlayer {
 
     /// Whether every clip the current angle shows has ended: a pump that
     /// finished (or can no longer produce frames) with nothing buffered, or a
-    /// slot whose clip file is not there. Side by side ends with the longer
-    /// clip; the one that finished first holds its last frame until then.
+    /// slot whose clip file is not there. Side by side — and comparing — ends
+    /// with the longer clip; the one that finished first holds its last frame
+    /// until then.
     fn all_pumps_done(&self, shot: &StoredShot, shots_dir: &Path) -> bool {
         let pumps = [&self.pump_a, &self.pump_b];
-        self.slots_for_angle()
+        self.clip_targets(shot, shots_dir)
             .into_iter()
             .zip(pumps)
-            .all(|(slot, pump)| {
-                let present =
-                    slot.is_some_and(|slot| shot.clip_available(shots_dir, slot));
+            .all(|((_slot, path), pump)| {
+                let present = path.is_some();
                 !present
                     || (matches!(
                         pump.status(),
@@ -708,19 +999,24 @@ impl ReplayPlayer {
     /// Open the clips the current angle shows, unless they are. The preload
     /// mode and the lossless choice are part of what they are opened for:
     /// changing either reloads the open clips' stores at once, the old
-    /// reading ending with the last handle that held it.
+    /// reading ending with the last handle that held it. Comparing opens the
+    /// same slot of both shots with the one choice, so both shots are held
+    /// the same way.
     fn open_clips(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: Option<&egui::Context>) {
-        let slots = self.slots_for_angle().map(|slot: Option<u8>| {
-            slot.filter(|slot| shot_store::shot_video_path(shots_dir, shot, *slot).is_some())
-        });
-        let wanted = (shot.id.clone(), slots, self.preload, self.lossless);
+        let targets = self.clip_targets(shot, shots_dir);
+        // A slot counts only while its file is really there, as before: a
+        // lost file shows as a missing picture, not as an open clip.
+        let slots: [Option<u8>; 2] =
+            std::array::from_fn(|i| targets[i].0.filter(|_| targets[i].1.is_some()));
+        let compare_id = self.compare.as_ref().map(|c| c.shot.id.clone());
+        let wanted = (shot.id.clone(), compare_id, slots, self.preload, self.lossless);
         if self.clips_of.as_ref() == Some(&wanted) {
             return;
         }
         // The drop-down or the check box changed the choice under an open
         // clip: the stores reload, and the log says what they were and what
         // they become.
-        if let Some((_, _, old_mode, old_lossless)) = self.clips_of.as_ref() {
+        if let Some((_, _, _, old_mode, old_lossless)) = self.clips_of.as_ref() {
             if old_mode != &self.preload || old_lossless != &self.lossless {
                 crate::video::memtrace::log_store(
                     "choice changed",
@@ -736,10 +1032,16 @@ impl ReplayPlayer {
                 );
             }
         }
+        // While comparing, a side whose clip is not there reads "No video".
+        self.tile_empty = if self.compare.is_some() {
+            std::array::from_fn(|i| targets[i].0.is_some() && targets[i].1.is_none())
+        } else {
+            [false, false]
+        };
         let mode = self.preload;
         let lossless = self.lossless;
-        let open = |slot: Option<u8>| {
-            let path = shot_store::shot_video_path(shots_dir, shot, slot?)?;
+        let open = |path: Option<PathBuf>| {
+            let path = path?;
             let ctx = ctx.cloned();
             Some(ClipFrames::open(&path, mode, lossless, move || {
                 if let Some(ctx) = &ctx {
@@ -747,7 +1049,8 @@ impl ReplayPlayer {
                 }
             }))
         };
-        (self.clip_a, self.clip_b) = (open(slots[0]), open(slots[1]));
+        let [(_, path_a), (_, path_b)] = targets;
+        (self.clip_a, self.clip_b) = (open(path_a), open(path_b));
         self.clips_of = Some(wanted);
         // A clip opened while the shot plays is held from its first frame:
         // the pump shows it, and the cache must not decode the same file a
@@ -762,6 +1065,10 @@ impl ReplayPlayer {
     /// plays both clips to the end, so the timeline runs to the longer clip;
     /// the one that finished first holds its last frame until then.
     fn sync_timeline(&mut self) {
+        if self.compare.is_some() {
+            self.sync_timeline_compare();
+            return;
+        }
         let clips = [&self.clip_a, &self.clip_b].into_iter().flatten();
         let durations = clips.filter_map(ClipFrames::duration);
         let Some(duration) = durations.reduce(f64::max) else {
@@ -776,6 +1083,44 @@ impl ReplayPlayer {
         }
     }
 
+    /// The compare timeline: its zero is the position from where both clips
+    /// have content ([`Self::compare_zero`]) and its length runs to the
+    /// longer side's end in shot A's time, so a side that finishes first
+    /// holds its last frame until then. The aligned start — both shots at
+    /// their impact — is sought as soon as the clips are measured.
+    fn sync_timeline_compare(&mut self) {
+        let duration = |clip: &Option<ClipFrames>| clip.as_ref().and_then(ClipFrames::duration);
+        let (Some(dur_a), Some(dur_b)) = (duration(&self.clip_a), duration(&self.clip_b)) else {
+            return;
+        };
+        if let Some(info) = self.clip_a.as_ref().and_then(ClipFrames::info) {
+            self.timeline.fps = info.fps as f64;
+        }
+        let zero = self.compare_zero();
+        let (impact_a, impact_b) = self.compare_impacts(self.compare_slot());
+        // The nudge stays inside shot B's clip: its impact never leaves it,
+        // whatever the clips measured since the last nudge press.
+        let fps_b = self
+            .clip_b
+            .as_ref()
+            .and_then(ClipFrames::info)
+            .map_or(self.timeline.fps, |i| i.fps as f64)
+            .max(1.0);
+        let impact_b = impact_b.unwrap_or(0.0);
+        let min_frames = -(impact_b * fps_b) as i64;
+        let max_frames = ((dur_b - impact_b) * fps_b) as i64;
+        if let Some(c) = self.compare.as_mut() {
+            c.nudge_frames = c.nudge_frames.clamp(min_frames, max_frames);
+        }
+        let shift = impact_a.unwrap_or(0.0) - impact_b;
+        let end = dur_a.max(dur_b + shift - self.compare_nudge_secs());
+        let duration = (end - zero).max(0.0);
+        if self.timeline.duration != duration {
+            self.timeline.duration = duration;
+            self.timeline.seek(self.timeline.position);
+        }
+    }
+
     /// Index of the frame at the current position.
     fn frame_index(&self) -> usize {
         let last = (self.timeline.frame_count() - 1).max(0);
@@ -784,6 +1129,10 @@ impl ReplayPlayer {
 
     /// Put the frames at the current position on the tiles, if they are in memory.
     fn show_still(&mut self, ctx: &egui::Context) {
+        if self.compare.is_some() {
+            self.show_still_compare(ctx);
+            return;
+        }
         let index = self.frame_index();
         let seconds = index as f64 / self.timeline.fps;
         let mut missing = false;
@@ -802,6 +1151,32 @@ impl ReplayPlayer {
                 // delivers a frame: the last picture stays and the decoder
                 // shows the wanted one, instead of waiting for a cache that
                 // would never fill.
+                None => missing |= clip.has_store(),
+            }
+        }
+        self.still_wanted = missing;
+    }
+
+    /// The compare stills: shot A at the timeline position, shot B at its own
+    /// time — the two lined up at their impacts, plus the nudge. A side
+    /// outside its clip holds its first or last frame, as
+    /// [`ClipFrames::frame`] and [`frame_at`] give it.
+    fn show_still_compare(&mut self, ctx: &egui::Context) {
+        let zero = self.compare_zero();
+        let t_a = self.timeline.position + zero;
+        let t_b = self.compare_b_time(t_a);
+        let mut missing = false;
+        for (clip, tile, id, secs) in [
+            (&self.clip_a, &mut self.tile_a, "replay_still_a", t_a),
+            (&self.clip_b, &mut self.tile_b, "replay_still_b", t_b),
+        ] {
+            let Some(clip) = clip else { continue };
+            // The two clips have their own frame rates, as in the single view.
+            let fps = clip.info().map_or(self.timeline.fps, |info| info.fps as f64);
+            match clip.frame(frame_at(secs, fps)) {
+                Some(frame) => {
+                    upload_texture(ctx, id, &mut tile.tex, &mut tile.size, &frame);
+                }
                 None => missing |= clip.has_store(),
             }
         }
@@ -931,6 +1306,9 @@ impl ReplayPlayer {
     }
 
     /// (Re)start decoders for the current angle at `self.timeline.position`.
+    /// Comparing starts the two shots' pumps at their own times there — the
+    /// two lined up at their impacts, plus the nudge — so both run in step
+    /// from the first frame.
     pub(crate) fn start_pumps(
         &mut self,
         shot: &StoredShot,
@@ -945,12 +1323,28 @@ impl ReplayPlayer {
         self.still_wanted = false;
         // A little early, so that rounding cannot skip the frame.
         let start = ((self.frame_index() as f64 - 0.25) / self.timeline.fps).max(0.0);
+        // The timeline's position is shot A's time from the compare zero;
+        // each pump starts at its clip's own time there.
+        let comparing = self.compare.is_some();
+        let start_a = if comparing {
+            start + self.compare_zero()
+        } else {
+            start
+        };
+        let starts = [
+            start_a,
+            if comparing {
+                self.compare_b_time(start_a)
+            } else {
+                start
+            },
+        ];
 
-        let slots = self.slots_for_angle();
+        let targets = self.clip_targets(shot, shots_dir);
         let pumps = [&mut self.pump_a, &mut self.pump_b];
         let mut started = [false; 2];
         for (i, pump) in pumps.into_iter().enumerate() {
-            let path = slots[i].and_then(|slot| shot_store::shot_video_path(shots_dir, shot, slot));
+            let path = targets[i].1.as_ref();
             let Some(path) = path else {
                 pump.stop();
                 continue;
@@ -963,7 +1357,14 @@ impl ReplayPlayer {
                 },
             );
             started[i] = pump
-                .start_file(&path.to_string_lossy(), start, width, height, fps, job)
+                .start_file(
+                    &path.to_string_lossy(),
+                    starts[i].max(0.0),
+                    width,
+                    height,
+                    fps,
+                    job,
+                )
                 .is_ok();
         }
         let [started_a, started_b] = started;
@@ -994,10 +1395,12 @@ impl ReplayPlayer {
     /// the pump that is running is not touched, so the picture goes on. A
     /// clip that cannot be read fails into the ended set, and the playback
     /// ends with the clip that can.
-    /// The geometry a pump for `slot` starts with: what the clip measured,
-    /// else this run's defaults and the shot's rate.
-    fn pump_geometry(&self, shot: &StoredShot, slot: u8) -> (u32, u32, u32) {
-        (if slot == 1 { &self.clip_a } else { &self.clip_b })
+    /// The geometry the pump `index` (0 = `clip_a`, 1 = `clip_b`) starts
+    /// with: what the clip measured, else this run's defaults and the shot's
+    /// rate. Comparing puts shot A's clip in `clip_a` and shot B's in
+    /// `clip_b`, whichever slot both show.
+    fn pump_geometry(&self, shot: &StoredShot, index: usize) -> (u32, u32, u32) {
+        (if index == 0 { &self.clip_a } else { &self.clip_b })
             .as_ref()
             .and_then(ClipFrames::info)
             .map_or(
@@ -1023,7 +1426,7 @@ impl ReplayPlayer {
             // never blanked for a late one.
             return;
         }
-        let (width, height, fps) = self.pump_geometry(shot, slot);
+        let (width, height, fps) = self.pump_geometry(shot, (slot - 1) as usize);
         let pump = if slot == 1 {
             &mut self.pump_a
         } else {
@@ -1044,17 +1447,30 @@ impl ReplayPlayer {
         self.last_tick = None;
     }
 
+    /// Where Play, the loop and the restart begin: the top of the clip, or —
+    /// comparing — the position that puts both shots at their impact.
+    fn playback_start(&self) -> f64 {
+        if self.compare.is_some() {
+            self.compare_playback_start()
+        } else {
+            0.0
+        }
+    }
+
     /// The loop toggle sent the clip to its end: start it over and go on.
     fn loop_from_start(&mut self, shot: &StoredShot, shots_dir: &Path) {
-        self.timeline.seek(0.0);
+        let start = self.playback_start();
+        self.timeline.seek(start);
         self.reached_eof = false;
         self.last_tick = None;
         self.start_pumps(shot, shots_dir, Job::Playback);
     }
 
-    /// Jump to `0.0` and start playing immediately.
+    /// Jump to the start — the top of the clip, or the impact-aligned start
+    /// while comparing — and play immediately.
     pub(crate) fn restart_from_zero(&mut self, shot: &StoredShot, shots_dir: &Path) {
-        self.timeline.seek(0.0);
+        let start = self.playback_start();
+        self.timeline.seek(start);
         self.playing = true;
         self.timeline.playing = true;
         self.reached_eof = false;
@@ -1077,7 +1493,8 @@ impl ReplayPlayer {
         self.last_tick = None;
 
         if restart_zero {
-            self.timeline.seek(0.0);
+            let start = self.playback_start();
+            self.timeline.seek(start);
             self.reached_eof = false;
             self.start_pumps(shot, shots_dir, Job::Playback);
             return;
@@ -1102,6 +1519,28 @@ impl ReplayPlayer {
         self.open_clips(shot, shots_dir, Some(ctx));
         self.sync_timeline();
         self.remember_clip_dims();
+        // The aligned start of a comparing — both shots at their impact — is
+        // sought as soon as the clips are measured: the pumps start there,
+        // or the stills show it. A re-seek while playing restarts the pumps
+        // at the new position, so the picture never runs ahead of the bar.
+        if self.compare.is_some() && self.compare_start_pending {
+            let a_measured = self
+                .clip_a
+                .as_ref()
+                .is_some_and(ClipFrames::is_probed);
+            let b_resolved = self.clip_b.is_none()
+                || self.clip_b.as_ref().is_some_and(ClipFrames::is_probed);
+            if a_measured && b_resolved {
+                self.compare_start_pending = false;
+                let start = self.compare_playback_start();
+                self.timeline.seek(start);
+                if self.playing {
+                    self.start_pumps(shot, shots_dir, Job::Playback);
+                } else {
+                    self.still_wanted = true;
+                }
+            }
+        }
         // The cache reads only while no pump shows the clip: the same file
         // is not decoded twice at once. The first play starts with the pump;
         // the cache catches up when playback is paused or done.
@@ -1137,7 +1576,8 @@ impl ReplayPlayer {
         // instead of freezing on a picture that is not coming.
         if self.playing {
             let now = Instant::now();
-            let slots = self.slots_for_angle();
+            let targets = self.clip_targets(shot, shots_dir);
+            let comparing = self.compare.is_some();
             for i in 0..2 {
                 let paused = if i == 0 {
                     self.pump_a.is_paused()
@@ -1151,29 +1591,41 @@ impl ReplayPlayer {
                         self.pump_b.fail_if_silent_start(now);
                     }
                 }
-                let Some(slot) = slots[i] else { continue };
                 let stalled = if i == 0 {
                     matches!(self.pump_a.status(), PumpStatus::Stalled)
                 } else {
                     matches!(self.pump_b.status(), PumpStatus::Stalled)
                 };
-                if !stalled || !shot.clip_available(shots_dir, slot) {
+                // A pump whose clip file is gone is not restarted: it ends
+                // with the clip that can, as before.
+                let Some(path) = targets[i].1.clone() else {
+                    continue;
+                };
+                if !stalled {
                     continue;
                 }
                 if self.stall_restarts[i] < 2 {
                     self.stall_restarts[i] += 1;
-                    let (width, height, fps) = self.pump_geometry(shot, slot);
-                    let position = self.timeline.position;
+                    let (width, height, fps) = self.pump_geometry(shot, i);
                     let speed = self.timeline.speed;
-                    let Some(path) = shot_store::shot_video_path(shots_dir, shot, slot) else {
-                        continue;
+                    // The pump restarts at its clip's own time at the
+                    // position: comparing lines the two shots up at their
+                    // impacts, so each starts where its alignment puts it.
+                    let position = {
+                        let t = self.timeline.position;
+                        if comparing {
+                            let t = t + self.compare_zero();
+                            if i == 0 { t } else { self.compare_b_time(t) }
+                        } else {
+                            t
+                        }
                     };
                     let pump = if i == 0 {
                         &mut self.pump_a
                     } else {
                         &mut self.pump_b
                     };
-                    let _ = pump.start_file(&path.to_string_lossy(), position, width, height, fps, Job::Playback);
+                    let _ = pump.start_file(&path.to_string_lossy(), position.max(0.0), width, height, fps, Job::Playback);
                     pump.set_speed(speed);
                     pump.set_paused(false);
                     crate::crash::log_info(&format!(
@@ -1255,6 +1707,7 @@ impl ReplayPlayer {
         id_prefix: &str,
     ) {
         let palette = theme::Palette::of(ui.ctx());
+        let comparing = self.compare.is_some();
         ui.horizontal(|ui| {
             ui.horizontal_wrapped(|ui| {
             let mut picked = None;
@@ -1264,7 +1717,10 @@ impl ReplayPlayer {
                     ReplayAngle::Angle2,
                     ReplayAngle::SideBySide,
                 ] {
-                    let available = angle.available(shot, Some(shots_dir));
+                    // Both is off while comparing: the two shots show one
+                    // angle side by side, not one shot's two angles.
+                    let available = angle.available(shot, Some(shots_dir))
+                        && !(comparing && angle == ReplayAngle::SideBySide);
                     let selected = self.angle == angle;
                     let resp = ui
                         .add_enabled_ui(available, |ui| {
@@ -1273,10 +1729,13 @@ impl ReplayPlayer {
                         .inner;
                     let clicked = resp.clicked();
                     if !available {
-                        resp.on_disabled_hover_text(format!(
-                            "This shot has no clip for {}",
-                            angle.label()
-                        ));
+                        resp.on_disabled_hover_text(if comparing
+                            && angle == ReplayAngle::SideBySide
+                        {
+                            "Both is off while comparing".to_string()
+                        } else {
+                            format!("This shot has no clip for {}", angle.label())
+                        });
                     }
                     if clicked && !selected {
                         picked = Some(angle);
@@ -1287,18 +1746,67 @@ impl ReplayPlayer {
                 self.angle = angle;
                 self.preferred = angle;
                 self.picked = Some(angle);
+                if self.compare.is_some() {
+                    // The user's own angle choice while comparing: it is
+                    // kept when the comparing ends.
+                    if let Some(c) = &mut self.compare {
+                        c.angle_changed = true;
+                    }
+                }
                 self.tile_a.clear_texture();
                 self.tile_b.clear_texture();
                 self.start_pumps(shot, shots_dir, Job::Playback);
             }
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} clip(s) stored · {} fps",
-                    shot.video_count(),
-                    self.timeline.fps
-                ))
-                .weak(),
-            );
+            // Which side is which shot, beside the controls and never above
+            // the pictures: the compare band's cards mark their values A and
+            // B in the same order, and the nudge buttons name B.
+            if let Some(c) = self.compare.as_ref() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "A {} · B {}",
+                        shot_short(shot),
+                        shot_short(&c.shot)
+                    ))
+                    .weak(),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} clip(s) stored · {} fps",
+                        shot.video_count(),
+                        self.timeline.fps
+                    ))
+                    .weak(),
+                );
+            }
+            // The alignment nudges: shot B's video a frame of its clip at a
+            // time against shot A, the two lined up at their impacts.
+            if self.compare.is_some() {
+                ui.add_space(6.0);
+                let b_name = self
+                    .compare
+                    .as_ref()
+                    .map(|c| shot_short(&c.shot))
+                    .unwrap_or_default();
+                if ui
+                    .small_button("B −1f")
+                    .on_hover_text(format!(
+                        "Shot B ({b_name}) one frame of its clip behind shot A"
+                    ))
+                    .clicked()
+                {
+                    self.nudge_compare(shot, shots_dir, ui.ctx(), -1);
+                }
+                if ui
+                    .small_button("B +1f")
+                    .on_hover_text(format!(
+                        "Shot B ({b_name}) one frame of its clip ahead of shot A"
+                    ))
+                    .clicked()
+                {
+                    self.nudge_compare(shot, shots_dir, ui.ctx(), 1);
+                }
+            }
             });
             // The preload drop-down and the lossless check sit at the row's
             // far right: the angle buttons and the clip info stay on the
@@ -1352,7 +1860,14 @@ impl ReplayPlayer {
     /// is drawn, and a clip that arrives later lands in the space already
     /// reserved for it instead of moving it.
     pub(crate) fn dual_aspects(&self) -> [f32; 2] {
-        let slots = self.slots_for_angle();
+        // Comparing shows the same slot of both shots: the two panes take
+        // the slot's shape, side by side.
+        let slots = if self.compare.is_some() {
+            let slot = self.compare_slot();
+            [Some(slot), Some(slot)]
+        } else {
+            self.slots_for_angle()
+        };
         let aspect = |slot: Option<u8>| match slot {
             Some(slot) => {
                 let (w, h) = crate::video::preset_dims(slot);
@@ -1371,7 +1886,7 @@ impl ReplayPlayer {
         if crate::video::dims_recording_paused_for_tests() {
             return;
         }
-        let Some((_, slots, _, _)) = self.clips_of.as_ref() else {
+        let Some((_, _, slots, _, _)) = self.clips_of.as_ref() else {
             return;
         };
         for (i, clip) in [&self.clip_a, &self.clip_b].into_iter().enumerate() {
@@ -1417,9 +1932,10 @@ impl ReplayPlayer {
     pub(crate) fn render_tiles(&mut self, ui: &mut egui::Ui, id_prefix: &str) -> bool {
         let mut clicked = false;
         let frame = ui.available_size();
-        // Both panes whenever the angle shows both, even while the second
-        // clip is still on its way: the layout is laid out from the start.
-        let two_up = self.angle == ReplayAngle::SideBySide;
+        // Both panes whenever the angle shows both or the two shots are
+        // compared, even while a clip is still on its way: the layout is
+        // laid out from the start.
+        let two_up = self.angle == ReplayAngle::SideBySide || self.compare.is_some();
         // The video gives way to a fixed band for the controls below, so the
         // tiles' space is final from the first frame and the transport never
         // moves them (it is drawn within the same band).
@@ -1461,6 +1977,7 @@ impl ReplayPlayer {
                             &self.pump_a,
                             self.playing,
                             size_a,
+                            self.tile_empty[0],
                         );
                     });
                     ui.add_space(gap);
@@ -1472,6 +1989,7 @@ impl ReplayPlayer {
                             &self.pump_b,
                             self.playing,
                             size_b,
+                            self.tile_empty[1],
                         );
                     });
                 });
@@ -1490,6 +2008,7 @@ impl ReplayPlayer {
                             &self.pump_a,
                             self.playing,
                             size_a,
+                            self.tile_empty[0],
                         );
                     });
                     ui.add_space(gap);
@@ -1501,6 +2020,7 @@ impl ReplayPlayer {
                             &self.pump_b,
                             self.playing,
                             size_b,
+                            self.tile_empty[1],
                         );
                     });
                 });
@@ -1522,6 +2042,7 @@ impl ReplayPlayer {
                 &self.pump_a,
                 self.playing,
                 egui::vec2(frame.x.max(200.0), avail_h),
+                self.tile_empty[0],
             );
         }
         clicked
@@ -1808,9 +2329,129 @@ fn speed_label(s: f64) -> String {
     format!("{t}×")
 }
 
+/// The short name the compare controls give a shot: its number, club and
+/// ball speed — enough to tell the two sides apart beside the controls,
+/// without a label above the pictures.
+fn shot_short(shot: &StoredShot) -> String {
+    let club = shot.shot.club.trim();
+    if club.is_empty() {
+        format!("#{} {:.0}", shot.shot.shot_number, shot.shot.ball_speed)
+    } else {
+        format!(
+            "#{} {} {:.0}",
+            shot.shot.shot_number, club, shot.shot.ball_speed
+        )
+    }
+}
+
+/// What the top bar's Compare control asks for: the shot the user just
+/// picked to compare against, or whether to stop comparing.
+pub(crate) enum ComparePick {
+    /// Nothing happened this frame.
+    None,
+    /// Compare against the shot with this id.
+    Start(String),
+    /// Stop comparing.
+    Stop,
+}
+
+/// The top bar's Compare control, beside the stats controls': **Compare**
+/// opens the saved shots that have clips and picks the second one from the
+/// list; while comparing it reads **Stop comparing** and ends it. The list
+/// is an Area under the button — the stats menu's own pattern, Escape or a
+/// press outside closes it — so the top bar's row never grows.
+pub(crate) fn render_compare_button(
+    ui: &mut egui::Ui,
+    candidates: &[&StoredShot],
+    comparing_with: Option<&str>,
+    menu_id: &str,
+) -> ComparePick {
+    let comparing = comparing_with.is_some();
+    let mut pick = ComparePick::None;
+    let resp = ui
+        .button(if comparing { "Stop comparing" } else { "Compare" })
+        .on_hover_text(if comparing {
+            "Back to the one shot"
+        } else {
+            "Compare this shot with another saved shot"
+        });
+    if resp.clicked() {
+        if comparing {
+            pick = ComparePick::Stop;
+        } else {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(menu_id), resp.rect));
+        }
+    }
+    if let Some(anchor) = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(menu_id)))
+    {
+        let mut chosen = None;
+        let mut close = false;
+        let mut menu_rect = egui::Rect::NOTHING;
+        egui::Area::new(egui::Id::new(menu_id))
+            .fixed_pos(egui::pos2(anchor.min.x, anchor.max.y + 4.0))
+            .order(egui::Order::Tooltip)
+            .show(ui.ctx(), |ui| {
+                menu_rect = egui::Frame::popup(&ui.ctx().style())
+                    .show(ui, |ui| {
+                        ui.set_width(330.0);
+                        ui.weak("Compare with:");
+                        if candidates.is_empty() {
+                            ui.weak("No other saved shot has a video.");
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt(format!("compare_list_{menu_id}"))
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                for shot in candidates {
+                                    let row = ui.selectable_label(
+                                        comparing_with == Some(shot.id.as_str()),
+                                        shot.label(),
+                                    );
+                                    if row.on_hover_text(&shot.id).clicked() {
+                                        chosen = Some(shot.id.clone());
+                                        close = true;
+                                    }
+                                }
+                            });
+                    })
+                    .response
+                    .rect
+            });
+        // Close only when the click *completes* outside the menu. Closing on
+        // the press frame would swallow every row click: a row is clicked on
+        // release, a frame or two after its press.
+        let outside = ui.ctx().input(|i| {
+            i.key_pressed(egui::Key::Escape)
+                || (i.pointer.any_released()
+                    && !anchor.contains(
+                        i.pointer
+                            .interact_pos()
+                            .unwrap_or(egui::pos2(-99.0, -99.0)),
+                    )
+                    && !menu_rect.contains(
+                        i.pointer
+                            .interact_pos()
+                            .unwrap_or(egui::pos2(-99.0, -99.0)),
+                    ))
+        });
+        if close || outside {
+            if let Some(id) = chosen {
+                pick = ComparePick::Start(id);
+            }
+            ui.ctx()
+                .data_mut(|d| d.remove::<egui::Rect>(egui::Id::new(menu_id)));
+        }
+    }
+    pick
+}
+
 /// One replay tile: drains FIFO frames while playing OR awaiting a paused
 /// seek/step preview frame (auto-pausing right after displaying that 1 frame).
-/// Returns whether the video was clicked.
+/// `missing` is the compared side whose clip is not on disk: its tile reads
+/// "No video". Returns whether the video was clicked.
 fn replay_tile_ui(
     ui: &mut egui::Ui,
     id: &str,
@@ -1818,6 +2459,7 @@ fn replay_tile_ui(
     pump: &FramePump,
     playing: bool,
     max_size: egui::Vec2,
+    missing: bool,
 ) -> bool {
     let mut clicked = false;
     ui.push_id(id, |ui| {
@@ -1827,7 +2469,7 @@ fn replay_tile_ui(
                 let area = ui.available_size();
                 tile.next_picture(ui.ctx(), id, pump, playing);
                 let idle = !playing && !tile.preview_pending && pump.produced() == 0;
-                clicked = paint_tile(ui, &tile.tex, pump, area, idle).clicked();
+                clicked = paint_tile(ui, &tile.tex, pump, area, idle, missing).clicked();
             });
     });
     clicked
@@ -3417,5 +4059,179 @@ mod tests {
         let (frames, no_video) = painted(false);
         assert_eq!(frames, 0, "the popup has no borders");
         assert!(!no_video);
+    }
+
+    /// The impact assumptions: the swing video's impact at the clip's middle
+    /// frame — the unit's announced impact frame sits within a few frames of
+    /// it on the saved clips — and the Impact Vision burst's at frame 9,
+    /// never past the clip's own end.
+    #[test]
+    fn the_impact_assumptions_put_the_swing_at_its_middle_and_the_burst_at_frame_nine() {
+        // 6.2 s of swing: impact at the middle, 3.1 s in.
+        assert!((impact_secs(1, 40.0, 6.2) - 3.1).abs() < 1e-9);
+        // The 30-frame Impact Vision burst at 3 fps: frame 9, 3.0 s in.
+        assert!((impact_secs(2, 3.0, 10.0) - 3.0).abs() < 1e-9);
+        // Never past the clip's own end.
+        assert!((impact_secs(2, 3.0, 2.0) - 2.0).abs() < 1e-9);
+        assert!((impact_secs(1, 40.0, 0.0)).abs() < 1e-9);
+    }
+
+    /// A shot without the compared slot's clip leaves that side empty: its
+    /// tile reads "No video", and the side with the clip is untouched.
+    #[test]
+    fn a_compared_shot_without_its_clip_reads_no_video() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("compare-empty");
+        let dir = temp_guard.path().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shot-a")).unwrap();
+        std::fs::write(dir.join("shot-a").join("angle_1.mp4"), b"clip").unwrap();
+        let shot_a = sample_shot("shot-a", 1);
+        // Shot B: a record that names no clip at all.
+        let shot_b = sample_shot("shot-b", 0);
+
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(25, ReplayAngle::Angle1);
+        player.set_compare_shot(Some(&shot_b));
+        assert!(player.comparing());
+        let _ = ctx.run(Default::default(), |ctx| player.tick(ctx, &shot_a, &dir));
+        assert_eq!(player.tile_empty, [false, true], "B's side is empty");
+        assert!(player.clip_a.is_some(), "A's clip is on disk");
+        assert!(player.clip_b.is_none(), "B has no clip to open");
+        player.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs the real ffmpeg; skipped where it is missing. Comparing lines the
+    /// two shots up at their impacts: the timeline starts where both clips
+    /// have content and shot A stands at its impact, the nudge shifts shot B
+    /// by frames of its clip, and Both never shows while comparing.
+    #[test]
+    fn comparing_lines_the_two_shots_up_at_their_impacts() {
+        use crate::video::clip_tests::sample_clip;
+        let temp_guard = crate::testdirs::TempDirGuard::new("compare-align");
+        let dir = temp_guard.path().to_path_buf();
+        // 0.8 s of A against 1.2 s of B, like two swings of different length.
+        let (Some(swing_a), Some(swing_b)) = (
+            sample_clip(&dir, "cmp-a", "320x240", 20, 25),
+            sample_clip(&dir, "cmp-b", "320x240", 30, 25),
+        ) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        // Shot A has both of its clips, so Both really shows for it.
+        let Some(swing_a2) = sample_clip(&dir, "cmp-a2", "240x320", 10, 25) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let mut shot_a = sample_shot("shot-a", 0);
+        shot_store::attach_shot_video(&dir, &mut shot_a, 25, &swing_a, Some(1)).unwrap();
+        shot_store::attach_shot_video(&dir, &mut shot_a, 25, &swing_a2, Some(2)).unwrap();
+        let mut shot_b = sample_shot("shot-b", 0);
+        shot_store::attach_shot_video(&dir, &mut shot_b, 25, &swing_b, Some(1)).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(25, ReplayAngle::SideBySide);
+        player.prefer(ReplayAngle::SideBySide, &shot_a);
+        assert_eq!(player.angle, ReplayAngle::SideBySide);
+
+        // Entering from Both shows Shot Vision: Both is off while comparing.
+        player.set_compare_shot(Some(&shot_b));
+        assert!(player.comparing());
+        assert_eq!(player.angle, ReplayAngle::Angle1);
+        assert_eq!(
+            player.compare.as_ref().map(|c| c.shot.id.as_str()),
+            Some("shot-b")
+        );
+        // A setting change cannot put Both back while comparing.
+        player.prefer(ReplayAngle::SideBySide, &shot_a);
+        assert_eq!(player.angle, ReplayAngle::Angle1);
+
+        // Both clips are measured: the timeline starts where both have
+        // content, at shot A's impact (its middle, 0.4 s in), and runs to
+        // the longer side's end in that alignment (1.2 s of B minus the
+        // 0.2 s B's impact sits deeper).
+        player.open_clips(&shot_a, &dir, None);
+        crate::video::clip_tests::wait_done(player.clip_a.as_ref().unwrap());
+        crate::video::clip_tests::wait_done(player.clip_b.as_ref().unwrap());
+        let _ = ctx.run(Default::default(), |ctx| player.tick(ctx, &shot_a, &dir));
+        assert!((player.timeline.position - 0.4).abs() < 1e-6, "at A's impact");
+        assert!(
+            (player.timeline.duration - 1.0).abs() < 1e-6,
+            "to the longer side's end: {}",
+            player.timeline.duration
+        );
+        assert_eq!(player.tile_empty, [false, false]);
+        // Shot B stands at its own impact: 0.4 s of the timeline plus the
+        // 0.2 s B's impact sits deeper than A's.
+        let t_b = player.compare_b_time(player.timeline.position + player.compare_zero());
+        assert!((t_b - 0.6).abs() < 1e-6, "{t_b}");
+
+        // The nudge shifts shot B by a frame of its clip, and stays inside
+        // it: a thousand frames back ends at B's first frame.
+        player.nudge_compare(&shot_a, &dir, &ctx, 1);
+        assert_eq!(player.compare.as_ref().unwrap().nudge_frames, 1);
+        let t_b = player.compare_b_time(player.timeline.position + player.compare_zero());
+        assert!((t_b - (0.6 + 1.0 / 25.0)).abs() < 1e-6, "{t_b}");
+        player.nudge_compare(&shot_a, &dir, &ctx, -1000);
+        assert_eq!(player.compare.as_ref().unwrap().nudge_frames, -15, "clamped");
+
+        // Stopping restores the angle Both was, and the single shot.
+        player.set_compare_shot(None);
+        assert!(!player.comparing());
+        assert_eq!(player.angle, ReplayAngle::SideBySide);
+        assert!(player.compare.is_none());
+
+        player.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&swing_a);
+        let _ = std::fs::remove_file(&swing_b);
+        let _ = std::fs::remove_file(&swing_a2);
+    }
+
+    /// The compare band draws the turned-on stats of both shots with their
+    /// difference, at every size, inside the window — the same space for
+    /// every pair of shots, as the single band's is.
+    #[test]
+    fn the_compare_band_draws_both_shots_inside_the_window() {
+        use crate::settings::{ReplayStatsSettings, ReplayStatsSize};
+        use crate::ui::replay_stats::render_compare_band;
+        let a = every_value_shot("cmp-band-a", 0);
+        let b = every_value_shot("cmp-band-b", 0);
+        let ctx = egui::Context::default();
+        for size in ReplayStatsSize::ALL {
+            let stats = ReplayStatsSettings {
+                size,
+                stats: ReplayStatsSettings::default().stats,
+            };
+            for width in [640.0f32, 960.0, 1280.0] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 500.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut rects: Vec<egui::Rect> = Vec::new();
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        rects = render_compare_band(ui, &a, &b, &stats);
+                    });
+                });
+                if size == ReplayStatsSize::Expanded {
+                    assert_eq!(rects.len(), stats.stats.len(), "{size:?} {width}px");
+                } else {
+                    assert!(
+                        !rects.is_empty() && rects.len() < stats.stats.len(),
+                        "{size:?} {width}px draws one row of the list"
+                    );
+                }
+                for rect in &rects {
+                    assert!(
+                        rect.min.x >= 0.0 && rect.max.x <= width + 0.5,
+                        "a card ran past the {width}px window at {size:?}: {rect:?}"
+                    );
+                }
+            }
+        }
     }
 }

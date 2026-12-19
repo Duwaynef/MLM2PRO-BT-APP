@@ -138,23 +138,7 @@ fn stat_cards(shot: &StoredShot, stats: &[ReplayStat]) -> Vec<StatCard> {
         .iter()
         .map(|stat| {
             let (id, label, worst_value, worst_unit) = worst_spec(stat);
-            let metric = match stat {
-                ReplayStat::Result => Some(ShotMetric {
-                    id: None,
-                    label: "Result",
-                    value: shot.shot.result.clone(),
-                    unit: "",
-                    hover: None,
-                }),
-                ReplayStat::Club => Some(ShotMetric {
-                    id: None,
-                    label: "Club",
-                    value: shot.shot.club.clone(),
-                    unit: "",
-                    hover: None,
-                }),
-                ReplayStat::Metric(id) => tiles.iter().find(|t| t.id == Some(*id)).cloned(),
-            };
+            let metric = stat_metric(shot, &tiles, stat);
             StatCard {
                 label,
                 metric,
@@ -164,6 +148,343 @@ fn stat_cards(shot: &StoredShot, stats: &[ReplayStat]) -> Vec<StatCard> {
             }
         })
         .collect()
+}
+
+/// One turned-on stat's value of one shot, or `None` when the shot lacks it.
+fn stat_metric(
+    shot: &StoredShot,
+    tiles: &[ShotMetric],
+    stat: &ReplayStat,
+) -> Option<ShotMetric> {
+    match stat {
+        ReplayStat::Result => Some(ShotMetric {
+            id: None,
+            label: "Result",
+            value: shot.shot.result.clone(),
+            unit: "",
+            hover: None,
+        }),
+        ReplayStat::Club => Some(ShotMetric {
+            id: None,
+            label: "Club",
+            value: shot.shot.club.clone(),
+            unit: "",
+            hover: None,
+        }),
+        ReplayStat::Metric(id) => tiles.iter().find(|t| t.id == Some(*id)).cloned(),
+    }
+}
+
+/// One stat as the compare band shows it: shot A's value, shot B's value and
+/// their difference — A − B, formatted with the decimals the values carry —
+/// in the turned-on order. The same cards as the single band, one size up:
+/// three values where one was.
+#[derive(Clone)]
+pub(crate) struct CompareCard {
+    pub label: &'static str,
+    pub id: Option<MetricId>,
+    pub a: Option<ShotMetric>,
+    pub b: Option<ShotMetric>,
+    /// A − B as drawn; `None` for the values that are not numbers and for a
+    /// side the shot lacks — the card draws the dash.
+    pub diff: Option<String>,
+}
+
+/// The difference of the two values, in the values' own decimals and with
+/// its sign; `None` when either side is missing or the values are not
+/// numbers (the Result and Club rows).
+fn diff_of(a: &Option<ShotMetric>, b: &Option<ShotMetric>) -> Option<String> {
+    let (a, b) = (a.as_ref()?.value.trim(), b.as_ref()?.value.trim());
+    let (x, y) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
+    let decimals = |v: &str| v.split('.').nth(1).map(|f| f.len()).unwrap_or(0);
+    let places = decimals(a).max(decimals(b)) as u32;
+    let scale = 10f64.powi(places as i32);
+    let d = ((x - y) * scale).round() / scale;
+    if d == 0.0 {
+        return Some("0".to_string());
+    }
+    Some(format!("{d:+.*}", places as usize))
+}
+
+fn compare_cards(a_shot: &StoredShot, b_shot: &StoredShot, stats: &[ReplayStat]) -> Vec<CompareCard> {
+    let tiles_a = shot_metrics::tiles(&a_shot.shot);
+    let tiles_b = shot_metrics::tiles(&b_shot.shot);
+    stats
+        .iter()
+        .map(|stat| {
+            let (id, label, _, _) = worst_spec(stat);
+            let a = stat_metric(a_shot, &tiles_a, stat);
+            let b = stat_metric(b_shot, &tiles_b, stat);
+            let diff = diff_of(&a, &b);
+            CompareCard {
+                label,
+                id,
+                a,
+                b,
+                diff,
+            }
+        })
+        .collect()
+}
+
+/// What one compare card wants at the size's fonts, at the widest values
+/// both sides can carry, so the packing never depends on the shots being
+/// compared: the widest measurement's value and unit on both sides, and the
+/// widest difference a measurement can carry.
+fn compare_card_sizes(
+    ui: &mut egui::Ui,
+    card: &CompareCard,
+    slim: bool,
+    scale: f32,
+) -> (f32, f32) {
+    let (worst_value, worst_unit) = match card.id {
+        Some(_) => ("999.9", "rpm"),
+        None => match card.label {
+            "Result" => ("Good", ""),
+            _ => ("00000000", ""),
+        },
+    };
+    let worst_diff = card.id.map(|_| "+999.9");
+    let (a, b) = (Some((worst_value, worst_unit)), Some((worst_value, worst_unit)));
+    if slim {
+        cards::compare_row_card_size(
+            ui,
+            card.id,
+            card.label,
+            a,
+            b,
+            worst_diff,
+            SLIM_FONT * scale,
+            SLIM_SMALL * scale,
+        )
+    } else {
+        cards::compare_card_size(
+            ui,
+            card.id,
+            card.label,
+            a,
+            b,
+            worst_diff,
+            FULL_FONT * scale,
+            FULL_SMALL * scale,
+        )
+    }
+}
+
+/// The turned-on list packed at one width with the compare cards: the same
+/// rows of even columns as [`pack`], measured at the compare cards' widest
+/// values. `one_row` keeps a single row — the cards that do not fit are what
+/// the "+N" counts.
+fn pack_compare(
+    ui: &mut egui::Ui,
+    cards: &[CompareCard],
+    slim: bool,
+    width: f32,
+    one_row: bool,
+    scale: f32,
+) -> (Vec<Vec<(usize, f32)>>, f32 /*row_h*/) {
+    let gap = cards::GAP;
+    let mut row_h: f32 = 0.0;
+    let min_need = cards
+        .iter()
+        .map(|card| {
+            let (w, h) = compare_card_sizes(ui, card, slim, scale);
+            row_h = row_h.max(h);
+            w
+        })
+        .fold(0.0, f32::max);
+    let fits = |n: usize| width - (n as f32 - 1.0) * gap >= min_need * n as f32;
+    let per_row = (1..=cards.len()).rev().find(|n| fits(*n)).unwrap_or(1);
+    let col_w = (width - (per_row as f32 - 1.0) * gap) / per_row as f32;
+    let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
+    if one_row {
+        let n = per_row.min(cards.len());
+        let w = (width - (n as f32 - 1.0) * gap) / n as f32;
+        rows.push((0..n).map(|index| (index, w)).collect());
+    } else {
+        for (start, chunk) in cards.chunks(per_row).enumerate() {
+            rows.push(
+                chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| (start * per_row + i, col_w))
+                    .collect(),
+            );
+        }
+    }
+    (rows, row_h)
+}
+
+/// Draw the compare band: the turned-on cards with shot A's value, shot B's
+/// value and their difference, at the settings' size in the user's order,
+/// stretched evenly over the whole width. The same band shape as
+/// [`render_band`] — one row for the two single-row sizes, rows for Expanded,
+/// capped and scrolled in a short window. Returns the cards' rects in the
+/// turned-on order.
+pub fn render_compare_band(
+    ui: &mut egui::Ui,
+    shot_a: &StoredShot,
+    shot_b: &StoredShot,
+    stats: &ReplayStatsSettings,
+) -> Vec<egui::Rect> {
+    let cards = compare_cards(shot_a, shot_b, &stats.stats);
+    let gap = cards::GAP;
+    let cards_w = ui.available_width();
+    let avail_h = ui.available_height();
+    let slim = stats.size == ReplayStatsSize::Slim;
+    let one_row = stats.size != ReplayStatsSize::Expanded;
+
+    let (mut rows, row_h) = pack_compare(ui, &cards, slim, cards_w, one_row, 1.0);
+    let rows_h = rows.len() as f32 * row_h + (rows.len() as f32 - 1.0).max(0.0) * gap;
+    let mut band_h = rows_h.max(row_h);
+    let mut capped = false;
+    if !one_row {
+        let cap = (avail_h - BELOW).max(row_h);
+        if rows_h > cap {
+            capped = true;
+            rows = pack_compare(
+                ui,
+                &cards,
+                slim,
+                (cards_w - SCROLLBAR_W).max(40.0),
+                false,
+                1.0,
+            )
+            .0;
+            band_h = cap;
+        }
+    }
+
+    let mut rects: Vec<egui::Rect> = Vec::with_capacity(cards.len());
+    ui.allocate_ui_with_layout(
+        egui::vec2(cards_w, band_h),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            if capped {
+                egui::ScrollArea::vertical()
+                    .id_salt("replay_compare_band")
+                    .auto_shrink([false, true])
+                    .max_height(band_h)
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
+                    .show(ui, |ui| {
+                        draw_compare_rows(ui, &cards, &rows, row_h, slim, &mut rects, 1.0)
+                    });
+            } else {
+                draw_compare_rows(ui, &cards, &rows, row_h, slim, &mut rects, 1.0);
+            }
+        },
+    );
+    rects
+}
+
+/// How many turned-on stats the compare band's single row cannot hold at
+/// this width — what the top bar's "+N" counts while comparing. Measured at
+/// the widest values both sides can carry, so it never depends on the shots.
+pub fn compare_overflow(ui: &mut egui::Ui, stats: &ReplayStatsSettings) -> usize {
+    if stats.size == ReplayStatsSize::Expanded || stats.stats.is_empty() {
+        return 0;
+    }
+    let cards = compare_cards_empty(&stats.stats);
+    let slim = stats.size == ReplayStatsSize::Slim;
+    let gap = cards::GAP;
+    let min_need = cards
+        .iter()
+        .map(|card| compare_card_sizes(ui, card, slim, 1.0).0)
+        .fold(0.0, f32::max);
+    let width = ui.available_width();
+    let fits = |n: usize| width - (n as f32 - 1.0) * gap >= min_need * n as f32;
+    let per_row = (1..=cards.len()).rev().find(|n| fits(*n)).unwrap_or(1);
+    cards.len().saturating_sub(per_row)
+}
+
+/// The worst-case compare cards of the turned-on list: no shots in sight.
+fn compare_cards_empty(stats: &[ReplayStat]) -> Vec<CompareCard> {
+    stats
+        .iter()
+        .map(|stat| {
+            let (id, label, _, _) = worst_spec(stat);
+            CompareCard {
+                label,
+                id,
+                a: None,
+                b: None,
+                diff: None,
+            }
+        })
+        .collect()
+}
+
+/// The compare band's cards, row by row, in the turned-on order: each card
+/// draws shot A's value, shot B's value and their difference.
+fn draw_compare_rows(
+    ui: &mut egui::Ui,
+    cards: &[CompareCard],
+    rows: &[Vec<(usize, f32)>],
+    row_h: f32,
+    slim: bool,
+    rects: &mut Vec<egui::Rect>,
+    scale: f32,
+) {
+    let gap = cards::GAP;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (ri, row) in rows.iter().enumerate() {
+        if ri > 0 {
+            ui.add_space(gap);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (index, w) in row {
+                let card = &cards[*index];
+                let (rect, _) =
+                    ui.allocate_at_least(egui::vec2(*w, row_h), egui::Sense::hover());
+                let a_side = card
+                    .a
+                    .as_ref()
+                    .map(|m| (m.value.as_str(), m.unit));
+                let b_side = card
+                    .b
+                    .as_ref()
+                    .map(|m| (m.value.as_str(), m.unit));
+                let diff = card.diff.as_deref().unwrap_or("—");
+                let response = if slim {
+                    cards::card_compare_row(
+                        ui,
+                        card.id,
+                        rect,
+                        card.label,
+                        a_side,
+                        b_side,
+                        Some(diff),
+                        SLIM_FONT * scale,
+                        SLIM_SMALL * scale,
+                    )
+                } else {
+                    cards::card_compare(
+                        ui,
+                        card.id,
+                        rect,
+                        card.label,
+                        a_side,
+                        b_side,
+                        Some(diff),
+                        FULL_FONT * scale,
+                        FULL_SMALL * scale,
+                    )
+                };
+                rects.push(rect);
+                let hover = card
+                    .a
+                    .as_ref()
+                    .or(card.b.as_ref())
+                    .and_then(|m| m.hover);
+                if let Some(hover) = hover {
+                    response.on_hover_text(hover);
+                }
+            }
+        });
+    }
 }
 
 /// The label a card's width is measured at: its own, or the dash's.
@@ -581,4 +902,73 @@ pub fn show_customize_window(
         controls.customize_open = false;
     }
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metric(value: &str) -> Option<ShotMetric> {
+        Some(ShotMetric {
+            id: None,
+            label: "Ball Speed",
+            value: value.to_string(),
+            unit: "mph",
+            hover: None,
+        })
+    }
+
+    /// The difference reads with the values' own decimals and its sign; a
+    /// side that is missing or a value that is not a number has none — the
+    /// card draws the dash.
+    #[test]
+    fn the_difference_reads_with_the_values_own_decimals_and_sign() {
+        assert_eq!(diff_of(&metric("113.0"), &metric("108.2")).as_deref(), Some("+4.8"));
+        assert_eq!(diff_of(&metric("108.2"), &metric("113.0")).as_deref(), Some("-4.8"));
+        assert_eq!(diff_of(&metric("113.0"), &metric("113.0")).as_deref(), Some("0"));
+        assert_eq!(diff_of(&metric("113"), &metric("108.24")).as_deref(), Some("+4.76"));
+        assert_eq!(diff_of(&metric("-2.5"), &metric("1.25")).as_deref(), Some("-3.75"));
+        assert_eq!(diff_of(&None, &metric("1")), None);
+        assert_eq!(diff_of(&metric("1"), &None), None);
+        assert_eq!(diff_of(&metric("Good"), &metric("Fail")), None, "not numbers");
+    }
+
+    /// The compare cards of the turned-on list, in the user's order: every
+    /// stat carries both shots' values and their difference.
+    #[test]
+    fn the_compare_cards_carry_both_shots_in_the_users_order() {
+        let a = StoredShot::new(
+            "a".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord {
+                shot_number: 1,
+                result: "Good".into(),
+                club: "7I".into(),
+                ball_speed: 113.0,
+                ..Default::default()
+            },
+        );
+        let b = StoredShot::new(
+            "b".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord {
+                shot_number: 2,
+                result: "Fail".into(),
+                club: "P".into(),
+                ball_speed: 108.2,
+                ..Default::default()
+            },
+        );
+        let stats = vec![ReplayStat::Result, ReplayStat::Metric(
+            crate::ui::shot_metrics::MetricId::BallSpeed,
+        )];
+        let cards = compare_cards(&a, &b, &stats);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].label, "Result");
+        assert_eq!(cards[0].diff, None, "a result is no number");
+        assert_eq!(cards[0].a.as_ref().unwrap().value, "Good");
+        assert_eq!(cards[0].b.as_ref().unwrap().value, "Fail");
+        assert_eq!(cards[1].label, "Ball Speed");
+        assert_eq!(cards[1].diff.as_deref(), Some("+4.8"));
+    }
 }

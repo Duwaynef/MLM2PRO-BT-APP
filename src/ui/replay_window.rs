@@ -16,6 +16,8 @@ pub struct ShotReplayWindowState {
     /// Cached viewport title so we don't format every frame.
     title: String,
     player: ReplayPlayer,
+    /// The shot the Compare control has picked, while comparing.
+    compare_with: Option<String>,
     /// The stats band's own state: its Customize popup and its drag, held
     /// here so the window's top bar and the band share one popup.
     stats_controls: crate::ui::replay_stats::StatsControls,
@@ -34,6 +36,7 @@ impl ShotReplayWindowState {
             shot_id: shot.id.clone(),
             title: format!("MLM2PRO — Shot Replay · {}", shot.id),
             player,
+            compare_with: None,
             stats_controls: crate::ui::replay_stats::StatsControls::default(),
             requested: Instant::now(),
             drawn: false,
@@ -167,11 +170,18 @@ fn render_body(
 
     // --- header -------------------------------------------------------------
     // The stats controls live in this top bar, right-aligned just left of
-    // Close; the title gives up width before they do (truncated, never
-    // pushed). The "+N" is measured at the band's full width, the same
-    // width the band below packs at.
-    let overflow =
-        crate::ui::replay_stats::overflow(ui, &ui_state.settings.video.replay_stats);
+    // Close, with the Compare control beside them; the title gives up width
+    // before they do (truncated, never pushed). The "+N" is measured at the
+    // band's full width, the same width the band below packs at — the
+    // compare band's while comparing.
+    let overflow = if state.player.comparing() {
+        crate::ui::replay_stats::compare_overflow(
+            ui,
+            &ui_state.settings.video.replay_stats,
+        )
+    } else {
+        crate::ui::replay_stats::overflow(ui, &ui_state.settings.video.replay_stats)
+    };
     // The row is the toolbar's own height on every page and size, so the
     // title, the controls and everything below them never move.
     ui.allocate_ui_with_layout(
@@ -179,7 +189,7 @@ fn render_body(
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             let row_w = ui.available_width();
-            let title_max = (row_w - 360.0).max(60.0);
+            let title_max = (row_w - 460.0).max(60.0);
             let title = crate::ui::video_tiles::truncate_label(
                 &format!("Shot replay · {}", shot.id),
                 title_max,
@@ -197,6 +207,25 @@ fn render_body(
                 ) {
                     ctx.update_settings(|s| s.video.replay_stats = stats);
                 }
+                // The compare control, beside the stats controls: every
+                // saved shot with clips beside this one.
+                let candidates: Vec<&StoredShot> = ui_state
+                    .shot_store
+                    .iter()
+                    .filter(|s| s.video_count() > 0 && s.id != shot.id)
+                    .collect();
+                match crate::ui::replay_player::render_compare_button(
+                    ui,
+                    &candidates,
+                    state.compare_with.as_deref(),
+                    "compare_menu_replay_window",
+                ) {
+                    crate::ui::replay_player::ComparePick::Start(id) => {
+                        state.compare_with = Some(id)
+                    }
+                    crate::ui::replay_player::ComparePick::Stop => state.compare_with = None,
+                    crate::ui::replay_player::ComparePick::None => {}
+                }
             });
         },
     );
@@ -204,6 +233,16 @@ fn render_body(
 
     state.player.preload = ui_state.settings.video.preload_mode;
     state.player.lossless = ui_state.settings.video.lossless_compression;
+    // The shot compared against, resolved fresh every frame: a shot that
+    // was deleted ends the comparing, as does the Stop button.
+    let compare_b = state
+        .compare_with
+        .as_deref()
+        .and_then(|id| ui_state.shot_store.iter().find(|s| s.id == id));
+    state.player.set_compare_shot(compare_b);
+    if state.compare_with.is_some() && !state.player.comparing() {
+        state.compare_with = None;
+    }
     state.player.show(
         ui,
         &shot,
