@@ -187,8 +187,9 @@ pub(crate) fn spawn_replay_child(
 }
 
 /// Lower the calling thread — the clip-reading thread's pixel work — so
-/// replay processing yields to audio and the UI. The same Windows/Unix split
-/// as [`spawn_replay_child`], and equally best effort.
+/// replay processing yields to audio and the UI. The Windows half matches
+/// [`spawn_replay_child`]; on Unix only Linux takes the mild nice, and
+/// equally best effort.
 pub(crate) fn lower_current_thread() {
     #[cfg(windows)]
     {
@@ -199,12 +200,21 @@ pub(crate) fn lower_current_thread() {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
-    #[cfg(unix)]
+    // Linux scopes the mild nice to the reading, and the children inherit it:
+    // the yield the file promises.
+    #[cfg(target_os = "linux")]
     {
         unsafe {
             libc::setpriority(libc::PRIO_PROCESS, 0, REPLAY_NICE);
         }
     }
+    // macOS has no thread-scoped nice: setpriority(PRIO_PROCESS, 0, …) would
+    // lower the whole app — UI, audio, the live pumps, putting — and every
+    // later child would inherit +10, contradicting this file's own promise
+    // that the live work keeps the normal priority. Skipping is the safe
+    // half: the replay children still get their own nice per pid from
+    // spawn_replay_child, and the app's threads keep the normal priority
+    // they have everywhere else.
 }
 
 /// Start `ffmpeg` once for nothing. Windows scans a new program when it is first
@@ -992,8 +1002,11 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// The lowered thread reports its nice.
-    #[cfg(unix)]
+    /// The lowered thread reports its nice. Linux only: macOS has no
+    /// thread-scoped nice and deliberately keeps the normal priority there
+    /// (lowering the whole app was the bug), so the old `cfg(unix)` form
+    /// pinned the wrong behaviour on that platform.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_lowered_thread_reports_its_nice() {
         let (tx, rx) = std::sync::mpsc::channel();

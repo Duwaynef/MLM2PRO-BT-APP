@@ -479,6 +479,9 @@ impl Drop for ClipFrames {
         }
         if self.pumping.swap(false, Ordering::SeqCst) {
             self.shared.pumpers.fetch_sub(1, Ordering::SeqCst);
+            // Under the state lock: the reader checks its predicate under it,
+            // so a release made outside it cannot be missed.
+            let _state = self.shared.lock();
             self.shared.decoded.notify_all();
         }
         let last = match self.registry_key.take() {
@@ -537,6 +540,10 @@ impl Drop for ClipFrames {
         if killed {
             crate::crash::log_info("Video: stopped a clip reader that was still reading");
         }
+        // Under the state lock: the reader checks its predicate (the pumpers
+        // and the stop flag) under it, so a stop made outside it cannot be
+        // missed between the reader's last check and its wait.
+        let _state = self.shared.lock();
         self.shared.decoded.notify_all();
     }
 }
@@ -756,6 +763,10 @@ impl ClipFrames {
         } else {
             self.shared.pumpers.fetch_sub(1, Ordering::SeqCst);
         }
+        // Under the state lock: the reader checks its predicate (the pumpers
+        // and the stop flag) under that lock, so a change made outside it can
+        // be missed between the reader's last check and its wait.
+        let _state = self.shared.lock();
         self.shared.decoded.notify_all();
     }
 }
@@ -776,8 +787,11 @@ fn load(
         return;
     };
     // Replay work yields to audio, the UI and the shot path: this thread
-    // (probe wait, read, pixel compression) and its ffmpeg children all run
-    // at below-normal priority. The children get their flags from the helper.
+    // (probe wait, read, pixel compression) and its ffmpeg children run at
+    // below-normal priority on Linux and Windows; on macOS the thread keeps
+    // the normal priority — there is no thread-scoped nice there and
+    // lowering the whole app is worse — while the children still get their
+    // own. The children get their flags from the helper.
     lower_current_thread();
     let command = || Command::new(&exe);
     // The probe runs as a child of its own, registered so dropping the clip
@@ -810,7 +824,11 @@ fn load(
     let color = parse_color_meta(&text, &info);
     let Some(plan) = store_plan(&info, mode, &color, lossless) else {
         // No preload: the probe ran and nothing is held; every picture comes
-        // from the file's decoder when it is wanted.
+        // from the file's decoder when it is wanted. The properties are
+        // stored all the same: the replay timeline, the compare impacts and
+        // start_pumps' wait_info all read them, and without them a No-preload
+        // run kept the nominal length and burned the full wait timeout per
+        // clip. Nothing is held, so `width` stays 0 and has_store stays false.
         crate::crash::log_info(&format!(
             "Video: {} preload: nothing held for {}, {} ms",
             mode.label(),
@@ -822,6 +840,13 @@ fn load(
             0,
             &format!("{clip_name}, {} preload, lossless off", mode.label()),
         );
+        {
+            let mut state = shared.lock();
+            state.info = Some(info);
+            state.probed = true;
+        }
+        shared.probed.notify_all();
+        shared.notify_wakers();
         return;
     };
     super::memtrace::log_store(
@@ -863,11 +888,17 @@ fn load(
     'attempt: loop {
         // Wait until no display pump shows the file: the same file is not
         // decoded twice at once, and a clip opened while its shot plays costs
-        // no process until the playback is done.
-        while shared.pumpers.load(Ordering::SeqCst) > 0 && !shared.stop.load(Ordering::SeqCst) {
-            let mut state = shared.lock();
-            state = shared.decoded.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        // no process until the playback is done. The predicate is checked
+        // under the state lock and every notifier takes that lock before it
+        // wakes: a release between the check and the wait used to be missed,
+        // and with no further activity the clip never decoded.
+        let state = shared
+            .decoded
+            .wait_while(shared.lock(), |_state| {
+                shared.pumpers.load(Ordering::SeqCst) > 0 && !shared.stop.load(Ordering::SeqCst)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        drop(state);
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
@@ -1198,6 +1229,73 @@ At least one output file must be specified";
         clip.set_decoding(true);
         wait_done(&clip);
         assert_eq!(clip.frames_read(), 150, "released: every frame is read");
+    }
+
+    /// C4-1: the No-preload mode holds nothing, but the probe's result must
+    /// still be stored — the replay timeline, the compare impacts and
+    /// start_pumps' wait_info all read it. Before the fix the early return
+    /// dropped it: a No-preload run kept the nominal length, compare impacts
+    /// never synced, and the wait burned its full timeout per clip.
+    #[test]
+    #[cfg(unix)]
+    fn a_no_preload_clip_still_reports_its_properties() {
+        use crate::video::lock_for_tests;
+        let _hw = lock_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("clip-nopreload");
+        let dir = guard.path().to_path_buf();
+        let stub = sharing_stub(&dir, false);
+        let clip = ClipFrames::open_shared_with_ffmpeg(
+            &dir.join("shot.mp4"),
+            PreloadMode::NoPreload,
+            false,
+            || {},
+            &stub,
+        );
+        // Before the fix this stayed None: the early return skipped the only
+        // info store, so wait_info timed out on an empty result.
+        let info = clip.wait_info().expect("the probe's properties are stored");
+        assert_eq!((info.width, info.height, info.fps), (2, 2, 10));
+        assert!((info.duration - 9.0).abs() < 1e-9);
+        assert!(clip.is_probed());
+        assert!(!clip.has_store(), "nothing is held in No-preload mode");
+        assert_eq!(clip.duration(), Some(9.0));
+    }
+
+    /// C4-2 race guard: every release of a held reading must go on — the
+    /// reader now checks its predicate under the state lock and every
+    /// notifier takes that lock, so a release landing between the check and
+    /// the wait can no longer be missed. The exact interleaving is a race
+    /// this test can only hit by chance; it hammers hold/release cycles and
+    /// demands the reading keeps making progress after each release.
+    #[test]
+    #[cfg(unix)]
+    fn a_released_reading_always_goes_on() {
+        use crate::video::lock_for_tests;
+        let _hw = lock_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("clip-resume");
+        let dir = guard.path().to_path_buf();
+        let stub = sharing_stub(&dir, true);
+        let clip = ClipFrames::open_shared_with_ffmpeg(
+            &dir.join("shot.mp4"),
+            PreloadMode::Preload512,
+            false,
+            || {},
+            &stub,
+        );
+        for round in 0..10 {
+            clip.set_decoding(false);
+            std::thread::sleep(Duration::from_millis(20));
+            clip.set_decoding(true);
+            let before = clip.frames_read();
+            let until = Instant::now() + Duration::from_secs(5);
+            while clip.frames_read() < before + 1 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                clip.frames_read() > before,
+                "round {round}: a released reading stopped making progress"
+            );
+        }
     }
 
     /// A clip whose hardware decode fails mid-read is read once more without

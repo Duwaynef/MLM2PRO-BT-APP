@@ -821,8 +821,6 @@ fn render_expanded_rows(
     let width = ui.available_width();
     let (mut rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, false, width, false, scale);
     let gap = crate::ui::last_shot_window::cards::GAP;
-    let rows_h =
-        rows.len() as f32 * row_h + (rows.len() as f32 - 1.0).max(0.0) * gap;
     // The shot card keeps at least this many table rows visible: five on a
     // normal window, three on the minimum height — but never more than the
     // table can show, so a short list does not hold room empty. The rows
@@ -835,15 +833,8 @@ fn render_expanded_rows(
     let listed = state.shot_store.len().max(1) as f32;
     let table_scale = state.settings.home_panels.shots_table.density.scale();
     let reserve = 36.0 + table_rows.min(listed) * 32.0 * table_scale + 28.0 + 6.0;
-    // The cap ends on a whole card row: a scroll area that begins mid-card
-    // showed half a card's text with no way to reach it without scrolling
-    // past it. As many whole rows as fit; the rest scroll.
-    let cap = (ui.available_height() - reserve).max(row_h);
-    let whole = ((cap + gap) / (row_h + gap)).floor().max(1.0) as usize;
-    let band_h = whole as f32 * row_h + (whole as f32 - 1.0) * gap;
-    let mut capped = false;
-    if rows_h > band_h + 0.5 {
-        capped = true;
+    let (band_h, capped) = band_height(rows.len(), row_h, gap, ui.available_height(), reserve);
+    if capped {
         rows = crate::ui::replay_stats::pack(
             ui,
             &cards,
@@ -880,6 +871,32 @@ fn render_expanded_rows(
             }
         },
     );
+}
+
+/// The open panel's band: how tall it is, and whether it scrolls. The band
+/// ends on a whole card row when it is capped — a scroll area that began
+/// mid-card showed half a card's text with no way to reach it without
+/// scrolling past it. Uncapped it is exactly the rows: allocating the
+/// whole-row cap left empty space inside the card on a tall window, the cap
+/// being as many whole rows as *could* fit, not as many as there are.
+fn band_height(
+    n_rows: usize,
+    row_h: f32,
+    gap: f32,
+    available_height: f32,
+    reserve: f32,
+) -> (f32, bool) {
+    let rows_h = n_rows as f32 * row_h + (n_rows as f32 - 1.0).max(0.0) * gap;
+    // The cap ends on a whole card row: as many whole rows as fit; the rest
+    // scroll.
+    let cap = (available_height - reserve).max(row_h);
+    let whole = ((cap + gap) / (row_h + gap)).floor().max(1.0) as usize;
+    let band_h = whole as f32 * row_h + (whole as f32 - 1.0) * gap;
+    if rows_h > band_h + 0.5 {
+        (band_h, true)
+    } else {
+        (rows_h.max(row_h), false)
+    }
 }
 
 fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
@@ -1954,11 +1971,7 @@ fn home_customize_popup(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Reset to default").clicked() {
-                    let before = snapshot(cx, state, which);
-                    egui_ctx.data_mut(|d| {
-                        d.insert_temp(egui::Id::new(("home_undo", which)), before)
-                    });
-                    commit_home_panel(cx, which, &crate::settings::HomePanelSettings::default());
+                    home_reset(which, cx, state, egui_ctx);
                 }
                 let undone = egui_ctx.data(|d| {
                     d.get_temp::<crate::settings::HomePanelSettings>(egui::Id::new((
@@ -1966,22 +1979,10 @@ fn home_customize_popup(
                         which,
                     )))
                 });
-                if undone.is_some() && ui.weak("Undo").clicked() {
-                        let before = egui_ctx.data(|d| {
-                            d.get_temp::<crate::settings::HomePanelSettings>(egui::Id::new((
-                                "home_undo",
-                                which,
-                            )))
-                        });
-                        if let Some(before) = before {
-                            commit_home_panel(cx, which, &before);
-                        }
-                        egui_ctx.data_mut(|d| {
-                            d.remove::<crate::settings::HomePanelSettings>(egui::Id::new((
-                                "home_undo",
-                                which,
-                            )))
-                        });
+                // A real button: `ui.weak` is a label with hover sense, so
+                // its `clicked()` never fired and a Reset could not be undone.
+                if undone.is_some() && ui.button("Undo").clicked() {
+                    home_undo(which, cx, egui_ctx);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Done").clicked() {
@@ -2020,6 +2021,43 @@ fn commit_home_panel(
     cx.update_settings(move |s| {
         set_home_panel(flag, &mut s.home_panels, &updated);
     });
+}
+
+/// The Customize popup's Reset: remembers the card's current list so Undo can
+/// put it back, and writes the card's own default. `HomePanelSettings::default()`
+/// is the Last Shot panel's list (TILE_ORDER); writing it to the Shot Data card
+/// put the panel's values into the table, so the reset takes the matching panel
+/// of `HomePanelsSettings::default()`.
+fn home_reset(
+    which: HomeCard,
+    cx: &crate::state::SharedContext,
+    state: &UiState,
+    egui_ctx: &egui::Context,
+) {
+    let before = snapshot(cx, state, which);
+    egui_ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(("home_undo", which)), before)
+    });
+    commit_home_panel(
+        cx,
+        which,
+        &home_panel(which, &crate::settings::HomePanelsSettings::default()),
+    );
+}
+
+/// The Customize popup's Undo: puts back the list Reset stored and clears the
+/// snapshot, so Undo is a one-shot.
+fn home_undo(
+    which: HomeCard,
+    cx: &crate::state::SharedContext,
+    egui_ctx: &egui::Context,
+) {
+    let id = egui::Id::new(("home_undo", which));
+    let before = egui_ctx.data(|d| d.get_temp::<crate::settings::HomePanelSettings>(id));
+    if let Some(before) = before {
+        commit_home_panel(cx, which, &before);
+    }
+    egui_ctx.data_mut(|d| d.remove::<crate::settings::HomePanelSettings>(id));
 }
 
 
@@ -2434,6 +2472,78 @@ mod tests {
         assert_eq!(share_out(90.0, &[1.0, 2.0], &[10.0, 10.0]), [30.0, 60.0]);
         assert_eq!(share_out(90.0, &[1.0, 8.0], &[30.0, 10.0]), [30.0, 60.0]);
         assert_eq!(share_out(5.0, &[1.0, 1.0], &[30.0, 10.0]), [30.0, 10.0]);
+    }
+
+    /// C5-7: the open panel's band is exactly the rows when they all fit.
+    /// Before the fix it was allocated the whole-row cap — as many rows as
+    /// *could* fit — so a tall window with a short list showed empty space
+    /// inside the Last Shot card. Capped, it is the cap and the rows scroll.
+    #[test]
+    fn the_open_panel_band_is_the_rows_when_they_fit() {
+        let row_h = 100.0;
+        let gap = 8.0;
+        // A tall window, three rows: the band is the three rows, not the many
+        // whole rows the cap would allow.
+        let (band, capped) = band_height(3, row_h, gap, 2000.0, 200.0);
+        assert!(!capped, "three rows fit a tall window");
+        let rows_h = 3.0 * row_h + 2.0 * gap;
+        assert!(
+            (band - rows_h).abs() < 0.5,
+            "the band is the rows: {band} vs {rows_h}"
+        );
+        // The old whole-row cap would have been far taller — the empty space.
+        let cap = (2000.0f32 - 200.0).max(row_h);
+        let whole = ((cap + gap) / (row_h + gap)).floor() as usize;
+        let old_band = whole as f32 * row_h + (whole as f32 - 1.0) * gap;
+        assert!(old_band > band + 100.0, "the cap was much taller: {old_band}");
+        // A short window, many rows: capped at the cap, the rows scroll.
+        let (band, capped) = band_height(20, row_h, gap, 300.0, 200.0);
+        assert!(capped, "twenty rows do not fit a short window");
+        assert!(band < 20.0 * row_h, "the capped band is the cap, not all rows");
+    }
+
+    /// C5-8: the Customize popup's Reset writes the card's own default, and
+    /// Undo puts the list back. Before the fix Reset used
+    /// `HomePanelSettings::default()` — the Last Shot panel's list — for both
+    /// cards, so resetting Shot Data wrote the panel's 20 values into the
+    /// 9-column table; and "Undo" was a `ui.weak` label whose `clicked()`
+    /// never fired, so a reset could not be undone.
+    #[test]
+    fn reset_writes_the_cards_own_default_and_undo_restores() {
+        use crate::ui::shot_metrics::{TABLE_DEFAULT, TILE_ORDER};
+        let temp_guard = crate::testdirs::TempDirGuard::new("home-reset");
+        let dir = temp_guard.path().join("ctx");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cx = crate::state::SharedContext::new_in_dir(dir, tx);
+        // The Shot Data table holding the panel's list — the corruption the
+        // reset bug produced — so a correct reset has something to undo.
+        cx.update_settings(|s| s.home_panels.shots_table.values = TILE_ORDER.to_vec());
+        let egui_ctx = egui::Context::default();
+        let state = cx.snapshot();
+        // Reset the Shot Data card: its own default, not the panel's.
+        home_reset(HomeCard::Table, &cx, &state, &egui_ctx);
+        assert_eq!(
+            cx.get_settings().home_panels.shots_table.values,
+            TABLE_DEFAULT.to_vec(),
+            "Reset wrote the Shot Data card's own default"
+        );
+        // Undo puts the list from before the reset back.
+        home_undo(HomeCard::Table, &cx, &egui_ctx);
+        assert_eq!(
+            cx.get_settings().home_panels.shots_table.values,
+            TILE_ORDER.to_vec(),
+            "Undo restored the list from before the reset"
+        );
+        // The Last Shot card resets to the panel's own default.
+        cx.update_settings(|s| s.home_panels.last_shot_panel.values = TABLE_DEFAULT.to_vec());
+        let state = cx.snapshot();
+        home_reset(HomeCard::Panel, &cx, &state, &egui_ctx);
+        assert_eq!(
+            cx.get_settings().home_panels.last_shot_panel.values,
+            TILE_ORDER.to_vec(),
+            "Reset wrote the Last Shot card's own default"
+        );
     }
 
     #[test]

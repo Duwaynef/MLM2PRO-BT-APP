@@ -74,6 +74,43 @@ impl Drop for SilentCloseGuard {
     }
 }
 
+/// Test hook: the expected-clip wait a test shortened.
+#[cfg(test)]
+static EXPECTED_WAIT_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+
+/// The expected-clip wait: [`EXPECTED_WAIT`], or what a test shortened it to.
+fn expected_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = *EXPECTED_WAIT_OVERRIDE.lock().unwrap() {
+        return wait;
+    }
+    EXPECTED_WAIT
+}
+
+/// Test hook: shortens [`EXPECTED_WAIT`] for as long as the guard lives.
+#[cfg(test)]
+pub(crate) fn shorten_expected_wait_for_tests(wait: Duration) -> ExpectedWaitGuard {
+    *EXPECTED_WAIT_OVERRIDE.lock().unwrap() = Some(wait);
+    ExpectedWaitGuard
+}
+
+/// Restores [`EXPECTED_WAIT`] on drop.
+#[cfg(test)]
+pub(crate) struct ExpectedWaitGuard;
+
+#[cfg(test)]
+impl Drop for ExpectedWaitGuard {
+    fn drop(&mut self) {
+        *EXPECTED_WAIT_OVERRIDE.lock().unwrap() = None;
+    }
+}
+
+/// The expected-clip wait override is process-wide: a test that shortens the
+/// wait and a test that relies on its length must not run at once — the
+/// short wait would end the other's wait early. Both take this lock.
+#[cfg(test)]
+static EXPECTED_WAIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct ReplayPopup {
     /// `None` while there is only the place to choose.
     shot_id: Option<String>,
@@ -280,11 +317,13 @@ impl ReplayPopup {
     }
 
     /// A clip the record still expects but the disk does not have, waited for
-    /// [`EXPECTED_WAIT`] after the last video ended. `None` when there is
-    /// nothing to wait for, otherwise the moment the wait started.
+    /// [`EXPECTED_WAIT`] after the last video ended. The wait's start is kept
+    /// while there is something to wait for — even once the wait ran out — so
+    /// it cannot re-arm from `None` on the next frame; only `false` says there
+    /// is nothing more coming.
     fn more_clips_coming(&mut self, shot: Option<&StoredShot>, shots_dir: &Path) -> bool {
         let now = Instant::now();
-        self.waited_since = waiting_for_expected(
+        let (waited, waiting) = waiting_for_expected(
             shot,
             shots_dir,
             // Only a view that shows both videos waits for the one that is
@@ -294,7 +333,8 @@ impl ReplayPopup {
             self.waited_since,
             now,
         );
-        self.waited_since.is_some()
+        self.waited_since = waited;
+        waiting
     }
 
     /// Click to pause or play, and an x to close. Returns whether it was used.
@@ -414,8 +454,13 @@ impl ReplayPopup {
 /// ending the popup early, and one that never comes does not keep it open
 /// for ever. Only a view that shows both videos waits for a missing one — a
 /// single video's close timer counts from its own end, and the clip it does
-/// not show is no business of the popup. `None` when there is nothing to
-/// wait for, otherwise the moment the wait started.
+/// not show is no business of the popup.
+///
+/// Returns the wait's start and whether the wait still runs. The start is
+/// kept while the clip is still expected, missing and the videos ended —
+/// even once the wait ran out — so the caller cannot start a new one from
+/// `None` on the next frame and re-arm the wait for ever; it drops only when
+/// there is nothing left to wait for.
 fn waiting_for_expected(
     shot: Option<&StoredShot>,
     shots_dir: &Path,
@@ -423,18 +468,20 @@ fn waiting_for_expected(
     ended: bool,
     mut since: Option<Instant>,
     now: Instant,
-) -> Option<Instant> {
-    let shot = shot?;
+) -> (Option<Instant>, bool) {
+    let Some(shot) = shot else {
+        return (None, false);
+    };
     if !shows_both {
-        return None;
+        return (None, false);
     }
     let expected = shot.video == VideoFlag::Expected;
     let missing = !shot.clip_available(shots_dir, 1) || !shot.clip_available(shots_dir, 2);
     if !expected || !missing || !ended {
-        return None;
+        return (None, false);
     }
-    let since = since.get_or_insert(now);
-    (now.saturating_duration_since(*since) < EXPECTED_WAIT).then_some(*since)
+    let since = *since.get_or_insert(now);
+    (Some(since), now.saturating_duration_since(since) < expected_wait())
 }
 
 #[cfg(test)]
@@ -493,6 +540,10 @@ mod tests {
     /// show is no business of the wait.
     #[test]
     fn a_clip_still_on_its_way_keeps_the_popup_open_for_a_while() {
+        // The wait's length is process-wide overridable: the re-arm test
+        // shortens it and must not run at the same time, or the five seconds
+        // below would be past its wait.
+        let _wait = EXPECTED_WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let guard = crate::testdirs::TempDirGuard::new("popup-linger");
         let dir = guard.path();
         // The clips of a shot live in the shot's own folder.
@@ -500,11 +551,14 @@ mod tests {
         std::fs::create_dir_all(&shot_dir).unwrap();
         let now = Instant::now();
         // Nothing to wait for: no shot, nothing expected.
-        assert_eq!(waiting_for_expected(None, dir, true, true, None, now), None);
+        assert_eq!(
+            waiting_for_expected(None, dir, true, true, None, now),
+            (None, false)
+        );
         let plain = shot_with(VideoFlag::None, 1);
         assert_eq!(
             waiting_for_expected(Some(&plain), dir, true, true, None, now),
-            None,
+            (None, false),
             "no clip expected"
         );
         // Slot 1 is on disk, slot 2 is the one still expected.
@@ -513,37 +567,85 @@ mod tests {
         // The videos have not ended: the wait has not started.
         assert_eq!(
             waiting_for_expected(Some(&expected), dir, true, false, None, now),
-            None
+            (None, false)
         );
         // The last video ended with the clip missing: the wait starts now.
         let started = waiting_for_expected(Some(&expected), dir, true, true, None, now);
-        assert_eq!(started, Some(now));
+        assert_eq!(started, (Some(now), true));
         // Still within the wait: the popup stays.
         let later = now + Duration::from_secs(5);
         assert_eq!(
-            waiting_for_expected(Some(&expected), dir, true, true, started, later),
-            started
+            waiting_for_expected(Some(&expected), dir, true, true, started.0, later),
+            (Some(now), true)
         );
-        // Past it: given up on, and the linger counts.
-        let later = now + EXPECTED_WAIT + Duration::from_millis(1);
+        // Past it: given up on — the wait's start is kept, so the next frame
+        // cannot start a new one from None and re-arm the wait for ever, and
+        // the linger counts.
+        let later = now + expected_wait() + Duration::from_millis(1);
         assert_eq!(
-            waiting_for_expected(Some(&expected), dir, true, true, started, later),
-            None
+            waiting_for_expected(Some(&expected), dir, true, true, started.0, later),
+            (Some(now), false)
         );
         // Both clips there: nothing to wait for, whatever the flag says.
         std::fs::write(shot_dir.join("angle_2.mp4"), b"clip").unwrap();
         let both = shot_with(VideoFlag::Expected, 2);
         assert_eq!(
-            waiting_for_expected(Some(&both), dir, true, true, started, now),
-            None
+            waiting_for_expected(Some(&both), dir, true, true, started.0, now),
+            (None, false)
         );
         // A single video's view: its own end is the end of the wait, even
         // with a clip expected and missing.
         std::fs::remove_file(shot_dir.join("angle_2.mp4")).unwrap();
         assert_eq!(
             waiting_for_expected(Some(&expected), dir, false, true, None, now),
-            None,
+            (None, false),
             "one video does not wait for the other"
+        );
+    }
+
+    /// C5-4: the expected-clip wait must not re-arm itself. Once the wait ran
+    /// out, its start used to drop to `None`, and the next frame started a new
+    /// one: `more` flipped back true, `ended_at` reset, and the linger never
+    /// counted — a touched popup stayed open for ever, an untouched one only
+    /// until the 60 s + linger safety cap. The wait's start is kept now, so
+    /// the linger counts and the popup closes.
+    #[test]
+    fn the_expected_wait_does_not_re_arm_and_the_popup_closes() {
+        // The wait's length is process-wide overridable: the still-on-its-way
+        // test relies on the full wait and must not run at the same time.
+        let _hold = EXPECTED_WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _wait = shorten_expected_wait_for_tests(Duration::from_millis(80));
+        let guard = crate::testdirs::TempDirGuard::new("popup-rearm");
+        let dir = guard.path();
+        // A shot whose record still expects the second video, and no clip on
+        // disk at all: the player ends with the clip missing.
+        let shot = shot_with(VideoFlag::Expected, 1);
+        let settings = VideoSettings::default();
+        let mut popup = ReplayPopup::play(&shot, &settings);
+        popup.touched = true;
+        popup.player.prefer(ReplayAngle::SideBySide, &shot);
+        let ctx = egui::Context::default();
+        // The playback ends: no clip is there to play, so every pump is
+        // done. stop() clears the autoplay's wait-to-start flag, as the
+        // first drawn frame's play_if_ready does.
+        popup.player.stop();
+        popup.player.playing = true;
+        popup.player.tick(&ctx, &shot, dir);
+        assert!(popup.player.has_ended(), "the playback ended");
+        // The wait runs out, then the linger counts: the popup is over.
+        let linger = Duration::from_millis(150);
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut over = false;
+        while Instant::now() < until {
+            if popup.is_over(linger, Some(&shot), dir, &ctx) {
+                over = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            over,
+            "the touched popup closed after the wait ran out and the linger counted"
         );
     }
 }

@@ -1257,6 +1257,13 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             });
     });
     app.settings_draft.web.tls = picked_mode;
+    if picked_mode != mode_pick {
+        // The draft alone saves nothing: commit_draft returns early while
+        // the app is not dirty, so the pick would never be saved or applied
+        // and the next draft sync would revert it. Every other dropdown on
+        // this page sets the flag with its change.
+        app.settings_dirty = true;
+    }
     restore_in(
         ui,
         slot,
@@ -4615,6 +4622,89 @@ mod tests {
         assert!(!app.settings_dirty);
         assert_eq!(ctx.get_settings().open_connect.gs_pro_port, 1234);
         assert!(app.undo.is_some(), "the Undo bar remembers it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C5-1: the Connection dropdown is a settings row like any other — its
+    /// pick marks the draft dirty, so commit_draft saves and applies it.
+    /// Before the fix the row wrote the pick into the draft without the flag,
+    /// the commit returned early, and the next draft sync reverted the pick.
+    #[test]
+    fn the_connection_choice_marks_the_draft_dirty() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("tls-pick");
+        let dir = temp_guard
+            .path()
+            .join(format!("mlm2pro-tls-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = crate::state::SharedContext::new_in_dir(dir.clone(), tx);
+        let egui_ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        let mut app = crate::ui::AppShell::new(&cc, ctx.clone());
+        let state = ctx.snapshot();
+        assert_eq!(app.settings_draft.web.tls, crate::settings::WebTlsMode::HttpsFallback);
+
+        // The centre of the first text equal to `text`, if drawn.
+        let text_center = |output: &egui::FullOutput, text: &str| -> Option<egui::Pos2> {
+            for shape in &output.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if t.galley.text() == text {
+                        return Some(t.visual_bounding_rect().center());
+                    }
+                }
+            }
+            None
+        };
+        let mut frame = |events: Vec<egui::Event>| -> egui::FullOutput {
+            egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 2000.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |egui_ctx| {
+                    egui::CentralPanel::default().show(egui_ctx, |ui| {
+                        super::render_tablet(&mut app, ui, &state);
+                    });
+                },
+            )
+        };
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+
+        // Open the Connection dropdown on its current pick…
+        let closed = frame(Vec::new());
+        let combo = text_center(&closed, crate::settings::WebTlsMode::HttpsFallback.label())
+            .expect("the Connection row shows its pick");
+        frame(vec![egui::Event::PointerMoved(combo)]);
+        frame(vec![press(combo, true)]);
+        frame(vec![press(combo, false)]);
+        frame(Vec::new());
+        // …and pick another mode.
+        let open = frame(Vec::new());
+        let candidate = text_center(&open, crate::settings::WebTlsMode::HttpsOnly.label())
+            .expect("the dropdown lists HTTPS only");
+        frame(vec![egui::Event::PointerMoved(candidate)]);
+        frame(vec![press(candidate, true)]);
+        frame(vec![press(candidate, false)]);
+        frame(Vec::new());
+
+        assert_eq!(
+            app.settings_draft.web.tls,
+            crate::settings::WebTlsMode::HttpsOnly,
+            "the pick reached the draft"
+        );
+        assert!(
+            app.settings_dirty,
+            "the pick marks the draft dirty, so the commit saves it"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

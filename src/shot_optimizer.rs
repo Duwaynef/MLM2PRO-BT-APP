@@ -88,7 +88,10 @@ impl Club {
         let n = n.replace('-', " ");
         let compact = n.replace(' ', "");
         Some(match compact.as_str() {
-            "driver" => Club::Driver,
+            // "driver" is the spelled-out name; "dr" is the GSPro club code the
+            // stored shots carry (and "d" the unit's mapped shorthand), so a
+            // simulator driver shot matches the table like the rest.
+            "driver" | "dr" | "d" => Club::Driver,
             "3wood" | "3w" | "fairwaywood3" => Club::Wood3,
             "5wood" | "5w" => Club::Wood5,
             "hybrid" | "uh" => Club::Hybrid,
@@ -229,6 +232,16 @@ fn rows(club: Club) -> Option<(TourRow, TourRow)> {
         Club::Pitching => LPGA[10],
     };
     Some((lpga, pga))
+}
+
+/// The grid's clamping rule as a value: at most 5% of the span outside an edge
+/// is clamped to it, beyond that there is no reference (`None`).
+fn within_margin(v: f32, lo: f32, hi: f32) -> Option<f32> {
+    let span = (hi - lo).max(f32::EPSILON);
+    if v < lo - 0.05 * span || v > hi + 0.05 * span {
+        return None;
+    }
+    Some(v.clamp(lo, hi))
 }
 
 /// Bilinear interpolation on a rectangular grid, with the clamping rule: an
@@ -455,10 +468,15 @@ pub fn evaluate(inputs: &Inputs) -> [Target; 5] {
         _ => None,
     };
     let spin_loft_target = if driver {
-        inputs
-            .club_speed
-            .and_then(|cs| grid_at_carry_loft(cs, attack.unwrap_or(0.0)))
-            .map(|loft| loft - attack.unwrap_or(0.0))
+        // Clamp the attack with the grid's 5% rule once, so the lookup and the
+        // subtraction use the same attack. Subtracting the unclamped attack
+        // shifted the target by the chart's loft delta once the attack went past
+        // the edge, and the grid used to answer for club speeds it never covered.
+        let a = within_margin(attack.unwrap_or(0.0), -5.0, 5.0);
+        match (inputs.club_speed, a) {
+            (Some(cs), Some(a)) => grid_at_carry_loft(cs, a).map(|loft| loft - a),
+            _ => None,
+        }
     } else {
         None
     };
@@ -600,8 +618,11 @@ fn grid_at_carry(club_speed: f32, attack: f32) -> Option<f32> {
 /// club speed and attack: the driver's published spin loft reference, before
 /// the attack is taken off it.
 fn grid_at_carry_loft(club_speed: f32, attack: f32) -> Option<f32> {
-    let cs = club_speed.clamp(75.0, 120.0);
-    let a = attack.clamp(-5.0, 5.0);
+    // The same 5% rule the grid uses: at most 5% outside an edge is clamped to
+    // it, beyond that there is no reference. Clamping unconditionally used to
+    // hand back a reference for club speeds and attacks the chart never covered.
+    let cs = within_margin(club_speed, 75.0, 120.0)?;
+    let a = within_margin(attack, -5.0, 5.0)?;
     let at = |cs: f32, a: f32| -> Option<f32> {
         CARRY_2010
             .iter()
@@ -674,8 +695,14 @@ fn banded_one_sided(
 }
 
 fn interp_spin(lpga: &TourRow, pga: &TourRow, l: f32, p: f32, by: f32) -> Option<f32> {
-    let _ = (lpga, l, p);
     let (lo, hi) = (lpga.club_speed, pga.club_speed);
+    // A club whose LPGA and PGA rows share one club speed (Iron3 maps both to
+    // the same row) has no span to interpolate across: taking the PGA-side spin
+    // keeps the reference real instead of dividing by zero into a NaN that read
+    // as permanently green. Same guard as `interp_by_speed`.
+    if (hi - lo).abs() < f32::EPSILON {
+        return Some(p);
+    }
     let f = ((by - lo) / (hi - lo)).clamp(0.0, 1.0);
     Some((1.0 - f) * l + f * p)
 }
@@ -814,6 +841,11 @@ mod tests {
         let cases = [
             ("Driver", Club::Driver),
             ("DRIVER", Club::Driver),
+            // The GSPro club code the stored simulator shots carry, and the
+            // unit's mapped shorthand: a driver shot must match the table.
+            ("DR", Club::Driver),
+            ("D", Club::Driver),
+            ("dr", Club::Driver),
             ("3 Wood", Club::Wood3),
             ("3W", Club::Wood3),
             ("Fairway_Wood_3", Club::Wood3),
@@ -839,6 +871,72 @@ mod tests {
         for name in ["GW", "SW", "LW", "Putter", "", "nonsense"] {
             assert!(Club::from_name(name).is_none(), "{name} must not map");
         }
+    }
+
+    /// C2-5: the 3-iron's LPGA row is the PGA row, so its spin interpolation has
+    /// no club-speed span. With the club speed unmeasured the old code divided
+    /// 0/0 into a NaN target whose comparisons are all false — a permanently
+    /// green Spin Rate row. It now returns the PGA-side spin, so the band is real
+    /// and the state a real comparison.
+    #[test]
+    fn an_iron3_spin_target_is_real_without_a_club_speed() {
+        let mut inputs = inputs(Club::Iron3);
+        inputs.spin_rate = Some(3000.0);
+        let rows = evaluate(&inputs);
+        let spin = &rows[3];
+        assert_eq!(spin.label, "Spin Rate");
+        let (lo, hi) = spin.green.expect("the spin reference exists");
+        assert!(lo.is_finite() && hi.is_finite(), "the spin target is NaN: {lo}..{hi}");
+        // The 3-iron's reference spin is ~4404 rpm with a ten percent band, so a
+        // 3000 rpm shot is below it — not the always-green NaN of the old code.
+        assert_eq!(spin.state, State::Below);
+    }
+
+    /// C2-8: the carry-loft grid answers only within 5% of the chart's edges.
+    /// The old code clamped unconditionally, so it handed back a reference for
+    /// club speeds and attacks the 2010 chart never covered.
+    #[test]
+    fn the_carry_loft_grid_follows_the_five_percent_rule() {
+        assert!(grid_at_carry_loft(100.0, 0.0).is_some());
+        // Within 5% of the 120 edge: clamped to it, still a reference.
+        assert!(grid_at_carry_loft(122.0, 0.0).is_some());
+        // More than 5% past an edge: no reference.
+        assert!(grid_at_carry_loft(123.0, 0.0).is_none());
+        assert!(grid_at_carry_loft(140.0, 0.0).is_none());
+        assert!(grid_at_carry_loft(100.0, 10.0).is_none());
+        assert!(grid_at_carry_loft(100.0, -10.0).is_none());
+    }
+
+    /// C2-8 end to end: the driver's spin loft reference follows the same 5%
+    /// rule, and the attack taken off the chart's loft is the clamped one, so a
+    /// swing past the edge has no reference instead of a shifted one.
+    #[test]
+    fn the_driver_spin_loft_needs_a_swings_the_chart_covers() {
+        let driver_inputs = |club_speed: f32, attack: f32| {
+            let mut inputs = inputs(Club::Driver);
+            inputs.club_speed = Some(club_speed);
+            inputs.attack = Some(attack);
+            inputs.ball_speed = Some(146.0);
+            inputs.dynamic_loft = Some(14.3);
+            inputs
+        };
+        // A swing inside the chart has a spin loft reference.
+        let normal = evaluate(&driver_inputs(100.0, 0.0));
+        assert_ne!(
+            normal[0].state,
+            State::NoReference,
+            "a covered driver swing has a spin loft reference"
+        );
+        // An attack more than 5% past the edge has none.
+        assert_eq!(
+            evaluate(&driver_inputs(100.0, 10.0))[0].state,
+            State::NoReference
+        );
+        // A club speed more than 5% past the edge has none.
+        assert_eq!(
+            evaluate(&driver_inputs(140.0, 0.0))[0].state,
+            State::NoReference
+        );
     }
 }
 

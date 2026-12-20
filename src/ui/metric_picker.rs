@@ -58,6 +58,12 @@ pub fn value_rows(
 ) {
     // The row rectangles of the list, for the drag reorder.
     let mut row_rects: Vec<egui::Rect> = Vec::new();
+    // The render index of the row whose handle is held, if any: the drag is
+    // resolved after every row is drawn, so a pointer over a lower row
+    // matches too — before the fix the rows below the dragged one were not
+    // drawn yet, a pointer over one never matched, and only upward drags
+    // moved.
+    let mut handle_down: Option<usize> = None;
     let mut pending_order: Option<Vec<LastShotValuePick>> = None;
     let selected: Vec<MetricId> = layout.values.iter().map(|v| v.id).collect();
     let unselected: Vec<MetricId> = MetricId::ALL
@@ -77,6 +83,9 @@ pub fn value_rows(
             child.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let handle = drag_handle(ui);
+                if handle.is_pointer_button_down_on() {
+                    handle_down = Some(index);
+                }
                 let up = arrow_button(ui, true);
                 let down = arrow_button(ui, false);
                 // One 64 px column at the right for both size buttons, so
@@ -139,31 +148,35 @@ pub fn value_rows(
                     }
                     *changed = Some(updated);
                 }
-                // The drag: while the handle is held, the row under the
-                // pointer is the new home; on release the order is written.
-                if handle.is_pointer_button_down_on() || *reorder == Some(index) {
-                    *reorder = Some(index);
-                    let pointer = ui
-                        .input(|i| i.pointer.interact_pos())
-                        .unwrap_or(rect.center());
-                    let target = row_rects
-                        .iter()
-                        .position(|r| r.contains(pointer))
-                        .unwrap_or(index);
-                    let mut order = pending_order.take().unwrap_or_else(|| layout.values.clone());
-                    let pos = order.iter().position(|v| v.id == *id).unwrap_or(index);
-                    if pos != target {
-                        let item = order.remove(pos);
-                        order.insert(target.clamp(0, order.len()), item);
-                    }
-                    pending_order = Some(order);
-                    // The drag ends when the handle lets go.
-                    if !handle.is_pointer_button_down_on() {
-                        *reorder = None;
-                    }
-                }
             });
         });
+    }
+    // The drag, with every row's rectangle known: the row under the pointer
+    // is the new home. The dragged item is the held handle's own row — the
+    // handles are id-keyed, so the flag follows the item wherever the order
+    // moves it — and its place in the order is found by id, not by a
+    // render-order index into the possibly-shifted pending order.
+    if let Some(drag_index) = handle_down {
+        *reorder = Some(drag_index);
+        let pointer = ui
+            .input(|i| i.pointer.interact_pos())
+            .unwrap_or_else(|| row_rects[drag_index].center());
+        let target = row_rects
+            .iter()
+            .position(|r| r.contains(pointer))
+            .unwrap_or(drag_index);
+        let id = selected[drag_index];
+        let mut order = pending_order.take().unwrap_or_else(|| layout.values.clone());
+        let pos = order.iter().position(|v| v.id == id).unwrap_or(drag_index);
+        if pos != target {
+            let item = order.remove(pos);
+            order.insert(target.clamp(0, order.len()), item);
+        }
+        pending_order = Some(order);
+    } else if reorder.is_some() {
+        // The drag ends when the handle lets go; the order as it stands is
+        // the final one.
+        *reorder = None;
     }
     if let Some(order) = pending_order.take() {
         let mut updated = layout.clone();
@@ -215,6 +228,11 @@ pub fn pick_rows_generic<T>(
     T: PartialEq + Clone,
 {
     let mut row_rects: Vec<egui::Rect> = Vec::new();
+    // The render index of the row whose handle is held, if any: the drag is
+    // resolved after every row is drawn, so a pointer over a lower row
+    // matches too — before the fix the rows below the dragged one were not
+    // drawn yet and only upward drags moved.
+    let mut handle_down: Option<usize> = None;
     let mut pending_order: Option<Vec<T>> = None;
     let selected: Vec<T> = values.clone();
     let unselected: Vec<T> = all
@@ -234,6 +252,9 @@ pub fn pick_rows_generic<T>(
             child.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let handle = drag_handle(ui);
+                if handle.is_pointer_button_down_on() {
+                    handle_down = Some(index);
+                }
                 let up = arrow_button(ui, true);
                 let down = arrow_button(ui, false);
                 let mut on = true;
@@ -255,28 +276,35 @@ pub fn pick_rows_generic<T>(
                     }
                     pending_order = Some(order);
                 }
-                if handle.is_pointer_button_down_on() || *reorder == Some(index) {
-                    *reorder = Some(index);
-                    let pointer = ui
-                        .input(|i| i.pointer.interact_pos())
-                        .unwrap_or(rect.center());
-                    let target = row_rects
-                        .iter()
-                        .position(|r| r.contains(pointer))
-                        .unwrap_or(index);
-                    let mut order = pending_order.take().unwrap_or_else(|| values.clone());
-                    let pos = order.iter().position(|v| *v == id).unwrap_or(index);
-                    if pos != target {
-                        let item = order.remove(pos);
-                        order.insert(target.clamp(0, order.len()), item);
-                    }
-                    pending_order = Some(order);
-                    if !handle.is_pointer_button_down_on() {
-                        *reorder = None;
-                    }
-                }
             });
         });
+    }
+    // The drag, with every row's rectangle known: the row under the pointer
+    // is the new home, and the dragged item is the held handle's own row —
+    // the handles are id-keyed, so the flag follows the item wherever the
+    // order moves it — its place in the order found by value, not by a
+    // render-order index into the possibly-shifted pending order.
+    if let Some(drag_index) = handle_down {
+        *reorder = Some(drag_index);
+        let pointer = ui
+            .input(|i| i.pointer.interact_pos())
+            .unwrap_or_else(|| row_rects[drag_index].center());
+        let target = row_rects
+            .iter()
+            .position(|r| r.contains(pointer))
+            .unwrap_or(drag_index);
+        let id = selected[drag_index].clone();
+        let mut order = pending_order.take().unwrap_or_else(|| values.clone());
+        let pos = order.iter().position(|v| *v == id).unwrap_or(drag_index);
+        if pos != target {
+            let item = order.remove(pos);
+            order.insert(target.clamp(0, order.len()), item);
+        }
+        pending_order = Some(order);
+    } else if reorder.is_some() {
+        // The drag ends when the handle lets go; the order as it stands is
+        // the final one.
+        *reorder = None;
     }
     if let Some(order) = pending_order.take() {
         *values = order;
@@ -328,4 +356,86 @@ pub fn arrow_button(ui: &mut egui::Ui, up: bool) -> bool {
     response
         .on_hover_text(if up { "Move up" } else { "Move down" })
         .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::shot_metrics::MetricId as M;
+
+    fn layout_with(ids: &[M]) -> LastShotLayout {
+        LastShotLayout {
+            values: ids
+                .iter()
+                .map(|&id| LastShotValuePick { id, big: false })
+                .collect(),
+            ..LastShotLayout::default()
+        }
+    }
+
+    /// C5-6: dragging a row **down** must move it. Before the fix the drag
+    /// was resolved while the rows were still being drawn, so the rows below
+    /// the dragged one were not in the list yet: a pointer over one never
+    /// matched, it fell back to the row's own index, and only upward drags
+    /// moved. Every row is drawn before the drag is resolved now, so a
+    /// downward drag lands on the row under the pointer, keyed by the dragged
+    /// item's own id.
+    #[test]
+    fn dragging_a_row_down_moves_it_to_the_row_under_the_pointer() {
+        let layout = layout_with(&[M::Carry, M::Total, M::BallSpeed]);
+        let egui_ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let mut reorder: Option<usize> = None;
+        let mut changed: Option<LastShotLayout> = None;
+        let run = |events: Vec<egui::Event>,
+                  reorder: &mut Option<usize>,
+                  changed: &mut Option<LastShotLayout>| {
+            let _ = egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            value_rows(ui, &layout, reorder, changed);
+                        });
+                },
+            );
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Row 0's handle: the first widget of the 32 px row, vertically
+        // centred, at its left edge. Row 2's centre is two rows down.
+        let handle0 = egui::pos2(8.0, 16.0);
+        let row2 = egui::pos2(8.0, 2.0 * 32.0 + 16.0);
+        // Hover, then press the handle: the drag starts.
+        run(vec![egui::Event::PointerMoved(handle0)], &mut reorder, &mut changed);
+        run(vec![button(handle0, true)], &mut reorder, &mut changed);
+        assert!(
+            reorder.is_some(),
+            "the press did not grab the handle at {handle0:?}"
+        );
+        // Drag down to row 2, still holding: the row under the pointer is the
+        // new home.
+        run(vec![egui::Event::PointerMoved(row2)], &mut reorder, &mut changed);
+        let order: Vec<M> = changed
+            .as_ref()
+            .map(|l| l.values.iter().map(|v| v.id).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            order,
+            vec![M::Total, M::BallSpeed, M::Carry],
+            "the dragged row did not move down to the row under the pointer"
+        );
+        // Let go: the drag ends, the order stands.
+        run(vec![button(row2, false)], &mut reorder, &mut changed);
+        assert!(reorder.is_none(), "the drag ended when the handle let go");
+    }
 }

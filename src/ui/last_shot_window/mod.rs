@@ -270,12 +270,17 @@ fn render_body(
                 main_rect.min,
                 egui::pos2(main_rect.max.x, main_rect.max.y - 22.0),
             );
+            // Give the areas the room above: resolve again with the optimizer
+            // dropped, so the three areas divide the window (and the one-line
+            // notice below takes the strip) instead of the whole thing collapsing
+            // to the values alone. Keeping the optimizer here made this retry a
+            // no-op — it failed to place it exactly the first time.
             resolved = layout::resolve(
                 shrunk,
                 &layout,
                 video_present,
                 drawings_present,
-                optimizer_present,
+                false,
                 splits,
             );
         }
@@ -387,10 +392,6 @@ fn render_body(
             }
         }
     }
-    if resolved.values_only {
-        ui.ctx().request_repaint();
-    }
-
     // --- the Customize panel, beside the areas, its own preview ---
     if let Some(panel_rect) = panel_rect {
         // An opaque fill: the panel sits beside the areas, and nothing

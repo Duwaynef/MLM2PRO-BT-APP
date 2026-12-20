@@ -430,6 +430,50 @@ fn body(filters: &mut ShotFilters, state: &UiState, ui: &mut egui::Ui) {
         });
 }
 
+/// The value a rule keeps when its condition changes — and the shape the
+/// value editor reads: the shape the condition reads. "between" wants two
+/// ends and the number it had becomes both, so nothing typed is lost;
+/// leaving "between" keeps the range's lower end as the number the
+/// comparison reads; a direction only reads under "is" on a directional
+/// column and becomes the column's own number for the others. A shape the
+/// condition cannot read at all starts from the column's default. Without
+/// this, leaving "between" left the two ends behind and a rule under "is"
+/// with a range value matched nothing — it silently filtered every shot
+/// out.
+fn value_for_condition(
+    column: FilterColumn,
+    condition: Condition,
+    value: &RuleValue,
+) -> RuleValue {
+    match condition {
+        Condition::Between => match value {
+            // "between" wants two ends: the number it had becomes both.
+            RuleValue::Number(n) => RuleValue::Range { from: *n, to: *n },
+            RuleValue::Range { .. } => value.clone(),
+            // A direction or text has no ends: the column's own number, as
+            // both of them.
+            _ => match column.default_value() {
+                RuleValue::Number(n) => RuleValue::Range { from: n, to: n },
+                _ => RuleValue::Range { from: 0.0, to: 0.0 },
+            },
+        },
+        Condition::Is | Condition::AtLeast | Condition::AtMost => match value {
+            // Leaving "between" keeps its lower end, the number the
+            // comparison reads.
+            RuleValue::Range { from, .. } => RuleValue::Number(*from),
+            // A direction has no number to compare with; the column's own
+            // number starts the comparison.
+            RuleValue::Side(_) if condition != Condition::Is => column.default_value(),
+            // A text value reads no numeric condition.
+            RuleValue::Text(_) => column.default_value(),
+            other => other.clone(),
+        },
+        // Text-only: a numeric column never offers it, and a text column
+        // keeps its text.
+        Condition::IsNot => value.clone(),
+    }
+}
+
 /// One rule's row: the column, the condition its column offers, the value,
 /// and the button that removes it.
 fn rule_row(ui: &mut egui::Ui, i: usize, rule: &mut Rule, remove: &mut Option<usize>) {
@@ -460,13 +504,12 @@ fn rule_row(ui: &mut egui::Ui, i: usize, rule: &mut Rule, remove: &mut Option<us
                         .selectable_value(&mut rule.condition, condition, condition.label())
                         .changed()
                     {
-                        // "between" wants two ends: the number it had becomes
-                        // both, so nothing typed is lost.
-                        if condition == Condition::Between {
-                            if let RuleValue::Number(n) = rule.value {
-                                rule.value = RuleValue::Range { from: n, to: n };
-                            }
-                        }
+                        // The value takes the shape the new condition
+                        // reads: "between"'s two ends or the number the
+                        // comparisons read. A left-over shape would silently
+                        // filter every shot out.
+                        rule.value =
+                            value_for_condition(rule.column, condition, &rule.value);
                     }
                 }
             });
@@ -483,7 +526,10 @@ fn rule_row(ui: &mut egui::Ui, i: usize, rule: &mut Rule, remove: &mut Option<us
 
 /// The value's editor: a number, two numbers, a text, or — for the values
 /// whose sign says left or right, under "is" — the direction L or R, or a
-/// number.
+/// number. It follows the condition, not only the value's shape: a value of
+/// another shape than the condition reads — an old file's "is" with two
+/// ends, say — takes the shape the condition reads first, so the rule keeps
+/// filtering by what it shows.
 fn value_editor(ui: &mut egui::Ui, i: usize, rule: &mut Rule) {
     match rule.column {
         FilterColumn::Result => match &mut rule.value {
@@ -506,26 +552,21 @@ fn value_editor(ui: &mut egui::Ui, i: usize, rule: &mut Rule) {
             }
         },
         _ => {
+            rule.value = value_for_condition(rule.column, rule.condition, &rule.value);
             if rule.column.has_direction() && rule.condition == Condition::Is {
                 direction_picker(ui, i, rule);
                 return;
             }
             match &mut rule.value {
-                RuleValue::Number(v) => {
-                    ui.add(egui::DragValue::new(v).speed(0.5));
-                }
                 RuleValue::Range { from, to } => {
                     ui.add(egui::DragValue::new(from).speed(0.5));
                     ui.label("and");
                     ui.add(egui::DragValue::new(to).speed(0.5));
                 }
-                // A value of another kind than this condition's: start over.
-                _ => {
-                    rule.value = rule.column.default_value();
-                    if let RuleValue::Number(v) = &mut rule.value {
-                        ui.add(egui::DragValue::new(v).speed(0.5));
-                    }
+                RuleValue::Number(v) => {
+                    ui.add(egui::DragValue::new(v).speed(0.5));
                 }
+                _ => {}
             }
         }
     }
@@ -740,6 +781,69 @@ mod tests {
                 rule.column, rule.condition, rule.value
             );
         }
+    }
+
+    /// C5-5: changing the condition takes the value's shape with it. Before
+    /// the fix, leaving "between" left the two ends behind while "is" read a
+    /// single number — the mismatched pair matched nothing, so the rule
+    /// silently filtered every shot out. The conversion keeps the shape the
+    /// condition reads: "between" gains two ends from the number, and leaving
+    /// it keeps the range's lower end as the number the comparison reads.
+    #[test]
+    fn a_condition_change_takes_the_values_shape_with_it() {
+        let col = FilterColumn::Shot;
+        let range = RuleValue::Range {
+            from: 30.0,
+            to: 50.0,
+        };
+        // Into "between": the number becomes both ends.
+        assert_eq!(
+            value_for_condition(col, Condition::Between, &RuleValue::Number(40.0)),
+            RuleValue::Range {
+                from: 40.0,
+                to: 40.0
+            }
+        );
+        // Out of "between": the lower end stays, the number the comparison
+        // reads.
+        assert_eq!(
+            value_for_condition(col, Condition::Is, &range),
+            RuleValue::Number(30.0)
+        );
+        assert_eq!(
+            value_for_condition(col, Condition::AtLeast, &range),
+            RuleValue::Number(30.0)
+        );
+        // The converted rule reads as a number under "is": shot 30 matches,
+        // shot 40 does not.
+        let s30 = shot("7I", "Good", 30);
+        let s40 = shot("7I", "Good", 40);
+        let is_30 = number_rule(
+            col,
+            Condition::Is,
+            value_for_condition(col, Condition::Is, &range),
+        );
+        assert!(is_30.matches(&s30), "the converted rule matches its end");
+        assert!(!is_30.matches(&s40));
+        // The old stuck shape — "is" holding a range — matched nothing at
+        // all: every shot fell out, however close to the ends.
+        let stuck = number_rule(col, Condition::Is, range);
+        assert!(
+            !stuck.matches(&s30),
+            "the mismatched pair filtered everything out"
+        );
+        // A direction has no number to compare with: leaving "is" for a
+        // numeric condition starts from the column's own number.
+        let dir = FilterColumn::Metric(shot_metrics::MetricId::LaunchH);
+        assert_eq!(
+            value_for_condition(dir, Condition::AtLeast, &RuleValue::Side(LeftRight::Right)),
+            RuleValue::Number(0.0)
+        );
+        // Under "is" the direction itself stays — it reads there.
+        assert_eq!(
+            value_for_condition(dir, Condition::Is, &RuleValue::Side(LeftRight::Left)),
+            RuleValue::Side(LeftRight::Left)
+        );
     }
 
     /// The metric columns read the shot's own numbers, the table's values:

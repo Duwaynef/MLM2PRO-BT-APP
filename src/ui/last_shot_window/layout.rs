@@ -42,12 +42,17 @@ fn min_for(area: LastShotArea) -> [f32; 2] {
     }
 }
 
-/// The arrangements tried when the chosen one cannot fit, in order.
-const FALLBACKS: [LastShotArrangement; 4] = [
+/// The arrangements tried when the chosen one cannot fit, in order. TwoByTwo is
+/// the last resort and the only one that fills every slot: the Large* forms
+/// never place slot 3 and Columns/Rows give it an empty band, so without it a
+/// layout whose fourth area (the Shot Optimizer) sits in slot 3 had nothing to
+/// fall back to and collapsed to the values alone at every size.
+const FALLBACKS: [LastShotArrangement; 5] = [
     LastShotArrangement::LargeLeft,
     LastShotArrangement::LargeTop,
     LastShotArrangement::Rows,
     LastShotArrangement::Columns,
+    LastShotArrangement::TwoByTwo,
 ];
 
 /// Resolve `area` for `layout`: which slot gets which rectangle and where
@@ -144,10 +149,19 @@ pub fn resolve(
             return resolved;
         }
     }
-    // Nothing fits: the values alone, scrolling, for this size only.
+    // Nothing fits: the values alone, scrolling, for this size only. The whole
+    // window goes to the values' own slot, wherever the customization put it —
+    // hard-coding slot 0 made the values vanish once they were moved out of it.
+    let mut slots: [Option<egui::Rect>; 4] = [None, None, None, None];
+    let values_slot = layout
+        .places
+        .iter()
+        .position(|p| *p == LastShotArea::Values)
+        .unwrap_or(0);
+    slots[values_slot] = Some(area);
     Resolved {
         arrangement: chosen,
-        slots: [Some(area), None, None, None],
+        slots,
         dividers: [None, None],
         values_only: true,
     }
@@ -235,8 +249,10 @@ fn geometry(
                     },
                 );
                 slots[large_slot] = Some(large);
-                dividers[if left_first { 0 } else { 1 }] =
-                    Some(divider_rect(area, true, large_x));
+                // The splits always sit at a fixed divider slot — s0 at
+                // dividers[0], s1 at dividers[1] — so a drag writes the split
+                // the divider actually holds, however the arrangement mirrors.
+                dividers[0] = Some(divider_rect(area, true, large_x));
                 if present(stack_a) && present(stack_b) {
                     slots[stack_a] = Some(egui::Rect::from_min_max(
                         egui::pos2(small_x0, area.min.y),
@@ -246,11 +262,10 @@ fn geometry(
                         egui::pos2(small_x0, cut),
                         egui::pos2(small_x1, area.max.y),
                     ));
-                    dividers[if left_first { 1 } else { 0 }] =
-                        Some(egui::Rect::from_center_size(
-                            egui::pos2((small_x0 + small_x1) / 2.0, cut),
-                            egui::vec2(small_x1 - small_x0, GAP),
-                        ));
+                    dividers[1] = Some(egui::Rect::from_center_size(
+                        egui::pos2((small_x0 + small_x1) / 2.0, cut),
+                        egui::vec2(small_x1 - small_x0, GAP),
+                    ));
                 } else {
                     let slot = if present(stack_a) { stack_a } else { stack_b };
                     slots[slot] = Some(egui::Rect::from_min_max(
@@ -270,7 +285,9 @@ fn geometry(
                     egui::pos2(area.min.x, cut),
                     area.max,
                 ));
-                dividers[0] = Some(egui::Rect::from_center_size(
+                // The cut is the s1 split, so it sits at dividers[1]: a drag
+                // here writes s1 and moves it, not the unused s0.
+                dividers[1] = Some(egui::Rect::from_center_size(
                     egui::pos2((area.min.x + area.max.x) / 2.0, cut),
                     egui::vec2(area.width(), GAP),
                 ));
@@ -356,8 +373,10 @@ fn geometry(
                     },
                 );
                 slots[large_slot] = Some(large);
-                dividers[if large_first { 0 } else { 1 }] =
-                    Some(divider_rect(area, false, large_y));
+                // The splits always sit at a fixed divider slot — s0 at
+                // dividers[0], s1 at dividers[1] — so a drag writes the split
+                // the divider actually holds, however the arrangement mirrors.
+                dividers[0] = Some(divider_rect(area, false, large_y));
                 if present(stack_a) && present(stack_b) {
                     slots[stack_a] = Some(egui::Rect::from_min_max(
                         egui::pos2(area.min.x, small_y0),
@@ -367,11 +386,10 @@ fn geometry(
                         egui::pos2(cut, small_y0),
                         egui::pos2(area.max.x, small_y1),
                     ));
-                    dividers[if large_first { 1 } else { 0 }] =
-                        Some(egui::Rect::from_center_size(
-                            egui::pos2(cut, (small_y0 + small_y1) / 2.0),
-                            egui::vec2(GAP, small_y1 - small_y0),
-                        ));
+                    dividers[1] = Some(egui::Rect::from_center_size(
+                        egui::pos2(cut, (small_y0 + small_y1) / 2.0),
+                        egui::vec2(GAP, small_y1 - small_y0),
+                    ));
                 } else {
                     let slot = if present(stack_a) { stack_a } else { stack_b };
                     slots[slot] = Some(egui::Rect::from_min_max(
@@ -390,7 +408,9 @@ fn geometry(
                     egui::pos2(cut, area.min.y),
                     area.max,
                 ));
-                dividers[0] = Some(egui::Rect::from_center_size(
+                // The cut is the s1 split, so it sits at dividers[1]: a drag
+                // here writes s1 and moves it, not the unused s0.
+                dividers[1] = Some(egui::Rect::from_center_size(
                     egui::pos2(cut, (area.min.y + area.max.y) / 2.0),
                     egui::vec2(GAP, area.height()),
                 ));
@@ -553,8 +573,14 @@ mod tests {
                         let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h - 60.0));
                         let resolved = resolve(area, &layout, video, drawings, false, layout.splits);
                         if resolved.values_only {
-                            // Only the values stay: they own the whole area.
-                            assert_eq!(resolved.slots[0], Some(area));
+                            // Only the values stay: they own the whole area, in
+                            // whatever slot the customization put them (pinning
+                            // slot 0 here pinned the old bug that dropped them).
+                            let values_slot = places
+                                .iter()
+                                .position(|p| *p == LastShotArea::Values)
+                                .unwrap();
+                            assert_eq!(resolved.slots[values_slot], Some(area));
                             continue;
                         }
                         let mut present: Vec<egui::Rect> = Vec::new();
@@ -585,6 +611,138 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// C4-4: with the Shot Optimizer on and sitting in the fourth slot, the
+    /// Large* forms never place slot 3 and Columns/Rows give it an empty band.
+    /// TwoByTwo is now among the fallbacks, so at the sizes four areas fit the
+    /// optimizer gets a real rectangle instead of the whole window collapsing to
+    /// the values alone.
+    #[test]
+    fn the_optimizer_in_the_fourth_slot_is_placed_not_collapsed() {
+        let places = [
+            LastShotArea::Values,
+            LastShotArea::Drawings,
+            LastShotArea::Video,
+            LastShotArea::Optimizer,
+        ];
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 660.0));
+        let optimizer_slot = places
+            .iter()
+            .position(|p| *p == LastShotArea::Optimizer)
+            .unwrap();
+        for arrangement in [
+            LastShotArrangement::LargeLeft,
+            LastShotArrangement::LargeRight,
+            LastShotArrangement::Rows,
+            LastShotArrangement::Columns,
+        ] {
+            let layout = LastShotLayout {
+                arrangement,
+                places,
+                ..Default::default()
+            };
+            let resolved = resolve(area, &layout, true, true, true, layout.splits);
+            assert!(
+                !resolved.values_only,
+                "{arrangement:?}: the window collapsed to the values with the optimizer on"
+            );
+            let rect = resolved.slots[optimizer_slot]
+                .expect("the optimizer was not placed");
+            let min = min_for(LastShotArea::Optimizer);
+            assert!(
+                rect.width() >= min[0] - 0.5 && rect.height() >= min[1] - 0.5,
+                "{arrangement:?}: the optimizer slot is too small {rect:?}"
+            );
+        }
+    }
+
+    /// C4-6: the drag handler maps `dividers[i] -> splits[i]`, so the divider
+    /// holding s0 must sit at dividers[0] and the one holding s1 at
+    /// dividers[1] — in every arrangement, mirrored or not. Before the fix the
+    /// Large* forms swapped them depending on the mirror (dragging wrote the
+    /// wrong split), and the large-absent branches put the s1-based cut at
+    /// dividers[0], so dragging it wrote the unused s0 and the divider never
+    /// moved. What matters is the drag axis: a vertical divider is dragged on
+    /// x, a horizontal one on y; each must follow its own split. (The extent
+    /// across the axis may still follow the other split — a stack's horizontal
+    /// divider only spans the stack's width — but that never moves the cut.)
+    #[test]
+    fn the_split_dividers_sit_at_their_own_slot_in_every_arrangement() {
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let layout = LastShotLayout::default();
+        let all = |slot: usize| slot < 3;
+        let splits = [0.4, 0.6];
+        // The coordinate the drag handler writes from: x for a vertical
+        // divider, y for a horizontal one.
+        let drag_coord = |r: Option<egui::Rect>| -> f32 {
+            let r = r.expect("the divider is missing");
+            if r.height() > r.width() {
+                r.center().x
+            } else {
+                r.center().y
+            }
+        };
+        // All three areas present: both dividers exist in every arrangement.
+        for arrangement in [
+            LastShotArrangement::LargeLeft,
+            LastShotArrangement::LargeRight,
+            LastShotArrangement::LargeTop,
+            LastShotArrangement::LargeBottom,
+            LastShotArrangement::TwoByTwo,
+        ] {
+            let base = geometry(area, &layout, arrangement, &all, splits);
+            let moved_s0 = geometry(area, &layout, arrangement, &all, [0.75, splits[1]]);
+            let moved_s1 = geometry(area, &layout, arrangement, &all, [splits[0], 0.2]);
+            assert_ne!(
+                drag_coord(base.dividers[0]),
+                drag_coord(moved_s0.dividers[0]),
+                "{arrangement:?}: dividers[0] did not follow s0"
+            );
+            assert_eq!(
+                drag_coord(base.dividers[1]),
+                drag_coord(moved_s0.dividers[1]),
+                "{arrangement:?}: dividers[1] followed s0"
+            );
+            assert_eq!(
+                drag_coord(base.dividers[0]),
+                drag_coord(moved_s1.dividers[0]),
+                "{arrangement:?}: dividers[0] followed s1"
+            );
+            assert_ne!(
+                drag_coord(base.dividers[1]),
+                drag_coord(moved_s1.dividers[1]),
+                "{arrangement:?}: dividers[1] did not follow s1"
+            );
+        }
+        // The large area off: the only divider left is the stack's s1 cut, and
+        // it must still sit at dividers[1].
+        for arrangement in [
+            LastShotArrangement::LargeLeft,  // large slot 0
+            LastShotArrangement::LargeRight, // large slot 2
+            LastShotArrangement::LargeTop,   // large slot 0
+            LastShotArrangement::LargeBottom, // large slot 2
+        ] {
+            let large_slot =
+                if matches!(arrangement, LastShotArrangement::LargeLeft | LastShotArrangement::LargeTop)
+                {
+                    0
+                } else {
+                    2
+                };
+            let stack_only = |slot: usize| slot != large_slot;
+            let base = geometry(area, &layout, arrangement, &stack_only, splits);
+            let moved_s1 = geometry(area, &layout, arrangement, &stack_only, [splits[0], 0.2]);
+            assert_eq!(
+                base.dividers[0], None,
+                "{arrangement:?}: an s0 divider sits at dividers[0] with the large area off"
+            );
+            assert_ne!(
+                drag_coord(base.dividers[1]),
+                drag_coord(moved_s1.dividers[1]),
+                "{arrangement:?}: the stack cut did not follow s1"
+            );
         }
     }
 }

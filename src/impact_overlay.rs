@@ -217,7 +217,9 @@ pub fn draw_tile(
     frame: usize,
     toggles: Toggles,
 ) {
-    if !toggles.ball_tracer {
+    // The two switches are independent: draw nothing only when both are off, so
+    // the clubhead still shows with the ball tracer off (and vice versa).
+    if !toggles.ball_tracer && !toggles.clubhead {
         return;
     }
     // The video's aspect is held by the letterbox, so both axes give the
@@ -228,34 +230,36 @@ pub fn draw_tile(
         return;
     }
     let at = |u: f32, v: f32| egui::pos2(rect.min.x + u * scale, rect.min.y + v * scale);
-    // The detections up to the playhead: the trail grows with it. The frames
-    // are stored in order, so this is a prefix.
-    let visible: Vec<&OverlayFrame> = overlay
-        .frames
-        .iter()
-        .filter(|f| (f.frame as usize) <= frame)
-        .collect();
-    let pts: Vec<egui::Pos2> = visible
-        .iter()
-        .filter_map(|f| f.ball)
-        .map(|b| at(b.u, b.v))
-        .collect();
-    if pts.len() > 1 {
-        painter.add(egui::Shape::line(
-            pts,
-            egui::Stroke::new((1.5 * scale).clamp(1.0, 2.5), trail_color()),
-        ));
-    }
-    let stroke = egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), BALL_COLOR);
-    for f in &visible {
-        let Some(b) = f.ball else { continue };
-        let c = at(b.u, b.v);
-        let r = (b.r * scale).max(2.0);
-        painter.circle_stroke(c, r, stroke);
-        // The crosshair arms mark the exact centre inside the circle.
-        let arm = (r * 0.5).max(2.0);
-        painter.line_segment([c + egui::vec2(-arm, 0.0), c + egui::vec2(arm, 0.0)], stroke);
-        painter.line_segment([c + egui::vec2(0.0, -arm), c + egui::vec2(0.0, arm)], stroke);
+    if toggles.ball_tracer {
+        // The detections up to the playhead: the trail grows with it. The frames
+        // are stored in order, so this is a prefix.
+        let visible: Vec<&OverlayFrame> = overlay
+            .frames
+            .iter()
+            .filter(|f| (f.frame as usize) <= frame)
+            .collect();
+        let pts: Vec<egui::Pos2> = visible
+            .iter()
+            .filter_map(|f| f.ball)
+            .map(|b| at(b.u, b.v))
+            .collect();
+        if pts.len() > 1 {
+            painter.add(egui::Shape::line(
+                pts,
+                egui::Stroke::new((1.5 * scale).clamp(1.0, 2.5), trail_color()),
+            ));
+        }
+        let stroke = egui::Stroke::new((2.0 * scale).clamp(1.0, 3.0), BALL_COLOR);
+        for f in &visible {
+            let Some(b) = f.ball else { continue };
+            let c = at(b.u, b.v);
+            let r = (b.r * scale).max(2.0);
+            painter.circle_stroke(c, r, stroke);
+            // The crosshair arms mark the exact centre inside the circle.
+            let arm = (r * 0.5).max(2.0);
+            painter.line_segment([c + egui::vec2(-arm, 0.0), c + egui::vec2(arm, 0.0)], stroke);
+            painter.line_segment([c + egui::vec2(0.0, -arm), c + egui::vec2(0.0, arm)], stroke);
+        }
     }
     if toggles.clubhead {
         // The clubhead pose of the frame at the playhead: the contour and
@@ -563,5 +567,60 @@ mod tests {
                 }
             });
         });
+    }
+
+    /// C2-4: the two switches are independent, so the clubhead must draw with the
+    /// ball tracer off. The old code returned early on the tracer being off and
+    /// the clubhead block sat inside that return, so nothing drew at all.
+    #[test]
+    fn the_clubhead_draws_with_the_ball_tracer_off() {
+        let overlay = ImpactOverlay {
+            version: VERSION,
+            radar_interfered: None,
+            spin_confident: None,
+            frames: vec![OverlayFrame {
+                frame: 11,
+                ball: Some(BallDot { u: 240.0, v: 435.0, r: 25.0 }),
+                club: Some(ClubPose {
+                    head: Some([159.8, 224.4]),
+                    toe: Some([203.5, 260.1]),
+                    joint: Some([170.0, 230.0]),
+                    contour: vec![
+                        [117.0, 224.0],
+                        [160.0, 260.0],
+                        [210.0, 224.0],
+                        [160.0, 190.0],
+                    ],
+                }),
+            }],
+        };
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(240.0, 320.0));
+        // The shapes a run paints, baseline included: the comparison is what
+        // matters, not the panel's own background.
+        let shape_count = |toggles: Toggles| -> usize {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_tile(ui.painter(), rect, &overlay, 11, toggles);
+                });
+            })
+            .shapes
+            .len()
+        };
+        let both_off = shape_count(Toggles { badge: false, ball_tracer: false, clubhead: false });
+        let tracer_only = shape_count(Toggles { badge: false, ball_tracer: true, clubhead: false });
+        let clubhead_only = shape_count(Toggles { badge: false, ball_tracer: false, clubhead: true });
+        assert!(tracer_only > both_off, "the ball tracer draws");
+        assert!(
+            clubhead_only > both_off,
+            "the clubhead draws with the ball tracer off"
+        );
     }
 }

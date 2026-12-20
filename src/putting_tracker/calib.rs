@@ -181,6 +181,15 @@ impl CalibState {
             self.mark_a = None;
             self.mark_b = None;
             self.tracking_size = size;
+            // The marks are gone, so the next click is a first mark again.
+            // Without this the mode stays where it was: from PickB the next
+            // click stores a second mark with no first, and from Enter every
+            // click is swallowed — pixels_per_meter() stays None until the
+            // user restarts calibration. Off stays Off: no calibration is
+            // running to restart.
+            if matches!(self.mode, CalibMode::PickB | CalibMode::Enter) {
+                self.mode = CalibMode::PickA;
+            }
         }
         match self.mode {
             CalibMode::PickA => {
@@ -284,10 +293,13 @@ mod tests {
         let ppm = calib.pixels_per_meter().expect("300 px / 30 cm");
         assert!((ppm - 1000.0).abs() < 0.01);
 
-        // A different picture size drops the marks.
+        // A different picture size drops the marks: the click that lands
+        // there is the first mark of the new picture — not a swallowed one,
+        // and not a second mark without a first (C4-8).
         calib.add_mark((0.0, 0.0), (960.0, 360.0));
-        assert_eq!(calib.mark_a, None);
+        assert_eq!(calib.mark_a, Some((0.0, 0.0)));
         assert_eq!(calib.mark_b, None);
+        assert_eq!(calib.mode, CalibMode::PickB);
 
         // Non-finite clicks are ignored.
         calib.begin();
@@ -301,6 +313,44 @@ mod tests {
         assert_eq!(calib.mode, CalibMode::Off);
         assert_eq!(calib.unit, CalibUnit::Inch);
         assert_eq!(calib.distance, 12.0);
+    }
+
+    /// C4-8: a picture-size change between the two marks drops them; the mode
+    /// must go back to picking the first mark, or the flow stays stuck — from
+    /// PickB the next click stores a second mark with no first, and from
+    /// Enter every click is swallowed — so pixels_per_meter() stays None
+    /// until the user restarts calibration.
+    #[test]
+    fn a_size_change_between_the_marks_starts_the_picking_again() {
+        // The stuck state: mark A in the old picture, the size changes, and
+        // the click that would be mark B…
+        let mut calib = CalibState::new();
+        calib.begin();
+        calib.add_mark((100.0, 100.0), (640.0, 360.0));
+        assert_eq!(calib.mode, CalibMode::PickB);
+        calib.add_mark((400.0, 100.0), (960.0, 360.0));
+        // …becomes the first mark of the new picture, not a second one.
+        assert_eq!(calib.mark_a, Some((400.0, 100.0)));
+        assert_eq!(calib.mark_b, None);
+        assert_eq!(calib.mode, CalibMode::PickB);
+        // The flow completes and gives a scale again.
+        calib.add_mark((400.0, 400.0), (960.0, 360.0));
+        assert_eq!(calib.mode, CalibMode::Enter);
+        assert_eq!(calib.mark_distance_px(), Some(300.0));
+        let ppm = calib.pixels_per_meter().expect("the marks give a scale");
+        assert!((ppm - 1000.0).abs() < 0.01);
+
+        // From Enter (both marks in the old picture): the size change drops
+        // them and the next click is a first mark again, not a swallowed one.
+        let mut calib = CalibState::new();
+        calib.begin();
+        calib.add_mark((100.0, 100.0), (640.0, 360.0));
+        calib.add_mark((400.0, 100.0), (640.0, 360.0));
+        assert_eq!(calib.mode, CalibMode::Enter);
+        calib.add_mark((0.0, 0.0), (960.0, 360.0));
+        assert_eq!(calib.mark_a, Some((0.0, 0.0)));
+        assert_eq!(calib.mark_b, None);
+        assert_eq!(calib.mode, CalibMode::PickB);
     }
 
     #[test]

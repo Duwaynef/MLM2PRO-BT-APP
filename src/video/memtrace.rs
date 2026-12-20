@@ -107,7 +107,7 @@ pub fn peak_memory(pid: u32) -> Option<u64> {
                 std::mem::size_of::<ProcessMemoryCounters>() as u32,
             );
             CloseHandle(handle);
-            (ok != 0).then(|| counters.peak_working_set)
+            (ok != 0).then(|| counters.peak_working_set as u64)
         }
     }
     #[cfg(target_os = "macos")]
@@ -272,20 +272,29 @@ pub fn log_store(stage: &str, held_bytes: usize, detail: &str) {
 #[cfg(windows)]
 type Handle = *mut std::os::raw::c_void;
 
+/// The exact `PROCESS_MEMORY_COUNTERS` (psapi.h): two `DWORD`s, then nine
+/// `SIZE_T`s — no extra padding, no widened fields, so every field lands on
+/// the offset `GetProcessMemoryInfo` writes it to. The old shape (a `_pad`
+/// after `cb` and a `u64` `PageFaultCount`) shifted every field past it by
+/// four bytes and dropped the two peak-quota fields, so the code read
+/// `WorkingSetSize` as `QuotaPeakPagedPoolUsage`, `PeakPagefileUsage` as
+/// `PrivateUsage`, and asked the API for a buffer smaller than the struct it
+/// fills — the Windows memory log was wrong by construction.
 #[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct ProcessMemoryCounters {
     cb: u32,
-    _pad: u32,
-    page_fault_count: u64,
-    peak_working_set: u64,
-    working_set: u64,
-    quota_paged_pool: u64,
-    quota_nonpaged_pool: u64,
-    pagefile_usage: u64,
-    peak_pagefile_usage: u64,
-    private_usage: u64,
+    page_fault_count: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_nonpaged_pool_usage: usize,
+    quota_nonpaged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
 }
 
 #[cfg(windows)]
@@ -342,7 +351,7 @@ fn windows_process_memory(handle: Handle) -> Option<(u64, u64)> {
             std::mem::size_of::<ProcessMemoryCounters>() as u32,
         )
     };
-    (ok != 0).then_some((counters.working_set, counters.private_usage))
+    (ok != 0).then_some((counters.working_set as u64, counters.private_usage as u64))
 }
 
 #[cfg(windows)]
@@ -358,6 +367,20 @@ fn windows_pid_memory(pid: u32) -> Option<u64> {
     }
 }
 
+/// The executable's name out of a `sz_exe_file` buffer, cut at the first NUL.
+/// The buffer comes from a reused snapshot entry: a name shorter than the
+/// one before it leaves the older name's tail behind the NUL, and a
+/// `trim_matches('\0')` over the whole thing keeps that stale tail, so the
+/// `== "ffmpeg.exe"` match would miss every such child.
+#[cfg(windows)]
+fn exe_file_name(bytes: &[u16]) -> String {
+    let end = bytes
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf16_lossy(&bytes[..end]).to_lowercase()
+}
+
 #[cfg(windows)]
 fn windows_ffmpeg_children_bytes() -> u64 {
     let mut total = 0_u64;
@@ -371,9 +394,7 @@ fn windows_ffmpeg_children_bytes() -> u64 {
         entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
         let mut first = Process32FirstW(snapshot, &mut entry) != 0;
         while first {
-            let name = String::from_utf16_lossy(&entry.sz_exe_file)
-                .trim_matches('\0')
-                .to_lowercase();
+            let name = exe_file_name(&entry.sz_exe_file);
             if entry.th32_parent_process_id == parent && name == "ffmpeg.exe" {
                 total += windows_pid_memory(entry.th32_process_id).unwrap_or(0);
             }
@@ -475,5 +496,60 @@ mod tests {
         if let Some(bytes) = ffmpeg_children_bytes() {
             assert!(bytes < 16 * 1024 * 1024 * 1024, "too large: {bytes}");
         }
+    }
+
+    /// C4-7: the counters struct must match `PROCESS_MEMORY_COUNTERS`
+    /// (psapi.h) field for field — two `DWORD`s then nine `SIZE_T`s — or
+    /// `GetProcessMemoryInfo` writes into the wrong offsets and the buffer
+    /// size handed to it is wrong. The old shape (`_pad` + a `u64`
+    /// `PageFaultCount`) shifted every field past it.
+    #[cfg(windows)]
+    #[test]
+    fn the_process_memory_counters_match_the_windows_layout() {
+        use std::mem::{offset_of, size_of};
+        // Two DWORDs then nine SIZE_Ts, with the alignment repr(C) gives.
+        assert_eq!(
+            size_of::<ProcessMemoryCounters>(),
+            2 * size_of::<u32>() + 9 * size_of::<usize>()
+        );
+        assert_eq!(offset_of!(ProcessMemoryCounters, cb), 0);
+        assert_eq!(offset_of!(ProcessMemoryCounters, page_fault_count), 4);
+        assert_eq!(
+            offset_of!(ProcessMemoryCounters, peak_working_set),
+            8
+        );
+        assert_eq!(
+            offset_of!(ProcessMemoryCounters, working_set),
+            8 + size_of::<usize>()
+        );
+        // The ninth SIZE_T: eight sit before it after the two DWORDs.
+        assert_eq!(
+            offset_of!(ProcessMemoryCounters, private_usage),
+            8 + 8 * size_of::<usize>()
+        );
+    }
+
+    /// C4-7: the name comes out of a reused buffer — a shorter name leaves
+    /// the older name's tail behind its NUL, and trimming NULs from both
+    /// ends of the whole string keeps that tail, so the `== "ffmpeg.exe"`
+    /// match misses the child. Cut at the first NUL instead.
+    #[cfg(windows)]
+    #[test]
+    fn a_stale_tail_after_the_nul_does_not_break_the_name_match() {
+        let mut bytes = [0u16; 260];
+        for (i, c) in "ffmpeg.exe".encode_utf16().enumerate() {
+            bytes[i] = c;
+        }
+        // The NUL is in place; the older, longer name's tail sits after it.
+        assert_eq!(bytes[10], 0);
+        for (i, c) in "orer.exe".encode_utf16().enumerate() {
+            bytes[11 + i] = c;
+        }
+        assert_eq!(exe_file_name(&bytes), "ffmpeg.exe");
+        // The old trim_matches('\0') over the whole buffer kept the tail.
+        let old = String::from_utf16_lossy(&bytes)
+            .trim_matches('\0')
+            .to_lowercase();
+        assert_ne!(old, "ffmpeg.exe", "the old trim would have matched");
     }
 }

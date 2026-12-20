@@ -211,6 +211,13 @@ impl Drop for PendingJoinGuard {
     }
 }
 
+/// The pending-join wait override is process-wide, and the late-clip test
+/// relies on the full wait: run at once, the give-up test's short wait gives
+/// up the late clip's join before its probe finishes and its pump never
+/// starts. Both tests take this lock.
+#[cfg(test)]
+static PENDING_JOIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Transport height assumed before the first frame measures it.
 const DEFAULT_TRANSPORT_H: f32 = 84.0;
 
@@ -620,6 +627,13 @@ impl ReplayPlayer {
             (None, Some(b)) => {
                 let angle_before = self.angle;
                 self.pause();
+                // The decoders show the one shot's slots; the compare wants
+                // the same slot of both shots. Stop them here: paused pumps
+                // a later Play would merely unpause would show shot A's
+                // clips in both panes — and a Play whose pane B never ran
+                // left it frozen on the one shot's picture.
+                self.pump_a.stop();
+                self.pump_b.stop();
                 self.compare = Some(CompareState {
                     shot: b.clone(),
                     angle_before,
@@ -639,6 +653,11 @@ impl ReplayPlayer {
                 c.shot = b.clone();
                 c.nudge_frames = 0;
                 self.compare_start_pending = true;
+                // The old compare's clips are not the new one's: the decoders
+                // stop, so a Play starts them fresh for the new shot instead
+                // of unpausing the old one's.
+                self.pump_a.stop();
+                self.pump_b.stop();
                 self.tile_a.clear_texture();
                 self.tile_b.clear_texture();
             }
@@ -1153,6 +1172,23 @@ impl ReplayPlayer {
                             | PumpStatus::Failed(_)
                             | PumpStatus::FfmpegMissing
                     ) && pump.buffered().0 == 0)
+            })
+    }
+
+    /// Whether every clip the current angle shows ended by finishing: a pump
+    /// that can no longer produce frames — failed, ffmpeg missing, file gone —
+    /// ends the playback like a finished one, but only `Finished` clips may
+    /// loop: looping over a failure respawns it for as long as the window is
+    /// open.
+    fn all_pumps_finished(&self, shot: &StoredShot, shots_dir: &Path) -> bool {
+        let pumps = [&self.pump_a, &self.pump_b];
+        self.clip_targets(shot, shots_dir)
+            .into_iter()
+            .zip(pumps)
+            .all(|((_slot, path), pump)| {
+                !path.is_some()
+                    || (matches!(pump.status(), PumpStatus::Finished)
+                        && pump.buffered().0 == 0)
             })
     }
 
@@ -1676,10 +1712,16 @@ impl ReplayPlayer {
 
         // A clip waiting to join starts in its own pane from the tick; it
         // must not trigger a full restart of the picture that is playing.
-        let need_b = self.angle == ReplayAngle::SideBySide
-            && shot.video_count() >= 2
-            && self.pending_join.is_none();
-        if !self.pump_a.is_running() || (need_b && !self.pump_b.is_running()) {
+        // What each pump must show is what its pane wants: the compare puts
+        // the same slot of both shots side by side, so pane B is needed for
+        // it as well as for Side by side — gating pane B on the angle left
+        // it frozen on the one shot's picture while comparing.
+        let targets = self.clip_targets(shot, shots_dir);
+        let need_a = targets[0].1.is_some();
+        let need_b = targets[1].1.is_some() && self.pending_join.is_none();
+        if (need_a && !self.pump_a.is_running())
+            || (need_b && !self.pump_b.is_running())
+        {
             self.start_pumps(shot, shots_dir, Job::Playback);
         } else {
             self.pump_a.set_paused(false);
@@ -1838,8 +1880,12 @@ impl ReplayPlayer {
         }
         // Playback ends when every clip of the angle has ended, not when the
         // first one does; the finished one holds its last frame until then.
+        // Looping restarts only a playback that genuinely finished: a pump
+        // that failed, has no ffmpeg or whose file is gone also counts as
+        // done, and looping over those respawned them for as long as the
+        // window was open — an endless fail/restart cycle on a corrupt clip.
         if self.playing && self.all_pumps_done(shot, shots_dir) {
-            if self.looping {
+            if self.looping && self.all_pumps_finished(shot, shots_dir) {
                 self.loop_from_start(shot, shots_dir);
             } else {
                 self.mark_eof();
@@ -3163,10 +3209,154 @@ mod tests {
         );
     }
 
+    /// C5-2: Loop restarts only a playback that genuinely finished. A failing
+    /// clip counts as done too (all_pumps_done), and the old loop respawned
+    /// it for as long as the window was open — an endless fail/restart cycle.
+    /// The playback ends cleanly at EOF instead.
+    #[test]
+    #[cfg(unix)]
+    fn a_failing_clip_ends_the_playback_instead_of_looping_forever() {
+        use crate::video::lock_for_tests;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+        let _hw = lock_for_tests();
+        let _timeouts = crate::video::shorten_timeouts_for_tests(
+            Duration::from_secs(6),
+            Duration::from_millis(150),
+        );
+        let guard = crate::testdirs::TempDirGuard::new("player-loop-fail");
+        let dir = guard.path().to_path_buf();
+        // A stub whose decode branch fails at once.
+        let stub = dir.join("stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+             *\" pipe:1 \"*)\n\
+             exit 3\n\
+             ;;\n\
+             *)\n\
+             echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+             echo \"  Stream #0:0: Video: h264, yuv420p, 2x2, 10 fps\" >&2\n\
+             ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shot_dir = dir.join("loopfail");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
+        let mut shot = sample_shot("loopfail", 1);
+        shot.clip_fps = 10;
+        let ctx = egui::Context::default();
+        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
+        player.pump_a.set_ffmpeg_for_tests(stub);
+        player.looping = true;
+        player.prefer(ReplayAngle::Angle1, &shot);
+        player.restart_from_zero(&shot, &dir);
+        assert!(player.playing);
+        // Before the fix the loop kept respawning the failed pump: playing
+        // never ended and this deadline fired instead of the clean EOF.
+        let until = Instant::now() + Duration::from_secs(10);
+        while player.playing {
+            assert!(Instant::now() < until, "the looping playback never ended");
+            player.tick(&ctx, &shot, &dir);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            matches!(player.pump_a.status(), PumpStatus::Failed(_)),
+            "{:?}",
+            player.pump_a.status()
+        );
+        assert!(player.reached_eof, "the playback ended at EOF");
+    }
+
+    /// C5-3: entering the compare must not leave the one shot's decoders
+    /// behind. It used to only pause them, and Play then merely unpaused:
+    /// from Both, pane B kept showing shot A's clip, and from a single angle
+    /// pane B stayed frozen while the compare wanted shot B's clip. Entering
+    /// and switching now stop both decoders, and Play starts what the panes
+    /// want — both shots' same slot.
+    #[test]
+    #[cfg(unix)]
+    fn entering_compare_starts_fresh_decoders_for_both_shots() {
+        use crate::video::lock_for_tests;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+        let _hw = lock_for_tests();
+        let guard = crate::testdirs::TempDirGuard::new("player-compare");
+        let dir = guard.path().to_path_buf();
+        // A stub whose decode branch hangs: the pump stays live without
+        // frames, so the test never races a real decode.
+        let stub = dir.join("stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+             *\" pipe:1 \"*)\n\
+             exec sleep 60\n\
+             ;;\n\
+             *)\n\
+             echo \"  Duration: 00:00:09.00, start: 0.000000\" >&2\n\
+             echo \"  Stream #0:0: Video: h264, yuv420p, 2x2, 10 fps\" >&2\n\
+             ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Both shots have an angle 1 clip file.
+        for id in ["cmp-a", "cmp-b"] {
+            let d = dir.join(id);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("angle_1.mp4"), b"clip").unwrap();
+        }
+        let shot_a = sample_shot("cmp-a", 1);
+        let shot_b = sample_shot("cmp-b", 1);
+        let mut player = ReplayPlayer::new(10, ReplayAngle::Angle1);
+        player.pump_a.set_ffmpeg_for_tests(stub.clone());
+        player.pump_b.set_ffmpeg_for_tests(stub);
+        player.prefer(ReplayAngle::Angle1, &shot_a);
+        player.restart_from_zero(&shot_a, &dir);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !player.pump_a.is_running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(player.pump_a.is_running(), "the shot plays");
+        // Entering the compare stops the decoders: no stale one-shot pump.
+        player.set_compare_shot(Some(&shot_b));
+        assert!(
+            !player.pump_a.is_running(),
+            "entering the compare stopped the decoders"
+        );
+        assert!(!player.pump_b.is_running());
+        // Play starts what the panes want: both shots' same slot. Before the
+        // fix pane B was gated on Side by side and stayed dead here.
+        player.toggle_play(&shot_a, &dir);
+        let mut a_live = false;
+        let mut b_live = false;
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            a_live |= player.pump_a.is_running();
+            b_live |= player.pump_b.is_running();
+            if a_live && b_live {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(a_live, "pane A plays");
+        assert!(
+            b_live,
+            "pane B plays shot B's clip, not a frozen still of shot A"
+        );
+    }
+
     /// A clip that arrived mid-play but never becomes readable does not hold
     /// its join: the pane stays empty and the join is given up on.
     #[test]
     fn a_join_that_never_becomes_readable_is_given_up_on() {
+        // The short wait below is process-wide: the late-clip test relies on
+        // the full wait and must not run at the same time.
+        let _join = PENDING_JOIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _wait = shorten_pending_join_for_tests(Duration::from_millis(10));
         let guard = crate::testdirs::TempDirGuard::new("player-join");
         let dir = guard.path().to_path_buf();
@@ -3385,6 +3575,10 @@ mod tests {
     #[test]
     fn a_clip_that_arrives_late_starts_in_its_own_pane() {
         use crate::video::clip_tests::sample_clip;
+        // The join's wait is process-wide overridable: the give-up test's
+        // short wait must not run at the same time, or it gives this clip's
+        // join up before its probe finishes.
+        let _join = PENDING_JOIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let temp_guard = crate::testdirs::TempDirGuard::new("late-join");
         let dir = temp_guard.path().to_path_buf();
         let (Some(swing), Some(impact)) = (
