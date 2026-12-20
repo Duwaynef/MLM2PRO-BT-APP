@@ -390,7 +390,7 @@ fn windows_ffmpeg_children_bytes() -> u64 {
             return 0;
         }
         let parent = GetCurrentProcessId();
-        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
         entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
         let mut first = Process32FirstW(snapshot, &mut entry) != 0;
         while first {

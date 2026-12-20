@@ -246,7 +246,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// Find the simulator's visible windows by process id.
 fn windows_of_pid(pid: u32) -> Vec<HWND> {
     let mut state = FindState { pid, found: Vec::new() };
-    let mut lparam = LPARAM(std::ptr::addr_of_mut!(state) as isize);
+    let lparam = LPARAM(std::ptr::addr_of_mut!(state) as isize);
     unsafe {
         let _ = EnumWindows(Some(collect_window), lparam);
     }
