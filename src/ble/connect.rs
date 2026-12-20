@@ -334,6 +334,19 @@ async fn connect_awaited<L: BleLink>(p: &L, logger: &AppLogger, attempt: usize) 
     }
 }
 
+/// The characteristics a device offers, as a stable log list: deduplicated
+/// and sorted, so two runs of the same unit compare directly.
+fn offered_list(found: &[Uuid]) -> String {
+    let mut uuids = found.to_vec();
+    uuids.sort();
+    uuids.dedup();
+    uuids
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Discover until every one of `required` is known.
 ///
 /// `NotConnected` (the backend holds no GATT objects at all) means the link
@@ -411,6 +424,16 @@ async fn discover<L: BleLink>(
             if let Ok(Err(e)) = call {
                 return Err(e).context("service discovery failed");
             }
+            // The conclusive fact for a unit that does not speak the
+            // expected dialect: which characteristics it does offer. The
+            // 2026-12-20 tester's unit connected over BLE but offered none
+            // of the V3 ones, and the log could not say what it offered
+            // instead. UUIDs are protocol constants, never unit data.
+            logger.warn(format!(
+                "BLE: discovery gave up; the device offers {} characteristic(s): {}",
+                found.len(),
+                offered_list(&found)
+            ));
             bail!("the device does not offer the characteristics {missing:?}");
         }
         let connected = p.is_connected().await;
@@ -709,6 +732,63 @@ mod tests {
             "the one reconnect happened, and the budget is shared - no second one"
         );
         assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
+    }
+
+    /// A unit that speaks another dialect: when discovery gives up, the log
+    /// says which characteristics the device does offer, so the next log
+    /// names the mismatch instead of a support round asking for it. The
+    /// 2026-12-20 tester's unit connected over BLE but offered none of the
+    /// V3 characteristics, and the log could not say what it offered instead.
+    #[tokio::test]
+    async fn a_giving_up_discovery_logs_what_the_device_offers() {
+        let (guard, logger) = test_logger("ble-offered");
+        let required = req();
+        // The device offers two characteristics, one of them twice, and
+        // neither is required: discovery runs to its deadline and gives up.
+        let offered = [Uuid::from_u128(11), Uuid::from_u128(10), Uuid::from_u128(10)];
+        let policy = DiscoverPolicy {
+            deadline: Duration::from_millis(400),
+            retry: Duration::from_millis(50),
+            reconnect_on_empty: true,
+        };
+        let link = FakeLink::new(
+            vec![ConnectStep::Ok],
+            vec![DiscoverStep::OkWith(offered.to_vec())],
+        );
+        link.connected.store(true, Ordering::SeqCst);
+        let e = discover(&link, &required, &logger, &policy).await.unwrap_err();
+        assert!(format!("{e:#}").contains("does not offer"), "{e:#}");
+        // The file thread writes asynchronously: flush before reading.
+        logger.flush_now();
+        let text =
+            std::fs::read_to_string(guard.path().join("appLog.log")).unwrap_or_default();
+        assert!(
+            text.contains("00000000-0000-0000-0000-00000000000a")
+                && text.contains("00000000-0000-0000-0000-00000000000b"),
+            "the offered characteristics are not in the log: {text}"
+        );
+        assert_eq!(
+            text.matches("00000000-0000-0000-0000-00000000000a").count(),
+            1,
+            "the duplicate was deduplicated: {text}"
+        );
+        let at_a = text.find("00000000-0000-0000-0000-00000000000a").unwrap();
+        let at_b = text.find("00000000-0000-0000-0000-00000000000b").unwrap();
+        assert!(at_a < at_b, "the list is sorted: {text}");
+    }
+
+    /// The offered list is stable: sorted and deduplicated.
+    #[test]
+    fn the_offered_list_is_sorted_and_deduplicated() {
+        let found = [
+            Uuid::from_u128(11),
+            Uuid::from_u128(10),
+            Uuid::from_u128(11),
+        ];
+        assert_eq!(
+            offered_list(&found),
+            "00000000-0000-0000-0000-00000000000a, 00000000-0000-0000-0000-00000000000b"
+        );
     }
 
     #[tokio::test]
