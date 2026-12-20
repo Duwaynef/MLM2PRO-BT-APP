@@ -98,6 +98,19 @@ html.page-locked { overflow: hidden; overscroll-behavior: none; }
 }
 .pair-card { width: min(100%, 460px); text-align: center; }
 
+/* The installed home-screen app: iOS launches it one status bar short when
+   the root follows the dynamic unit (viewport-fit=cover + black-translucent
+   reports a dvh that misses the status bar), so standalone and fullscreen
+   size the root with the fixed 100vh — the content then reaches the top
+   border of the bottom bar instead of leaving a strip of page above it.
+   A browser tab keeps the dynamic unit: dvh is what tracks Safari's
+   collapsing address bar, and the tab page must not change. This block sits
+   after the rules it overrides, so the standalone page really gets 100vh. */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  body { height: 100vh; }
+  .pair-screen { min-height: calc(100vh - 24px); }
+}
+
 h1, h2, h3, p, dl, dd { margin: 0; }
 h1 { color: var(--strong); font-size: 24px; line-height: 1.15; }
 h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
@@ -109,6 +122,10 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
    device-local pick like the other device rows). Fixed at the bottom with
    the safe areas on all four sides, so nothing sits under a notch or a home
    bar; the body pads the content clear of it. */
+/* The bar's own background and top border run to the very bottom edge: the
+   strip under the buttons is the bar, never a strip of the page. The buttons
+   stay inset above the home indicator by the safe area, and the 6px floor
+   never shrinks (no reduced inset, however small the bar looks). */
 .tabbar {
   position: fixed;
   left: 0;
@@ -344,6 +361,28 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
    like the desktop's Big values. */
 .metric.big .metric-value {
   font-size: clamp(26px, min(26cqw, 16vh), 120px);
+}
+/* A tile the page left too short for the stacked layout: one line, label
+   left and value right, both vertically centred, so the number can never
+   grow over its label. app.js decides per tile by measuring it — never by
+   the phone model — and shrinks the value's font to the tile's box; here
+   the value keeps its priority (it never shrinks by itself) and the label
+   yields first, ellipsizing only after the value has its full width. */
+.metric.tight {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.metric.tight .metric-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.metric.tight .metric-value {
+  flex: 0 0 auto;
+  margin-left: auto;
 }
 /* The device's own value lists: the same rows as the computer's lists,
    stored in this browser alone. */
@@ -846,8 +885,15 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   .button-row.small { gap: 6px; }
   /* Buttons wrap in one or two rows, never stacked full-width. */
   .button-row.small .button { flex: 1 1 auto; min-width: 0; padding: 6px 8px; font-size: 15px; }
-  /* Last Shot stays the focus: 2x4 tiles, big numbers, no scroll for the key rows. */
-  .last-shot .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  /* Last Shot stays the focus: 2x4 tiles, big numbers, no scroll for the key rows.
+     The row floor keeps a tile a readable one-line tile when the page is short:
+     below it the grid would crush the tiles into slivers no layout can save. */
+  .last-shot .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; grid-auto-rows: minmax(30px, 1fr); }
+  /* The page scrolls for what does not fit instead of crushing: the cards
+     keep their room and the tiles keep the floor, so a squeezed page shows
+     whole tiles it can scroll to — the landscape rule's own trade — while a
+     roomy page still fits without scrolling. */
+  #page-home > .grid, #page-home > .last-shot { flex-shrink: 0; }
   .metric { padding: 5px 7px; }
   .metric-label { font-size: 11px; }
   .tab { flex: 1 1 0; min-height: 46px; padding: 8px 4px; }

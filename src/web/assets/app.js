@@ -211,6 +211,7 @@ function showApp() {
   // zero then, so equalise and fit now that the page is on screen.
   reEqualVideos();
   fitRecentList();
+  fitMetricTiles();
 }
 
 function showPage(name) {
@@ -220,6 +221,9 @@ function showPage(name) {
     $(`tab-${tab}`).setAttribute("aria-selected", tab === name ? "true" : "false");
     $(`page-${tab}`).hidden = tab !== name;
   }
+  // The tiles measure zero while their page is hidden: a shot that arrived
+  // on another tab fitted nothing, so the tiles fit once the page is back.
+  if (name === "home") fitMetricTiles();
   if (name === "remote") renderRemote();
 
   // The settings model loads when the page opens, not with every shot.
@@ -678,6 +682,61 @@ function renderMetrics() {
       value.appendChild(span);
     }
   });
+  fitMetricTiles();
+}
+
+// ── Fitting the Last Shot tiles: stacked or one line, by measurement ────────
+// A tile keeps today's stacked label-over-value while it is tall enough for
+// both lines. When the page's cards and a short viewport leave it too short,
+// the stacked value grows over its label (its clamp is width- and
+// viewport-based, not tile-based): the tile then runs one line — label left,
+// value right, vertically centred — and the value's font gives way to the
+// tile's box, never the reverse. The value keeps its priority (it never
+// shrinks by itself, and its right edge stays at the tile's right padding);
+// the label yields first and ellipsizes. Decided by measuring the tile on
+// screen, never by the phone model: the same tiles stack on a tall page and
+// run one line on a short one, in every card level and on every screen.
+function fitMetricTiles() {
+  const host = $("last-metrics");
+  // The page renders before it is on screen: a zero-measured tile says
+  // nothing, and showApp fits again once the app is up.
+  if (!host || !host.offsetParent) return;
+  for (const tile of host.querySelectorAll(".metric")) {
+    if (tile.hidden) continue;
+    const label = tile.querySelector(".metric-label");
+    const value = tile.querySelector(".metric-value");
+    if (!label || !value) continue;
+    // Reset to the stacked layout and the CSS value size before measuring:
+    // a previous fit must not feed back into this one.
+    tile.classList.remove("tight");
+    value.style.fontSize = "";
+    const cs = getComputedStyle(tile);
+    const contentW =
+      tile.clientWidth -
+      (parseFloat(cs.paddingLeft) || 0) -
+      (parseFloat(cs.paddingRight) || 0);
+    const contentH =
+      tile.clientHeight -
+      (parseFloat(cs.paddingTop) || 0) -
+      (parseFloat(cs.paddingBottom) || 0);
+    if (contentW <= 0 || contentH <= 0) continue;
+    const labelH = label.getBoundingClientRect().height;
+    const valueH = value.getBoundingClientRect().height;
+    if (labelH + valueH <= contentH + 0.5) continue; // tall enough: stacked
+    // Too short for the stack: one line, and the value shrinks to the box.
+    tile.classList.add("tight");
+    let fontSize = parseFloat(getComputedStyle(value).fontSize) || 0;
+    for (let i = 0; i < 6 && fontSize > 10; i++) {
+      value.style.fontSize = `${fontSize}px`;
+      const box = value.getBoundingClientRect();
+      const scale = Math.min(
+        box.height > contentH ? contentH / box.height : 1,
+        box.width > contentW ? contentW / box.width : 1,
+      );
+      if (scale >= 0.999) break;
+      fontSize = Math.max(10, Math.floor(fontSize * scale * 10) / 10);
+    }
+  }
 }
 
 // The shot a button points at is looked up at tap time, never kept from the
@@ -759,6 +818,7 @@ function fitRecentList() {
 window.addEventListener("resize", () => {
   reEqualVideos();
   fitRecentList();
+  fitMetricTiles();
 });
 
 // Rows and their video buttons are reused in place, so a tap held across
@@ -2377,8 +2437,10 @@ function applyCardLevel() {
   );
   button.title = `Home cards: ${name} — tap to change`;
   for (const key of Object.keys(CARD_SECTIONS)) refreshSectionTitle(key);
-  // The cards' height moved: the recent list refits to the room that is left.
+  // The cards' height moved: the recent list refits to the room that is left,
+  // and the tiles restack or run one line for the room they now have.
   fitRecentList();
+  fitMetricTiles();
 }
 
 // The card's name is a button only while it does something: Compact on the

@@ -2249,6 +2249,9 @@ async fn headless_boot_check_shows_the_app_and_the_settings_rows() {
 //   WEB_E2E_CONTROL=/tmp/…control.json WEB_E2E_STOP=/tmp/…stop \
 //   cargo test --lib e2e_web_server_harness -- --ignored --nocapture
 //
+// WEB_E2E_WIDE_SHOT points at a ShotRecord JSON seeded as the newest shot —
+// a layout test's widest values and longest labels.
+//
 // Control commands (one JSON object per file, consumed on read):
 //   {"cmd":"forget"}                         forget every paired device
 //   {"cmd":"status","lm_status":"…"}         push a monitor-status patch
@@ -2336,6 +2339,22 @@ async fn e2e_web_server_harness() {
             let second = sources.get(1).unwrap_or(source);
             let _ = shot_store::attach_shot_video(&shots_dir, &mut stored, 15, second, Some(2), None);
         }
+        shot_store::save_shot(&shots_dir, &stored).unwrap();
+        shot_ids.push(stored.id.clone());
+    }
+    // An optional wide shot: a ShotRecord JSON file seeded as the newest
+    // shot, so a layout test can carry the widest values and longest labels
+    // the page can draw ("3693 rpm", "-2.0°", "Carry (LM)") without touching
+    // the fixed sample records above.
+    if let Ok(path) = std::env::var("WEB_E2E_WIDE_SHOT") {
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path));
+        let record: ShotRecord = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("the wide shot {path} is not a ShotRecord: {e}"));
+        let stored = StoredShot::new(
+            "shot-e2e-wide".to_string(),
+            std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_100),
+            record,
+        );
         shot_store::save_shot(&shots_dir, &stored).unwrap();
         shot_ids.push(stored.id.clone());
     }
@@ -3622,6 +3641,135 @@ fn the_safe_areas_reach_every_edge_and_every_page() {
         "padding: max(10px, var(--safe-top)) max(10px, var(--safe-right)) max(10px, var(--safe-bottom)) max(10px, var(--safe-left));"
     ));
     assert!(css.contains("top: max(8px, var(--safe-top));"));
+}
+
+/// The bottom bar's own surface runs to the very bottom edge — the strip
+/// under the buttons is the bar, never a strip of the page — the installed
+/// home-screen app sizes its root with the fixed 100vh (iOS launches it one
+/// status bar short on the dynamic unit), and the keyboard resizes the
+/// content so the bar rides above it. A browser tab keeps the dynamic unit.
+#[test]
+fn the_bottom_bar_reaches_the_bottom_edge_and_the_installed_app_follows_100vh() {
+    let css = include_str!("assets/app.css");
+    let html = include_str!("assets/index.html");
+    // The bar: fixed on the bottom edge, its background and top border on
+    // every pixel of it, the buttons inset above the home indicator as always.
+    let bar_at = css.find(".tabbar {").expect("the bottom bar is styled");
+    let bar = &css[bar_at..bar_at + 400];
+    assert!(bar.contains("position: fixed;"), "the bar is fixed");
+    assert!(bar.contains("bottom: 0;"), "the bar sits on the bottom edge");
+    assert!(
+        bar.contains("background: var(--panel);"),
+        "the bar's own background reaches the edge"
+    );
+    assert!(
+        bar.contains("border-top: 1px solid var(--border);"),
+        "the bar's top border"
+    );
+    assert!(
+        bar.contains(
+            "padding: 6px max(10px, var(--safe-right)) max(6px, var(--safe-bottom)) max(10px, var(--safe-left));"
+        ),
+        "the buttons stay inset above the home indicator, 6px floor and all"
+    );
+    // The installed app: standalone and fullscreen size the root with 100vh.
+    let standalone_at = css
+        .find("@media (display-mode: standalone), (display-mode: fullscreen) {")
+        .expect("the installed app's media query");
+    let standalone = &css[standalone_at..standalone_at + 300];
+    assert!(
+        standalone.contains("body { height: 100vh; }"),
+        "the installed app sizes the root with the fixed 100vh"
+    );
+    // The browser tab keeps the dynamic unit: the base body rule still layers
+    // 100dvh over 100vh, and the standalone rule only overrides it.
+    assert!(
+        css.contains("height: 100vh;\n  height: 100dvh;"),
+        "a browser tab keeps the dynamic unit"
+    );
+    // The keyboard: the viewport resizes the content, so the bar rides above it.
+    assert!(
+        html.contains("interactive-widget=resizes-content"),
+        "the viewport meta lets the keyboard resize the content"
+    );
+}
+
+/// The Last Shot tiles: stacked while the tile is tall enough, one line
+/// (label left, value right) when it is not — decided by measuring the tile
+/// on screen, never by the phone model — with the value keeping its priority
+/// and the label ellipsizing around it. The phone grid keeps a readable row
+/// floor, so a squeezed page scrolls instead of crushing the tiles.
+#[test]
+fn the_short_tile_runs_one_line_and_the_value_keeps_priority() {
+    let css = include_str!("assets/app.css");
+    let js = include_str!("assets/app.js");
+    // The one-line tile: a vertically centred flex row.
+    let tight_at = css
+        .find(".metric.tight {")
+        .expect("the tight tile is styled");
+    let tight = &css[tight_at..tight_at + 300];
+    assert!(tight.contains("display: flex;"), "the tight tile is one line");
+    assert!(
+        tight.contains("align-items: center;"),
+        "the line is vertically centred"
+    );
+    // The label yields: it can shrink below its content and ellipsizes.
+    let label_at = css
+        .find(".metric.tight .metric-label {")
+        .expect("the tight label is styled");
+    let label = &css[label_at..label_at + 200];
+    assert!(label.contains("flex: 0 1 auto;"), "the label yields");
+    assert!(
+        label.contains("min-width: 0;"),
+        "the label shrinks below its content"
+    );
+    assert!(
+        label.contains("text-overflow: ellipsis;"),
+        "the long label ellipsizes"
+    );
+    // The value keeps its priority: it never shrinks by itself and sits at
+    // the tile's right padding.
+    let value_at = css
+        .find(".metric.tight .metric-value {")
+        .expect("the tight value is styled");
+    let value = &css[value_at..value_at + 200];
+    assert!(
+        value.contains("flex: 0 0 auto;"),
+        "the value never shrinks by itself"
+    );
+    assert!(
+        value.contains("margin-left: auto;"),
+        "the value sits at the tile's right padding"
+    );
+    // The decision is a measurement of the tile, and the value's font gives
+    // way to the tile's box — never the reverse.
+    assert!(
+        js.contains("function fitMetricTiles()"),
+        "app.js fits the tiles by measurement"
+    );
+    assert!(
+        js.contains("classList.add(\"tight\")"),
+        "the tight class is the one-line switch"
+    );
+    assert!(
+        js.contains("getBoundingClientRect()"),
+        "the fit measures the real boxes"
+    );
+    // It runs where the tiles' room moves: the render, the show, the resize
+    // and the card level.
+    assert!(
+        js.matches("fitMetricTiles();").count() >= 4,
+        "the fit runs from the render, the show, the resize and the card level"
+    );
+    // The phone grid's row floor and the scroll-instead-of-crush rule.
+    assert!(
+        css.contains("grid-auto-rows: minmax(30px, 1fr);"),
+        "the phone tiles keep a readable row floor"
+    );
+    assert!(
+        css.contains("#page-home > .grid, #page-home > .last-shot { flex-shrink: 0; }"),
+        "the page scrolls for what does not fit instead of crushing"
+    );
 }
 
 /// The video player is the page's own: no native controls attribute on any
