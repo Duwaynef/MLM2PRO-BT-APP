@@ -18,7 +18,7 @@ use super::trace::TraceLog;
 use super::wifi_dns;
 use crate::ble::{write_characteristic_with_fallback, WriteOutcome};
 use crate::launch_monitor::mlm::ids;
-use crate::logger::AppLogger;
+use crate::logger::{AppLogger, LogLevel};
 use anyhow::{anyhow, Context, Result};
 use btleplug::api::Peripheral as _;
 use btleplug::platform::Peripheral;
@@ -158,7 +158,7 @@ pub async fn provision(
             decoded: Some(&shape),
             reply_ms: None,
         });
-        write_framed(peripheral, &command, &message, logger).await?;
+        write_framed(peripheral, &command, &message, trace, logger).await?;
 
         let outcome =
             wait_for_join_result(&mut notifications, attempt, PROVISION_TIMEOUT, trace).await?;
@@ -221,11 +221,13 @@ fn trace_loggable(ip: &str) -> String {
 /// The packet writes go through the shared `write_characteristic_with_fallback`
 /// (MLM2PRO code, unchanged); on a problem it can only print the
 /// characteristic UUID, its tag and the write error or timeout - no message
-/// content, no secrets.
+/// content, no secrets. Every packet is traced by UUID, count and length:
+/// the join request carries the Wi-Fi credentials, so its bytes never do.
 async fn write_framed(
     peripheral: &Peripheral,
     command: &btleplug::api::Characteristic,
     message: &[u8],
+    trace: &TraceLog,
     logger: &AppLogger,
 ) -> Result<()> {
     let packets = super::framing::frame(message, super::framing::FRAME_SIZE)?;
@@ -233,6 +235,16 @@ async fn write_framed(
         if index > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        trace.log(
+            LogLevel::Trace,
+            &format!(
+                "join request packet {}/{}, {} bytes to {} (content not logged)",
+                index + 1,
+                packets.len(),
+                packet.len(),
+                command.uuid
+            ),
+        );
         let outcome = write_characteristic_with_fallback(
             peripheral,
             command,
@@ -295,6 +307,17 @@ pub(crate) async fn wait_for_join_result(
         if result.command_number != number {
             continue;
         }
+        // The conclusive fact about the join: the unit's own result code.
+        trace.log(
+            LogLevel::Trace,
+            &format!(
+                "join answer: command result for command {number}: error code {} ({}), \
+                 scrambled: {}",
+                result.error_code,
+                protocol::error_text(result.error_code),
+                result.is_scrambled
+            ),
+        );
         let data = protocol::open_data(result.data, result.is_scrambled)?;
         return Ok(if result.error_code == protocol::SUCCESS {
             match join_reply_ip(&data) {

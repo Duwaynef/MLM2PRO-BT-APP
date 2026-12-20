@@ -845,6 +845,8 @@ impl Mlm2xProMonitor {
             );
         }
         open_link(&found.peripheral, &filter::REQUIRED, &self.shared.ctx.logger).await?;
+        note_v3_marker(found.peripheral.characteristics().iter(), trace);
+        trace_gatt_map(&found.peripheral, trace);
         self.set_text(MonitorLinkState::Connecting, "PROVISIONING WI-FI");
         let outcome = wifi::provision(
             &found.peripheral,
@@ -1020,6 +1022,8 @@ impl Mlm2xProMonitor {
             format!("CONNECTING: {name}"),
         );
         open_link(&peripheral, &filter::REQUIRED, logger).await?;
+        note_v3_marker(peripheral.characteristics().iter(), trace);
+        trace_gatt_map(&peripheral, trace);
         self.set_text(MonitorLinkState::Connecting, "SETTING UP CONNECTION");
 
         // What the unit advertises and offers, once per attempt. The full GATT
@@ -1107,6 +1111,50 @@ fn characteristic(p: &Peripheral, uuid: Uuid) -> Result<Characteristic> {
         .into_iter()
         .find(|c| c.uuid == uuid)
         .ok_or_else(|| anyhow!("the unit has no characteristic {uuid}"))
+}
+
+/// Whether the unit offers the V3 marker characteristic. The tester's real
+/// MLM2XPRO (2026-12-20) never did; [`filter::REQUIRED`] deliberately leaves
+/// it out, so its absence is one INFO line and not a failure.
+fn marker_offered<'a>(characteristics: impl IntoIterator<Item = &'a Characteristic>) -> bool {
+    characteristics
+        .into_iter()
+        .any(|c| c.uuid == protocol::MARKER)
+}
+
+/// The one INFO line for a unit without the marker, at connect.
+fn note_v3_marker<'a>(
+    characteristics: impl IntoIterator<Item = &'a Characteristic>,
+    trace: &TraceLog,
+) {
+    if !marker_offered(characteristics) {
+        trace.log(
+            LogLevel::Info,
+            "MLM2XPRO: V3 marker characteristic not offered by this unit; \
+             continuing with command/event/heartbeat",
+        );
+    }
+}
+
+/// What the GATT map looks like after discovery: one line per service, every
+/// characteristic with its properties, so the next log says exactly what the
+/// unit offers. UUIDs and properties are protocol constants, never unit data.
+fn trace_gatt_map(peripheral: &Peripheral, trace: &TraceLog) {
+    for service in peripheral.services() {
+        let characteristics: Vec<String> = service
+            .characteristics
+            .iter()
+            .map(|c| format!("{} [{:?}]", c.uuid, c.properties))
+            .collect();
+        trace.log(
+            LogLevel::Trace,
+            &format!(
+                "MLM2XPRO: service {}: {}",
+                service.uuid,
+                characteristics.join(", ")
+            ),
+        );
+    }
 }
 
 /// The interfaces as they are now: name -> IPv4 addresses with their prefix.
@@ -1653,5 +1701,32 @@ mod tests {
         let loaded = SharedContext::new_in_dir(dir.clone(), tx).get_settings();
         assert_eq!(loaded.monitors, settings.monitors);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_marker_check_only_looks_for_the_marker() {
+        use btleplug::api::CharPropFlags;
+        let char_with = |uuid: Uuid| Characteristic {
+            uuid,
+            service_uuid: Uuid::nil(),
+            properties: CharPropFlags::empty(),
+            descriptors: Default::default(),
+        };
+        // The tester's unit: command, event, heartbeat — no marker.
+        let three = [
+            char_with(protocol::COMMAND),
+            char_with(protocol::EVENT),
+            char_with(protocol::HEARTBEAT),
+        ];
+        assert!(!marker_offered(three.iter()), "no marker among the three");
+        // A unit that does offer it, unpair included, still counts.
+        let with_marker = [
+            char_with(protocol::MARKER),
+            char_with(protocol::COMMAND),
+            char_with(protocol::EVENT),
+            char_with(protocol::HEARTBEAT),
+            char_with(protocol::UNPAIR),
+        ];
+        assert!(marker_offered(with_marker.iter()));
     }
 }

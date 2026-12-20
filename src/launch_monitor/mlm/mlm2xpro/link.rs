@@ -5,7 +5,7 @@ use super::monitor::Shared;
 use super::protocol;
 use super::session::{Output, Session};
 use crate::ble::{close_link, is_connected, write_characteristic_with_fallback, WriteOutcome};
-use crate::logger::AppLogger;
+use crate::logger::{AppLogger, LogLevel};
 use anyhow::Context;
 use btleplug::api::{Characteristic, Peripheral as _, ValueNotification};
 use btleplug::platform::Peripheral;
@@ -63,6 +63,17 @@ impl Link {
         &self.shared.ctx.logger
     }
 
+    /// One diagnostic line through the attempt's trace — scrubbed like every
+    /// other line — or the plain logger when no attempt owns the link. What
+    /// goes in is UUIDs, lengths and at most four payload bytes that are not
+    /// key material; never a Wi-Fi password, a partner id or a secret.
+    fn trace_line(&self, text: &str) {
+        match self.shared.trace() {
+            Some(trace) => trace.log(LogLevel::Trace, text),
+            None => self.logger().trace(text),
+        }
+    }
+
     pub async fn run(mut self, notifications: Notifications) {
         let end = self.talk(notifications).await;
         let ack = match end {
@@ -104,6 +115,12 @@ impl Link {
                         return End::Lost("the notification stream ended".into());
                     };
                     let value = &notification.value;
+                    self.trace_line(&format!(
+                        "MLM2XPRO RX {}: {} bytes, first 4: {}",
+                        notification.uuid,
+                        value.len(),
+                        hex::encode(&value[..value.len().min(4)])
+                    ));
                     if self.shared.ctx.verbose_diagnostics() {
                         self.logger().trace(format!(
                             "MLM2XPRO RX {}: {}",
@@ -152,7 +169,8 @@ impl Link {
                     }
                     if self.session.heartbeat_due(now) {
                         let heartbeat = &self.characteristics.heartbeat;
-                        self.write_packet(heartbeat, &protocol::HEARTBEAT_PING).await;
+                        self.write_packet(heartbeat, &protocol::HEARTBEAT_PING, true)
+                            .await;
                     }
                     if self.session.is_silent() {
                         return End::Lost("the unit stopped answering".into());
@@ -186,8 +204,11 @@ impl Link {
 
     /// Frame a message and write its packets.
     async fn write(&self, message: &[u8]) -> bool {
+        // Key material never reaches a log line in any form: the partner id
+        // and the Wi-Fi password included.
+        let text = String::from_utf8_lossy(message);
+        let key_material = text.contains("\"PartnerId\"") || text.contains("\"Password\"");
         if self.shared.ctx.verbose_diagnostics() {
-            let text = String::from_utf8_lossy(message);
             let text = if text.contains("\"PartnerId\"") {
                 "SetPartnerId (data not logged)".into()
             } else {
@@ -207,7 +228,7 @@ impl Link {
                 sleep(PACKET_GAP).await;
             }
             if !self
-                .write_packet(&self.characteristics.command, packet)
+                .write_packet(&self.characteristics.command, packet, !key_material)
                 .await
             {
                 return false;
@@ -216,7 +237,22 @@ impl Link {
         true
     }
 
-    async fn write_packet(&self, characteristic: &Characteristic, packet: &[u8]) -> bool {
+    async fn write_packet(
+        &self,
+        characteristic: &Characteristic,
+        packet: &[u8],
+        log_content: bool,
+    ) -> bool {
+        self.trace_line(&format!(
+            "MLM2XPRO TX {}: {} bytes{}",
+            characteristic.uuid,
+            packet.len(),
+            if log_content {
+                format!(", first 4: {}", hex::encode(&packet[..packet.len().min(4)]))
+            } else {
+                " (key material, content not logged)".to_string()
+            }
+        ));
         let outcome = write_characteristic_with_fallback(
             &self.peripheral,
             characteristic,

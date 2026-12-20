@@ -6,9 +6,11 @@
 //! model.
 //!
 //! Both families advertise the same service UUID and both name schemes start
-//! with `MLM2`, so the name is what tells them apart. The characteristic UUID
-//! sets behind the two drivers are disjoint, so the characteristics are the
-//! tie-breaker for names that say nothing (`BlueZ 5.50` & co).
+//! with `MLM2`, so the name is what tells them apart. The characteristic sets
+//! are not disjoint — the XPRO offers the MLM2PRO legacy set too (the
+//! 2026-12-20 log proves it) — so the tie-breaker for names that say nothing
+//! is order: a unit offering every required V3 characteristic is an XPRO
+//! first, and only a unit without them can fall through to the MLM2PRO set.
 
 use crate::launch_monitor::mlm::mlm2pro::bluetooth as third_party;
 use crate::launch_monitor::mlm::mlm2pro::native_ble as native;
@@ -388,12 +390,12 @@ mod tests {
 
     #[test]
     fn characteristics_confirm_what_the_name_could_not() {
-        // All four XPRO characteristics: MLM2XPRO.
+        // All required XPRO characteristics: MLM2XPRO.
         let xpro: Vec<Uuid> = xpro_filter::REQUIRED.to_vec();
         assert_eq!(model_from_characteristics(&xpro), Some(RapsodoModel::Mlm2xPro));
-        // Three of four is not enough — the MLM2PRO lacks them all.
+        // Two of the three is not enough — the MLM2PRO lacks them all.
         assert_eq!(
-            model_from_characteristics(&xpro[..3]),
+            model_from_characteristics(&xpro[..2]),
             None,
             "a partial set claims nothing"
         );
@@ -414,6 +416,61 @@ mod tests {
         assert_eq!(
             model_from_characteristics(&[Uuid::from_u128(42)]),
             None
+        );
+    }
+
+    #[test]
+    fn the_testers_unit_is_an_xpro_not_an_mlm2pro() {
+        // The 2026-12-20 log, exactly: the six standard characteristics, the
+        // whole MLM2PRO legacy set, and the V3 command/event/heartbeat/unpair
+        // the unit offers — but never the marker. Before the marker left the
+        // required list this classified as an MLM2PRO, because the legacy set
+        // matched; the XPRO check must stay first. The UUIDs are pinned here
+        // as literals, not imported from the driver: this test records what
+        // the unit offered, not what the driver believes.
+        use uuid::uuid;
+        let observed: Vec<Uuid> = [
+            // Standard SIG characteristics.
+            uuid!("00002a00-0000-1000-8000-00805f9b34fb"),
+            uuid!("00002a01-0000-1000-8000-00805f9b34fb"),
+            uuid!("00002a05-0000-1000-8000-00805f9b34fb"),
+            uuid!("00002a50-0000-1000-8000-00805f9b34fb"),
+            uuid!("00002aa6-0000-1000-8000-00805f9b34fb"),
+            uuid!("00002b29-0000-1000-8000-00805f9b34fb"),
+            // The MLM2PRO legacy third-party set.
+            tp::HANDSHAKE_REQUEST_UUID,
+            tp::COMMAND_UUID,
+            tp::CONFIGURE_UUID,
+            tp::EVENTS_UUID,
+            tp::HEARTBEAT_UUID,
+            tp::MEASUREMENT_UUID,
+            tp::WRITE_RESPONSE_UUID,
+            // The V3 set the unit offers: no marker (a1b2c3d4-0001).
+            uuid!("a1b2c3d4-0002-4000-8000-00805f9b34fb"),
+            uuid!("a1b2c3d4-0003-4000-8000-00805f9b34fb"),
+            uuid!("a1b2c3d4-0004-4000-8000-00805f9b34fb"),
+            uuid!("a1b2c3d4-0005-4000-8000-00805f9b34fb"),
+        ]
+        .to_vec();
+        assert_eq!(
+            model_from_characteristics(&observed),
+            Some(RapsodoModel::Mlm2xPro)
+        );
+        // A pure MLM2PRO list — the whole legacy set, no V3 one — still says
+        // MLM2PRO: the XPRO check only wins when its characteristics are all
+        // there.
+        let legacy_only: Vec<Uuid> = vec![
+            tp::HANDSHAKE_REQUEST_UUID,
+            tp::COMMAND_UUID,
+            tp::CONFIGURE_UUID,
+            tp::EVENTS_UUID,
+            tp::HEARTBEAT_UUID,
+            tp::MEASUREMENT_UUID,
+            tp::WRITE_RESPONSE_UUID,
+        ];
+        assert_eq!(
+            model_from_characteristics(&legacy_only),
+            Some(RapsodoModel::Mlm2Pro)
         );
     }
 
