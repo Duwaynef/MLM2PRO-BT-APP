@@ -436,11 +436,13 @@ fn tilt_resume_stays_off_impact_vision_and_holds_its_camera() {
 
 }
 
-/// While the unit is armed the device refuses the camera stream: the
-/// view stops instead of retrying it, and says so. Disarm brings the
-/// view back while the window is still open.
+/// The GS view is the one the device refuses while armed (9034): it stops and
+/// disarm brings it back. RS is the opposite — it streams only while armed
+/// (`camera_start_plan` queues RS and arms first) — so the arm state must never
+/// stop it. Gating RS on armed was killing Shot Vision the instant the unit
+/// armed, which is exactly when RS becomes streamable.
 #[test]
-fn the_camera_view_stops_while_armed_and_returns_on_disarm() {
+fn only_the_gs_view_stops_while_armed_and_rs_keeps_streaming() {
     let _ffmpeg = crate::video::lock_for_tests();
     let mut ui_state = UiState::new(crate::settings::AppSettings::default());
     ui_state.mlm2pro_mut().camera_streams[CAMERA_RS as usize] = Some(
@@ -452,30 +454,32 @@ fn the_camera_view_stops_while_armed_and_returns_on_disarm() {
             url: "rtsp://192.0.2.44:554/rapsodo/live".to_string(),
         },
     );
-    let mut state = AlignmentWindowState {
-        rs_requested_at: Some(Instant::now()),
-        ..Default::default()
-    };
+    ui_state.mlm2pro_mut().camera_streams[CAMERA_GS as usize] = Some(
+        crate::launch_monitor::mlm2pro::alignment::CameraStreamInfo {
+            camera_id: CAMERA_GS,
+            fps: 5,
+            width: 640,
+            height: 480,
+            url: "rtsp://192.0.2.44:554/impact".to_string(),
+        },
+    );
+    let mut state = AlignmentWindowState::default();
 
-    // Armed: the view is stopped, and knows the reason.
+    // Armed: the GS view is stopped and knows the reason; RS — which streams
+    // only while armed — is NOT stopped by the arm state.
     ui_state.mlm2pro_mut().native_armed = true;
     pumps::sync_live_pumps(&mut state, &ui_state);
     assert!(
-        !state.pump_rs.is_running(),
-        "the view was not stopped while armed"
+        state.paused_armed[CAMERA_GS as usize],
+        "the GS view stops while armed"
     );
     assert!(
-        state.paused_armed[CAMERA_RS as usize],
-        "the view knows the reason"
+        !state.paused_armed[CAMERA_RS as usize],
+        "RS streams while armed: the arm state must not stop it"
     );
 
-    // Disarm with the window still open: the view comes back.
+    // Disarm with the window still open: the GS view comes back.
     ui_state.mlm2pro_mut().native_armed = false;
     pumps::sync_live_pumps(&mut state, &ui_state);
-    assert!(!state.paused_armed[CAMERA_RS as usize], "the pause is over");
-    assert!(
-        !matches!(state.pump_rs.status(), crate::video::PumpStatus::Stopped),
-        "the view did not come back: {:?}",
-        state.pump_rs.status()
-    );
+    assert!(!state.paused_armed[CAMERA_GS as usize], "the GS pause is over");
 }

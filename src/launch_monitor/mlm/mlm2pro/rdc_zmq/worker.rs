@@ -464,8 +464,11 @@ impl RdcZmqClient {
             // Events of an earlier session the unit replays into a new
             // connection: until our own chain is Ready they must not touch
             // status, armed state, shots or anything sent to the simulator.
+            // A `2007` is the exception while one of our ARMs is in flight:
+            // it is that ARM's ack, not a replay (the queued ARM behind a slow
+            // StartSession must not have its ack discarded as stale).
             if chain.stage != ChainStage::Ready {
-                if let Some(name) = replayed_event(&message, chain.stage) {
+                if let Some(name) = replayed_event(&message, chain.stage, chain.arm_attempts > 0) {
                     chain.ignored_replay += 1;
                     self.ctx.logger.trace(format!(
                         "RDC: ignoring {name} from an earlier session (stage {:?})",

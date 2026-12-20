@@ -644,9 +644,19 @@ pub(super) fn classify_event_name(name: &str) -> ApiEventKind {
 /// is `Ready`. Returns the name for the trace line. A `9041 SessionStarted`
 /// only counts as stale while our `StartSession` has not gone out yet — at
 /// `Start` the live one is what confirms it.
-pub(super) fn replayed_event(message: &Value, stage: super::chain::ChainStage) -> Option<&'static str> {
+///
+/// `arm_in_flight` says one of our `10004 ArmDevice` commands is out and its
+/// `2007` ack window is open. A `2007 DeviceArmed` is then the ack for that
+/// ARM — not a replay — so it is never stale, even before the chain is `Ready`
+/// (the queued ARM behind a slow `StartSession` is exactly this case). With no
+/// ARM in flight it stays a replay like the rest.
+pub(super) fn replayed_event(
+    message: &Value,
+    stage: super::chain::ChainStage,
+    arm_in_flight: bool,
+) -> Option<&'static str> {
     match classify_rdc_event(message) {
-        Some(RdcEvent::DeviceArmed) => Some("2007 DeviceArmed"),
+        Some(RdcEvent::DeviceArmed) if !arm_in_flight => Some("2007 DeviceArmed"),
         Some(RdcEvent::DeviceDisarmed) => Some("2008 DeviceDisarmed"),
         Some(RdcEvent::SessionStarted) if stage != super::chain::ChainStage::Start => {
             Some("9041 SessionStarted")

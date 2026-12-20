@@ -32,7 +32,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::cards::{CardColor, CardSize, DoubleTap, HoldMode, ResolvedCard};
+use super::cards::{
+    CardColor, CardSize, DoubleTap, HoldMode, ResolvedCard, MAX_DOUBLE_TAP_INTERVAL_MS,
+    MAX_HOLD_DELAY_MS,
+};
 use super::defs::{SimDef, Template};
 use super::keys::KeyCombo;
 
@@ -288,6 +291,18 @@ where
     Ok(out)
 }
 
+/// Clamp one card override's timings to the accepted bounds, so a hand-edited
+/// file cannot park the worker (and the exit join) with an enormous double-tap
+/// interval or hold delay.
+fn clamp_card_override(card: &mut CardOverride) {
+    if let Some(dt) = card.double_tap.as_mut() {
+        dt.interval_ms = dt.interval_ms.clamp(50, MAX_DOUBLE_TAP_INTERVAL_MS);
+    }
+    if let Some(HoldMode::SendAfter { delay_ms, .. }) = card.hold.as_mut() {
+        *delay_ms = (*delay_ms).clamp(50, MAX_HOLD_DELAY_MS);
+    }
+}
+
 impl RemoteSettings {
     /// Clamp everything to the limits after a parse, so a hand-edited file
     /// cannot overflow the caps: at most [`MAX_CUSTOM_LAYOUTS`] layouts with
@@ -320,6 +335,7 @@ impl RemoteSettings {
                 }
             }
             override_entry.cards = deduped;
+            override_entry.cards.iter_mut().for_each(clamp_card_override);
         }
         overrides.retain(|_, value| !value.is_empty());
         self.overrides = overrides;
@@ -382,6 +398,7 @@ impl RemoteSettings {
                 seen_actions.push(card.action.clone());
                 true
             });
+            layout.cards.iter_mut().for_each(clamp_card_override);
         }
         self.active_layout = self.active_layout.trim().to_string();
     }
@@ -891,6 +908,62 @@ mod tests {
         settings.custom_layouts[1].name = "   ".to_string();
         settings.normalize();
         assert_eq!(settings.custom_layouts[1].name, "Layout");
+    }
+
+    #[test]
+    fn normalize_clamps_double_tap_and_hold_delays() {
+        // A hand-edited file must not be able to park the worker with an
+        // enormous interval or delay: normalize clamps both to their bounds.
+        let mut settings = RemoteSettings::default();
+        let huge = DoubleTap { interval_ms: u64::MAX };
+        let long_hold = HoldMode::SendAfter {
+            delay_ms: u64::MAX,
+            key: super::super::keys::KeyCombo::parse("m").unwrap(),
+        };
+        settings.overrides.insert(
+            "general/gspro".to_string(),
+            BuiltinOverride {
+                cards: vec![CardOverride {
+                    action: "mulligan".to_string(),
+                    key: None,
+                    icon: None,
+                    show_label: None,
+                    size: None,
+                    color: None,
+                    double_tap: Some(huge),
+                    hold: Some(long_hold),
+                }],
+                ..Default::default()
+            },
+        );
+        settings.custom_layouts.push(CustomLayout {
+            id: "cl-x".to_string(),
+            name: "x".to_string(),
+            from: "general/gspro".to_string(),
+            cards: vec![CardOverride {
+                action: "mulligan".to_string(),
+                key: None,
+                icon: None,
+                show_label: None,
+                size: None,
+                color: None,
+                double_tap: Some(DoubleTap { interval_ms: MAX_DOUBLE_TAP_INTERVAL_MS + 1 }),
+                hold: None,
+            }],
+            versions: Vec::new(),
+        });
+        settings.normalize();
+        let entry = settings.overrides.get("general/gspro").unwrap();
+        let card = &entry.cards[0];
+        assert_eq!(card.double_tap.unwrap().interval_ms, MAX_DOUBLE_TAP_INTERVAL_MS);
+        match card.hold.unwrap() {
+            HoldMode::SendAfter { delay_ms, .. } => {
+                assert_eq!(delay_ms, MAX_HOLD_DELAY_MS);
+            }
+            other => panic!("expected SendAfter, got {other:?}"),
+        }
+        let custom_card = &settings.custom_layouts[0].cards[0];
+        assert_eq!(custom_card.double_tap.unwrap().interval_ms, MAX_DOUBLE_TAP_INTERVAL_MS);
     }
 
     #[test]

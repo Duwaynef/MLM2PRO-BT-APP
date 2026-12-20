@@ -563,9 +563,11 @@ impl<C: Clock> RemoteEngine<C> {
     }
 
     /// End a card's hold: a KeepDown key is released; an `Off`/`SendAfter`
-    /// card taps now when its other key has not gone out yet.
-    pub fn release(&mut self, card: &ResolvedCard) -> Result<(), Refusal> {
-        self.release_action(&card.action)
+    /// card taps now when its other key has not gone out yet. The gate is
+    /// re-checked before that tap so it cannot land in another window the
+    /// user tabbed to mid-hold; a release of a KeepDown key always goes out.
+    pub fn release(&mut self, card: &ResolvedCard, gate: &Gate) -> Result<(), Refusal> {
+        self.release_action(&card.action, gate)
     }
 
     /// End a held card by its action id alone: the release must go through
@@ -574,7 +576,7 @@ impl<C: Clock> RemoteEngine<C> {
     /// so the caller never has to resolve the card first. An action nothing
     /// holds is not an error — and not a silent success for a key that is
     /// down either: there is no such key.
-    pub fn release_action(&mut self, action: &str) -> Result<(), Refusal> {
+    pub fn release_action(&mut self, action: &str, gate: &Gate) -> Result<(), Refusal> {
         let matches = self
             .held
             .as_ref()
@@ -588,15 +590,22 @@ impl<C: Clock> RemoteEngine<C> {
         match held.mode {
             HoldState::KeepDown => release_combo(self.inj.as_mut(), &self.clock, &held.combo),
             HoldState::Waiting if held.fired => Ok(()),
-            HoldState::Waiting => tap_combo(self.inj.as_mut(), &self.clock, &held.combo),
+            HoldState::Waiting => {
+                // The quick-release tap is a send: run it through the gate so
+                // the simulator is prepared and brought to the front first.
+                gate.before_send(self.inj.as_mut())?;
+                tap_combo(self.inj.as_mut(), &self.clock, &held.combo)
+            }
         }
         .map_err(Refusal::from)
     }
 
     /// The timers: auto-release a held key past [`MAX_HOLD_MS`], and send a
     /// SendAfter card's other key once its delay has passed. Run after
-    /// every command and periodically while holds are open.
-    pub fn tick(&mut self) {
+    /// every command and periodically while holds are open. The gate is
+    /// re-checked before that key goes out, so it cannot land in another
+    /// window the user tabbed to mid-hold.
+    pub fn tick(&mut self, gate: &Gate) {
         self.expire();
         let now = self.clock.now_ms();
         let Some(held) = self.held.as_ref() else { return };
@@ -608,11 +617,17 @@ impl<C: Clock> RemoteEngine<C> {
                 .is_some_and(|after| now.saturating_sub(held.started_ms) >= after.delay_ms)
         {
             let key = self.pending_after.as_ref().expect("checked above").key;
+            // Best effort; the engine keeps going either way. The gate check
+            // comes first: a refused send logs and skips, never lands in the
+            // wrong window.
+            if let Err(e) = gate.before_send(self.inj.as_mut()) {
+                log::warn!("remote: hold key not sent: {e}");
+                return;
+            }
             if let Some(h) = self.held.as_mut() {
                 h.fired = true;
             }
             self.last_action_ms = Some(now);
-            // Best effort; the engine keeps going either way.
             if tap_combo(self.inj.as_mut(), &self.clock, &key).is_err() {
                 log::error!("remote: hold key send failed");
             }
@@ -906,14 +921,14 @@ mod tests {
         let tap = card("mulligan", Some("ctrl+m"), HoldMode::Off);
         engine.press(&hold, &base_gate()).unwrap();
         // The release is exempt and ends the hold.
-        engine.release(&hold).unwrap();
+        engine.release(&hold, &base_gate()).unwrap();
         // Immediately after: refused.
         let e = engine.press(&tap, &base_gate()).unwrap_err();
         assert_eq!(e.kind, RefusalKind::RateLimited);
         // After the gap: fine.
         clock.sleep_ms(MIN_ACTION_GAP_MS + 1);
         engine.press(&tap, &base_gate()).unwrap();
-        engine.release(&tap).unwrap();
+        engine.release(&tap, &base_gate()).unwrap();
     }
 
     #[test]
@@ -930,7 +945,7 @@ mod tests {
         assert_eq!(events.steps(), vec![(KeyStep::Key(KeyTok::Space), false)]);
         // Past the max hold, the tick releases it by itself.
         clock.sleep_ms(MAX_HOLD_MS + 1);
-        engine.tick();
+        engine.tick(&base_gate());
         assert_eq!(engine.held_action(), None);
         assert!(engine.auto_released);
         assert_eq!(
@@ -941,7 +956,7 @@ mod tests {
             ]
         );
         // A release after the auto-release does nothing.
-        engine.release(&c).unwrap();
+        engine.release(&c, &base_gate()).unwrap();
     }
 
     #[test]
@@ -973,7 +988,7 @@ mod tests {
         let c = card("scorecard", Some("t"), HoldMode::Off);
         engine.press(&c, &base_gate()).unwrap();
         assert!(engine.held_action().is_some());
-        engine.release(&c).unwrap();
+        engine.release(&c, &base_gate()).unwrap();
         assert_eq!(
             events.steps(),
             vec![
@@ -995,10 +1010,10 @@ mod tests {
         );
         engine.press(&send, &base_gate()).unwrap();
         clock.sleep_ms(200);
-        engine.tick();
+        engine.tick(&base_gate());
         assert_eq!(events.steps().len(), 2, "the delay has not passed");
         clock.sleep_ms(400);
-        engine.tick();
+        engine.tick(&base_gate());
         // The other key went out on its own; the card's own key never did.
         assert_eq!(
             events.steps(),
@@ -1010,8 +1025,60 @@ mod tests {
             ]
         );
         // The release after the fire sends nothing more.
-        engine.release(&send).unwrap();
+        engine.release(&send, &base_gate()).unwrap();
         assert_eq!(events.steps().len(), 4);
+    }
+
+    #[test]
+    fn the_sendafter_key_is_gated_so_it_cannot_land_in_another_window() {
+        let clock = FakeClock::default();
+        clock.at(0);
+        let inj = FakeInjector::new(clock.clone());
+        let front_fail = inj.front_fail.clone();
+        let events = inj.events();
+        let mut engine = RemoteEngine::new(Box::new(inj), clock.clone());
+        let send = card(
+            "aim",
+            Some("up"),
+            HoldMode::SendAfter { delay_ms: 500, key: KeyCombo::parse("down").unwrap() },
+        );
+        // The press goes through with a healthy gate.
+        engine.press(&send, &base_gate()).unwrap();
+        // Past the delay, but the user tabbed to another window mid-hold: the
+        // gate now refuses because the simulator cannot be brought to front.
+        *front_fail.lock().unwrap() = true;
+        let mut gated = base_gate();
+        gated.bring_to_front = true;
+        clock.sleep_ms(600);
+        engine.tick(&gated);
+        // The SendAfter key was not sent: the gate refused before the send.
+        assert!(
+            !events.steps().iter().any(|(s, _)| *s == KeyStep::Key(KeyTok::Down)),
+            "the gated SendAfter key went out anyway"
+        );
+    }
+
+    #[test]
+    fn the_quick_release_tap_is_gated_too() {
+        let clock = FakeClock::default();
+        clock.at(0);
+        let inj = FakeInjector::new(clock.clone());
+        let front_fail = inj.front_fail.clone();
+        let events = inj.events();
+        let mut engine = RemoteEngine::new(Box::new(inj), clock.clone());
+        let c = card("scorecard", Some("t"), HoldMode::Off);
+        engine.press(&c, &base_gate()).unwrap();
+        // The user tabbed away: the gate now refuses bring-to-front.
+        *front_fail.lock().unwrap() = true;
+        let mut gated = base_gate();
+        gated.bring_to_front = true;
+        let e = engine.release(&c, &gated).unwrap_err();
+        assert_eq!(e.kind, RefusalKind::BringToFront);
+        // The quick-release tap never went out.
+        assert!(
+            !events.steps().iter().any(|(s, up)| *s == KeyStep::Key(KeyTok::T) && !*up),
+            "the gated release tap went out anyway"
+        );
     }
 
     #[test]
@@ -1045,7 +1112,7 @@ mod tests {
         // The card the engine holds under this action is gone from the
         // active layout; the release names the held action alone and must
         // still lift the key.
-        engine.release_action("fast_forward").unwrap();
+        engine.release_action("fast_forward", &base_gate()).unwrap();
         assert_eq!(engine.held_action(), None);
         assert_eq!(
             events.steps(),
@@ -1056,15 +1123,15 @@ mod tests {
         );
         // An action nothing holds: not an error, nothing sent.
         let before = events.steps().len();
-        engine.release_action("never_pressed").unwrap();
+        engine.release_action("never_pressed", &base_gate()).unwrap();
         assert_eq!(events.steps().len(), before);
         // After the max-hold rule released the key by itself, a release by
         // action still reports no key down.
         clock.sleep_ms(MIN_ACTION_GAP_MS + 1);
         engine.press(&hold, &base_gate()).unwrap();
         clock.sleep_ms(MAX_HOLD_MS + 1);
-        engine.tick();
-        engine.release_action("fast_forward").unwrap();
+        engine.tick(&base_gate());
+        engine.release_action("fast_forward", &base_gate()).unwrap();
         assert_eq!(engine.held_action(), None);
     }
 

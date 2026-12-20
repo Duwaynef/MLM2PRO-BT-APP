@@ -32,9 +32,23 @@ pub fn icons_dir_in(base: &Path) -> PathBuf {
     base.join("RemoteIcons")
 }
 
+/// Whether `stem` is a device name Windows reserves (CON, PRN, AUX, NUL,
+/// COM1-9, LPT1-9). Such a stem is never a usable icon name: on Windows it
+/// resolves to a device, not a file.
+fn reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && matches!(upper.as_bytes()[3], b'1'..=b'9')
+}
+
 /// Whether `name` is a usable icon name: 1..=32 characters of
 /// letters, digits, `-` and `_`, plus a `.png` or `.svg` extension. Never a
-/// path: no separators, no `..`, no leading dot.
+/// path: no separators, no `..`, no leading dot, and never a reserved device
+/// stem (CON, NUL, COM1, ...).
 pub fn valid_name(name: &str) -> bool {
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) => (stem, ext.to_ascii_lowercase()),
@@ -44,6 +58,9 @@ pub fn valid_name(name: &str) -> bool {
         return false;
     }
     if stem.is_empty() || stem.len() > 32 {
+        return false;
+    }
+    if reserved_stem(stem) {
         return false;
     }
     stem.chars()
@@ -102,6 +119,12 @@ pub fn load_icon_in(dir: &Path, name: &str) -> Option<Vec<u8>> {
     let canonical_dir = dir.canonicalize().ok()?;
     let canonical = path.canonicalize().ok()?;
     if !canonical.starts_with(&canonical_dir) {
+        return None;
+    }
+    // Size-check from the metadata before reading, so a planted huge file is
+    // never loaded into memory in full just to be refused afterwards.
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_file() || meta.len() > MAX_ICON_BYTES {
         return None;
     }
     let bytes = std::fs::read(&canonical).ok()?;
@@ -170,6 +193,19 @@ mod tests {
         assert!(!valid_name("icon.png.exe"));
         assert!(!valid_name(&format!("{}{}", "x".repeat(33), ".png")));
         assert!(valid_name(&format!("{}{}", "x".repeat(32), ".png")));
+    }
+
+    #[test]
+    fn reserved_device_stems_are_not_icon_names() {
+        // Windows device names resolve to a device, not a file: never icons.
+        for name in ["CON.png", "con.png", "NUL.svg", "PRN.png", "AUX.svg", "COM1.png", "lpt9.svg"] {
+            assert!(!valid_name(name), "{name} must be refused");
+        }
+        // COM10 / LPT10 are not reserved (only 1-9), and ordinary names pass.
+        assert!(valid_name("COM10.png"));
+        assert!(valid_name("LPT10.svg"));
+        assert!(valid_name("console.png"));
+        assert!(valid_name("nul_icon.png"));
     }
 
     #[test]

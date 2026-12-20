@@ -1691,12 +1691,17 @@ impl OpenConnectManager {
 
     /// The unit reports disarmed: the armed flag goes, so a simulator ready
     /// that arrives now can arm it again. The remembered ready stays: it
-    /// names the simulator's ask, not the unit's state. A pending
-    /// simulator-gone disarm is cancelled: there is nothing to disarm.
+    /// names the simulator's ask, not the unit's state.
+    ///
+    /// The simulator's arm hold survives this: the 2008 before the auto re-arm
+    /// is the unit's own state, not the simulator letting go. Clearing the hold
+    /// (or bumping the sequence to cancel a pending simulator-gone grace) here
+    /// left the unit armed with the game gone — after the first shot the hold
+    /// was gone for good, so a session end spawned no grace and a Disconnect
+    /// had nothing to disarm. The hold ends only on a user disarm, a manual
+    /// ARM, a round end, a disconnect or a reconnect.
     pub fn unit_disarmed(&self) {
         self.is_device_armed.store(false, Ordering::SeqCst);
-        self.ctx.set_simulator_armed(false);
-        self.disarm_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn on_settings_updated(&mut self) {
@@ -4646,13 +4651,51 @@ mod tests {
         assert!(!ctx.take_simulator_ready_dropped(), "unit link down forgets it");
 
         // The unit reporting disarmed: the armed flag goes, the memory stays
-        // - it names the simulator's ask, not the unit's state.
+        // - it names the simulator's ask, not the unit's state. The simulator's
+        // arm hold survives the post-shot 2008 too: it ends on a user disarm, a
+        // manual ARM, a round end, a disconnect or a reconnect — not here, or a
+        // gone simulator would leave the unit armed with the game closed.
         let mgr = OpenConnectManager::new(ctx.clone());
         mgr.is_device_armed.store(true, Ordering::SeqCst);
         ctx.remember_simulator_ready_dropped();
+        ctx.set_simulator_armed(true);
+        let seq_before = mgr.disarm_seq.load(Ordering::SeqCst);
         mgr.unit_disarmed();
         assert!(!mgr.is_device_armed.load(Ordering::SeqCst));
         assert!(ctx.take_simulator_ready_dropped(), "disarm keeps the memory");
+        assert!(
+            ctx.read_ui(|ui| ui.simulator_armed),
+            "the simulator's arm hold survives the unit's 2008"
+        );
+        assert_eq!(
+            mgr.disarm_seq.load(Ordering::SeqCst),
+            seq_before,
+            "a pending simulator-gone grace is not cancelled by the 2008"
+        );
+    }
+
+    /// C2-3: the post-shot 2008 must not end the simulator's arm hold. The hold
+    /// is what the gone-simulator grace keys on (`note_session_ended` schedules
+    /// it only while `simulator_armed`); clearing it on the unit's own 2008 left
+    /// a gone simulator's unit armed with the game closed, because after the
+    /// first shot the hold was gone for good.
+    #[test]
+    fn the_post_shot_disarm_keeps_the_simulators_arm_hold() {
+        let (_guard, ctx, _rx) = test_ctx();
+        let mgr = OpenConnectManager::new(ctx.clone());
+        // The simulator armed the unit (201), then the unit fires a shot and
+        // reports itself disarmed (the 2008 before the auto re-arm).
+        ctx.set_simulator_armed(true);
+        mgr.is_device_armed.store(true, Ordering::SeqCst);
+        mgr.unit_disarmed();
+        // The unit's own armed bookkeeping clears ...
+        assert!(!mgr.is_device_armed.load(Ordering::SeqCst));
+        // ... but the simulator's hold survives, so a later session end still
+        // schedules the disarm grace. Before the fix this was false.
+        assert!(
+            ctx.read_ui(|ui| ui.simulator_armed),
+            "the simulator's arm hold survives the unit's 2008"
+        );
     }
 
     /// A round end after the shot ack still cancels the pending re-arm: the

@@ -23,7 +23,7 @@ use crate::remote::ops::{CardPatch, RemoteOp};
 use crate::remote::preview::{
     self, AimPlacement, PreviewLayout, PREVIEW_SLOTS,
 };
-use crate::remote::settings::{DeviceSlot, RemoteSettings};
+use crate::remote::settings::{DeviceSlot, RemoteSettings, ResolvedLayout};
 use crate::state::{SharedContext, UiState};
 use crate::ui::theme;
 
@@ -70,6 +70,25 @@ impl Selection {
     /// Whether the selection is the active layout.
     pub fn is_active(&self, settings: &RemoteSettings) -> bool {
         settings.active_layout == self.id(settings)
+    }
+
+    /// Resolve the selected layout for one version — the layout the left list
+    /// has selected, whether or not it is the active one. The editor previews
+    /// the selection; the phone surfaces preview the active layout (they show
+    /// what the phone actually uses).
+    pub fn resolve(
+        &self,
+        settings: &RemoteSettings,
+        def: &SimDef,
+        slot: DeviceSlot,
+    ) -> ResolvedLayout {
+        match self {
+            Selection::Builtin { template, .. } => settings.resolve_builtin(def, *template),
+            Selection::Custom(id) => settings
+                .custom_layout(id)
+                .map(|layout| layout.resolve(def, settings, slot))
+                .unwrap_or_else(|| settings.resolve_builtin(def, Template::General)),
+        }
     }
 }
 
@@ -138,6 +157,14 @@ impl RemoteEditor {
     /// refusal wins and the rest are dropped, so a bad change cannot cascade.
     pub fn apply_ops(&mut self, ctx: &SharedContext) {
         let ops = std::mem::take(&mut self.ops);
+        if ops.is_empty() {
+            // Nothing was queued: do not touch the settings. `update_settings`
+            // writes Settings.json, bumps the revision, syncs the remote and
+            // repaints unconditionally, so calling it every idle frame would
+            // drive a self-sustaining repaint loop and constant disk writes
+            // while this window is open.
+            return;
+        }
         let mut refusal = None;
         ctx.update_settings(|s| {
             for op in &ops {
@@ -177,7 +204,9 @@ pub fn render(
     let selection = state.selection.clone();
     let def = selection.def(settings);
     let slot = PREVIEW_SLOTS[state.slot.min(PREVIEW_SLOTS.len() - 1)].0;
-    let preview = preview::preview(settings, def, slot);
+    // Preview the selected layout, not the active one: the editor edits the
+    // selection, so showing the active layout would preview the wrong cards.
+    let preview = PreviewLayout::from_resolved(selection.resolve(settings, def, slot), def, slot);
 
     let still_open = theme::show_window(egui_ctx, viewport_id(), builder, scale_percent, |vp_ctx, ui| {
         egui::SidePanel::left("remote_editor_left")
@@ -1050,6 +1079,39 @@ mod tests {
         settings.active_layout = "cl-x".to_string();
         assert!(custom.is_active(&settings));
         assert!(!gspro.is_active(&settings));
+    }
+
+    #[test]
+    fn the_preview_follows_the_selection_not_the_active_layout() {
+        use crate::remote::settings::{CardPlacement, CustomLayout, LayoutVersion};
+        let mut settings = RemoteSettings::default();
+        let def = crate::remote::defs::gspro();
+        // A custom layout whose stored version carries a single, distinct card.
+        let layout = CustomLayout {
+            id: "cl-x".to_string(),
+            name: "mine".to_string(),
+            from: "general/gspro".to_string(),
+            cards: Vec::new(),
+            versions: vec![LayoutVersion {
+                slot: DeviceSlot::PhonePortrait,
+                cards: vec![CardPlacement {
+                    action: "mulligan".to_string(),
+                    size: CardSize::Small,
+                }],
+            }],
+        };
+        settings.custom_layouts.push(layout);
+        // The active layout is the gspro built-in, not the custom selection.
+        settings.active_layout = "general/gspro".to_string();
+
+        let selected = Selection::Custom("cl-x".to_string());
+        let resolved = selected.resolve(&settings, def, DeviceSlot::PhonePortrait);
+        let actions: Vec<&str> = resolved.cards.iter().map(|c| c.action.as_str()).collect();
+        assert_eq!(actions, ["mulligan"], "the editor previews the selected layout");
+
+        // The active layout (what the phone shows) is still the full built-in.
+        let active = settings.resolve_active(def, DeviceSlot::PhonePortrait);
+        assert!(active.cards.len() > 1, "the active built-in is untouched");
     }
 
     #[test]

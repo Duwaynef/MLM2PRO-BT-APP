@@ -100,6 +100,16 @@ pub const DEFAULT_DOUBLE_TAP_INTERVAL_MS: u64 = 300;
 /// The default delay before a `SendAfter` hold sends its other key.
 pub const DEFAULT_HOLD_DELAY_MS: u64 = 500;
 
+/// The longest double-tap interval accepted (ms). The phone's steppers and the
+/// desktop inspector both cap at this; the bound keeps a hand-rolled request
+/// from a paired device from parking the worker (and the exit join) for
+/// `u64::MAX` milliseconds.
+pub const MAX_DOUBLE_TAP_INTERVAL_MS: u64 = 2000;
+
+/// The longest delay a `SendAfter` hold accepts (ms), matching the desktop
+/// inspector's range.
+pub const MAX_HOLD_DELAY_MS: u64 = 5000;
+
 /// What holding a card does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum HoldMode {
@@ -131,11 +141,15 @@ impl HoldMode {
     }
 
     /// A valid hold for storage and sending: `SendAfter` needs a delay of at
-    /// least 50 ms (anything shorter is a tap) and an allow-listed key.
+    /// least 50 ms (anything shorter is a tap) and at most
+    /// [`MAX_HOLD_DELAY_MS`] (anything longer parks the worker), plus an
+    /// allow-listed key.
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Off | Self::KeepDown => true,
-            Self::SendAfter { delay_ms, key } => *delay_ms >= 50 && key.is_allowed(),
+            Self::SendAfter { delay_ms, key } => {
+                (50..=MAX_HOLD_DELAY_MS).contains(delay_ms) && key.is_allowed()
+            }
         }
     }
 }
@@ -150,9 +164,11 @@ impl DoubleTap {
     pub const DEFAULT_INTERVAL_MS: u64 = DEFAULT_DOUBLE_TAP_INTERVAL_MS;
 
     /// A valid double-tap: the interval leaves time for the first press,
-    /// release and the minimum hold of both.
+    /// release and the minimum hold of both, and is at most
+    /// [`MAX_DOUBLE_TAP_INTERVAL_MS`] so a hand-rolled request cannot park the
+    /// worker (and the exit join) indefinitely.
     pub fn is_valid(&self) -> bool {
-        self.interval_ms >= 50
+        (50..=MAX_DOUBLE_TAP_INTERVAL_MS).contains(&self.interval_ms)
     }
 }
 
@@ -216,6 +232,9 @@ mod tests {
         let combo = KeyCombo::parse("m").unwrap();
         assert!(HoldMode::SendAfter { delay_ms: 500, key: combo }.is_valid());
         assert!(!HoldMode::SendAfter { delay_ms: 10, key: combo }.is_valid());
+        // The upper bound keeps a huge delay off the worker.
+        assert!(!HoldMode::SendAfter { delay_ms: MAX_HOLD_DELAY_MS + 1, key: combo }.is_valid());
+        assert!(HoldMode::SendAfter { delay_ms: MAX_HOLD_DELAY_MS, key: combo }.is_valid());
     }
 
     #[test]
@@ -223,5 +242,16 @@ mod tests {
         let d = DoubleTap { interval_ms: DoubleTap::DEFAULT_INTERVAL_MS };
         assert!(d.is_valid());
         assert!(!DoubleTap { interval_ms: 5 }.is_valid());
+    }
+
+    #[test]
+    fn double_tap_and_hold_delays_are_capped() {
+        // A paired device hand-rolling a request must not be able to park the
+        // worker with u64::MAX: both bounds refuse it.
+        assert!(!DoubleTap { interval_ms: u64::MAX }.is_valid());
+        assert!(!DoubleTap { interval_ms: MAX_DOUBLE_TAP_INTERVAL_MS + 1 }.is_valid());
+        assert!(DoubleTap { interval_ms: MAX_DOUBLE_TAP_INTERVAL_MS }.is_valid());
+        let combo = KeyCombo::parse("m").unwrap();
+        assert!(!HoldMode::SendAfter { delay_ms: u64::MAX, key: combo }.is_valid());
     }
 }

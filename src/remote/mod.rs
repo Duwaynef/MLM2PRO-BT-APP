@@ -184,11 +184,11 @@ fn worker(injector: Box<dyn KeyInjector>, rx: Receiver<Cmd>) {
             Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(cmd) => cmd,
             Err(RecvTimeoutError::Timeout) => {
-                engine.tick();
+                engine.tick(&gate);
                 continue;
             }
         };
-        engine.tick();
+        engine.tick(&gate);
         match cmd {
             Cmd::Tap { card, reply } => {
                 let _ = reply.send(engine.tap(&card, &gate));
@@ -197,10 +197,10 @@ fn worker(injector: Box<dyn KeyInjector>, rx: Receiver<Cmd>) {
                 let _ = reply.send(engine.press(&card, &gate));
             }
             Cmd::Release { card, reply } => {
-                let _ = reply.send(engine.release(&card));
+                let _ = reply.send(engine.release(&card, &gate));
             }
             Cmd::ReleaseAction { action, reply } => {
-                let _ = reply.send(engine.release_action(&action));
+                let _ = reply.send(engine.release_action(&action, &gate));
             }
             Cmd::ReleaseAll { reply } => {
                 engine.release_all();
@@ -226,7 +226,7 @@ fn worker(injector: Box<dyn KeyInjector>, rx: Receiver<Cmd>) {
             }
             Cmd::Shutdown => break,
         }
-        engine.tick();
+        engine.tick(&gate);
     }
     // Disconnect, shutdown or drop: nothing stays down.
     engine.release_all();
@@ -477,7 +477,7 @@ fn hold_once(engine: &mut RemoteEngine<RealClock>, gate: &Gate, card: &ResolvedC
     let mut auto = false;
     loop {
         std::thread::sleep(Duration::from_millis(25));
-        engine.tick();
+        engine.tick(gate);
         if engine.auto_released {
             auto = true;
             break;
@@ -489,7 +489,7 @@ fn hold_once(engine: &mut RemoteEngine<RealClock>, gate: &Gate, card: &ResolvedC
     if auto {
         println!("auto-released by the max-hold rule after {:?}", start.elapsed());
     } else {
-        match engine.release(card) {
+        match engine.release(card, gate) {
             Ok(()) => println!("released: {} after {:?}", card.action, start.elapsed()),
             Err(e) => println!("refused ({:?}): {e}", e.kind),
         }

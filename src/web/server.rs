@@ -644,13 +644,22 @@ impl Router {
             return error(&method, StatusCode::FORBIDDEN, "This address cannot open the phone or tablet page.");
         }
         // HTTPS only: a plain-HTTP request gets the hint and nothing else —
-        // no session, no settings, no data.
+        // no session, no settings, no data. An API call gets a non-200 status
+        // so the phone never reads the hint as a successful action (a 200 on a
+        // POST made the page act as if the change had landed).
+        let path = req.uri().path().to_string();
         if !self.secure
             && self.app.ctx.effective_web_tls() == WebTlsMode::HttpsOnly
         {
+            if path.starts_with("/api/") {
+                return error(
+                    &method,
+                    StatusCode::FORBIDDEN,
+                    "This page is set to HTTPS only. Open the https:// address of the page instead.",
+                );
+            }
             return static_response(&method, "text/html; charset=utf-8", HTTPS_HINT);
         }
-        let path = req.uri().path().to_string();
         if path.contains("..") || path.contains('%') {
             return error(&method, StatusCode::BAD_REQUEST, "That address is not valid.");
         }
@@ -1167,6 +1176,12 @@ impl EventState {
     fn expired(&self) -> bool {
         self.app.runtime.generation() != self.generation
             || !self.app.runtime.authenticate(&self.token, self.secure)
+            // HTTPS only: a stream that arrived over plain HTTP stops the moment
+            // the choice moves to HTTPS-only, so it cannot keep carrying PageDto
+            // in the clear. The producer re-checks this on every state tick, so
+            // the stream closes promptly after the switch.
+            || (!self.secure
+                && self.app.ctx.effective_web_tls() == WebTlsMode::HttpsOnly)
     }
 }
 

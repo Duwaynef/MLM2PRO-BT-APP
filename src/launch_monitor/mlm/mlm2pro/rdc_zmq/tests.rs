@@ -2439,6 +2439,60 @@ fn replayed_earlier_session_events_wait_for_our_ready() {
     assert!(!snap.mlm2pro().native_armed, "a live 2008 disarms");
 }
 
+/// The queued ARM behind a slow StartSession: its `2007` ack arrives while the
+/// chain is still at Start. It is the ack for the ARM we just sent — not a
+/// replay of an earlier session — so it must arm the device and close the
+/// window, not be dropped as stale (which raised a false RESTART warning).
+#[test]
+fn a_queued_arms_own_ack_before_ready_is_not_a_replay() {
+    let (_guard, client, _cmd_rx) = test_client();
+    let mut chain = RdcChain::new();
+    client.start_chain(&mut chain);
+    let mut cameras = CameraState::default();
+    client.ctx.set_lm_status("CONNECTED");
+
+    // The chain is still at Start (StartSession is slow); the queued ARM's
+    // grace elapsed, so the ARM goes out and its 2007 ack window opens.
+    chain.stage = ChainStage::Start;
+    chain.pending_arm = true;
+    let mut outbox = Vec::new();
+    client.fire_queued_arm(&mut chain, &mut outbox);
+    assert!(chain.arm_attempts > 0, "the ARM is in flight");
+    assert!(!chain.pending_arm, "the queued ARM was fired");
+
+    // The unit's 2007 arrives before our chain is Ready.
+    let _ids = inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2007, "EventName": "APIEvent::DeviceArmed" }),
+    );
+    assert_eq!(
+        chain.ignored_replay, 0,
+        "the ack was not dropped as a replay of an earlier session"
+    );
+    assert!(
+        client.ctx.snapshot().mlm2pro().native_armed,
+        "the queued ARM's own ack armed the device"
+    );
+
+    // With no ARM in flight, the same 2007 is a replay again: a fresh chain at
+    // Start that never sent an ARM still drops it.
+    let mut chain = RdcChain::new();
+    client.start_chain(&mut chain);
+    chain.stage = ChainStage::Start;
+    let _ids = inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2007, "EventName": "APIEvent::DeviceArmed" }),
+    );
+    assert!(
+        chain.ignored_replay > 0,
+        "a 2007 with no ARM in flight is still a replay"
+    );
+}
+
 /// Fix 5: `ingest_camera_stopped` uses strict `u8::try_from` and clears
 /// `start_pending` for the stopped camera.
 #[test]
@@ -3066,6 +3120,26 @@ fn an_unanswered_arm_warns_and_any_confirmation_clears_it() {
     assert!(client.ctx.snapshot().arm_unconfirmed);
     inbound(&client, &mut chain, &mut cameras, json!({ "EventID": 9041 }));
     assert!(!client.ctx.snapshot().arm_unconfirmed);
+
+    // Raised again, then cleared by a late `2006` State 4: the GAP-04
+    // reconciliation proves the ARM took effect even though the `2007` was
+    // lost, so the restart warning comes down while the unit is READY.
+    let mut chain = RdcChain::new();
+    chain.stage = ChainStage::Ready;
+    let mut outbox = Vec::new();
+    client.request_arm(&mut chain, &mut outbox);
+    client.handle_arm_ack_timeout(&mut chain, &mut outbox);
+    assert!(client.ctx.snapshot().arm_unconfirmed);
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2006, "Data": { "State": 4 } }),
+    );
+    assert!(
+        !client.ctx.snapshot().arm_unconfirmed,
+        "the late 2006 proves the ARM took effect"
+    );
 
     // A busy reply is an answer: no warning, the ladder just pauses.
     let mut chain = RdcChain::new();

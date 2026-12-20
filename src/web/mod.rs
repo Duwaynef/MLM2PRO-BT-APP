@@ -181,6 +181,13 @@ impl WebManager {
         }
         if self.desired == Some(port) && self.server.is_some() {
             set_server_error(None);
+            // A plain-HTTP event stream must stop the moment the connection
+            // choice moves to HTTPS-only: wake the streams so they re-check and
+            // close at once instead of waiting for the next state tick. The
+            // producer's own check (EventState::expired) is what ends them.
+            if self.ctx.effective_web_tls() == crate::settings::WebTlsMode::HttpsOnly {
+                self.runtime.notify().notify_waiters();
+            }
             return None;
         }
         self.stop();

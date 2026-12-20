@@ -15,7 +15,7 @@
 //! - the active layout is empty (follow the simulator), a template id, or an
 //!   existing custom layout id.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::cards::{CardColor, CardSize, DoubleTap, HoldMode};
 use super::defs::{SimDef, Template};
@@ -26,6 +26,23 @@ use super::settings::{
 };
 use super::inject::Refusal;
 
+/// Deserialises one triple-option patch field (`Option<Option<T>>`).
+///
+/// Plain serde collapses both "field absent" and "field is JSON `null`" to the
+/// outer `None`, so the phone's "Use default" / "double-tap off" (`{key:null}`,
+/// `{double_tap:null}`) would be indistinguishable from "leave it alone" and
+/// silently do nothing. This deserialiser keeps the three states apart: the
+/// field-absent case is handled by `#[serde(default)]` (outer `None`, keep the
+/// stored value), an explicit `null` becomes `Some(None)` (restore the
+/// definition's default) and a value becomes `Some(Some(value))` (set it).
+fn triple_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
 /// One field of a card change: `None` keeps what is stored.
 ///
 /// `double_tap` is the standard triple-option patch: the outer `None` leaves
@@ -34,10 +51,10 @@ use super::inject::Refusal;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CardPatch {
     /// `Some(None)` restores the definition's key; `Some(Some(_))` sets one.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "triple_option")]
     pub key: Option<Option<KeyCombo>>,
     /// `Some(None)` restores the definition's icon; `Some(Some(_))` sets one.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "triple_option")]
     pub icon: Option<Option<String>>,
     #[serde(default)]
     pub show_label: Option<bool>,
@@ -45,7 +62,7 @@ pub struct CardPatch {
     pub size: Option<CardSize>,
     #[serde(default)]
     pub color: Option<CardColor>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "triple_option")]
     pub double_tap: Option<Option<DoubleTap>>,
     #[serde(default)]
     pub hold: Option<HoldMode>,
@@ -1026,6 +1043,81 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("icon"));
+    }
+
+    #[test]
+    fn an_explicit_null_patch_restores_the_default_over_the_json_path() {
+        // The phone's "Use default" / "double-tap off" post an explicit null.
+        // Over the JSON path these must read as Some(None) (restore the
+        // definition's default / switch off) and not as the outer None (leave
+        // it alone), which is what plain serde collapses them into.
+        let json = serde_json::json!({
+            "SetCard": {
+                "layout": "general/gspro",
+                "action": "mulligan",
+                "patch": { "key": null, "icon": null, "double_tap": null },
+                "slot": null,
+            }
+        });
+        let op: RemoteOp = serde_json::from_value(json).unwrap();
+        match op {
+            RemoteOp::SetCard { patch, .. } => {
+                assert_eq!(patch.key, Some(None), "null key -> restore default");
+                assert_eq!(patch.icon, Some(None), "null icon -> restore default");
+                assert_eq!(patch.double_tap, Some(None), "null double_tap -> switch off");
+            }
+            other => panic!("expected SetCard, got {other:?}"),
+        }
+
+        // An absent field stays the outer None: keep what is stored.
+        let json = serde_json::json!({
+            "SetCard": {
+                "layout": "general/gspro",
+                "action": "mulligan",
+                "patch": {},
+                "slot": null,
+            }
+        });
+        let op: RemoteOp = serde_json::from_value(json).unwrap();
+        match op {
+            RemoteOp::SetCard { patch, .. } => {
+                assert_eq!(patch.key, None, "absent key -> leave alone");
+                assert_eq!(patch.icon, None, "absent icon -> leave alone");
+                assert_eq!(patch.double_tap, None, "absent double_tap -> leave alone");
+            }
+            other => panic!("expected SetCard, got {other:?}"),
+        }
+
+        // End to end: a stored custom key is restored by a null patch that
+        // came over the wire, and double-tap is switched off the same way.
+        let mut s = settings();
+        let set_key = serde_json::json!({
+            "SetCard": {
+                "layout": "general/gspro",
+                "action": "mulligan",
+                "patch": { "key": "ctrl+shift+m", "double_tap": { "interval_ms": 300 } },
+                "slot": null,
+            }
+        });
+        apply(&serde_json::from_value::<RemoteOp>(set_key).unwrap(), &mut s).unwrap();
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        let card = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        assert_eq!(card.key.unwrap().spec(), "ctrl+shift+m");
+        assert!(card.double_tap.is_some());
+
+        let restore = serde_json::json!({
+            "SetCard": {
+                "layout": "general/gspro",
+                "action": "mulligan",
+                "patch": { "key": null, "double_tap": null },
+                "slot": null,
+            }
+        });
+        apply(&serde_json::from_value::<RemoteOp>(restore).unwrap(), &mut s).unwrap();
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        let card = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        assert_eq!(card.key.unwrap().spec(), "ctrl+m", "the null patch restored the default key");
+        assert!(card.double_tap.is_none(), "the null patch switched double-tap off");
     }
 
     #[test]

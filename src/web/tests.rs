@@ -1497,6 +1497,50 @@ fn the_phone_s_monitor_buttons_mirror_the_desktop_s_enablement() {
     );
 }
 
+/// The release fetch outlives the page: a backgrounded page whose event stream
+/// survives must still get its release across, so the release request carries
+/// `keepalive` and is not aborted with the page.
+#[test]
+fn the_release_fetch_survives_the_page_going_away() {
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains("function action(payload, quiet = false, keepalive = false)"),
+        "the action fetch takes a keepalive flag"
+    );
+    assert!(
+        js.contains("keepalive,"),
+        "the action fetch passes keepalive through to fetch"
+    );
+    assert!(
+        js.contains(r#"action({ action: "remoteRelease", card: held, slot: remoteSlotName() }, true, true)"#),
+        "the remote release is sent with keepalive"
+    );
+}
+
+/// A second finger must not overwrite the first hold and strand it: holds are
+/// tracked per pointer id and the release names that pointer. And an SSE patch
+/// must not rebuild the sheet out from under a half-typed rename or a drag.
+#[test]
+fn holds_are_tracked_per_pointer_and_a_rename_survives_a_patch() {
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains("let remoteHolds = new Map();"),
+        "holds are tracked per pointer id"
+    );
+    assert!(
+        js.contains("remotePressStart(card, ev.pointerId);"),
+        "a press records the pointer that made it"
+    );
+    assert!(
+        js.contains(r#"btn.addEventListener("pointerup", (ev) => remotePressEnd(ev.pointerId));"#),
+        "the release names the pointer that made it"
+    );
+    assert!(
+        js.contains("if (remoteRenaming || remoteDrag) return;"),
+        "a patch does not rebuild under a rename or a drag"
+    );
+}
+
 /// The phone keeps its own display choices beside its look: which Last Shot
 /// values show, in which order and how big, and which fields the shot rows
 /// show — stored in that browser alone, with a Reset for each list. The
@@ -2796,6 +2840,60 @@ async fn the_connection_choice_switches_schemes_without_a_restart() {
     let text = String::from_utf8_lossy(&answered).to_string();
     assert!(!text.contains("theme"), "HTTP only served the page to TLS: {text}");
     assert!(!text.contains(" 200 "), "HTTP only served a 200 to TLS: {text}");
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// Switching to HTTPS only mid-session must not leave a plain-HTTP event
+/// stream carrying PageDto in the clear, and must not answer a plain API call
+/// with a 200 the phone would read as a successful action.
+#[tokio::test]
+async fn https_only_mid_session_closes_plain_streams_and_refuses_api_calls() {
+    let harness = start_harness("tls-mid-session", Duration::from_secs(5)).await;
+    let plain = client();
+    let cookie = pair(&harness).await;
+
+    // A plain event stream is live under the default HTTPS-fallback choice.
+    let mut stream = plain
+        .get(harness.url("/events"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    read_sse_until(&mut stream, "event: snapshot").await;
+
+    // The choice moves to HTTPS only.
+    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsOnly);
+
+    // The plain stream closes instead of carrying on in the clear.
+    let closed = tokio::time::timeout(
+        Duration::from_secs(3),
+        async {
+            loop {
+                match stream.chunk().await {
+                    Ok(Some(_)) => continue,
+                    _ => return,
+                }
+            }
+        },
+    )
+    .await;
+    assert!(closed.is_ok(), "the plain event stream stayed open after HTTPS only");
+
+    // A plain API call gets a refusal, never a 200 hint.
+    let action = plain
+        .post(harness.url("/api/action"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &harness.base)
+        .json(&serde_json::json!({ "action": "monitorConnect" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(action.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // The page itself still gets the hint (200) for a browser.
+    let page = plain.get(harness.url("/")).send().await.unwrap();
+    assert_eq!(page.status(), reqwest::StatusCode::OK);
+    assert!(page.text().await.unwrap().contains("HTTPS only"));
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 

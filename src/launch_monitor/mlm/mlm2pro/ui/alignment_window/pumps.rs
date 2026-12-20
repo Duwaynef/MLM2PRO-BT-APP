@@ -341,8 +341,11 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
 
     let ip = ui_state.mlm2pro().native_wifi_ip.as_str();
     let reduce = ui_state.settings.video.reduce_live_video;
-    // While the unit is armed the device refuses the camera stream: the
-    // views stop instead of retrying it, and disarm brings them back.
+    // The arm state gates only the GS view. The device refuses the GS stream
+    // while armed (9034), so that view stops and disarm brings it back. RS is
+    // the opposite — it streams only while armed (camera_start_plan queues RS
+    // and arms first) — so the arm state must not stop it; gating RS was
+    // killing Shot Vision the instant the unit armed.
     let armed = ui_state.mlm2pro().native_armed;
 
     let rs = camera_stream(ui_state, CAMERA_RS);
@@ -381,7 +384,8 @@ pub(super) fn sync_live_pumps(state: &mut AlignmentWindowState, ui_state: &UiSta
         (rs_w, rs_h),
         rs_fps,
         now,
-        armed,
+        // RS streams only while armed, so the arm state never stops it.
+        false,
         &mut state.paused_armed[CAMERA_RS as usize],
     );
 

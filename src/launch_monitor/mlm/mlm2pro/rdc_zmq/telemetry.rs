@@ -224,6 +224,13 @@ impl RdcZmqClient {
         if let Some(state) = json_as_i64(data.get("State")) {
             if let Some(armed) = apply_device_state(chain, state) {
                 self.set_armed(armed);
+                // A `2006` State of 4 (armed) or 5 (triggered) proves the ARM
+                // took effect exactly like the `2007` ack: clear the
+                // unconfirmed-ARM warning a lost `2007` left up, so the banner
+                // stops saying RESTART while the unit is armed and READY.
+                if state == 4 || state == 5 {
+                    self.ctx.set_arm_unconfirmed(false);
+                }
                 // The status follows the confirmed ARM state however it
                 // arrives: a `2007` lost on the wire is reconciled here
                 // exactly like the ack itself, once the session chain is

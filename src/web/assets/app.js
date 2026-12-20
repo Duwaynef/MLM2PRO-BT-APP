@@ -531,13 +531,16 @@ async function pair() {
   }
 }
 
-function action(payload, quiet = false) {
+function action(payload, quiet = false, keepalive = false) {
   if (!live) return Promise.resolve({ ok: false, error: "Not connected." });
   return fetch("/api/action", {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    // keepalive lets a release fetch finish as the page goes away, so a held
+    // key is not left down by an aborted request.
+    keepalive,
   })
     .then(async (response) => {
       if (response.status === 401) { showPair("Pair this device again."); return { ok: false, error: "Pair this device again." }; }
@@ -3538,10 +3541,11 @@ let remoteSheetKind = null; // null | "layouts" | "card" | "icons" | "key"
 let remoteSheetField = "key"; // which key field the key picker writes
 let remoteSheetAction = null;
 let remoteRenaming = null;
-let remoteHeld = null;
-// The press in flight for the held card: the release waits for it, so a
-// quick tap can never release before the press lands.
-let remotePressPending = null;
+// Holds by pointer id: each finger that presses a card gets its own entry, so
+// a second finger can never overwrite the first and strand it. An entry is the
+// card's action plus the press in flight (the release waits for it, so a quick
+// tap can never release before the press lands).
+let remoteHolds = new Map();
 // The key sheet's modifier toggles: they live here, not in the render, so
 // they stay selected across the sheet's re-renders.
 let remoteKeyMods = [];
@@ -3707,10 +3711,10 @@ function remoteCardButton(r, card, group) {
       // Capture the pointer: the release must reach this button even when
       // the finger slides off it, or a held key never comes back up.
       btn.setPointerCapture(ev.pointerId);
-      remotePressStart(card);
+      remotePressStart(card, ev.pointerId);
     });
-    btn.addEventListener("pointerup", () => remotePressEnd());
-    btn.addEventListener("pointercancel", () => remotePressEnd());
+    btn.addEventListener("pointerup", (ev) => remotePressEnd(ev.pointerId));
+    btn.addEventListener("pointercancel", (ev) => remotePressEnd(ev.pointerId));
   }
   return btn;
 }
@@ -3750,6 +3754,10 @@ function remoteGroup(r, group, view) {
 
 function renderRemote() {
   if (!state || !state.remote) return;
+  // A rebuild destroys the rename input and the drag's captured button: while
+  // the user is mid-rename or mid-drag, an SSE patch must not wipe it. The
+  // next patch after the interaction ends refreshes everything.
+  if (remoteRenaming || remoteDrag) return;
   const r = state.remote;
   renderRemoteTop(r);
   const body = $("remote-body");
@@ -3833,33 +3841,41 @@ function renderRemoteTop(r) {
 
 // ── press / release ─────────────────────────────────────────────────────────
 
-function remotePressStart(card) {
-  remoteHeld = card.action;
-  remotePressPending = action(
+function remotePressStart(card, pointerId) {
+  // One hold per pointer: a second finger gets its own entry, so it can never
+  // overwrite the first and strand it. A refused press drops only this
+  // pointer's hold, never a different pointer's.
+  const entry = { action: card.action, pending: null };
+  remoteHolds.set(pointerId, entry);
+  entry.pending = action(
     { action: "remotePress", card: card.action, slot: remoteSlotName() },
     true,
   ).then((res) => {
     if (!res.ok) {
       remoteShowNotice(res.error);
-      remoteHeld = null;
+      if (remoteHolds.get(pointerId) === entry) remoteHolds.delete(pointerId);
     }
   });
 }
 
-function remotePressEnd() {
-  if (!remoteHeld) return;
-  const held = remoteHeld;
-  remoteHeld = null;
-  // The release waits for the press in flight (a quick tap would otherwise
-  // release before the press lands), and a refused release is never
-  // silently treated as released.
-  const pending = remotePressPending;
-  remotePressPending = null;
-  Promise.resolve(pending)
-    .then(() => action({ action: "remoteRelease", card: held, slot: remoteSlotName() }, true))
-    .then((res) => {
-      if (!res.ok) remoteShowNotice(res.error);
-    });
+function remotePressEnd(pointerId) {
+  // With an id: end that pointer's hold. Without one (the tab going away, a
+  // blur): end every hold, so no key is ever left down.
+  const ids = pointerId === undefined ? Array.from(remoteHolds.keys()) : [pointerId];
+  for (const id of ids) {
+    const entry = remoteHolds.get(id);
+    if (!entry) continue;
+    remoteHolds.delete(id);
+    const held = entry.action;
+    // The release waits for the press in flight (a quick tap would otherwise
+    // release before the press lands), and a refused release is never
+    // silently treated as released.
+    Promise.resolve(entry.pending)
+      .then(() => action({ action: "remoteRelease", card: held, slot: remoteSlotName() }, true, true))
+      .then((res) => {
+        if (!res.ok) remoteShowNotice(res.error);
+      });
+  }
 }
 
 // A held key never survives the tab going away or the stream dropping.
