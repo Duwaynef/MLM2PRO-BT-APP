@@ -67,6 +67,14 @@ const INFO_TIMEOUT: Duration = Duration::from_secs(5);
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Between a teardown command and the next.
 const TEARDOWN_SETTLE: Duration = Duration::from_millis(300);
+/// The first-answer gate: when not one frame of any kind has arrived from the
+/// unit this long after the conversation started, the attempt ends with a
+/// conclusive reason instead of running on. A unit that is answering at all
+/// answers the sentinel or the first command within seconds; the ZMTP
+/// keep-alives do not count, so a unit whose stack is alive but whose API is
+/// silent cannot hold the attempt open forever (the 2026-12-20 tester log ran
+/// 501 s on a unit that answered nothing). The offline tests shorten it.
+const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(120);
 /// How long the teardown waits for what the unit already sent, so the close
 /// that follows has nothing unread in it.
 const DRAIN_CAP: Duration = Duration::from_millis(500);
@@ -100,6 +108,10 @@ pub struct LanPorts {
     /// The loopback mocks of the offline tests cannot serve an empty
     /// connection, so they turn it off; production leaves it on.
     pub probe_ports: bool,
+    /// How long the conversation may run with not one frame received before
+    /// the first-answer gate ends it ([`FIRST_ANSWER_LIMIT`]); the offline
+    /// tests shorten it.
+    pub first_answer_limit: Duration,
 }
 
 impl Default for LanPorts {
@@ -110,6 +122,7 @@ impl Default for LanPorts {
             files_data: crate::launch_monitor::mlm::mlm2pro::file_transfer::FILE_TRANSFER_PORT,
             files_seed: crate::launch_monitor::mlm::mlm2pro::file_transfer::FILE_TRANSFER_SEED_PORT,
             probe_ports: true,
+            first_answer_limit: FIRST_ANSWER_LIMIT,
         }
     }
 }
@@ -160,6 +173,23 @@ fn port_listening(addr: SocketAddr) -> bool {
     }
 }
 
+/// Whether the first-answer gate opens: not one frame of any kind has
+/// arrived from the unit for longer than the limit.
+fn first_answer_gate_opened(frames_seen: usize, waited: Duration, limit: Duration) -> bool {
+    frames_seen == 0 && waited > limit
+}
+
+/// The conclusive line for a unit that takes the handshake and answers
+/// nothing: what a remote debugger needs first, with no secret in it.
+fn silent_unit_line(commands_sent: usize, waited: Duration) -> String {
+    format!(
+        "the unit answered nothing: {commands_sent} command(s) sent, no frame received in {} s; \
+         the link itself is up (the sends went out), so the unit's API is not answering - check \
+         that this is the MLM2XPRO on the link, that no other app holds it, and try Bluetooth mode",
+        waited.as_secs()
+    )
+}
+
 /// What [`connect`] ends with: the open dealer and everything the session and
 /// the trace need.
 pub struct LanConnection {
@@ -183,6 +213,13 @@ pub struct LanConnection {
     session_step: Option<super::trace::StepGuard>,
     pub serial: Option<String>,
     pub profile: Option<LinkProfile>,
+    /// Application frames received since the connect began, the sentinel's
+    /// announcement included: any one of them proves the unit's API speaks.
+    frames_seen: usize,
+    /// Commands sent to the unit, the connect's own `GetDeviceInfo` included.
+    commands_sent: usize,
+    /// The conclusive silence line was logged once per attempt.
+    no_answer_noted: bool,
 }
 
 impl Drop for LanConnection {
@@ -409,6 +446,10 @@ pub async fn connect(
         session_step,
         serial,
         profile,
+        frames_seen: 0,
+        // The connect's own GetDeviceInfo counts as a command sent.
+        commands_sent: usize::from(device_info_queried),
+        no_answer_noted: false,
     };
     Ok(connection)
 }
@@ -533,6 +574,7 @@ impl LanConnection {
         trace: &TraceLog,
     ) -> RunEnd {
         shared.session_changed(&self.session);
+        let opened_at = Instant::now();
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_ping = Instant::now();
@@ -600,6 +642,22 @@ impl LanConnection {
                         );
                         return RunEnd::Lost("the unit went silent".into());
                     }
+                    // The first-answer gate: the ZMTP keep-alives above can
+                    // go on for ever while the unit's API answers nothing, so
+                    // a unit that has not spoken a frame of its own within the
+                    // limit ends the attempt with a conclusive reason.
+                    if first_answer_gate_opened(
+                        self.frames_seen,
+                        opened_at.elapsed(),
+                        self.ports.first_answer_limit,
+                    ) {
+                        let line = silent_unit_line(self.commands_sent, opened_at.elapsed());
+                        trace.timeout("any answer from the unit", &line);
+                        shared.handle(Output::Notice(
+                            "The MLM2XPRO answered nothing on the link. See the trace log (Export Logs for Support), then try Bluetooth mode.".to_string(),
+                        ));
+                        return RunEnd::Lost(line);
+                    }
                     trace.repeat("link alive", "");
                     for output in self.session.tick(now) {
                         if let Flow::Stop(end) = self.handle_output(output, shared, trace) {
@@ -625,6 +683,7 @@ impl LanConnection {
                     trace.error("send", &format!("{e}"), None, "counting the link lost");
                     return RunEnd::Lost(format!("the unit stopped answering: {e}"));
                 }
+                self.commands_sent += 1;
                 sent_at.insert(seq, Instant::now());
             }
         }
@@ -632,6 +691,7 @@ impl LanConnection {
 
     /// Feed one frame to the session and handle its outputs.
     fn feed(&mut self, frame: Vec<u8>, shared: &Arc<Shared>, trace: &TraceLog) -> Flow {
+        self.frames_seen += 1;
         for output in self.session.on_message(&frame, Instant::now()) {
             match self.handle_output(output, shared, trace) {
                 Flow::Continue => {}
@@ -808,6 +868,25 @@ impl LanConnection {
                 );
                 Flow::Continue
             }
+            Output::Log(text) => {
+                // The first command that got no answer at all: state the
+                // counts once, so the log tells a unit that is slow apart from
+                // one whose API never answers.
+                if !self.no_answer_noted && text.starts_with("no answer to") {
+                    self.no_answer_noted = true;
+                    trace.error(
+                        "unit silence",
+                        &format!(
+                            "the unit answered none of the commands sent so far ({} sent, {} frame(s) received)",
+                            self.commands_sent, self.frames_seen
+                        ),
+                        None,
+                        "carrying on; the attempt ends if no frame arrives at all within the first-answer limit",
+                    );
+                }
+                shared.handle(Output::Log(text));
+                Flow::Continue
+            }
             Output::Lost(reason) => Flow::Stop(RunEnd::Lost(reason.to_string())),
             Output::Unusable(reason) => Flow::Stop(RunEnd::Unusable(reason)),
             output => {
@@ -960,5 +1039,33 @@ mod tests {
         let ports = LanPorts::default();
         assert_eq!((ports.rdc, ports.seed), (32501, 53560));
         assert_eq!((ports.files_data, ports.files_seed), (64646, 64660));
+        assert_eq!(ports.first_answer_limit, FIRST_ANSWER_LIMIT);
+    }
+
+    /// The gate needs total silence: one frame of any kind is an answer, and
+    /// so is any frame within the limit. The 2026-12-20 tester log ran 501 s
+    /// on a unit that answered nothing; with the gate it ends conclusive.
+    #[test]
+    fn the_first_answer_gate_needs_total_silence() {
+        let limit = Duration::from_secs(120);
+        assert!(first_answer_gate_opened(0, Duration::from_secs(121), limit));
+        assert!(!first_answer_gate_opened(
+            0,
+            Duration::from_secs(119),
+            limit
+        ));
+        assert!(
+            !first_answer_gate_opened(1, Duration::from_secs(9999), limit),
+            "one frame is an answer"
+        );
+    }
+
+    /// The conclusive line names the counts and carries no secret.
+    #[test]
+    fn the_silent_unit_line_names_the_counts() {
+        let line = silent_unit_line(8, Duration::from_secs(120));
+        assert!(line.contains("answered nothing"), "{line}");
+        assert!(line.contains("8 command(s) sent"), "{line}");
+        assert!(line.contains("120 s"), "{line}");
     }
 }

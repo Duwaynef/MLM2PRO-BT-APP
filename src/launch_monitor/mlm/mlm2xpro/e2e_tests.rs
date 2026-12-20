@@ -124,6 +124,10 @@ struct XproOpts {
     files: Vec<(String, Vec<u8>)>,
     /// `(CommandID, code)` the unit refuses with, instead of answering.
     refuse: Vec<(u64, i32)>,
+    /// Answer no application frame at all - no announcement, no results, no
+    /// events - while the ZMTP handshake still runs. The 2026-12-20 tester's
+    /// unit did exactly this.
+    silent: bool,
 }
 
 /// What the scripted unit records.
@@ -349,6 +353,11 @@ async fn run_xpro_device(
             // Client ZMTP control frames (keep-alive PINGs) are answered by
             // the transport itself; nothing to do here.
         }
+        if opts.silent {
+            // The silent unit: it read and counted everything above and
+            // answers none of it.
+            out_events.clear();
+        }
         for event in out_events {
             nonce += 1;
             send_message(&mut stream, &curve_box, nonce, &event_plain(&event)).await;
@@ -528,6 +537,7 @@ impl Harness {
             files_data: files_port,
             files_seed: files_seed_port,
             probe_ports: false,
+            ..LanPorts::default()
         };
         Harness {
             ctx,
@@ -993,6 +1003,49 @@ async fn a_lost_link_ends_the_attempt() {
     let end = h.run.take().expect("run").await.expect("no panic");
     assert!(matches!(end, RunEnd::Lost(_)), "{end:?}");
     assert!(h.log_text().contains("summary:"));
+}
+
+/// A unit that takes the handshake and answers nothing at all - the
+/// 2026-12-20 tester's MLM2XPRO: no announcement, no serial, no answer to
+/// authentication or to any command. The first-answer gate ends the attempt
+/// with a conclusive reason instead of letting it run on, and the log shows
+/// the unit did receive the commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unit_that_answers_nothing_ends_the_attempt() {
+    let mut h = Harness::start(
+        "silent-unit",
+        XproOpts {
+            silent: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    // The first command times out after 10 s, so the gate must outlast that
+    // for the one-shot silence line to be logged before the gate ends it.
+    h.ports.first_answer_limit = Duration::from_secs(12);
+    h.connect(None, None).await;
+    let end = wait_for(h.run.take().expect("a run"), Duration::from_secs(40))
+        .await
+        .expect("the run task must not panic");
+    match end {
+        RunEnd::Lost(reason) => {
+            assert!(reason.contains("answered nothing"), "{reason}");
+            assert!(reason.contains("no frame received"), "{reason}");
+        }
+        other => panic!("the gate must end a silent unit's attempt, got {other:?}"),
+    }
+    // The unit saw the sentinel and the commands; it answered none.
+    let log = h.log();
+    assert!(log.sentinels >= 1, "the sentinel reached the unit");
+    for id in [10026, 10001, 6000] {
+        assert!(log.ids().contains(&id), "command {id} reached the unit: {:?}", log.ids());
+    }
+    // The log carries the conclusive lines: the one-shot silence count and
+    // the gate's summary.
+    let text = h.log_text();
+    assert!(text.contains("answered none of the commands"), "{text}");
+    assert!(text.contains("answered nothing"), "{text}");
+    assert!(text.contains("summary:"), "{text}");
 }
 
 /// An unknown event neither breaks the session nor floods the log.
