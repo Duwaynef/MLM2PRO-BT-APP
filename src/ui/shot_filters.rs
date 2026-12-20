@@ -88,6 +88,19 @@ impl FilterColumn {
         }
     }
 
+    /// The condition a fresh rule on this column opens with. Every numeric
+    /// column — the Shot column and every measured value — opens on "at
+    /// least": its default value of 0 keeps every shot the column measured,
+    /// so a fresh rule narrows nothing until the user gives it a value that
+    /// means something. The Result text column compares one word, so it
+    /// opens on "is".
+    pub fn default_condition(self) -> Condition {
+        match self {
+            FilterColumn::Result => Condition::Is,
+            FilterColumn::Shot | FilterColumn::Metric(_) => Condition::AtLeast,
+        }
+    }
+
     /// The value a fresh rule on this column starts with.
     pub fn default_value(self) -> RuleValue {
         match self {
@@ -177,12 +190,13 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// A fresh rule: the Shot column, "is", zero.
+    /// A fresh rule: the Shot column, "at least", zero — the condition and
+    /// value the column opens with.
     pub fn new() -> Self {
         Self {
             column: FilterColumn::Shot,
-            condition: Condition::Is,
-            value: RuleValue::Number(0.0),
+            condition: FilterColumn::Shot.default_condition(),
+            value: FilterColumn::Shot.default_value(),
         }
     }
 
@@ -487,9 +501,11 @@ fn rule_row(ui: &mut egui::Ui, i: usize, rule: &mut Rule, remove: &mut Option<us
                         .selectable_value(&mut rule.column, column, column.label())
                         .changed()
                     {
-                        // A new column brings its own kind of value.
+                        // A new column brings its own kind of value and the
+                        // condition a fresh rule on it opens with: "at least"
+                        // for every numeric column, "is" for the Result text.
                         rule.value = column.default_value();
-                        rule.condition = Condition::Is;
+                        rule.condition = column.default_condition();
                     }
                 }
             })
@@ -941,6 +957,94 @@ mod tests {
                 "a {value} rule does not match {other}"
             );
         }
+    }
+
+    /// A fresh rule — and a rule whose column was changed — opens on "at
+    /// least" for every numeric column, the Shot column included; the Result
+    /// text column keeps "is" and stays inactive until a result is picked.
+    /// Existing rules keep their condition, and the value's shape follows
+    /// every change.
+    #[test]
+    fn fresh_rules_and_column_changes_open_on_at_least() {
+        // A fresh rule: the Shot column, "at least", zero.
+        let rule = Rule::new();
+        assert_eq!(rule.column, FilterColumn::Shot);
+        assert_eq!(rule.condition, Condition::AtLeast);
+        assert_eq!(rule.value, RuleValue::Number(0.0));
+        // "at least 0" keeps every numbered shot: a fresh rule narrows
+        // nothing until the user gives it a value that means something.
+        assert!(rule.matches(&shot("7I", "Good", 1)));
+        assert!(rule.matches(&shot("DR", "Good", 999)));
+
+        // Every numeric column — the Shot column included — opens on "at
+        // least"; the Result text column keeps "is".
+        for column in FilterColumn::all() {
+            let want = match column {
+                FilterColumn::Result => Condition::Is,
+                _ => Condition::AtLeast,
+            };
+            assert_eq!(column.default_condition(), want, "{column:?}");
+        }
+
+        // The column-change reset: the value takes the new column's shape
+        // and the condition the column opens with — Result to Shot and
+        // back.
+        let mut rule = number_rule(
+            FilterColumn::Result,
+            Condition::IsNot,
+            RuleValue::Text("Bad".into()),
+        );
+        rule.column = FilterColumn::Shot;
+        rule.value = FilterColumn::Shot.default_value();
+        rule.condition = FilterColumn::Shot.default_condition();
+        assert_eq!(rule.value, RuleValue::Number(0.0));
+        assert_eq!(rule.condition, Condition::AtLeast);
+        assert!(rule.matches(&shot("7I", "Bad", 1)));
+        rule.column = FilterColumn::Result;
+        rule.value = FilterColumn::Result.default_value();
+        rule.condition = FilterColumn::Result.default_condition();
+        assert_eq!(rule.value, RuleValue::Text(String::new()));
+        assert_eq!(rule.condition, Condition::Is);
+        assert!(!rule.is_active(), "a fresh Result rule filters nothing yet");
+
+        // The condition's own conversion keeps the shapes true: a text value
+        // under a numeric column's "at least" becomes the column's number.
+        assert_eq!(
+            value_for_condition(
+                FilterColumn::Shot,
+                Condition::AtLeast,
+                &RuleValue::Text("x".into())
+            ),
+            RuleValue::Number(0.0)
+        );
+
+        // Existing rules keep what they were: an "is" rule still compares
+        // equal, and a directional column still reads its side under "is".
+        let is_40 = number_rule(
+            FilterColumn::Shot,
+            Condition::Is,
+            RuleValue::Number(40.0),
+        );
+        assert!(is_40.matches(&shot("7I", "Good", 40)));
+        assert!(!is_40.matches(&shot("7I", "Good", 41)));
+        let mut s = shot("7I", "Good", 1);
+        s.hla = -2.5;
+        let left = number_rule(
+            FilterColumn::Metric(shot_metrics::MetricId::LaunchH),
+            Condition::Is,
+            RuleValue::Side(LeftRight::Left),
+        );
+        assert!(left.matches(&s));
+        // Under "at least" the directional column reads its number: the
+        // side becomes the column's own number when the condition changes.
+        assert_eq!(
+            value_for_condition(
+                FilterColumn::Metric(shot_metrics::MetricId::LaunchH),
+                Condition::AtLeast,
+                &RuleValue::Side(LeftRight::Right)
+            ),
+            RuleValue::Number(0.0)
+        );
     }
 
     /// The direction values: "is L" keeps the negative (left) ones, "is R"
