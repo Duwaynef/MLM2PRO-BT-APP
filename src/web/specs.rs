@@ -427,6 +427,15 @@ fn build() -> Vec<Spec> {
             stored: Stored::Text(spin.name_for_web()),
         })
         .collect();
+    let sgo_hand: Vec<Choice> = crate::launch_monitor::sgo::settings::HandSelection::ALL
+        .into_iter()
+        .map(|hand| Choice {
+            id: hand.name_for_web(),
+            label: hand.label(),
+            label_path: None,
+            stored: Stored::Text(hand.name_for_web()),
+        })
+        .collect();
     let theme: Vec<Choice> = crate::settings::AppTheme::ALL
         .into_iter()
         .map(|t| Choice {
@@ -1258,6 +1267,18 @@ fn build() -> Vec<Spec> {
             None,
             false,
             "",
+        ),
+        spec(
+            "sgoHand",
+            "/Monitors/SquareGolf/Hand",
+            "Hand",
+            Kind::Choice(sgo_hand),
+            "monitor",
+            Some(K::Sgo),
+            None,
+            false,
+            "Right or Left overrides the hand the simulator reports, for \
+             the club and the alignment stick.",
         ),
         spec(
             "sgoSendClub",
@@ -2616,6 +2637,7 @@ pub static LAYOUT: [PageDef; 27] = [
                     "mlm2xproBall",
                     "mlm2proTracking",
                     "sgoSpin",
+                    "sgoHand",
                     "mlm2xproBarometer",
                     "mlm2xproTemperature",
                     "mlm2xproSleep",

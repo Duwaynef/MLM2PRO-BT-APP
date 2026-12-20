@@ -152,7 +152,8 @@ impl Shared {
             club: sgo
                 .send_club_selection
                 .then(|| inner.player.club.unwrap_or(DEFAULT_CLUB)),
-            handed: inner.player.handed,
+            // The setting overrides what the simulator reports.
+            handed: sgo.hand.resolve(inner.player.handed),
             spin: sgo.spin_source.into(),
             wait_for_club: settings.open_connect.wait_for_club_data && !split,
         }
@@ -720,7 +721,7 @@ impl SgoMonitor {
 #[cfg(test)]
 mod tests {
     use super::super::protocol::fixtures;
-    use super::super::settings::SpinSource;
+    use super::super::settings::{HandSelection, SpinSource};
     use super::*;
     use crate::launch_monitor::sgo::protocol::SpinMode;
     use crate::launch_monitor::ChargeState;
@@ -982,6 +983,32 @@ mod tests {
         monitor.disconnect().await;
         assert!(!shared.desired().armed);
         assert!(!shared.lock().stay_connected, "until the user connects");
+    }
+
+    #[tokio::test]
+    async fn the_hand_setting_overrides_what_the_simulator_reports() {
+        let f = Fixture::new();
+        let shared = &f.monitor.shared;
+        f.monitor.sync_player("PT", "RIGHT");
+        assert_eq!(shared.desired().handed, Handed::Right);
+
+        shared.ctx.update_settings(|s| {
+            s.monitors.sgo.hand = HandSelection::Left;
+        });
+        assert_eq!(shared.desired().handed, Handed::Left, "the override wins");
+
+        // Back to the simulator's hand, which it last reported as right.
+        shared.ctx.update_settings(|s| {
+            s.monitors.sgo.hand = HandSelection::FollowSimulator;
+        });
+        assert_eq!(shared.desired().handed, Handed::Right);
+
+        // The override holds when the simulator says nothing either.
+        shared.ctx.update_settings(|s| {
+            s.monitors.sgo.hand = HandSelection::Left;
+        });
+        f.monitor.sync_player("", "");
+        assert_eq!(shared.desired().handed, Handed::Left);
     }
 
     #[tokio::test]

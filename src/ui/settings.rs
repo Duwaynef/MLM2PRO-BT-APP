@@ -4117,6 +4117,7 @@ mod tests {
             "Import Settings...",
             "Bottom Right",
             "Spin:",
+            "Hand:",
             "Send Selected Club to Launch Monitor",
             "Ignore Full Shots Without Spin",
             "Show Ball Position While Placing the Ball",

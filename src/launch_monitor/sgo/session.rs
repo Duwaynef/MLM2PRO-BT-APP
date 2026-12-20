@@ -116,6 +116,8 @@ pub struct Session {
     arm_requests_seen: u32,
     /// The unit was told to look for the alignment stick.
     aligning: bool,
+    /// The hand the unit was last told the stick lies for, while aligning.
+    align_hand: Option<Handed>,
     stick: Option<Stick>,
 
     state: DeviceState,
@@ -150,6 +152,7 @@ impl Session {
             detect_sent: None,
             arm_requests_seen: desired.arm_requests,
             aligning: false,
+            align_hand: None,
             stick: None,
             state: DeviceState::None,
             ball: BallStatus::Missing,
@@ -246,9 +249,11 @@ impl Session {
             self.detect_sent = None;
             if align {
                 let hand = self.desired.handed;
+                self.align_hand = Some(hand);
                 self.push(Command::SelectClub(ALIGNMENT_STICK, hand));
                 self.send_align();
             } else {
+                self.align_hand = None;
                 self.push(Command::EndAlign);
                 if self.desired.club.is_none() {
                     // It must not go on looking for the stick.
@@ -258,6 +263,13 @@ impl Session {
             }
         }
         if align {
+            // A hand change while the stick is measured re-tells the unit
+            // which way it lies.
+            let hand = self.desired.handed;
+            if self.align_hand != Some(hand) {
+                self.align_hand = Some(hand);
+                self.push(Command::SelectClub(ALIGNMENT_STICK, hand));
+            }
             return;
         }
         let mut detect_again = false;
@@ -742,6 +754,51 @@ mod tests {
         assert_eq!(sim.sent(0x82), [[1, 7, 0]]);
         assert_eq!(sim.sent(0x81), [[1, 0x11, 0]]);
         assert_eq!(sim.session.stick(), None);
+    }
+
+    #[test]
+    fn a_hand_change_while_aligning_re_tells_the_unit() {
+        let mut sim = Sim::new(
+            Model::Home,
+            Some(NEW),
+            Desired {
+                aligning: true,
+                ..desired()
+            },
+        );
+        sim.run(secs(1));
+        // The stick, right-handed: what the simulator says.
+        assert_eq!(sim.sent(0x82), [[0, 8, 0]]);
+
+        // The user overrides the hand while the stick is measured.
+        sim.written.clear();
+        sim.session.set_desired(Desired {
+            aligning: true,
+            handed: Handed::Left,
+            ..desired()
+        });
+        sim.run(secs(1));
+        assert_eq!(sim.sent(0x82), [[0, 8, 1]], "the stick, left-handed");
+
+        // The same wanted state again sends nothing.
+        sim.written.clear();
+        sim.session.set_desired(Desired {
+            aligning: true,
+            handed: Handed::Left,
+            ..desired()
+        });
+        sim.run(secs(1));
+        assert!(sim.sent(0x82).is_empty());
+
+        // Leaving alignment tells it the hand with the club it goes back to.
+        sim.written.clear();
+        sim.session.set_desired(Desired {
+            club: Some(Club::Iron(7)),
+            handed: Handed::Left,
+            ..desired()
+        });
+        sim.run(secs(1));
+        assert_eq!(sim.sent(0x82), [[7, 6, 1]]);
     }
 
     #[test]

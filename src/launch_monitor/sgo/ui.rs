@@ -3,7 +3,7 @@
 use super::align_view::AlignView;
 use super::ball_view::{self, BallView};
 use super::protocol::SpinMode;
-use super::settings::{ModelSelection, SpinSource};
+use super::settings::{HandSelection, ModelSelection, SpinSource};
 use super::state::{ConnectedUnit, SgoState};
 use crate::launch_monitor::{
     ConnectionSlot, LaunchMonitorKind, MonitorUiContext, MonitorUiPanel, SectionState,
@@ -95,6 +95,30 @@ impl MonitorUiPanel for SgoPanel {
             &["/Monitors/SquareGolf/SpinSource"],
             "",
         );
+        let hand_label = draft.monitors.sgo.hand.label().to_string();
+        let (_, slot) = setting_row(ui, "Hand:", |ui| {
+            combo(ui, "sgo_hand", &hand_label, form::MENU_WIDTH, |ui| {
+                for hand in HandSelection::ALL {
+                    ui.selectable_value(&mut draft.monitors.sgo.hand, hand, hand.label());
+                }
+            })
+            .on_hover_text(
+                "Right or Left overrides the hand the simulator reports, for \
+                 everything the app sends the unit: the club and the alignment \
+                 stick.",
+            );
+        });
+        restore_in(
+            ui,
+            slot,
+            cx.ctx,
+            &cx.state.settings,
+            edit.json,
+            draft,
+            edit.undo,
+            &["/Monitors/SquareGolf/Hand"],
+            "",
+        );
         if draft.monitors.sgo.model != before.model {
             note(ui, "A new model setting applies the next time you connect.");
         }
@@ -105,6 +129,7 @@ impl MonitorUiPanel for SgoPanel {
     fn connection_restore(&self) -> &'static [&'static str] {
         &[
             "/Monitors/SquareGolf/SpinSource",
+            "/Monitors/SquareGolf/Hand",
             "/Monitors/SquareGolf/SendClubSelection",
             "/Monitors/SquareGolf/DiscardShotsWithoutSpin",
             "/Monitors/SquareGolf/ShowBallPosition",

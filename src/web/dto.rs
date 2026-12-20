@@ -929,6 +929,18 @@ impl WebName for crate::launch_monitor::sgo::settings::SpinSource {
     }
 }
 
+impl WebName for crate::launch_monitor::sgo::settings::HandSelection {
+    /// The serde names of the enum: what `write_path` takes and the desktop
+    /// stores.
+    fn name_for_web(self) -> &'static str {
+        match self {
+            Self::FollowSimulator => "FollowSimulator",
+            Self::Right => "Right",
+            Self::Left => "Left",
+        }
+    }
+}
+
 impl WebName for crate::settings::RapsodoModel {
     /// The serde names of the enum: what `write_path` takes and the desktop
     /// stores.

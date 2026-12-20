@@ -1048,6 +1048,11 @@ fn control_label(path: &str, stored: &str) -> Option<String> {
                 serde_json::from_value(stored).ok()?;
             Some(ball.label().to_string())
         }
+        "/Monitors/SquareGolf/Hand" => {
+            let hand: crate::launch_monitor::sgo::settings::HandSelection =
+                serde_json::from_value(stored).ok()?;
+            Some(hand.label().to_string())
+        }
         "/Video/ReplayView" | "/Video/PopupView" => {
             let angle: ReplayAngle = serde_json::from_value(stored).ok()?;
             Some(angle.setting_label().to_string())
@@ -1705,6 +1710,11 @@ mod tests {
                 }
                 "/Monitors/Mlm2xPro/BallType" => {
                     crate::launch_monitor::mlm2xpro::settings::BallType::default()
+                        .label()
+                        .to_string()
+                }
+                "/Monitors/SquareGolf/Hand" => {
+                    crate::launch_monitor::sgo::settings::HandSelection::default()
                         .label()
                         .to_string()
                 }

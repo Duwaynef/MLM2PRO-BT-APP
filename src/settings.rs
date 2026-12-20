@@ -2379,6 +2379,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/Monitors/Mlm2Pro/WifiSsid" => "Wi-Fi Network Name",
         "/Monitors/Mlm2Pro/WifiPassword" => "Wi-Fi Password",
         "/Monitors/SquareGolf/SpinSource" => "Spin",
+        "/Monitors/SquareGolf/Hand" => "Hand",
         "/Monitors/SquareGolf/SendClubSelection" => "Send Selected Club to Launch Monitor",
         "/Monitors/SquareGolf/DiscardShotsWithoutSpin" => "Ignore Full Shots Without Spin",
         "/Monitors/SquareGolf/ShowBallPosition" => "Show Ball Position While Placing the Ball",
@@ -2757,7 +2758,7 @@ pub(crate) mod distinctive {
     };
     use crate::launch_monitor::mlm2pro::{ConnectionMode, WifiMode};
     use crate::launch_monitor::mlm2xpro::settings::BallType;
-    use crate::launch_monitor::sgo::settings::{ModelSelection, SpinSource};
+    use crate::launch_monitor::sgo::settings::{HandSelection, ModelSelection, SpinSource};
     use crate::launch_monitor::LaunchMonitorKind;
     use crate::putting_tracker::NativePuttingConfig;
 
@@ -2897,6 +2898,7 @@ pub(crate) mod distinctive {
         s.monitors.active_monitor = LaunchMonitorKind::Sgo;
         s.monitors.sgo.model = ModelSelection::Omni;
         s.monitors.sgo.spin_source = SpinSource::Calculated;
+        s.monitors.sgo.hand = HandSelection::Left;
         s.monitors.sgo.send_club_selection = false;
         s.monitors.sgo.discard_shots_without_spin = true;
         s.monitors.sgo.show_ball_position = false;
@@ -5266,6 +5268,7 @@ mod tests {
             ("/Monitors/Mlm2Pro/WifiPassword", "typed-pass".into()),
             // Square Golf.
             ("/Monitors/SquareGolf/SpinSource", "Calculated".into()),
+            ("/Monitors/SquareGolf/Hand", "Left".into()),
             (
                 "/Monitors/SquareGolf/SendClubSelection",
                 false.into(),
