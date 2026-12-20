@@ -311,17 +311,17 @@ fn left_panel(
             section_head(ui, "Remote");
             // The three switches write straight to the section: they are the
             // section's own fields, not card changes.
-            let mut enabled = settings.enabled;
-            if ui.toggle_value(&mut enabled, "Enabled").changed() {
-                update_remote(shared, |s| s.enabled = enabled);
+            let enabled = settings.enabled;
+            if switch_row(ui, "Enabled", enabled, &palette) {
+                update_remote(shared, |s| s.enabled = !enabled);
             }
-            let mut auto = settings.auto_select;
-            if ui.toggle_value(&mut auto, "Auto-select layout").changed() {
-                update_remote(shared, |s| s.auto_select = auto);
+            let auto = settings.auto_select;
+            if switch_row(ui, "Auto-select layout", auto, &palette) {
+                update_remote(shared, |s| s.auto_select = !auto);
             }
-            let mut front = settings.bring_to_front;
-            if ui.toggle_value(&mut front, "Bring simulator to front").changed() {
-                update_remote(shared, |s| s.bring_to_front = front);
+            let front = settings.bring_to_front;
+            if switch_row(ui, "Bring simulator to front", front, &palette) {
+                update_remote(shared, |s| s.bring_to_front = !front);
             }
             ui.weak("Left-handed is a phone setting, not here.");
             ui.separator();
@@ -672,6 +672,42 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
     }
 
     PreviewBoxes { bands, flow_cards, aim_cells }
+}
+
+/// One settings row in the mockup's style: label at the left, an
+/// iOS-style switch at the right (accent track when on, card track with a
+/// border when off, the theme's text colour as the knob). Returns whether
+/// the user flipped the switch; the caller writes the new value.
+pub fn switch_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    on: bool,
+    palette: &theme::Palette,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The phone mockup's 47x28 switch, scaled to the column.
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(40.0, 22.0), egui::Sense::click());
+            let track = if on { palette.accent } else { palette.card };
+            ui.painter().rect_filled(rect, 11.0, track);
+            if !on {
+                ui.painter().rect_stroke(
+                    rect,
+                    11.0,
+                    egui::Stroke::new(1.0_f32, palette.border),
+                    egui::StrokeKind::Middle,
+                );
+            }
+            let cx = if on { rect.right() - 11.0 } else { rect.left() + 11.0 };
+            ui.painter()
+                .circle_filled(egui::pos2(cx, rect.center().y), 9.0, palette.text);
+            clicked = response.clicked();
+        });
+    });
+    clicked
 }
 
 /// Draw one card: the frame, the glyph tinted by its colour, the label, the

@@ -13,7 +13,7 @@ use crate::remote::settings::RemoteSettings;
 use crate::ui::theme;
 
 use super::glyphs;
-use super::{Picker, RemoteEditor, Selection, KeyField};
+use super::{switch_row, Picker, RemoteEditor, Selection, KeyField};
 
 /// The pickers' fixed width, so a long key list cannot widen the window.
 const PICKER_W: f32 = 300.0;
@@ -137,10 +137,10 @@ pub fn show(
                 });
             });
             // Show label.
-            let mut show_label = card.show_label;
-            if ui.toggle_value(&mut show_label, "Show label").changed() {
+            let show_label = card.show_label;
+            if switch_row(ui, "Show label", show_label, &palette) {
                 state.push_op(patch(layout.clone(), action.clone(), CardPatch {
-                    show_label: Some(show_label),
+                    show_label: Some(!show_label),
                     ..Default::default()
                 }));
             }
@@ -148,7 +148,9 @@ pub fn show(
             ui.horizontal(|ui| {
                 ui.label("Size");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for size in [CardSize::Small, CardSize::Wide, CardSize::Large] {
+                    // Right-to-left adds the right-most first: Large, Wide,
+                    // Small read left-to-right like the mockup.
+                    for size in [CardSize::Large, CardSize::Wide, CardSize::Small] {
                         if ui
                             .selectable_label(card.size == size, size.name())
                             .clicked()
@@ -166,7 +168,7 @@ pub fn show(
             ui.horizontal(|ui| {
                 ui.label("Color");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for color in CardColor::ALL {
+                    for color in CardColor::ALL.iter().rev().copied() {
                         let tint = glyphs::tint(color, &palette);
                         let (rect, response) =
                             ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
@@ -187,12 +189,11 @@ pub fn show(
             ui.add_space(6.0);
             // Double tap.
             let double_on = card.double_tap.is_some();
-            let mut on = double_on;
-            if ui.toggle_value(&mut on, "Double tap").changed() {
-                let value = if on {
-                    Some(Some(DoubleTap { interval_ms: DEFAULT_DOUBLE_TAP_INTERVAL_MS }))
-                } else {
+            if switch_row(ui, "Double tap", double_on, &palette) {
+                let value = if double_on {
                     Some(None)
+                } else {
+                    Some(Some(DoubleTap { interval_ms: DEFAULT_DOUBLE_TAP_INTERVAL_MS }))
                 };
                 state.push_op(patch(layout.clone(), action.clone(), CardPatch {
                     double_tap: value,
@@ -224,9 +225,9 @@ pub fn show(
             ui.add_space(6.0);
             // Hold.
             let hold = card.hold;
-            let mut on = !matches!(hold, HoldMode::Off);
-            if ui.toggle_value(&mut on, "Hold").changed() {
-                let value = if on { HoldMode::KeepDown } else { HoldMode::Off };
+            let hold_on = !matches!(hold, HoldMode::Off);
+            if switch_row(ui, "Hold", hold_on, &palette) {
+                let value = if hold_on { HoldMode::Off } else { HoldMode::KeepDown };
                 state.push_op(patch(layout.clone(), action.clone(), CardPatch {
                     hold: Some(value),
                     ..Default::default()
@@ -236,13 +237,7 @@ pub fn show(
                 ui.horizontal(|ui| {
                     ui.label("When held");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let keep = matches!(hold, HoldMode::KeepDown);
-                        if ui.selectable_label(keep, "Keep down").clicked() && !keep {
-                            state.push_op(patch(layout.clone(), action.clone(), CardPatch {
-                                hold: Some(HoldMode::KeepDown),
-                                ..Default::default()
-                            }));
-                        }
+                        // Right-to-left adds the right-most first.
                         let send = matches!(hold, HoldMode::SendAfter { .. });
                         if ui.selectable_label(send, "Send a key").clicked() && !send {
                             let key = KeyCombo::parse("ctrl+m").ok();
@@ -251,6 +246,13 @@ pub fn show(
                                     delay_ms: DEFAULT_HOLD_DELAY_MS,
                                     key: key.unwrap_or(KeyCombo::parse("space").expect("space")),
                                 }),
+                                ..Default::default()
+                            }));
+                        }
+                        let keep = matches!(hold, HoldMode::KeepDown);
+                        if ui.selectable_label(keep, "Keep down").clicked() && !keep {
+                            state.push_op(patch(layout.clone(), action.clone(), CardPatch {
+                                hold: Some(HoldMode::KeepDown),
                                 ..Default::default()
                             }));
                         }
