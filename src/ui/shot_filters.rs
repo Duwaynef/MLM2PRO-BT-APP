@@ -532,25 +532,35 @@ fn rule_row(ui: &mut egui::Ui, i: usize, rule: &mut Rule, remove: &mut Option<us
 /// filtering by what it shows.
 fn value_editor(ui: &mut egui::Ui, i: usize, rule: &mut Rule) {
     match rule.column {
-        FilterColumn::Result => match &mut rule.value {
-            RuleValue::Text(text) => {
-                ui.add(
-                    egui::TextEdit::singleline(text)
-                        .hint_text("value")
-                        .desired_width(160.0),
-                );
-            }
-            _ => {
+        FilterColumn::Result => {
+            // The result is one of the values the app's own code produces —
+            // a drop-down of exactly that set, never free typing.
+            if !matches!(rule.value, RuleValue::Text(_)) {
                 rule.value = FilterColumn::Result.default_value();
-                if let RuleValue::Text(text) = &mut rule.value {
-                    ui.add(
-                        egui::TextEdit::singleline(text)
-                            .hint_text("value")
-                            .desired_width(160.0),
-                    );
-                }
             }
-        },
+            let current = match &rule.value {
+                RuleValue::Text(t) => t.clone(),
+                _ => String::new(),
+            };
+            let label = if current.trim().is_empty() {
+                "value".to_string()
+            } else {
+                current.clone()
+            };
+            egui::ComboBox::from_id_salt(("filter_result", i))
+                .width(160.0)
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    for option in crate::open_connect::RESULT_VALUES {
+                        let selected = current.eq_ignore_ascii_case(option);
+                        if ui.selectable_label(selected, option).clicked() {
+                            rule.value = RuleValue::Text(option.to_string());
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("The result a shot must have; the app only ever produces these");
+        }
         _ => {
             rule.value = value_for_condition(rule.column, rule.condition, &rule.value);
             if rule.column.has_direction() && rule.condition == Condition::Is {
@@ -905,6 +915,32 @@ mod tests {
         assert!(!number_rule(col, Condition::IsNot, RuleValue::Text("Good".into())).matches(&s));
         // A number condition never applies to the text.
         assert!(!number_rule(col, Condition::AtLeast, RuleValue::Number(0.0)).matches(&s));
+    }
+
+    /// The Result drop-down offers exactly the results the app produces, and
+    /// a rule built from that drop-down matches the shots carrying those
+    /// results — and only those.
+    #[test]
+    fn result_drop_down_offers_the_produced_results() {
+        use crate::open_connect::RESULT_VALUES;
+        for value in RESULT_VALUES {
+            let s = shot("7I", value, 1);
+            let rule = number_rule(
+                FilterColumn::Result,
+                Condition::Is,
+                RuleValue::Text(value.to_string()),
+            );
+            assert!(rule.matches(&s), "a {value} rule matches a {value} shot");
+            let other = if value == crate::open_connect::RESULT_SUCCESS {
+                crate::open_connect::RESULT_FAIL
+            } else {
+                crate::open_connect::RESULT_SUCCESS
+            };
+            assert!(
+                !rule.matches(&shot("7I", other, 2)),
+                "a {value} rule does not match {other}"
+            );
+        }
     }
 
     /// The direction values: "is L" keeps the negative (left) ones, "is R"

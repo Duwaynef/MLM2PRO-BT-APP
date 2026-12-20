@@ -13,7 +13,7 @@ use super::discovery::{
 use super::incoming::Incoming;
 use super::protocol::{
     build_sgo_keepalive_message, shot_record_from_msg, JsonObjectFramer, OpenConnectApiMessage,
-    OpenConnectApiResponse, MAX_JSON_FRAME_BYTES,
+    OpenConnectApiResponse, MAX_JSON_FRAME_BYTES, RESULT_FAIL, RESULT_SUCCESS,
 };
 use super::relay::OpenConnectRelay;
 use crate::launch_monitor::{ArmIntent, MonitorCommand};
@@ -1807,7 +1807,7 @@ impl OpenConnectManager {
     fn note_send_failed(&mut self, msg: &OpenConnectApiMessage) {
         self.ctx.logger.error("Second attempt failed...");
         self.ctx
-            .record_shot(shot_record_from_msg(msg, &self.ctx, "Fail"));
+            .record_shot(shot_record_from_msg(msg, &self.ctx, RESULT_FAIL));
         self.ctx
             .set_gspro_status("DISCONNECTED, FAILED TO SEND SHOT");
     }
@@ -2001,7 +2001,7 @@ impl OpenConnectManager {
                 "OpenConnectTCPClient: Ignoring invalid/non-positive ball speed ({ball_speed}); marking LM misread."
             ));
             self.ctx
-                .record_shot(shot_record_from_msg(&msg, &self.ctx, "Fail"));
+                .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
             if self.is_connected() {
                 self.ctx
                     .set_gspro_status("CONNECTED, SHOT NOT READ, HIT AGAIN");
@@ -2031,7 +2031,7 @@ impl OpenConnectManager {
                     msg.shot_number
                 ));
                 self.ctx
-                    .record_shot(shot_record_from_msg(&msg, &self.ctx, "Fail"));
+                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
                 if self.is_connected() {
                     self.ctx.set_gspro_status("CONNECTED, SHOT NOT SENT");
                 }
@@ -2042,7 +2042,7 @@ impl OpenConnectManager {
                     "OpenConnectTCPClient: Failed to serialize shot payload: {e}"
                 ));
                 self.ctx
-                    .record_shot(shot_record_from_msg(&msg, &self.ctx, "Fail"));
+                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
                 return;
             }
         };
@@ -2054,7 +2054,7 @@ impl OpenConnectManager {
             self.ctx.logger.info("message successfully sent!");
             self.remember_sent(&msg);
             self.ctx
-                .record_shot(shot_record_from_msg(&msg, &self.ctx, "Success"));
+                .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_SUCCESS));
             self.ctx.set_gspro_status("CONNECTED, SHOT SENT!");
             return;
         }
@@ -2083,7 +2083,7 @@ impl OpenConnectManager {
             self.ctx.logger.info("Second attempt worked!");
             self.remember_sent(&msg);
             self.ctx
-                .record_shot(shot_record_from_msg(&msg, &self.ctx, "Success"));
+                .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_SUCCESS));
             self.ctx.set_gspro_status("CONNECTED, SHOT SENT!");
         } else {
             self.note_send_failed(&msg);
@@ -2096,7 +2096,7 @@ impl OpenConnectManager {
         match self.try_send_pureplay_shot(&msg) {
             PureplaySend::Sent => return,
             PureplaySend::Refused(reason) => {
-                self.ctx.record_shot(shot_record_from_msg(&msg, &self.ctx, "Fail"));
+                self.ctx.record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
                 self.ctx.show_snackbar(
                     format!("Tournament Mode: shot not sent - {reason}"),
                     6,
@@ -2134,7 +2134,7 @@ impl OpenConnectManager {
                         msg.shot_number
                     ));
                     self.ctx
-                        .record_shot(shot_record_from_msg(&msg, &self.ctx, "Fail"));
+                        .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
                     if self.is_connected() {
                         self.ctx.set_gspro_status("CONNECTED, SHOT NOT SENT");
                     }
@@ -2156,7 +2156,7 @@ impl OpenConnectManager {
                 self.ctx.logger.info("Second attempt worked!");
                 self.remember_sent(&msg);
                 self.ctx
-                    .record_shot(shot_record_from_msg(&msg, &self.ctx, "Success"));
+                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_SUCCESS));
                 self.ctx.set_gspro_status("CONNECTED, SHOT SENT!");
             } else {
                 self.note_send_failed(&msg);
@@ -2169,7 +2169,7 @@ impl OpenConnectManager {
                 self.ctx.logger.info("Second attempt worked!");
             }
             PureplaySend::Refused(reason) => {
-                self.ctx.record_shot(shot_record_from_msg(&msg, &self.ctx, "Fail"));
+                self.ctx.record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
                 self.ctx.show_snackbar(
                     format!("Tournament Mode: shot not sent - {reason}"),
                     6,
@@ -2181,7 +2181,7 @@ impl OpenConnectManager {
             PureplaySend::Failed => {
                 self.ctx.logger.error("Second attempt failed...");
                 self.ctx
-                    .record_shot(shot_record_from_msg(&msg, &self.ctx, "Fail"));
+                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
                 self.ctx
                     .set_gspro_status("DISCONNECTED, FAILED TO SEND SHOT");
             }
@@ -2230,7 +2230,7 @@ impl OpenConnectManager {
         self.ctx.logger.info("message successfully sent!");
         self.remember_sent(msg);
         self.ctx
-            .record_shot(shot_record_from_msg(msg, &self.ctx, "Success"));
+            .record_shot(shot_record_from_msg(msg, &self.ctx, RESULT_SUCCESS));
         self.ctx.set_gspro_status("CONNECTED, SHOT SENT!");
         // The host acknowledges with SetDetect(0); note the time now.
         if let Ok(mut last) = self.last_shot_time.lock() {

@@ -1519,7 +1519,7 @@ mod tests {
         assert!(sent_club.path.is_none(), "the club path comes later");
 
         // Stored the way the backend stores it, so the attach finds it.
-        let record = crate::open_connect::shot_record_from_msg(&shot, &ctx, "Success");
+        let record = crate::open_connect::shot_record_from_msg(&shot, &ctx, crate::open_connect::RESULT_SUCCESS);
         ctx.record_shot(record);
 
         client.on_club_data_summary(ClubDataSummary {

@@ -834,7 +834,7 @@ mod tests {
         assert!(message.club_data.is_none(), "no club data in the packet");
 
         // The backend stores it; then the club data follows.
-        ctx.record_shot(crate::open_connect::shot_record_from_msg(&message, &ctx, "Success"));
+        ctx.record_shot(crate::open_connect::shot_record_from_msg(&message, &ctx, crate::open_connect::RESULT_SUCCESS));
         let outputs = session.on_notification(&fixtures::home_club(), now);
         assert!(matches!(outputs[..], [Output::LateClub(_)]));
         for output in outputs {

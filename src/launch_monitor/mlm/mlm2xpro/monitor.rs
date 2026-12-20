@@ -1377,7 +1377,7 @@ mod tests {
         // A PT-selected shot, with the unit told the driver, stores PT.
         monitor.sync_player("PT", "");
         let message = f.shot().expect("the shot goes out");
-        let record = crate::open_connect::shot_record_from_msg(&message, &f.ctx, "Success");
+        let record = crate::open_connect::shot_record_from_msg(&message, &f.ctx, crate::open_connect::RESULT_SUCCESS);
         assert_eq!(record.club, "PT");
     }
 
@@ -1409,7 +1409,7 @@ mod tests {
         assert_eq!(club.speed, 94.0);
 
         // The backend stores it; then the club data follows.
-        ctx.record_shot(crate::open_connect::shot_record_from_msg(&message, &ctx, "Success"));
+        ctx.record_shot(crate::open_connect::shot_record_from_msg(&message, &ctx, crate::open_connect::RESULT_SUCCESS));
         let outputs = session.on_message(
             &fixtures::event(
                 2021,

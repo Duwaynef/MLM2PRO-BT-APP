@@ -721,6 +721,22 @@ pub fn normalize_handed(raw: &str) -> String {
     }
 }
 
+/// The results the app's own code stamps a shot with: what the simulator or
+/// the launch monitor reported ([`RESULT_SUCCESS`], [`RESULT_FAIL`]) and the
+/// relay shots' mark ([`crate::state::RELAYED_RESULT`]). Every producer of a
+/// shot record uses these, so the set stays true.
+pub const RESULT_SUCCESS: &str = "Success";
+pub const RESULT_FAIL: &str = "Fail";
+
+/// Every result a shot can carry, in the order the Shot Data filter's
+/// Result drop-down lists them: nothing else is ever produced, so nothing
+/// else is offered.
+pub const RESULT_VALUES: [&str; 3] = [
+    RESULT_SUCCESS,
+    RESULT_FAIL,
+    crate::state::RELAYED_RESULT,
+];
+
 pub fn shot_record_from_msg(
     msg: &OpenConnectApiMessage,
     ctx: &SharedContext,
@@ -870,6 +886,23 @@ impl JsonObjectFramer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Result drop-down lists exactly the results the app's own code
+    /// produces — Success, Fail and the relay's mark — and nothing else. It
+    /// is built from the same constants the producers stamp a shot with, so
+    /// pinning it here keeps the drop-down and the producers from drifting
+    /// apart.
+    #[test]
+    fn result_values_are_exactly_the_produced_set() {
+        assert_eq!(
+            RESULT_VALUES,
+            [RESULT_SUCCESS, RESULT_FAIL, crate::state::RELAYED_RESULT]
+        );
+        assert_eq!(RESULT_SUCCESS, "Success");
+        assert_eq!(RESULT_FAIL, "Fail");
+        assert_eq!(crate::state::RELAYED_RESULT, "Relayed");
+        assert_eq!(RESULT_VALUES.len(), 3);
+    }
 
     #[test]
     fn framer_handles_nested_object_split_after_inner_brace() {
