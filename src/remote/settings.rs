@@ -5,7 +5,8 @@
 //! - `Enabled` (off by default), `AutoSelect`, `BringToFront` (on by
 //!   default — the user toggle to test whether it is needed), `ActiveLayout`
 //!   (`""` = follow the connected simulator with the General built-in,
-//!   `general`/`putting`/`minimal` = that built-in template, anything else
+//!   `general`/`putting`/`minimal` = that built-in template,
+//!   `<template>/<simulator>` = that built-in's full id, anything else
 //!   = a custom layout id).
 //! - `Overrides`: per built-in layout, **only the changes**. A built-in is
 //!   the pair `<template>/<simulator>` (e.g. `general/gspro`), resolved from
@@ -474,6 +475,15 @@ impl RemoteSettings {
         if let Some(template) = Template::parse(active) {
             return self.resolve_builtin(def, template);
         }
+        if let Some((template_id, sim_id)) = active.split_once('/') {
+            // A full built-in id (`general/gspro`): the rows and the desktop
+            // editor store it, so it resolves like the template it names —
+            // against the connected simulator's definition; the sim part
+            // says where the pick was made.
+            if let (Some(template), Some(_)) = (Template::parse(template_id), SimDef::by_id(sim_id)) {
+                return self.resolve_builtin(def, template);
+            }
+        }
         if !active.is_empty() {
             if let Some(layout) = self
                 .custom_layouts
@@ -813,6 +823,22 @@ mod tests {
         assert!(resolved.cards.iter().all(|c| c.group == "aim" || c.action == "putter" || c.action == "heat_map" || c.action == "green_grid"));
         // An unknown custom id falls back to General.
         let settings = settings_with(|s| s.active_layout = "cl-nope".to_string());
+        let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
+        assert_eq!(resolved.builtin_id.as_deref(), Some("general/gspro"));
+    }
+
+    #[test]
+    fn a_full_builtin_id_resolves_like_its_template() {
+        // The rows store the full id; it resolves against the connected
+        // simulator like the template it names.
+        let settings = settings_with(|s| s.active_layout = "putting/gspro".to_string());
+        let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
+        assert_eq!(resolved.builtin_id.as_deref(), Some("putting/gspro"));
+        // Another simulator connected: the template follows it.
+        let resolved = settings.resolve_active(maxbogey(), DeviceSlot::PhonePortrait);
+        assert_eq!(resolved.builtin_id.as_deref(), Some("putting/maxbogey"));
+        // A pair that is not a real built-in falls back to General.
+        let settings = settings_with(|s| s.active_layout = "putting/nosuchsim".to_string());
         let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
         assert_eq!(resolved.builtin_id.as_deref(), Some("general/gspro"));
     }

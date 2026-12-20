@@ -419,13 +419,64 @@ fn intern(conn: &impl x11rb::connection::Connection, name: &[u8]) -> Option<x11r
         .map(|reply| reply.atom)
 }
 
+/// The EWMH client messages that unminimise and activate a window, as pure
+/// data: `(destination window, event mask, event)` per message, in send
+/// order. Both go to the root window with `SubstructureRedirect |
+/// SubstructureNotify` — the mask a window manager watches — and carry the
+/// client window in the event's `window` field, as the EWMH requires. The
+/// state message removes the hidden state (action 0 = REMOVE; action 1 would
+/// add it, i.e. minimise the window) and only goes out when the window is
+/// hidden; the active-window message asks for the activation itself
+/// (source 2, CurrentTime).
+fn bring_to_front_messages(
+    root: u32,
+    window: u32,
+    wm_state: u32,
+    wm_state_hidden: u32,
+    active_window: u32,
+    hidden: bool,
+) -> Vec<(u32, u32, x11rb::protocol::xproto::ClientMessageEvent)> {
+    use x11rb::protocol::xproto::{
+        ClientMessageData, ClientMessageEvent, EventMask, CLIENT_MESSAGE_EVENT,
+    };
+    let mask = EventMask::from(
+        u32::from(EventMask::SUBSTRUCTURE_NOTIFY) | u32::from(EventMask::SUBSTRUCTURE_REDIRECT),
+    );
+    let mut out = Vec::new();
+    if hidden {
+        out.push((
+            root,
+            u32::from(mask),
+            ClientMessageEvent {
+                response_type: CLIENT_MESSAGE_EVENT,
+                format: 32,
+                sequence: 0,
+                window,
+                type_: wm_state,
+                data: ClientMessageData::from([0, wm_state_hidden, 0, 0, 0]),
+            },
+        ));
+    }
+    out.push((
+        root,
+        u32::from(mask),
+        ClientMessageEvent {
+            response_type: CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window,
+            type_: active_window,
+            data: ClientMessageData::from([2, x11rb::CURRENT_TIME, 0, 0, 0]),
+        },
+    ));
+    out
+}
+
 /// The EWMH bring-to-front: find the window by pid, unminimise, activate,
 /// focus, verify. A fresh connection per call keeps this simple and stateless.
 fn bring_to_front_x11(target: &TargetInfo) -> Result<(), Refusal> {
     use x11rb::connection::Connection as _;
-    use x11rb::protocol::xproto::{
-        ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask, InputFocus,
-    };
+    use x11rb::protocol::xproto::{ConnectionExt as _, EventMask, InputFocus};
 
     if target.pid == 0 {
         return Err(fail(
@@ -467,29 +518,21 @@ fn bring_to_front_x11(target: &TargetInfo) -> Result<(), Refusal> {
         )));
     };
 
-    // Unminimise when hidden.
+    // Unminimise when hidden, then activate and focus: both messages go to
+    // the root with the substructure masks and the client window in the
+    // event (the construction is pinned by the tests below).
     let states = property_words(&conn, window, wm_state, 32);
-    if states.contains(&wm_state_hidden) {
-        let event = ClientMessageEvent {
-            response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
-            format: 32,
-            sequence: 0,
-            window,
-            type_: wm_state,
-            data: ClientMessageData::from([1, wm_state_hidden, 0, 0, 0]),
-        };
-        let _ = conn.send_event(false, window, EventMask::NO_EVENT, event);
+    let hidden = states.contains(&wm_state_hidden);
+    for (destination, event_mask, event) in
+        bring_to_front_messages(root, window, wm_state, wm_state_hidden, active_window, hidden)
+    {
+        let _ = conn.send_event(
+            false,
+            destination,
+            EventMask::from(event_mask),
+            event,
+        );
     }
-    // Activate and focus.
-    let activate = ClientMessageEvent {
-        response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
-        format: 32,
-        sequence: 0,
-        window: root,
-        type_: active_window,
-        data: ClientMessageData::from([window, x11rb::CURRENT_TIME, 1, 0, 0]),
-    };
-    let _ = conn.send_event(false, root, EventMask::NO_EVENT, activate);
     let _ = conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
     let _ = conn.flush();
 
@@ -560,5 +603,47 @@ mod tests {
         assert_eq!(needed.len(), KeyTok::ALL.len() + 3);
         let unique: std::collections::BTreeSet<_> = needed.iter().copied().collect();
         assert_eq!(unique.len(), needed.len());
+    }
+
+    #[test]
+    fn the_ewmh_messages_reach_the_root_with_the_client_window_and_the_right_actions() {
+        use x11rb::protocol::xproto::EventMask;
+        // Fake atoms and windows: the construction is pure data.
+        let (root, window, wm_state, hidden, active) = (1u32, 42u32, 100u32, 101u32, 102u32);
+        let want_mask =
+            u32::from(EventMask::SUBSTRUCTURE_NOTIFY) | u32::from(EventMask::SUBSTRUCTURE_REDIRECT);
+
+        // Hidden: the state message (REMOVE, action 0) then the activate.
+        let messages = bring_to_front_messages(root, window, wm_state, hidden, active, true);
+        assert_eq!(messages.len(), 2, "a hidden window gets both messages");
+        for (destination, mask, event) in &messages {
+            // Both go to the root, watched with the substructure masks…
+            assert_eq!(*destination, root);
+            assert_eq!(*mask, want_mask);
+            // …and carry the client window, not the root, in the event.
+            assert_eq!(event.window, window);
+            assert_eq!(event.format, 32);
+        }
+        let (_, _, state_event) = &messages[0];
+        assert_eq!(state_event.type_, wm_state);
+        assert_eq!(
+            state_event.data.as_data32(),
+            [0, hidden, 0, 0, 0],
+            "action 0 removes the hidden state (1 would add it, minimising)"
+        );
+        let (_, _, activate_event) = &messages[1];
+        assert_eq!(activate_event.type_, active);
+        assert_eq!(
+            activate_event.data.as_data32(),
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+            "source 2 (the window itself), CurrentTime, no requestor"
+        );
+
+        // Not hidden: only the activate message, same shape.
+        let messages = bring_to_front_messages(root, window, wm_state, hidden, active, false);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].2.type_, active);
+        assert_eq!(messages[0].2.data.as_data32(), [2, x11rb::CURRENT_TIME, 0, 0, 0]);
+        assert_eq!(messages[0].2.window, window);
     }
 }

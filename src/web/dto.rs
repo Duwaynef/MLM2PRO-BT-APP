@@ -415,6 +415,9 @@ pub struct RemoteCardDto {
     /// "Off", "KeepDown" or "SendAfter", with its milliseconds.
     pub hold: &'static str,
     pub hold_ms: u64,
+    /// The key a `SendAfter` hold sends after its delay — the real one, so
+    /// the page's Hold key row shows it instead of a placeholder.
+    pub hold_key: Option<String>,
     pub double_tap_ms: u64,
 }
 
@@ -429,6 +432,10 @@ pub struct RemoteDto {
     /// The connected simulator, for the selector's "auto" line; `None` while
     /// nothing is connected.
     pub simulator: Option<RemoteSimDto>,
+    /// The built-in id follow mode resolves to (`general/<connected sim>`):
+    /// the page edits against it while no layout is picked, instead of the
+    /// empty string the operations refuse.
+    pub follow_id: String,
     /// The selector's rows: the connected simulator's three built-ins and
     /// the user's own layouts.
     pub layouts: Vec<RemoteLayoutRowDto>,
@@ -458,6 +465,9 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
         marker: builtin_marker(settings, def).label().to_string(),
     });
     let active = settings.active_layout.trim();
+    // Follow mode resolves to the connected simulator's General built-in;
+    // the page edits against this id while nothing is picked.
+    let follow_id = RemoteSettings::builtin_id(Template::General, def);
     let mut layouts: Vec<RemoteLayoutRowDto> = Template::ALL
         .iter()
         .map(|t| {
@@ -526,6 +536,10 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
                                     HoldMode::SendAfter { .. } => "SendAfter",
                                 },
                                 hold_ms: card.hold.delay_ms().unwrap_or(0),
+                                hold_key: match card.hold {
+                                    HoldMode::SendAfter { key, .. } => Some(key.spec()),
+                                    _ => None,
+                                },
                                 double_tap_ms: card.double_tap.map(|d| d.interval_ms).unwrap_or(0),
                             })
                             .collect(),
@@ -539,6 +553,7 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
         auto_select: settings.auto_select,
         bring_to_front: settings.bring_to_front,
         simulator,
+        follow_id,
         layouts,
         views,
         key_specs: crate::remote::list_key_specs(),

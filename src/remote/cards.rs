@@ -167,7 +167,8 @@ pub struct ResolvedCard {
     /// The group id the card sits in (definitions group their buttons).
     pub group: String,
     pub label: String,
-    /// Built-in icon id or a user icon name (`user/<name>`).
+    /// Built-in icon id or a user icon name (the bare file name; the
+    /// `user/<name>` prefix older entries carry still reads).
     pub icon: String,
     pub show_label: bool,
     pub size: CardSize,

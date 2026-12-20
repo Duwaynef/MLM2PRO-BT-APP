@@ -4149,3 +4149,178 @@ fn the_hevc_watchdog_judges_both_clips_of_the_pair() {
         "a stuck picture in either clip falls back once"
     );
 }
+
+/// The hotkey remote's stuck-key rules on the page: the press handler
+/// captures the pointer (a slide-off never leaves a key down), the release
+/// waits for the press in flight (a quick tap cannot release before the
+/// press lands), and a refused release is never silently treated as
+/// released.
+#[test]
+fn the_remote_press_captures_and_the_release_waits_for_it() {
+    // A Windows checkout writes the assets with CRLF; the scans are LF-based.
+    let js = include_str!("assets/app.js").replace("\r\n", "\n");
+    let start = js.find("function remotePressStart(card)").expect("remotePressStart exists");
+    let end = start + js[start..].find("function remoteDragStart").expect("the block ends");
+    let body = &js[start..end];
+    assert!(
+        body.contains("remotePressPending = action("),
+        "the press keeps its in-flight promise"
+    );
+    assert!(
+        body.contains("Promise.resolve(pending)") && body.contains("remoteRelease"),
+        "the release waits for the press in flight before it goes"
+    );
+    assert!(
+        body.contains("if (!res.ok) remoteShowNotice(res.error);"),
+        "a refused release shows its reason instead of passing for released"
+    );
+    // The non-edit press handler captures the pointer: a slide-off still
+    // delivers the release to the button, so a held key never stays down.
+    let card_btn = js
+        .find("function remoteCardButton(r, card, group)")
+        .expect("remoteCardButton exists");
+    let card_btn_end = card_btn + js[card_btn..].find("function remoteGroup").expect("it ends");
+    let handler = &js[card_btn..card_btn_end];
+    let press_at = handler
+        .find("remotePressStart(card);")
+        .expect("the non-edit press handler exists");
+    let before = &handler[..press_at];
+    assert!(
+        before.rfind("btn.setPointerCapture(ev.pointerId);").is_some()
+            && before.rfind("btn.setPointerCapture(ev.pointerId);") > before.rfind("ev.preventDefault();"),
+        "the press captures the pointer so the release always lands"
+    );
+}
+
+/// The remote's follow-mode edits name a layout: with nothing picked, the
+/// page edits against the built-in follow mode resolves to (the operations
+/// refuse the empty string), and the key sheet's modifier toggles live
+/// outside the render so they stay selected across its re-renders.
+#[test]
+fn the_remote_edits_name_a_layout_and_the_modifiers_stick() {
+    let js = include_str!("assets/app.js");
+    let start = js.find("function remoteLayoutId(r)").expect("remoteLayoutId exists");
+    let end = start + js[start..].find("function remoteCardPatch").expect("it ends");
+    assert!(
+        js[start..end].contains("r.follow_id"),
+        "follow mode edits against the resolved built-in id, not \"\""
+    );
+    // The key sheet reads and writes the shared toggle list.
+    let start = js.find("function renderKeySheet(sheet, r)").expect("renderKeySheet exists");
+    let end = start + js[start..].find("\n}\n").expect("it ends");
+    let body = js[start..end].replace("\r\n", "\n");
+    assert!(
+        body.contains("remoteKeyMods.includes(mod)"),
+        "the toggles are drawn from the shared list"
+    );
+    assert!(
+        !body.contains("let modList"),
+        "a local list would reset the toggles on every re-render"
+    );
+    assert!(
+        body.contains("[...remoteKeyMods, spec]"),
+        "the combo is built from the toggles that stay selected"
+    );
+}
+
+/// A release must land even when the card no longer resolves in the active
+/// layout: the layout changed while the card was held, and a refused
+/// release would strand the key down.
+#[test]
+fn a_remote_release_lands_even_when_the_card_is_gone() {
+    let dir = std::env::temp_dir().join(format!(
+        "mlm2pro-remote-release-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = DirGuard(dir.clone());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+    let clock = crate::remote::inject::fakes::FakeClock::default();
+    let inj = crate::remote::inject::fakes::FakeInjector::new(clock);
+    let events = inj.events();
+    let ctrl = std::sync::Arc::new(
+        crate::remote::RemoteController::spawn(Box::new(inj)).expect("the fake backend"),
+    );
+    ctx.set_remote_for_test(ctrl);
+    ctx.update_settings(|s| {
+        s.remote.enabled = true;
+        s.remote.active_layout = "general/gspro".to_string();
+    });
+    ctx.set_simulator(Some(SimulatorTarget {
+        simulator: FoundSimulator::GsPro,
+        label: "GSPro".to_string(),
+        addr: "127.0.0.1".to_string(),
+        port: 921,
+        owner_pid: 0,
+    }));
+    // The hold card goes down while the layout has it.
+    crate::web::actions::apply(
+        &ctx,
+        Action::RemotePress {
+            card: "fast_forward".to_string(),
+            slot: crate::remote::DeviceSlot::PhonePortrait,
+        },
+        false,
+    )
+    .expect("the press lands");
+    // The layout changes under the held card: it no longer resolves.
+    ctx.update_settings(|s| s.remote.active_layout = "putting".to_string());
+    // The release still lands — by the action, not by a card that is gone.
+    crate::web::actions::apply(
+        &ctx,
+        Action::RemoteRelease {
+            card: "fast_forward".to_string(),
+            slot: crate::remote::DeviceSlot::PhonePortrait,
+        },
+        false,
+    )
+    .expect("the release must not refuse on a card the layout lost");
+    assert!(
+        events.steps().iter().any(|(_, up)| *up),
+        "the held key was released: {:?}",
+        events.steps()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Removes a temp dir on drop (the tests' temp folders never outlive the run).
+struct DirGuard(std::path::PathBuf);
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The card sheet's rows keep their own controls: the "Show label" switch
+/// sits in its own row (it used to land in the Key row's value cell), and
+/// the Hold key row shows the real SendAfter key (never a placeholder word).
+#[test]
+fn the_card_sheet_rows_keep_their_own_controls() {
+    let js = include_str!("assets/app.js");
+    assert!(
+        js.contains("remoteRow(\"Show label\", remoteSwitch("),
+        "the Show label switch belongs to its own row"
+    );
+    assert!(
+        !js.contains("fields.querySelector(\".remote-row .rc-val\")"),
+        "the first-row lookup that put the switch in the Key row is gone"
+    );
+    assert!(
+        js.contains("remoteKeyText(card.hold_key || \"\")"),
+        "the Hold key row shows the real SendAfter key"
+    );
+    assert!(
+        !js.contains("remoteKeyText(card.default_key ? \"ctrl+m\" : \"space\")"),
+        "the placeholder hold-key label is gone"
+    );
+    // One icon form is written: the bare name, never the `user/` prefix.
+    assert!(
+        !js.contains("{ icon: `user/${name}` }"),
+        "the page writes the bare icon name"
+    );
+}

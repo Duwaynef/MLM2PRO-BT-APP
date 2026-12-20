@@ -9,7 +9,7 @@ use crate::remote::defs::ICONS;
 use crate::remote::keys::{KeyCombo, KeyTok, Mod};
 use crate::remote::ops::{CardPatch, RemoteOp};
 use crate::remote::preview::PreviewLayout;
-use crate::remote::settings::RemoteSettings;
+use crate::remote::settings::{DeviceSlot, RemoteSettings};
 use crate::ui::theme;
 
 use super::glyphs;
@@ -18,7 +18,9 @@ use super::{switch_row, Picker, RemoteEditor, Selection, KeyField};
 /// The pickers' fixed width, so a long key list cannot widen the window.
 const PICKER_W: f32 = 300.0;
 
-/// Draw the inspector column.
+/// Draw the inspector column. `slot` is the previewed version the card is
+/// edited in (a custom layout sizes per version).
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
@@ -27,6 +29,7 @@ pub fn show(
     selection: &Selection,
     def: &'static crate::remote::defs::SimDef,
     preview: &PreviewLayout,
+    slot: DeviceSlot,
 ) {
     let palette = theme::Palette::of(ctx);
     let panel = ui.max_rect();
@@ -156,10 +159,13 @@ pub fn show(
                             .clicked()
                             && card.size != size
                         {
-                            state.push_op(patch(layout.clone(), action.clone(), CardPatch {
-                                size: Some(size),
-                                ..Default::default()
-                            }));
+                            state.push_op(size_patch(
+                                layout.clone(),
+                                action.clone(),
+                                size,
+                                selection,
+                                slot,
+                            ));
                         }
                     }
                 });
@@ -322,8 +328,8 @@ pub fn show(
                 frame.show(ui, |ui| {
                     ui.set_width(PICKER_W - 20.0);
                     match picker {
-                        Picker::Key(field, mods) => {
-                            key_picker(ui, state, field, mods, &card, layout);
+                        Picker::Key(field, _) => {
+                            key_picker(ui, state, field, &card, layout);
                         }
                         Picker::Icon => icon_picker(ui, state, &card, layout),
                     }
@@ -344,7 +350,24 @@ fn selected_card(preview: &PreviewLayout, action: Option<&str>) -> Option<Resolv
 }
 
 fn patch(layout: String, action: String, p: CardPatch) -> RemoteOp {
-    RemoteOp::SetCard { layout, action, patch: p }
+    RemoteOp::SetCard { layout, action, patch: p, slot: None }
+}
+
+/// A size change: a custom layout carries its sizes per version, so it names
+/// the previewed version; a built-in has one list and no slot.
+fn size_patch(
+    layout: String,
+    action: String,
+    size: CardSize,
+    selection: &Selection,
+    slot: DeviceSlot,
+) -> RemoteOp {
+    RemoteOp::SetCard {
+        layout,
+        action,
+        patch: CardPatch { size: Some(size), ..Default::default() },
+        slot: matches!(selection, Selection::Custom(_)).then_some(slot),
+    }
 }
 
 /// The modifiers of a combo as toggle state.
@@ -362,13 +385,30 @@ fn default_mods(key: Option<KeyCombo>) -> [bool; 3] {
     mods
 }
 
+/// Toggle one modifier in the open key picker's own state. The picker
+/// redraws from [`RemoteEditor::picker`] every frame, so a toggle that only
+/// lived in a local copy was lost on the next frame — the toggles never
+/// stuck. They live here, and nowhere else.
+fn toggle_picker_mod(state: &mut RemoteEditor, index: usize) {
+    if let Some(Picker::Key(_, mods)) = &mut state.picker {
+        mods[index] = !mods[index];
+    }
+}
+
+/// The modifiers the open key picker has toggled (all off when none is open).
+fn picker_mods(state: &RemoteEditor) -> [bool; 3] {
+    match &state.picker {
+        Some(Picker::Key(_, mods)) => *mods,
+        _ => [false; 3],
+    }
+}
+
 /// The key picker: the modifiers, then the allow-listed keys. A key click
 /// sends the combination and closes.
 fn key_picker(
     ui: &mut egui::Ui,
     state: &mut RemoteEditor,
     field: KeyField,
-    mods: [bool; 3],
     card: &ResolvedCard,
     layout: String,
 ) {
@@ -383,17 +423,16 @@ fn key_picker(
             }
         });
     });
-    let mut mods = mods;
     ui.horizontal(|ui| {
         for (i, m) in [Mod::Control, Mod::Alt, Mod::Shift].iter().enumerate() {
-            if ui.selectable_label(mods[i], m.name()).clicked() {
-                mods[i] = !mods[i];
+            if ui.selectable_label(picker_mods(state)[i], m.name()).clicked() {
+                toggle_picker_mod(state, i);
             }
         }
     });
     let chosen: Vec<Mod> = [Mod::Control, Mod::Alt, Mod::Shift]
         .iter()
-        .zip(mods)
+        .zip(picker_mods(state))
         .filter(|(_, on)| *on)
         .map(|(m, _)| *m)
         .collect();
@@ -554,5 +593,28 @@ mod tests {
         let combo = KeyCombo::parse("shift+ctrl+f5").unwrap();
         assert_eq!(combo.spec(), "ctrl+shift+f5");
         assert_eq!(KeyCombo::parse(&combo.spec()).unwrap(), combo);
+    }
+
+    #[test]
+    fn the_key_pickers_modifiers_stick_in_its_own_state() {
+        // The picker redraws from `state.picker` every frame: a toggle has
+        // to land there, or the next frame drops it (the copy the picker
+        // used to edit never stuck).
+        let mut state = RemoteEditor {
+            picker: Some(Picker::Key(KeyField::CardKey, [true, false, false])),
+            ..Default::default()
+        };
+        assert_eq!(picker_mods(&state), [true, false, false]);
+        toggle_picker_mod(&mut state, 1);
+        assert_eq!(state.picker, Some(Picker::Key(KeyField::CardKey, [true, true, false])));
+        assert_eq!(picker_mods(&state), [true, true, false]);
+        toggle_picker_mod(&mut state, 0);
+        toggle_picker_mod(&mut state, 0);
+        assert_eq!(picker_mods(&state), [true, true, false]);
+        // With no picker open there is nothing to toggle.
+        state.picker = None;
+        toggle_picker_mod(&mut state, 0);
+        assert_eq!(state.picker, None);
+        assert_eq!(picker_mods(&state), [false, false, false]);
     }
 }

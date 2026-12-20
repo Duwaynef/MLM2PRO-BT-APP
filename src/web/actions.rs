@@ -401,8 +401,14 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
             let ctrl = ctx.remote().ok_or_else(|| {
                 Refusal::conflict("The remote engine is not running on this computer.")
             })?;
-            let card = remote_card(ctx, slot, &card)?;
-            ctrl.release(&card).map_err(|e| remote_refusal(&e))
+            // Release by the action id alone: the release must go through
+            // even when the card no longer resolves in the active layout
+            // (the layout changed or the simulator went away while the card
+            // was held), so it never refuses on a card it cannot find — a
+            // refused release would strand a key. The slot named the layout
+            // the press resolved; the engine holds the pressed combo.
+            let _ = slot;
+            ctrl.release_action(&card).map_err(|e| remote_refusal(&e))
         }
     }
 }

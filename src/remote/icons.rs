@@ -2,7 +2,8 @@
 //! `RemoteIcons/` beside `Settings.json`.
 //!
 //! The rules: **names only, never paths**. The folder is found from the
-//! settings directory; a card carries an icon *name* (`user/<name>`), the
+//! settings directory; a card carries an icon *name* (the bare file name —
+//! the `user/<name>` prefix the phone page once wrote still reads), the
 //! code resolves the name inside the folder, and nothing that exposes the
 //! folder's path ever leaves this module — not to the settings file, not to
 //! the phone page, not to a log. Limits keep the folder sane: at most 32
@@ -83,12 +84,16 @@ pub fn list_icons_in(dir: &Path) -> Vec<String> {
 /// path is checked to stay inside the folder, so a hand-planted symlink
 /// cannot read outside it. `None` when the name is not usable, the file is
 /// gone, too big, or not a readable PNG/SVG of the right size.
+///
+/// One form is written (the bare file name); the `user/` prefix the phone
+/// page once stored still reads, so both resolve the same file.
 pub fn load_icon(name: &str) -> Option<Vec<u8>> {
     load_icon_in(&icons_dir(), name)
 }
 
 /// [`load_icon`] under a given folder.
 pub fn load_icon_in(dir: &Path, name: &str) -> Option<Vec<u8>> {
+    let name = name.strip_prefix("user/").unwrap_or(name);
     if !valid_name(name) {
         return None;
     }
@@ -198,6 +203,22 @@ mod tests {
         assert!(load_icon_in(&dir, "huge.png").is_none());
         assert!(load_icon_in(&dir, "gone.png").is_none());
         assert!(load_icon_in(&dir, "../outside.png").is_none());
+    }
+
+    #[test]
+    fn both_icon_forms_read_the_same_file() {
+        // One form is written (the bare name); the `user/` prefix the phone
+        // page once stored still reads the same icon.
+        let guard = TempDirGuard::new("remote-both-forms");
+        let dir = icons_dir_in(guard.path());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("flag.png"), tiny_png()).unwrap();
+        assert!(load_icon_in(&dir, "flag.png").is_some());
+        assert!(load_icon_in(&dir, "user/flag.png").is_some());
+        // The prefix does not smuggle a path: anything after it still has
+        // to be a valid bare name.
+        assert!(load_icon_in(&dir, "user/../flag.png").is_none());
+        assert!(load_icon_in(&dir, "user/user/flag.png").is_none());
     }
 
     #[test]

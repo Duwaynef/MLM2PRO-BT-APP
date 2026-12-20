@@ -83,6 +83,7 @@ pub use preview::{
     AIM_GROUP,
 };
 
+use std::net::IpAddr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -114,6 +115,32 @@ pub struct ConnectionInfo {
     pub label: String,
 }
 
+/// Whether a simulator target's address sits on this computer: loopback
+/// (or `localhost`), or one of this computer's own addresses ([`own_addresses`]).
+/// A target the port search found locally carries `owner_pid` 0 and stays
+/// local by its address; an address that is neither loopback nor one of ours
+/// — including a name this computer cannot resolve to itself — is on another
+/// computer, and the remote refuses it.
+pub fn target_is_local(addr: &str, own_addresses: &[IpAddr]) -> bool {
+    let addr = addr.trim();
+    if addr.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match addr.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback() || own_addresses.contains(&ip),
+        // A name that is not an address: not this computer as far as the
+        // remote can tell, so it is refused like a remote one.
+        Err(_) => false,
+    }
+}
+
+/// This computer's own addresses, for [`target_is_local`].
+pub fn own_addresses() -> Vec<IpAddr> {
+    if_addrs::get_if_addrs()
+        .map(|interfaces| interfaces.into_iter().map(|i| i.ip()).collect())
+        .unwrap_or_default()
+}
+
 enum Cmd {
     Tap {
         card: ResolvedCard,
@@ -125,6 +152,12 @@ enum Cmd {
     },
     Release {
         card: ResolvedCard,
+        reply: Sender<Result<(), Refusal>>,
+    },
+    /// Release the held card by its action id alone: the release must go
+    /// through even when the card no longer resolves in the active layout.
+    ReleaseAction {
+        action: String,
         reply: Sender<Result<(), Refusal>>,
     },
     ReleaseAll {
@@ -166,6 +199,9 @@ fn worker(injector: Box<dyn KeyInjector>, rx: Receiver<Cmd>) {
             Cmd::Release { card, reply } => {
                 let _ = reply.send(engine.release(&card));
             }
+            Cmd::ReleaseAction { action, reply } => {
+                let _ = reply.send(engine.release_action(&action));
+            }
             Cmd::ReleaseAll { reply } => {
                 engine.release_all();
                 let _ = reply.send(());
@@ -174,6 +210,15 @@ fn worker(injector: Box<dyn KeyInjector>, rx: Receiver<Cmd>) {
                 let _ = reply.send(engine.held_action().map(str::to_string));
             }
             Cmd::Update { enabled, bring_to_front, connection } => {
+                // A held key never survives the switch going off or the
+                // target moving (a different simulator, another computer,
+                // or nothing connected): release everything first.
+                let target_changed = gate.connected != connection.as_ref().map(|c| c.local)
+                    || gate.target.as_ref().map(|t| (t.pid, t.label.clone()))
+                        != connection.as_ref().map(|c| (c.pid, c.label.clone()));
+                if !enabled || target_changed {
+                    engine.release_all();
+                }
                 gate.enabled = enabled;
                 gate.bring_to_front = bring_to_front;
                 gate.connected = connection.as_ref().map(|c| c.local);
@@ -263,6 +308,14 @@ impl RemoteController {
     /// End a card's hold.
     pub fn release(&self, card: &ResolvedCard) -> Result<(), Refusal> {
         self.send_card(|reply| Cmd::Release { card: card.clone(), reply })
+    }
+
+    /// End a card's hold by its action id alone. The release must go through
+    /// even when the card no longer resolves in the active layout (the layout
+    /// changed or the simulator went away while the card was held), so the
+    /// caller never has to resolve the card first.
+    pub fn release_action(&self, action: &str) -> Result<(), Refusal> {
+        self.send_card(|reply| Cmd::ReleaseAction { action: action.to_string(), reply })
     }
 
     /// Release every held key — call it when the simulator disconnects.
@@ -574,5 +627,124 @@ mod tests {
         assert_eq!(opts.keys.len(), 1);
         assert!(list_key_specs().contains(&"space".to_string()));
         assert!(!list_key_specs().contains(&"ctrl".to_string()));
+    }
+
+    #[test]
+    fn the_local_check_follows_the_address_not_the_pid() {
+        let own = vec![
+            "192.168.1.50".parse().unwrap(),
+            "fd00::1".parse().unwrap(),
+        ];
+        // Loopback (v4, v6) and "localhost" are this computer.
+        assert!(target_is_local("127.0.0.1", &own));
+        assert!(target_is_local("127.5.5.5", &own));
+        assert!(target_is_local("::1", &own));
+        assert!(target_is_local("localhost", &own));
+        assert!(target_is_local("LOCALHOST", &own));
+        // One of this computer's own addresses is local, whatever its pid.
+        assert!(target_is_local("192.168.1.50", &own));
+        assert!(target_is_local("fd00::1", &own));
+        // Another computer's address is not — even with owner_pid 0, which
+        // the port-discovered local targets also carry.
+        assert!(!target_is_local("192.168.1.99", &own));
+        assert!(!target_is_local("8.8.8.8", &own));
+        // A name that is not an address is not local.
+        assert!(!target_is_local("gspro-pc", &own));
+        assert!(!target_is_local("", &own));
+    }
+
+    /// A round trip that proves every command sent before it was processed:
+    /// the worker takes one command at a time, in order.
+    fn drained(controller: &RemoteController) {
+        let _ = controller.held_action();
+    }
+
+    /// The worker runs on the real clock, so the rate-limit window needs
+    /// real time to pass between holds.
+    fn rate_gap() {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    fn conn(pid: u32, label: &str) -> ConnectionInfo {
+        ConnectionInfo { local: true, pid, label: label.to_string() }
+    }
+
+    #[test]
+    fn turning_off_or_moving_the_target_releases_a_held_key() {
+        let clock = FakeClock::default();
+        let inj = FakeInjector::new(clock.clone());
+        let events = inj.events();
+        let controller = RemoteController::spawn(Box::new(inj)).expect("thread");
+        let settings = RemoteSettings { enabled: true, ..Default::default() };
+        controller.update(&settings, Some(&conn(42, "GSPro")));
+        drained(&controller);
+        let hold = ResolvedCard {
+            hold: HoldMode::KeepDown,
+            ..card("fast_forward", Some("space"))
+        };
+        controller.press(&hold).unwrap();
+        drained(&controller);
+        assert_eq!(controller.held_action().as_deref(), Some("fast_forward"));
+
+        // The switch goes off: the held key is released, not kept down.
+        let off = RemoteSettings { enabled: false, ..Default::default() };
+        controller.update(&off, Some(&conn(42, "GSPro")));
+        drained(&controller);
+        assert_eq!(controller.held_action(), None);
+        assert!(
+            events.steps().iter().any(|(step, up)| *up && *step == KeyStep::Key(KeyTok::Space)),
+            "the space key was never released: {:?}",
+            events.steps()
+        );
+
+        // A new hold, then the target moves (another process): released.
+        rate_gap();
+        controller.update(&settings, Some(&conn(42, "GSPro")));
+        drained(&controller);
+        controller.press(&hold).unwrap();
+        drained(&controller);
+        controller.update(&settings, Some(&conn(43, "GSPro")));
+        drained(&controller);
+        assert_eq!(controller.held_action(), None);
+
+        // A hold survives an update that changes nothing about the target,
+        // and a release by action ends it.
+        rate_gap();
+        controller.press(&hold).unwrap();
+        drained(&controller);
+        controller.update(&settings, Some(&conn(43, "GSPro")));
+        drained(&controller);
+        assert_eq!(controller.held_action().as_deref(), Some("fast_forward"));
+        controller.release_action("fast_forward").unwrap();
+        drained(&controller);
+        assert_eq!(controller.held_action(), None);
+    }
+
+    #[test]
+    fn a_release_by_action_goes_through_and_an_unknown_one_is_no_op() {
+        let clock = FakeClock::default();
+        let inj = FakeInjector::new(clock.clone());
+        let events = inj.events();
+        let controller = RemoteController::spawn(Box::new(inj)).expect("thread");
+        let settings = RemoteSettings { enabled: true, ..Default::default() };
+        controller.update(&settings, Some(&conn(42, "GSPro")));
+        drained(&controller);
+        let hold = ResolvedCard {
+            hold: HoldMode::KeepDown,
+            ..card("fast_forward", Some("space"))
+        };
+        controller.press(&hold).unwrap();
+        drained(&controller);
+        // The release names the action alone — the card does not have to
+        // resolve in any layout for it to go through.
+        controller.release_action("fast_forward").unwrap();
+        drained(&controller);
+        assert_eq!(controller.held_action(), None);
+        assert!(events.steps().iter().any(|(_, up)| *up));
+        // An action nothing holds: no error, nothing sent.
+        let before = events.steps().len();
+        controller.release_action("never_pressed").unwrap();
+        drained(&controller);
+        assert_eq!(events.steps().len(), before);
     }
 }

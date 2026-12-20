@@ -3539,6 +3539,12 @@ let remoteSheetField = "key"; // which key field the key picker writes
 let remoteSheetAction = null;
 let remoteRenaming = null;
 let remoteHeld = null;
+// The press in flight for the held card: the release waits for it, so a
+// quick tap can never release before the press lands.
+let remotePressPending = null;
+// The key sheet's modifier toggles: they live here, not in the render, so
+// they stay selected across the sheet's re-renders.
+let remoteKeyMods = [];
 let remoteDrag = null;
 
 function remoteLeftHanded() {
@@ -3698,6 +3704,9 @@ function remoteCardButton(r, card, group) {
   } else {
     btn.addEventListener("pointerdown", (ev) => {
       ev.preventDefault();
+      // Capture the pointer: the release must reach this button even when
+      // the finger slides off it, or a held key never comes back up.
+      btn.setPointerCapture(ev.pointerId);
       remotePressStart(card);
     });
     btn.addEventListener("pointerup", () => remotePressEnd());
@@ -3826,7 +3835,7 @@ function renderRemoteTop(r) {
 
 function remotePressStart(card) {
   remoteHeld = card.action;
-  action(
+  remotePressPending = action(
     { action: "remotePress", card: card.action, slot: remoteSlotName() },
     true,
   ).then((res) => {
@@ -3841,7 +3850,16 @@ function remotePressEnd() {
   if (!remoteHeld) return;
   const held = remoteHeld;
   remoteHeld = null;
-  action({ action: "remoteRelease", card: held, slot: remoteSlotName() }, true);
+  // The release waits for the press in flight (a quick tap would otherwise
+  // release before the press lands), and a refused release is never
+  // silently treated as released.
+  const pending = remotePressPending;
+  remotePressPending = null;
+  Promise.resolve(pending)
+    .then(() => action({ action: "remoteRelease", card: held, slot: remoteSlotName() }, true))
+    .then((res) => {
+      if (!res.ok) remoteShowNotice(res.error);
+    });
 }
 
 // A held key never survives the tab going away or the stream dropping.
@@ -3898,7 +3916,16 @@ function remoteDragEnd(ev) {
     if (dx > 30) at = Math.min(order.length - 1, at + 1);
     else if (dx < -30) at = Math.max(0, at - 1);
     if (order[at] !== card.size) {
-      remoteOp({ SetCard: { layout: remoteActiveRow(state.remote)?.id ?? "", action: drag.action, patch: { size: order[at] } } });
+      const active = remoteActiveRow(state.remote);
+      const custom = active && !active.id.includes("/");
+      remoteOp({
+        SetCard: {
+          layout: remoteLayoutId(state.remote),
+          slot: custom ? remoteSlotName() : null,
+          action: drag.action,
+          patch: { size: order[at] },
+        },
+      });
     }
     return;
   }
@@ -3916,7 +3943,7 @@ function remoteDragEnd(ev) {
   const custom = active && !active.id.includes("/");
   remoteOp({
     MoveCard: {
-      layout: active ? active.id : "",
+      layout: remoteLayoutId(state.remote),
       slot: custom ? remoteSlotName() : null,
       action: drag.action,
       to,
@@ -3982,11 +4009,25 @@ function remoteStepper(ms, step, min, max, apply) {
 
 function remoteLayoutId(r) {
   const active = remoteActiveRow(r);
-  return active ? active.id : "";
+  if (active) return active.id;
+  // Follow mode: no row is picked, but the edits still name a layout — the
+  // built-in follow mode resolves to (the operations refuse "").
+  return r.follow_id || "";
 }
 
 function remoteCardPatch(card, patch) {
-  remoteOp({ SetCard: { layout: remoteLayoutId(state.remote), action: card.action, patch } });
+  const active = remoteActiveRow(state.remote);
+  // A custom layout sizes per version: the edit names the version on
+  // screen; a built-in has one list and no slot.
+  const custom = active && !active.id.includes("/");
+  remoteOp({
+    SetCard: {
+      layout: remoteLayoutId(state.remote),
+      slot: custom ? remoteSlotName() : null,
+      action: card.action,
+      patch,
+    },
+  });
 }
 
 function renderRemoteSheet(r) {
@@ -4099,6 +4140,7 @@ function renderCardSheet(sheet, r) {
   keyVal.addEventListener("click", () => {
     remoteSheetKind = "key";
     remoteSheetField = "key";
+    remoteKeyMods = [];
     renderRemoteSheet(r);
   });
   fields.appendChild(remoteRow("Key", keyVal));
@@ -4121,9 +4163,11 @@ function renderCardSheet(sheet, r) {
   });
   fields.appendChild(remoteRow("Icon", iconBtn));
   fields.appendChild(remoteRow("Label", card.label));
-  fields.appendChild(remoteRow("Show label", ""));
-  fields.querySelector(".remote-row .rc-val")
-    .appendChild(remoteSwitch(card.show_label, () => remoteCardPatch(card, { show_label: !card.show_label })));
+  // The switch belongs to its own row: the old code appended it to the
+  // first row's value cell, which landed it in the Key row.
+  fields.appendChild(
+    remoteRow("Show label", remoteSwitch(card.show_label, () => remoteCardPatch(card, { show_label: !card.show_label }))),
+  );
   const sizeSeg = element("span", "remote-seg");
   for (const size of ["Small", "Wide", "Large"]) {
     const seg = element("button", card.size === size ? "on" : "", size);
@@ -4181,22 +4225,24 @@ function renderCardSheet(sheet, r) {
     const send = element("button", card.hold === "SendAfter" ? "on" : "", "Send a key");
     send.type = "button";
     send.addEventListener("click", () =>
-      remoteCardPatch(card, { hold: { SendAfter: { delay_ms: card.hold_ms || 500, key: card.key ? card.key : "space" } } }),
+      remoteCardPatch(card, { hold: { SendAfter: { delay_ms: card.hold_ms || 500, key: card.hold_key || card.key || "space" } } }),
     );
     modeSeg.appendChild(keep);
     modeSeg.appendChild(send);
     holdGroup.appendChild(remoteRow("When held", modeSeg));
     if (card.hold === "SendAfter") {
-      const holdKey = element("button", "", remoteKeyText(card.default_key ? "ctrl+m" : "space") + " ›");
+      // The row shows the real SendAfter key, never a placeholder.
+      const holdKey = element("button", "", remoteKeyText(card.hold_key || "") + " ›");
       holdKey.type = "button";
       holdKey.addEventListener("click", () => {
         remoteSheetKind = "key";
         remoteSheetField = "holdkey";
+        remoteKeyMods = [];
         renderRemoteSheet(r);
       });
       holdGroup.appendChild(remoteRow("Hold key", holdKey));
       holdGroup.appendChild(remoteRow("Hold time", remoteStepper(card.hold_ms || 500, 50, 50, 5000, (ms) =>
-        remoteCardPatch(card, { hold: { SendAfter: { delay_ms: ms, key: (card.key || "space") } } }),
+        remoteCardPatch(card, { hold: { SendAfter: { delay_ms: ms, key: (card.hold_key || card.key || "space") } } }),
       )));
     }
   }
@@ -4240,7 +4286,9 @@ function renderIconsSheet(sheet, r) {
       // and the desktop tints the real icon.
       btn.appendChild(element("span", "rc-lbl", name));
       btn.addEventListener("click", () => {
-        remoteCardPatch(remoteFindCard(r, remoteSheetAction), { icon: `user/${name}` });
+        // One form everywhere: the bare icon name (the operations read the
+        // old `user/`-prefixed entries too).
+        remoteCardPatch(remoteFindCard(r, remoteSheetAction), { icon: name });
         remoteSheetKind = "card";
         renderRemoteSheet(r);
       });
@@ -4256,12 +4304,15 @@ function renderIconsSheet(sheet, r) {
 function renderKeySheet(sheet, r) {
   sheet.appendChild(remoteBar("Key", "Back", ""));
   const mods = element("span", "remote-seg");
-  let modList = [];
+  // The toggles live in `remoteKeyMods`, not here: the sheet re-renders on
+  // every toggle, and a local list would reset them every time.
   for (const mod of ["ctrl", "alt", "shift"]) {
-    const seg = element("button", modList.includes(mod) ? "on" : "", mod);
+    const seg = element("button", remoteKeyMods.includes(mod) ? "on" : "", mod);
     seg.type = "button";
     seg.addEventListener("click", () => {
-      modList = modList.includes(mod) ? modList.filter((m) => m !== mod) : [...modList, mod];
+      remoteKeyMods = remoteKeyMods.includes(mod)
+        ? remoteKeyMods.filter((m) => m !== mod)
+        : [...remoteKeyMods, mod];
       renderRemoteSheet(r);
     });
     mods.appendChild(seg);
@@ -4273,7 +4324,7 @@ function renderKeySheet(sheet, r) {
     btn.type = "button";
     btn.appendChild(element("span", "rc-lbl", remoteKeyText(spec)));
     btn.addEventListener("click", () => {
-      const combo = [...modList, spec].join("+");
+      const combo = [...remoteKeyMods, spec].join("+");
       const patch = remoteSheetField === "holdkey"
         ? { hold: { SendAfter: { delay_ms: remoteFindCard(r, remoteSheetAction)?.hold_ms || 500, key: combo } } }
         : { key: combo };

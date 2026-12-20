@@ -565,10 +565,20 @@ impl<C: Clock> RemoteEngine<C> {
     /// End a card's hold: a KeepDown key is released; an `Off`/`SendAfter`
     /// card taps now when its other key has not gone out yet.
     pub fn release(&mut self, card: &ResolvedCard) -> Result<(), Refusal> {
+        self.release_action(&card.action)
+    }
+
+    /// End a held card by its action id alone: the release must go through
+    /// even when the card no longer resolves in the active layout (the
+    /// layout changed or the simulator went away while the card was held),
+    /// so the caller never has to resolve the card first. An action nothing
+    /// holds is not an error — and not a silent success for a key that is
+    /// down either: there is no such key.
+    pub fn release_action(&mut self, action: &str) -> Result<(), Refusal> {
         let matches = self
             .held
             .as_ref()
-            .is_some_and(|h| h.action == card.action);
+            .is_some_and(|h| h.action == action);
         if !matches {
             return Ok(());
         }
@@ -1022,6 +1032,40 @@ mod tests {
                 (KeyStep::Key(KeyTok::Space), true),
             ]
         );
+    }
+
+    #[test]
+    fn a_release_by_action_ends_the_hold_even_when_the_card_is_gone() {
+        let clock = FakeClock::default();
+        let inj = FakeInjector::new(clock.clone());
+        let events = inj.events();
+        let mut engine = RemoteEngine::new(Box::new(inj), clock.clone());
+        let hold = card("fast_forward", Some("space"), HoldMode::KeepDown);
+        engine.press(&hold, &base_gate()).unwrap();
+        // The card the engine holds under this action is gone from the
+        // active layout; the release names the held action alone and must
+        // still lift the key.
+        engine.release_action("fast_forward").unwrap();
+        assert_eq!(engine.held_action(), None);
+        assert_eq!(
+            events.steps(),
+            vec![
+                (KeyStep::Key(KeyTok::Space), false),
+                (KeyStep::Key(KeyTok::Space), true),
+            ]
+        );
+        // An action nothing holds: not an error, nothing sent.
+        let before = events.steps().len();
+        engine.release_action("never_pressed").unwrap();
+        assert_eq!(events.steps().len(), before);
+        // After the max-hold rule released the key by itself, a release by
+        // action still reports no key down.
+        clock.sleep_ms(MIN_ACTION_GAP_MS + 1);
+        engine.press(&hold, &base_gate()).unwrap();
+        clock.sleep_ms(MAX_HOLD_MS + 1);
+        engine.tick();
+        engine.release_action("fast_forward").unwrap();
+        assert_eq!(engine.held_action(), None);
     }
 
     #[test]

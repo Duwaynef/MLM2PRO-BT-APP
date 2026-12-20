@@ -190,7 +190,7 @@ pub fn render(
             .resizable(false)
             .default_width(RIGHT_W)
             .show_inside(ui, |ui| {
-                inspector::show(vp_ctx, ui, state, settings, &selection, def, &preview);
+                inspector::show(vp_ctx, ui, state, settings, &selection, def, &preview, slot);
             });
         egui::CentralPanel::default().show_inside(ui, |ui| {
             center_panel(vp_ctx, ui, state, settings, slot, &preview, &selection);
@@ -914,10 +914,13 @@ fn handle_drags(
             };
             if step != 0 {
                 if let Some(size) = step_size(preview, &action, step) {
+                    // A custom layout sizes per version: the resize lands in
+                    // the previewed version's placement.
                     state.push_op(RemoteOp::SetCard {
                         layout,
                         action,
                         patch: CardPatch { size: Some(size), ..Default::default() },
+                        slot: version_slot,
                     });
                 }
             }
@@ -1028,6 +1031,25 @@ mod tests {
         assert_eq!(dpad_cell("aim_right"), 3);
         assert_eq!(dpad_cell("aim_down"), 4);
         assert_eq!(dpad_cell("aim_back"), 4);
+    }
+
+    #[test]
+    fn the_active_check_matches_the_stored_full_builtin_id() {
+        // The rows and "Use as active layout" name the full built-in id;
+        // after the pick, exactly that row is the active one.
+        let mut settings = RemoteSettings::default();
+        let gspro = Selection::Builtin { template: Template::General, sim: "gspro" };
+        let maxbogey = Selection::Builtin { template: Template::General, sim: "maxbogey" };
+        assert!(!gspro.is_active(&settings), "nothing is active at first");
+        settings.active_layout = "general/gspro".to_string();
+        assert!(gspro.is_active(&settings));
+        assert!(!maxbogey.is_active(&settings));
+        // A custom layout matches its own id.
+        let custom = Selection::Custom("cl-x".to_string());
+        assert!(!custom.is_active(&settings));
+        settings.active_layout = "cl-x".to_string();
+        assert!(custom.is_active(&settings));
+        assert!(!gspro.is_active(&settings));
     }
 
     #[test]

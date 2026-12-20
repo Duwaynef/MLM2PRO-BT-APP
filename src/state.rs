@@ -1879,11 +1879,31 @@ impl SharedContext {
     /// injection backend exists on this computer: every send then refuses
     /// with the engine's own words, never a panic.
     pub fn remote(&self) -> Option<Arc<crate::remote::RemoteController>> {
-        let mut guard = self.remote_ctrl.lock().expect("remote lock");
-        if guard.is_none() {
-            *guard = crate::remote::RemoteController::spawn_default().ok().map(Arc::new);
+        self.remote_with(crate::remote::RemoteController::spawn_default)
+    }
+
+    /// [`Self::remote`], with the engine's backend a caller can swap (the
+    /// tests pass the fake). The worker starts on the default (off) gate,
+    /// so a fresh engine is synced with the real settings and connection
+    /// right away — otherwise every press after app start fails with "the
+    /// remote is off" until some later settings write happens to sync it.
+    fn remote_with(
+        &self,
+        spawn: impl FnOnce() -> Result<crate::remote::RemoteController, crate::remote::Refusal>,
+    ) -> Option<Arc<crate::remote::RemoteController>> {
+        let fresh = {
+            let mut guard = self.remote_ctrl.lock().expect("remote lock");
+            if guard.is_none() {
+                *guard = spawn().ok().map(Arc::new);
+                guard.is_some()
+            } else {
+                false
+            }
+        };
+        if fresh {
+            self.remote_sync();
         }
-        guard.clone()
+        self.remote_ctrl.lock().expect("remote lock").clone()
     }
 
     /// Keep the engine's gates current: the Remote switches and the
@@ -1901,10 +1921,17 @@ impl SharedContext {
         let settings = self.get_settings();
         let remote = settings.remote.clone();
         let connection = self.read_ui(|ui| {
-            ui.simulator.as_ref().map(|t| crate::remote::ConnectionInfo {
-                local: true,
-                pid: t.owner_pid,
-                label: t.label.clone(),
+            ui.simulator.as_ref().map(|t| {
+                // Local means this computer: loopback or one of this
+                // computer's own addresses. The port-discovered local
+                // targets carry owner_pid 0 and stay local by their address;
+                // an address on another computer is refused by the engine.
+                let own = crate::remote::own_addresses();
+                crate::remote::ConnectionInfo {
+                    local: crate::remote::target_is_local(&t.addr, &own),
+                    pid: t.owner_pid,
+                    label: t.label.clone(),
+                }
             })
         });
         drop(settings);
@@ -1917,6 +1944,13 @@ impl SharedContext {
         if let Some(ctrl) = self.remote_ctrl.lock().expect("remote lock").clone() {
             ctrl.release_all();
         }
+    }
+
+    /// Test-only: install a controller (the tests' fake backend) so the web
+    /// actions can be exercised on a computer without an injection backend.
+    #[cfg(test)]
+    pub fn set_remote_for_test(&self, ctrl: Arc<crate::remote::RemoteController>) {
+        *self.remote_ctrl.lock().expect("remote lock") = Some(ctrl);
     }
 
     /// True while a Pureplay session runs: the connector sets it when the
@@ -3140,6 +3174,74 @@ mod tests {
         assert_eq!(again.1, first.1, "no new popup within ten seconds");
         // A source the state takes is not refused at all.
         assert!(!ctx.tournament_refuse(ShotSource::LaunchMonitor));
+    }
+
+    // ---- The hotkey remote's gates ----------------------------------------
+
+    fn remote_tap_card() -> crate::remote::cards::ResolvedCard {
+        use crate::remote::cards::{CardColor, CardSize, HoldMode, ResolvedCard};
+        use crate::remote::keys::KeyCombo;
+        ResolvedCard {
+            action: "mulligan".to_string(),
+            group: "shot".to_string(),
+            label: "Mulligan".to_string(),
+            icon: "mulligan".to_string(),
+            show_label: true,
+            size: CardSize::Small,
+            color: CardColor::None,
+            key: Some(KeyCombo::parse("ctrl+m").expect("key")),
+            double_tap: None,
+            hold: HoldMode::Off,
+            changed: false,
+        }
+    }
+
+    fn remote_target(addr: &str) -> crate::open_connect::SimulatorTarget {
+        crate::open_connect::SimulatorTarget {
+            simulator: crate::open_connect::FoundSimulator::GsPro,
+            label: "GSPro".to_string(),
+            addr: addr.to_string(),
+            port: 921,
+            owner_pid: 4242,
+        }
+    }
+
+    /// The engine starts on its own thread with the default (off) gate: the
+    /// first `remote()` call after app start must sync the real settings and
+    /// connection right away, or the first press fails with "remote is off".
+    #[test]
+    fn the_first_remote_call_syncs_the_gates() {
+        let (_guard, ctx, _dir) = test_ctx("remote-first-sync");
+        ctx.update_settings(|s| s.remote.enabled = true);
+        ctx.set_simulator(Some(remote_target("127.0.0.1")));
+        let clock = crate::remote::inject::fakes::FakeClock::default();
+        let inj = crate::remote::inject::fakes::FakeInjector::new(clock.clone());
+        let events = inj.events();
+        let ctrl = ctx
+            .remote_with(|| crate::remote::RemoteController::spawn(Box::new(inj)))
+            .expect("the controller starts on the fake backend");
+        // The very first tap after app start goes through: the gate is no
+        // longer the worker's default.
+        ctrl.tap(&remote_tap_card())
+            .expect("the first press after app start must not fail with \"remote is off\"");
+        assert!(!events.steps().is_empty(), "the tap reached the injector");
+    }
+
+    /// `local` follows the target address, not a hardcoded true: a simulator
+    /// on another computer is refused with the engine's own words.
+    #[test]
+    fn a_simulator_on_another_computer_is_refused() {
+        let (_guard, ctx, _dir) = test_ctx("remote-not-local");
+        ctx.update_settings(|s| s.remote.enabled = true);
+        // TEST-NET-1: an address no computer of this app owns.
+        ctx.set_simulator(Some(remote_target("192.0.2.99")));
+        let clock = crate::remote::inject::fakes::FakeClock::default();
+        let inj = crate::remote::inject::fakes::FakeInjector::new(clock.clone());
+        let ctrl = ctx
+            .remote_with(|| crate::remote::RemoteController::spawn(Box::new(inj)))
+            .expect("the controller starts on the fake backend");
+        let e = ctrl.tap(&remote_tap_card()).unwrap_err();
+        assert_eq!(e.kind, crate::remote::RefusalKind::NotLocal);
     }
 }
 

@@ -67,8 +67,18 @@ pub enum RemoteOp {
     CloneLayout { source: String, name: String },
     RenameLayout { id: String, name: String },
     DeleteLayout { id: String },
-    /// Change one card's look/behaviour in a layout.
-    SetCard { layout: String, action: String, patch: CardPatch },
+    /// Change one card's look/behaviour in a layout. `slot` names the
+    /// custom layout's version (device x orientation) a size change applies
+    /// to — a custom layout carries its sizes per version, a built-in one
+    /// has a single list.
+    SetCard {
+        layout: String,
+        action: String,
+        patch: CardPatch,
+        /// `None` for a built-in (or an older page): a built-in has one list.
+        #[serde(default)]
+        slot: Option<DeviceSlot>,
+    },
     /// Undo one card's changes (back to the definition's defaults).
     ResetCard { layout: String, action: String },
     /// Undo every change of a built-in layout. Custom layouts are deleted,
@@ -158,10 +168,20 @@ pub fn validate(op: &RemoteOp, settings: &RemoteSettings) -> Result<(), Refusal>
             }
             Ok(())
         }
-        RemoteOp::SetCard { layout, action, patch } => {
+        RemoteOp::SetCard { layout, action, patch, slot } => {
             validate_target(settings, layout)?;
             validate_card_in(settings, layout, action)?;
-            validate_patch(patch)
+            validate_patch(patch)?;
+            // A custom layout carries its sizes per version: a size change
+            // must name the slot it applies to. A built-in has one list and
+            // takes no slot.
+            if patch.size.is_some() && settings.custom_layout(layout).is_some() && slot.is_none() {
+                return Err(bad("A custom layout sizes per version; name the slot."));
+            }
+            if slot.is_some() && settings.custom_layout(layout).is_none() {
+                return Err(bad("A built-in layout has one list; the slot is for custom layouts."));
+            }
+            Ok(())
         }
         RemoteOp::ResetCard { layout, action } => {
             validate_target(settings, layout)?;
@@ -202,6 +222,12 @@ pub fn validate(op: &RemoteOp, settings: &RemoteSettings) -> Result<(), Refusal>
         RemoteOp::SetActiveLayout { layout } => {
             let layout = layout.trim();
             if layout.is_empty() || Template::parse(layout).is_some() {
+                return Ok(());
+            }
+            // A full built-in id (`general/gspro`) names the same layouts
+            // the rows and the desktop editor show; it is accepted and
+            // normalised on apply.
+            if parse_builtin_id(layout).is_ok() {
                 return Ok(());
             }
             if settings.custom_layout(layout).is_some() {
@@ -249,8 +275,18 @@ fn validate_card_in(settings: &RemoteSettings, layout: &str, action: &str) -> Re
 
 fn validate_patch(patch: &CardPatch) -> Result<(), Refusal> {
     if let Some(Some(icon)) = &patch.icon {
-        if icon.trim().is_empty() {
+        let icon = icon.trim();
+        if icon.is_empty() {
             return Err(bad("The icon name is empty."));
+        }
+        // One form is written: a built-in id or a bare user icon name. The
+        // `user/` prefix the phone page used to write is accepted here and
+        // dropped on apply, so both forms read.
+        let name = icon.strip_prefix("user/").unwrap_or(icon);
+        if !super::defs::ICONS.contains(&name) && !super::icons::valid_name(name) {
+            return Err(bad(format!(
+                "\"{icon}\" is not an icon: pick one of the built-in names or a valid user icon name."
+            )));
         }
     }
     if let Some(Some(dt)) = &patch.double_tap {
@@ -355,9 +391,18 @@ pub fn apply(op: &RemoteOp, settings: &mut RemoteSettings) -> Result<(), Refusal
                 settings.active_layout = String::new();
             }
         }
-        RemoteOp::SetCard { layout, action, patch } => {
-            if let Some(custom) = settings.custom_layout_mut(layout) {
-                apply_patch_to_cards(&mut custom.cards, action, patch);
+        RemoteOp::SetCard { layout, action, patch, slot } => {
+            if settings.custom_layout(layout).is_some() {
+                // A custom layout's size lives in the version's placement,
+                // not in the card entry: the size change lands in the slot's
+                // version (stored or derived), the way a move materialises
+                // one.
+                if let (Some(size), Some(slot)) = (patch.size, *slot) {
+                    set_placement_size(settings, layout, slot, action, size);
+                }
+                if let Some(custom) = settings.custom_layout_mut(layout) {
+                    apply_patch_to_cards(&mut custom.cards, action, patch);
+                }
             } else {
                 let builtin_id = layout.clone();
                 let entry = settings
@@ -425,7 +470,19 @@ pub fn apply(op: &RemoteOp, settings: &mut RemoteSettings) -> Result<(), Refusal
             }
         }
         RemoteOp::SetActiveLayout { layout } => {
-            settings.active_layout = layout.trim().to_string();
+            // Normalise to the canonical form the rows and the desktop
+            // editor match on: a full built-in id keeps its
+            // `<template>/<simulator>` shape (canonical case), a template
+            // its lowercase id, a custom layout id its own.
+            let layout = layout.trim();
+            let normalized = if let Some(template) = Template::parse(layout) {
+                template.id().to_string()
+            } else if let Ok((template, def)) = parse_builtin_id(layout) {
+                RemoteSettings::builtin_id(template, def)
+            } else {
+                layout.to_string()
+            };
+            settings.active_layout = normalized;
         }
         // The runtime operations never reach here.
         RemoteOp::Tap { .. } | RemoteOp::Press { .. } | RemoteOp::Release { .. } => {
@@ -457,7 +514,12 @@ fn apply_patch_to_cards(cards: &mut Vec<CardOverride>, action: &str, patch: &Car
         entry.key = *key;
     }
     if let Some(icon) = &patch.icon {
-        entry.icon = icon.clone();
+        // One form is stored: the bare user icon name. The `user/` prefix
+        // the phone page used to write reads the same icon and drops here.
+        entry.icon = icon.clone().map(|icon| {
+            let icon = icon.trim().to_string();
+            icon.strip_prefix("user/").map(str::to_string).unwrap_or(icon)
+        });
     }
     if let Some(show_label) = patch.show_label {
         entry.show_label = Some(show_label);
@@ -473,6 +535,33 @@ fn apply_patch_to_cards(cards: &mut Vec<CardOverride>, action: &str, patch: &Car
     }
     if let Some(hold) = &patch.hold {
         entry.hold = Some(*hold);
+    }
+}
+
+/// Set one card's size in a custom layout's version for `slot`: the stored
+/// version or the closest derived one, materialised and stored back — the
+/// way a move materialises an order. A custom layout's sizes live in the
+/// version's placements, never in the card entry.
+fn set_placement_size(
+    settings: &mut RemoteSettings,
+    layout: &str,
+    slot: DeviceSlot,
+    action: &str,
+    size: CardSize,
+) {
+    let version = {
+        let custom = settings.custom_layout(layout).expect("checked above");
+        custom.version_for(settings, slot)
+    };
+    let mut cards = version.cards;
+    if let Some(placement) = cards.iter_mut().find(|card| card.action == action) {
+        placement.size = size;
+    }
+    let custom = settings.custom_layout_mut(layout).expect("checked above");
+    if let Some(existing) = custom.versions.iter_mut().find(|v| v.slot == slot) {
+        existing.cards = cards;
+    } else {
+        custom.versions.push(LayoutVersion { slot, cards });
     }
 }
 
@@ -600,7 +689,7 @@ mod tests {
             hold: Some(HoldMode::KeepDown),
         };
         apply(
-            &RemoteOp::SetCard { layout: "general/gspro".into(), action: "mulligan".into(), patch },
+            &RemoteOp::SetCard { layout: "general/gspro".into(), action: "mulligan".into(), patch, slot: None },
             &mut s,
         )
         .unwrap();
@@ -613,6 +702,7 @@ mod tests {
                 layout: "general/gspro".into(),
                 action: "mulligan".into(),
                 patch: CardPatch { color: Some(CardColor::Danger), ..Default::default() },
+                slot: None,
             },
             &mut s,
         )
@@ -631,7 +721,7 @@ mod tests {
         assert!(s.overrides.is_empty());
         // An unknown card is refused.
         let e = apply(
-            &RemoteOp::SetCard { layout: "general/gspro".into(), action: "nope".into(), patch: CardPatch::default() },
+            &RemoteOp::SetCard { layout: "general/gspro".into(), action: "nope".into(), patch: CardPatch::default(), slot: None },
             &mut s,
         )
         .unwrap_err();
@@ -706,6 +796,100 @@ mod tests {
     }
 
     #[test]
+    fn a_full_builtin_id_is_accepted_and_normalised() {
+        let mut s = settings();
+        // The rows and the desktop editor name the full built-in id; it is
+        // accepted and stored in the canonical form the rows match on.
+        apply(&RemoteOp::SetActiveLayout { layout: "general/gspro".into() }, &mut s).unwrap();
+        assert_eq!(s.active_layout, "general/gspro");
+        apply(&RemoteOp::SetActiveLayout { layout: "PUTTING/gspro".into() }, &mut s).unwrap();
+        assert_eq!(s.active_layout, "putting/gspro");
+        // A bare template keeps working, normalised to its lowercase id.
+        apply(&RemoteOp::SetActiveLayout { layout: "General".into() }, &mut s).unwrap();
+        assert_eq!(s.active_layout, "general");
+        // A pair that is not a real built-in is refused.
+        let e = apply(&RemoteOp::SetActiveLayout { layout: "general/nosuchsim".into() }, &mut s).unwrap_err();
+        assert!(e.reason.contains("not a layout"));
+        // The stored value still picks the right resolution.
+        apply(&RemoteOp::SetActiveLayout { layout: "putting/gspro".into() }, &mut s).unwrap();
+        let resolved = s.resolve_active(gspro(), DeviceSlot::PhonePortrait);
+        assert_eq!(resolved.builtin_id.as_deref(), Some("putting/gspro"));
+    }
+
+    #[test]
+    fn a_custom_layout_size_lands_in_the_slots_version() {
+        let mut s = settings();
+        apply(
+            &RemoteOp::NewLayout { name: "Mine".into(), from: "general/gspro".into() },
+            &mut s,
+        )
+        .unwrap();
+        let id = s.custom_layouts[0].id.clone();
+        // Without the slot, a size on a custom layout is refused — the
+        // layouts size per version, so the slot has to be named.
+        let e = apply(
+            &RemoteOp::SetCard {
+                layout: id.clone(),
+                action: "mulligan".into(),
+                patch: CardPatch { size: Some(CardSize::Large), ..Default::default() },
+                slot: None,
+            },
+            &mut s,
+        )
+        .unwrap_err();
+        assert!(e.reason.contains("name the slot"));
+        // With the slot, the size lands in that version's placement and the
+        // resolved layout shows it.
+        apply(
+            &RemoteOp::SetCard {
+                layout: id.clone(),
+                action: "mulligan".into(),
+                patch: CardPatch { size: Some(CardSize::Large), ..Default::default() },
+                slot: Some(DeviceSlot::PhonePortrait),
+            },
+            &mut s,
+        )
+        .unwrap();
+        let resolved = s.custom_layout(&id).unwrap().resolve(gspro(), &s, DeviceSlot::PhonePortrait);
+        let mulligan = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        assert_eq!(mulligan.size, CardSize::Large);
+        // Another version derives from the stored one and keeps the size.
+        let derived = s.custom_layout(&id).unwrap().resolve(gspro(), &s, DeviceSlot::TabletPortrait);
+        assert_eq!(
+            derived.cards.iter().find(|c| c.action == "mulligan").unwrap().size,
+            CardSize::Large
+        );
+        // A size with a slot on a built-in layout is refused.
+        let e = apply(
+            &RemoteOp::SetCard {
+                layout: "general/gspro".into(),
+                action: "mulligan".into(),
+                patch: CardPatch { size: Some(CardSize::Large), ..Default::default() },
+                slot: Some(DeviceSlot::PhonePortrait),
+            },
+            &mut s,
+        )
+        .unwrap_err();
+        assert!(e.reason.contains("slot"));
+        // On a built-in the size still lands in the card override.
+        apply(
+            &RemoteOp::SetCard {
+                layout: "general/gspro".into(),
+                action: "mulligan".into(),
+                patch: CardPatch { size: Some(CardSize::Large), ..Default::default() },
+                slot: None,
+            },
+            &mut s,
+        )
+        .unwrap();
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        assert_eq!(
+            resolved.cards.iter().find(|c| c.action == "mulligan").unwrap().size,
+            CardSize::Large
+        );
+    }
+
+    #[test]
     fn hold_and_double_tap_values_are_validated() {
         let mut s = settings();
         let e = apply(
@@ -716,6 +900,7 @@ mod tests {
                     double_tap: Some(Some(DoubleTap { interval_ms: 5 })),
                     ..Default::default()
                 },
+                slot: None,
             },
             &mut s,
         )
@@ -729,6 +914,7 @@ mod tests {
                     hold: Some(HoldMode::SendAfter { delay_ms: 10, key: super::super::keys::KeyCombo::parse("m").unwrap() }),
                     ..Default::default()
                 },
+                slot: None,
             },
             &mut s,
         )
@@ -743,7 +929,7 @@ mod tests {
         // definitions and this walk.)
         let mut s = settings();
         apply(
-            &RemoteOp::SetCard { layout: "general/gspro".into(), action: "mulligan".into(), patch: CardPatch::default() },
+            &RemoteOp::SetCard { layout: "general/gspro".into(), action: "mulligan".into(), patch: CardPatch::default(), slot: None },
             &mut s,
         )
         .unwrap();
@@ -768,6 +954,7 @@ mod tests {
                     key: Some(Some(KeyCombo::parse("shift+ctrl+m").unwrap())),
                     ..Default::default()
                 },
+                slot: None,
             },
             &mut s,
         )
@@ -795,16 +982,17 @@ mod tests {
                 layout: "general/gspro".into(),
                 action: "mulligan".into(),
                 patch: CardPatch {
-                    icon: Some(Some("my-flag".into())),
+                    icon: Some(Some("my-flag.png".into())),
                     ..Default::default()
                 },
+                slot: None,
             },
             &mut s,
         )
         .unwrap();
         let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
         let mulligan = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
-        assert_eq!(mulligan.icon, "my-flag");
+        assert_eq!(mulligan.icon, "my-flag.png");
         // Some(None) restores the definition's icon without dropping the
         // entry's other changes.
         apply(
@@ -815,6 +1003,7 @@ mod tests {
                     icon: Some(None),
                     ..Default::default()
                 },
+                slot: None,
             },
             &mut s,
         )
@@ -831,11 +1020,55 @@ mod tests {
                     icon: Some(Some("   ".into())),
                     ..Default::default()
                 },
+                slot: None,
             },
             &mut s,
         )
         .unwrap_err();
         assert!(err.to_string().contains("icon"));
+    }
+
+    #[test]
+    fn the_icon_is_validated_and_stored_in_one_form() {
+        let mut s = settings();
+        // A built-in id is an icon; so is a valid user icon name.
+        for good in ["mulligan", "my-flag.png", "user/my-flag.png"] {
+            apply(
+                &RemoteOp::SetCard {
+                    layout: "general/gspro".into(),
+                    action: "mulligan".into(),
+                    patch: CardPatch { icon: Some(Some(good.into())), ..Default::default() },
+                    slot: None,
+                },
+                &mut s,
+            )
+            .unwrap_or_else(|e| panic!("{good} should be accepted: {e}"));
+        }
+        // The `user/` prefix the phone page used to write reads the same
+        // icon: accepted, and stored in the one form (the bare name).
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        let mulligan = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        assert_eq!(mulligan.icon, "my-flag.png");
+        // Anything else is refused: not a built-in, not a valid user name.
+        for bad_icon in ["../evil.png", "sub/dir.png", "space name.png", "icon.exe", "my-flag"] {
+            let err = apply(
+                &RemoteOp::SetCard {
+                    layout: "general/gspro".into(),
+                    action: "mulligan".into(),
+                    patch: CardPatch { icon: Some(Some(bad_icon.into())), ..Default::default() },
+                    slot: None,
+                },
+                &mut s,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("not an icon"), "{bad_icon}: {err}");
+        }
+        // The stored icon is still the last valid one.
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        assert_eq!(
+            resolved.cards.iter().find(|c| c.action == "mulligan").unwrap().icon,
+            "my-flag.png"
+        );
     }
 
     #[test]
@@ -865,6 +1098,7 @@ mod tests {
                     key: Some(Some(KeyCombo::parse("m").unwrap())),
                     ..Default::default()
                 },
+                slot: None,
             },
             &mut s,
         )
