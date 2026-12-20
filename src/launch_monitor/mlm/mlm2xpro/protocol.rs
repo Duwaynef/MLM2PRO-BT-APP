@@ -119,8 +119,8 @@ impl Command {
         Duration::from_secs(match self {
             Self::ConfigureSleep => 5,
             Self::SetPartnerId => 8,
-            // The request itself asks the unit to wait up to 30 s.
-            Self::ConnectNetwork => 40,
+            // The vendor's own wait for a 30 s request: Timeout*1000 + 5000.
+            Self::ConnectNetwork => 35,
             _ => 10,
         })
     }

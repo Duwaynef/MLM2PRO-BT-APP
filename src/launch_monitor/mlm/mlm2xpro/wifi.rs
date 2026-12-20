@@ -7,8 +7,11 @@
 //! answers with the network it joined and its own IP address.
 //!
 //! The wire id of `ConnectNetwork` (1008) comes from the vendor library's
-//! discovery dispatch; nothing here has been tried on a unit, so every step is
-//! traced and the first constant to check is that id.
+//! discovery dispatch, and the unit confirmed it on 2026-12-20: it answered
+//! the join with its own result code (14, key material unusable) rather than
+//! silence. The vendor's connect runs a pre-join handshake before 1008
+//! (time, partner id, device info), which [`provision`] now runs too, and it
+//! never retries the join in clear after a refusal.
 //!
 //! Learning the unit's address, in order: the join reply, then an mDNS service
 //! browse for `_rapsodo._tcp`, then the address saved from an earlier session.
@@ -29,9 +32,10 @@ use std::time::Duration;
 
 /// The join request waits this long for the unit, as the vendor app does.
 const JOIN_TIMEOUT_SECS: u64 = 30;
-/// How long the whole provisioning may take: the join timeout plus slack for
-/// the Bluetooth round trips.
-const PROVISION_TIMEOUT: Duration = Duration::from_secs(JOIN_TIMEOUT_SECS + 10);
+/// How long the whole provisioning may take: the join timeout plus the
+/// vendor's own slack - the native wait is `Timeout*1000 + 5000` = 35 s for
+/// a ConnectNetwork with Timeout 30.0.
+const PROVISION_TIMEOUT: Duration = Duration::from_secs(JOIN_TIMEOUT_SECS + 5);
 /// mDNS browse window per attempt, and how many attempts.
 const MDNS_WINDOW: Duration = Duration::from_secs(2);
 const MDNS_ATTEMPTS: u32 = 2;
@@ -113,17 +117,21 @@ pub fn join_reply_ip(data: &Value) -> Option<String> {
     (!ip.is_empty() && ip.parse::<Ipv4Addr>().is_ok()).then(|| ip.to_string())
 }
 
-/// Send `ConnectNetwork` over an open V3 Bluetooth link and wait for the
-/// answer. The link must be open and the event characteristic subscribed by
-/// the caller is done here.
+/// Run the vendor's pre-join handshake over an open V3 Bluetooth link, then
+/// send `ConnectNetwork` once and wait for the answer. The link must be open
+/// and the event characteristic subscribed; the caller is done here.
 ///
-/// On the unit's "key material unusable" refusal (code 14) the encrypted form
-/// is tried once more with the password in clear, and the trace says which
-/// form worked. Nothing else is retried.
+/// Before the join, the same three commands the session path builds run
+/// (`session::prejoin_handshake`): the unit's time, the partner id (it
+/// completes on event 9040), the device info. A step that fails or times out
+/// is logged plainly and the join is attempted anyway - the log must show
+/// what happened. The join itself goes out once, encrypted: the vendor never
+/// retries it in clear after a refusal, code 14 included.
 pub async fn provision(
     peripheral: &Peripheral,
     ssid: &str,
     phrase: &str,
+    peer_id: Option<String>,
     trace: &TraceLog,
     logger: &AppLogger,
 ) -> Result<JoinOutcome> {
@@ -139,63 +147,202 @@ pub async fn provision(
         .context("timed out opening the notification stream")?
         .context("could not open the notification stream")?;
 
-    for (attempt, plain) in [(1, false), (2, true)].into_iter() {
-        let password = if plain {
-            phrase.to_string()
-        } else {
-            encrypt_wifi_password(phrase, &random_salt())?
-        };
-        let request = connect_network_request(ssid, &password);
-        let message = protocol::encode(Command::ConnectNetwork, attempt, &request);
-        // The password never reaches the log; the shape does.
-        let shape = redacted_request(&request);
-        trace.message(&super::trace::Message {
-            direction: "TX",
-            id: Command::ConnectNetwork.id(),
-            name: Command::ConnectNetwork.name(),
-            seq: attempt,
-            payload: &message,
-            decoded: Some(&shape),
-            reply_ms: None,
-        });
-        write_framed(peripheral, &command, &message, trace, logger).await?;
+    let steps = super::session::prejoin_handshake(peer_id);
+    if steps.len() < 3 {
+        trace.log(
+            LogLevel::Info,
+            "pre-join: no partner id available - SetPartnerId skipped",
+        );
+    }
+    // The join gets the number after the pre-join steps, so its result can
+    // never be mistaken for one of theirs.
+    let join_number = steps.len() as u32 + 1;
+    let mut deframer = super::framing::Deframer::default();
+    run_prejoin(
+        peripheral,
+        &mut notifications,
+        &mut deframer,
+        &command,
+        steps,
+        trace,
+        logger,
+    )
+    .await;
 
-        let outcome =
-            wait_for_join_result(&mut notifications, attempt, PROVISION_TIMEOUT, trace).await?;
-        match outcome {
-            JoinOutcome::Refused(14) if !plain => {
-                trace.error(
-                    "Wi-Fi join",
-                    "the unit refused with code 14 (key material unusable)",
-                    Some(14),
-                    "trying the password once more without encryption",
+    let password = encrypt_wifi_password(phrase, &random_salt())?;
+    let request = connect_network_request(ssid, &password);
+    let message = protocol::encode(Command::ConnectNetwork, join_number, &request);
+    // The password never reaches the log; the shape does.
+    let shape = redacted_request(&request);
+    trace.message(&super::trace::Message {
+        direction: "TX",
+        id: Command::ConnectNetwork.id(),
+        name: Command::ConnectNetwork.name(),
+        seq: join_number,
+        payload: &message,
+        decoded: Some(&shape),
+        reply_ms: None,
+    });
+    write_framed(peripheral, &command, &message, trace, logger).await?;
+
+    let outcome = wait_for_join_result(
+        &mut notifications,
+        &mut deframer,
+        join_number,
+        PROVISION_TIMEOUT,
+        trace,
+    )
+    .await?;
+    Ok(match outcome {
+        JoinOutcome::Joined { ref ip } => {
+            step.ok_with(format!(
+                "the unit reports its address as {}",
+                trace_loggable(ip)
+            ));
+            JoinOutcome::Joined { ip: ip.clone() }
+        }
+        JoinOutcome::JoinedNoIp => {
+            step.ok_with("the unit joined but reported no address");
+            JoinOutcome::JoinedNoIp
+        }
+        refused => {
+            let code = match refused {
+                JoinOutcome::Refused(code) => code,
+                _ => 0,
+            };
+            step.fail(format!("the unit refused with code {code}"));
+            refused
+        }
+    })
+}
+
+/// The vendor's pre-join handshake, step by step, over the notification
+/// stream the join uses. Every step is logged with its result code and the
+/// unit's own message text; a failure or a timeout never aborts - the join
+/// goes on, and the log says what happened. The waits are the vendor's:
+/// 3000 ms for the time step, [`Command::SetPartnerId::timeout`] (8 s, the
+/// vendor's 8000 ms) for the partner id, the command's own timeout for the
+/// rest.
+async fn run_prejoin(
+    peripheral: &Peripheral,
+    notifications: &mut super::link::Notifications,
+    deframer: &mut super::framing::Deframer,
+    command: &btleplug::api::Characteristic,
+    steps: Vec<(Command, Value)>,
+    trace: &TraceLog,
+    logger: &AppLogger,
+) {
+    for (index, (cmd, data)) in steps.into_iter().enumerate() {
+        let number = index as u32 + 1;
+        let wait = match cmd {
+            Command::SetDeviceTime => Duration::from_secs(3),
+            other => other.timeout(),
+        };
+        let message = protocol::encode(cmd, number, &data);
+        trace.log(
+            LogLevel::Trace,
+            &format!(
+                "pre-join {} (id {}) seq {number}, {} bytes to {}",
+                cmd.name(),
+                cmd.id(),
+                message.len(),
+                command.uuid
+            ),
+        );
+        if let Err(e) = write_framed(peripheral, command, &message, trace, logger).await {
+            trace.log(
+                LogLevel::Error,
+                &format!(
+                    "pre-join {}: the write failed ({e:#}) - the join goes on anyway",
+                    cmd.name()
+                ),
+            );
+            continue;
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                trace.log(
+                    LogLevel::Info,
+                    &format!(
+                        "pre-join {}: no answer within {wait:?} - the join goes on",
+                        cmd.name()
+                    ),
                 );
+                break;
+            }
+            let notification = match tokio::time::timeout(left, notifications.next()).await {
+                Ok(Some(notification)) => notification,
+                Ok(None) => {
+                    trace.log(
+                        LogLevel::Error,
+                        "pre-join: the notification stream ended - the join goes on",
+                    );
+                    break;
+                }
+                Err(_) => continue,
+            };
+            if notification.uuid != protocol::EVENT {
                 continue;
             }
-            JoinOutcome::Joined { ref ip } => {
-                step.ok_with(format!(
-                    "the unit reports its address as {}",
-                    trace_loggable(ip)
-                ));
-                return Ok(JoinOutcome::Joined { ip: ip.clone() });
+            let Some(full) = deframer.push(&notification.value, std::time::Instant::now()) else {
+                continue;
+            };
+            let envelope = match protocol::decode(&full) {
+                Ok(envelope) => envelope,
+                Err(e) => {
+                    trace.note(&format!("pre-join: unreadable answer: {e:#}"));
+                    continue;
+                }
+            };
+            if cmd == Command::SetPartnerId {
+                // SetPartnerId completes on event 9040 (the vendor's
+                // expectedEvents=[9040]), not on a command result.
+                if envelope.event_id == event::SET_PARTNER_ID_RESULT {
+                    trace.log(
+                        LogLevel::Info,
+                        "pre-join SetPartnerId: completed (event 9040)",
+                    );
+                    break;
+                }
+                continue;
             }
-            JoinOutcome::JoinedNoIp => {
-                step.ok_with("the unit joined but reported no address");
-                return Ok(JoinOutcome::JoinedNoIp);
+            if envelope.event_id != event::COMMAND_RESULT {
+                continue;
             }
-            refused => {
-                let code = match refused {
-                    JoinOutcome::Refused(code) => code,
-                    _ => 0,
+            let result: protocol::CommandResult =
+                match serde_json::from_value(envelope.data.clone()) {
+                    Ok(result) => result,
+                    Err(_) => continue,
                 };
-                step.fail(format!("the unit refused with code {code}"));
-                return Ok(refused);
+            if result.command_number != number {
+                continue;
             }
+            trace.log(
+                LogLevel::Info,
+                &result_line(&format!("pre-join {}", cmd.name()), number, &result),
+            );
+            break;
         }
     }
-    // Only reachable if the unit refused the clear password with 14 as well.
-    step.fail("the unit refused both the encrypted and the clear password");
-    Ok(JoinOutcome::Refused(14))
+}
+
+/// The unit's command result as one log line: its own code and message
+/// text, never request data.
+fn result_line(what: &str, number: u32, result: &protocol::CommandResult) -> String {
+    format!(
+        "{what}: command result for command {number}: error code {} ({}), unit says: {}, scrambled: {}",
+        result.error_code,
+        protocol::error_text(result.error_code),
+        result.message.as_deref().unwrap_or("<no message>"),
+        result.is_scrambled
+    )
+}
+
+/// The join answer line, for the tests that pin it.
+fn join_answer_line(number: u32, result: &protocol::CommandResult) -> String {
+    result_line("join answer", number, result)
 }
 
 /// The request as it may be logged: the shape and the password's length,
@@ -271,11 +418,11 @@ async fn write_framed(
 /// unit's answer, and the answer is the unit's, not ours.
 pub(crate) async fn wait_for_join_result(
     notifications: &mut super::link::Notifications,
+    deframer: &mut super::framing::Deframer,
     number: u32,
     timeout: Duration,
     trace: &TraceLog,
 ) -> Result<JoinOutcome> {
-    let mut deframer = super::framing::Deframer::default();
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -307,17 +454,9 @@ pub(crate) async fn wait_for_join_result(
         if result.command_number != number {
             continue;
         }
-        // The conclusive fact about the join: the unit's own result code.
-        trace.log(
-            LogLevel::Trace,
-            &format!(
-                "join answer: command result for command {number}: error code {} ({}), \
-                 scrambled: {}",
-                result.error_code,
-                protocol::error_text(result.error_code),
-                result.is_scrambled
-            ),
-        );
+        // The conclusive fact about the join: the unit's own result code and
+        // message text.
+        trace.log(LogLevel::Info, &join_answer_line(number, &result));
         let data = protocol::open_data(result.data, result.is_scrambled)?;
         return Ok(if result.error_code == protocol::SUCCESS {
             match join_reply_ip(&data) {
@@ -391,6 +530,41 @@ pub async fn learn_ip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_join_answer_line_carries_the_units_own_words() {
+        // The log must show the unit's Message text on the join result.
+        // The answer carries no request data, so the password, keys and
+        // salt cannot be in it.
+        let result = protocol::CommandResult {
+            command_number: 4,
+            command_id: 1008,
+            error_code: 14,
+            message: Some("the join key material is unusable".into()),
+            data: Value::Null,
+            is_scrambled: false,
+        };
+        let line = join_answer_line(4, &result);
+        assert!(line.contains("14"), "{line}");
+        assert!(line.contains("the join key material is unusable"), "{line}");
+        // A result without a message says so, not a blank.
+        let silent = protocol::CommandResult {
+            message: None,
+            ..result
+        };
+        assert!(join_answer_line(4, &silent).contains("<no message>"));
+    }
+
+    #[test]
+    fn the_join_waits_the_vendors_slack() {
+        // The vendor's native wait is Timeout*1000 + 5000 = 35 s for a
+        // ConnectNetwork with Timeout 30.0 (FINDINGS/PROTOCOL_REFERENCE);
+        // the request keeps Timeout 30.0.
+        assert_eq!(PROVISION_TIMEOUT, Duration::from_secs(35));
+        assert_eq!(JOIN_TIMEOUT_SECS, 30);
+        let request = connect_network_request("net", "coded");
+        assert_eq!(request["Timeout"], 30.0);
+    }
 
     #[test]
     fn the_password_round_trips_under_the_static_key() {

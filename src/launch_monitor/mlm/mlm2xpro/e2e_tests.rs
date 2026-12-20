@@ -1381,8 +1381,9 @@ fn framed_all(values: &[Value]) -> Vec<Vec<u8>> {
 async fn the_join_reply_carries_the_address() {
     let answer = result(1, 0, json!({"SSID": WIFI_SSID, "Password": "", "IpAddress": "192.168.35.9"}));
     let mut stream = notifications(framed(&answer));
+    let mut deframer = framing::Deframer::default();
     let (trace, _guard) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, 1, Duration::from_secs(5), &trace)
+    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
         .await
         .unwrap();
     assert_eq!(
@@ -1398,8 +1399,9 @@ async fn the_join_reply_carries_the_address() {
 async fn a_wrong_password_is_reported() {
     let answer = result(1, 18, Value::Null);
     let mut stream = notifications(framed(&answer));
+    let mut deframer = framing::Deframer::default();
     let (trace, _guard) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, 1, Duration::from_secs(5), &trace)
+    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
         .await
         .unwrap();
     assert_eq!(outcome, JoinOutcome::Refused(18));
@@ -1411,8 +1413,9 @@ async fn a_wrong_password_is_reported() {
 async fn no_address_in_the_reply_is_a_distinct_outcome() {
     let answer = result(1, 0, json!({"SSID": WIFI_SSID}));
     let mut stream = notifications(framed(&answer));
+    let mut deframer = framing::Deframer::default();
     let (trace, _guard) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, 1, Duration::from_secs(5), &trace)
+    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
         .await
         .unwrap();
     assert_eq!(outcome, JoinOutcome::JoinedNoIp);
@@ -1428,8 +1431,9 @@ async fn truncated_frames_are_dropped() {
     // The first packet, then nothing: no answer yet.
     let mut stream = notifications(vec![packets[0].clone()]);
     let (trace, _guard) = test_trace();
+    let mut deframer = framing::Deframer::default();
     let err =
-        wifi::wait_for_join_result(&mut stream, 1, Duration::from_millis(300), &trace)
+        wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_millis(300), &trace)
             .await
             .unwrap_err();
     // In the test the stream ends; on a live unit this is the timeout.
@@ -1442,8 +1446,9 @@ async fn truncated_frames_are_dropped() {
     let mut packets = vec![vec![9, 9, 9]];
     packets.extend(framed(&result(1, 0, json!({"IpAddress": "10.1.2.3"}))));
     let mut stream = notifications(packets);
+    let mut deframer = framing::Deframer::default();
     let (trace2, _guard2) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, 1, Duration::from_secs(5), &trace2)
+    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace2)
         .await
         .unwrap();
     assert_eq!(
@@ -1461,8 +1466,9 @@ async fn unknown_events_on_the_way_are_skipped() {
         event(2099, "APIEvent::Whatever", Value::Null),
         result(1, 0, json!({"IpAddress": "10.9.8.7"})),
     ]));
+    let mut deframer = framing::Deframer::default();
     let (trace, _guard) = test_trace();
-    let outcome = wifi::wait_for_join_result(&mut stream, 1, Duration::from_secs(5), &trace)
+    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
         .await
         .unwrap();
     assert_eq!(
@@ -1491,8 +1497,9 @@ async fn an_unreadable_join_answer_leaks_nothing() {
     let mut packets = framed(&bad);
     packets.extend(framed(&result(1, 0, json!({"IpAddress": "192.168.35.9"}))));
     let mut stream = notifications(packets);
+    let mut deframer = framing::Deframer::default();
     let outcome =
-        wifi::wait_for_join_result(&mut stream, 1, Duration::from_secs(5), &trace)
+        wifi::wait_for_join_result(&mut stream, &mut deframer, 1, Duration::from_secs(5), &trace)
             .await
             .unwrap();
     assert_eq!(

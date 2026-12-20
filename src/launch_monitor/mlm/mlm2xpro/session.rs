@@ -139,16 +139,27 @@ fn device_time_payload(epoch_seconds: i64) -> Value {
     json!({ "epoch": epoch_seconds })
 }
 
+/// The handshake commands the session path and the Wi-Fi join path both run
+/// before their own first command: the unit's time, the partner id, the
+/// device info. The vendor's connect runs the same three before its
+/// ConnectNetwork (`ConnectionManager.connectNetworkLocked`,
+/// `V3RdcBleConnector.switchToClientMode`); the session adds CheckBattery.
+/// One builder, so the two paths cannot drift apart.
+pub(crate) fn prejoin_handshake(peer_id: Option<String>) -> Vec<(Command, Value)> {
+    // XPRO FW 1.12.7 wants a Unix epoch for 6000; `timestamp()` is UTC
+    // seconds since 1970 whatever the local zone.
+    let time = device_time_payload(chrono::Utc::now().timestamp());
+    let mut handshake = vec![(Command::SetDeviceTime, time)];
+    if let Some(id) = peer_id {
+        handshake.push((Command::SetPartnerId, json!({ "PartnerId": id })));
+    }
+    handshake.push((Command::GetDeviceInfo, Value::Null));
+    handshake
+}
+
 impl Session {
     pub fn new(desired: Desired, peer_id: Option<String>) -> Self {
-        // XPRO FW 1.12.7 wants a Unix epoch for 6000; `timestamp()` is UTC
-        // seconds since 1970 whatever the local zone.
-        let time = device_time_payload(chrono::Utc::now().timestamp());
-        let mut handshake = VecDeque::from([(Command::SetDeviceTime, time)]);
-        if let Some(id) = peer_id {
-            handshake.push_back((Command::SetPartnerId, json!({ "PartnerId": id })));
-        }
-        handshake.push_back((Command::GetDeviceInfo, Value::Null));
+        let mut handshake: VecDeque<(Command, Value)> = prejoin_handshake(peer_id).into();
         handshake.push_back((Command::CheckBattery, Value::Null));
         Self {
             desired,
@@ -692,6 +703,36 @@ mod tests {
             .iter()
             .filter(|o| matches!(o, Output::Shot(..)))
             .count()
+    }
+
+    #[test]
+    fn the_prejoin_handshake_is_the_vendor_three() {
+        // The vendor's connect runs the same three before ConnectNetwork
+        // (ConnectionManager connectNetworkLocked; V3RdcBleConnector
+        // switchToClientMode): time, partner id, device info. The Wi-Fi
+        // join path runs them through the one builder the session uses.
+        let with_id = super::prejoin_handshake(Some("pid".to_string()));
+        assert_eq!(
+            with_id.iter().map(|(c, _)| c.id()).collect::<Vec<_>>(),
+            [6000, 4029, 10026]
+        );
+        assert_eq!(with_id[1].1["PartnerId"], "pid");
+        assert_eq!(with_id[2].1, Value::Null);
+        // The time payload is the epoch alone.
+        assert_eq!(with_id[0].1.as_object().unwrap().len(), 1);
+        assert!(with_id[0].1["epoch"].as_i64().is_some());
+        // Without a partner id, the middle step is simply not there.
+        let without_id = super::prejoin_handshake(None);
+        assert_eq!(
+            without_id.iter().map(|(c, _)| c.id()).collect::<Vec<_>>(),
+            [6000, 10026]
+        );
+        // The session path starts with exactly these three, then CheckBattery.
+        let session = super::Session::new(desired(), Some("pid".to_string()));
+        assert_eq!(
+            session.handshake.iter().map(|(c, _)| c.id()).collect::<Vec<_>>(),
+            [6000, 4029, 10026, 10007]
+        );
     }
 
     /// The 2026-12-20 unit answered 6000 with error 1 "key 'epoch' not

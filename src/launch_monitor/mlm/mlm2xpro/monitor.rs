@@ -848,10 +848,21 @@ impl Mlm2xProMonitor {
         note_v3_marker(found.peripheral.characteristics().iter(), trace);
         trace_gatt_map(&found.peripheral, trace);
         self.set_text(MonitorLinkState::Connecting, "PROVISIONING WI-FI");
+        // The vendor runs the same handshake before its ConnectNetwork; the
+        // join path builds it from the session's one builder.
+        let peer_id = protocol::peer_id()
+            .inspect_err(|e| {
+                trace.log(
+                    LogLevel::Error,
+                    &format!("MLM2XPRO: no partner id - {e:#}"),
+                );
+            })
+            .ok();
         let outcome = wifi::provision(
             &found.peripheral,
             settings.wifi_ssid.trim(),
             &settings.wifi_phrase,
+            peer_id,
             trace,
             &self.shared.ctx.logger,
         )
