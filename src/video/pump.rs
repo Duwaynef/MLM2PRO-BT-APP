@@ -302,6 +302,21 @@ impl PumpStatus {
     }
 }
 
+/// Test hook: what a pump run's reader thread reports to a watching test
+/// ([`FramePump::report_progress_for_tests`]), so the test can wait for the
+/// run's progress on a channel instead of racing the wall clock.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PumpEvent {
+    /// The reader started the run's child and parked it in the run's slot;
+    /// `spawned_at` is recorded (when the run is still the active one). Sent
+    /// after the record, so a test that receives it sees the recorded state.
+    Spawned,
+    /// The reader is done with the run's child: reaped — killed and waited
+    /// for — or the spawn itself failed. Nothing of the child outlives it.
+    ChildSettled,
+}
+
 /// Reap a child that ended on its own, for its exit status: `try_wait` first,
 /// then a short poll so a child that is somehow still alive at EOF is killed
 /// instead of hanging the reader. `None` when it had to be killed.
@@ -500,6 +515,11 @@ pub struct FramePump {
     /// Test hook: the `ffmpeg` the pump runs instead of the one on the host.
     #[cfg(test)]
     test_ffmpeg: Option<std::path::PathBuf>,
+    /// Test hook: the reader thread reports the run's progress on this
+    /// channel (see [`PumpEvent`]), set per run with
+    /// [`Self::report_progress_for_tests`]. `None` for every production pump.
+    #[cfg(test)]
+    progress: Option<std::sync::mpsc::Sender<PumpEvent>>,
 }
 
 /// What a file pump retries with: the file and the frame rate to turn the
@@ -535,6 +555,8 @@ impl Default for FramePump {
             transport: RtspTransport::Tcp,
             #[cfg(test)]
             test_ffmpeg: None,
+            #[cfg(test)]
+            progress: None,
         }
     }
 }
@@ -621,6 +643,16 @@ impl FramePump {
     #[cfg(test)]
     pub(crate) fn set_ffmpeg_for_tests(&mut self, exe: std::path::PathBuf) {
         self.test_ffmpeg = Some(exe);
+    }
+
+    /// Test hook: the reader thread reports the next run's progress on `tx`
+    /// — [`PumpEvent::Spawned`] once the child is parked and `spawned_at`
+    /// recorded, [`PumpEvent::ChildSettled`] once the child is reaped or the
+    /// spawn failed — so a test waits on the channel instead of the wall
+    /// clock. Replaces any sender set before; unset runs report nothing.
+    #[cfg(test)]
+    pub(crate) fn report_progress_for_tests(&mut self, tx: std::sync::mpsc::Sender<PumpEvent>) {
+        self.progress = Some(tx);
     }
 
     /// Set the replay speed (0.1x … 1.0x and beyond). Takes effect on the
@@ -807,6 +839,8 @@ impl FramePump {
         }
 
         let slot_for_err = child_slot.clone();
+        #[cfg(test)]
+        let progress_tx = self.progress.clone();
         let handle = std::thread::Builder::new()
             .name("mlm2pro-frame-pump".to_string())
             .spawn(move || {
@@ -839,6 +873,10 @@ impl FramePump {
                             }
                             let status = PumpStatus::Failed(format!("failed to spawn ffmpeg: {e}"));
                             set_status_for_run(&inner, my_run_id, status);
+                            #[cfg(test)]
+                            if let Some(tx) = &progress_tx {
+                                let _ = tx.send(PumpEvent::ChildSettled);
+                            }
                             return;
                         }
                     };
@@ -852,6 +890,12 @@ impl FramePump {
                         if guard.run_id == my_run_id {
                             guard.spawned_at = Some(Instant::now());
                         }
+                    }
+                    // Test hook: report the launch, after `spawned_at` is
+                    // recorded so a waiting test sees the recorded state.
+                    #[cfg(test)]
+                    if let Some(tx) = &progress_tx {
+                        let _ = tx.send(PumpEvent::Spawned);
                     }
 
                     // Drain stderr concurrently for the entire lifetime of the
@@ -1022,6 +1066,12 @@ impl FramePump {
                         }
                         None => None,
                     };
+                    // Test hook: the child is reaped (or was already gone) —
+                    // report the attempt's end once nothing of it is left.
+                    #[cfg(test)]
+                    if let Some(tx) = &progress_tx {
+                        let _ = tx.send(PumpEvent::ChildSettled);
+                    }
 
                     let tail = stderr_handle
                         .and_then(|h| h.join().ok())
@@ -1602,11 +1652,17 @@ mod tests {
     /// race it. Plain `ping` did exactly that — its first line reaches the
     /// reader within a millisecond and under CI load the pump had already
     /// produced when the silent-start check ran (one failed run, preview-10,
-    /// the same commit green elsewhere). The Windows child is a 31 s
+    /// the same commit green elsewhere; three failed runs, 50690833272, on a
+    /// branch without the quiet child). The Windows child is a 31 s
     /// `Start-Sleep` in powershell — quiet on stdout, piped like before;
     /// `cmd` is forbidden by the external-open scan and `sleep` is quiet by
     /// itself. The Windows-native check is the garage PC's `cargo test`;
     /// this test passed there and in repeated local runs after the change.
+    ///
+    /// Nothing is waited for on the wall clock: the launch is gated by the
+    /// test, and every step waits on the reader thread's progress report
+    /// ([`PumpEvent`]). A loaded runner — a cold powershell start can take
+    /// many seconds — changes how long the test takes, never its outcome.
     #[test]
     fn a_slow_launch_neither_blocks_nor_counts_as_silent() {
         let slow = |gate: std::sync::mpsc::Receiver<()>| {
@@ -1624,11 +1680,17 @@ mod tests {
                 cmd.stdout(Stdio::piped()).spawn()
             }
         };
-        let wait = |what: &str, done: &dyn Fn() -> bool| {
-            let until = Instant::now() + Duration::from_secs(10);
-            while !done() {
-                assert!(Instant::now() < until, "{what}");
-                std::thread::sleep(Duration::from_millis(5));
+        // Waits for one of the run's reported events; the others on the way
+        // are skipped, and a reader that ends without reporting fails the
+        // test at once instead of timing out.
+        let expect = |rx: &std::sync::mpsc::Receiver<PumpEvent>, want: PumpEvent| loop {
+            match rx.recv() {
+                Ok(ev) if ev == want => return,
+                Ok(PumpEvent::ChildSettled) if want == PumpEvent::Spawned => {
+                    panic!("the child failed to spawn: no launch was reported")
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("the reader thread ended without reporting {want:?}: {e}"),
             }
         };
         let later = || Instant::now() + START_TIMEOUT * 2;
@@ -1636,23 +1698,33 @@ mod tests {
         // Returns although the launch has not.
         let mut pump = FramePump::default();
         let (open, gate) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pump.report_progress_for_tests(tx);
         pump.run(slow(gate), 12, (2, 2), false, None, false).unwrap();
+        // The launch is gated, so there is nothing to fail yet: a pump still
+        // launching is not a silent start, however far in the future `now` is.
         pump.fail_if_silent_start(later());
         assert_eq!(pump.status(), PumpStatus::Starting, "still launching");
         open.send(()).unwrap();
-        wait("launched", &|| lock(&pump.inner).spawned_at.is_some());
+        // The reader reports the launch once `spawned_at` is recorded — no
+        // clock wait, however slow the child's start is.
+        expect(&rx, PumpEvent::Spawned);
+        // Launched and silent past the window: now it counts as silent.
         pump.fail_if_silent_start(later());
         assert!(matches!(pump.status(), PumpStatus::Failed(_)), "now it is silent");
 
         // Stopped meanwhile: the child must not outlive its launch.
         let (open, gate) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pump.report_progress_for_tests(tx);
         pump.run(slow(gate), 12, (2, 2), false, None, false).unwrap();
-        let slot = pump.child_slot.clone();
         pump.stop();
         open.send(()).unwrap();
-        // The reader held the other reference, and ends only after the child.
-        wait("child killed", &|| Arc::strong_count(&slot) == 2);
-        assert!(slot.lock().unwrap().is_none());
+        // The launch still happens — and the reader reaps the child (killed
+        // and waited for) before reporting the attempt's end, so nothing of
+        // it outlives the stop.
+        expect(&rx, PumpEvent::ChildSettled);
+        assert!(pump.child_slot.lock().unwrap().is_none());
         assert_eq!(pump.status(), PumpStatus::Stopped);
     }
 
