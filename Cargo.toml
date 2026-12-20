@@ -72,12 +72,14 @@ lz4_flex = "0.11"
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 # Hotkey remote key injection on Linux (src/remote/inject/): X11/XWayland
-# through enigo's pure-Rust x11rb backend, and KDE Wayland through its
-# libei_tokio backend (the xdg-desktop-portal RemoteDesktop/EIS session —
-# KDE Plasma 6's path; zwp_virtual_keyboard is not supported by KWin, so
-# enigo's `wayland` feature is not used). MIT license, rust-version 1.85.
-# The X11 bring-to-front uses the x11rb the listener search already pulls in.
-enigo = { version = "0.6", default-features = false, features = ["x11rb", "libei_tokio"] }
+# is XTEST straight through x11rb (below), and KDE Wayland goes through
+# enigo's libei_tokio backend (the xdg-desktop-portal RemoteDesktop/EIS
+# session — KDE Plasma 6's path; zwp_virtual_keyboard is not supported by
+# KWin, so enigo's `wayland` feature is not used). enigo's own `x11rb`
+# backend is deliberately off: its constructor builds every backend it was
+# compiled with, and the libei one can hang where no portal answers.
+# MIT license, rust-version 1.85.
+enigo = { version = "0.6", default-features = false, features = ["libei_tokio"] }
 
 # The MLM2PRO USB bridge helper (`src/bin/mlm2pro_usb_bridge`): a user-space
 # RNDIS driver for macOS, where the OS ships no RNDIS driver. nusb is pure
@@ -118,7 +120,8 @@ windows = { version = "0.61", features = [
 ] }
 
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
-x11rb = { version = "0.13", features = ["randr"] }
+# randr: the listener search; xtest: the hotkey remote's X11 key injection.
+x11rb = { version = "0.13", features = ["randr", "xtest"] }
 winit = { version = "0.30", default-features = false, features = ["x11"] }
 
 # Release archives (`src/updates.rs`).
