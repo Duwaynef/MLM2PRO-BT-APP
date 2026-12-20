@@ -1938,12 +1938,20 @@ fn build() -> Vec<Spec> {
                     label_path: None,
                     stored: Stored::Text("Software"),
                 },
+                Choice {
+                    id: "GraphicsCard",
+                    label: "Graphics card",
+                    label_path: None,
+                    stored: Stored::Text("GraphicsCard"),
+                },
             ]),
             "video",
             None,
             None,
             false,
-            "Auto uses the fastest measured hardware; Software never does.",
+            "Auto uses the fastest measured hardware; Software never does. \
+             Graphics card lowers processor use, but on most PCs replays are \
+             slower to start than with Software.",
         ),
         spec(
             "encodeHardware",

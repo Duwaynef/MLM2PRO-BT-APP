@@ -323,7 +323,12 @@ pub fn reset_hwaccel_failed_for_tests() {
 }
 
 /// Test hook: a lock keeping the tests that watch the global failure flag
-/// from running while another one sets it.
+/// (and the forced platform name) from running while another one sets it.
+/// The detection state's mirror has its own lock —
+/// [`hardware::state_lock_for_tests`](crate::video::hardware::state_lock_for_tests) —
+/// because a stub test's own reading thread mirrors settings writes through
+/// the funnel while this test holds the lock; one lock for both would
+/// deadlock the thread against its own test.
 #[cfg(test)]
 pub fn lock_for_tests() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -650,7 +655,11 @@ mod tests {
     /// software), and the test hook can force either answer.
     #[test]
     fn the_platform_decoder_is_named_without_probing() {
+        // Both test locks, in that order: the failure-flag lock against the
+        // tests watching the global flag, the state lock against the
+        // settings funnel while the precondition stands.
         let _hw = lock_for_tests();
+        let _state_lock = crate::video::hardware::state_lock_for_tests();
         // Own the precondition under the lock: nothing measured and the
         // choice Auto — whatever the global detection state holds from
         // another test's settings.

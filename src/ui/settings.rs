@@ -3340,7 +3340,7 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let (_, slot) = setting_row(ui, "Decode:", |ui| {
         let mut picked = decode_choice;
         combo(ui, "decode_hardware", picked.label(), form::MENU_WIDTH, |ui| {
-            for candidate in [HwAccelChoice::Auto, HwAccelChoice::Software] {
+            for candidate in HwAccelChoice::ALL {
                 if ui
                     .selectable_value(&mut picked, candidate, candidate.label())
                     .changed()
@@ -3352,6 +3352,7 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         })
         .on_hover_text(
             "Auto uses the decode hardware this computer measured fastest; \
+             Graphics card uses it even when it measured slower; \
              Software never uses hardware acceleration.",
         );
     });
@@ -3372,6 +3373,13 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             state.settings.video.hw_detection.as_ref().map(|d| &d.decode),
             "decoding",
         ),
+    );
+    // The one trade-off of the "Graphics card" choice, under the row in every
+    // state so picking it never moves the page.
+    note(
+        ui,
+        "Graphics card lowers processor use, but on most PCs replays are \
+         slower to start than with Software.",
     );
     let encode_choice = app.settings_draft.video.encode_hardware;
     let (_, slot) = setting_row(ui, "Encode:", |ui| {

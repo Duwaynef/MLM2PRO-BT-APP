@@ -1016,8 +1016,10 @@ impl Default for PuttingSettings {
     }
 }
 
-/// What a video job may use: what detection measured ("Auto", the default)
-/// or software only. Detection never prefers hardware that measured slower.
+/// What a video job may use: what detection measured ("Auto", the default),
+/// the graphics card even when it measured slower ("Graphics card"), or
+/// software only. Detection itself never prefers hardware that measured
+/// slower — the "Graphics card" choice is the user asking for it anyway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HwAccelChoice {
     /// Use what detection measured: hardware where it is no slower than
@@ -1026,13 +1028,22 @@ pub enum HwAccelChoice {
     Auto,
     /// Software only, whatever detection found.
     Software,
+    /// Hardware decoding even where detection measured it slower: the best
+    /// working hardware decoder detection found. With no decoder, or a clip
+    /// that fails to decode with one, software takes over so the video is
+    /// never blank.
+    GraphicsCard,
 }
 
 impl HwAccelChoice {
+    /// The choices in the order the drop-down lists them.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Software, Self::GraphicsCard];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
             Self::Software => "Software",
+            Self::GraphicsCard => "Graphics card",
         }
     }
 }
@@ -2768,6 +2779,7 @@ pub(crate) mod distinctive {
             hardware: hardware.map(str::to_string),
             software_ms: 123,
             hardware_ms: hardware.map(|_| 45),
+            best_responding: Some("distinctive-decoder".to_string()),
         }
     }
 
@@ -4233,6 +4245,59 @@ mod tests {
         assert!(legacy.video.alignment_gate_enabled);
     }
 
+    /// The decode choice "Graphics card" stores and loads under the same key
+    /// like every other value, and a value of a build that does not know it —
+    /// what an older app reads of a newer file — resets only that key: the
+    /// rest of the Video section and of the file keeps its values.
+    #[test]
+    fn the_graphics_card_decode_choice_round_trips_and_an_unknown_one_costs_nothing_else() {
+        // The choice itself: saved under the same key, loaded under the name.
+        let mut settings = AppSettings::default();
+        settings.video.decode_hardware = HwAccelChoice::GraphicsCard;
+        settings.video.encode_hardware = HwAccelChoice::Software;
+        settings.video.group_shots_by_session = true;
+        let json = serde_json::to_string_pretty(&settings).unwrap();
+        assert!(json.contains("\"DecodeHardware\": \"GraphicsCard\""));
+        let parsed = read(&json);
+        assert_eq!(parsed, settings);
+
+        // What the page and the phone write goes through `write_path`, which
+        // reads the value back the same way a file does.
+        let written = write_path(
+            &AppSettings::default(),
+            "/Video/DecodeHardware",
+            &serde_json::json!("GraphicsCard"),
+        )
+        .expect("the decode path accepts the graphics card");
+        assert_eq!(written.video.decode_hardware, HwAccelChoice::GraphicsCard);
+        assert_eq!(
+            settings_document(&written).pointer("/Video/DecodeHardware"),
+            Some(&serde_json::json!("GraphicsCard"))
+        );
+
+        // A name this build does not know — an older app reading a newer
+        // file — drops that one key, lists it, and leaves everything else.
+        let mut document = settings_document(&settings);
+        document.as_object_mut().unwrap().insert(
+            crate::settings_upgrade::VERSION_KEY.to_string(),
+            CURRENT_VERSION.into(),
+        );
+        *document.pointer_mut("/Video/DecodeHardware").unwrap() =
+            serde_json::json!("FutureDecoder");
+        let parsed = parse(document.as_object().unwrap().clone());
+        assert_eq!(parsed.settings.video.decode_hardware, HwAccelChoice::default());
+        assert_eq!(parsed.settings.video.encode_hardware, HwAccelChoice::Software);
+        assert!(parsed.settings.video.group_shots_by_session);
+        assert!(
+            parsed
+                .ignored
+                .iter()
+                .any(|name| name == "Video.DecodeHardware"),
+            "{:?}",
+            parsed.ignored
+        );
+    }
+
     /// The Video window's "Alignment overlay" checkbox persists across
     /// restarts: default ON, toggling OFF round-trips through
     /// `save_settings`/`load_settings` under the PascalCase key
@@ -5326,6 +5391,7 @@ mod tests {
             ("/Video/PopupLayout", "Stacked".into()),
             ("/Video/PopupLingerSecs", (4_u32).into()),
             ("/Video/PopupWindow", place("/Video/PopupWindow")),
+            ("/Video/DecodeHardware", "GraphicsCard".into()),
         ]
     }
 
