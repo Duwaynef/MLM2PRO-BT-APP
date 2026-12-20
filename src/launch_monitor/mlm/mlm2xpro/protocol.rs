@@ -269,7 +269,7 @@ pub fn decode(message: &[u8]) -> Result<Envelope> {
 /// Data of event 10100.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommandResult {
-    #[serde(rename = "CommandNumber")]
+    #[serde(rename = "CommandNumber", default)]
     pub command_number: u32,
     #[serde(rename = "CommandID", default)]
     pub command_id: u16,
@@ -281,6 +281,18 @@ pub struct CommandResult {
     pub data: Value,
     #[serde(rename = "IsEncrypted", default)]
     pub is_scrambled: bool,
+}
+
+/// Whether `result` answers the `command` the app sent with `number`.
+///
+/// The unit echoes the command number for most answers, but it answered the
+/// successful SetDeviceTime with `CommandNumber: 0` and its CommandID (the
+/// 2026-12-20 log, FW 1.12.7). A zero number is therefore matched by the
+/// command ID; a zero number with a foreign ID, or a non-zero number that
+/// does not match, is a stale or foreign answer and stays rejected.
+pub fn result_matches(result: &CommandResult, number: u32, command: Command) -> bool {
+    result.command_number == number
+        || (result.command_number == 0 && result.command_id == command.id())
 }
 
 pub const SUCCESS: i32 = 0;
@@ -547,9 +559,17 @@ pub mod fixtures {
     }
 
     pub fn result(number: u32, error: i32, data: Value) -> Vec<u8> {
+        result_with_id(number, 0, error, data)
+    }
+
+    /// A command result carrying the unit's CommandID. The real unit
+    /// answered the successful SetDeviceTime with CommandNumber 0 and
+    /// CommandID 6000 (2026-12-20 log, FW 1.12.7), so the id is what a
+    /// zero-numbered answer has to be matched on.
+    pub fn result_with_id(number: u32, id: u16, error: i32, data: Value) -> Vec<u8> {
         event(
             super::event::COMMAND_RESULT,
-            json!({"CommandNumber": number, "CommandID": 0, "ErrorCode": error,
+            json!({"CommandNumber": number, "CommandID": id, "ErrorCode": error,
                    "Message": "", "Data": data, "IsEncrypted": false}),
         )
     }
@@ -570,6 +590,34 @@ mod tests {
     use super::*;
     use crate::transform::scramble_with_offset;
     use serde_json::json;
+
+    #[test]
+    fn a_zero_numbered_result_matches_only_its_own_command() {
+        let result = |number: u32, id: u16| CommandResult {
+            command_number: number,
+            command_id: id,
+            error_code: 0,
+            message: None,
+            data: Value::Null,
+            is_scrambled: false,
+        };
+        // The unit's real shape: a successful 6000 answered with number 0.
+        assert!(result_matches(&result(0, 6000), 1, Command::SetDeviceTime));
+        // A zero number with a foreign id is not this command's answer.
+        assert!(!result_matches(&result(0, 10026), 1, Command::SetDeviceTime));
+        // A non-zero number that does not match is rejected.
+        assert!(!result_matches(&result(7, 6000), 1, Command::SetDeviceTime));
+        // An echoed number is accepted even without an id.
+        assert!(result_matches(&result(3, 0), 3, Command::GetDeviceInfo));
+    }
+
+    #[test]
+    fn a_result_without_a_command_number_falls_back_to_its_id() {
+        let value = json!({"CommandID": 6000, "ErrorCode": 0});
+        let result: CommandResult = serde_json::from_value(value).unwrap();
+        assert_eq!(result.command_number, 0);
+        assert!(result_matches(&result, 1, Command::SetDeviceTime));
+    }
 
     #[test]
     fn a_command_is_written_exactly_as_the_app_writes_it() {

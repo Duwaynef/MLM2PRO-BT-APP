@@ -879,6 +879,15 @@ impl Mlm2xProMonitor {
                 );
             }
         };
+        // Where the vendor's BleWifi recovery verifies the join with
+        // GetNetworkStatus (1055). We do not send it: the notes prove the
+        // reply (V3NetworkStatusResult{SSID,Mode,IpAddress}) but not a
+        // request layout, and not which leg the recovery check travels on.
+        // Sending an unproven command could fail a join that already worked.
+        trace.log(
+            LogLevel::Trace,
+            "GetNetworkStatus (1055) join verification not sent - request layout and transport unproven",
+        );
         // The address: the reply, then mDNS, then the saved one.
         let saved = serial
             .as_deref()

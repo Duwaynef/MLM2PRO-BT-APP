@@ -316,7 +316,7 @@ async fn run_prejoin(
                     Ok(result) => result,
                     Err(_) => continue,
                 };
-            if result.command_number != number {
+            if !protocol::result_matches(&result, number, cmd) {
                 continue;
             }
             trace.log(
@@ -451,7 +451,7 @@ pub(crate) async fn wait_for_join_result(
         }
         let result: protocol::CommandResult = serde_json::from_value(envelope.data.clone())
             .context("the join answer is not a command result")?;
-        if result.command_number != number {
+        if !protocol::result_matches(&result, number, Command::ConnectNetwork) {
             continue;
         }
         // The conclusive fact about the join: the unit's own result code and

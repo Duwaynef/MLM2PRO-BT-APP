@@ -349,7 +349,7 @@ impl Session {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        if result.command_number != pending.number {
+        if !protocol::result_matches(&result, pending.number, pending.command) {
             out.push(Output::Log(format!(
                 "answer to another command: #{} (id {})",
                 result.command_number, result.command_id
@@ -752,6 +752,48 @@ mod tests {
         );
         assert!(data.get("year").is_none(), "the old date-parts are gone");
         assert_eq!(data.as_object().unwrap().len(), 1, "the epoch alone");
+    }
+
+    /// The 2026-12-20 unit answered the successful SetDeviceTime with
+    /// CommandNumber 0 (it echoed the number for every other command). The
+    /// session has to match that answer by its CommandID instead of dropping
+    /// it and waiting out a 10 s no-answer timeout.
+    #[test]
+    fn a_zero_numbered_time_answer_is_matched_by_its_command_id() {
+        let mut talk = Talk::new(desired());
+        let command = talk.sent().unwrap();
+        assert_eq!(command["CommandID"], 6000);
+        assert_eq!(command["CommandNumber"], 1);
+        // The unit's real reply shape: CommandNumber 0, CommandID 6000, code 0.
+        let outputs = talk.receive(&fixtures::result_with_id(0, 6000, 0, Value::Null));
+        assert!(
+            !outputs
+                .iter()
+                .any(|o| matches!(o, Output::Log(line) if line.contains("answer to another command"))),
+            "the unit's own time answer was discarded: {outputs:?}"
+        );
+        // The handshake moved on: SetPartnerId is next.
+        let next = talk.sent();
+        assert!(next.is_some(), "the handshake did not advance past SetDeviceTime");
+        assert_eq!(next.unwrap()["CommandID"], 4029);
+    }
+
+    /// A zero-numbered answer carrying another command's id is foreign and
+    /// must stay rejected.
+    #[test]
+    fn a_zero_numbered_answer_for_another_command_is_rejected() {
+        let mut talk = Talk::new(desired());
+        let command = talk.sent().unwrap();
+        assert_eq!(command["CommandID"], 6000);
+        // CommandNumber 0 but CommandID 10026: not this command's answer.
+        let outputs = talk.receive(&fixtures::result_with_id(0, 10026, 0, Value::Null));
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Log(line) if line.contains("answer to another command"))),
+            "a foreign zero-numbered answer was accepted: {outputs:?}"
+        );
+        assert!(talk.sent().is_none(), "the session moved on without its answer");
     }
 
     #[test]

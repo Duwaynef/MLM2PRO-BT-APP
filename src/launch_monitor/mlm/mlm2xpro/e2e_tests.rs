@@ -170,16 +170,23 @@ fn event_plain(event: &Value) -> Vec<u8> {
     plain
 }
 
-/// A V3 command result envelope.
-fn result(number: u64, code: i32, data: Value) -> Value {
+/// A V3 command result envelope carrying the unit's CommandID. The real unit
+/// answered the successful SetDeviceTime with CommandNumber 0 and CommandID
+/// 6000 (2026-12-20 log); a join answer can carry the same zero shape.
+fn result_with_id(number: u64, id: u64, code: i32, data: Value) -> Value {
     json!({
         "EventID": 10100, "EventName": "APIEvent::CommandResult",
         "EventNumber": 1, "DeviceID": 0, "IsEncrypted": false,
         "Data": {
-            "CommandNumber": number, "CommandID": 0, "ErrorCode": code,
+            "CommandNumber": number, "CommandID": id, "ErrorCode": code,
             "Message": "", "Data": data, "IsEncrypted": false,
         },
     })
+}
+
+/// A V3 command result envelope.
+fn result(number: u64, code: i32, data: Value) -> Value {
+    result_with_id(number, 0, code, data)
 }
 
 fn event(id: u16, name: &str, data: Value) -> Value {
@@ -762,6 +769,16 @@ async fn a_full_session_runs_over_the_loopback_unit() {
     // Authentication went first and under the profile's keys.
     let log = h.log();
     assert_eq!(log.ids().first(), Some(&10001), "auth is the first command");
+    // This is also the proof of the vendor's post-join re-handshake: the
+    // Wi-Fi join ends at start_lan -> lan::connect -> Session::new, and that
+    // session re-runs the vendor's setPartnerIdAndTime on the new leg - time
+    // FIRST, then the partner id (FINDINGS 4.2). The order above is the one
+    // the vendor promises (its ConnectNetworkHandler re-runs it after
+    // setTransport/directConnect).
+    let ids = log.ids();
+    let time = ids.iter().position(|id| *id == 6000).expect("time sync ran");
+    let partner = ids.iter().position(|id| *id == 4029).expect("partner id ran");
+    assert!(time < partner, "the vendor syncs time before the partner id");
     assert!(!log.auth_attempts.is_empty(), "the auth body opened");
     assert!(
         log.auth_attempts[0].profile_key && !log.auth_attempts[0].api_key_empty,
@@ -1406,6 +1423,21 @@ async fn a_wrong_password_is_reported() {
         .unwrap();
     assert_eq!(outcome, JoinOutcome::Refused(18));
     assert!(JoinOutcome::advice(18).contains("password"));
+}
+
+/// The unit may answer the join with CommandNumber 0, as it answered the
+/// successful SetDeviceTime; the CommandID 1008 must still match, or the
+/// join is abandoned to a timeout.
+#[tokio::test]
+async fn a_zero_numbered_join_answer_is_matched_by_its_command_id() {
+    let answer = result_with_id(0, 1008, 14, Value::Null);
+    let mut stream = notifications(framed(&answer));
+    let mut deframer = framing::Deframer::default();
+    let (trace, _guard) = test_trace();
+    let outcome = wifi::wait_for_join_result(&mut stream, &mut deframer, 4, Duration::from_secs(5), &trace)
+        .await
+        .unwrap();
+    assert_eq!(outcome, JoinOutcome::Refused(14));
 }
 
 /// The unit joined but reported no address.
