@@ -656,7 +656,25 @@ impl Router {
         }
         if path == "/" && matches!(method, Method::GET | Method::HEAD) {
             self.app.log_page_load(self.peer);
+            // The boot check's hold: one invisible resource the test makes
+            // slow, so the asynchronous boot finishes before the browser's
+            // screenshot fires. Off unless the test turns it on.
+            let hold = self.app.ctx.boot_hold_ms.load(Ordering::SeqCst);
+            if hold > 0 {
+                let html = INDEX_HTML.replace(
+                    "</body>",
+                    "<img src=\"/__hold\" alt=\"\" style=\"position:absolute;opacity:0;pointer-events:none;width:1px;height:1px\"></body>",
+                );
+                return static_response(&method, "text/html; charset=utf-8", &html);
+            }
             return static_response(&method, "text/html; charset=utf-8", INDEX_HTML);
+        }
+        if path == "/__hold" && matches!(method, Method::GET | Method::HEAD) {
+            let hold = self.app.ctx.boot_hold_ms.load(Ordering::SeqCst);
+            if hold > 0 {
+                tokio::time::sleep(Duration::from_millis(hold)).await;
+            }
+            return static_response(&method, "image/svg+xml", "");
         }
         if path == "/app.css" && matches!(method, Method::GET | Method::HEAD) {
             return static_response(&method, "text/css; charset=utf-8", APP_CSS);
@@ -704,6 +722,8 @@ impl Router {
             // The settings model on its own: the page loads it when Settings
             // is opened and while it is open, not with every shot.
             "/api/settings" if method == Method::GET || method == Method::HEAD => {
+                // The boot check counts these: a page that booted asks.
+                self.app.ctx.settings_fetches.fetch_add(1, Ordering::SeqCst);
                 let settings = json!(dto::settings_snapshot(&self.app.ctx, self.secure));
                 json_response(&method, StatusCode::OK, &settings)
             }

@@ -129,49 +129,45 @@ fn arc_points(
     let (rx, ry) = (rx.abs(), ry.abs());
     let dx = (p0.0 - p1.0) / 2.0;
     let dy = (p0.1 - p1.1) / 2.0;
-    // F.6.5.3: centre parametrisation.
-    let mut lam = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
-    if lam > 1.0 {
-        let s = lam.sqrt();
-        lam = 1.0;
-        let _ = s;
-    }
-    let _ = lam;
     let num = rx * rx * ry * ry - rx * rx * dy * dy - ry * ry * dx * dx;
     let den = rx * rx * dy * dy + ry * ry * dx * dx;
-    let co = if den == 0.0 { 0.0 } else { (num / den).max(0.0).sqrt() * if large != sweep { -1.0 } else { 1.0 } };
-    let cx1 = co * (rx * dy / ry);
-    let cy1 = co * (-(ry * dx / rx));
-    let cx = cx1 + (p0.0 + p1.0) / 2.0;
-    let cy = cy1 + (p0.1 + p1.1) / 2.0;
-    let angle = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
-        let dot = ux * vx + uy * vy;
-        let len = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
-        let mut a = if len == 0.0 { 0.0 } else { (dot / len).clamp(-1.0, 1.0).acos() };
-        if ux * vy - uy * vx < 0.0 {
-            a = -a;
-        }
-        a
+    let base = if den == 0.0 {
+        0.0
+    } else {
+        (num / den).max(0.0).sqrt()
     };
-    let ux = (dx - cx1) / rx;
-    let uy = (dy - cy1) / ry;
-    let vx = (-dx - cx1) / rx;
-    let vy = (-dy - cy1) / ry;
-    let theta1 = angle(1.0, 0.0, ux, uy);
-    let mut dtheta = angle(ux, uy, vx, vy);
-    if !sweep && dtheta > 0.0 {
-        dtheta -= 2.0 * std::f32::consts::PI;
+    let two_pi = 2.0 * std::f32::consts::PI;
+    // F.6.5.3 gives two candidate centres; the sign alone cannot say which
+    // one SVG means, so both are tried and the one whose arc in the sweep
+    // direction is large exactly when the flag says so wins. The mockup's
+    // open circles (mulligan, replay, rearm) depend on it: the wrong centre
+    // draws a sliver instead of the ring.
+    for sign in [1.0, -1.0] {
+        let cx1 = base * sign * (rx * dy / ry);
+        let cy1 = base * sign * (-(ry * dx / rx));
+        let cx = cx1 + (p0.0 + p1.0) / 2.0;
+        let cy = cy1 + (p0.1 + p1.1) / 2.0;
+        let ux = (dx - cx1) / rx;
+        let uy = (dy - cy1) / ry;
+        let vx = (-dx - cx1) / rx;
+        let vy = (-dy - cy1) / ry;
+        let theta1 = uy.atan2(ux);
+        let mut delta = (vy.atan2(vx) - theta1) % two_pi;
+        if delta < 0.0 {
+            delta += two_pi;
+        }
+        let dtheta = if sweep { delta } else { delta - two_pi };
+        if (dtheta.abs() >= std::f32::consts::PI) == large {
+            let steps = 16;
+            return (1..=steps)
+                .map(|k| {
+                    let t = theta1 + dtheta * k as f32 / steps as f32;
+                    (cx + rx * t.cos(), cy + ry * t.sin())
+                })
+                .collect();
+        }
     }
-    if sweep && dtheta < 0.0 {
-        dtheta += 2.0 * std::f32::consts::PI;
-    }
-    let steps = 16;
-    (1..=steps)
-        .map(|k| {
-            let t = theta1 + dtheta * k as f32 / steps as f32;
-            (cx + rx * t.cos(), cy + ry * t.sin())
-        })
-        .collect()
+    vec![p1]
 }
 
 /// One SVG path data string as flattened subpaths in the 24x24 box.
@@ -496,5 +492,26 @@ mod tests {
         let subs = svg_subpaths("M4 12a8 8 0 1 0 3-6.2");
         let last = subs[0].last().copied().expect("points");
         assert!((last.0 - 7.0).abs() < 0.01 && (last.1 - 5.8).abs() < 0.01, "{last:?}");
+    }
+
+    #[test]
+    fn the_circular_arcs_sweep_the_whole_ring() {
+        // The mockup's mulligan, replay and rearm are open circles: the arc
+        // is the large one, so its points must span most of the 24x24 box.
+        // A wrong centre parametrisation draws a sliver instead (the broken
+        // Mulligan glyph this test pins).
+        for id in ["mulligan", "replay", "rearm"] {
+            let (_, paths, _) = SVG_PATHS.iter().find(|(icon, _, _)| *icon == id).expect(id);
+            let subs = svg_subpaths(paths);
+            let arc = subs
+                .iter()
+                .find(|sub| sub.len() > 4)
+                .unwrap_or_else(|| panic!("{id} has no arc"));
+            let xs = arc.iter().map(|p| p.0).collect::<Vec<f32>>();
+            let ys = arc.iter().map(|p| p.1).collect::<Vec<f32>>();
+            let w = xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min);
+            let h = ys.iter().cloned().fold(f32::MIN, f32::max) - ys.iter().cloned().fold(f32::MAX, f32::min);
+            assert!(w > 12.0 && h > 12.0, "{id} arc bbox is {w:.1}x{h:.1}, not a ring");
+        }
     }
 }

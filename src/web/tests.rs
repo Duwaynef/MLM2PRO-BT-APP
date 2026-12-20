@@ -12,6 +12,7 @@ use crate::state::{BackendCommand, SharedContext, SimulatorLink, SimulatorPhase,
 use crate::web::actions::Action;
 use hyper::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
 use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -2129,6 +2130,69 @@ fn paired_devices_carry_kind_name_and_forget_one_by_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The page's own boot in a real browser: a headless Firefox opens the
+/// deep link against a live server. The page must boot far enough to pair,
+/// take the initial snapshot and ask for its settings model — the counter on
+/// the context is that proof, and a boot throw (which `boot-error.js` shows
+/// on the page) never asks. The screenshot is the visual half of the check.
+/// Skips where no Firefox exists so the gate stays portable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_boot_check_shows_the_app_and_the_settings_rows() {
+    if std::process::Command::new("firefox")
+        .arg("--version")
+        .output()
+        .map(|out| !out.status.success())
+        .unwrap_or(true)
+    {
+        eprintln!("no usable firefox here; the headless boot check skips");
+        return;
+    }
+    let harness = start_harness("boot-check", Duration::from_secs(5)).await;
+    let code = harness
+        .runtime
+        .pairing_code_for_section()
+        .expect("pairing code");
+    let profile = harness.dir.join("ff-profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let shot = harness.dir.join("boot.png");
+    // Hold one resource so the browser stays on the page until the
+    // asynchronous boot (pair, snapshot, settings fetch) has finished.
+    harness.ctx.boot_hold_ms.store(3000, Ordering::SeqCst);
+    let url = format!("{}#{}-settings", harness.url("/"), code);
+    let out = std::process::Command::new("firefox")
+        .args([
+            "--headless",
+            "--no-remote",
+            "--profile",
+            profile.to_str().expect("utf8 path"),
+            "--window-size",
+            "390,844",
+            "--screenshot",
+            shot.to_str().expect("utf8 path"),
+            &url,
+        ])
+        .output()
+        .expect("firefox runs");
+    assert!(out.status.success(), "firefox failed: {:?}", out.status);
+    // The page pairs from the hash, the initial snapshot arrives and the
+    // settings model loads: the server sees the ask. Poll, because the
+    // browser's last moments race the server's counter.
+    for _ in 0..40 {
+        if harness.ctx.settings_fetches.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        harness.ctx.settings_fetches.load(Ordering::SeqCst) > 0,
+        "the page never asked for its settings model — it did not boot"
+    );
+    assert!(
+        shot.exists() && std::fs::metadata(&shot).map(|m| m.len()).unwrap_or(0) > 10_000,
+        "the boot screenshot is missing or empty"
+    );
+}
+
 // ── End-to-end harness (manual; excluded from the normal suite) ────────────
 //
 // Starts the REAL tablet web server on loopback, seeds it with sample shots
@@ -2357,6 +2421,14 @@ async fn e2e_web_server_harness() {
                                     })
                                     .collect();
                             });
+                        }
+                        Some("hold") => {
+                            // The boot check's held resource, so a headless
+                            // browser stays on the page until its async boot
+                            // finishes: {"cmd":"hold","ms":N}.
+                            let ms = cmd.get("ms").and_then(|v| v.as_u64()).unwrap_or(2500);
+                            ctx.boot_hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+                            eprintln!("E2E hold {ms}ms");
                         }
                         Some("remote") => {
                             // The hotkey remote's own switch: the page shows

@@ -296,9 +296,11 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
    units) and viewport height, and never wrap inside a unit. ── */
 /* The home page fills the viewport so Last Shot can grow into the space the
    cards and the recent list leave; scrolling pages keep their own flow. */
-/* The 20px is the body's own top+bottom padding: the app must not outgrow
-   the viewport by it, or the filled tiles would run off the bottom edge. */
-#app { display: flex; flex-direction: column; min-height: calc(100vh - 20px); min-height: calc(100dvh - 20px); }
+/* No min-height here: the body's padding is the safe areas, which move with
+   the device, and `body > .screen` grows into the room left between them —
+   a viewport-sized min-height would outgrow that room and push the cards
+   (the aim pad's last row) under the tab bar. */
+#app { display: flex; flex-direction: column; }
 #page-home { flex: 1 1 auto; display: flex; flex-direction: column; }
 /* Last Shot wins the extra height; the recent list only takes what is left. */
 .last-shot { flex: 2 1 auto; display: flex; flex-direction: column; min-height: 0; }
@@ -1659,9 +1661,10 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
    safe areas on all four sides, and the sheet edits one card. */
 #page-remote { overflow: hidden; display: flex; flex-direction: column; padding: 0; }
 .remote-top {
+  /* The body already carries the safe areas and the tab bar: adding them
+     here again doubled the insets and pushed the cards off the screen. */
   display: flex; align-items: center; gap: 8px;
-  padding: calc(8px + var(--safe-top)) calc(14px + var(--safe-right)) 8px
-    calc(14px + var(--safe-left));
+  padding: 8px 14px;
   flex: none;
 }
 .remote-sel {
@@ -1682,9 +1685,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
 }
 .remote-body {
   flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
-  padding: 0 calc(14px + var(--safe-right))
-    calc(8px + var(--tabbar) + var(--safe-bottom))
-    calc(14px + var(--safe-left));
+  padding: 0 14px 8px 14px;
   overflow: hidden; position: relative;
 }
 .remote-off { margin: auto; text-align: center; color: var(--muted); font-size: 14px; padding: 20px; }
@@ -1734,7 +1735,10 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   border-radius: 50%; background: var(--warn);
 }
 /* Sideways: the flow fills the left half, the aim pad the right. */
-.remote-land { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.remote-land {
+  flex: 1; min-height: 0; display: grid;
+  grid-template-columns: 1fr 1fr; grid-template-rows: minmax(0, 1fr); gap: 16px;
+}
 /* Edit mode: dashed outlines and the corner the resize drag starts from. */
 .remote-edit .rcard { outline: 1.5px dashed var(--muted); outline-offset: -1px; }
 .remote-edit .rcard:after {
@@ -1747,8 +1751,14 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
    labels shrink to what fits without clipping. */
 @media (max-height: 500px) {
   .remote-grid, .remote-dpad { gap: 4px; }
-  .rcard { font-size: 9px; gap: 0; line-height: 1.1; }
-  .rcard svg { width: 15px; height: 15px; }
+  /* Compact cards sit side by side — icon left of the label, centred with
+     padding — never a column crammed at the card bottom. */
+  .rcard {
+    flex-direction: row; align-items: center; justify-content: center;
+    gap: 4px; padding: 4px 6px; font-size: 9px; line-height: 1.2;
+  }
+  .rcard svg { width: 14px; height: 14px; }
+  .rcard .rc-lbl { padding: 0; }
   .rcard .rc-lbl { padding: 0 2px; }
   .rcard .rc-tag { font-size: 8px; top: 3px; right: 4px; }
   .remote-head { margin: 2px 2px 1px; font-size: 9px; line-height: 1.2; }

@@ -2658,7 +2658,7 @@ function render() {
   renderLastShot();
   renderShots();
   renderRemote();
-  renderSettings();
+  refreshSettingsUI();
   renderUpdate();
   applyEnabled();
   autoVideoTick();
@@ -3513,6 +3513,7 @@ applyCardLevel();
       $("pair-code").value = hash[1];
       await pair();
     }
+
     return; // fetchState showed the pairing form on the 401
   } catch {
     // The app is unreachable: that is a lost connection, not a missing code.
@@ -3787,10 +3788,14 @@ function renderRemoteTop(r) {
   const sel = element("button", "remote-sel");
   sel.type = "button";
   const active = remoteActiveRow(r);
-  sel.textContent = active ? active.name : "Follow the simulator";
-  if (!active) {
+  // The selector names what is in use, like the mockup ("GSPro" with a small
+  // "auto"): the connected simulator's label while it follows, the picked
+  // layout's name once overridden, and plain "Auto" with nothing connected.
+  // Short enough that 390 wide never truncates it.
+  sel.textContent = active ? active.name : r.simulator ? r.simulator.label : "Auto";
+  if (!active && r.simulator) {
     const small = element("small");
-    small.textContent = r.simulator ? "auto" : "auto";
+    small.textContent = "auto";
     sel.appendChild(small);
   }
   sel.addEventListener("click", () => {

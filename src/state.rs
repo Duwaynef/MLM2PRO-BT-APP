@@ -680,6 +680,14 @@ pub struct SharedContext {
     /// its settings model on its own, and this tells it when to load again —
     /// not with every shot.
     settings_rev: Arc<AtomicU64>,
+    /// How many times a page asked for `/api/settings`: the headless boot
+    /// check reads it to prove the page booted, paired and loaded its
+    /// settings model — a page that fails to boot never asks.
+    pub settings_fetches: Arc<AtomicUsize>,
+    /// Test knob: when non-zero, the page gets one held resource (see the
+    /// `/__hold` route) so a headless browser stays on the page long enough
+    /// for its asynchronous boot to finish before the screenshot fires.
+    pub boot_hold_ms: Arc<AtomicU64>,
     shot_store_io: Arc<Mutex<()>>,
     /// The ordered shot-store worker's queue. `None` in the worker's own
     /// copy of the context, so dropping every other context ends the thread.
@@ -760,6 +768,8 @@ impl SharedContext {
             repaints: Arc::new(AtomicU64::new(0)),
             state_rev: Arc::new(AtomicU64::new(0)),
             settings_rev: Arc::new(AtomicU64::new(0)),
+            settings_fetches: Arc::new(AtomicUsize::new(0)),
+            boot_hold_ms: Arc::new(AtomicU64::new(0)),
             shot_store_io: Arc::new(Mutex::new(())),
             shot_store_tx: Some(shot_store_tx),
             session_id: shot_store::new_session_id(chrono::Local::now()).into(),
