@@ -3666,13 +3666,13 @@ pub fn check(
     if spec.monitor.is_some_and(|kind| kind != active) {
         return Err(Refusal {
             status: 409,
-            message: "That setting belongs to another launch monitor.",
+            message: "That setting belongs to another launch monitor.".to_string(),
         });
     }
     if spec.when.is_some_and(|when| !when(settings)) {
         return Err(Refusal {
             status: 409,
-            message: "That setting is not offered right now.",
+            message: "That setting is not offered right now.".to_string(),
         });
     }
     Ok(())

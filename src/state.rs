@@ -703,6 +703,10 @@ pub struct SharedContext {
     /// Set while a phone-triggered install runs: the one-run web marker is
     /// written for that install and for no other.
     phone_update_pending: Arc<AtomicBool>,
+    /// The hotkey remote's engine, owned by the context so the web actions
+    /// and the backend share one controller; `None` until something needs
+    /// it (and on a computer with no injection backend).
+    remote_ctrl: Arc<Mutex<Option<Arc<crate::remote::RemoteController>>>>,
     /// The one-run web override a phone-triggered update left behind: the
     /// port and connection the page ran on, served again after the restart
     /// even when the saved setting is off. Deleted as soon as it is read.
@@ -767,6 +771,7 @@ impl SharedContext {
             shot_downloads: Arc::new(AtomicUsize::new(0)),
             putt_in_progress: Arc::new(AtomicBool::new(false)),
             phone_update_pending: Arc::new(AtomicBool::new(false)),
+            remote_ctrl: Arc::new(Mutex::new(None)),
             web_override: Arc::new(Mutex::new(None)),
         };
         // The shot store's ordered worker: one thread drains the queue, so
@@ -1044,6 +1049,9 @@ impl SharedContext {
                 .error(format!("Error saving Settings.json: {e}"));
         }
         self.settings_rev.fetch_add(1, Ordering::SeqCst);
+        // The remote's gates follow every settings write: the enabled and
+        // BringToFront switches live in the Remote section.
+        self.remote_sync();
         // The in-memory settings changed either way, so the backend must follow.
         self.send(BackendCommand::SettingsUpdated);
         self.request_repaint();
@@ -1854,6 +1862,51 @@ impl SharedContext {
     /// The simulator the app is connected to.
     pub fn set_simulator(&self, simulator: Option<SimulatorTarget>) {
         self.update_ui(|ui| ui.simulator = simulator);
+        self.remote_sync();
+    }
+
+    /// The hotkey remote's engine, started on first use. `None` when no
+    /// injection backend exists on this computer: every send then refuses
+    /// with the engine's own words, never a panic.
+    pub fn remote(&self) -> Option<Arc<crate::remote::RemoteController>> {
+        let mut guard = self.remote_ctrl.lock().expect("remote lock");
+        if guard.is_none() {
+            *guard = crate::remote::RemoteController::spawn_default().ok().map(Arc::new);
+        }
+        guard.clone()
+    }
+
+    /// Keep the engine's gates current: the Remote switches and the
+    /// connected simulator. Called after every settings write and every
+    /// connection move, so a tap can never run against a stale gate.
+    pub fn remote_sync(&self) {
+        let Some(ctrl) = self
+            .remote_ctrl
+            .lock()
+            .expect("remote lock")
+            .clone()
+        else {
+            return;
+        };
+        let settings = self.get_settings();
+        let remote = settings.remote.clone();
+        let connection = self.read_ui(|ui| {
+            ui.simulator.as_ref().map(|t| crate::remote::ConnectionInfo {
+                local: true,
+                pid: t.owner_pid,
+                label: t.label.clone(),
+            })
+        });
+        drop(settings);
+        ctrl.update(&remote, connection.as_ref());
+    }
+
+    /// Release every held key: a client is gone, the simulator went away, or
+    /// the app is closing.
+    pub fn remote_release_all(&self) {
+        if let Some(ctrl) = self.remote_ctrl.lock().expect("remote lock").clone() {
+            ctrl.release_all();
+        }
     }
 
     /// True while a Pureplay session runs: the connector sets it when the

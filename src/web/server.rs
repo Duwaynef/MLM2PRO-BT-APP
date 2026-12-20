@@ -952,7 +952,7 @@ impl Router {
             Ok(()) => json_response(&method, StatusCode::OK, &json!({ "ok": true })),
             Err(Refusal { status, message }) => {
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
-                error(&method, status, message)
+                error(&method, status, &message)
             }
         }
     }
@@ -1158,6 +1158,9 @@ struct EventGuard {
 impl Drop for EventGuard {
     fn drop(&mut self) {
         self.app.events.fetch_sub(1, Ordering::SeqCst);
+        // A client that is gone can never send the release: the held key
+        // (if any) goes up here, so nothing stays down after a lost page.
+        self.app.ctx.remote_release_all();
         self.app
             .ctx
             .logger
@@ -1233,7 +1236,7 @@ fn common_headers(headers: &mut HeaderMap) {
     insert(headers, "cache-control", "no-store");
 }
 
-fn error(method: &Method, status: StatusCode, message: &'static str) -> Response<Body> {
+fn error(method: &Method, status: StatusCode, message: &str) -> Response<Body> {
     let body = json!({ "error": message });
     let mut response = body_response(method, status, &body);
     response

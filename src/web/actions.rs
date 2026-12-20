@@ -44,6 +44,20 @@ pub enum Action {
     UpdateInstall { version: String },
     /// One write by the table's id, validated by the table's row.
     SetSetting { id: String, value: ActionValue },
+    /// One typed remote operation — the card and layout edits the Remote
+    /// tab makes, through the same validation the desktop editor uses.
+    RemoteApply { op: crate::remote::RemoteOp },
+    /// Start a card: a tap card sends on the touch; a hold card stays down
+    /// until the matching release.
+    RemotePress {
+        card: String,
+        slot: crate::remote::DeviceSlot,
+    },
+    /// End a hold: lift, pointer cancel, tab hide or disconnect.
+    RemoteRelease {
+        card: String,
+        slot: crate::remote::DeviceSlot,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -70,16 +84,35 @@ pub struct ListEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub status: u16,
-    pub message: &'static str,
+    pub message: String,
 }
 
 impl Refusal {
-    pub(crate) fn bad(message: &'static str) -> Self {
-        Self { status: 400, message }
+    pub(crate) fn bad(message: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            message: message.into(),
+        }
     }
 
-    pub(crate) fn conflict(message: &'static str) -> Self {
-        Self { status: 409, message }
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: 409,
+            message: message.into(),
+        }
+    }
+}
+
+/// A remote engine refusal in the page's words: the state-based ones are
+/// conflicts, everything else a bad write.
+fn remote_refusal(refusal: &crate::remote::Refusal) -> Refusal {
+    let status = match refusal.kind {
+        crate::remote::RefusalKind::Bad => 400,
+        _ => 409,
+    };
+    Refusal {
+        status,
+        message: refusal.reason.clone(),
     }
 }
 
@@ -192,7 +225,7 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
             if !secure {
                 return Err(Refusal {
                     status: 403,
-                    message: "Open this page over HTTPS to update.",
+                    message: "Open this page over HTTPS to update.".to_string(),
                 });
             }
             ctx.send(BackendCommand::CheckForUpdates);
@@ -202,7 +235,7 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
             if !secure {
                 return Err(Refusal {
                     status: 403,
-                    message: "Open this page over HTTPS to update.",
+                    message: "Open this page over HTTPS to update.".to_string(),
                 });
             }
             // The refusals with reasons (K2). The version check and the
@@ -263,7 +296,7 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
             if spec.secure && !secure {
                 return Err(Refusal {
                     status: 403,
-                    message: "Open this page over HTTPS to change this.",
+                    message: "Open this page over HTTPS to change this.".to_string(),
                 });
             }
             let (active, pureplay) = ctx.read_ui(|ui| {
@@ -339,7 +372,57 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
             }
             Ok(())
         }
+        Action::RemoteApply { op } => {
+            {
+                let settings = ctx.get_settings();
+                crate::remote::ops::validate(&op, &settings.remote).map_err(|e| remote_refusal(&e))?;
+            }
+            ctx.update_settings(|s| {
+                // Validated above; the apply cannot fail on a value that
+                // already passed the same check under the same settings.
+                let _ = crate::remote::ops::apply(&op, &mut s.remote);
+            });
+            Ok(())
+        }
+        Action::RemotePress { card, slot } => {
+            let ctrl = ctx.remote().ok_or_else(|| {
+                Refusal::conflict("The remote engine is not running on this computer.")
+            })?;
+            let card = remote_card(ctx, slot, &card)?;
+            let held = !matches!(card.hold, crate::remote::HoldMode::Off);
+            let result = if held {
+                ctrl.press(&card)
+            } else {
+                ctrl.tap(&card)
+            };
+            result.map_err(|e| remote_refusal(&e))
+        }
+        Action::RemoteRelease { card, slot } => {
+            let ctrl = ctx.remote().ok_or_else(|| {
+                Refusal::conflict("The remote engine is not running on this computer.")
+            })?;
+            let card = remote_card(ctx, slot, &card)?;
+            ctrl.release(&card).map_err(|e| remote_refusal(&e))
+        }
     }
+}
+
+/// The card the page's press means: the active layout for this device's
+/// slot, resolved against the connected simulator's definition.
+fn remote_card(
+    ctx: &SharedContext,
+    slot: crate::remote::DeviceSlot,
+    action: &str,
+) -> Result<crate::remote::ResolvedCard, Refusal> {
+    let settings = ctx.get_settings();
+    let found = ctx.read_ui(|ui| ui.simulator.as_ref().map(|t| t.simulator));
+    let layout = crate::remote::resolve_active_layout(&settings.remote, found, slot);
+    drop(settings);
+    layout
+        .cards
+        .into_iter()
+        .find(|c| c.action == action)
+        .ok_or_else(|| Refusal::bad("That card is not in the active layout."))
 }
 
 fn write_with(ctx: &SharedContext, change: impl FnOnce(&mut crate::settings::AppSettings)) {

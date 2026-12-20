@@ -139,6 +139,17 @@
       </article>
     </section>
 
+    <!-- The hotkey remote: the phone drives the simulator's own shortcuts.
+         The cards fill the screen (the aim pad at the bottom upright, on the
+         right sideways), the top bar picks the layout and opens Edit, and the
+         sheet edits one card. app.js builds every node by hand. -->
+    <section id="page-remote" class="page remote-page" hidden>
+      <div id="remote-top" class="remote-top"></div>
+      <div id="remote-notice" class="remote-notice" role="status" hidden></div>
+      <div id="remote-body" class="remote-body"></div>
+      <div id="remote-sheet" class="remote-sheet" hidden></div>
+    </section>
+
     <!-- The bottom bar, on every page and every shape: icons with labels,
          and the Home cards' level as a fourth item (one tap cycles Full /
          Compact / Dots; the pick lives in this browser alone, like the
@@ -152,6 +163,10 @@
       <button id="tab-shots" class="tab" role="tab" aria-selected="false" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>
         <span class="tab-label">Shots</span>
+      </button>
+      <button id="tab-remote" class="tab" role="tab" aria-selected="false" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 2h10v20H7z"/><circle cx="12" cy="8" r="3"/><path d="M10 15h.01M14 15h.01M10 18h.01M14 18h.01"/></svg>
+        <span class="tab-label">Remote</span>
       </button>
       <button id="tab-settings" class="tab" role="tab" aria-selected="false" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M6 6l2 2M16 16l2 2M6 18l2-2M16 8l2-2"/></svg>

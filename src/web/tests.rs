@@ -2358,6 +2358,39 @@ async fn e2e_web_server_harness() {
                                     .collect();
                             });
                         }
+                        Some("remote") => {
+                            // The hotkey remote's own switch: the page shows
+                            // its cards only while it runs.
+                            let enabled = cmd.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                            ctx.update_settings(|s| s.remote.enabled = enabled);
+                            eprintln!("E2E remote enabled={enabled}");
+                        }
+                        Some("found") => {
+                            // The simulator the Remote tab resolves its
+                            // definition against (and the bring-to-front
+                            // target): the connected one, by kind.
+                            let kind = cmd.get("simulator").and_then(|v| v.as_str()).unwrap_or("GsPro");
+                            let label = cmd.get("label").and_then(|v| v.as_str()).unwrap_or("GSPro").to_string();
+                            let pid = cmd.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                            let found = match kind {
+                                "PureplayConnect" => FoundSimulator::PureplayConnect,
+                                "PureplayOpenConnect" => FoundSimulator::PureplayOpenConnect,
+                                "MuniGolf" => FoundSimulator::MuniGolf,
+                                "MaxBogey" => FoundSimulator::MaxBogey,
+                                "InfiniteTees" => FoundSimulator::InfiniteTees,
+                                "Generic" => FoundSimulator::Generic,
+                                _ => FoundSimulator::GsPro,
+                            };
+                            ctx.set_simulator(Some(SimulatorTarget {
+                                simulator: found,
+                                label,
+                                addr: "127.0.0.1".into(),
+                                port: 921,
+                                owner_pid: pid,
+                            }));
+                            ctx.update_ui(|ui| ui.simulator_link.phase = SimulatorPhase::Connected);
+                            eprintln!("E2E found {kind:?}");
+                        }
                         Some("code") => {
                             // Codes are one-time; a fresh browser needs a new one.
                             if let Some(code) = runtime.pairing_code_for_section() {

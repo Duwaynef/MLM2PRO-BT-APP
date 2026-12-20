@@ -1652,3 +1652,144 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   .settings-nav { min-height: 44px; }
   .settings-title { font-size: 19px; }
 }
+
+/* ── The Remote tab ──────────────────────────────────────────────────────
+   The mockup's rules: the cards fill their area (the aim pad a strip at
+   the bottom upright, the right half sideways), theme colours only, the
+   safe areas on all four sides, and the sheet edits one card. */
+#page-remote { overflow: hidden; display: flex; flex-direction: column; padding: 0; }
+.remote-top {
+  display: flex; align-items: center; gap: 8px;
+  padding: calc(8px + var(--safe-top)) calc(14px + var(--safe-right)) 8px
+    calc(14px + var(--safe-left));
+  flex: none;
+}
+.remote-sel {
+  background: var(--card); border: 0; border-radius: 10px; padding: 8px 12px;
+  font: inherit; font-weight: 600; color: var(--strong); cursor: pointer;
+  max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.remote-sel small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.remote-btn {
+  margin-left: auto; color: var(--accent); font: inherit; font-weight: 600;
+  background: none; border: 0; padding: 8px 6px; cursor: pointer;
+}
+.remote-btn.fill { background: var(--accent); color: var(--on-accent); border-radius: 10px; padding: 8px 16px; }
+.remote-notice {
+  margin: 0 calc(14px + var(--safe-right)) 8px calc(14px + var(--safe-left));
+  font-size: 12px; border: 1px solid var(--warn); color: var(--warn);
+  border-radius: 10px; padding: 7px 10px; flex: none;
+}
+.remote-body {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+  padding: 0 calc(14px + var(--safe-right))
+    calc(8px + var(--tabbar) + var(--safe-bottom))
+    calc(14px + var(--safe-left));
+  overflow: hidden; position: relative;
+}
+.remote-off { margin: auto; text-align: center; color: var(--muted); font-size: 14px; padding: 20px; }
+/* Upright: the groups fill the column; the aim pad sits last and taller. */
+.remote-fit { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.remote-g { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.remote-g.aim { flex: 3.1; }
+.remote-head {
+  font-size: 12px; color: var(--muted); text-transform: uppercase;
+  letter-spacing: .5px; margin: 6px 2px 4px; flex: none;
+}
+.remote-grid {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+  grid-auto-rows: minmax(0, 1fr); flex: 1; min-height: 0;
+}
+.remote-dpad {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+  grid-auto-rows: minmax(0, 1fr); flex: 1; min-height: 0;
+}
+.remote-dpad .rcard:nth-child(1) { grid-column: 2; }
+.remote-dpad .rcard:nth-child(2) { grid-column: 1; grid-row: 2; }
+.remote-dpad .rcard:nth-child(3) { grid-column: 2; grid-row: 2; }
+.remote-dpad .rcard:nth-child(4) { grid-column: 3; grid-row: 2; }
+.remote-dpad .rcard:nth-child(5) { grid-column: 2; grid-row: 3; }
+.rcard {
+  background: var(--card); border: 0; border-radius: 14px; padding: 0;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 4px; font: inherit; font-size: 12px; color: var(--strong);
+  position: relative; text-align: center; min-width: 0; cursor: pointer;
+  touch-action: none; overflow: hidden;
+}
+.rcard.w { grid-column: span 2; }
+.rcard svg {
+  width: 26px; height: 26px; fill: none; stroke: currentColor;
+  stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex: none;
+}
+.rcard .rc-lbl { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; }
+.rcard.acc svg { color: var(--accent); }
+.rcard.ok svg { color: var(--ok); }
+.rcard.warn svg { color: var(--warn); }
+.rcard .rc-tag {
+  position: absolute; top: 5px; right: 7px; font-size: 9px;
+  color: var(--muted); text-transform: uppercase;
+}
+.rcard.changed:before {
+  content: ""; position: absolute; left: 8px; top: 8px; width: 9px; height: 9px;
+  border-radius: 50%; background: var(--warn);
+}
+/* Sideways: the flow fills the left half, the aim pad the right. */
+.remote-land { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+/* Edit mode: dashed outlines and the corner the resize drag starts from. */
+.remote-edit .rcard { outline: 1.5px dashed var(--muted); outline-offset: -1px; }
+.remote-edit .rcard:after {
+  content: ""; position: absolute; right: 5px; bottom: 5px; width: 10px; height: 10px;
+  border-right: 3px solid var(--muted); border-bottom: 3px solid var(--muted);
+  border-radius: 0 0 5px 0;
+}
+/* The landscape phone keeps the rows compact, like the mockup's .short:
+   at 390 px of height the rows are a few pixels deep, so the icons and the
+   labels shrink to what fits without clipping. */
+@media (max-height: 500px) {
+  .remote-grid, .remote-dpad { gap: 4px; }
+  .rcard { font-size: 9px; gap: 0; line-height: 1.1; }
+  .rcard svg { width: 15px; height: 15px; }
+  .rcard .rc-lbl { padding: 0 2px; }
+  .rcard .rc-tag { font-size: 8px; top: 3px; right: 4px; }
+  .remote-head { margin: 2px 2px 1px; font-size: 9px; line-height: 1.2; }
+}
+/* The sheet: a full-screen editor over the page. */
+.remote-sheet {
+  position: absolute; inset: 0; background: var(--surface); z-index: 30;
+  padding: 0 14px 14px calc(14px + var(--safe-left)); overflow-y: auto;
+}
+.remote-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 0; font-weight: 600; color: var(--strong); gap: 8px;
+}
+.remote-bar button { color: var(--accent); background: none; border: 0; font: inherit; font-weight: 500; cursor: pointer; padding: 4px 2px; }
+.remote-bar b { color: var(--strong); }
+.remote-group { background: var(--card); border-radius: 12px; margin-bottom: 10px; overflow: hidden; }
+.remote-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  min-height: 44px; margin-left: 14px; padding-right: 12px;
+}
+.remote-row + .remote-row { border-top: 1px solid var(--border); }
+.remote-row .rc-name { color: var(--text); }
+.remote-row .rc-val { color: var(--muted); display: flex; align-items: center; gap: 8px; }
+.remote-row .rc-val button { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 4px 2px; }
+.remote-row .rc-val .rc-dim { color: var(--muted); }
+.remote-seg { display: flex; background: var(--button); border-radius: 10px; padding: 3px; font-size: 13px; }
+.remote-seg button { border: 0; background: transparent; color: var(--text); font: inherit; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+.remote-seg button.on { background: var(--card); font-weight: 600; color: var(--strong); }
+.remote-dots { display: flex; gap: 8px; align-items: center; }
+.remote-dot { width: 20px; height: 20px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; }
+.remote-dot.sel { outline: 2px solid var(--strong); outline-offset: 2px; }
+.remote-note { font-size: 12px; color: var(--muted); padding: 0 6px 10px; }
+.remote-icons { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+.remote-icons .rcard { height: 62px; font-size: 10px; }
+/* The layout picker: one row per layout, the mark at the right. */
+.remote-li {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 12px; border-radius: 10px; cursor: pointer; border: 0;
+  background: transparent; color: var(--strong); font: inherit; width: 100%;
+}
+.remote-li.on { background: var(--accent); color: var(--on-accent); }
+.remote-li small { opacity: .7; }
+.remote-li .rc-tools { display: flex; gap: 4px; }
+.remote-li .rc-tools button { background: none; border: 0; color: inherit; opacity: .8; font: inherit; cursor: pointer; padding: 4px; }

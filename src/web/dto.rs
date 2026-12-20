@@ -354,6 +354,196 @@ pub struct PageDto {
     /// plain-HTTP page offers its "continue over HTTPS" handoff link only when
     /// this is true; the page itself is set per request, never cached.
     pub https_available: bool,
+    /// The Remote tab's read model: the section's switches, the layout list
+    /// and the four versions of what the selector resolves to.
+    pub remote: RemoteDto,
+}
+
+/// The connected simulator's identity for the Remote selector: the label the
+/// refusals use, the definition id the layout resolves against and the mark
+/// the desktop's list shows (changed / unverified / empty).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RemoteSimDto {
+    pub id: String,
+    pub label: String,
+    pub marker: String,
+}
+
+/// One row of the Remote layout selector.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RemoteLayoutRowDto {
+    pub id: String,
+    pub name: String,
+    pub marker: String,
+    pub active: bool,
+}
+
+/// One of the four versions (device x orientation) of the resolved layout.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RemoteViewDto {
+    pub slot: String,
+    /// "bottom" upright, "right" sideways: where the aim pad sits.
+    pub aim: &'static str,
+    pub groups: Vec<RemoteGroupDto>,
+}
+
+/// One group band of a version.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RemoteGroupDto {
+    pub id: String,
+    pub label: String,
+    pub is_aim: bool,
+    pub cards: Vec<RemoteCardDto>,
+}
+
+/// One card of a version: everything the page draws and the sheet edits.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RemoteCardDto {
+    pub action: String,
+    pub label: String,
+    pub icon: String,
+    /// "Small", "Wide" or "Large".
+    pub size: &'static str,
+    /// The theme token name the page tints by.
+    pub color: &'static str,
+    pub show_label: bool,
+    pub changed: bool,
+    pub has_key: bool,
+    /// The card's key spec, and the definition's default for "Use default".
+    pub key: Option<String>,
+    pub default_key: Option<String>,
+    /// "Off", "KeepDown" or "SendAfter", with its milliseconds.
+    pub hold: &'static str,
+    pub hold_ms: u64,
+    pub double_tap_ms: u64,
+}
+
+/// The Remote tab's read model. Built from the `Remote` section and the
+/// shared layout resolution, so the page and the desktop editor show the
+/// same cards in the same order.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RemoteDto {
+    pub enabled: bool,
+    pub auto_select: bool,
+    pub bring_to_front: bool,
+    /// The connected simulator, for the selector's "auto" line; `None` while
+    /// nothing is connected.
+    pub simulator: Option<RemoteSimDto>,
+    /// The selector's rows: the connected simulator's three built-ins and
+    /// the user's own layouts.
+    pub layouts: Vec<RemoteLayoutRowDto>,
+    /// The four versions, in the editor's order.
+    pub views: Vec<RemoteViewDto>,
+    /// The key allow-list as specs and the user's own icon names.
+    pub key_specs: Vec<String>,
+    pub user_icons: Vec<String>,
+}
+
+fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
+    use crate::remote::{
+        cards::{CardColor, CardSize, HoldMode},
+        defs::{SimDef, Template},
+        icons::list_icons,
+        preview::{builtin_marker, custom_marker, default_key, preview, AimPlacement, PREVIEW_SLOTS},
+        settings::RemoteSettings,
+    };
+    let settings: &RemoteSettings = &state.settings.remote;
+    let found = state.simulator.as_ref().map(|t| t.simulator);
+    let def = found
+        .map(SimDef::for_found)
+        .unwrap_or_else(crate::remote::defs::generic);
+    let simulator = state.simulator.as_ref().map(|t| RemoteSimDto {
+        id: def.id.to_string(),
+        label: t.label.clone(),
+        marker: builtin_marker(settings, def).label().to_string(),
+    });
+    let active = settings.active_layout.trim();
+    let mut layouts: Vec<RemoteLayoutRowDto> = Template::ALL
+        .iter()
+        .map(|t| {
+            let id = RemoteSettings::builtin_id(*t, def);
+            let row_active = active == id;
+            RemoteLayoutRowDto {
+                name: t.label().to_string(),
+                marker: builtin_marker(settings, def).label().to_string(),
+                id,
+                active: row_active,
+            }
+        })
+        .collect();
+    for layout in &settings.custom_layouts {
+        layouts.push(RemoteLayoutRowDto {
+            id: layout.id.clone(),
+            name: layout.name.clone(),
+            marker: custom_marker(settings, &layout.id).label().to_string(),
+            active: active == layout.id,
+        });
+    }
+    let views: Vec<RemoteViewDto> = PREVIEW_SLOTS
+        .iter()
+        .map(|(slot, _)| {
+            let layout = preview(settings, def, *slot);
+            RemoteViewDto {
+                slot: format!("{slot:?}"),
+                aim: match layout.aim {
+                    AimPlacement::BottomStrip => "bottom",
+                    AimPlacement::RightHalf => "right",
+                },
+                groups: layout
+                    .groups
+                    .iter()
+                    .map(|group| RemoteGroupDto {
+                        id: group.id.clone(),
+                        label: group.label.clone(),
+                        is_aim: group.is_aim,
+                        cards: group
+                            .cards
+                            .iter()
+                            .map(|card| RemoteCardDto {
+                                action: card.action.clone(),
+                                label: card.label.clone(),
+                                icon: card.icon.clone(),
+                                size: match card.size {
+                                    CardSize::Small => "Small",
+                                    CardSize::Wide => "Wide",
+                                    CardSize::Large => "Large",
+                                },
+                                color: match card.color {
+                                    CardColor::None => "None",
+                                    CardColor::Accent => "Accent",
+                                    CardColor::Ok => "Ok",
+                                    CardColor::Warn => "Warn",
+                                    CardColor::Danger => "Danger",
+                                },
+                                show_label: card.show_label,
+                                changed: card.changed,
+                                has_key: card.key.is_some(),
+                                key: card.key.as_ref().map(|k| k.spec()),
+                                default_key: default_key(def, &card.action).map(|k| k.spec()),
+                                hold: match card.hold {
+                                    HoldMode::Off => "Off",
+                                    HoldMode::KeepDown => "KeepDown",
+                                    HoldMode::SendAfter { .. } => "SendAfter",
+                                },
+                                hold_ms: card.hold.delay_ms().unwrap_or(0),
+                                double_tap_ms: card.double_tap.map(|d| d.interval_ms).unwrap_or(0),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    RemoteDto {
+        enabled: settings.enabled,
+        auto_select: settings.auto_select,
+        bring_to_front: settings.bring_to_front,
+        simulator,
+        layouts,
+        views,
+        key_specs: crate::remote::list_key_specs(),
+        user_icons: list_icons(),
+    }
 }
 
 /// The phone page's app-update card. Over plain HTTP the server sends this
@@ -482,6 +672,7 @@ pub fn snapshot(ctx: &SharedContext) -> PageDto {
         test_shot_allowed,
         update: update_dto(&state),
         https_available: false,
+        remote: remote_dto(&state),
     }
 }
 

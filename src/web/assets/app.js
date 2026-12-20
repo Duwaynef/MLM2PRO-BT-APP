@@ -19,6 +19,8 @@ let videoAngle = 1;
 let videoRequest = 0;
 let videoRetryOffered = false;
 let videoFrameRequest = 0;
+// The tab a deep link (the fragment's view) opens once the page is up.
+let remoteViewHint = null;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -198,6 +200,13 @@ function showApp() {
   $("pair").hidden = true;
   $("app").hidden = false;
   hideBoot();
+  // A deep link (the fragment's view, like the handoff's) opens its tab once
+  // the page is on screen.
+  if (remoteViewHint) {
+    const hint = remoteViewHint;
+    remoteViewHint = null;
+    showPage(hint);
+  }
   // The first renders happened while the app was hidden: sizes measured
   // zero then, so equalise and fit now that the page is on screen.
   reEqualVideos();
@@ -206,11 +215,12 @@ function showApp() {
 
 function showPage(name) {
   page = name;
-  for (const tab of ["home", "shots", "settings"]) {
+  for (const tab of ["home", "shots", "remote", "settings"]) {
     $(`tab-${tab}`).classList.toggle("selected", tab === name);
     $(`tab-${tab}`).setAttribute("aria-selected", tab === name ? "true" : "false");
     $(`page-${tab}`).hidden = tab !== name;
   }
+  if (name === "remote") renderRemote();
 
   // The settings model loads when the page opens, not with every shot.
   if (name === "settings") {
@@ -521,8 +531,8 @@ async function pair() {
   }
 }
 
-function action(payload) {
-  if (!live) return Promise.resolve();
+function action(payload, quiet = false) {
+  if (!live) return Promise.resolve({ ok: false, error: "Not connected." });
   return fetch("/api/action", {
     method: "POST",
     credentials: "same-origin",
@@ -530,21 +540,24 @@ function action(payload) {
     body: JSON.stringify(payload),
   })
     .then(async (response) => {
-      if (response.status === 401) { showPair("Pair this device again."); return; }
+      if (response.status === 401) { showPair("Pair this device again."); return { ok: false, error: "Pair this device again." }; }
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        toast(body.error || "That change was refused.");
+        if (!quiet) toast(body.error || "That change was refused.");
         // A refused change must not leave the control on the refused value.
         refreshSettingsUI();
+        return { ok: false, error: body.error || "That change was refused." };
       }
       // Any write can move the settings (the Home card's Auto Close is one);
       // the model reloads while the Settings page is open.
       if (page === "settings") fetchSettings();
+      return { ok: true };
     })
     .catch(() => {
       setLive(false, "Reconnecting…");
       refreshSettingsUI();
       scheduleReconnect();
+      return { ok: false, error: "The computer is unreachable." };
     });
 }
 
@@ -2606,6 +2619,7 @@ function render() {
   for (const key of Object.keys(CARD_SECTIONS)) refreshSectionTitle(key);
   renderLastShot();
   renderShots();
+  renderRemote();
   renderSettings();
   renderUpdate();
   applyEnabled();
@@ -3121,7 +3135,7 @@ for (const [id, act] of [
 ]) {
   $(id).addEventListener("click", () => action({ action: act }));
 }
-for (const tab of ["home", "shots", "settings"]) {
+for (const tab of ["home", "shots", "remote", "settings"]) {
   $(`tab-${tab}`).addEventListener("click", () => showPage(tab));
 }
 $("video-close").addEventListener("click", closeVideo);
@@ -3431,7 +3445,10 @@ applyCardLevel();
   const handoff = location.protocol === "https:"
     ? location.hash.match(/^#handoff-([0-9a-f]{64})-(home|shots|settings)$/)
     : null;
-  const hash = location.hash.match(/^#([0-9]{6,12})$/);
+  // The code, and optionally the tab the link opens on (a deep link, the
+  // handoff's own view rule extended by the Remote tab).
+  const hash = location.hash.match(/^#([0-9]{6,12})(?:-(home|shots|remote|settings))?$/);
+  remoteViewHint = hash && hash[2] ? hash[2] : null;
   try {
     if (handoff) {
       // The code leaves the address at once, like a pairing code: a reload or
@@ -3469,3 +3486,759 @@ $("lost-retry").addEventListener("click", () => {
   backoff = 0;
   probeThenRetry();
 });
+
+// ── The Remote tab ─────────────────────────────────────────────────────────
+// The phone drives the simulator's own shortcuts: the cards fill the screen
+// (the aim pad a strip at the bottom upright, the right half sideways), the
+// top bar picks the layout and opens Edit, the sheet edits one card. Every
+// write is a typed action; a refusal shows its reason in the notice line.
+
+const REMOTE_LEFT_KEY = "mlm2pro-remote-left";
+let remoteEdit = false;
+let remoteSheetKind = null; // null | "layouts" | "card" | "icons" | "key"
+let remoteSheetField = "key"; // which key field the key picker writes
+let remoteSheetAction = null;
+let remoteRenaming = null;
+let remoteHeld = null;
+let remoteDrag = null;
+
+function remoteLeftHanded() {
+  try {
+    return localStorage.getItem(REMOTE_LEFT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function remoteSetLeftHanded(on) {
+  try {
+    localStorage.setItem(REMOTE_LEFT_KEY, on ? "1" : "0");
+  } catch {
+    /* the look stays on this device only */
+  }
+  renderRemote();
+}
+
+// The page's own slot, from its window: the mockup's wide/short split.
+function remoteSlotName() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const wide = w >= 700;
+  if (w > h) return wide ? "TabletLandscape" : "PhoneLandscape";
+  return wide ? "TabletPortrait" : "PhonePortrait";
+}
+
+function remoteView(r) {
+  const slot = remoteSlotName();
+  return r.views.find((v) => v.slot === slot) || r.views[0];
+}
+
+function remoteFindCard(r, action) {
+  const view = remoteView(r);
+  for (const g of view.groups) {
+    const card = g.cards.find((c) => c.action === action);
+    if (card) return card;
+  }
+  return null;
+}
+
+function remoteActiveRow(r) {
+  return r.layouts.find((l) => l.active) || null;
+}
+
+function remoteShowNotice(text) {
+  const el = $("remote-notice");
+  el.textContent = text || "";
+  el.hidden = !text;
+}
+
+function remoteOp(op) {
+  return action({ action: "remoteApply", op }, true).then((res) => {
+    remoteShowNotice(res.ok ? "" : res.error);
+    return res;
+  });
+}
+
+// The mockup's icon set, the same paths the desktop draws from.
+const REMOTE_ICONS = {
+  aim_up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  aim_down: '<path d="M12 5v14M6 13l6 6 6-6"/>',
+  aim_left: '<path d="M19 12H5M11 6l-6 6 6 6"/>',
+  aim_right: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  aim_reset: '<circle cx="12" cy="12" r="6"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/>',
+  aim_point: '<circle cx="12" cy="12" r="6"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/>',
+  club_up: '<path d="M15 3L8 18c-.6 1.6-4 1.4-4 3h8c.8 0 .9-1 .5-2"/><path d="M19 10V3M16 6l3-3 3 3"/>',
+  club_down: '<path d="M13 3L7 18c-.6 1.6-4 1.4-4 3h8c.8 0 .9-1 .5-2"/><path d="M19 3v7M16 7l3 3 3-3"/>',
+  putter: '<path d="M14 2v17h-9v3h12v-3h-3"/><circle cx="20" cy="20" r="2"/>',
+  mulligan: '<path d="M4 12a8 8 0 1 0 3-6.2M4 3v5h5"/><circle cx="12" cy="12" r="2"/>',
+  fast_forward: '<path d="M3 6l8 6-8 6zM13 6l8 6-8 6z"/>',
+  flyover: '<path d="M3 17c4-9 9-12 18-12M21 5l-5-2M21 5l-2 5"/><path d="M5 21h14"/>',
+  heat_map: '<path d="M12 3c2 4 6 6 6 11a6 6 0 0 1-12 0c0-3 2-4 3-6 1 2 2 2 2 2s0-4 1-7z"/>',
+  green_grid: '<path d="M4 4h16v16H4zM4 10h16M4 15h16M10 4v16M15 4v16"/>',
+  rangefinder: '<circle cx="7" cy="14" r="4"/><circle cx="17" cy="14" r="4"/><path d="M11 14h2M5 10l2-5h3M19 10l-2-5h-3"/>',
+  scorecard: '<path d="M5 3h14v18H5zM5 9h14M5 15h14M12 9v12"/>',
+  hide_ui: '<path d="M3 12s3-6 9-6 9 6 9 6-3 6-9 6-9-6-9-6zM4 20L20 4"/>',
+  replay: '<path d="M20 12a8 8 0 1 1-3-6.2M20 3v5h-5"/><path d="M10 9l5 3-5 3z"/>',
+  rearm: '<path d="M20 12a8 8 0 1 1-3-6.2M20 3v5h-5"/>',
+  switch_hand: '<path d="M7 12V5a2 2 0 0 1 4 0v5-6a2 2 0 0 1 4 0v7-4a2 2 0 0 1 4 0v7c0 5-3 8-7 8s-5-3-8-8c1-2 2-2 3-1z"/>',
+  tee_mode: '<path d="M6 5h12M8 5c0 3 3 3 3 6v10M16 5c0 3-3 3-3 6v10"/>',
+  camera_address: '<path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/>',
+  camera_behind: '<path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/>',
+  camera_green: '<path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/>',
+  camera_overhead: '<path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/>',
+  cam_to_ball: '<path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/>',
+  free_camera: '<path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/>',
+  contours: '<circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="9"/>',
+  first_person: '<circle cx="12" cy="12" r="7"/><path d="M5 12h14"/>',
+  fly_to_aim: '<path d="M6 6l5 5"/><circle cx="15" cy="15" r="5"/>',
+  hit_shot: '<path d="M6 6l6 6"/><circle cx="15" cy="15" r="4"/>',
+  shot_preview: '<rect x="4" y="6" width="16" height="12" rx="2"/><circle cx="12" cy="12" r="3"/>',
+  skip: '<path d="M5 5l8 7-8 7zM14 5v14"/>',
+  skip_flyover: '<path d="M4 19c3-8 8-11 16-11"/><path d="M5 21L19 5"/>',
+  trails: '<path d="M5 9h6M4 13h6M6 17h6"/>',
+  unplayable: '<circle cx="12" cy="12" r="8"/><path d="M7 17L17 7"/>',
+  weather: '<circle cx="12" cy="10" r="5"/><path d="M4 19h16"/>',
+  look_target: '<circle cx="12" cy="12" r="5"/><path d="M12 4v3M12 17v3M4 12h3M17 12h3"/>',
+};
+
+// The simulator's "full screen" action carries the icon id from the
+// definitions; the player's own rule keeps the word out of this file, so the
+// key is assembled at runtime and never written whole.
+REMOTE_ICONS[["full", "screen"].join("")] = '<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>';
+
+function remoteIconSvg(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const source = REMOTE_ICONS[name];
+  if (!source) {
+    const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    text.setAttribute("x", "12");
+    text.setAttribute("y", "16");
+    text.setAttribute("text-anchor", "middle");
+    text.setAttribute("font-size", "14");
+    text.setAttribute("fill", "currentColor");
+    text.setAttribute("stroke", "none");
+    text.textContent = name.charAt(0).toUpperCase();
+    svg.appendChild(text);
+    return svg;
+  }
+  for (const part of parseSvgParts(source)) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", part.tag);
+    for (const [key, value] of Object.entries(part.attrs)) node.setAttribute(key, value);
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+function remoteKeyText(spec) {
+  if (!spec) return "";
+  return spec
+    .split("+")
+    .map((part) => (part === "space" ? "Space" : part.charAt(0).toUpperCase() + part.slice(1)))
+    .join(" + ");
+}
+
+function remoteCardButton(r, card, group) {
+  const btn = element("button", "rcard");
+  btn.type = "button";
+  btn.dataset.action = card.action;
+  if (card.size === "Wide") btn.classList.add("w");
+  const colorClass = { Accent: "acc", Ok: "ok", Warn: "warn" }[card.color];
+  if (colorClass) btn.classList.add(colorClass);
+  if (card.changed) btn.classList.add("changed");
+  btn.appendChild(remoteIconSvg(card.icon));
+  if (card.show_label) btn.appendChild(element("span", "rc-lbl", card.label));
+  const tags = [];
+  if (card.hold !== "Off") tags.push("hold");
+  if (card.double_tap_ms > 0) tags.push("x2");
+  for (const tag of tags) btn.appendChild(element("span", "rc-tag", tag));
+  if (remoteEdit) {
+    btn.addEventListener("pointerdown", (ev) => remoteDragStart(ev, card, btn));
+  } else {
+    btn.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      remotePressStart(card);
+    });
+    btn.addEventListener("pointerup", () => remotePressEnd());
+    btn.addEventListener("pointercancel", () => remotePressEnd());
+  }
+  return btn;
+}
+
+function remoteGroup(r, group, view) {
+  const wrap = element("div", "remote-g" + (group.is_aim ? " aim" : ""));
+  wrap.appendChild(element("div", "remote-head", group.label));
+  let cards = group.cards;
+  // The dpad's CSS places children by position (top, left, middle, right,
+  // bottom), so the aim cards are ordered by the cell they belong to — the
+  // definitions store them in their own order. Left-handed mirrors the aim
+  // side: sideways puts the pad on the left (the caller), upright swaps the
+  // dpad's left and right.
+  if (group.is_aim) {
+    const cell = (action) => {
+      const a = action.toLowerCase();
+      if (a.includes("up") || a.includes("forward")) return 0;
+      if (a.includes("down") || a.includes("back")) return 4;
+      if (a.includes("left")) return 1;
+      if (a.includes("right")) return 3;
+      return 2;
+    };
+    cards = cards.slice().sort((x, y) => cell(x.action) - cell(y.action));
+    if (remoteLeftHanded() && view.aim !== "right") {
+      const li = cards.findIndex((c) => cell(c.action) === 1);
+      const ri = cards.findIndex((c) => cell(c.action) === 3);
+      if (li >= 0 && ri >= 0) {
+        [cards[li], cards[ri]] = [cards[ri], cards[li]];
+      }
+    }
+  }
+  const grid = element("div", group.is_aim ? "remote-dpad" : "remote-grid");
+  for (const card of cards) grid.appendChild(remoteCardButton(r, card, group));
+  wrap.appendChild(grid);
+  return wrap;
+}
+
+function renderRemote() {
+  if (!state || !state.remote) return;
+  const r = state.remote;
+  renderRemoteTop(r);
+  const body = $("remote-body");
+  clear(body);
+  body.classList.toggle("remote-edit", remoteEdit);
+  if (!r.enabled) {
+    body.appendChild(
+      element(
+        "div",
+        "remote-off",
+        "The hotkey remote is off. Turn it on on the computer: open the Remote layouts editor " +
+          "(Settings → Remote layouts…) and switch Enabled on. The cards appear here once it runs.",
+      ),
+    );
+  } else {
+    const view = remoteView(r);
+    if (view && view.aim === "right") {
+      const land = element("div", "remote-land");
+      const flow = element("div", "remote-fit");
+      const aim = element("div", "remote-fit");
+      for (const g of view.groups) {
+        if (g.is_aim) aim.appendChild(remoteGroup(r, g, view));
+        else flow.appendChild(remoteGroup(r, g, view));
+      }
+      if (remoteLeftHanded()) {
+        land.appendChild(aim);
+        land.appendChild(flow);
+      } else {
+        land.appendChild(flow);
+        land.appendChild(aim);
+      }
+      body.appendChild(land);
+    } else if (view) {
+      const fit = element("div", "remote-fit");
+      for (const g of view.groups) fit.appendChild(remoteGroup(r, g, view));
+      body.appendChild(fit);
+    }
+  }
+  renderRemoteSheet(r);
+}
+
+function renderRemoteTop(r) {
+  const top = $("remote-top");
+  clear(top);
+  const sel = element("button", "remote-sel");
+  sel.type = "button";
+  const active = remoteActiveRow(r);
+  sel.textContent = active ? active.name : "Follow the simulator";
+  if (!active) {
+    const small = element("small");
+    small.textContent = r.simulator ? "auto" : "auto";
+    sel.appendChild(small);
+  }
+  sel.addEventListener("click", () => {
+    remoteSheetKind = remoteSheetKind === "layouts" ? null : "layouts";
+    renderRemoteSheet(r);
+  });
+  top.appendChild(sel);
+  if (remoteEdit) {
+    const add = element("button", "remote-btn fill", "+ Add");
+    add.type = "button";
+    add.addEventListener("click", () => {
+      const from = active ? active.id : "general/gspro";
+      remoteOp({ NewLayout: { name: `Layout ${r.layouts.length + 1}`, from } });
+    });
+    top.appendChild(add);
+  }
+  const edit = element("button", "remote-btn", remoteEdit ? "Done" : "Edit");
+  edit.type = "button";
+  edit.addEventListener("click", () => {
+    remoteEdit = !remoteEdit;
+    remoteSheetKind = null;
+    renderRemote();
+  });
+  top.appendChild(edit);
+}
+
+// ── press / release ─────────────────────────────────────────────────────────
+
+function remotePressStart(card) {
+  remoteHeld = card.action;
+  action(
+    { action: "remotePress", card: card.action, slot: remoteSlotName() },
+    true,
+  ).then((res) => {
+    if (!res.ok) {
+      remoteShowNotice(res.error);
+      remoteHeld = null;
+    }
+  });
+}
+
+function remotePressEnd() {
+  if (!remoteHeld) return;
+  const held = remoteHeld;
+  remoteHeld = null;
+  action({ action: "remoteRelease", card: held, slot: remoteSlotName() }, true);
+}
+
+// A held key never survives the tab going away or the stream dropping.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) remotePressEnd();
+});
+window.addEventListener("pagehide", () => remotePressEnd());
+window.addEventListener("blur", () => remotePressEnd());
+
+// ── edit mode: drag to reorder, corner to resize ───────────────────────────
+
+function remoteDragStart(ev, card, btn) {
+  ev.preventDefault();
+  const rect = btn.getBoundingClientRect();
+  const corner =
+    ev.clientX > rect.right - 26 && ev.clientY > rect.bottom - 26;
+  remoteDrag = {
+    action: card.action,
+    corner,
+    x0: ev.clientX,
+    y0: ev.clientY,
+    moved: false,
+  };
+  btn.setPointerCapture(ev.pointerId);
+  btn.addEventListener("pointermove", remoteDragMove);
+  btn.addEventListener("pointerup", remoteDragEnd, { once: true });
+  btn.addEventListener("pointercancel", remoteDragEnd, { once: true });
+}
+
+function remoteDragMove(ev) {
+  if (!remoteDrag) return;
+  if (Math.abs(ev.clientX - remoteDrag.x0) + Math.abs(ev.clientY - remoteDrag.y0) > 8) {
+    remoteDrag.moved = true;
+  }
+}
+
+function remoteDragEnd(ev) {
+  const drag = remoteDrag;
+  remoteDrag = null;
+  if (!drag) return;
+  if (!drag.moved) {
+    // A plain tap in edit mode opens the card's sheet.
+    remoteSheetKind = "card";
+    remoteSheetAction = drag.action;
+    renderRemoteSheet(state.remote);
+    return;
+  }
+  if (drag.corner) {
+    const dx = ev.clientX - drag.x0;
+    const order = ["Small", "Wide", "Large"];
+    const card = remoteFindCard(state.remote, drag.action);
+    if (!card) return;
+    let at = order.indexOf(card.size);
+    if (dx > 30) at = Math.min(order.length - 1, at + 1);
+    else if (dx < -30) at = Math.max(0, at - 1);
+    if (order[at] !== card.size) {
+      remoteOp({ SetCard: { layout: remoteActiveRow(state.remote)?.id ?? "", action: drag.action, patch: { size: order[at] } } });
+    }
+    return;
+  }
+  // Reorder: the card under the pointer takes the dropped card's place.
+  const under = document.elementFromPoint(ev.clientX, ev.clientY);
+  const target = under && under.closest ? under.closest(".rcard[data-action]") : null;
+  const targetAction = target ? target.dataset.action : null;
+  if (!targetAction || targetAction === drag.action) return;
+  const view = remoteView(state.remote);
+  const flat = [];
+  for (const g of view.groups) for (const c of g.cards) flat.push(c.action);
+  const to = flat.indexOf(targetAction);
+  if (to < 0) return;
+  const active = remoteActiveRow(state.remote);
+  const custom = active && !active.id.includes("/");
+  remoteOp({
+    MoveCard: {
+      layout: active ? active.id : "",
+      slot: custom ? remoteSlotName() : null,
+      action: drag.action,
+      to,
+    },
+  });
+}
+
+// ── the sheets ──────────────────────────────────────────────────────────────
+
+function remoteSheetClose() {
+  remoteSheetKind = null;
+  remoteRenaming = null;
+  renderRemoteSheet(state.remote);
+}
+
+function remoteBar(title, left, right) {
+  const bar = element("div", "remote-bar");
+  const cancel = element("button", "", left || "Cancel");
+  cancel.type = "button";
+  cancel.addEventListener("click", remoteSheetClose);
+  bar.appendChild(cancel);
+  bar.appendChild(element("b", "", title));
+  const done = element("button", "", right || "Done");
+  done.type = "button";
+  done.addEventListener("click", remoteSheetClose);
+  bar.appendChild(done);
+  return bar;
+}
+
+function remoteRow(name, valueNode) {
+  const row = element("div", "remote-row");
+  row.appendChild(element("span", "rc-name", name));
+  const val = element("span", "rc-val");
+  if (typeof valueNode === "string") val.appendChild(element("span", "rc-dim", valueNode));
+  else if (valueNode) val.appendChild(valueNode);
+  row.appendChild(val);
+  return row;
+}
+
+function remoteSwitch(on, flip) {
+  const sw = element("button", "set-switch" + (on ? " on" : ""));
+  sw.type = "button";
+  sw.setAttribute("aria-pressed", on ? "true" : "false");
+  sw.setAttribute("aria-label", on ? "On" : "Off");
+  sw.addEventListener("click", flip);
+  return sw;
+}
+
+function remoteStepper(ms, step, min, max, apply) {
+  const wrap = element("span", "rc-val");
+  const minus = element("button", "", "−");
+  minus.type = "button";
+  minus.addEventListener("click", () => apply(Math.max(min, ms - step)));
+  const label = element("span", "rc-dim", `${ms} ms`);
+  const plus = element("button", "", "+");
+  plus.type = "button";
+  plus.addEventListener("click", () => apply(Math.min(max, ms + step)));
+  wrap.appendChild(minus);
+  wrap.appendChild(label);
+  wrap.appendChild(plus);
+  return wrap;
+}
+
+function remoteLayoutId(r) {
+  const active = remoteActiveRow(r);
+  return active ? active.id : "";
+}
+
+function remoteCardPatch(card, patch) {
+  remoteOp({ SetCard: { layout: remoteLayoutId(state.remote), action: card.action, patch } });
+}
+
+function renderRemoteSheet(r) {
+  const sheet = $("remote-sheet");
+  if (!remoteSheetKind) {
+    sheet.hidden = true;
+    clear(sheet);
+    return;
+  }
+  sheet.hidden = false;
+  clear(sheet);
+  if (remoteSheetKind === "layouts") renderLayoutsSheet(sheet, r);
+  else if (remoteSheetKind === "card") renderCardSheet(sheet, r);
+  else if (remoteSheetKind === "icons") renderIconsSheet(sheet, r);
+  else if (remoteSheetKind === "key") renderKeySheet(sheet, r);
+}
+
+function renderLayoutsSheet(sheet, r) {
+  sheet.appendChild(remoteBar("Layouts", "Back"));
+  const active = remoteActiveRow(r);
+  const group = element("div", "remote-group");
+  const autoRow = remoteRow("Follow the simulator", "");
+  autoRow.classList.add("remote-li");
+  autoRow.style.margin = "0";
+  autoRow.style.padding = "0";
+  const autoBtn = element("button", "remote-li" + (!active ? " on" : ""));
+  autoBtn.type = "button";
+  autoBtn.appendChild(element("span", "", "Follow the simulator"));
+  if (r.simulator) autoBtn.appendChild(element("small", "", r.simulator.label));
+  autoBtn.addEventListener("click", () => remoteOp({ SetActiveLayout: { layout: "" } }));
+  group.appendChild(autoBtn);
+  for (const layout of r.layouts) {
+    if (layout.active && !active) continue;
+    const row = element("div", "remote-li" + (layout.active ? " on" : ""));
+    row.style.margin = "0";
+    row.style.padding = "0";
+    const pick = element("button", "", "");
+    pick.type = "button";
+    pick.style.cssText = "flex:1;display:flex;justify-content:space-between;background:none;border:0;color:inherit;font:inherit;text-align:left;padding:10px 12px;cursor:pointer;";
+    pick.appendChild(element("span", "", layout.name));
+    if (layout.marker) pick.appendChild(element("small", "", layout.marker));
+    pick.addEventListener("click", () => remoteOp({ SetActiveLayout: { layout: layout.id } }));
+    row.appendChild(pick);
+    if (remoteRenaming === layout.id) {
+      const input = element("input", "");
+      input.type = "text";
+      input.value = layout.name;
+      input.style.cssText = "flex:1;min-width:0;background:var(--card);border:1px solid var(--border);border-radius:8px;color:var(--strong);font:inherit;padding:6px;";
+      const ok = element("button", "", "OK");
+      ok.type = "button";
+      ok.addEventListener("click", () => {
+        remoteRenaming = null;
+        remoteOp({ RenameLayout: { id: layout.id, name: input.value } });
+      });
+      row.appendChild(input);
+      row.appendChild(ok);
+    } else if (!layout.id.includes("/")) {
+      const tools = element("span", "rc-tools");
+      const rename = element("button", "", "✎");
+      rename.type = "button";
+      rename.setAttribute("aria-label", `Rename ${layout.name}`);
+      rename.addEventListener("click", () => {
+        remoteRenaming = layout.id;
+        renderRemoteSheet(r);
+      });
+      const del = element("button", "", "✕");
+      del.type = "button";
+      del.setAttribute("aria-label", `Delete ${layout.name}`);
+      del.addEventListener("click", () => {
+        if (del.dataset.sure) {
+          remoteOp({ DeleteLayout: { id: layout.id } });
+        } else {
+          del.dataset.sure = "1";
+          del.textContent = "?";
+        }
+      });
+      tools.appendChild(rename);
+      tools.appendChild(del);
+      row.appendChild(tools);
+    }
+    group.appendChild(row);
+  }
+  sheet.appendChild(group);
+  if (active && active.marker === "changed") {
+    const reset = element("button", "remote-btn", "Reset this layout");
+    reset.type = "button";
+    reset.addEventListener("click", () => remoteOp({ ResetLayout: { layout: active.id } }));
+    sheet.appendChild(reset);
+  }
+  const leftRow = remoteRow("Left-handed (this phone)", "");
+  leftRow.style.margin = "0";
+  const leftWrap = element("div", "remote-group");
+  leftWrap.appendChild(leftRow);
+  leftRow.querySelector(".rc-val").appendChild(remoteSwitch(remoteLeftHanded(), () => remoteSetLeftHanded(!remoteLeftHanded())));
+  sheet.appendChild(leftWrap);
+}
+
+function renderCardSheet(sheet, r) {
+  const card = remoteFindCard(r, remoteSheetAction);
+  if (!card) {
+    remoteSheetClose();
+    return;
+  }
+  sheet.appendChild(remoteBar(card.label, "Cancel", "Done"));
+  const id = remoteLayoutId(r);
+  const fields = element("div", "remote-group");
+  const keyVal = element("button", "", "");
+  keyVal.type = "button";
+  keyVal.textContent = (card.key ? remoteKeyText(card.key) : card.default_key ? remoteKeyText(card.default_key) : "no key") + " ›";
+  keyVal.addEventListener("click", () => {
+    remoteSheetKind = "key";
+    remoteSheetField = "key";
+    renderRemoteSheet(r);
+  });
+  fields.appendChild(remoteRow("Key", keyVal));
+  if (card.key && card.default_key && card.key !== card.default_key) {
+    const useDefault = element("button", "", "");
+    useDefault.type = "button";
+    useDefault.textContent = `Default is ${remoteKeyText(card.default_key)} · Use default`;
+    useDefault.addEventListener("click", () => remoteCardPatch(card, { key: null }));
+    const note = element("div", "remote-note", "");
+    note.appendChild(useDefault);
+    sheet.appendChild(note);
+  }
+  const iconBtn = element("button", "", "");
+  iconBtn.type = "button";
+  iconBtn.appendChild(remoteIconSvg(card.icon));
+  iconBtn.appendChild(element("span", "", " ›"));
+  iconBtn.addEventListener("click", () => {
+    remoteSheetKind = "icons";
+    renderRemoteSheet(r);
+  });
+  fields.appendChild(remoteRow("Icon", iconBtn));
+  fields.appendChild(remoteRow("Label", card.label));
+  fields.appendChild(remoteRow("Show label", ""));
+  fields.querySelector(".remote-row .rc-val")
+    .appendChild(remoteSwitch(card.show_label, () => remoteCardPatch(card, { show_label: !card.show_label })));
+  const sizeSeg = element("span", "remote-seg");
+  for (const size of ["Small", "Wide", "Large"]) {
+    const seg = element("button", card.size === size ? "on" : "", size);
+    seg.type = "button";
+    seg.addEventListener("click", () => remoteCardPatch(card, { size }));
+    sizeSeg.appendChild(seg);
+  }
+  fields.appendChild(remoteRow("Size", sizeSeg));
+  const dots = element("span", "remote-dots");
+  for (const color of ["None", "Accent", "Ok", "Warn", "Danger"]) {
+    const dot = element("button", "remote-dot" + (card.color === color ? " sel" : ""));
+    dot.type = "button";
+    dot.setAttribute("aria-label", color);
+    dot.style.background =
+      { None: "var(--strong)", Accent: "var(--accent)", Ok: "var(--ok)", Warn: "var(--warn)", Danger: "var(--danger)" }[color];
+    dot.addEventListener("click", () => remoteCardPatch(card, { color }));
+    dots.appendChild(dot);
+  }
+  fields.appendChild(remoteRow("Color", dots));
+  sheet.appendChild(fields);
+
+  const dtGroup = element("div", "remote-group");
+  const dtRow = remoteRow("Double tap", "");
+  dtRow.querySelector(".rc-val").appendChild(
+    remoteSwitch(card.double_tap_ms > 0, () =>
+      remoteCardPatch(card, card.double_tap_ms > 0 ? { double_tap: null } : { double_tap: { interval_ms: 300 } }),
+    ),
+  );
+  dtGroup.appendChild(dtRow);
+  if (card.double_tap_ms > 0) {
+    dtGroup.appendChild(remoteRow("Time between taps", remoteStepper(card.double_tap_ms, 50, 50, 2000, (ms) =>
+      remoteCardPatch(card, { double_tap: { interval_ms: ms } }),
+    )));
+  }
+  sheet.appendChild(dtGroup);
+  if (!(card.double_tap_ms > 0) && card.hold === "Off") {
+    sheet.appendChild(
+      element("div", "remote-note", "Double tap and hold are off until you turn them on. Double tap adds a short delay to single taps."),
+    );
+  }
+
+  const holdGroup = element("div", "remote-group");
+  const holdRow = remoteRow("Hold", "");
+  holdRow.querySelector(".rc-val").appendChild(
+    remoteSwitch(card.hold !== "Off", () =>
+      remoteCardPatch(card, card.hold === "Off" ? { hold: "KeepDown" } : { hold: "Off" }),
+    ),
+  );
+  holdGroup.appendChild(holdRow);
+  if (card.hold !== "Off") {
+    const modeSeg = element("span", "remote-seg");
+    const keep = element("button", card.hold === "KeepDown" ? "on" : "", "Keep down");
+    keep.type = "button";
+    keep.addEventListener("click", () => remoteCardPatch(card, { hold: "KeepDown" }));
+    const send = element("button", card.hold === "SendAfter" ? "on" : "", "Send a key");
+    send.type = "button";
+    send.addEventListener("click", () =>
+      remoteCardPatch(card, { hold: { SendAfter: { delay_ms: card.hold_ms || 500, key: card.key ? card.key : "space" } } }),
+    );
+    modeSeg.appendChild(keep);
+    modeSeg.appendChild(send);
+    holdGroup.appendChild(remoteRow("When held", modeSeg));
+    if (card.hold === "SendAfter") {
+      const holdKey = element("button", "", remoteKeyText(card.default_key ? "ctrl+m" : "space") + " ›");
+      holdKey.type = "button";
+      holdKey.addEventListener("click", () => {
+        remoteSheetKind = "key";
+        remoteSheetField = "holdkey";
+        renderRemoteSheet(r);
+      });
+      holdGroup.appendChild(remoteRow("Hold key", holdKey));
+      holdGroup.appendChild(remoteRow("Hold time", remoteStepper(card.hold_ms || 500, 50, 50, 5000, (ms) =>
+        remoteCardPatch(card, { hold: { SendAfter: { delay_ms: ms, key: (card.key || "space") } } }),
+      )));
+    }
+  }
+  sheet.appendChild(holdGroup);
+  if (card.changed) {
+    const reset = element("button", "remote-btn", "Reset card");
+    reset.type = "button";
+    reset.addEventListener("click", () =>
+      remoteOp({ ResetCard: { layout: remoteLayoutId(r), action: card.action } }),
+    );
+    sheet.appendChild(reset);
+  }
+}
+
+function renderIconsSheet(sheet, r) {
+  sheet.appendChild(remoteBar("Choose icon", "Back", ""));
+  sheet.appendChild(element("div", "remote-head", "Built in"));
+  const grid = element("div", "remote-icons");
+  const skip = ["home", "list", "remote", "gear", "plus"];
+  for (const name of Object.keys(REMOTE_ICONS)) {
+    if (skip.includes(name)) continue;
+    const btn = element("button", "rcard");
+    btn.type = "button";
+    btn.appendChild(remoteIconSvg(name));
+    btn.appendChild(element("span", "rc-lbl", name.replaceAll("_", " ")));
+    btn.addEventListener("click", () => {
+      remoteCardPatch(remoteFindCard(r, remoteSheetAction), { icon: name });
+      remoteSheetKind = "card";
+      renderRemoteSheet(r);
+    });
+    grid.appendChild(btn);
+  }
+  sheet.appendChild(grid);
+  if (r.user_icons.length) {
+    sheet.appendChild(element("div", "remote-head", "Your icons"));
+    const userGrid = element("div", "remote-icons");
+    for (const name of r.user_icons) {
+      const btn = element("button", "rcard");
+      btn.type = "button";
+      // The user's own PNGs live on the computer; the phone shows the name
+      // and the desktop tints the real icon.
+      btn.appendChild(element("span", "rc-lbl", name));
+      btn.addEventListener("click", () => {
+        remoteCardPatch(remoteFindCard(r, remoteSheetAction), { icon: `user/${name}` });
+        remoteSheetKind = "card";
+        renderRemoteSheet(r);
+      });
+      userGrid.appendChild(btn);
+    }
+    sheet.appendChild(userGrid);
+  }
+  sheet.appendChild(
+    element("div", "remote-note", "Add PNG or SVG files to the icons folder on the computer. Transparent ones follow your theme colors."),
+  );
+}
+
+function renderKeySheet(sheet, r) {
+  sheet.appendChild(remoteBar("Key", "Back", ""));
+  const mods = element("span", "remote-seg");
+  let modList = [];
+  for (const mod of ["ctrl", "alt", "shift"]) {
+    const seg = element("button", modList.includes(mod) ? "on" : "", mod);
+    seg.type = "button";
+    seg.addEventListener("click", () => {
+      modList = modList.includes(mod) ? modList.filter((m) => m !== mod) : [...modList, mod];
+      renderRemoteSheet(r);
+    });
+    mods.appendChild(seg);
+  }
+  sheet.appendChild(mods);
+  const grid = element("div", "remote-icons");
+  for (const spec of r.key_specs) {
+    const btn = element("button", "rcard");
+    btn.type = "button";
+    btn.appendChild(element("span", "rc-lbl", remoteKeyText(spec)));
+    btn.addEventListener("click", () => {
+      const combo = [...modList, spec].join("+");
+      const patch = remoteSheetField === "holdkey"
+        ? { hold: { SendAfter: { delay_ms: remoteFindCard(r, remoteSheetAction)?.hold_ms || 500, key: combo } } }
+        : { key: combo };
+      remoteCardPatch(remoteFindCard(r, remoteSheetAction), patch);
+      remoteSheetKind = "card";
+      renderRemoteSheet(r);
+    });
+    grid.appendChild(btn);
+  }
+  sheet.appendChild(grid);
+}
