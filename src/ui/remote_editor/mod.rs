@@ -1,0 +1,1032 @@
+//! The PC editor: one window for the whole remote setup, beside the phone
+//! tab's job of carrying the same cards (part 2 draws them from the same
+//! [`crate::remote::preview`] resolution).
+//!
+//! Three columns, each a fixed width so no row can set the window's width:
+//! the layout list on the left (simulators with their changed / unverified /
+//! empty markers, the templates, the user's own layouts, the three switches
+//! and the safe test-keys help), the preview in the middle (the four
+//! versions, drag to reorder, corner drag to resize), and the card inspector
+//! on the right ([`inspector`]).
+//!
+//! Every change goes through the typed operations in [`crate::remote::ops`],
+//! validated before they touch the settings; a refusal shows as a notice
+//! instead of a silent drop.
+
+use eframe::egui::{self, Pos2, Rect, Vec2};
+
+use crate::remote::cards::{CardSize, ResolvedCard};
+#[cfg(test)]
+use crate::remote::cards::CardColor;
+use crate::remote::defs::{SimDef, Template};
+use crate::remote::ops::{CardPatch, RemoteOp};
+use crate::remote::preview::{
+    self, AimPlacement, PreviewLayout, PREVIEW_SLOTS,
+};
+use crate::remote::settings::{DeviceSlot, RemoteSettings};
+use crate::state::{SharedContext, UiState};
+use crate::ui::theme;
+
+mod glyphs;
+mod inspector;
+
+/// The window's id.
+pub fn viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("mlm2pro_remote_editor")
+}
+
+/// What the left list has selected: a built-in layout (template +
+/// simulator) or one of the user's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    Builtin { template: Template, sim: &'static str },
+    Custom(String),
+}
+
+impl Selection {
+    /// The layout id the operations name: `<template>/<sim>` or the custom
+    /// id.
+    pub fn id(&self, _settings: &RemoteSettings) -> String {
+        match self {
+            Selection::Builtin { template, sim } => {
+                RemoteSettings::builtin_id(*template, SimDef::by_id(sim).expect("a def"))
+            }
+            Selection::Custom(id) => id.clone(),
+        }
+    }
+
+    /// The definition the layout resolves against.
+    pub fn def(&self, settings: &RemoteSettings) -> &'static SimDef {
+        match self {
+            Selection::Builtin { sim, .. } => SimDef::by_id(sim).expect("a def"),
+            Selection::Custom(id) => settings
+                .custom_layout(id)
+                .and_then(|l| l.from.rsplit('/').next())
+                .and_then(SimDef::by_id)
+                .unwrap_or_else(crate::remote::defs::generic),
+        }
+    }
+
+    /// Whether the selection is the active layout.
+    pub fn is_active(&self, settings: &RemoteSettings) -> bool {
+        settings.active_layout == self.id(settings)
+    }
+}
+
+/// Which field the key picker edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyField {
+    /// The card's own key.
+    CardKey,
+    /// The key a hold sends after its delay.
+    HoldKey,
+}
+
+/// A popup over the window: the key picker or the icon picker.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Picker {
+    /// The key picker for a field, with the modifiers currently toggled.
+    Key(KeyField, [bool; 3]),
+    Icon,
+}
+
+/// A card drag or corner resize in flight.
+#[derive(Debug, Clone)]
+pub enum Drag {
+    Move { action: String, pos: Pos2 },
+    Resize { action: String, start: Pos2, current: Pos2 },
+}
+
+/// The editor's own state; the settings stay in the app's settings.
+pub struct RemoteEditor {
+    pub selection: Selection,
+    /// The previewed version: an index into [`PREVIEW_SLOTS`].
+    pub slot: usize,
+    /// The card the inspector edits.
+    pub card: Option<String>,
+    pub picker: Option<Picker>,
+    pub help_open: bool,
+    pub drag: Option<Drag>,
+    /// The last refusal, shown until the next change.
+    pub refusal: Option<String>,
+    /// Operations collected while drawing, applied after it.
+    pub ops: Vec<RemoteOp>,
+}
+
+impl Default for RemoteEditor {
+    fn default() -> Self {
+        Self {
+            selection: Selection::Builtin { template: Template::General, sim: "gspro" },
+            slot: 0,
+            card: None,
+            picker: None,
+            help_open: false,
+            drag: None,
+            refusal: None,
+            ops: Vec::new(),
+        }
+    }
+}
+
+impl RemoteEditor {
+    /// Queue a settings operation; a refusal replaces the notice.
+    pub fn push_op(&mut self, op: RemoteOp) {
+        self.ops.push(op);
+    }
+
+    /// Apply the queued operations through the shared context; the first
+    /// refusal wins and the rest are dropped, so a bad change cannot cascade.
+    pub fn apply_ops(&mut self, ctx: &SharedContext) {
+        let ops = std::mem::take(&mut self.ops);
+        let mut refusal = None;
+        ctx.update_settings(|s| {
+            for op in &ops {
+                if let Err(e) = crate::remote::ops::apply(op, &mut s.remote) {
+                    refusal = Some(e.to_string());
+                    break;
+                }
+            }
+        });
+        if let Some(reason) = refusal {
+            self.refusal = Some(reason);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------
+
+const MIN_SIZE: [f32; 2] = [960.0, 620.0];
+const LEFT_W: f32 = 250.0;
+const RIGHT_W: f32 = 330.0;
+
+/// Draw the window; `false` once it closed.
+pub fn render(
+    ctx: &SharedContext,
+    state: &mut RemoteEditor,
+    ui_state: &UiState,
+    scale_percent: u32,
+    egui_ctx: &egui::Context,
+) -> bool {
+    let builder = theme::viewport_builder()
+        .with_title("Remote layouts")
+        .with_min_inner_size(MIN_SIZE)
+        .with_inner_size([1200.0, 780.0]);
+    let settings = &ui_state.settings.remote;
+    let selection = state.selection.clone();
+    let def = selection.def(settings);
+    let slot = PREVIEW_SLOTS[state.slot.min(PREVIEW_SLOTS.len() - 1)].0;
+    let preview = preview::preview(settings, def, slot);
+
+    let still_open = theme::show_window(egui_ctx, viewport_id(), builder, scale_percent, |vp_ctx, ui| {
+        egui::SidePanel::left("remote_editor_left")
+            .resizable(false)
+            .default_width(LEFT_W)
+            .show_inside(ui, |ui| {
+                left_panel(ctx, vp_ctx, ui, state, settings, &selection);
+            });
+        egui::SidePanel::right("remote_editor_right")
+            .resizable(false)
+            .default_width(RIGHT_W)
+            .show_inside(ui, |ui| {
+                inspector::show(vp_ctx, ui, state, settings, &selection, def, &preview);
+            });
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            center_panel(vp_ctx, ui, state, settings, slot, &preview, &selection);
+        });
+    });
+    state.apply_ops(ctx);
+    still_open
+}
+
+// ---------------------------------------------------------------------------
+// The left list
+// ---------------------------------------------------------------------------
+
+fn left_panel(
+    shared: &SharedContext,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &mut RemoteEditor,
+    settings: &RemoteSettings,
+    selection: &Selection,
+) {
+    let palette = theme::Palette::of(ctx);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.strong("Remote layouts");
+            });
+            section_head(ui, "Simulators");
+            for def in crate::remote::defs::SIM_DEFS {
+                if def.id == crate::remote::defs::generic().id {
+                    // The fallback entry is not a simulator to pick.
+                    continue;
+                }
+                let marker = preview::builtin_marker(settings, def);
+                let selected = matches!(
+                    selection,
+                    Selection::Builtin { template: Template::General, sim } if *sim == def.id
+                );
+                list_row(ui, &palette, def.label, marker.label(), selected, || {
+                    state.selection = Selection::Builtin { template: Template::General, sim: def.id };
+                    state.card = None;
+                });
+            }
+            section_head(ui, "Templates");
+            for template in Template::ALL {
+                let sim: &'static str = match *selection {
+                    Selection::Builtin { sim, .. } => sim,
+                    Selection::Custom(ref id) => settings
+                        .custom_layout(id.as_str())
+                        .and_then(|l| SimDef::by_id(l.from.rsplit('/').next().unwrap_or("")))
+                        .map(|d| d.id)
+                        .unwrap_or("gspro"),
+                };
+                let selected = matches!(selection, Selection::Builtin { template: t, .. } if *t == template);
+                list_row(ui, &palette, template.label(), "", selected, || {
+                    state.selection = Selection::Builtin { template, sim };
+                    state.card = None;
+                });
+            }
+            section_head(ui, &format!("My layouts · {} of {}", settings.custom_layouts.len(), crate::remote::settings::MAX_CUSTOM_LAYOUTS));
+            for layout in &settings.custom_layouts {
+                let marker = preview::custom_marker(settings, &layout.id);
+                let selected = matches!(selection, Selection::Custom(id) if *id == layout.id);
+                list_row(ui, &palette, &layout.name, marker.label(), selected, || {
+                    state.selection = Selection::Custom(layout.id.clone());
+                    state.card = None;
+                });
+            }
+            ui.add_space(6.0);
+            let full = settings.custom_layouts.len()
+                >= crate::remote::settings::MAX_CUSTOM_LAYOUTS;
+            let builtin_id = match selection {
+                Selection::Builtin { .. } => selection.id(settings),
+                Selection::Custom(_) => String::new(),
+            };
+            if ui
+                .add_enabled(!full, egui::Button::new("+ New layout"))
+                .on_hover_text(if full {
+                    "Eight layouts is the limit."
+                } else {
+                    "A copy of the selected built-in to edit as your own."
+                })
+                .clicked()
+                && !builtin_id.is_empty()
+            {
+                let name = unique_name(settings, "New layout");
+                state.push_op(RemoteOp::NewLayout { name, from: builtin_id.clone() });
+            }
+            if let Selection::Custom(id) = selection {
+                let name = settings
+                    .custom_layout(id)
+                    .map(|l| l.name.clone())
+                    .unwrap_or_default();
+                if ui
+                    .add_enabled(!full, egui::Button::new(format!("Clone {name}")))
+                    .on_hover_text("A copy of this layout.")
+                    .clicked()
+                {
+                    let clone_name = unique_name(settings, &name);
+                    state.push_op(RemoteOp::CloneLayout { source: id.clone(), name: clone_name });
+                }
+            }
+            ui.add_space(4.0);
+            let active = selection.is_active(settings);
+            if ui
+                .add_enabled(!active, egui::Button::new("Use as active layout"))
+                .on_hover_text("The phone uses the active layout.")
+                .clicked()
+            {
+                state.push_op(RemoteOp::SetActiveLayout { layout: selection.id(settings) });
+            }
+            if active {
+                ui.weak("The phone uses this layout.");
+            }
+            ui.add_space(8.0);
+            section_head(ui, "Remote");
+            // The three switches write straight to the section: they are the
+            // section's own fields, not card changes.
+            let mut enabled = settings.enabled;
+            if ui.toggle_value(&mut enabled, "Enabled").changed() {
+                update_remote(shared, |s| s.enabled = enabled);
+            }
+            let mut auto = settings.auto_select;
+            if ui.toggle_value(&mut auto, "Auto-select layout").changed() {
+                update_remote(shared, |s| s.auto_select = auto);
+            }
+            let mut front = settings.bring_to_front;
+            if ui.toggle_value(&mut front, "Bring simulator to front").changed() {
+                update_remote(shared, |s| s.bring_to_front = front);
+            }
+            ui.weak("Left-handed is a phone setting, not here.");
+            ui.separator();
+            let header = egui::CollapsingHeader::new("Test keys").open(Some(state.help_open));
+            if header
+                .show(ui, |ui| {
+                    ui.label(
+                        "The safe way to check a key: with the simulator window focused, run \
+                         mlm2pro-bt-app --remote-test <keys> from a terminal. It sends real \
+                         keys only when you run it on purpose, one combination at a time, \
+                         behind the rate limit and the maximum hold. Everything else in the \
+                         app is covered by tests that never send a key.",
+                    );
+                })
+                .header_response
+                .clicked()
+            {
+                state.help_open = !state.help_open;
+            }
+        });
+}
+
+/// Write one of the section's own switches.
+fn update_remote(ctx: &SharedContext, f: impl FnOnce(&mut RemoteSettings)) {
+    ctx.update_settings(|s| f(&mut s.remote));
+}
+
+fn section_head(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.weak(text.to_uppercase());
+}
+
+fn list_row(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    label: &str,
+    marker: &str,
+    selected: bool,
+    onclick: impl FnOnce(),
+) {
+    ui.horizontal(|ui| {
+        let response = ui.selectable_label(selected, label);
+        if !marker.is_empty() {
+            ui.colored_label(
+                if marker == "changed" { palette.warning } else { palette.muted },
+                marker,
+            );
+        }
+        if response.clicked() {
+            onclick();
+        }
+    });
+}
+
+fn unique_name(settings: &RemoteSettings, base: &str) -> String {
+    let mut name = base.to_string();
+    let mut n = 2;
+    while settings.custom_layouts.iter().any(|l| l.name == name) {
+        name = format!("{base} {n}");
+        n += 1;
+    }
+    name
+}
+
+// ---------------------------------------------------------------------------
+// The middle preview
+// ---------------------------------------------------------------------------
+
+fn center_panel(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &mut RemoteEditor,
+    settings: &RemoteSettings,
+    slot: DeviceSlot,
+    preview: &PreviewLayout,
+    selection: &Selection,
+) {
+    let _ = settings;
+    // The four versions as a segmented row.
+    ui.horizontal(|ui| {
+        for (i, (s, label)) in PREVIEW_SLOTS.iter().enumerate() {
+            let selected = *s == slot;
+            if ui
+                .add(egui::Button::new(if selected {
+                    egui::RichText::new(*label).strong()
+                } else {
+                    egui::RichText::new(*label)
+                }))
+                .clicked()
+            {
+                state.slot = i;
+            }
+        }
+    });
+    if let Some(refusal) = state.refusal.clone() {
+        ui.colored_label(theme::Palette::of(ctx).warning, refusal);
+    }
+    ui.add_space(4.0);
+    // The frame: the device's proportions, as large as fits.
+    let available = ui.available_size();
+    let (aw, ah) = frame_aspect(slot);
+    let scale = (available.x / aw).min(available.y / ah).min(1.6);
+    let frame = Rect::from_center_size(
+        ui.available_rect_before_wrap().center(),
+        Vec2::new(aw * scale, ah * scale),
+    );
+    let boxes = layout_preview(preview, frame);
+    let painter = ui.painter();
+    let palette = theme::Palette::of(ctx);
+    // The device frame.
+    painter.add(egui::Shape::rect_stroke(frame, 18.0, egui::Stroke::new(3.0_f32, palette.border), egui::StrokeKind::Middle));
+    // The group headers.
+    for band in &boxes.bands {
+        let group = &preview.groups[band.group];
+        painter.text(
+            Pos2::new(band.rect.left() + 2.0, band.rect.top()),
+            egui::Align2::LEFT_TOP,
+            group.label.to_uppercase(),
+            egui::FontId::proportional(10.0),
+            palette.muted,
+        );
+    }
+    // The cards, then the hit handling over them.
+    let mut placed: Vec<(String, Rect)> = Vec::new();
+    for card in boxes.flow_cards.iter().chain(boxes.aim_cells.iter()) {
+        placed.push((card.action.clone(), card.rect));
+        draw_card(
+            ui,
+            &palette,
+            card.rect,
+            &card.card,
+            state.card.as_deref() == Some(card.action.as_str()),
+        );
+    }
+    ui.add_space(2.0);
+    ui.weak("Drag cards to move them. Drag a corner to resize.");
+    handle_drags(ui, state, &boxes, preview, selection, settings, slot);
+}
+
+/// The device's proportions in points, for the frame.
+pub fn frame_aspect(slot: DeviceSlot) -> (f32, f32) {
+    match slot {
+        DeviceSlot::PhonePortrait => (390.0, 844.0),
+        DeviceSlot::PhoneLandscape => (844.0, 390.0),
+        DeviceSlot::TabletPortrait => (834.0, 1194.0),
+        DeviceSlot::TabletLandscape => (1194.0, 834.0),
+    }
+}
+
+/// One placed card: its rect and where it came from.
+pub struct PlacedCard {
+    pub action: String,
+    pub card: ResolvedCard,
+    pub rect: Rect,
+}
+
+/// A group's band in the frame.
+pub struct Band {
+    pub group: usize,
+    pub rect: Rect,
+}
+
+/// Where every card lands in one version of the frame.
+pub struct PreviewBoxes {
+    pub bands: Vec<Band>,
+    pub flow_cards: Vec<PlacedCard>,
+    pub aim_cells: Vec<PlacedCard>,
+}
+
+/// The columns of the card grid.
+pub const COLS: usize = 4;
+
+/// The columns a size spans.
+pub fn col_span(size: CardSize) -> usize {
+    match size {
+        CardSize::Small => 1,
+        CardSize::Wide | CardSize::Large => 2,
+    }
+}
+
+/// Greedy row packing of the flow cards: each takes its size's columns,
+/// wrapping when it does not fit; returns the rows of card indices.
+pub fn pack_rows(cards: &[ResolvedCard]) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut row: Vec<usize> = Vec::new();
+    let mut used = 0;
+    for (i, card) in cards.iter().enumerate() {
+        let span = col_span(card.size).min(COLS);
+        if used + span > COLS {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push(i);
+        used += span;
+        if used >= COLS {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// The dpad cell a card lands in: 0 top, 1 left, 2 middle, 3 right, 4
+/// bottom. Direction words first, anything else in the middle.
+pub fn dpad_cell(action: &str) -> usize {
+    let a = action.to_ascii_lowercase();
+    if a.contains("up") || a.contains("forward") {
+        0
+    } else if a.contains("down") || a.contains("back") {
+        4
+    } else if a.contains("left") {
+        1
+    } else if a.contains("right") {
+        3
+    } else {
+        2
+    }
+}
+
+/// Lay the preview out inside `frame`: the flow groups stacked (or in the
+/// left half when sideways), the aim pad as the bottom strip (or the right
+/// half). Pure, so the tests pin the geometry.
+pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
+    let sideways = matches!(preview.aim, AimPlacement::RightHalf);
+    let aim = preview.aim_cards();
+    let flow_groups: Vec<usize> = preview
+        .groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.is_aim)
+        .map(|(i, _)| i)
+        .collect();
+    let aim_group = preview.groups.iter().position(|g| g.is_aim);
+
+    // The flow area: the whole frame, or the left half when sideways with
+    // an aim pad.
+    let pad = 10.0;
+    let flow_area = if sideways && aim.is_some() {
+        Rect::from_two_pos(frame.min, Pos2::new(frame.center().x - pad / 2.0, frame.max.y))
+    } else {
+        Rect::from_two_pos(
+            frame.min + Vec2::new(pad, pad),
+            frame.max - Vec2::new(pad, pad),
+        )
+    };
+    // The aim strip: the bottom band upright, the right half sideways.
+    let aim_area = match (&preview.aim, aim.is_some(), sideways) {
+        (AimPlacement::BottomStrip, true, false) => {
+            let h = (frame.height() * 0.34).min(flow_area.height() * 0.5);
+            Rect::from_two_pos(
+                Pos2::new(flow_area.left(), flow_area.max.y - h),
+                Pos2::new(flow_area.right(), flow_area.max.y),
+            )
+        }
+        (AimPlacement::RightHalf, true, true) => Rect::from_two_pos(
+            Pos2::new(frame.center().x + pad / 2.0, flow_area.top()),
+            Pos2::new(frame.right() - pad, frame.bottom() - pad),
+        ),
+        _ => Rect::ZERO,
+    };
+    // Upright: the flow stops above the aim strip.
+    let flow_area = if matches!(preview.aim, AimPlacement::BottomStrip) && aim.is_some() {
+        Rect::from_two_pos(flow_area.min, Pos2::new(flow_area.right(), aim_area.top() - 4.0))
+    } else {
+        flow_area
+    };
+
+    // The flow groups: rows packed, band heights by row count.
+    let mut bands = Vec::new();
+    let mut flow_cards = Vec::new();
+    let rows_per_group: Vec<Vec<Vec<usize>>> = flow_groups
+        .iter()
+        .map(|&g| pack_rows(&preview.groups[g].cards))
+        .collect();
+    let total_rows: usize = rows_per_group.iter().map(|r| r.len()).sum();
+    let gap = 6.0;
+    let head_h = 14.0;
+    let avail_h = (flow_area.height() - gap * flow_groups.len().max(1) as f32 - head_h * flow_groups.len() as f32).max(0.0);
+    let row_h = if total_rows == 0 { 0.0 } else { (avail_h / total_rows as f32).max(24.0) };
+    let col_w = flow_area.width() / COLS as f32;
+    let mut y = flow_area.top();
+    for (bi, &g) in flow_groups.iter().enumerate() {
+        let rows = &rows_per_group[bi];
+        let band_h = rows.len() as f32 * row_h;
+        let band = Rect::from_two_pos(Pos2::new(flow_area.left(), y), Pos2::new(flow_area.right(), y + band_h));
+        y += band_h + gap + head_h;
+        bands.push(Band { group: g, rect: band });
+        // The cards within the band.
+        let mut row_y = band.top() + head_h;
+        for row in rows {
+            let mut x = band.left();
+            for &i in row {
+                let card = &preview.groups[g].cards[i];
+                let span = col_span(card.size).min(COLS) as f32;
+                let r = Rect::from_two_pos(
+                    Pos2::new(x + 1.0, row_y + 1.0),
+                    Pos2::new(x + span * col_w - 1.0, row_y + row_h - 1.0),
+                );
+                flow_cards.push(PlacedCard {
+                    action: card.action.clone(),
+                    card: card.clone(),
+                    rect: r,
+                });
+                x += span * col_w;
+            }
+            row_y += row_h;
+        }
+    }
+
+    // The aim pad: five cells in a 3x3 grid (top, left, middle, right,
+    // bottom), the extras left in the flow order below.
+    let mut aim_cells = Vec::new();
+    let has_aim = aim.is_some() && aim_group.is_some();
+    if has_aim {
+        let g = aim_group.expect("checked");
+        let cw = aim_area.width() / 3.0;
+        let ch = aim_area.height() / 3.0;
+        let cell_rect = |cell: usize| -> Rect {
+            let (col, row) = match cell {
+                0 => (1, 0),
+                1 => (0, 1),
+                2 => (1, 1),
+                3 => (2, 1),
+                _ => (1, 2),
+            };
+            Rect::from_two_pos(
+                Pos2::new(aim_area.left() + col as f32 * cw + 1.0, aim_area.top() + row as f32 * ch + 1.0),
+                Pos2::new(aim_area.left() + (col as f32 + 1.0) * cw - 1.0, aim_area.top() + (row as f32 + 1.0) * ch - 1.0),
+            )
+        };
+        let cards = &preview.groups[g].cards;
+        let mut taken = [false; 5];
+        for card in cards {
+            let cell = dpad_cell(&card.action);
+            if taken[cell] {
+                continue;
+            }
+            taken[cell] = true;
+            aim_cells.push(PlacedCard {
+                action: card.action.clone(),
+                card: card.clone(),
+                rect: cell_rect(cell),
+            });
+        }
+    }
+
+    PreviewBoxes { bands, flow_cards, aim_cells }
+}
+
+/// Draw one card: the frame, the glyph tinted by its colour, the label, the
+/// tags and the marks.
+fn draw_card(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    rect: Rect,
+    card: &ResolvedCard,
+    selected: bool,
+) {
+    let painter = ui.painter();
+    let fill = if selected { palette.hover } else { palette.card };
+    painter.add(egui::Shape::rect_filled(rect, 10.0, fill));
+    let stroke = if selected {
+        egui::Stroke::new(2.0_f32, palette.accent)
+    } else {
+        egui::Stroke::new(1.0_f32, palette.border)
+    };
+    painter.add(egui::Shape::rect_stroke(rect, 10.0, stroke, egui::StrokeKind::Middle));
+    let tint = glyphs::tint(card.color, palette);
+    let icon_size = rect.height().min(26.0);
+    let label_space = if card.show_label { 12.0 } else { 0.0 };
+    let glyph_rect = Rect::from_center_size(
+        rect.center() - Vec2::new(0.0, label_space / 2.0),
+        Vec2::splat(icon_size),
+    );
+    // The user's own icons come from the folder; a name this build cannot
+    // draw falls back to the glyph letter.
+    let bytes = if crate::remote::defs::ICONS.contains(&card.icon.as_str()) {
+        None
+    } else {
+        crate::remote::icons::load_icon(&card.icon)
+    };
+    match bytes {
+        None => glyphs::glyph(ui, &card.icon, tint, icon_size, glyph_rect),
+        Some(bytes) => match image::load_from_memory(&bytes) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let texture = ui.ctx().load_texture(
+                    format!("remote_editor_icon/{}", card.icon),
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
+                    ),
+                    egui::TextureOptions::LINEAR,
+                );
+                ui.painter().image(
+                    texture.id(),
+                    glyph_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    tint,
+                );
+            }
+            Err(_) => glyphs::glyph(ui, &card.icon, tint, icon_size, glyph_rect),
+        },
+    }
+    if card.show_label {
+        painter.text(
+            Pos2::new(rect.center().x, rect.bottom() - 9.0),
+            egui::Align2::CENTER_CENTER,
+            card.label.clone(),
+            egui::FontId::proportional(10.0),
+            palette.text,
+        );
+    }
+    if !matches!(card.hold, crate::remote::cards::HoldMode::Off) {
+        painter.text(
+            Pos2::new(rect.right() - 4.0, rect.top() + 7.0),
+            egui::Align2::RIGHT_TOP,
+            "HOLD",
+            egui::FontId::proportional(8.0),
+            palette.muted,
+        );
+    }
+    if card.double_tap.is_some() {
+        painter.text(
+            Pos2::new(rect.right() - 4.0, rect.top() + 15.0),
+            egui::Align2::RIGHT_TOP,
+            "x2",
+            egui::FontId::proportional(8.0),
+            palette.muted,
+        );
+    }
+    if card.changed {
+        painter.add(egui::Shape::circle_filled(
+            Pos2::new(rect.left() + 7.0, rect.top() + 7.0),
+            3.0,
+            palette.warning,
+        ));
+    }
+    if selected {
+        // The corner handle the resize drag starts from.
+        let corner = Pos2::new(rect.right() - 3.0, rect.bottom() - 3.0);
+        let stroke = egui::Stroke::new(2.0_f32, palette.muted);
+        painter.add(egui::Shape::line_segment(
+            [Pos2::new(corner.x - 8.0, corner.y), corner],
+            stroke,
+        ));
+        painter.add(egui::Shape::line_segment(
+            [corner, Pos2::new(corner.x, corner.y - 8.0)],
+            stroke,
+        ));
+    }
+}
+
+/// Clicks select, drags reorder, corner drags resize.
+fn handle_drags(
+    ui: &egui::Ui,
+    state: &mut RemoteEditor,
+    boxes: &PreviewBoxes,
+    preview: &PreviewLayout,
+    selection: &Selection,
+    settings: &RemoteSettings,
+    slot: DeviceSlot,
+) {
+    let pointer = ui.ctx().pointer_interact_pos().unwrap_or(Pos2::ZERO);
+    let released = ui.input(|i| i.pointer.primary_released());
+    if let Some(Drag::Move { pos, .. }) = &mut state.drag {
+        *pos = pointer;
+    }
+    if let Some(Drag::Resize { current, .. }) = &mut state.drag {
+        *current = pointer;
+    }
+    let placed: Vec<(String, Rect)> = boxes
+        .flow_cards
+        .iter()
+        .chain(boxes.aim_cells.iter())
+        .map(|c| (c.action.clone(), c.rect))
+        .collect();
+    for (action, rect) in placed {
+        let id = egui::Id::new("remote_card").with(action.as_str());
+        let corner = Rect::from_min_size(
+            Pos2::new(rect.right() - 12.0, rect.bottom() - 12.0),
+            Vec2::splat(12.0),
+        );
+        let body = ui.interact(rect, id, egui::Sense::click_and_drag());
+        let corner_hit = ui.interact(corner, id.with("corner"), egui::Sense::drag());
+        if body.clicked() {
+            state.card = Some(action.clone());
+        }
+        if corner_hit.drag_started() {
+            state.drag = Some(Drag::Resize {
+                action: action.clone(),
+                start: pointer,
+                current: pointer,
+            });
+        } else if body.drag_started() {
+            state.drag = Some(Drag::Move { action: action.clone(), pos: pointer });
+        }
+    }
+    // The drag in flight finishes when the pointer is released: the move
+    // drops where the pointer is, the resize steps the size by the drag's
+    // diagonal.
+    let Some(drag) = state.drag.take() else {
+        return;
+    };
+    if !released {
+        state.drag = Some(drag);
+        return;
+    }
+    let layout = selection.id(settings);
+    let custom = matches!(selection, Selection::Custom(_));
+    let version_slot = if custom { Some(slot) } else { None };
+    match drag {
+        Drag::Move { action, .. } => {
+            if let Some(to) = drop_target(boxes, preview, pointer) {
+                state.push_op(RemoteOp::MoveCard {
+                    layout,
+                    slot: version_slot,
+                    action,
+                    to,
+                });
+            }
+        }
+        Drag::Resize { action, start, current } => {
+            let diagonal = (current.x - start.x) + (current.y - start.y);
+            let step = if diagonal > 8.0 {
+                1
+            } else if diagonal < -8.0 {
+                -1
+            } else {
+                0
+            };
+            if step != 0 {
+                if let Some(size) = step_size(preview, &action, step) {
+                    state.push_op(RemoteOp::SetCard {
+                        layout,
+                        action,
+                        patch: CardPatch { size: Some(size), ..Default::default() },
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Step one card's size up or down through the three sizes.
+pub fn step_size(preview: &PreviewLayout, action: &str, step: i32) -> Option<CardSize> {
+    let order = [CardSize::Small, CardSize::Wide, CardSize::Large];
+    let current = preview
+        .groups
+        .iter()
+        .flat_map(|g| g.cards.iter())
+        .find(|c| c.action == action)?
+        .size;
+    let at = order.iter().position(|s| *s == current)? as i32;
+    order.get((at + step).clamp(0, 2) as usize).copied()
+}
+
+/// Where a dropped card lands: the full-list index under the pointer (the
+/// group band it is over, then the place within that group by position).
+pub fn drop_target(boxes: &PreviewBoxes, preview: &PreviewLayout, pointer: Pos2) -> Option<usize> {
+    // The aim pad: dropping on a cell puts the card at the pad's end.
+    let aim_group = preview.groups.iter().position(|g| g.is_aim);
+    if let (Some(aim), Some(g)) = (preview.aim_cards(), aim_group) {
+        let on_pad = boxes
+            .aim_cells
+            .iter()
+            .any(|cell| cell.rect.contains(pointer));
+        if on_pad {
+            let offset: usize = preview.groups[..g].iter().map(|gr| gr.cards.len()).sum();
+            return Some(offset + aim.len());
+        }
+    }
+    for band in &boxes.bands {
+        if !band.rect.contains(pointer) {
+            continue;
+        }
+        let g = band.group;
+        let offset: usize = preview.groups[..g].iter().map(|gr| gr.cards.len()).sum();
+        // The place within the group: the cards whose middle is left of the
+        // pointer come first.
+        let mut idx = 0;
+        for cell in boxes.flow_cards.iter().filter(|c| {
+            preview.groups[g].cards.iter().any(|card| card.action == c.action)
+        }) {
+            if cell.rect.center().x < pointer.x {
+                idx += 1;
+            }
+        }
+        return Some(offset + idx.min(preview.groups[g].cards.len()));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frame_keeps_the_devices_proportions() {
+        for slot in [
+            DeviceSlot::PhonePortrait,
+            DeviceSlot::PhoneLandscape,
+            DeviceSlot::TabletPortrait,
+            DeviceSlot::TabletLandscape,
+        ] {
+            let (w, h) = frame_aspect(slot);
+            assert!(w > 0.0 && h > 0.0);
+        }
+        // Upright is taller than wide, sideways wider than tall.
+        assert!(frame_aspect(DeviceSlot::PhonePortrait).1 > frame_aspect(DeviceSlot::PhonePortrait).0);
+        assert!(frame_aspect(DeviceSlot::PhoneLandscape).0 > frame_aspect(DeviceSlot::PhoneLandscape).1);
+    }
+
+    #[test]
+    fn packing_wraps_when_a_card_does_not_fit() {
+        let card = |size: CardSize| ResolvedCard {
+            action: "x".into(),
+            group: "g".into(),
+            label: String::new(),
+            icon: String::new(),
+            show_label: true,
+            size,
+            color: CardColor::None,
+            key: None,
+            double_tap: None,
+            hold: crate::remote::cards::HoldMode::Off,
+            changed: false,
+        };
+        let cards = vec![card(CardSize::Small); 4];
+        assert_eq!(pack_rows(&cards), vec![vec![0, 1, 2, 3]]);
+        let cards = vec![card(CardSize::Small), card(CardSize::Wide), card(CardSize::Wide)];
+        // Small(1) + Wide(2) = 3; the second Wide(2) does not fit: a new row.
+        assert_eq!(pack_rows(&cards), vec![vec![0, 1], vec![2]]);
+        let cards: Vec<ResolvedCard> = Vec::new();
+        assert!(pack_rows(&cards).is_empty());
+    }
+
+    #[test]
+    fn the_dpad_cells_follow_the_direction_words() {
+        assert_eq!(dpad_cell("aim_up"), 0);
+        assert_eq!(dpad_cell("aim_forward"), 0);
+        assert_eq!(dpad_cell("aim_left"), 1);
+        assert_eq!(dpad_cell("aim_reset"), 2);
+        assert_eq!(dpad_cell("aim_point"), 2);
+        assert_eq!(dpad_cell("aim_right"), 3);
+        assert_eq!(dpad_cell("aim_down"), 4);
+        assert_eq!(dpad_cell("aim_back"), 4);
+    }
+
+    #[test]
+    fn the_layout_puts_the_aim_pad_where_the_version_says() {
+        let settings = RemoteSettings::default();
+        let def = crate::remote::defs::gspro();
+        let frame = Rect::from_center_size(Pos2::new(200.0, 400.0), Vec2::new(390.0, 844.0));
+        let upright = preview::preview(&settings, def, DeviceSlot::PhonePortrait);
+        let boxes = layout_preview(&upright, frame);
+        assert!(!boxes.aim_cells.is_empty());
+        for cell in &boxes.aim_cells {
+            assert!(cell.rect.bottom() > frame.center().y, "upright aim sits at the bottom");
+        }
+        for band in &boxes.bands {
+            assert!(band.rect.bottom() <= boxes.aim_cells[0].rect.top() + 6.0);
+        }
+        let sideways = preview::preview(&settings, def, DeviceSlot::PhoneLandscape);
+        let sframe = Rect::from_center_size(Pos2::new(400.0, 200.0), Vec2::new(844.0, 390.0));
+        let boxes = layout_preview(&sideways, sframe);
+        for cell in &boxes.aim_cells {
+            assert!(cell.rect.left() >= sframe.center().x, "sideways aim sits on the right");
+        }
+        for band in &boxes.bands {
+            assert!(band.rect.right() <= sframe.center().x + 6.0);
+        }
+        // Every card of the layout is placed exactly once.
+        let placed = boxes.flow_cards.len() + boxes.aim_cells.len();
+        let total: usize = upright.groups.iter().map(|g| g.cards.len()).sum();
+        assert_eq!(placed, total);
+    }
+
+    #[test]
+    fn a_layout_without_an_aim_pad_fills_the_frame() {
+        // Hiding every aim action leaves no aim group at all.
+        let mut settings = RemoteSettings::default();
+        settings.overrides.insert(
+            "general/gspro".to_string(),
+            crate::remote::settings::BuiltinOverride {
+                hidden: vec![
+                    "aim_left".to_string(),
+                    "aim_right".to_string(),
+                    "aim_up".to_string(),
+                    "aim_down".to_string(),
+                    "aim_reset".to_string(),
+                ],
+                ..Default::default()
+            },
+        );
+        let def = crate::remote::defs::gspro();
+        let frame = Rect::from_center_size(Pos2::new(200.0, 400.0), Vec2::new(390.0, 844.0));
+        let p = preview::preview(&settings, def, DeviceSlot::PhonePortrait);
+        let boxes = layout_preview(&p, frame);
+        assert!(boxes.aim_cells.is_empty());
+        let placed = boxes.flow_cards.len();
+        let total: usize = p.groups.iter().map(|g| g.cards.len()).sum();
+        assert_eq!(placed, total);
+    }
+}

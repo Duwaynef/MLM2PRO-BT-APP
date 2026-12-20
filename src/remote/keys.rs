@@ -426,6 +426,25 @@ impl KeyTok {
         Self::Minus, Self::Equal, Self::Comma, Self::Period, Self::Slash,
     ];
 
+    /// The allow-list in the pickers' groups: letters, digits, the function
+    /// keys, the navigation keys and the symbols. The slices partition
+    /// [`KeyTok::ALL`], pinned by the test below.
+    pub fn letters() -> &'static [Self] {
+        &Self::ALL[0..26]
+    }
+    pub fn digits() -> &'static [Self] {
+        &Self::ALL[26..36]
+    }
+    pub fn function() -> &'static [Self] {
+        &Self::ALL[36..48]
+    }
+    pub fn navigation() -> &'static [Self] {
+        &Self::ALL[48..62]
+    }
+    pub fn symbols() -> &'static [Self] {
+        &Self::ALL[62..67]
+    }
+
     /// The enigo key this token maps to (Linux X11 and macOS). Windows uses
     /// the scan-code table in `inject/windows.rs` instead.
     #[cfg(any(unix, target_os = "macos"))]

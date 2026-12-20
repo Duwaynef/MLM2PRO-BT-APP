@@ -33,6 +33,7 @@ pub mod replay_player;
 mod replay_popup;
 pub(crate) mod replay_stats;
 mod replay_window;
+mod remote_editor;
 mod sessions;
 pub(crate) mod shot_filters;
 pub(crate) mod shot_metrics;
@@ -218,6 +219,9 @@ pub struct AppShell {
     /// The built-in OpenConnect tester, while its window is open.
     tester: Option<tester_window::TesterWindow>,
     sessions_window: Option<sessions::SessionsWindow>,
+    /// The remote layout editor, while its window is open.
+    show_remote_editor: bool,
+    remote_editor: remote_editor::RemoteEditor,
     /// The simulator chooser window, while the search waits for a pick.
     chooser_window: Option<simulator_chooser::ChooserWindow>,
     /// "Clear All" was pressed for this list and waits for what to clear. A shot
@@ -346,6 +350,8 @@ impl AppShell {
             show_shot_replay: false,
             tester: None,
             sessions_window: None,
+            show_remote_editor: false,
+            remote_editor: Default::default(),
             chooser_window: None,
             confirm_clear_shots: None,
             shot_filters: Default::default(),
@@ -477,6 +483,12 @@ impl AppShell {
     fn open_sessions(&mut self, egui_ctx: &egui::Context) {
         self.sessions_window.get_or_insert_default();
         theme::focus_window(egui_ctx, sessions::viewport_id());
+    }
+
+    /// Open or focus the remote layout editor.
+    fn open_remote_editor(&mut self, egui_ctx: &egui::Context) {
+        self.show_remote_editor = true;
+        theme::focus_window(egui_ctx, remote_editor::viewport_id());
     }
 
     /// Open or focus the advanced shot-filter rules window.
@@ -1595,6 +1607,17 @@ impl eframe::App for AppShell {
             if !window.render(&self.ctx, &ui_state, scale_percent, egui_ctx) {
                 self.sessions_window = None;
             }
+        }
+        if self.show_remote_editor
+            && !remote_editor::render(
+                &self.ctx,
+                &mut self.remote_editor,
+                &ui_state,
+                scale_percent,
+                egui_ctx,
+            )
+        {
+            self.show_remote_editor = false;
         }
         if self.show_shot_filters
             && !shot_filters::render_window(
@@ -4064,6 +4087,8 @@ mod tests {
             self.app.open_putting_window(&self.egui_ctx);
             self.app.open_tester(&self.egui_ctx);
             self.app.open_sessions(&self.egui_ctx);
+            // The remote layout editor, as the Settings page opens it.
+            self.app.open_remote_editor(&self.egui_ctx);
             // The advanced shot-filter rules window, as the Advanced button opens it.
             self.app.open_shot_filters(&self.egui_ctx);
             // The chooser, as a round with two simulators waits for a pick.
@@ -6940,16 +6965,16 @@ mod tests {
         test.open_all();
         for _ in 0..3 {
             let windows = test.draw();
-            assert_eq!(windows.len(), 10, "{windows:?}");
+            assert_eq!(windows.len(), 11, "{windows:?}");
             assert!(windows.iter().all(Option::is_some), "{windows:?}");
         }
         // And while nothing is drawn for them: closed by the user, reopened.
         test.app.tester = None;
-        assert_eq!(test.draw().len(), 9);
+        assert_eq!(test.draw().len(), 10);
         test.app.open_tester(&test.egui_ctx);
         test.app.open_tester(&test.egui_ctx);
         let windows = test.draw();
-        assert!(windows.len() == 10 && windows.iter().all(Option::is_some));
+        assert!(windows.len() == 11 && windows.iter().all(Option::is_some));
         assert_eq!(test.empty.get(), 0, "empty windows");
     }
 

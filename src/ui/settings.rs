@@ -727,6 +727,20 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             });
             setting_row(right, "", |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Remote layouts...")
+                        .on_hover_text(
+                            "The editor for the phone remote: layouts, cards and keys. The \
+                             remote's own settings are edited there, never on this page.",
+                        )
+                        .clicked()
+                    {
+                        app.open_remote_editor(ui.ctx());
+                    }
+                });
+            });
+            setting_row(right, "", |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     render_restore_defaults(app, ui);
                 });
             });

@@ -454,7 +454,7 @@ fn apply_patch_to_cards(cards: &mut Vec<CardOverride>, action: &str, patch: &Car
         .find(|card| card.action == action)
         .expect("the entry exists");
     if let Some(key) = &patch.key {
-        entry.key = key.clone();
+        entry.key = *key;
     }
     if let Some(icon) = &patch.icon {
         entry.icon = icon.clone();
@@ -841,7 +841,7 @@ mod tests {
     #[test]
     fn a_key_stores_as_its_spec_and_refuses_an_off_list_key() {
         let combo = KeyCombo::parse("ctrl+m").unwrap();
-        let json = serde_json::to_value(&combo).unwrap();
+        let json = serde_json::to_value(combo).unwrap();
         assert_eq!(json, serde_json::json!("ctrl+m"));
         let back: KeyCombo = serde_json::from_value(json).unwrap();
         assert_eq!(back, combo);
