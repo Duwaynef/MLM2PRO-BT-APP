@@ -69,6 +69,9 @@ function applyPalette(palette, short, dark) {
     if (palette[key]) document.documentElement.style.setProperty(cssName, palette[key]);
   }
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  // Light mode is a CSS switch too: the category squares pick their
+  // light-mode variants from it.
+  document.documentElement.dataset.dark = dark ? "1" : "0";
   const surface = short ? palette.su : palette.surface;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta && surface) meta.content = surface;
@@ -208,6 +211,7 @@ function showPage(name) {
     $(`tab-${tab}`).setAttribute("aria-selected", tab === name ? "true" : "false");
     $(`page-${tab}`).hidden = tab !== name;
   }
+
   // The settings model loads when the page opens, not with every shot.
   if (name === "settings") {
     fetchSettings();
@@ -1153,7 +1157,10 @@ function renderSettingsList() {
       const row = element("button", "set-row" + (settingsView === page.id ? " sel" : ""));
       row.type = "button";
       if (page.icon) {
-        const icon = element("span", "set-icon");
+        // The coloured square the mockup shows: the hue per category comes
+        // from the theme's variables (app.css), the glyph stays the
+        // theme's strong colour.
+        const icon = element("span", "set-icon cat-" + page.icon);
         icon.appendChild(settingsIcon(page.icon));
         row.appendChild(icon);
       }
@@ -1370,7 +1377,7 @@ function renderSettingsPage() {
   back.hidden = wide && !parent;
   $("settings-title").textContent = page.title;
   const fields = fieldMap();
-  settingRow.handoffNote = undefined; // the certificate note rides once per page
+  settingRow.handoffPlaced = false; // the certificate note rides once per page
   // A segmented row first (the replay stats' size), then the groups.
   if (page.segment) {
     const field = fields.get(page.segment);
@@ -1454,15 +1461,15 @@ function settingRow(field) {
   const name = element("span", "set-row-name", field.label);
   row.appendChild(name);
   if (field.value === null) {
-    // Locked, or HTTPS-only over plain HTTP (a write-only password meets
-    // this first): the reason and the offer sit under the name, each on
-    // its own line, so neither is squeezed. The certificate note rides
-    // under the first handoff link of the page only.
-    row.appendChild(element("div", "set-locked", field.note || "Set on the computer"));
-    if (field.secure && httpsHandoffAvailable()) {
-      const first = settingRow.handoffNote === undefined;
-      settingRow.handoffNote = first;
-      row.appendChild(handoffRow("Continue over HTTPS", first));
+    // A compact row: the short reason on the right. One "Continue over
+    // HTTPS" offer with its certificate note per page, under the first
+    // secure row.
+    row.appendChild(
+      element("span", "set-locked", field.secure ? "Needs HTTPS" : "Set on the computer"),
+    );
+    if (field.secure && httpsHandoffAvailable() && !settingRow.handoffPlaced) {
+      settingRow.handoffPlaced = true;
+      row.appendChild(handoffRow("Continue over HTTPS", true));
     }
     return row;
   }
@@ -1509,8 +1516,15 @@ function settingRow(field) {
     });
     row.appendChild(sw);
   } else if (field.kind === "choice") {
+    // The mockup's pick: the value as plain dim text with a small up/down
+    // chevron; the native select sits transparent over the whole row, so
+    // the row stays the tap target and the picker is still the picker.
+    const chosen = field.options.find((o) => o.value === field.value);
+    row.appendChild(element("span", "set-value", chosen ? chosen.label : ""));
+    row.appendChild(element("span", "set-chev-pick"));
     const select = element("select");
     select.id = `setting-${field.id}`;
+    select.setAttribute("aria-label", field.label);
     for (const option of field.options) {
       const node = element("option", "", option.label);
       node.value = option.value;
@@ -1979,6 +1993,20 @@ function renderDeviceLook() {
   const isBuiltin = appearance.builtin.some((t) => t.id === look.theme);
   $("device-dark-row").hidden = !isBuiltin;
   $("device-dark").value = look.dark;
+  // The plain value text beside each transparent select.
+  for (const [selId, valId] of [
+    ["device-theme", "device-theme-value"],
+    ["device-dark", "device-dark-value"],
+    ["device-contrast", "device-contrast-value"],
+  ]) {
+    const sel = $(selId);
+    const val = $(valId);
+    if (sel && val) {
+      val.textContent = sel.selectedOptions.length
+        ? sel.selectedOptions[0].label
+        : "";
+    }
+  }
 }
 renderDeviceLook.signature = "";
 

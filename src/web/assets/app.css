@@ -15,6 +15,20 @@
   --ok: #42b871;
   --warn: #e6a23c;
   --danger: #e05252;
+  /* The settings list's category squares (the mockup's coloured tiles).
+     Dark-mode hues; the light mode and the high contrast level pick
+     variants below, and the glyph stays the theme's on-accent so it reads
+     on every palette. */
+  --cat-device: #6b7385;
+  --cat-monitor: #2f86d6;
+  --cat-sim: #7a5cd6;
+  --cat-putt: #2e9e5b;
+  --cat-replay: #d8503f;
+  --cat-lastshot: #d98b2b;
+  --cat-home: #1f9e9a;
+  --cat-storage: #4f6bd8;
+  --cat-app: #6b7385;
+  --cat-adv: #545b6b;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -40,12 +54,23 @@ html, body {
   max-width: 100vw;
 }
 
+/* The document never scrolls: every tab scrolls inside its own area below
+   the safe-area padding, so no scrolled content can ever show through the
+   status area, and the fixed bottom bar stays clear of the home bar. The
+   four --safe-* variables (env() by default, overridable by the page for
+   tests) are the only source of the insets. */
 body {
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
   padding-left: max(10px, var(--safe-left));
   padding-right: max(10px, var(--safe-right));
   padding-top: max(10px, var(--safe-top));
   padding-bottom: calc(max(12px, var(--safe-bottom)) + var(--tabbar));
 }
+body > .screen { flex: 1 1 auto; min-height: 0; }
 
 [hidden] { display: none !important; }
 
@@ -58,6 +83,11 @@ body {
 html.page-locked { overflow: hidden; overscroll-behavior: none; }
 
 .screen { width: 100%; max-width: 1180px; margin: 0 auto; min-width: 0; }
+/* The app is a column: the tabs fill the room between the safe-area
+   padding and the bottom bar, and each tab scrolls inside itself. */
+#app { display: flex; flex-direction: column; overflow: hidden; }
+.page { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+#page-settings { display: flex; flex-direction: column; overflow: hidden; }
 
 /* dvh/svh track Safari's collapsing address bar; vh does not. */
 .pair-screen {
@@ -1230,11 +1260,21 @@ html[data-cards="dots"] .card-dots {
    grouped cards with a heading and a one-line footnote; every colour comes
    from the theme's variables, so light mode and every contrast level stay
    readable. ─────────────────────────────────────────────────────────────── */
-.settings-shell { display: flex; align-items: stretch; min-height: 0; }
-.settings-pane { min-width: 0; }
+.settings-shell { display: flex; align-items: stretch; min-height: 0; flex: 1 1 auto; }
+/* Each pane scrolls inside the shell, like the mockup: the document (and
+   with it the status area and the bottom bar) stays put. */
+.settings-pane { min-width: 0; overflow-y: auto; min-height: 0; }
 .settings-col { max-width: 640px; margin: 0 auto; min-width: 0; padding-bottom: 24px; }
 #settings-list-pane { flex: 1 1 auto; }
 #settings-detail-pane { flex: 1 1 auto; }
+/* The Back bar sticks to the top of the detail pane: the pane starts below
+   the safe-area padding, so the sticky bar never sits under a notch. */
+.settings-nav {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--surface);
+}
 
 @media (min-width: 700px) {
   #settings-list-pane {
@@ -1345,7 +1385,8 @@ html[data-cards="dots"] .card-dots {
 .set-chev { color: var(--muted); font-size: 22px; line-height: 1; margin-left: auto; }
 .set-row-name { flex: 1; min-width: 0; color: var(--strong); overflow-wrap: anywhere; }
 .set-note { flex-basis: 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.set-locked { flex-basis: 100%; color: var(--muted); font-size: 13px; }
+/* The compact locked / HTTPS-only row: the short reason on the right. */
+.set-locked { margin-left: auto; color: var(--muted); font-size: 14px; }
 .set-plain { color: var(--muted); font-size: 15px; }
 .set-plain-wrap { margin-left: auto; }
 .set-value-link {
@@ -1358,25 +1399,95 @@ html[data-cards="dots"] .card-dots {
   min-width: 44px;
   cursor: pointer;
 }
-.set-row select {
+/* The category squares: coloured rounded tiles with the glyph in the
+   theme's on-accent colour, as the mockup. */
+.set-icon svg { stroke: var(--on-accent); }
+.cat-phone { background: var(--cat-device); }
+.cat-radar { background: var(--cat-monitor); }
+.cat-sim { background: var(--cat-sim); }
+.cat-putt { background: var(--cat-putt); }
+.cat-play { background: var(--cat-replay); }
+.cat-chart { background: var(--cat-lastshot); }
+.cat-home { background: var(--cat-home); }
+.cat-folder { background: var(--cat-storage); }
+.cat-gear { background: var(--cat-app); }
+.cat-tool { background: var(--cat-adv); }
+/* Light mode: deeper hues so the white glyph and the tile keep their
+   contrast on a light page; the high contrast level outlines the tile. */
+html[data-dark="0"] {
+  --cat-device: #59606f;
+  --cat-monitor: #2273c0;
+  --cat-sim: #6a4bc4;
+  --cat-putt: #23854b;
+  --cat-replay: #c04334;
+  --cat-lastshot: #bf7820;
+  --cat-home: #178783;
+  --cat-storage: #3d57c4;
+  --cat-app: #59606f;
+  --cat-adv: #474d59;
+}
+html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
+
+/* A choice row: the value as plain dim text with the small up/down
+   chevron; the native select is transparent over the whole row, so the
+   row is the tap target and the picker is still the native one. */
+.set-row, .setting-row { position: relative; }
+.set-row select, .setting-row select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+.set-row .reset-round, .setting-row .reset-round { position: relative; z-index: 2; }
+.set-row:has(select:focus-visible), .setting-row:has(select:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.set-value {
   margin-left: auto;
-  max-width: 62%;
+  max-width: 55%;
   min-width: 0;
-  width: auto;
-  color: var(--text);
+  color: var(--muted);
+  font-size: 15px;
+  white-space: nowrap;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
+.set-chev-pick {
+  flex: none;
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.set-chev-pick::before { content: "▴"; }
+.set-chev-pick::after { content: "▾"; }
+/* Number and text rows: a plain right-aligned value until focused. */
 .set-row input[type="number"], .set-row input[type="text"] {
   margin-left: auto;
   width: 120px;
   max-width: 48%;
   min-width: 60px;
   text-align: right;
-  background: var(--panel);
-  border: 1px solid var(--border);
+  background: transparent;
+  border: 1px solid transparent;
   border-radius: 8px;
-  color: var(--text);
+  color: var(--muted);
   padding: 6px 8px;
+}
+.set-row input[type="number"]:focus, .set-row input[type="text"]:focus {
+  background: var(--panel);
+  border-color: var(--border);
+  color: var(--text);
 }
 .set-row input:disabled, .set-row select:disabled { opacity: 0.55; }
 

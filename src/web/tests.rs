@@ -3359,7 +3359,63 @@ fn the_page_scripts_never_inject_markup() {
                 "{asset} contains {forbidden:?}: the page is textContent only"
             );
         }
+        // The script never fakes the insets: only the platform (or the
+        // test's forced overrides) moves the --safe-* variables.
+        assert!(
+            !src.contains("--safe-"),
+            "{asset} writes the safe-area variables itself"
+        );
     }
+}
+
+/// The safe areas are one contract, testable from the data: the four
+/// variables default to the platform insets, the page asks for them with
+/// viewport-fit=cover (and the home-screen status style), every tab scrolls
+/// inside the padded body so scrolled content never shows through the
+/// status area, and the bottom bar, the modals and the video window keep
+/// clear of all four edges.
+#[test]
+fn the_safe_areas_reach_every_edge_and_every_page() {
+    let css = include_str!("assets/app.css");
+    let html = include_str!("assets/index.html");
+    for side in ["top", "right", "bottom", "left"] {
+        assert!(
+            css.contains(&format!("--safe-{side}: env(safe-area-inset-{side}, 0px)")),
+            "the {side} safe area is not a variable over the platform inset"
+        );
+    }
+    assert!(
+        html.contains("viewport-fit=cover"),
+        "without viewport-fit=cover a notched phone reports no insets"
+    );
+    assert!(
+        html.contains("apple-mobile-web-app-status-bar-style"),
+        "the home-screen status style must stay for the standalone page"
+    );
+    // The body pads with all four and never scrolls itself.
+    assert!(css.contains("padding-top: max(10px, var(--safe-top));"));
+    assert!(css.contains("padding-left: max(10px, var(--safe-left));"));
+    assert!(css.contains("padding-right: max(10px, var(--safe-right));"));
+    assert!(
+        css.contains("padding-bottom: calc(max(12px, var(--safe-bottom)) + var(--tabbar));")
+    );
+    assert!(css.contains("overflow: hidden;\n  display: flex;"));
+    // Every tab scrolls inside itself, so nothing scrolls under the status
+    // area; the settings panes do the same, and the Back bar sticks inside
+    // the padded detail pane.
+    assert!(css.contains(".page { flex: 1 1 auto; min-height: 0; overflow-y: auto; }"));
+    assert!(css.contains(".settings-pane { min-width: 0; overflow-y: auto; min-height: 0; }"));
+    let nav_at = css.find(".settings-nav {").expect("the settings nav is styled");
+    let nav = &css[nav_at..nav_at + 200];
+    assert!(nav.contains("position: sticky;"), "the Back bar is not sticky");
+    // The fixed bottom bar and the full-viewport layers use all four.
+    assert!(css.contains(
+        "padding: 6px max(10px, var(--safe-right)) max(6px, var(--safe-bottom)) max(10px, var(--safe-left));"
+    ));
+    assert!(css.contains(
+        "padding: max(10px, var(--safe-top)) max(10px, var(--safe-right)) max(10px, var(--safe-bottom)) max(10px, var(--safe-left));"
+    ));
+    assert!(css.contains("top: max(8px, var(--safe-top));"));
 }
 
 /// The video player is the page's own: no native controls attribute on any

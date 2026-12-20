@@ -703,8 +703,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "Applies at once. The last three choices are the custom themes, \
-             shown by their own names; their colours are edited on the computer.",
+            "Applies at once; the custom themes keep their own colours.",
         ),
         spec(
             "darkTheme",
@@ -726,8 +725,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "Softer, Soft, Standard, Enhanced or High. High is the old black- \
-             and-white High Contrast look; Standard is the theme as it is.",
+            "High is the black-and-white look; the others soften or lift the theme.",
         ),
         spec(
             "uiScale",
@@ -753,9 +751,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "Preview offers preview and test builds as updates; Stable offers \
-             full releases only. Until a pick is made the channel follows the \
-             build: previews offer previews, full releases only full releases.",
+            "Preview offers preview builds, Stable only full releases.",
         )),
         // ── Simulator Connection ────────────────────────────────────────
         spec(
@@ -878,8 +874,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "Sends the ball data right away; the club data follows in a second packet. \
-             Off: the shot waits up to 3.5 seconds for the club data.",
+            "On: ball data goes right away; Off: the shot waits up to 3.5 s for club data.",
         ),
         spec(
             "splitInfiniteTees",
@@ -923,8 +918,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The app's Pureplay wire can send the club data as its own frame; the product's \
-             docs do not mention the club-only second packet.",
+            "The app's Pureplay wire can send club data as its own frame.",
         ),
         spec(
             "waitForClubData",
@@ -935,9 +929,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "Off: the shot goes to the simulator immediately; club path and attack angle are \
-             shown here only. On: the shot waits up to 3.5 s for them. Does nothing for a \
-             simulator that splits packets.",
+            "",
         ),
         locked_spec(
             "gsProExe",
@@ -956,7 +948,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             true,
-            "Switching shuts the current driver down and starts the new one.",
+            "",
         ),
         spec(
             "rapsodoModel",
@@ -967,8 +959,7 @@ fn build() -> Vec<Spec> {
             None,
             Some(rapsodo_active),
             false,
-            "Auto finds the model by the name the unit advertises, and by the unit's \
-             own characteristics when the name tells nothing.",
+            "",
         ),
         spec(
             "autoStartLaunchMonitor",
@@ -1013,7 +1004,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             None,
             true,
-            "Switching the mode disconnects the unit.",
+            "",
         ),
         spec(
             "mlm2proAutoWake",
@@ -1057,7 +1048,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             None,
             false,
-            "The app stores the name of the device it last connected to.",
+            "Remembers the last device connected.",
         ),
         secure_spec(
             "mlm2proWifiMode",
@@ -1069,7 +1060,7 @@ fn build() -> Vec<Spec> {
             Some(native_wifi),
             true,
             false,
-            "Switching rebuilds the session; the unit is disconnected for a moment.",
+            "Switching reconnects the unit for a moment.",
         ),
         secure_spec(
             "mlm2proWifiSsid",
@@ -1116,7 +1107,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             None,
             false,
-            "Only used on a Mac with the USB cable; Linux and Windows need no bridge.",
+            "Only needed on a Mac with the USB cable.",
         ),
         spec(
             "mlm2xproConnectionMode",
@@ -1205,7 +1196,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2xPro),
             None,
             false,
-            "Times are only sent when both are above zero.",
+            "Sent only when both times are above zero.",
         ),
         spec(
             "mlm2xproTurnOff",
@@ -1255,7 +1246,7 @@ fn build() -> Vec<Spec> {
             Some(K::Sgo),
             None,
             false,
-            "A new model setting applies the next time you connect",
+            "",
         ),
         spec(
             "sgoSpin",
@@ -1299,8 +1290,7 @@ fn build() -> Vec<Spec> {
             Some(K::Sgo),
             None,
             false,
-            "Opens the window while the unit waits for the ball, and closes it once the \
-             ball is ready.",
+            "Opens while the unit waits for the ball, closes when it is ready.",
         ),
         spec(
             "sgoTargetAngle",
@@ -1315,8 +1305,7 @@ fn build() -> Vec<Spec> {
             Some(K::Sgo),
             None,
             false,
-            "Where the target is, in degrees to the right of where the unit points; the \
-             Alignment window sets it too.",
+            "Degrees to the right of where the unit points.",
         ),
         spec(
             "sgoBallCorner",
@@ -1338,7 +1327,7 @@ fn build() -> Vec<Spec> {
             Some(K::Sgo),
             None,
             false,
-            "Picking a size here undoes a resize of the window itself.",
+            "Picking a size undoes a manual resize.",
         ),
         spec(
             "sgoAlignCorner",
@@ -1360,7 +1349,7 @@ fn build() -> Vec<Spec> {
             Some(K::Sgo),
             None,
             false,
-            "Picking a size here undoes a resize of the window itself.",
+            "Picking a size undoes a manual resize.",
         ),
         // ── Putting ─────────────────────────────────────────────────────
         spec(
@@ -1383,8 +1372,7 @@ fn build() -> Vec<Spec> {
             None,
             Some(use_native_putting),
             false,
-            "Opens the putting window and starts the camera when your simulator selects \
-             the putter, and closes it for every other club (Auto Close on the Home page).",
+            "",
         ),
         spec(
             "autoHidePutting",
@@ -1553,7 +1541,7 @@ fn build() -> Vec<Spec> {
             None,
             Some(use_native_putting),
             false,
-            "Sets the detection color below too, as the picker on the computer does.",
+            "Also sets the detection colour below.",
         ),
         spec(
             "nativeDirection",
@@ -1575,8 +1563,7 @@ fn build() -> Vec<Spec> {
             None,
             Some(use_native_putting),
             false,
-            "Only if pushes show up as pulls in the simulator, for example with a mirrored \
-             or upside-down camera.",
+            "Only if pushes show up as pulls (mirrored camera).",
         ),
         spec(
             "nativeHsvMinHue",
@@ -1711,7 +1698,7 @@ fn build() -> Vec<Spec> {
             None,
             Some(use_native_putting),
             false,
-            "0 is automatic calibration from the ball's size.",
+            "0 calibrates from the ball's size.",
         ),
         spec(
             "nativeStartZoneMin",
@@ -1822,8 +1809,7 @@ fn build() -> Vec<Spec> {
                 None,
                 Some(use_native_putting),
                 false,
-                "Raise it if putts come up short in the simulator, lower it if they run long. \
-                 Pureplay (OpenConnect) and recorded Pureplay rounds only take putts at 1.0.",
+                "Raise if putts run short, lower if long; Pureplay rounds take 1.0.",
             )
         },
         spec(
@@ -1846,7 +1832,7 @@ fn build() -> Vec<Spec> {
             None,
             Some(use_native_putting),
             false,
-            "Save a video clip of every putt with the shot.",
+            "Saves a clip of every putt with the shot.",
         ),
         spec(
             "nativeReplayQuality",
@@ -1868,7 +1854,7 @@ fn build() -> Vec<Spec> {
             None,
             Some(use_native_putting),
             false,
-            "Shows what counts as ball in white, to fine-tune the color.",
+            "Shows what counts as ball, in white.",
         ),
         locked_spec(
             "puttingExePath",
@@ -1901,8 +1887,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "One folder per session with all its shots, videos and a CSV file. Uncheck to \
-             save every shot in a folder of its own. Shots saved so far stay where they are.",
+            "One folder per session; off saves a folder per shot.",
         ),
         spec(
             "autoLoadShotHistory",
@@ -1913,8 +1898,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "List the shots of earlier sessions when the app starts. Applies when the app \
-             starts.",
+            "Lists earlier sessions' shots at startup.",
         ),
         spec(
             "decodeHardware",
@@ -1938,9 +1922,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "What video decoding uses: Auto uses the decode hardware the \
-             computer measured fastest; Software never uses hardware \
-             acceleration.",
+            "Auto uses the fastest measured hardware; Software never does.",
         ),
         spec(
             "encodeHardware",
@@ -1964,9 +1946,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "What video encoding uses — the Impact Vision clip and the \
-             phone's re-encode: Auto uses the hardware the computer measured \
-             fastest; Software never does.",
+            "Auto uses the fastest measured hardware; Software never does.",
         ),
         spec(
             "replayShowIn",
@@ -1990,7 +1970,7 @@ fn build() -> Vec<Spec> {
             None,
             Some(|s: &crate::settings::AppSettings| s.video.auto_open_shot_replay),
             false,
-            "Where a new shot's video opens when \"After Each Shot\" is on.",
+            "Also remembers what you choose in the window.",
         ),
         spec(
             "replayView",
@@ -2012,7 +1992,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "How much room one stat takes in the Shot Replay windows. On the computer.",
+            "",
         ),
         spec(
             "replayStatsValues",
@@ -2026,7 +2006,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The stats the replay windows show, in order. On the computer.",
+            "",
         ),
         spec(
             "replayWaitForBoth",
@@ -2037,10 +2017,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The second video arrives a few seconds after the first. With Both \
-             Videos chosen: on, both start together once they are there; off, the \
-             first one plays right away, then both. A single video choice plays \
-             that video and waits for it to arrive.",
+            "With Both Videos: on starts both together, off plays the first right away.",
         ),
         spec(
             "popupView",
@@ -2088,7 +2065,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "Open the Last Shot window when the app starts. Applies when the app starts.",
+            "Applies when the app starts.",
         ),
         spec(
             "lastShotShowVideos",
@@ -2099,8 +2076,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "Play the shot's videos in the Last Shot window. A shot without them shows its \
-             numbers only, and no empty video area.",
+            "A shot without videos shows its numbers only.",
         ),
         spec(
             "lastShotOptimizer",
@@ -2111,9 +2087,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The Shot Optimizer's rows in the Last Shot window: where each number sits \
-             against the references. Pick the area in the window's Customize; the places \
-             below decide which area shows it.",
+            "Rows show where each number sits against the references.",
         ),
         spec(
             "lastShotFlightLine",
@@ -2124,11 +2098,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The ball flight line in the Last Shot window's drawings: the path the \
-             unit measured when the shot carries one, otherwise a dashed estimate from \
-             the ball along the launch direction, bending to the side the spin axis \
-             points at. The estimate is named here, never on the drawing. The window's \
-             Customize carries the same checkbox.",
+            "Measured path, or a dashed estimate when the unit carries none.",
         ),
         spec(
             "showQualityBadge",
@@ -2139,9 +2109,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "A small badge over the replay and Last Shot videos with what the unit says \
-             about the shot: club data measured or estimated, the number of club readings, \
-             and the unit's own warning flags. On the computer.",
+            "A badge with the unit's own shot notes.",
         ),
         spec(
             "showBallTracer",
@@ -2152,8 +2120,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The ball's detected positions drawn over the Impact Vision video as a trail \
-             that grows with playback. On the computer.",
+            "A trail that grows with playback.",
         ),
         spec(
             "showClubheadOverlay",
@@ -2164,8 +2131,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The clubhead's contour and keypoints drawn over the Impact Vision video. \
-             On the computer.",
+            "The contour and keypoints over the video.",
         ),
         spec(
             "lastShotVideo",
@@ -2187,8 +2153,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "How many times the Last Shot window plays the shot's videos; the first play \
-             counts as one. A new shot starts its plays over.",
+            "The first play counts as one; a new shot starts over.",
         ),
         spec(
             "lastShotArrangement",
@@ -2199,7 +2164,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "How the Last Shot window's areas sit; the areas below say which one goes where.",
+            "The areas below say which one goes where.",
         ),
         spec(
             "lastShotValues",
@@ -2213,7 +2178,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The values the Last Shot window shows, in order; Big makes them large. On the computer.",
+            "",
         ),
         spec(
             "lastShotPlace0",
@@ -2257,7 +2222,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The fourth area is the 2 by 2 grid's; the Shot Optimizer can take a slot.",
+            "The fourth area is the 2 by 2 grid's.",
         ),
         spec(
             "popupCorner",
@@ -2279,7 +2244,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "Picking a size here undoes a resize of the window itself.",
+            "Picking a size undoes a manual resize.",
         ),
         spec(
             "lastShotKeepMissing",
@@ -2301,8 +2266,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             Some(native_wifi_or_usb),
             false,
-            "Same setting as the Alignment window's own switch; it can release a session \
-             that waits for alignment.",
+            "Same switch as the Alignment window's own.",
         ),
         spec(
             "alignmentOverlay",
@@ -2313,8 +2277,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             Some(native_wifi_or_usb),
             false,
-            "Draws the hitting-zone box, ball-placement box and centre line over the video \
-             tiles.",
+            "Draws the boxes and centre line over the video tiles.",
         ),
         spec(
             "autoResumeTilt",
@@ -2336,8 +2299,7 @@ fn build() -> Vec<Spec> {
             Some(K::Mlm2Pro),
             None,
             false,
-            "Automatically save each shot's video clip from the launch monitor so the Shot \
-             Vision and Impact Vision clips follow this setting.",
+            "Saves each shot's clip from the launch monitor.",
         ),
         spec(
             "autoOpenReplay",
@@ -2377,7 +2339,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The values the Home card shows, in order. On the computer.",
+            "",
         ),
         spec(
             "homePanelDensity",
@@ -2388,7 +2350,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "On the computer.",
+            "",
         ),
         spec(
             "homeTableValues",
@@ -2402,7 +2364,7 @@ fn build() -> Vec<Spec> {
             None,
             None,
             false,
-            "The columns the Shot Data table shows, in order. On the computer.",
+            "",
         ),
         spec(
             "homeTableDensity",
@@ -2609,7 +2571,7 @@ pub static LAYOUT: [PageDef; 27] = [
             grp(
                 "unit",
                 "",
-                "",
+                "Switching either row reconnects the unit.",
                 &["activeMonitor", "rapsodoModel", "sgoModel"],
                 &[],
                 "",
@@ -3048,7 +3010,7 @@ pub static LAYOUT: [PageDef; 27] = [
         groups: &[grp(
             "values",
             "",
-            "Drag ≡ to change the order.",
+            "Drag ≡ to change the order. On the computer.",
             &["replayStatsValues"],
             &[],
             "",
@@ -3153,7 +3115,7 @@ pub static LAYOUT: [PageDef; 27] = [
             grp(
                 "panel",
                 "Last shot panel",
-                "",
+                "On the computer.",
                 &["homePanelDensity"],
                 &[nav("home-panel-values", "Panel values")],
                 "",
@@ -3162,7 +3124,7 @@ pub static LAYOUT: [PageDef; 27] = [
             grp(
                 "table",
                 "Shot data table",
-                "",
+                "On the computer.",
                 &["homeTableDensity"],
                 &[nav("home-table-values", "Table values")],
                 "",
