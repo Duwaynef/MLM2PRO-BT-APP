@@ -385,6 +385,7 @@ impl Harness {
                 label: "GSPro".to_string(),
                 addr: "127.0.0.1".to_string(),
                 port: 921,
+                owner_pid: 0,
             })
         });
         let client = RdcZmqClient::new(ctx);

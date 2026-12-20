@@ -483,6 +483,7 @@ mod tests {
                 "Monitors",
                 "OpenConnect",
                 "Putting",
+                "Remote",
                 "SettingsVersion",
                 "Video",
                 "Web"

@@ -542,6 +542,7 @@ async fn run_with_registry(
                     label,
                     addr,
                     port,
+                    owner_pid: 0,
                 });
                 // The picked connection is the one that runs: the rest of
                 // the scan closes with it.

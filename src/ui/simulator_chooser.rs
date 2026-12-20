@@ -189,6 +189,7 @@ mod tests {
             label: label.to_string(),
             addr: addr.to_string(),
             port,
+            owner_pid: 0,
         }
     }
 

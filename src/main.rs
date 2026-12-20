@@ -21,6 +21,12 @@ mod open_connect;
 mod putting;
 mod putting_tracker;
 mod pureplay;
+// The hotkey remote core: part 2 (the web Remote tab) and part 3 (the PC
+// editor) wire it into the backend and the UI; until they do, part of its
+// API is unused inside this crate. The allow is scoped to the module and
+// comes off when part 2/3 land.
+#[allow(dead_code)]
+mod remote;
 mod transform;
 mod settings;
 mod settings_upgrade;
@@ -59,6 +65,10 @@ struct CliOptions {
     arm: bool,
     disarm: bool,
     timeout_secs: u64,
+    /// The explicit hotkey-remote test command (`--remote-test`).
+    remote_test: Option<remote::RemoteTestOpts>,
+    /// `--list-remote-keys`: print the allow-listed key specs and exit.
+    list_remote_keys: bool,
 }
 
 const USAGE: &str = "\
@@ -80,6 +90,20 @@ armed as soon as the session is ready, with or without --arm.
 
 Example:
   ./mlm2pro-bt-app --headless --timeout 35 --arm --disarm
+
+Hotkey remote test command (sends real keys — run it on purpose):
+  mlm2pro-bt-app --remote-test <key> [key ...] [flags]
+  mlm2pro-bt-app --list-remote-keys
+
+  Keys are allow-listed specs: a, f5, up, space, ctrl+m, ...
+  --hold-ms <ms>     Hold each key that long before releasing (hold test)
+  --repeat <n>       Send the whole sequence n times (rate-limit test)
+  --gap-ms <ms>      Pause between keys
+  --front-pid <pid>  Bring that process's window to the front first
+  --max-hold-ms <ms> Shorten the max-hold limit (auto-release test)
+
+Windows example, with Notepad open and focused:
+  mlm2pro-bt-app --remote-test a b c ctrl+m f5 up down space --gap-ms 300
 ";
 
 fn parse_cli_args_from<I, S>(args: I) -> Result<Option<CliOptions>, String>
@@ -93,12 +117,26 @@ where
         arm: false,
         disarm: false,
         timeout_secs: DEFAULT_HEADLESS_TIMEOUT_SECS,
+        remote_test: None,
+        list_remote_keys: false,
     };
     let mut timeout_specified = false;
+    // After `--remote-test`, every argument that is not another flag is a
+    // key spec.
+    let mut collecting_keys = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        match arg.as_ref() {
+        let a = arg.as_ref();
+        if collecting_keys && !a.starts_with("--") {
+            opts.remote_test
+                .get_or_insert_with(remote::RemoteTestOpts::default)
+                .keys
+                .push(a.to_string());
+            continue;
+        }
+        collecting_keys = false;
+        match a {
             "-h" | "--help" => return Ok(None),
             "--headless" => opts.headless = true,
             "--arm" => opts.arm = true,
@@ -124,12 +162,51 @@ where
                 opts.timeout_secs = parsed;
                 timeout_specified = true;
             }
+            "--list-remote-keys" => opts.list_remote_keys = true,
+            "--remote-test" => {
+                collecting_keys = true;
+                opts.remote_test.get_or_insert_with(remote::RemoteTestOpts::default);
+            }
+            "--hold-ms" | "--repeat" | "--gap-ms" | "--front-pid" | "--max-hold-ms" => {
+                let rt = opts
+                    .remote_test
+                    .as_mut()
+                    .ok_or_else(|| format!("{a} requires --remote-test"))?;
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("{a} requires a value"))?;
+                let value = value.as_ref();
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid {a} value: {value}"))?;
+                match a {
+                    "--hold-ms" => rt.hold_ms = Some(parsed),
+                    "--repeat" => rt.repeat = parsed.max(1),
+                    "--gap-ms" => rt.gap_ms = parsed,
+                    "--front-pid" => {
+                        rt.front_pid = Some(u32::try_from(parsed).map_err(|_| format!("invalid {a} value: {value}"))?)
+                    }
+                    "--max-hold-ms" => rt.max_hold_ms = Some(parsed),
+                    _ => {}
+                }
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
 
     if !opts.headless && (opts.arm || opts.disarm || timeout_specified) {
         return Err("headless flags (--arm, --disarm, --timeout) require --headless".to_string());
+    }
+    if let Some(rt) = &opts.remote_test {
+        if rt.keys.is_empty() {
+            return Err("--remote-test needs at least one key".to_string());
+        }
+        if opts.headless || opts.arm || opts.disarm || timeout_specified {
+            return Err("--remote-test is a standalone command; it does not combine with the headless flags".to_string());
+        }
+    }
+    if opts.list_remote_keys && (opts.headless || opts.remote_test.is_some()) {
+        return Err("--list-remote-keys stands alone".to_string());
     }
 
     Ok(Some(opts))
@@ -273,6 +350,18 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         }
     };
+
+    // The hotkey remote's explicit test commands run before anything else:
+    // no settings, no backend, no GUI — just the injection engine.
+    if opts.list_remote_keys {
+        for spec in remote::list_key_specs() {
+            println!("{spec}");
+        }
+        return Ok(());
+    }
+    if let Some(rt) = &opts.remote_test {
+        std::process::exit(remote::run_cli_test(rt));
+    }
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
     let ctx = SharedContext::new(cmd_tx).with_headless(opts.headless);

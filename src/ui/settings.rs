@@ -727,6 +727,20 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             });
             setting_row(right, "", |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Remote layouts...")
+                        .on_hover_text(
+                            "The editor for the phone remote: layouts, cards and keys. The \
+                             remote's own settings are edited there, never on this page.",
+                        )
+                        .clicked()
+                    {
+                        app.open_remote_editor(ui.ctx());
+                    }
+                });
+            });
+            setting_row(right, "", |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     render_restore_defaults(app, ui);
                 });
             });
@@ -3914,6 +3928,16 @@ mod tests {
         "Video.HwDetection",
         "Video.PopupWindow",
         "ApplicationSettings.MainWindow",
+        // The hotkey remote: edited through the typed operations of the
+        // Remote tab and the PC editor (part 2/3), never on the Settings
+        // page — the page's draft never holds it, and merging a stale draft
+        // over live remote edits would drop them.
+        "Remote.Enabled",
+        "Remote.AutoSelect",
+        "Remote.BringToFront",
+        "Remote.ActiveLayout",
+        "Remote.Overrides",
+        "Remote.CustomLayouts",
     ];
 
     /// The settings as JSON, with each monitor lifted to a section of its own
