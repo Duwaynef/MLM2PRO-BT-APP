@@ -1396,6 +1396,7 @@ function renderSettingsPage() {
   $("settings-title").textContent = page.title;
   const fields = fieldMap();
   settingRow.handoffPlaced = false; // the certificate note rides once per page
+  settingsPageChanged = false; // the footnote rides once per page with changes
   // A segmented row first (the replay stats' size), then the groups.
   if (page.segment) {
     const field = fields.get(page.segment);
@@ -1453,6 +1454,11 @@ function renderSettingsPage() {
     }
     host.appendChild(card);
     if (group.note) host.appendChild(element("div", "set-foot", group.note));
+  }
+  if (settingsPageChanged) {
+    host.appendChild(
+      element("div", "set-foot", "A bar at the left = changed. Tap the name to see the default."),
+    );
   }
   if (page.update_card) host.appendChild(settingsTemplates.update);
   // A search result asked for a highlight: bring the row to the eye once.
@@ -1594,25 +1600,57 @@ function settingRow(field) {
   return row;
 }
 
-// The ↺ every row that differs from the default carries: at least a 44 px
-// touch target, putting the default back like any write.
+// The changed-row mark and its reset: a bar at the row's left edge (painted,
+// so nothing shifts) and a name tap that opens one extra line under the row
+// — "Default: <value>" with the Reset that puts it back. Tapping the name
+// again, or another name, closes the line. Unchanged rows carry neither, and
+// a password never shows a default.
+let resetOpenField = null;
+let settingsPageChanged = false;
+
+function defaultValueText(field) {
+  const d = field.default;
+  if (typeof d === "boolean") return d ? "On" : "Off";
+  if (Array.isArray(d)) return `${d.length} entries`;
+  const s = String(d);
+  return s.length > 40 ? `${s.slice(0, 37)}…` : s;
+}
+
 function addReset(row, field) {
   if (field.default === null || field.default === undefined) return;
   if (JSON.stringify(field.default) === JSON.stringify(field.value)) return;
-  const button = element("button", "reset-round", "↺");
-  button.type = "button";
-  button.title = "Put back the default value";
-  button.setAttribute("aria-label", `Put back the default for ${field.label}`);
-  button.addEventListener("click", () => {
-    confirmWrite(field, () =>
-      action({
-        action: "setSetting",
-        id: field.id,
-        value: actionValueFor(field.default),
-      }),
-    );
+  settingsPageChanged = true;
+  row.classList.add("changed");
+  // The name area becomes the tap target: a real button, finger-sized with
+  // the row, and it never toggles the row's own control.
+  const name = row.querySelector(".set-row-name");
+  if (name) {
+    const btn = element("button", "set-row-name set-name-btn", field.label);
+    btn.type = "button";
+    btn.id = `setting-${field.id}-name`;
+    btn.setAttribute("aria-expanded", resetOpenField === field.id ? "true" : "false");
+    btn.addEventListener("click", () => {
+      resetOpenField = resetOpenField === field.id ? null : field.id;
+      refreshSettingsUI();
+    });
+    name.replaceWith(btn);
+  }
+  if (resetOpenField !== field.id) return;
+  const line = element("div", "set-reset-line");
+  line.appendChild(element("span", "set-reset-default", `Default: ${defaultValueText(field)}`));
+  const reset = element("button", "set-reset-btn", "Reset");
+  reset.type = "button";
+  reset.addEventListener("click", () => {
+    action(
+      { action: "setSetting", id: field.id, value: actionValueFor(field.default) },
+      true,
+    ).then((res) => {
+      if (!res.ok) toast(res.error);
+      refreshSettingsUI();
+    });
   });
-  row.appendChild(button);
+  line.appendChild(reset);
+  row.appendChild(line);
 }
 
 // The value list page's ↺, under the list: the whole list back to the

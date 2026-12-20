@@ -1793,3 +1793,29 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
 .remote-li small { opacity: .7; }
 .remote-li .rc-tools { display: flex; gap: 4px; }
 .remote-li .rc-tools button { background: none; border: 0; color: inherit; opacity: .8; font: inherit; cursor: pointer; padding: 4px; }
+
+/* Changed rows (the reset redesign): the accent bar at the left edge,
+   painted so nothing shifts, and the line the name tap opens under the
+   row with the default and the Reset. The bar continues through the line
+   because the line wraps inside the row. */
+.set-row.changed { position: relative; }
+.set-row.changed:before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0;
+  width: 3px; background: var(--accent);
+}
+.set-name-btn {
+  background: none; border: 0; font: inherit; color: inherit;
+  text-align: left; cursor: pointer; padding: 0; margin: 0;
+  min-height: 44px; display: flex; align-items: center;
+}
+.set-name-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.set-reset-line {
+  flex-basis: 100%; display: flex; align-items: center;
+  justify-content: space-between; gap: 10px;
+  padding: 6px 2px 8px 0; border-top: 1px solid var(--border);
+}
+.set-reset-default { color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+.set-reset-btn {
+  background: none; border: 0; color: var(--accent); font: inherit;
+  cursor: pointer; min-height: 44px; padding: 4px 10px; flex: none;
+}
