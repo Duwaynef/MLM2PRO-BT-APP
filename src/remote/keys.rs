@@ -134,7 +134,7 @@ impl Mod {
 /// The shortest spec for a combo: `"m"`, `"ctrl+m"`, `"shift+ctrl+f5"`.
 /// Modifiers first, `+`-separated, then the key. Parsing is strict: anything
 /// else is refused, never guessed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyCombo {
     /// Modifiers in [`Mod::ALL_ORDERED`] order, deduplicated.
     pub mods: [Option<Mod>; 3],
@@ -243,6 +243,22 @@ impl KeyCombo {
     /// this gate before sending.
     pub fn is_allowed(&self) -> bool {
         true
+    }
+}
+
+/// The stored form is the spec string (`"ctrl+m"`), so a settings file reads
+/// like the keys the user presses; parsing refuses anything off the
+/// allow-list, exactly as [`KeyCombo::parse`] does.
+impl serde::Serialize for KeyCombo {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.spec())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for KeyCombo {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let spec = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&spec).map_err(serde::de::Error::custom)
     }
 }
 

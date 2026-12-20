@@ -44,6 +44,7 @@ pub mod icons;
 pub mod inject;
 pub mod keys;
 pub mod ops;
+pub mod preview;
 pub mod settings;
 
 // The re-exports below are the module's API surface for part 2 (the web
@@ -72,6 +73,14 @@ pub use settings::{
     RemoteSettings, ResolvedLayout, BuiltinOverride, CardOverride, CardPlacement, CustomLayout,
     DeviceSlot, LayoutVersion, MAX_CARDS_PER_VERSION, MAX_CUSTOM_LAYOUTS, MAX_LAYOUT_NAME,
     MAX_LAYOUT_VERSIONS,
+};
+// The shared layout resolution: the phone tab (part 2) and the PC editor
+// (part 3) draw the same cards in the same order.
+#[allow(unused_imports)]
+pub use preview::{
+    aim_placement, builtin_marker, custom_marker, default_key, group_label_for, preview,
+    publishes_no_keys, AimPlacement, LayoutMarker, PreviewGroup, PreviewLayout, PREVIEW_SLOTS,
+    AIM_GROUP,
 };
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};

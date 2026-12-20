@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::cards::{CardColor, CardSize, DoubleTap, HoldMode};
 use super::defs::{SimDef, Template};
+use super::keys::KeyCombo;
 use super::settings::{
     CardOverride, CardPlacement, CustomLayout, DeviceSlot, LayoutVersion, RemoteSettings,
     MAX_CUSTOM_LAYOUTS, MAX_LAYOUT_NAME,
@@ -32,6 +33,12 @@ use super::inject::Refusal;
 /// it on with that interval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CardPatch {
+    /// `Some(None)` restores the definition's key; `Some(Some(_))` sets one.
+    #[serde(default)]
+    pub key: Option<Option<KeyCombo>>,
+    /// `Some(None)` restores the definition's icon; `Some(Some(_))` sets one.
+    #[serde(default)]
+    pub icon: Option<Option<String>>,
     #[serde(default)]
     pub show_label: Option<bool>,
     #[serde(default)]
@@ -241,6 +248,11 @@ fn validate_card_in(settings: &RemoteSettings, layout: &str, action: &str) -> Re
 }
 
 fn validate_patch(patch: &CardPatch) -> Result<(), Refusal> {
+    if let Some(Some(icon)) = &patch.icon {
+        if icon.trim().is_empty() {
+            return Err(bad("The icon name is empty."));
+        }
+    }
     if let Some(Some(dt)) = &patch.double_tap {
         if !dt.is_valid() {
             return Err(bad("The double-tap interval is too short."));
@@ -287,6 +299,12 @@ pub fn apply(op: &RemoteOp, settings: &mut RemoteSettings) -> Result<(), Refusal
                 .iter()
                 .map(|card| CardOverride {
                     action: card.action.clone(),
+                    // The clone starts at the definition's key and icon:
+                    // editing them later stores an override, and the
+                    // definition can change underneath without the clone
+                    // freezing the old words.
+                    key: None,
+                    icon: None,
                     show_label: Some(card.show_label),
                     size: None,
                     color: Some(card.color),
@@ -422,6 +440,8 @@ fn apply_patch_to_cards(cards: &mut Vec<CardOverride>, action: &str, patch: &Car
     if !cards.iter().any(|card| card.action == action) {
         cards.push(CardOverride {
             action: action.to_string(),
+            key: None,
+            icon: None,
             show_label: None,
             size: None,
             color: None,
@@ -433,6 +453,12 @@ fn apply_patch_to_cards(cards: &mut Vec<CardOverride>, action: &str, patch: &Car
         .iter_mut()
         .find(|card| card.action == action)
         .expect("the entry exists");
+    if let Some(key) = &patch.key {
+        entry.key = key.clone();
+    }
+    if let Some(icon) = &patch.icon {
+        entry.icon = icon.clone();
+    }
     if let Some(show_label) = patch.show_label {
         entry.show_label = Some(show_label);
     }
@@ -565,6 +591,8 @@ mod tests {
     fn card_changes_merge_and_reset() {
         let mut s = settings();
         let patch = CardPatch {
+            key: None,
+            icon: None,
             show_label: Some(false),
             size: Some(CardSize::Large),
             color: Some(CardColor::Warn),
@@ -723,5 +751,135 @@ mod tests {
         assert!(def.buttons().any(|b| b.action == "mulligan"));
         let max = maxbogey();
         assert!(max.buttons().any(|b| b.action == "hit_shot"));
+    }
+    #[test]
+    fn a_key_override_replaces_the_definition_and_resets_back() {
+        let mut s = settings();
+        // The default key is the definition's.
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        let mulligan = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        assert_eq!(mulligan.key.unwrap().spec(), "ctrl+m");
+        // A patch sets the card's own key.
+        apply(
+            &RemoteOp::SetCard {
+                layout: "general/gspro".into(),
+                action: "mulligan".into(),
+                patch: CardPatch {
+                    key: Some(Some(KeyCombo::parse("shift+ctrl+m").unwrap())),
+                    ..Default::default()
+                },
+            },
+            &mut s,
+        )
+        .unwrap();
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        let mulligan = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        assert_eq!(mulligan.key.unwrap().spec(), "ctrl+shift+m");
+        // Resetting the card brings the definition's key back.
+        apply(
+            &RemoteOp::ResetCard { layout: "general/gspro".into(), action: "mulligan".into() },
+            &mut s,
+        )
+        .unwrap();
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        let mulligan = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        assert_eq!(mulligan.key.unwrap().spec(), "ctrl+m");
+        assert!(!mulligan.changed);
+    }
+
+    #[test]
+    fn an_icon_override_replaces_the_definition_and_some_none_clears_it() {
+        let mut s = settings();
+        apply(
+            &RemoteOp::SetCard {
+                layout: "general/gspro".into(),
+                action: "mulligan".into(),
+                patch: CardPatch {
+                    icon: Some(Some("my-flag".into())),
+                    ..Default::default()
+                },
+            },
+            &mut s,
+        )
+        .unwrap();
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        let mulligan = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        assert_eq!(mulligan.icon, "my-flag");
+        // Some(None) restores the definition's icon without dropping the
+        // entry's other changes.
+        apply(
+            &RemoteOp::SetCard {
+                layout: "general/gspro".into(),
+                action: "mulligan".into(),
+                patch: CardPatch {
+                    icon: Some(None),
+                    ..Default::default()
+                },
+            },
+            &mut s,
+        )
+        .unwrap();
+        let resolved = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        let mulligan = resolved.cards.iter().find(|c| c.action == "mulligan").unwrap();
+        assert_eq!(mulligan.icon, "mulligan");
+        // An empty icon name is refused.
+        let err = apply(
+            &RemoteOp::SetCard {
+                layout: "general/gspro".into(),
+                action: "mulligan".into(),
+                patch: CardPatch {
+                    icon: Some(Some("   ".into())),
+                    ..Default::default()
+                },
+            },
+            &mut s,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("icon"));
+    }
+
+    #[test]
+    fn a_key_stores_as_its_spec_and_refuses_an_off_list_key() {
+        let combo = KeyCombo::parse("ctrl+m").unwrap();
+        let json = serde_json::to_value(&combo).unwrap();
+        assert_eq!(json, serde_json::json!("ctrl+m"));
+        let back: KeyCombo = serde_json::from_value(json).unwrap();
+        assert_eq!(back, combo);
+        assert!(serde_json::from_value::<KeyCombo>(serde_json::json!("nope")).is_err());
+    }
+
+    #[test]
+    fn a_custom_layout_keeps_its_key_override_per_its_own_copy() {
+        let mut s = settings();
+        apply(
+            &RemoteOp::NewLayout { name: "Mine".into(), from: "general/gspro".into() },
+            &mut s,
+        )
+        .unwrap();
+        let id = s.custom_layouts[0].id.clone();
+        apply(
+            &RemoteOp::SetCard {
+                layout: id.clone(),
+                action: "mulligan".into(),
+                patch: CardPatch {
+                    key: Some(Some(KeyCombo::parse("m").unwrap())),
+                    ..Default::default()
+                },
+            },
+            &mut s,
+        )
+        .unwrap();
+        // The clone's copy is independent of the built-in's.
+        let builtin = s.resolve_builtin(gspro(), super::super::defs::Template::General);
+        assert_eq!(
+            builtin.cards.iter().find(|c| c.action == "mulligan").unwrap().key.unwrap().spec(),
+            "ctrl+m"
+        );
+        let custom = s.custom_layout(&id).unwrap();
+        let resolved = custom.resolve(gspro(), &s, super::super::settings::DeviceSlot::PhonePortrait);
+        assert_eq!(
+            resolved.cards.iter().find(|c| c.action == "mulligan").unwrap().key.unwrap().spec(),
+            "m"
+        );
     }
 }

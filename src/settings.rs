@@ -3000,6 +3000,8 @@ pub(crate) mod distinctive {
                 hidden: vec!["scorecard".to_string()],
                 order: Vec::new(),
                 cards: vec![crate::remote::settings::CardOverride {
+                    key: None,
+                    icon: None,
                     action: "mulligan".to_string(),
                     show_label: Some(false),
                     size: Some(crate::remote::cards::CardSize::Wide),

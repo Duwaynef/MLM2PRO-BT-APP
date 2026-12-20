@@ -114,6 +114,14 @@ impl DeviceSlot {
 pub struct CardOverride {
     /// The action id the changes belong to.
     pub action: String,
+    /// The key the card sends, in place of the definition's (`None` keeps
+    /// the default).
+    #[serde(default)]
+    pub key: Option<KeyCombo>,
+    /// The icon name, in place of the definition's (`None` keeps the
+    /// default).
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub show_label: Option<bool>,
     #[serde(default)]
@@ -405,12 +413,16 @@ impl RemoteSettings {
                 let change = override_entry.and_then(|o| {
                     o.cards.iter().find(|c| c.action == button.action)
                 });
-                let key: Option<KeyCombo> = button.key;
+                let key: Option<KeyCombo> = change.and_then(|c| c.key).or(button.key);
+                let icon = change
+                    .and_then(|c| c.icon.as_deref())
+                    .unwrap_or(button.icon)
+                    .to_string();
                 cards.push(ResolvedCard {
                     action: button.action.to_string(),
                     group: group.id.to_string(),
                     label: button.label.to_string(),
-                    icon: button.icon.to_string(),
+                    icon,
                     show_label: change.and_then(|c| c.show_label).unwrap_or(true),
                     size: change
                         .and_then(|c| c.size)
@@ -526,11 +538,14 @@ impl CustomLayout {
                 action: button.action.to_string(),
                 group: group_id.to_string(),
                 label: button.label.to_string(),
-                icon: button.icon.to_string(),
+                icon: change
+                    .and_then(|c| c.icon.as_deref())
+                    .unwrap_or(button.icon)
+                    .to_string(),
                 show_label: change.and_then(|c| c.show_label).unwrap_or(true),
                 size: placement.size,
                 color: change.and_then(|c| c.color).unwrap_or_default(),
-                key: button.key,
+                key: change.and_then(|c| c.key).or(button.key),
                 double_tap: change.and_then(|c| c.double_tap),
                 hold: change
                     .and_then(|c| c.hold)
@@ -652,6 +667,8 @@ mod tests {
             let mut entry = BuiltinOverride::default();
             entry.hidden.push("scorecard".to_string());
             entry.cards.push(CardOverride {
+                key: None,
+                icon: None,
                 action: "mulligan".to_string(),
                 show_label: None,
                 size: None,
@@ -888,6 +905,8 @@ mod tests {
                     hidden: vec!["scorecard".to_string()],
                     order: Vec::new(),
                     cards: vec![CardOverride {
+                        key: None,
+                        icon: None,
                         action: "mulligan".to_string(),
                         show_label: Some(false),
                         size: Some(CardSize::Wide),
