@@ -19,7 +19,8 @@
   --safe-right: env(safe-area-inset-right, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
-  --tabbar: 0px;
+  /* The fixed bottom bar's height: the body pads the content clear of it. */
+  --tabbar: 62px;
 }
 
 * { box-sizing: border-box; }
@@ -73,33 +74,56 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 .lead { margin: 8px 0 16px; font-size: 16px; }
 .weak { color: var(--muted); font-size: 13px; }
 
-/* ── Tabs: top on tablet/desktop, a bottom bar (thumb reach) on phones ──
-   The bar also carries the Home cards' level button (Full / Compact /
-   Dots), a device-local pick like the other device rows, so it sits with
-   the page navigation and is reachable from every page. */
-.tabbar { display: flex; gap: 6px; margin: 2px 2px 12px; align-items: stretch; min-width: 0; }
-.tabs { display: flex; gap: 6px; flex: 1 1 auto; min-width: 0; }
+/* ── The bottom bar, on every page and every shape: icons with labels, and
+   the Home cards' level as a fourth item (Full / Compact / Dots, a
+   device-local pick like the other device rows). Fixed at the bottom with
+   the safe areas on all four sides, so nothing sits under a notch or a home
+   bar; the body pads the content clear of it. */
+.tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px max(10px, var(--safe-right)) max(6px, var(--safe-bottom)) max(10px, var(--safe-left));
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
 .tab {
-  min-height: 44px;
+  flex: 1 1 0;
   min-width: 44px;
-  padding: 8px 18px;
-  border: 1px solid var(--border);
+  min-height: 48px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border: 0;
   border-radius: 10px;
-  background: var(--button);
-  color: var(--strong);
+  background: transparent;
+  color: var(--muted);
   font: inherit;
   font-size: 16px;
   font-weight: 650;
   cursor: pointer;
 }
-.tab.selected { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-/* The level button shows the level in force and cycles on tap. */
-.card-level-button {
-  flex: 0 0 auto;
-  min-height: 44px;
-  padding: 6px 12px;
-  font-size: 14px;
+.tab svg {
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
+.tab.selected { color: var(--accent); }
+.tab-label { font-size: 11px; font-weight: 500; }
+/* The level button shows the level in force and cycles on tap. */
+.card-level-button { flex: 1 1 0; }
 
 .card {
   background: var(--card);
@@ -356,18 +380,21 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
 .message { min-height: 20px; color: var(--warn-text, var(--warn)); font-size: 14px; margin-top: 8px; overflow-wrap: anywhere; }
 .message:empty { display: none; }
 
+/* A row of the settings pages: name on the left, the control on the right —
+   the same shape as the list rows, so the device's own rows and the
+   computer's rows draw alike inside a group card. */
 .setting-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 240px);
-  gap: 10px;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  min-height: 50px;
-  border-bottom: 1px solid var(--border);
-  padding: 6px 0;
+  gap: 10px;
+  min-height: 46px;
+  padding: 8px 14px;
 }
-.setting-row:last-child { border-bottom: 0; }
-.setting-row label { color: var(--strong); font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
-.setting-row select, .setting-row input { width: 100%; }
+.setting-row + .setting-row { border-top: 1px solid var(--border); }
+.setting-row label { color: var(--strong); font-size: 16px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.setting-row select { width: auto; max-width: 62%; min-width: 0; }
+.setting-row input { width: 120px; min-width: 0; }
 .check-row { display: flex; align-items: center; gap: 8px; min-height: 44px; }
 .check-row input { width: 24px; height: 24px; }
 .check-row label, .check-row span { font-size: 16px; color: var(--strong); }
@@ -771,7 +798,6 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
 
 /* ── Portrait phone: bottom tab bar, compact status, 2x4 tiles ── */
 @media (orientation: portrait) and (max-width: 560px) {
-  :root { --tabbar: calc(58px + env(safe-area-inset-bottom, 0px)); }
   body {
     padding-left: max(8px, var(--safe-left));
     padding-right: max(8px, var(--safe-right));
@@ -790,17 +816,6 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   .last-shot .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
   .metric { padding: 5px 7px; }
   .metric-label { font-size: 11px; }
-  /* Bottom tab bar within thumb reach, level button beside the tabs. */
-  .tabbar {
-    position: fixed;
-    left: 0; right: 0; bottom: 0;
-    margin: 0;
-    z-index: 40;
-    gap: 6px;
-    padding: 6px max(8px, var(--safe-right)) max(6px, var(--safe-bottom)) max(8px, var(--safe-left));
-    background: var(--panel);
-    border-top: 1px solid var(--border);
-  }
   .tab { flex: 1 1 0; min-height: 46px; padding: 8px 4px; }
   .card-level-button { font-size: 13px; padding: 6px 8px; }
   .shot-row { grid-template-columns: minmax(0, 1fr); }
@@ -818,11 +833,11 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
 /* ── Landscape phone: one slim row of three cards, whole Last Shot tiles,
    safe L/R/B ── */
 @media (orientation: landscape) and (max-height: 500px) {
-  :root { --tabbar: 0px; }
+  :root { --tabbar: 50px; }
   body {
     padding-left: max(8px, var(--safe-left));
     padding-right: max(8px, var(--safe-right));
-    padding-bottom: max(8px, var(--safe-bottom));
+    padding-bottom: calc(max(8px, var(--safe-bottom)) + var(--tabbar));
   }
   .card { padding: 8px; margin-bottom: 8px; }
   /* Three cards side by side: one row, so Last Shot keeps the screen. */
@@ -854,9 +869,10 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   .metric-value { line-height: 1; font-size: clamp(18px, min(16cqw, 10vh), 40px); }
   .metric-label { font-size: 9px; }
   .metric-unit { font-size: 11px; }
-  .tabbar { margin: 0 2px 4px; }
-  .tab { min-height: 44px; padding: 6px 10px; font-size: 14px; }
-  .card-level-button { font-size: 13px; padding: 4px 8px; }
+  /* The bar stays at the bottom, slimmer: icons inline beside the labels. */
+  .tab { min-height: 40px; padding: 4px 8px; flex-direction: row; }
+  .tab svg { width: 20px; height: 20px; }
+  .card-level-button { font-size: 13px; }
 }
 
 /* The video window's own layout lives above (.video-modal): the whole
@@ -1206,3 +1222,311 @@ html[data-cards="dots"] .card-dots {
 /* A confirm opened from inside the popup (a write it carries) sits above
    it, like every other confirm. */
 #confirm-dialog { z-index: 58; }
+
+/* ── The redesigned Settings: the main list and the pages ─────────────────
+   The shell is the list pane and the page pane; from 700 px up both show
+   side by side (the selected row highlighted), below that one takes the
+   whole shell and the browser's Back walks the history. Rows are inset
+   grouped cards with a heading and a one-line footnote; every colour comes
+   from the theme's variables, so light mode and every contrast level stay
+   readable. ─────────────────────────────────────────────────────────────── */
+.settings-shell { display: flex; align-items: stretch; min-height: 0; }
+.settings-pane { min-width: 0; }
+.settings-col { max-width: 640px; margin: 0 auto; min-width: 0; padding-bottom: 24px; }
+#settings-list-pane { flex: 1 1 auto; }
+#settings-detail-pane { flex: 1 1 auto; }
+
+@media (min-width: 700px) {
+  #settings-list-pane {
+    flex: 0 0 320px;
+    max-width: 320px;
+    border-right: 1px solid var(--border);
+    padding-right: 12px;
+  }
+  #settings-detail-pane { flex: 1 1 auto; padding-left: 16px; }
+  .settings-shell.split .settings-col { margin: 0; }
+  .settings-shell.split .settings-title { text-align: left; }
+}
+
+/* The search box: one rounded field with the magnifier in front. */
+.settings-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--card);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 10px 0 4px;
+}
+.settings-search-wrap svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.settings-search-wrap .settings-search {
+  flex: 1;
+  min-width: 0;
+  min-height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+}
+.settings-search-wrap .settings-search:focus { outline: none; }
+
+/* The list and the page rows. */
+.set-gap { height: 10px; }
+.set-head {
+  font-size: 13px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 18px 16px 6px;
+}
+.set-group { background: var(--card); border-radius: 12px; overflow: hidden; }
+.set-foot { font-size: 13px; color: var(--muted); padding: 7px 16px 0; overflow-wrap: anywhere; }
+.set-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 14px 8px 16px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  text-align: left;
+  cursor: pointer;
+}
+.set-group .set-row + .set-row,
+.set-group .setting-row + .setting-row { border-top: 1px solid var(--border); }
+.set-row.sel { background: var(--accent); }
+.set-row.sel .set-name, .set-row.sel .set-row-name { color: var(--on-accent); }
+.set-row.sel .set-sub, .set-row.sel .set-chev { color: var(--on-accent); opacity: 0.85; }
+.set-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  background: var(--button);
+}
+.set-icon svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: var(--strong);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.set-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.set-name { color: var(--strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.set-sub {
+  display: block;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.set-chev { color: var(--muted); font-size: 22px; line-height: 1; margin-left: auto; }
+.set-row-name { flex: 1; min-width: 0; color: var(--strong); overflow-wrap: anywhere; }
+.set-note { flex-basis: 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.set-locked { flex: 1; color: var(--muted); font-size: 13px; text-align: right; }
+.set-plain { color: var(--muted); font-size: 15px; }
+.set-plain-wrap { margin-left: auto; }
+.set-value-link {
+  background: transparent;
+  border: 0;
+  color: var(--accent);
+  font: inherit;
+  font-size: 15px;
+  min-height: 44px;
+  min-width: 44px;
+  cursor: pointer;
+}
+.set-row select {
+  margin-left: auto;
+  max-width: 62%;
+  min-width: 0;
+  width: auto;
+  color: var(--text);
+  text-overflow: ellipsis;
+}
+.set-row input[type="number"], .set-row input[type="text"] {
+  margin-left: auto;
+  width: 120px;
+  max-width: 48%;
+  min-width: 60px;
+  text-align: right;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 6px 8px;
+}
+.set-row input:disabled, .set-row select:disabled { opacity: 0.55; }
+
+/* The switch: a bool row's control, the theme's accent when on. */
+.set-switch {
+  width: 51px;
+  height: 31px;
+  border-radius: 16px;
+  background: var(--border);
+  position: relative;
+  flex: none;
+  border: 0;
+  cursor: pointer;
+  margin-left: auto;
+  padding: 0;
+}
+.set-switch:after {
+  content: "";
+  position: absolute;
+  width: 27px;
+  height: 27px;
+  border-radius: 50%;
+  background: var(--on-accent);
+  top: 2px;
+  left: 2px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
+  transition: left 0.15s;
+}
+.set-switch.on { background: var(--accent); }
+.set-switch.on:after { left: 22px; }
+.set-switch:disabled { opacity: 0.55; }
+
+/* The ↺ that puts a changed row back: at least a 44 px touch target. */
+.reset-round {
+  min-width: 44px;
+  min-height: 44px;
+  background: transparent;
+  border: 0;
+  color: var(--accent);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  flex: none;
+}
+
+/* The three-way segmented control. */
+.set-segment-wrap { margin: 4px 0 12px; }
+.segmented { display: flex; background: var(--card); border-radius: 10px; padding: 3px; }
+.segmented .seg {
+  flex: 1;
+  text-align: center;
+  padding: 8px 6px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  min-height: 40px;
+}
+.segmented .seg.selected { background: var(--hover); color: var(--strong); font-weight: 600; }
+.segmented .seg:disabled { opacity: 0.55; }
+
+/* The value lists: Shown in order with a drag handle, Hidden below. */
+.value-editor { margin: 0; }
+.value-list { display: block; margin: 0; }
+.vl-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 6px 14px;
+}
+.value-list .vl-row + .vl-row { border-top: 1px solid var(--border); }
+.vl-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 0;
+  color: var(--on-accent);
+  font-size: 17px;
+  line-height: 1;
+  font-weight: 700;
+  flex: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.vl-dot.minus { background: var(--danger); }
+.vl-dot.plus { background: var(--ok); }
+.vl-name { flex: 1; min-width: 0; color: var(--strong); overflow-wrap: anywhere; }
+.vl-big {
+  border: 1px solid var(--border);
+  background: var(--button);
+  color: var(--text);
+  border-radius: 8px;
+  min-height: 32px;
+  min-width: 44px;
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  flex: none;
+}
+.vl-big.selected { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.vl-drag {
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  min-width: 44px;
+  min-height: 44px;
+  cursor: grab;
+  touch-action: none;
+  flex: none;
+}
+.vl-row.dragging { background: var(--hover); }
+.vl-row.flash, .set-row.flash { background: var(--accent); }
+.vl-row.flash .vl-name, .set-row.flash .set-row-name { color: var(--on-accent); }
+
+/* The page's nav: the Back named after the parent, the title beside it. */
+.settings-nav { display: flex; align-items: center; gap: 10px; min-height: 56px; }
+.settings-back {
+  background: transparent;
+  border: 0;
+  color: var(--accent);
+  font: inherit;
+  font-size: 17px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  min-width: 44px;
+  cursor: pointer;
+  flex: none;
+}
+.settings-back-arrow { font-size: 28px; font-weight: 300; margin-top: -4px; }
+.settings-title { flex: 1; text-align: center; color: var(--strong); font-size: 22px; }
+
+/* Short landscape: compact rows, the summaries hidden. */
+@media (orientation: landscape) and (max-height: 500px) {
+  .set-head { padding-top: 12px; }
+  .set-gap { height: 6px; }
+  .set-row { min-height: 40px; }
+  #settings-list .set-sub { display: none; }
+  .set-icon { width: 26px; height: 26px; }
+  .settings-nav { min-height: 44px; }
+  .settings-title { font-size: 19px; }
+}

@@ -25,6 +25,8 @@
 
 use std::sync::OnceLock;
 
+use serde::Serialize;
+
 use crate::launch_monitor::LaunchMonitorKind;
 use crate::settings::{read_path, AppSettings, RapsodoModel, Simulator};
 use crate::web::actions::ActionValue;
@@ -176,6 +178,15 @@ fn custom_address(settings: &AppSettings) -> bool {
 /// the row is not offered while one of them is active.
 fn builtin_theme(settings: &AppSettings) -> bool {
     settings.application_settings.theme.is_builtin()
+}
+
+/// The Rapsodo model row only makes sense with a Rapsodo unit active: with
+/// Square active the page would otherwise show two rows named "Model".
+fn rapsodo_active(settings: &AppSettings) -> bool {
+    matches!(
+        settings.monitors.active_monitor,
+        LaunchMonitorKind::Mlm2Pro | LaunchMonitorKind::Mlm2xPro
+    )
 }
 
 fn build() -> Vec<Spec> {
@@ -490,7 +501,7 @@ fn build() -> Vec<Spec> {
         ("Values", "Values"),
         ("Drawings", "Drawings"),
         ("Video", "Video"),
-        ("Optimizer", "Shot Optimizer"),
+        ("Optimizer", "Optimizer"),
     ]);
     let home_density: Vec<Choice> = vec![
         Choice {
@@ -686,7 +697,7 @@ fn build() -> Vec<Spec> {
         spec(
             "appTheme",
             "/ApplicationSettings/Theme",
-            "Color Theme:",
+            "Theme",
             Kind::Choice(theme),
             "application",
             None,
@@ -698,7 +709,7 @@ fn build() -> Vec<Spec> {
         spec(
             "darkTheme",
             "/ApplicationSettings/DarkTheme",
-            "Dark Mode",
+            "Dark mode",
             Kind::Bool,
             "application",
             None,
@@ -709,7 +720,7 @@ fn build() -> Vec<Spec> {
         spec(
             "contrastLevel",
             "/ApplicationSettings/ContrastLevel",
-            "Contrast:",
+            "Contrast",
             Kind::Choice(contrast),
             "application",
             None,
@@ -721,7 +732,7 @@ fn build() -> Vec<Spec> {
         spec(
             "uiScale",
             "/ApplicationSettings/UiScalePercent",
-            "App Zoom:",
+            "Zoom",
             Kind::Number {
                 min: 70.0,
                 max: 200.0,
@@ -736,7 +747,7 @@ fn build() -> Vec<Spec> {
         unset_ok_spec(spec(
             "updateChannel",
             "/ApplicationSettings/UpdateChannel",
-            "Update Channel:",
+            "Update channel",
             Kind::Choice(update_channel),
             "application",
             None,
@@ -783,7 +794,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "customSimulatorAddress",
             "/OpenConnect/GsProIp",
-            "Custom Simulator Address",
+            "Custom address",
             Kind::Text { max: 64 },
             "connection",
             None,
@@ -795,7 +806,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "customSimulatorPort",
             "/OpenConnect/GsProPort",
-            "Custom Simulator Port",
+            "Custom port",
             Kind::Number {
                 min: 1024.0,
                 max: 65535.0,
@@ -811,7 +822,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "enableApiRelay",
             "/OpenConnect/EnableApiRelay",
-            "Enable Connector Relay",
+            "Connector relay",
             Kind::Bool,
             "connection",
             None,
@@ -823,7 +834,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "relayPort",
             "/OpenConnect/ApiRelayPort",
-            "Connector Relay Port",
+            "Relay port",
             Kind::Number {
                 min: 1024.0,
                 max: 65535.0,
@@ -839,7 +850,7 @@ fn build() -> Vec<Spec> {
         spec(
             "autoStartSimulator",
             "/OpenConnect/AutoStartGsPro",
-            "Launch Simulator Automatically",
+            "Launch automatically",
             Kind::Bool,
             "connection",
             None,
@@ -850,7 +861,7 @@ fn build() -> Vec<Spec> {
         spec(
             "skipLauncher",
             "/OpenConnect/SkipGsProLauncher",
-            "Skip Simulator Launcher",
+            "Skip its launcher",
             Kind::Bool,
             "connection",
             None,
@@ -861,7 +872,7 @@ fn build() -> Vec<Spec> {
         spec(
             "splitPackets",
             "/OpenConnect/SplitPackets",
-            "Split Packets",
+            "Split packets",
             Kind::Bool,
             "connection",
             None,
@@ -873,7 +884,7 @@ fn build() -> Vec<Spec> {
         spec(
             "splitInfiniteTees",
             "/OpenConnect/SplitPacketsBySimulator/InfiniteTees",
-            "Split Packets for Infinite Tees",
+            "Infinite Tees",
             Kind::Bool,
             "connection",
             None,
@@ -884,7 +895,7 @@ fn build() -> Vec<Spec> {
         spec(
             "splitMuniGolf",
             "/OpenConnect/SplitPacketsBySimulator/MuniGolf",
-            "Split Packets for Muni Golf",
+            "Muni Golf",
             Kind::Bool,
             "connection",
             None,
@@ -895,7 +906,7 @@ fn build() -> Vec<Spec> {
         spec(
             "splitMaxBogey",
             "/OpenConnect/SplitPacketsBySimulator/MaxBogey",
-            "Split Packets for MaxBogey",
+            "MaxBogey",
             Kind::Bool,
             "connection",
             None,
@@ -906,7 +917,7 @@ fn build() -> Vec<Spec> {
         spec(
             "splitPureplayOpenConnect",
             "/OpenConnect/SplitPacketsBySimulator/PureplayOpenConnect",
-            "Split Packets for Pureplay (OpenConnect)",
+            "Pureplay (OpenConnect)",
             Kind::Bool,
             "connection",
             None,
@@ -918,7 +929,7 @@ fn build() -> Vec<Spec> {
         spec(
             "waitForClubData",
             "/OpenConnect/WaitForClubData",
-            "Wait for Club Path",
+            "Wait for club path",
             Kind::Bool,
             "connection",
             None,
@@ -931,7 +942,7 @@ fn build() -> Vec<Spec> {
         locked_spec(
             "gsProExe",
             "/OpenConnect/GsProExe",
-            "Simulator Program Path",
+            "Program path",
             "connection",
             "Set on the computer.",
         ),
@@ -939,7 +950,7 @@ fn build() -> Vec<Spec> {
         spec(
             "activeMonitor",
             "/Monitors/ActiveMonitor",
-            "Launch Monitor",
+            "Monitor",
             Kind::Choice(monitors),
             "launch-monitor",
             None,
@@ -954,7 +965,7 @@ fn build() -> Vec<Spec> {
             Kind::Choice(rapsodo),
             "launch-monitor",
             None,
-            None,
+            Some(rapsodo_active),
             false,
             "Auto finds the model by the name the unit advertises, and by the unit's \
              own characteristics when the name tells nothing.",
@@ -962,7 +973,7 @@ fn build() -> Vec<Spec> {
         spec(
             "autoStartLaunchMonitor",
             "/LaunchMonitor/AutoStartLaunchMonitor",
-            "Auto-Connect Launch Monitor",
+            "Connect automatically",
             Kind::Bool,
             "launch-monitor",
             None,
@@ -973,7 +984,7 @@ fn build() -> Vec<Spec> {
         spec(
             "reconnectWait",
             "/LaunchMonitor/ReconnectInterval",
-            "Reconnect Wait Time:",
+            "Retry after",
             Kind::Number {
                 min: 1.0,
                 max: 3600.0,
@@ -988,7 +999,7 @@ fn build() -> Vec<Spec> {
         locked_spec(
             "exportPath",
             "/LaunchMonitor/CustomExportPath",
-            "Shot Export Folder",
+            "Export folder",
             "launch-monitor",
             "Set on the computer.",
         ),
@@ -996,7 +1007,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2proConnectionMode",
             "/Monitors/Mlm2Pro/ConnectionMode",
-            "Connection Mode:",
+            "Connect using",
             Kind::Choice(connection_mode),
             "monitor",
             Some(K::Mlm2Pro),
@@ -1007,7 +1018,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2proAutoWake",
             "/Monitors/Mlm2Pro/AutoWake",
-            "Wake Launch Monitor Automatically",
+            "Wake automatically",
             Kind::Bool,
             "monitor",
             Some(K::Mlm2Pro),
@@ -1029,7 +1040,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2proTracking",
             "/Monitors/Mlm2Pro/AlgoMode",
-            "Tracking Mode",
+            "Tracking",
             Kind::Choice(tracking),
             "monitor",
             Some(K::Mlm2Pro),
@@ -1040,7 +1051,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2proBluetoothName",
             "/Monitors/Mlm2Pro/BluetoothDeviceName",
-            "Device Name:",
+            "Bluetooth name",
             Kind::Text { max: 64 },
             "monitor",
             Some(K::Mlm2Pro),
@@ -1051,7 +1062,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "mlm2proWifiMode",
             "/Monitors/Mlm2Pro/WifiMode",
-            "Wi-Fi Mode:",
+            "Wi-Fi mode",
             Kind::Choice(wifi_mode),
             "monitor",
             Some(K::Mlm2Pro),
@@ -1063,7 +1074,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "mlm2proWifiSsid",
             "/Monitors/Mlm2Pro/WifiSsid",
-            "Wi-Fi Name",
+            "Network name",
             Kind::Text { max: 64 },
             "monitor",
             Some(K::Mlm2Pro),
@@ -1075,7 +1086,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "mlm2proWifiPassword",
             "/Monitors/Mlm2Pro/WifiPassword",
-            "Wi-Fi Password",
+            "Password",
             Kind::Text { max: 128 },
             "monitor",
             Some(K::Mlm2Pro),
@@ -1087,7 +1098,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "mlm2proAutoProvision",
             "/Monitors/Mlm2Pro/AutoProvisionWifi",
-            "Automatically Send Wi-Fi Settings on Connect",
+            "Send Wi-Fi on connect",
             Kind::Bool,
             "monitor",
             Some(K::Mlm2Pro),
@@ -1099,7 +1110,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2proUsbBridge",
             "/Monitors/Mlm2Pro/UsbBridge",
-            "USB Bridge",
+            "USB bridge",
             Kind::Choice(usb_bridge),
             "monitor",
             Some(K::Mlm2Pro),
@@ -1110,7 +1121,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2xproConnectionMode",
             "/Monitors/Mlm2xPro/ConnectionMode",
-            "Connection Mode:",
+            "Connect using",
             Kind::Choice(xpro_mode),
             "monitor",
             Some(K::Mlm2xPro),
@@ -1121,7 +1132,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2xproDeviceNameFilter",
             "/Monitors/Mlm2xPro/DeviceNameFilter",
-            "Device Name Filter",
+            "Device name filter",
             Kind::Text { max: 64 },
             "monitor",
             Some(K::Mlm2xPro),
@@ -1143,7 +1154,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2xproSendClub",
             "/Monitors/Mlm2xPro/SendClubSelection",
-            "Send Selected Club to Launch Monitor",
+            "Send club",
             Kind::Bool,
             "monitor",
             Some(K::Mlm2xPro),
@@ -1184,7 +1195,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2xproSleep",
             "/Monitors/Mlm2xPro/SleepSeconds",
-            "Sleep After:",
+            "Sleep after",
             Kind::Number {
                 min: 0.0,
                 max: 60000.0,
@@ -1199,7 +1210,7 @@ fn build() -> Vec<Spec> {
         spec(
             "mlm2xproTurnOff",
             "/Monitors/Mlm2xPro/TurnOffSeconds",
-            "Switch Off After:",
+            "Switch off after",
             Kind::Number {
                 min: 0.0,
                 max: 60000.0,
@@ -1214,7 +1225,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "mlm2xproWifiSsid",
             "/Monitors/Mlm2xPro/WifiSsid",
-            "Wi-Fi Name",
+            "Network name",
             Kind::Text { max: 64 },
             "monitor",
             Some(K::Mlm2xPro),
@@ -1226,7 +1237,7 @@ fn build() -> Vec<Spec> {
         secure_spec(
             "mlm2xproWifiPassword",
             "/Monitors/Mlm2xPro/WifiPassword",
-            "Wi-Fi Password",
+            "Password",
             Kind::Text { max: 128 },
             "monitor",
             Some(K::Mlm2xPro),
@@ -1260,7 +1271,7 @@ fn build() -> Vec<Spec> {
         spec(
             "sgoSendClub",
             "/Monitors/SquareGolf/SendClubSelection",
-            "Send Selected Club to Launch Monitor",
+            "Send club",
             Kind::Bool,
             "monitor",
             Some(K::Sgo),
@@ -1271,7 +1282,7 @@ fn build() -> Vec<Spec> {
         spec(
             "sgoDiscardWithoutSpin",
             "/Monitors/SquareGolf/DiscardShotsWithoutSpin",
-            "Ignore Full Shots Without Spin",
+            "Ignore shots without spin",
             Kind::Bool,
             "monitor",
             Some(K::Sgo),
@@ -1282,7 +1293,7 @@ fn build() -> Vec<Spec> {
         spec(
             "sgoShowBallPosition",
             "/Monitors/SquareGolf/ShowBallPosition",
-            "Show Ball Position While Placing the Ball",
+            "Show ball position window",
             Kind::Bool,
             "monitor",
             Some(K::Sgo),
@@ -1294,7 +1305,7 @@ fn build() -> Vec<Spec> {
         spec(
             "sgoTargetAngle",
             "/Monitors/SquareGolf/TargetAngle",
-            "Target Angle:",
+            "Target angle",
             Kind::Number {
                 min: -5.0,
                 max: 5.0,
@@ -1310,7 +1321,7 @@ fn build() -> Vec<Spec> {
         spec(
             "sgoBallCorner",
             "/Monitors/SquareGolf/BallWindow/Corner",
-            "Ball Position Window Corner",
+            "Corner",
             Kind::Choice(corner.clone()),
             "monitor",
             Some(K::Sgo),
@@ -1321,7 +1332,7 @@ fn build() -> Vec<Spec> {
         spec(
             "sgoBallScale",
             "/Monitors/SquareGolf/BallWindow/Scale",
-            "Ball Position Window Size",
+            "Size",
             Kind::Choice(window_scale.clone()),
             "monitor",
             Some(K::Sgo),
@@ -1332,7 +1343,7 @@ fn build() -> Vec<Spec> {
         spec(
             "sgoAlignCorner",
             "/Monitors/SquareGolf/AlignmentWindow/Corner",
-            "Alignment Window Corner",
+            "Corner",
             Kind::Choice(corner.clone()),
             "monitor",
             Some(K::Sgo),
@@ -1343,7 +1354,7 @@ fn build() -> Vec<Spec> {
         spec(
             "sgoAlignScale",
             "/Monitors/SquareGolf/AlignmentWindow/Scale",
-            "Alignment Window Size",
+            "Size",
             Kind::Choice(window_scale.clone()),
             "monitor",
             Some(K::Sgo),
@@ -1355,7 +1366,7 @@ fn build() -> Vec<Spec> {
         spec(
             "puttingEnabled",
             "/Putting/PuttingEnabled",
-            "Enable Putting",
+            "Putting",
             Kind::Bool,
             "putting",
             None,
@@ -1366,7 +1377,7 @@ fn build() -> Vec<Spec> {
         spec(
             "onlyLaunchWhenPutting",
             "/Putting/OnlyLaunchWhenPutting",
-            "Open and Close Putting Window With the Putter",
+            "Open with the putter",
             Kind::Bool,
             "putting",
             None,
@@ -1378,7 +1389,7 @@ fn build() -> Vec<Spec> {
         spec(
             "autoHidePutting",
             "/Putting/AutoHidePuttingWhenAutoLaunchDisabled",
-            "Auto-Hide Camera Window",
+            "Auto-hide camera window",
             Kind::Bool,
             "putting",
             None,
@@ -1389,7 +1400,7 @@ fn build() -> Vec<Spec> {
         spec(
             "keepCamOnTop",
             "/Putting/KeepPuttingCamOnTop",
-            "Keep Camera Window on Top",
+            "Keep on top",
             Kind::Bool,
             "putting",
             None,
@@ -1400,7 +1411,7 @@ fn build() -> Vec<Spec> {
         spec(
             "hideConsoleWindow",
             "/Putting/HideConsoleWindow",
-            "Hide External App Console Window",
+            "Hide console window",
             Kind::Bool,
             "putting",
             None,
@@ -1411,7 +1422,7 @@ fn build() -> Vec<Spec> {
         spec(
             "hideExeLogs",
             "/Putting/HideExeLogs",
-            "Hide External App Logs",
+            "Hide logs",
             Kind::Bool,
             "putting",
             None,
@@ -1422,7 +1433,7 @@ fn build() -> Vec<Spec> {
         spec(
             "camPreviewWidth",
             "/Putting/CamPreviewWidth",
-            "Camera Preview Width:",
+            "Preview width",
             Kind::Number {
                 min: 64.0,
                 max: 3840.0,
@@ -1437,7 +1448,7 @@ fn build() -> Vec<Spec> {
         spec(
             "ballColor",
             "/Putting/BallColor",
-            "Ball Color",
+            "Ball color",
             Kind::Text { max: 64 },
             "putting",
             None,
@@ -1448,7 +1459,7 @@ fn build() -> Vec<Spec> {
         spec(
             "webcamIndex",
             "/Putting/WebcamIndex",
-            "Camera Number:",
+            "Camera number",
             Kind::Number {
                 min: 0.0,
                 max: 64.0,
@@ -1465,7 +1476,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeCameraIndex",
             "/Putting/NativePutting/camera_index",
-            "Tracker Camera Number:",
+            "Tracker camera number",
             Kind::Number {
                 min: 0.0,
                 max: 64.0,
@@ -1480,7 +1491,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeCameraWidth",
             "/Putting/NativePutting/camera_width",
-            "Tracker Camera Width:",
+            "Tracker width",
             Kind::Number {
                 min: 0.0,
                 max: 8192.0,
@@ -1495,7 +1506,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeCameraHeight",
             "/Putting/NativePutting/camera_height",
-            "Tracker Camera Height:",
+            "Tracker height",
             Kind::Number {
                 min: 0.0,
                 max: 8192.0,
@@ -1510,7 +1521,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeCameraFps",
             "/Putting/NativePutting/camera_fps",
-            "Tracker Camera Frame Rate:",
+            "Tracker frame rate",
             Kind::Number {
                 min: 0.0,
                 max: 240.0,
@@ -1525,7 +1536,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeKeepFrameRate",
             "/Putting/NativePutting/keep_frame_rate",
-            "Keep Frame Rate in Low Light",
+            "Keep frame rate in low light",
             Kind::Bool,
             "putting",
             None,
@@ -1536,7 +1547,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeColorPreset",
             "/Putting/NativePutting/color_preset",
-            "Ball Color (Built-in Tracker)",
+            "Ball color",
             Kind::Choice(ball_presets),
             "putting",
             None,
@@ -1547,7 +1558,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeDirection",
             "/Putting/NativePutting/direction_right_to_left",
-            "Putt Direction",
+            "Putt direction",
             Kind::Choice(putt_direction),
             "putting",
             None,
@@ -1558,7 +1569,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeFlipHla",
             "/Putting/NativePutting/flip_hla",
-            "Invert Push / Pull (Flip HLA)",
+            "Invert push / pull",
             Kind::Bool,
             "putting",
             None,
@@ -1570,7 +1581,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeHsvMinHue",
             "/Putting/NativePutting/hsv_min/0",
-            "Ball Color Min Hue",
+            "Min hue",
             Kind::Number {
                 min: 0.0,
                 max: 255.0,
@@ -1585,7 +1596,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeHsvMinSaturation",
             "/Putting/NativePutting/hsv_min/1",
-            "Ball Color Min Saturation",
+            "Min saturation",
             Kind::Number {
                 min: 0.0,
                 max: 255.0,
@@ -1600,7 +1611,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeHsvMinValue",
             "/Putting/NativePutting/hsv_min/2",
-            "Ball Color Min Value",
+            "Min value",
             Kind::Number {
                 min: 0.0,
                 max: 255.0,
@@ -1615,7 +1626,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeHsvMaxHue",
             "/Putting/NativePutting/hsv_max/0",
-            "Ball Color Max Hue",
+            "Max hue",
             Kind::Number {
                 min: 0.0,
                 max: 255.0,
@@ -1630,7 +1641,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeHsvMaxSaturation",
             "/Putting/NativePutting/hsv_max/1",
-            "Ball Color Max Saturation",
+            "Max saturation",
             Kind::Number {
                 min: 0.0,
                 max: 255.0,
@@ -1645,7 +1656,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeHsvMaxValue",
             "/Putting/NativePutting/hsv_max/2",
-            "Ball Color Max Value",
+            "Max value",
             Kind::Number {
                 min: 0.0,
                 max: 255.0,
@@ -1660,7 +1671,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeMinRadius",
             "/Putting/NativePutting/min_radius_px",
-            "Ball Radius Smallest",
+            "Smallest radius",
             Kind::Number {
                 min: 1.0,
                 max: 400.0,
@@ -1675,7 +1686,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeMaxRadius",
             "/Putting/NativePutting/max_radius_px",
-            "Ball Radius Largest",
+            "Largest radius",
             Kind::Number {
                 min: 1.0,
                 max: 400.0,
@@ -1690,7 +1701,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativePixelsPerMeter",
             "/Putting/NativePutting/pixels_per_meter",
-            "Calibration (pixels per meter)",
+            "Pixels per meter",
             Kind::Number {
                 min: 0.0,
                 max: 20000.0,
@@ -1705,7 +1716,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeStartZoneMin",
             "/Putting/NativePutting/start_zone_x_min",
-            "Starting Zone Left Edge",
+            "Start zone left",
             Kind::Number {
                 min: 0.0,
                 max: 1.0,
@@ -1720,7 +1731,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeStartZoneMax",
             "/Putting/NativePutting/start_zone_x_max",
-            "Starting Zone Right Edge",
+            "Start zone right",
             Kind::Number {
                 min: 0.0,
                 max: 1.0,
@@ -1735,7 +1746,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeTrackZoneMin",
             "/Putting/NativePutting/track_zone_x_min",
-            "Tracking Zone Left Edge",
+            "Tracking zone left",
             Kind::Number {
                 min: 0.0,
                 max: 1.0,
@@ -1750,7 +1761,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeTrackZoneMax",
             "/Putting/NativePutting/track_zone_x_max",
-            "Tracking Zone Right Edge",
+            "Tracking zone right",
             Kind::Number {
                 min: 0.0,
                 max: 1.0,
@@ -1765,7 +1776,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeRoiMin",
             "/Putting/NativePutting/roi_y_min",
-            "Height Band Top Edge",
+            "Height band top",
             Kind::Number {
                 min: 0.0,
                 max: 1.0,
@@ -1780,7 +1791,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeRoiMax",
             "/Putting/NativePutting/roi_y_max",
-            "Height Band Bottom Edge",
+            "Height band bottom",
             Kind::Number {
                 min: 0.0,
                 max: 1.0,
@@ -1801,7 +1812,7 @@ fn build() -> Vec<Spec> {
             ..spec(
                 "nativeSpeedMultiplier",
                 "/Putting/NativePutting/speed_multiplier",
-                "Speed Multiplier",
+                "Speed",
                 Kind::Number {
                     min: 0.5,
                     max: 2.0,
@@ -1818,7 +1829,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeSendWithoutPtClub",
             "/Putting/NativePutting/send_without_pt_club",
-            "Allow Test Putts Without Putter",
+            "Test putts without putter",
             Kind::Bool,
             "putting",
             None,
@@ -1829,7 +1840,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeSaveReplays",
             "/Putting/NativePutting/save_replays",
-            "Save Putt Replays",
+            "Save putt replays",
             Kind::Bool,
             "putting",
             None,
@@ -1840,7 +1851,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeReplayQuality",
             "/Putting/NativePutting/replay_quality",
-            "Video Quality",
+            "Video quality",
             Kind::Choice(putting_quality),
             "putting",
             None,
@@ -1851,7 +1862,7 @@ fn build() -> Vec<Spec> {
         spec(
             "nativeShowMask",
             "/Putting/NativePutting/show_mask",
-            "Show Detection View",
+            "Show detection view",
             Kind::Bool,
             "putting",
             None,
@@ -1862,21 +1873,21 @@ fn build() -> Vec<Spec> {
         locked_spec(
             "puttingExePath",
             "/Putting/ExePath",
-            "External Putting App Path",
+            "External app path",
             "putting",
             "Set on the computer.",
         ),
         locked_spec(
             "puttingExeArgs",
             "/Putting/AdditionalExeArgs",
-            "Extra Startup Options (External App)",
+            "Extra startup options",
             "putting",
             "Set on the computer.",
         ),
         locked_spec(
             "useNativePutting",
             "/Putting/UseNativePutting",
-            "Use Built-in Putting",
+            "Use built-in putting",
             "putting",
             "Set on the computer.",
         ),
@@ -1884,7 +1895,7 @@ fn build() -> Vec<Spec> {
         spec(
             "groupShotsBySession",
             "/Video/GroupShotsBySession",
-            "Save Each Session in Its Own Folder",
+            "Group by session",
             Kind::Bool,
             "video",
             None,
@@ -1896,7 +1907,7 @@ fn build() -> Vec<Spec> {
         spec(
             "autoLoadShotHistory",
             "/Video/AutoLoadShotHistory",
-            "Load Previous Shots on Startup",
+            "Load previous shots",
             Kind::Bool,
             "video",
             None,
@@ -1908,7 +1919,7 @@ fn build() -> Vec<Spec> {
         spec(
             "decodeHardware",
             "/Video/DecodeHardware",
-            "Video Decode Hardware",
+            "Video decode",
             Kind::Choice(vec![
                 Choice {
                     id: "Auto",
@@ -1934,7 +1945,7 @@ fn build() -> Vec<Spec> {
         spec(
             "encodeHardware",
             "/Video/EncodeHardware",
-            "Video Encode Hardware",
+            "Video encode",
             Kind::Choice(vec![
                 Choice {
                     id: "Auto",
@@ -1960,7 +1971,7 @@ fn build() -> Vec<Spec> {
         spec(
             "replayShowIn",
             "/Video/ReplayAsPopup",
-            "Show in:",
+            "Show in",
             Kind::Choice(vec![
                 Choice {
                     id: "Window",
@@ -1984,7 +1995,7 @@ fn build() -> Vec<Spec> {
         spec(
             "replayView",
             "/Video/ReplayView",
-            "Videos:",
+            "Videos",
             Kind::Choice(replay_angle.clone()),
             "video",
             None,
@@ -1995,7 +2006,7 @@ fn build() -> Vec<Spec> {
         spec(
             "replayStatsSize",
             "/Video/ReplayStats/Size",
-            "Replay Stats Size:",
+            "Size",
             Kind::Choice(replay_stats_size.clone()),
             "video",
             None,
@@ -2006,7 +2017,7 @@ fn build() -> Vec<Spec> {
         spec(
             "replayStatsValues",
             "/Video/ReplayStats/Stats",
-            "Replay Stats Values",
+            "Values",
             Kind::ValueList {
                 options: replay_stats_values,
                 big: false,
@@ -2020,7 +2031,7 @@ fn build() -> Vec<Spec> {
         spec(
             "replayWaitForBoth",
             "/Video/ReplayWaitForBoth",
-            "Wait for Both Videos",
+            "Wait for both videos",
             Kind::Bool,
             "video",
             None,
@@ -2034,7 +2045,7 @@ fn build() -> Vec<Spec> {
         spec(
             "popupView",
             "/Video/PopupView",
-            "Videos:",
+            "Videos",
             Kind::Choice(replay_angle.clone()),
             "video",
             None,
@@ -2045,7 +2056,7 @@ fn build() -> Vec<Spec> {
         spec(
             "popupLayout",
             "/Video/PopupLayout",
-            "Arrangement:",
+            "Arrangement",
             Kind::Choice(replay_layout),
             "video",
             None,
@@ -2056,7 +2067,7 @@ fn build() -> Vec<Spec> {
         spec(
             "popupLinger",
             "/Video/PopupLingerSecs",
-            "Closes After:",
+            "Closes after",
             Kind::Number {
                 min: 0.0,
                 max: 60.0,
@@ -2071,7 +2082,7 @@ fn build() -> Vec<Spec> {
         spec(
             "lastShotOpenAtStart",
             "/Video/LastShotOpenAtStart",
-            "Open at Start",
+            "Open at start",
             Kind::Bool,
             "video",
             None,
@@ -2082,7 +2093,7 @@ fn build() -> Vec<Spec> {
         spec(
             "lastShotShowVideos",
             "/Video/LastShotShowVideos",
-            "Show Videos in Last Shot Window",
+            "Show videos",
             Kind::Bool,
             "video",
             None,
@@ -2094,7 +2105,7 @@ fn build() -> Vec<Spec> {
         spec(
             "lastShotOptimizer",
             "/Video/OptimizerEnabled",
-            "Shot Optimizer",
+            "Optimizer",
             Kind::Bool,
             "video",
             None,
@@ -2107,7 +2118,7 @@ fn build() -> Vec<Spec> {
         spec(
             "lastShotFlightLine",
             "/Video/LastShotFlightLine",
-            "Estimated Flight Line",
+            "Flight line",
             Kind::Bool,
             "video",
             None,
@@ -2122,7 +2133,7 @@ fn build() -> Vec<Spec> {
         spec(
             "showQualityBadge",
             "/Video/ShowQualityBadge",
-            "Shot Quality Badge",
+            "Quality badge",
             Kind::Bool,
             "video",
             None,
@@ -2135,7 +2146,7 @@ fn build() -> Vec<Spec> {
         spec(
             "showBallTracer",
             "/Video/ShowBallTracer",
-            "Ball Tracer",
+            "Ball tracer",
             Kind::Bool,
             "video",
             None,
@@ -2147,7 +2158,7 @@ fn build() -> Vec<Spec> {
         spec(
             "showClubheadOverlay",
             "/Video/ShowClubheadOverlay",
-            "Clubhead Overlay",
+            "Clubhead outline",
             Kind::Bool,
             "video",
             None,
@@ -2159,7 +2170,7 @@ fn build() -> Vec<Spec> {
         spec(
             "lastShotVideo",
             "/Video/LastShotVideo",
-            "Video:",
+            "Video",
             Kind::Choice(replay_angle),
             "video",
             None,
@@ -2170,7 +2181,7 @@ fn build() -> Vec<Spec> {
         spec(
             "lastShotLoops",
             "/Video/LastShotLoops",
-            "Play video:",
+            "Plays",
             Kind::Choice(loops),
             "video",
             None,
@@ -2182,7 +2193,7 @@ fn build() -> Vec<Spec> {
         spec(
             "lastShotArrangement",
             "/Video/LastShotLayout/Arrangement",
-            "Arrangement:",
+            "Arrangement",
             Kind::Choice(arrangement),
             "video",
             None,
@@ -2273,7 +2284,7 @@ fn build() -> Vec<Spec> {
         spec(
             "lastShotKeepMissing",
             "/Video/LastShotLayout/KeepMissing",
-            "Keep a place for missing values",
+            "Keep missing",
             Kind::Bool,
             "video",
             None,
@@ -2284,7 +2295,7 @@ fn build() -> Vec<Spec> {
         spec(
             "alignmentGate",
             "/Video/AlignmentGateEnabled",
-            "Require Alignment Before Session",
+            "Alignment gate",
             Kind::Bool,
             "video",
             Some(K::Mlm2Pro),
@@ -2296,7 +2307,7 @@ fn build() -> Vec<Spec> {
         spec(
             "alignmentOverlay",
             "/Video/AlignmentOverlayEnabled",
-            "Alignment Overlay",
+            "Alignment overlay",
             Kind::Bool,
             "video",
             Some(K::Mlm2Pro),
@@ -2308,7 +2319,7 @@ fn build() -> Vec<Spec> {
         spec(
             "autoResumeTilt",
             "/Video/AutoResumeTiltStream",
-            "Keep Alignment Level Sensor Active",
+            "Level sensor",
             Kind::Bool,
             "video",
             Some(K::Mlm2Pro),
@@ -2319,7 +2330,7 @@ fn build() -> Vec<Spec> {
         spec(
             "autoDownloadVideos",
             "/Video/AutoDownloadShotVideos",
-            "Automatically Download Shot Videos",
+            "Download videos",
             Kind::Bool,
             "video",
             Some(K::Mlm2Pro),
@@ -2331,7 +2342,7 @@ fn build() -> Vec<Spec> {
         spec(
             "autoOpenReplay",
             "/Video/AutoOpenShotReplay",
-            "After Each Shot",
+            "Open after each shot",
             Kind::Bool,
             "video",
             Some(K::Mlm2Pro),
@@ -2344,7 +2355,7 @@ fn build() -> Vec<Spec> {
         spec(
             "reduceLiveVideo",
             "/Video/ReduceLiveVideo",
-            "Reduce Live Video Quality (Slow Computers)",
+            "Reduce live video quality",
             Kind::Bool,
             "video",
             Some(K::Mlm2Pro),
@@ -2357,7 +2368,7 @@ fn build() -> Vec<Spec> {
         spec(
             "homePanelValues",
             "/HomePanels/LastShotPanel/Values",
-            "Last Shot Panel Values",
+            "Values",
             Kind::ValueList {
                 options: metrics.clone(),
                 big: false,
@@ -2371,7 +2382,7 @@ fn build() -> Vec<Spec> {
         spec(
             "homePanelDensity",
             "/HomePanels/LastShotPanel/Density",
-            "Last Shot size:",
+            "Last shot size",
             Kind::Choice(home_density.clone()),
             "home",
             None,
@@ -2382,7 +2393,7 @@ fn build() -> Vec<Spec> {
         spec(
             "homeTableValues",
             "/HomePanels/ShotsTable/Values",
-            "Shot Data Table Values",
+            "Values",
             Kind::ValueList {
                 options: metrics,
                 big: false,
@@ -2396,7 +2407,7 @@ fn build() -> Vec<Spec> {
         spec(
             "homeTableDensity",
             "/HomePanels/ShotsTable/Density",
-            "Shot Data size:",
+            "Shot data size",
             Kind::Choice(home_density),
             "home",
             None,
@@ -2407,7 +2418,7 @@ fn build() -> Vec<Spec> {
         spec(
             "cardsState",
             "/HomePanels/CardsState",
-            "Status cards:",
+            "Status cards",
             Kind::Choice(cards_state),
             "home",
             None,
@@ -2419,7 +2430,7 @@ fn build() -> Vec<Spec> {
         spec(
             "debugConsole",
             "/ApplicationSettings/DebugConsole",
-            "Debug Console",
+            "Debug console",
             Kind::Bool,
             "debug",
             None,
@@ -2430,7 +2441,7 @@ fn build() -> Vec<Spec> {
         spec(
             "logLevel",
             "/ApplicationSettings/LogLevel",
-            "Log Level:",
+            "Log level",
             Kind::Choice(log_level),
             "debug",
             None,
@@ -2441,7 +2452,7 @@ fn build() -> Vec<Spec> {
         spec(
             "rotateLog",
             "/ApplicationSettings/RotateLogOnStartup",
-            "Rotate Log on Startup",
+            "Rotate log on startup",
             Kind::Bool,
             "debug",
             None,
@@ -2452,7 +2463,7 @@ fn build() -> Vec<Spec> {
         spec(
             "backupLog",
             "/ApplicationSettings/BackupLogOnRotate",
-            "Backup Log on Rotate",
+            "Backup log on rotate",
             Kind::Bool,
             "debug",
             None,
@@ -2478,6 +2489,846 @@ fn build() -> Vec<Spec> {
 pub fn specs() -> &'static [Spec] {
     static SPECS: OnceLock<Vec<Spec>> = OnceLock::new();
     SPECS.get_or_init(build)
+}
+
+// ── The page layout ─────────────────────────────────────────────────────────
+//
+// Where every row lives on the redesigned Settings pages: the main list, the
+// pages, and the groups inside them. The page script renders from this table
+// and the settings model carries it, so the placement is data, testable here
+// — the test below fails when a spec row has no place, a nav row points at no
+// page, or two rows that can be on screen together share a name on one page.
+
+/// One nav row: tapping it opens another page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NavRowDef {
+    pub page: &'static str,
+    pub label: &'static str,
+}
+
+/// One group inside a page: an inset card with a heading and a one-line
+/// footnote. `device` marks the groups the page script fills with the
+/// browser's own rows ("look" = the device's theme and contrast, "videos" =
+/// the automatic-videos preference); `list` marks a group whose value-list
+/// rows draw as Shown / Hidden lists with a drag handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct GroupDef {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub note: &'static str,
+    pub fields: &'static [&'static str],
+    pub navs: &'static [NavRowDef],
+    pub device: &'static str,
+    pub list: bool,
+}
+
+/// One page of the Settings tab. `list_group` places it in the main list
+/// ("device" = This Phone, "core" = the three without a heading, "computer" =
+/// under "On the computer"); an empty value makes it a subpage. `segment`
+/// names a choice row drawn as a three-way segmented control; `update_card`
+/// carries the app-update card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PageDef {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub parent: &'static str,
+    pub icon: &'static str,
+    pub list_group: &'static str,
+    pub segment: &'static str,
+    pub update_card: bool,
+    pub groups: &'static [GroupDef],
+}
+
+const fn nav(page: &'static str, label: &'static str) -> NavRowDef {
+    NavRowDef { page, label }
+}
+
+const fn grp(
+    id: &'static str,
+    title: &'static str,
+    note: &'static str,
+    fields: &'static [&'static str],
+    navs: &'static [NavRowDef],
+    device: &'static str,
+    list: bool,
+) -> GroupDef {
+    GroupDef {
+        id,
+        title,
+        note,
+        fields,
+        navs,
+        device,
+        list,
+    }
+}
+
+/// The whole Settings layout, in the order the pages draw them.
+pub static LAYOUT: [PageDef; 27] = [
+    PageDef {
+        id: "this-phone",
+        title: "This Phone",
+        parent: "",
+        icon: "phone",
+        list_group: "device",
+        segment: "",
+        update_card: false,
+        groups: &[
+            grp(
+                "look",
+                "",
+                "Saved in this browser only — the computer's settings never change.",
+                &[],
+                &[
+                    nav("device-lastshot-values", "Last Shot values"),
+                    nav("device-table-values", "Shot rows"),
+                ],
+                "look",
+                false,
+            ),
+            grp(
+                "videos",
+                "Automatic videos",
+                "Shows shot videos on this phone by itself.",
+                &[],
+                &[],
+                "videos",
+                false,
+            ),
+        ],
+    },
+    PageDef {
+        id: "monitor",
+        title: "Launch Monitor",
+        parent: "",
+        icon: "radar",
+        list_group: "core",
+        segment: "",
+        update_card: false,
+        groups: &[
+            grp(
+                "unit",
+                "",
+                "",
+                &["activeMonitor", "rapsodoModel", "sgoModel"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "connection",
+                "Connection",
+                "Changing how it connects disconnects the launch monitor.",
+                &[
+                    "mlm2proConnectionMode",
+                    "mlm2xproConnectionMode",
+                    "mlm2proWifiMode",
+                    "mlm2proWifiSsid",
+                    "mlm2proWifiPassword",
+                    "mlm2xproWifiSsid",
+                    "mlm2xproWifiPassword",
+                    "mlm2proAutoProvision",
+                    "mlm2proUsbBridge",
+                    "mlm2proBluetoothName",
+                    "mlm2xproDeviceNameFilter",
+                ],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "startup",
+                "Startup",
+                "",
+                &["autoStartLaunchMonitor", "mlm2proAutoWake", "reconnectWait"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "hitting",
+                "Hitting",
+                "",
+                &[
+                    "mlm2proBall",
+                    "mlm2xproBall",
+                    "mlm2proTracking",
+                    "sgoSpin",
+                    "mlm2xproBarometer",
+                    "mlm2xproTemperature",
+                    "mlm2xproSleep",
+                    "mlm2xproTurnOff",
+                    "mlm2xproSendClub",
+                    "sgoSendClub",
+                    "sgoDiscardWithoutSpin",
+                    "sgoTargetAngle",
+                ],
+                &[nav("monitor-square-windows", "Square windows")],
+                "",
+                false,
+            ),
+        ],
+    },
+    PageDef {
+        id: "monitor-square-windows",
+        title: "Square windows",
+        parent: "monitor",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "ball",
+            "Ball position window",
+            "",
+            &["sgoShowBallPosition", "sgoBallCorner", "sgoBallScale"],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "monitor-alignment",
+        title: "Alignment",
+        parent: "monitor",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[
+            grp(
+                "gate",
+                "",
+                "",
+                &["alignmentGate", "alignmentOverlay", "autoResumeTilt", "reduceLiveVideo"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "window",
+                "Alignment window",
+                "",
+                &["sgoAlignCorner", "sgoAlignScale"],
+                &[],
+                "",
+                false,
+            ),
+        ],
+    },
+    PageDef {
+        id: "simulator",
+        title: "Simulator",
+        parent: "",
+        icon: "sim",
+        list_group: "core",
+        segment: "",
+        update_card: false,
+        groups: &[
+            grp(
+                "unit",
+                "",
+                "",
+                &[
+                    "simulator",
+                    "customSimulatorAddress",
+                    "customSimulatorPort",
+                    "autoConnect",
+                    "autoStartSimulator",
+                    "skipLauncher",
+                    "gsProExe",
+                ],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "play",
+                "Play",
+                "",
+                &["tournamentMode"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "shot-data",
+                "Shot data",
+                "Waiting holds each shot up to 3.5 seconds so club path and attack angle go with it.",
+                &["waitForClubData"],
+                &[nav("simulator-split-packets", "Split packets")],
+                "",
+                false,
+            ),
+            grp(
+                "advanced",
+                "Advanced",
+                "",
+                &[],
+                &[nav("simulator-relay", "Connector relay")],
+                "",
+                false,
+            ),
+        ],
+    },
+    PageDef {
+        id: "simulator-split-packets",
+        title: "Split packets",
+        parent: "simulator",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "splits",
+            "",
+            "One simulator at a time: the row for the simulator in use.",
+            &[
+                "splitPackets",
+                "splitInfiniteTees",
+                "splitMuniGolf",
+                "splitMaxBogey",
+                "splitPureplayOpenConnect",
+            ],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "simulator-relay",
+        title: "Connector relay",
+        parent: "simulator",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "relay",
+            "",
+            "",
+            &["enableApiRelay", "relayPort"],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "putting",
+        title: "Putting",
+        parent: "",
+        icon: "putt",
+        list_group: "core",
+        segment: "",
+        update_card: false,
+        groups: &[
+            grp(
+                "start",
+                "",
+                "Starts the camera when your simulator picks the putter.",
+                &["puttingEnabled", "onlyLaunchWhenPutting"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "putting",
+                "Putting",
+                "",
+                &["nativeColorPreset", "nativeDirection", "nativeSpeedMultiplier"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "replays",
+                "Replays",
+                "",
+                &["nativeSaveReplays", "nativeReplayQuality", "nativeSendWithoutPtClub"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "more",
+                "More",
+                "",
+                &[],
+                &[
+                    nav("putting-camera", "Camera"),
+                    nav("putting-ball", "Ball detection"),
+                    nav("putting-zones", "Zones & calibration"),
+                    nav("putting-window", "Camera window"),
+                    nav("putting-external", "External app"),
+                ],
+                "",
+                false,
+            ),
+        ],
+    },
+    PageDef {
+        id: "putting-camera",
+        title: "Camera",
+        parent: "putting",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "cam",
+            "",
+            "",
+            &[
+                "webcamIndex",
+                "nativeCameraIndex",
+                "nativeCameraWidth",
+                "nativeCameraHeight",
+                "nativeCameraFps",
+                "nativeKeepFrameRate",
+                "camPreviewWidth",
+            ],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "putting-ball",
+        title: "Ball detection",
+        parent: "putting",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[
+            grp(
+                "color",
+                "Color thresholds",
+                "",
+                &[
+                    "nativeFlipHla",
+                    "nativeHsvMinHue",
+                    "nativeHsvMinSaturation",
+                    "nativeHsvMinValue",
+                    "nativeHsvMaxHue",
+                    "nativeHsvMaxSaturation",
+                    "nativeHsvMaxValue",
+                ],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "radius",
+                "Ball radius",
+                "",
+                &["nativeMinRadius", "nativeMaxRadius"],
+                &[],
+                "",
+                false,
+            ),
+        ],
+    },
+    PageDef {
+        id: "putting-zones",
+        title: "Zones & calibration",
+        parent: "putting",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "zones",
+            "",
+            "Where the tracker looks for the ball.",
+            &[
+                "nativePixelsPerMeter",
+                "nativeStartZoneMin",
+                "nativeStartZoneMax",
+                "nativeTrackZoneMin",
+                "nativeTrackZoneMax",
+                "nativeRoiMin",
+                "nativeRoiMax",
+                "nativeShowMask",
+            ],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "putting-window",
+        title: "Camera window",
+        parent: "putting",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "window",
+            "",
+            "",
+            &["autoHidePutting", "keepCamOnTop"],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "putting-external",
+        title: "External app",
+        parent: "putting",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "ext",
+            "",
+            "",
+            &[
+                "useNativePutting",
+                "ballColor",
+                "puttingExePath",
+                "puttingExeArgs",
+                "hideConsoleWindow",
+                "hideExeLogs",
+            ],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "replay",
+        title: "Shot Replay",
+        parent: "",
+        icon: "play",
+        list_group: "computer",
+        segment: "",
+        update_card: false,
+        groups: &[
+            grp(
+                "open",
+                "",
+                "",
+                &["autoOpenReplay", "replayShowIn", "replayView", "replayWaitForBoth"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "on-video",
+                "On the video",
+                "",
+                &["showBallTracer", "showClubheadOverlay", "showQualityBadge"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "layout",
+                "Layout",
+                "",
+                &[],
+                &[nav("replay-stats", "Replay stats"), nav("replay-popup", "Video popup")],
+                "",
+                false,
+            ),
+        ],
+    },
+    PageDef {
+        id: "replay-stats",
+        title: "Replay stats",
+        parent: "replay",
+        icon: "",
+        list_group: "",
+        segment: "replayStatsSize",
+        update_card: false,
+        groups: &[grp(
+            "values",
+            "",
+            "Drag ≡ to change the order.",
+            &["replayStatsValues"],
+            &[],
+            "",
+            true,
+        )],
+    },
+    PageDef {
+        id: "replay-popup",
+        title: "Video popup",
+        parent: "replay",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "popup",
+            "",
+            "",
+            &["popupView", "popupLayout", "popupLinger", "popupCorner", "popupScale"],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "lastshot",
+        title: "Last Shot Window",
+        parent: "",
+        icon: "chart",
+        list_group: "computer",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "window",
+            "",
+            "",
+            &[
+                "lastShotOpenAtStart",
+                "lastShotShowVideos",
+                "lastShotVideo",
+                "lastShotLoops",
+                "lastShotFlightLine",
+                "lastShotOptimizer",
+                "lastShotKeepMissing",
+            ],
+            &[nav("lastshot-layout", "Layout"), nav("lastshot-values", "Values")],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "lastshot-layout",
+        title: "Layout",
+        parent: "lastshot",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "layout",
+            "",
+            "",
+            &[
+                "lastShotArrangement",
+                "lastShotPlace0",
+                "lastShotPlace1",
+                "lastShotPlace2",
+                "lastShotPlace3",
+            ],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "lastshot-values",
+        title: "Values",
+        parent: "lastshot",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "values",
+            "",
+            "Drag ≡ to change the order. On the computer.",
+            &["lastShotValues"],
+            &[],
+            "",
+            true,
+        )],
+    },
+    PageDef {
+        id: "home",
+        title: "Home Screen",
+        parent: "",
+        icon: "home",
+        list_group: "computer",
+        segment: "",
+        update_card: false,
+        groups: &[
+            grp(
+                "panel",
+                "Last shot panel",
+                "",
+                &["homePanelDensity"],
+                &[nav("home-panel-values", "Panel values")],
+                "",
+                false,
+            ),
+            grp(
+                "table",
+                "Shot data table",
+                "",
+                &["homeTableDensity"],
+                &[nav("home-table-values", "Table values")],
+                "",
+                false,
+            ),
+            grp(
+                "cards",
+                "Cards",
+                "",
+                &["cardsState"],
+                &[],
+                "",
+                false,
+            ),
+        ],
+    },
+    PageDef {
+        id: "home-panel-values",
+        title: "Panel values",
+        parent: "home",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "values",
+            "",
+            "Drag ≡ to change the order. On the computer.",
+            &["homePanelValues"],
+            &[],
+            "",
+            true,
+        )],
+    },
+    PageDef {
+        id: "home-table-values",
+        title: "Table values",
+        parent: "home",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "values",
+            "",
+            "Drag ≡ to change the order. On the computer.",
+            &["homeTableValues"],
+            &[],
+            "",
+            true,
+        )],
+    },
+    PageDef {
+        id: "storage",
+        title: "Shots & Storage",
+        parent: "",
+        icon: "folder",
+        list_group: "computer",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "shots",
+            "",
+            "",
+            &[
+                "autoDownloadVideos",
+                "groupShotsBySession",
+                "autoLoadShotHistory",
+                "exportPath",
+            ],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "app",
+        title: "App",
+        parent: "",
+        icon: "gear",
+        list_group: "computer",
+        segment: "",
+        update_card: true,
+        groups: &[grp(
+            "app",
+            "",
+            "",
+            &[
+                "appTheme",
+                "darkTheme",
+                "contrastLevel",
+                "uiScale",
+                "updateChannel",
+                "decodeHardware",
+                "encodeHardware",
+            ],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "advanced",
+        title: "Advanced",
+        parent: "",
+        icon: "tool",
+        list_group: "computer",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "debug",
+            "",
+            "",
+            &[
+                "debugConsole",
+                "logLevel",
+                "rotateLog",
+                "backupLog",
+                "pretendSquareGolf",
+            ],
+            &[],
+            "",
+            false,
+        )],
+    },
+    PageDef {
+        id: "device-lastshot-values",
+        title: "Last Shot values",
+        parent: "this-phone",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "values",
+            "",
+            "Drag ≡ to change the order. Saved in this browser only.",
+            &[],
+            &[],
+            "device-lastshot",
+            true,
+        )],
+    },
+    PageDef {
+        id: "device-table-values",
+        title: "Shot rows",
+        parent: "this-phone",
+        icon: "",
+        list_group: "",
+        segment: "",
+        update_card: false,
+        groups: &[grp(
+            "values",
+            "",
+            "Drag ≡ to change the order. Saved in this browser only.",
+            &[],
+            &[],
+            "device-table",
+            true,
+        )],
+    },
+];
+
+/// The layout, for the read model and the tests.
+pub fn layout() -> &'static [PageDef] {
+    &LAYOUT
 }
 
 /// The default document, for the restore buttons' defaults.
@@ -2716,7 +3567,7 @@ fn row(spec: &Spec, document: &Value, secure: bool, pureplay_active: bool) -> Fi
             other => !other.is_null(),
         };
         Some(FieldValue::Text(
-            if set { "Set" } else { "Not set" }.to_string(),
+            if set { "Saved" } else { "Not set" }.to_string(),
         ))
     } else {
         Some(value)
@@ -2954,6 +3805,217 @@ use crate::web::dto;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The redesign's placement contract, the one the page script renders
+    /// from: every row of the table has exactly one place on the pages, every
+    /// place names a real row, every nav row and parent names a real page,
+    /// every value-list row has its own list page, the main list carries the
+    /// ten top-level pages, and no two rows that can be on screen together
+    /// share a name on one page (sentence-case names, no colons).
+    #[test]
+    fn every_spec_row_has_a_place_on_the_page() {
+        let layout = layout();
+        let specs = specs();
+        let page_ids: Vec<&str> = layout.iter().map(|p| p.id).collect();
+        let spec_ids: Vec<&str> = specs.iter().map(|s| s.id).collect();
+
+        // The main list: This Phone, the three core pages, then the six
+        // computer pages, in that order.
+        let list: Vec<&str> = layout
+            .iter()
+            .filter(|p| !p.list_group.is_empty())
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(
+            list,
+            vec![
+                "this-phone",
+                "monitor",
+                "simulator",
+                "putting",
+                "replay",
+                "lastshot",
+                "home",
+                "storage",
+                "app",
+                "advanced",
+            ],
+            "the main list carries the ten top-level pages in order"
+        );
+        for group in ["device", "core", "computer"] {
+            assert!(
+                layout.iter().any(|p| p.list_group == group),
+                "the main list has no {group} group"
+            );
+        }
+
+        // Every row of the table has exactly one place; every place a row.
+        let mut placed: Vec<(&str, &str, &GroupDef)> = Vec::new();
+        for page in layout {
+            assert!(page_ids.contains(&page.id));
+            for g in page.groups {
+                for field in g.fields {
+                    placed.push((page.id, field, g));
+                }
+            }
+            // A segmented row lives on its page too.
+            if !page.segment.is_empty() {
+                let host = page
+                    .groups
+                    .iter()
+                    .find(|g| g.fields.contains(&page.segment))
+                    .unwrap_or(&page.groups[0]);
+                placed.push((page.id, page.segment, host));
+            }
+        }
+        for spec in specs {
+            let hits: Vec<&(&str, &str, &GroupDef)> =
+                placed.iter().filter(|(_, id, _)| *id == spec.id).collect();
+            assert_eq!(
+                hits.len(),
+                1,
+                "the row {} has {} places on the pages",
+                spec.id,
+                hits.len()
+            );
+            // A value list draws as a Shown/Hidden list on its own page.
+            if matches!(spec.kind, Kind::ValueList { .. }) {
+                assert!(
+                    hits[0].2.list,
+                    "the value list {} is not on a list page",
+                    spec.id
+                );
+            }
+        }
+        for (page, field, _) in &placed {
+            assert!(
+                spec_ids.contains(field),
+                "the page {page} places the unknown row {field}"
+            );
+        }
+
+        // Every nav row and parent names a real page; a subpage's parent is
+        // a top-level page or itself a subpage (never a subpage's subpage
+        // more than one level, which the Back bar could not walk).
+        for page in layout {
+            if !page.parent.is_empty() {
+                assert!(
+                    page_ids.contains(&page.parent),
+                    "the page {} has the missing parent {}",
+                    page.id,
+                    page.parent
+                );
+                let parent = layout.iter().find(|p| p.id == page.parent).unwrap();
+                assert!(
+                    !parent.list_group.is_empty(),
+                    "the page {} hangs under another subpage",
+                    page.id
+                );
+            }
+            for g in page.groups {
+                for nav in g.navs {
+                    assert!(
+                        page_ids.contains(&nav.page),
+                        "the page {} navs to the missing page {}",
+                        page.id,
+                        nav.page
+                    );
+                }
+            }
+        }
+
+        // Names: sentence case without colons, and no two rows that can be
+        // on screen together share a name on one page. Whether two rows can
+        // be on screen together is read from the table itself: the monitor
+        // condition and the `when` predicate are evaluated over sample
+        // settings (every active monitor, the connection modes the
+        // conditions ask about), so a pair that never shows together — the
+        // two "Model" rows of different units — is allowed to repeat.
+        let configs = sample_configs();
+        for page in layout {
+            let mut names: Vec<(&str, &str, Option<&Spec>)> = Vec::new();
+            for g in page.groups {
+                for field in g.fields {
+                    let spec = specs.iter().find(|s| s.id == *field).unwrap();
+                    assert!(
+                        !spec.label.contains(':'),
+                        "the row {} keeps a colon in its name",
+                        spec.id
+                    );
+                    names.push((spec.label, spec.id, Some(spec)));
+                }
+                for nav in g.navs {
+                    names.push((nav.label, nav.page, None));
+                }
+            }
+            for (i, (name_a, id_a, spec_a)) in names.iter().enumerate() {
+                for (name_b, id_b, spec_b) in &names[i + 1..] {
+                    if name_a != name_b {
+                        continue;
+                    }
+                    let both = configs
+                        .iter()
+                        .any(|settings| visible(*spec_a, settings) && visible(*spec_b, settings));
+                    if both {
+                        panic!(
+                            "the page {} shows two rows named {name_a:?} ({id_a}, {id_b})",
+                            page.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A row shows when its monitor is the active one (or none) and its
+    /// `when` predicate accepts the settings — the read model's own rule.
+    fn visible(spec: Option<&Spec>, settings: &AppSettings) -> bool {
+        match spec {
+            None => true,
+            Some(spec) => {
+                (spec.monitor.is_none()
+                    || spec.monitor == Some(settings.monitors.active_monitor))
+                    && spec.when.is_none_or(|when| when(settings))
+            }
+        }
+    }
+
+    /// The settings shapes the row conditions ask about: every active
+    /// monitor, and the Rapsodo connection modes the conditions branch on.
+    fn sample_configs() -> Vec<AppSettings> {
+        use crate::launch_monitor::mlm2pro::ConnectionMode;
+        let mut configs = Vec::new();
+        for kind in [
+            LaunchMonitorKind::Mlm2Pro,
+            LaunchMonitorKind::Mlm2xPro,
+            LaunchMonitorKind::Sgo,
+        ] {
+            let mut settings = AppSettings::default();
+            settings.monitors.active_monitor = kind;
+            configs.push(settings.clone());
+            for mode in [
+                ConnectionMode::NativeWifi,
+                ConnectionMode::Usb,
+                ConnectionMode::ThirdPartyBle,
+            ] {
+                let mut wifi = settings.clone();
+                wifi.monitors.mlm2pro.connection_mode = mode;
+                configs.push(wifi.clone());
+                let mut local = wifi.clone();
+                local.monitors.mlm2pro.native_wifi.wifi_mode =
+                    crate::launch_monitor::mlm2pro::WifiMode::LocalNetwork;
+                configs.push(local);
+                let mut direct = wifi;
+                direct.monitors.mlm2pro.native_wifi.wifi_mode =
+                    crate::launch_monitor::mlm2pro::WifiMode::DirectAp;
+                configs.push(direct);
+            }
+            let mut custom = settings.clone();
+            custom.open_connect.simulator = Simulator::Custom;
+            configs.push(custom);
+        }
+        configs
+    }
 
     /// Every leaf of the settings document is a row of the table or an
     /// exclusion with one of the five reasons, and every row's pointer

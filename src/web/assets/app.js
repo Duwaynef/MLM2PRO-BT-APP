@@ -209,8 +209,16 @@ function showPage(name) {
     $(`page-${tab}`).hidden = tab !== name;
   }
   // The settings model loads when the page opens, not with every shot.
-  if (name === "settings") fetchSettings();
+  if (name === "settings") {
+    fetchSettings();
+    if (settingsModel) renderSettingsTab();
+  }
 }
+
+// The split view is a width decision: follow the window like the mockup.
+window.addEventListener("resize", () => {
+  if (page === "settings") applySettingsPanes();
+});
 
 // ── HTTPS handoff ──────────────────────────────────────────────────────────
 
@@ -518,9 +526,7 @@ function action(payload) {
       if (!response.ok) {
         toast(body.error || "That change was refused.");
         // A refused change must not leave the control on the refused value.
-        lastSettings = "";
-        renderSettings.force = true;
-        renderSettings();
+        refreshSettingsUI();
       }
       // Any write can move the settings (the Home card's Auto Close is one);
       // the model reloads while the Settings page is open.
@@ -528,8 +534,7 @@ function action(payload) {
     })
     .catch(() => {
       setLive(false, "Reconnecting…");
-      lastSettings = "";
-      renderSettings();
+      refreshSettingsUI();
       scheduleReconnect();
     });
 }
@@ -945,213 +950,10 @@ function playable(video) {
   return video.status === "ready" || video.status === "downloading";
 }
 
-function settingRow(field, handoffNote) {
-  const row = element("div", "setting-row");
-  const label = element("label", "", field.label);
-  let control;
-  // A locked row ("Set on the computer") or an HTTPS-only row over plain
-  // HTTP: shown with the reason, no value. The label stays: it names what
-  // the row is about.
-  if (field.value === null) {
-    control = element("div", "setting-locked", field.note || "Open this page over HTTPS to change this");
-    row.appendChild(label);
-    row.appendChild(control);
-    // A secure row met over plain HTTP: offer to continue over HTTPS, signed
-    // in on this same device, when the computer can answer on the secure
-    // side. The certificate note rides under the first such link only.
-    if (field.secure && httpsHandoffAvailable()) {
-      row.appendChild(handoffRow("Continue over HTTPS", handoffNote === true));
-    }
-    return row;
-  }
-  if (field.kind === "valuelist") {
-    row.classList.add("wide");
-    row.appendChild(label);
-    row.appendChild(valueListControl(field));
-    if (field.note) row.appendChild(element("div", "setting-note", field.note));
-    addReset(row, field);
-    return row;
-  }
-  if (field.kind === "text") {
-    control = element("input");
-    control.type = "text";
-    control.value = "";
-    if (field.write_only) control.placeholder = field.value ?? "";
-    control.addEventListener("change", () => {
-      const value = control.value;
-      if (value) {
-        confirmWrite(field, () => action({ action: "setSetting", id: field.id, value: { text: value } }));
-      }
-    });
-    control.id = `setting-${field.id}`;
-    label.htmlFor = control.id;
-    row.appendChild(label);
-    row.appendChild(control);
-    if (field.note) row.appendChild(element("div", "setting-note", field.note));
-    addReset(row, field);
-    return row;
-  }
-  if (field.kind === "choice") {
-    control = element("select");
-    for (const option of field.options) {
-      const node = element("option", "", option.label);
-      node.value = option.value;
-      node.selected = option.value === field.value;
-      control.appendChild(node);
-    }
-    control.addEventListener("change", () => {
-      const value = control.value;
-      confirmWrite(field, () => action({ action: "setSetting", id: field.id, value: { text: value } }));
-    });
-  } else if (field.kind === "bool") {
-    row.classList.add("check");
-    const wrap = element("div", "check-row");
-    control = element("input");
-    control.type = "checkbox";
-    control.id = `setting-${field.id}`;
-    control.checked = field.value === true;
-    const text = element("span", "", field.label);
-    label.remove();
-    wrap.appendChild(control);
-    wrap.appendChild(text);
-    control.addEventListener("change", () => {
-      const checked = control.checked;
-      confirmWrite(field, () => action({ action: "setSetting", id: field.id, value: { bool: checked } }));
-    });
-    row.appendChild(wrap);
-    if (field.note) row.appendChild(element("div", "setting-note", field.note));
-    addReset(row, field);
-    return row;
-  } else {
-    control = element("input");
-    control.type = "number";
-    control.step = "any";
-    control.value = String(field.value ?? 0);
-    control.addEventListener("change", () => {
-      const value = Number(control.value);
-      if (Number.isFinite(value)) {
-        confirmWrite(field, () => action({ action: "setSetting", id: field.id, value: { number: value } }));
-      }
-    });
-  }
-  control.id = `setting-${field.id}`;
-  label.htmlFor = control.id;
-  row.appendChild(label);
-  row.appendChild(control);
-  if (field.note) row.appendChild(element("div", "setting-note", field.note));
-  addReset(row, field);
-  return row;
-}
-
-// The restore button every desktop row has: shown while the value differs
-// from the default document's, sending the default back like any write.
-function addReset(row, field) {
-  if (field.default === null || field.default === undefined) return;
-  if (JSON.stringify(field.default) === JSON.stringify(field.value)) return;
-  const button = element("button", "button reset-button", "Reset");
-  button.type = "button";
-  button.title = "Put back the default value";
-  button.addEventListener("click", () => {
-    confirmWrite(field, () =>
-      action({
-        action: "setSetting",
-        id: field.id,
-        value: actionValueFor(field.default),
-      }),
-    );
-  });
-  row.appendChild(button);
-}
-
-// One value list (the Last Shot window's, the two Home cards'): the same
-// component for all of them — a tick per value, up and down for the order,
-// and Big/Normal where the list carries it.
-function valueListControl(field) {
-  const list = element("div", "value-list");
-  const current = Array.isArray(field.value) ? field.value.slice() : [];
-  const byId = new Map(current.map((entry) => [entry.id, entry]));
-  const send = (entries) => {
-    confirmWrite(field, () =>
-      action({
-        action: "setSetting",
-        id: field.id,
-        value: { list: entries.map((entry) => ({ id: entry.id, big: entry.big })) },
-      }),
-    );
-  };
-  const rest = field.options.filter((option) => !byId.has(option.value));
-  const rows = [
-    ...current.map((entry) => ({
-      option: field.options.find((o) => o.value === entry.id) || { value: entry.id, label: entry.id },
-      entry,
-    })),
-    ...rest.map((option) => ({ option, entry: null })),
-  ];
-  rows.forEach((item, index) => {
-    const itemRow = element("div", "value-item");
-    const tick = element("input");
-    tick.type = "checkbox";
-    tick.checked = item.entry !== null;
-    tick.id = `setting-${field.id}-${item.option.value}`;
-    const name = element("label", "", item.option.label);
-    name.htmlFor = tick.id;
-    itemRow.appendChild(tick);
-    itemRow.appendChild(name);
-    if (item.entry !== null) {
-      const up = element("button", "button value-move", "↑");
-      up.type = "button";
-      up.title = "Move up";
-      up.addEventListener("click", () => {
-        if (index === 0) return;
-        const next = current.slice();
-        [next[index - 1], next[index]] = [next[index], next[index - 1]];
-        send(next);
-      });
-      const down = element("button", "button value-move", "↓");
-      down.type = "button";
-      down.title = "Move down";
-      down.addEventListener("click", () => {
-        if (index >= current.length - 1) return;
-        const next = current.slice();
-        [next[index + 1], next[index]] = [next[index], next[index + 1]];
-        send(next);
-      });
-      itemRow.appendChild(up);
-      itemRow.appendChild(down);
-      if (field.big) {
-        const big = element(
-          "button",
-          "button value-big" + (item.entry.big ? " selected" : ""),
-          item.entry.big ? "Big" : "Normal",
-        );
-        big.type = "button";
-        big.addEventListener("click", () => {
-          const next = current.slice();
-          next[index] = { id: next[index].id, big: !next[index].big };
-          send(next);
-        });
-        itemRow.appendChild(big);
-      }
-    }
-    tick.addEventListener("change", () => {
-      let next;
-      if (tick.checked) {
-        next = current.concat([{ id: item.option.value, big: false }]);
-      } else {
-        next = current.filter((entry) => entry.id !== item.option.value);
-      }
-      send(next);
-    });
-    list.appendChild(itemRow);
-  });
-  return list;
-}
-
 // The settings model is its own load: the page fetches it when Settings is
 // opened, after a write, and when the computer's settings revision moves —
 // not with every shot.
 let settingsModel = null;
-let lastSettings = "";
 let settingsLoading = false;
 
 async function fetchSettings() {
@@ -1169,8 +971,7 @@ async function fetchSettings() {
     }
     if (!response.ok) throw new Error("settings");
     settingsModel = await response.json();
-    lastSettings = "";
-    if (page === "settings") renderSettings();
+    if (page === "settings") refreshSettingsUI();
   } catch {
     // The connection watchdog owns the retry; the page keeps what it has.
   } finally {
@@ -1188,96 +989,655 @@ function actionValueFor(value) {
   return { text: value };
 }
 
-// Which sections this device keeps collapsed: the page's own memory, like
-// the automatic-video preference. Collapsed by default.
-const COLLAPSED_KEY = "mlm2pro-settings-collapsed";
-function collapsedSections() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || "null");
-    return Array.isArray(raw) ? new Set(raw) : null; // null: not decided yet
-  } catch {
-    return null;
+// ── The settings pages: the main list, the pages, and the history between
+// them. Everything the page draws comes from the computer's layout table
+// (`settingsModel.pages`) and its typed rows (`settingsModel.sections`), so
+// the placement is data and the script never guesses. Live updates redraw
+// values in place: the user is never thrown off the open page, loses the
+// scroll position or loses typed text.
+
+let settingsView = null; // the open page's id, or null for the main list
+let settingsSearch = "";
+let settingsHighlight = null; // a field id a search result asked to highlight
+
+// The rows this browser keeps for itself, captured once at boot: the page
+// moves them into the This Phone pages and back out again, and the
+// references (with their listeners) survive every render.
+const settingsTemplates = {
+  look: $("device-look-template"),
+  videos: $("device-videos-template"),
+  deviceLastshot: $("device-lastshot-template"),
+  deviceTable: $("device-table-template"),
+  update: $("update-card-template"),
+};
+
+// The icon set the list rows carry, one path per name (the mockup's set).
+const SETTINGS_ICONS = {
+  phone: '<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/>',
+  radar: '<circle cx="12" cy="12" r="2"/><path d="M16 8a6 6 0 0 1 0 8M8 16a6 6 0 0 1 0-8M19 5a10 10 0 0 1 0 14M5 19A10 10 0 0 1 5 5"/>',
+  sim: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  putt: '<path d="M8 21V3l10 4-10 4"/><ellipse cx="11" cy="21" rx="7" ry="1"/>',
+  play: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9l5 3-5 3z"/>',
+  chart: '<path d="M4 20V11M10 20V4M16 20v-7M22 20H2"/>',
+  home: '<path d="M4 11l8-7 8 7v9H4z"/>',
+  folder: '<path d="M3 6h6l2 3h10v10H3z"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M6 6l2 2M16 16l2 2M6 18l2-2M16 8l2-2"/>',
+  tool: '<path d="M14 6a4 4 0 0 0 5 5l-9 9-4-4 9-9"/>',
+};
+
+function settingsIcon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const inner = document.createElementNS("http://www.w3.org/2000/svg", "g");
+  for (const part of SETTINGS_ICONS[name] ? parseSvgParts(SETTINGS_ICONS[name]) : []) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", part.tag);
+    for (const [key, value] of Object.entries(part.attrs)) node.setAttribute(key, value);
+    inner.appendChild(node);
   }
-}
-function sectionCollapsed(section, remembered) {
-  // First visit on this device: everything starts collapsed, and the choice
-  // is written so the page remembers it.
-  if (remembered === null) return true;
-  return remembered.has(section.id);
-}
-function rememberSection(section, collapsed) {
-  const remembered = collapsedSections() || new Set();
-  if (collapsed) remembered.add(section.id);
-  else remembered.delete(section.id);
-  localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...remembered]));
+  svg.appendChild(inner);
+  return svg;
 }
 
-let settingsSearch = "";
-function renderSettings() {
-  if (!settingsModel) return;
-  const serialized = JSON.stringify(settingsModel);
-  if (serialized === lastSettings && !renderSettings.force) return;
-  lastSettings = serialized;
-  renderSettings.force = false;
-  const form = $("settings-form");
-  clear(form);
-  const remembered = collapsedSections();
-  const query = settingsSearch.trim().toLowerCase();
-  // The certificate note sits under the first handoff link of the page, not
-  // under every secure row's.
-  let handoffNote = httpsHandoffAvailable();
-  // The sections and their rows come from the computer's typed settings
-  // table; the page shows what the table lists and nothing else.
-  for (const section of settingsModel.sections) {
-    const matches = query
-      ? section.fields.filter((field) =>
-          [field.label, field.id, field.note, ...field.options.map((o) => o.label)]
-            .join(" ")
-            .toLowerCase()
-            .includes(query),
-        )
-      : section.fields;
-    if (query && matches.length === 0) continue;
-    const collapsed = query ? false : sectionCollapsed(section, remembered);
-    const block = element("section", "setting-section");
-    const head = element("button", "section-head");
-    head.type = "button";
-    head.setAttribute("aria-expanded", String(!collapsed));
-    head.appendChild(element("span", "section-arrow", collapsed ? "▸" : "▾"));
-    head.appendChild(element("span", "section-title", section.title || "Settings"));
-    if (query) head.appendChild(element("span", "section-count", `${matches.length}`));
-    head.addEventListener("click", () => {
-      const now = !sectionCollapsed(section, remembered);
-      rememberSection(section, now);
-      renderSettings.force = true;
-      renderSettings();
-    });
-    block.appendChild(head);
-    const body = element("div", "section-body");
-    body.hidden = collapsed;
-    for (const field of matches) {
-      const withNote = handoffNote && field.value === null && field.secure;
-      body.appendChild(settingRow(field, withNote));
-      if (withNote) handoffNote = false;
-    }
-    block.appendChild(body);
-    form.appendChild(block);
+// The icon paths are written as tiny markup in the table above; they are
+// split into attribute lists here and built node by node, so the page keeps
+// its textContent-only rule (no markup is ever injected into the document).
+function parseSvgParts(source) {
+  const parts = [];
+  const re = /<(rect|circle|path|ellipse|g)([^>]*)\/?>/g;
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    const attrs = {};
+    const attrRe = /([\w-]+)="([^"]*)"/g;
+    let attr;
+    while ((attr = attrRe.exec(match[2])) !== null) attrs[attr[1]] = attr[2];
+    parts.push({ tag: match[1], attrs });
   }
-  for (const input of form.querySelectorAll("input, select, button")) {
-    if (input.classList.contains("section-head")) continue;
+  return parts;
+}
+
+function fieldMap() {
+  const map = new Map();
+  if (!settingsModel) return map;
+  for (const section of settingsModel.sections) {
+    for (const field of section.fields) map.set(field.id, field);
+  }
+  return map;
+}
+
+function pageById(id) {
+  if (!settingsModel) return null;
+  return settingsModel.pages.find((page) => page.id === id) || null;
+}
+
+// The one-line summary a list row shows: the live values that say at a
+// glance what the page holds. Empty on a short landscape (the CSS hides it).
+function pageSummary(page) {
+  const fields = fieldMap();
+  const value = (id) => {
+    const field = fields.get(id);
+    if (!field) return "";
+    if (field.value === null || field.value === undefined) return "";
+    if (field.kind === "choice") {
+      const option = field.options.find((o) => o.value === field.value);
+      return option ? option.label : "";
+    }
+    if (field.kind === "bool") return field.value === true ? "On" : "Off";
+    return String(field.value);
+  };
+  switch (page.id) {
+    case "this-phone": {
+      const look = deviceLook();
+      const appearance = state ? state.appearance : null;
+      const level = appearance && Array.isArray(appearance.levels)
+        ? appearance.levels.find((l) => l.id === look.level)
+        : null;
+      const dark = look.dark === "light" ? "Light" : "Dark";
+      return `${dark} · ${level ? level.label : "Auto contrast"}`;
+    }
+    case "monitor": {
+      const model = value("rapsodoModel") || value("sgoModel");
+      const mode = value("mlm2proConnectionMode") || value("mlm2xproConnectionMode");
+      return [model, mode].filter(Boolean).join(" · ");
+    }
+    case "simulator": {
+      const name = value("simulator");
+      const auto = value("autoConnect") === "On" ? "Connects automatically" : "";
+      return [name, auto].filter(Boolean).join(" · ");
+    }
+    case "putting": {
+      const on = value("puttingEnabled") === "On";
+      return on ? "On · Built-in camera tracking" : "Off";
+    }
+    case "replay":
+      return value("autoOpenReplay") === "On"
+        ? "Opens after each shot"
+        : "Open after each shot";
+    case "lastshot":
+      return "Values, drawings, videos";
+    case "home":
+      return "Cards and shot table";
+    case "storage":
+      return value("groupShotsBySession") === "On" ? "Saved by session" : "One folder per shot";
+    case "app":
+      return "Theme, zoom, updates";
+    case "advanced":
+      return "Logs and troubleshooting";
+    default:
+      return "";
+  }
+}
+
+function renderSettingsList() {
+  const host = $("settings-list");
+  clear(host);
+  if (!settingsModel) return;
+  const query = settingsSearch.trim().toLowerCase();
+  if (query) {
+    renderSettingsResults(host, query);
+    return;
+  }
+  const groups = [
+    ["device", ""],
+    ["core", ""],
+    ["computer", "On the computer"],
+  ];
+  for (const [group, title] of groups) {
+    const pages = settingsModel.pages.filter((page) => page.list_group === group);
+    if (pages.length === 0) continue;
+    if (title) host.appendChild(element("div", "set-head", title));
+    else host.appendChild(element("div", "set-gap"));
+    const card = element("div", "set-group");
+    for (const page of pages) {
+      const row = element("button", "set-row" + (settingsView === page.id ? " sel" : ""));
+      row.type = "button";
+      if (page.icon) {
+        const icon = element("span", "set-icon");
+        icon.appendChild(settingsIcon(page.icon));
+        row.appendChild(icon);
+      }
+      const text = element("span", "set-text");
+      text.appendChild(element("span", "set-name", page.title));
+      const sub = pageSummary(page);
+      if (sub) text.appendChild(element("span", "set-sub", sub));
+      row.appendChild(text);
+      row.appendChild(element("span", "set-chev", "›"));
+      row.addEventListener("click", () => openSettingsPage(page.id, true));
+      card.appendChild(row);
+    }
+    host.appendChild(card);
+  }
+}
+
+// The search: every row of the computer's table plus this device's own rows,
+// each result saying where it lives; a tap opens that page and highlights
+// the row.
+function renderSettingsResults(host, query) {
+  const fields = fieldMap();
+  const results = [];
+  const locationOf = (fieldId) => {
+    for (const page of settingsModel.pages) {
+      for (const group of page.groups) {
+        if (group.fields.includes(fieldId)) return page.title;
+      }
+      if (page.segment === fieldId) return page.title;
+    }
+    return "Settings";
+  };
+  for (const section of settingsModel.sections) {
+    for (const field of section.fields) {
+      const haystack = [
+        field.label,
+        field.id,
+        field.note,
+        ...field.options.map((o) => o.label),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (haystack.includes(query)) {
+        results.push({
+          name: field.label,
+          where: locationOf(field.id),
+          field: field.id,
+          page: pageForField(field.id),
+        });
+      }
+    }
+  }
+  // This device's own rows are searchable too, though no computer row is.
+  for (const [name, where, page] of [
+    ["Theme", "This Phone", "this-phone"],
+    ["Dark or light", "This Phone", "this-phone"],
+    ["Contrast", "This Phone", "this-phone"],
+    ["Last Shot values", "This Phone", "device-lastshot-values"],
+    ["Shot rows", "This Phone", "device-table-values"],
+    ["Automatic videos", "This Phone", "this-phone"],
+  ]) {
+    if (name.toLowerCase().includes(query)) {
+      results.push({ name, where, field: null, page });
+    }
+  }
+  if (results.length === 0) {
+    host.appendChild(element("p", "message", "Nothing matches that search."));
+    return;
+  }
+  const card = element("div", "set-group");
+  for (const result of results.slice(0, 60)) {
+    const row = element("button", "set-row");
+    row.type = "button";
+    const text = element("span", "set-text");
+    text.appendChild(element("span", "set-name", result.name));
+    text.appendChild(element("span", "set-sub", result.where));
+    row.appendChild(text);
+    row.appendChild(element("span", "set-chev", "›"));
+    row.addEventListener("click", () => {
+      settingsHighlight = result.field;
+      openSettingsPage(result.page, true);
+    });
+    card.appendChild(row);
+  }
+  host.appendChild(card);
+}
+
+function pageForField(fieldId) {
+  for (const page of settingsModel.pages) {
+    for (const group of page.groups) {
+      if (group.fields.includes(fieldId)) return page.id;
+    }
+    if (page.segment === fieldId) return page.id;
+  }
+  return "this-phone";
+}
+
+// The open page's view: the list and the page, in the shell's two panes.
+function applySettingsPanes() {
+  const wide = window.innerWidth >= 700;
+  const shell = $("settings-shell");
+  shell.classList.toggle("split", wide && settingsView !== null);
+  const listPane = $("settings-list-pane");
+  const detailPane = $("settings-detail-pane");
+  if (wide) {
+    listPane.hidden = false;
+    detailPane.hidden = false;
+  } else {
+    listPane.hidden = settingsView !== null;
+    detailPane.hidden = settingsView === null;
+  }
+}
+
+function openSettingsPage(id, push) {
+  settingsView = id;
+  if (push) history.pushState({ mlm2proSettings: id }, "");
+  renderSettingsTab();
+}
+
+function closeSettingsPage() {
+  settingsView = null;
+  settingsHighlight = null;
+  renderSettingsTab();
+}
+
+// One entry the pages push is what the browser's Back (and the swipe) pops:
+// the popstate handler below walks it. The card popup pushes its own entries
+// and closes on them first, so the two never fight.
+window.addEventListener("popstate", (event) => {
+  const state = event.state;
+  if (state && state.mlm2proSettings !== undefined) {
+    settingsView = state.mlm2proSettings || null;
+    if (page === "settings") renderSettingsTab();
+    return;
+  }
+  if (page === "settings" && settingsView !== null) {
+    settingsView = null;
+    renderSettingsTab();
+  }
+});
+
+$("settings-back").addEventListener("click", () => {
+  if (settingsView === null) return;
+  const page = pageById(settingsView);
+  const back = page && page.parent ? page.parent : null;
+  if (back === null && settingsView !== null) {
+    // A top-level page: the entry the open pushed goes with the Back.
+    history.back();
+    return;
+  }
+  history.back();
+});
+
+function renderSettingsTab() {
+  if (!settingsModel) return;
+  applySettingsPanes();
+  renderSettingsList();
+  renderSettingsPage();
+  // Disabled while offline, like every other control on the page.
+  for (const input of document.querySelectorAll(
+    "#settings-list input, #settings-page input, #settings-page select, #settings-page button",
+  )) {
+    if (input.type === "search") continue;
     input.disabled = !live;
   }
-  // The automatic-videos preference is this device's own, not a row of the
-  // computer's table: a search over the table must not show it unmatched.
-  if (!query) renderAutoVideoSettings(form);
 }
-renderSettings.force = false;
+
+// Redraw the whole settings tab in place: values move, the open page stays,
+// the scroll positions and the focused control survive the redraw.
+function refreshSettingsUI() {
+  if (page !== "settings") return;
+  const listScroll = $("settings-list-pane").scrollTop;
+  const detailScroll = $("settings-detail-pane").scrollTop;
+  const focused = document.activeElement;
+  const focusedId = focused && focused.id ? focused.id : null;
+  const focusedValue =
+    focused && "value" in focused ? focused.value : null;
+  renderSettingsTab();
+  $("settings-list-pane").scrollTop = listScroll;
+  $("settings-detail-pane").scrollTop = detailScroll;
+  if (focusedId) {
+    const again = $(focusedId);
+    if (again && focusedValue !== null && "value" in again) again.value = focusedValue;
+    if (again && typeof again.focus === "function") again.focus();
+  }
+}
 
 $("settings-search").addEventListener("input", () => {
   settingsSearch = $("settings-search").value;
-  renderSettings.force = true;
-  renderSettings();
+  renderSettingsList();
 });
+
+// ── One page of the settings shell ──────────────────────────────────────────
+// The groups of the layout table, in order: a heading (or a gap when the
+// design has none), the inset card of rows, the one-line footnote. Rows are
+// drawn from the computer's typed fields; the device's own rows are the
+// static templates the page moves in.
+
+function renderSettingsPage() {
+  const host = $("settings-page");
+  clear(host);
+  if (!settingsModel) return;
+  const page = pageById(settingsView);
+  if (!page) {
+    // Split view with nothing selected: the nav shows no stale page.
+    $("settings-title").textContent = "";
+    $("settings-back").hidden = true;
+    return;
+  }
+  // The Back bar: named after the parent, "Settings" from a top-level page.
+  const parent = page.parent ? pageById(page.parent) : null;
+  const back = $("settings-back");
+  $("settings-back-label").textContent = parent ? parent.title : "Settings";
+  const wide = window.innerWidth >= 700;
+  back.hidden = wide && !parent;
+  $("settings-title").textContent = page.title;
+  const fields = fieldMap();
+  // A segmented row first (the replay stats' size), then the groups.
+  if (page.segment) {
+    const field = fields.get(page.segment);
+    if (field) host.appendChild(segmentRow(field));
+  }
+  for (const group of page.groups) {
+    if (group.title) host.appendChild(element("div", "set-head", group.title));
+    else host.appendChild(element("div", "set-gap"));
+    // A value list brings its own Shown / Hidden cards; the device's lists
+    // are the static templates the page moves in.
+    if (group.list) {
+      if (group.device === "device-lastshot") {
+        host.appendChild(settingsTemplates.deviceLastshot);
+        renderDeviceDisplay();
+      } else if (group.device === "device-table") {
+        host.appendChild(settingsTemplates.deviceTable);
+        renderDeviceDisplay();
+      }
+      for (const id of group.fields) {
+        const field = fields.get(id);
+        if (!field) continue; // the condition hides it on the computer
+        host.appendChild(valueListView(
+          field.options,
+          Array.isArray(field.value) ? field.value : [],
+          field.big,
+          (entries) =>
+            confirmWrite(field, () =>
+              action({
+                action: "setSetting",
+                id: field.id,
+                value: { list: entries.map((e) => ({ id: e.id, big: e.big })) },
+              }),
+            ),
+        ));
+        addListReset(host, field);
+      }
+      if (group.note) host.appendChild(element("div", "set-foot", group.note));
+      continue;
+    }
+    const card = element("div", "set-group");
+    if (group.device === "look") {
+      card.appendChild(settingsTemplates.look);
+      renderDeviceLook();
+    } else if (group.device === "videos") {
+      card.appendChild(settingsTemplates.videos);
+      syncAutoVideoControls();
+    }
+    for (const id of group.fields) {
+      const field = fields.get(id);
+      if (!field) continue; // the condition hides it on the computer
+      card.appendChild(settingRow(field));
+    }
+    for (const nav of group.navs) {
+      card.appendChild(navRow(nav, page));
+    }
+    host.appendChild(card);
+    if (group.note) host.appendChild(element("div", "set-foot", group.note));
+  }
+  if (page.update_card) host.appendChild(settingsTemplates.update);
+  // A search result asked for a highlight: bring the row to the eye once.
+  if (settingsHighlight) {
+    const row = host.querySelector(`[data-field="${settingsHighlight}"]`);
+    if (row) {
+      row.classList.add("flash");
+      row.scrollIntoView({ block: "center" });
+      setTimeout(() => row.classList.remove("flash"), 1600);
+    }
+    settingsHighlight = null;
+  }
+}
+
+// A row of the page: name on the left, the control on the right. Bool is a
+// switch, choice the native select, number and text editable in place, the
+// write-only password a Saved / Not set tap-to-edit, a locked row the
+// computer's own words, and an HTTPS-only row met over plain HTTP offers to
+// continue over HTTPS. Every row that differs from the default carries the
+// ↺ that puts the default back.
+function settingRow(field) {
+  const row = element("div", "set-row" + (field.kind === "bool" ? " check" : ""));
+  row.dataset.field = field.id;
+  const name = element("span", "set-row-name", field.label);
+  row.appendChild(name);
+  if (field.value === null) {
+    // Locked, or HTTPS-only over plain HTTP (a write-only password meets
+    // this first): shown with the reason, and the offer to continue over
+    // HTTPS when the computer answers on the secure side.
+    row.appendChild(element("span", "set-locked", field.note || "Set on the computer"));
+    if (field.secure && httpsHandoffAvailable()) {
+      row.appendChild(handoffRow("Continue over HTTPS", true));
+    }
+    return row;
+  }
+  if (field.write_only) {
+    // A password: the value never goes back out; the page says what the
+    // computer holds (Saved / Not set) and the tap edits a fresh one.
+    const wrap = element("span", "set-plain-wrap");
+    wrap.appendChild(
+      element("span", "set-plain", typeof field.value === "string" ? field.value : "Not set"),
+    );
+    const edit = element("button", "set-value-link", "Change");
+    edit.addEventListener("click", () => {
+      const input = element("input");
+      input.type = "text";
+      input.id = `setting-${field.id}`;
+      row.replaceChild(input, edit);
+      input.focus();
+      input.addEventListener("change", () => {
+        const value = input.value;
+        if (value) {
+          confirmWrite(field, () =>
+            action({ action: "setSetting", id: field.id, value: { text: value } }),
+          );
+        }
+        refreshSettingsUI();
+      });
+    });
+    row.appendChild(wrap);
+    row.appendChild(edit);
+    if (field.note) row.appendChild(element("div", "set-note", field.note));
+    return row;
+  }
+  if (field.kind === "bool") {
+    const sw = element("button", "set-switch" + (field.value === true ? " on" : ""));
+    sw.type = "button";
+    sw.setAttribute("role", "switch");
+    sw.setAttribute("aria-checked", String(field.value === true));
+    sw.setAttribute("aria-label", field.label);
+    sw.addEventListener("click", () => {
+      const next = field.value !== true;
+      confirmWrite(field, () =>
+        action({ action: "setSetting", id: field.id, value: { bool: next } }),
+      );
+    });
+    row.appendChild(sw);
+  } else if (field.kind === "choice") {
+    const select = element("select");
+    select.id = `setting-${field.id}`;
+    for (const option of field.options) {
+      const node = element("option", "", option.label);
+      node.value = option.value;
+      node.selected = option.value === field.value;
+      select.appendChild(node);
+    }
+    select.addEventListener("change", () => {
+      const value = select.value;
+      confirmWrite(field, () =>
+        action({ action: "setSetting", id: field.id, value: { text: value } }),
+      );
+    });
+    row.appendChild(select);
+  } else if (field.kind === "number") {
+    const input = element("input");
+    input.type = "number";
+    input.step = "any";
+    input.id = `setting-${field.id}`;
+    input.value = String(field.value ?? 0);
+    input.addEventListener("change", () => {
+      const value = Number(input.value);
+      if (Number.isFinite(value)) {
+        confirmWrite(field, () =>
+          action({ action: "setSetting", id: field.id, value: { number: value } }),
+        );
+      }
+    });
+    row.appendChild(input);
+  } else {
+    const input = element("input");
+    input.type = "text";
+    input.id = `setting-${field.id}`;
+    input.value = String(field.value ?? "");
+    input.addEventListener("change", () => {
+      const value = input.value;
+      if (value) {
+        confirmWrite(field, () =>
+          action({ action: "setSetting", id: field.id, value: { text: value } }),
+        );
+      }
+    });
+    row.appendChild(input);
+  }
+  // The ↺ sits beside the value, before the footnote under the row.
+  addReset(row, field);
+  if (field.note) row.appendChild(element("div", "set-note", field.note));
+  return row;
+}
+
+// The ↺ every row that differs from the default carries: at least a 44 px
+// touch target, putting the default back like any write.
+function addReset(row, field) {
+  if (field.default === null || field.default === undefined) return;
+  if (JSON.stringify(field.default) === JSON.stringify(field.value)) return;
+  const button = element("button", "reset-round", "↺");
+  button.type = "button";
+  button.title = "Put back the default value";
+  button.setAttribute("aria-label", `Put back the default for ${field.label}`);
+  button.addEventListener("click", () => {
+    confirmWrite(field, () =>
+      action({
+        action: "setSetting",
+        id: field.id,
+        value: actionValueFor(field.default),
+      }),
+    );
+  });
+  row.appendChild(button);
+}
+
+// The value list page's ↺, under the list: the whole list back to the
+// default document's, in its own little card.
+function addListReset(host, field) {
+  if (field.default === null || field.default === undefined) return;
+  if (JSON.stringify(field.default) === JSON.stringify(field.value)) return;
+  const card = element("div", "set-group");
+  const row = element("div", "set-row");
+  row.appendChild(element("span", "set-row-name", "Put back the default list"));
+  const button = element("button", "reset-round", "↺");
+  button.type = "button";
+  button.title = "Put back the default values";
+  button.addEventListener("click", () => {
+    confirmWrite(field, () =>
+      action({
+        action: "setSetting",
+        id: field.id,
+        value: actionValueFor(field.default),
+      }),
+    );
+  });
+  row.appendChild(button);
+  card.appendChild(row);
+  host.appendChild(card);
+}
+
+// A nav row: the name on the left, a chevron on the right, the page opens.
+function navRow(nav, page) {
+  const row = element("button", "set-row");
+  row.type = "button";
+  row.appendChild(element("span", "set-row-name", nav.label));
+  row.appendChild(element("span", "set-chev", "›"));
+  row.addEventListener("click", () => openSettingsPage(nav.page, true));
+  return row;
+}
+
+// The three-way segmented control (the replay stats' size).
+function segmentRow(field) {
+  const wrap = element("div", "set-segment-wrap");
+  const seg = element("div", "segmented");
+  seg.setAttribute("role", "group");
+  seg.setAttribute("aria-label", field.label);
+  for (const option of field.options) {
+    const button = element(
+      "button",
+      "seg" + (option.value === field.value ? " selected" : ""),
+      option.label,
+    );
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(option.value === field.value));
+    button.addEventListener("click", () => {
+      const value = option.value;
+      confirmWrite(field, () =>
+        action({ action: "setSetting", id: field.id, value: { text: value } }),
+      );
+    });
+    seg.appendChild(button);
+  }
+  wrap.appendChild(seg);
+  if (field.note) wrap.appendChild(element("div", "set-foot", field.note));
+  return wrap;
+}
 
 // A row marked "confirm" asks before the write goes out; the desktop's own
 // confirmed switches work the same way.
@@ -1297,8 +1657,7 @@ function closeConfirm() {
   $("confirm-dialog").hidden = true;
   // A cancelled write must not leave the control flipped: redraw the rows
   // from the state that is really on the computer.
-  lastSettings = "";
-  if (state) renderSettings();
+  if (state) refreshSettingsUI();
 }
 $("confirm-cancel").addEventListener("click", closeConfirm);
 $("confirm-ok").addEventListener("click", () => {
@@ -1329,69 +1688,42 @@ function saveAutoVideoSettings(next) {
   localStorage.setItem(AUTO_VIDEO_KEY, JSON.stringify(next));
 }
 
-function renderAutoVideoSettings(form) {
+// The automatic-videos rows live in the page as static markup (the
+// This Phone page moves the template in); these listeners keep the controls
+// and this browser's memory in step.
+function syncAutoVideoControls() {
   const saved = autoVideoSettings();
-  const card = element("div", "setting-row check");
-  const wrap = element("div", "check-row");
-  const on = element("input");
-  on.type = "checkbox";
+  const on = $("setting-auto-videos");
+  const angleRow = $("setting-auto-videos-angle-row");
+  const close = $("setting-auto-videos-close");
+  if (!on || !angleRow || !close) return;
   on.checked = saved.on;
-  on.id = "setting-auto-videos";
-  const label = element("label", "", "Show shot videos automatically");
-  label.htmlFor = on.id;
-  on.addEventListener("change", () => {
-    const next = autoVideoSettings();
-    next.on = on.checked;
-    saveAutoVideoSettings(next);
-  });
-  wrap.appendChild(on);
-  wrap.appendChild(label);
-  card.appendChild(wrap);
-  form.appendChild(card);
-
-  if (!saved.on) return;
-  const angles = element("div", "setting-row");
-  const row = element("div", "button-row");
-  for (const [value, name] of [
-    ["1", "Shot Vision"],
-    ["2", "Impact Vision"],
-    ["0", "Both"],
-  ]) {
-    const button = element(
-      "button",
-      "button" + (saved.angle === value ? " selected" : ""),
-      name,
-    );
-    button.type = "button";
-    button.addEventListener("click", () => {
-      const next = autoVideoSettings();
-      next.angle = value;
-      saveAutoVideoSettings(next);
-      lastSettings = "";
-      renderSettings();
-    });
-    row.appendChild(button);
-  }
-  angles.appendChild(row);
-  form.appendChild(angles);
-
-  const closeRow = element("div", "setting-row check");
-  const closeWrap = element("div", "check-row");
-  const close = element("input");
-  close.type = "checkbox";
   close.checked = saved.close;
-  close.id = "setting-auto-videos-close";
-  const closeLabel = element("label", "", "Close after playing");
-  closeLabel.htmlFor = close.id;
-  close.addEventListener("change", () => {
+  angleRow.hidden = !saved.on;
+  for (const button of angleRow.querySelectorAll("button")) {
+    button.classList.toggle("selected", button.dataset.angle === saved.angle);
+    button.setAttribute("aria-pressed", String(button.dataset.angle === saved.angle));
+  }
+  for (const input of [on, close]) input.disabled = !live;
+}
+$("setting-auto-videos").addEventListener("change", () => {
+  const next = autoVideoSettings();
+  next.on = $("setting-auto-videos").checked;
+  saveAutoVideoSettings(next);
+  syncAutoVideoControls();
+});
+$("setting-auto-videos-close").addEventListener("change", () => {
+  const next = autoVideoSettings();
+  next.close = $("setting-auto-videos-close").checked;
+  saveAutoVideoSettings(next);
+});
+for (const button of document.querySelectorAll("#setting-auto-videos-angle-row button")) {
+  button.addEventListener("click", () => {
     const next = autoVideoSettings();
-    next.close = close.checked;
+    next.angle = button.dataset.angle;
     saveAutoVideoSettings(next);
+    syncAutoVideoControls();
   });
-  closeWrap.appendChild(close);
-  closeWrap.appendChild(closeLabel);
-  closeRow.appendChild(closeWrap);
-  form.appendChild(closeRow);
 }
 
 // ── This device's own look: its theme and its contrast ─────────────────────
@@ -1672,97 +2004,177 @@ $("device-contrast").addEventListener("change", () => {
 // which order and how big, and which fields the shot rows show. Stored in
 // this browser alone, beside the look; Reset puts the defaults back. The
 // computer's own lists stay in the sections above and keep editing there.
-function buildDeviceList(hostId, which, withBig) {
-  const host = $(hostId);
-  if (!host) return;
-  const pick = deviceDisplay();
-  const current =
-    which === "lastShot"
-      ? pick.lastShot
-      : pick.table.map((id) => ({ id, big: false }));
-  const byId = new Map(current.map((entry) => [entry.id, entry]));
-  const fieldOf = (id) => METRIC_FIELDS.find((f) => f[4] === id);
-  const send = (entries) => {
-    const next = deviceDisplay();
-    if (which === "lastShot") {
-      next.lastShot = entries.map((entry) => ({
-        id: entry.id,
-        big: entry.big === true,
-      }));
-    } else {
-      next.table = entries.map((entry) => entry.id);
-    }
-    saveDeviceDisplay(next);
-  };
-  const rest = METRIC_FIELDS.filter((field) => !byId.has(field[4]));
-  const rows = [
-    ...current.map((entry) => ({ field: fieldOf(entry.id), entry })),
-    ...rest.map((field) => ({ field, entry: null })),
-  ];
-  rows.forEach((item, index) => {
-    const itemRow = element("div", "value-item");
-    const box = element("input");
-    box.type = "checkbox";
-    box.checked = item.entry !== null;
-    box.id = `${hostId}-${item.field[4]}`;
-    const name = element("label", "", item.field[0]);
-    name.htmlFor = box.id;
-    itemRow.appendChild(box);
-    itemRow.appendChild(name);
-    if (item.entry !== null) {
-      const up = element("button", "button value-move", "↑");
-      up.type = "button";
-      up.title = "Move up";
-      up.addEventListener("click", () => {
-        if (index === 0) return;
-        const next = current.slice();
-        [next[index - 1], next[index]] = [next[index], next[index - 1]];
-        send(next);
-      });
-      const down = element("button", "button value-move", "↓");
-      down.type = "button";
-      down.title = "Move down";
-      down.addEventListener("click", () => {
-        if (index >= current.length - 1) return;
-        const next = current.slice();
-        [next[index + 1], next[index]] = [next[index], next[index + 1]];
-        send(next);
-      });
-      itemRow.appendChild(up);
-      itemRow.appendChild(down);
-      if (withBig) {
-        const big = element(
-          "button",
-          "button value-big" + (item.entry.big ? " selected" : ""),
-          item.entry.big ? "Big" : "Normal",
-        );
-        big.type = "button";
-        big.addEventListener("click", () => {
-          const next = current.slice();
-          next[index] = { id: next[index].id, big: !next[index].big };
-          send(next);
-        });
-        itemRow.appendChild(big);
-      }
-    }
-    box.addEventListener("change", () => {
-      let next;
-      if (box.checked) {
-        next = withBig
-          ? current.concat([{ id: item.field[4], big: false }])
-          : current.concat([{ id: item.field[4] }]);
-      } else {
-        next = current.filter((entry) => entry.id !== item.field[4]);
-      }
-      send(next);
+// ── Value lists, on their own pages ─────────────────────────────────────────
+// Shown values in order — a red minus, a drag handle, Big/Normal where the
+// list carries it — and the hidden values below with a green plus. The one
+// component draws the computer's lists (replay stats, last shot values, the
+// two home lists) and this device's own two. The drag reorders by touch and
+// mouse; the handle is a button, so the arrow keys move a value by keyboard.
+let valueListDragging = false;
+
+function valueListView(options, entries, big, onChange) {
+  const shown = element("div", "value-list shown");
+  const hidden = element("div", "value-list hidden");
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const commit = (next) => onChange(next);
+  const orderFromDom = () =>
+    [...shown.children]
+      .map((row) => entries.find((entry) => entry.id === row.dataset.value))
+      .filter(Boolean);
+  const handle = (row) => {
+    const drag = element("button", "vl-drag", "≡");
+    drag.type = "button";
+    drag.setAttribute(
+      "aria-label",
+      `Reorder ${row.dataset.label}. Arrow keys move, drag moves.`,
+    );
+    let state = null;
+    drag.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      const rows = [...shown.children];
+      const i = rows.indexOf(row);
+      const j = event.key === "ArrowUp" ? i - 1 : i + 1;
+      if (j < 0 || j >= rows.length) return;
+      if (event.key === "ArrowUp") shown.insertBefore(row, rows[j]);
+      else shown.insertBefore(row, rows[j].nextSibling);
+      commit(orderFromDom());
     });
-    host.appendChild(itemRow);
-  });
+    drag.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      state = { moved: false };
+      valueListDragging = true;
+      row.classList.add("dragging");
+      try {
+        drag.setPointerCapture(event.pointerId);
+      } catch {
+        // Older WebKit without capture: the drag still tracks on the row.
+      }
+    });
+    drag.addEventListener("pointermove", (event) => {
+      if (!state) return;
+      state.moved = true;
+      const rows = [...shown.children];
+      let target = null;
+      for (const r of rows) {
+        const box = r.getBoundingClientRect();
+        if (event.clientY >= box.top && event.clientY < box.bottom) {
+          target = r;
+          break;
+        }
+      }
+      if (!target || target === row) return;
+      const rowsNow = [...shown.children];
+      if (rowsNow.indexOf(target) < rowsNow.indexOf(row)) {
+        shown.insertBefore(row, target);
+      } else {
+        shown.insertBefore(row, target.nextSibling);
+      }
+    });
+    const end = () => {
+      if (!state) return;
+      const moved = state.moved;
+      state = null;
+      valueListDragging = false;
+      row.classList.remove("dragging");
+      if (moved) commit(orderFromDom());
+    };
+    drag.addEventListener("pointerup", end);
+    drag.addEventListener("pointercancel", end);
+    return drag;
+  };
+  for (const entry of entries) {
+    const option = options.find((o) => o.value === entry.id);
+    const label = option ? option.label : entry.id;
+    const row = element("div", "vl-row");
+    row.dataset.value = entry.id;
+    row.dataset.label = label;
+    const minus = element("button", "vl-dot minus", "−");
+    minus.type = "button";
+    minus.setAttribute("aria-label", `Hide ${label}`);
+    minus.addEventListener("click", () =>
+      commit(entries.filter((e) => e.id !== entry.id)),
+    );
+    row.appendChild(minus);
+    row.appendChild(element("span", "vl-name", label));
+    if (big) {
+      const bigButton = element(
+        "button",
+        "vl-big" + (entry.big ? " selected" : ""),
+        entry.big ? "Big" : "Normal",
+      );
+      bigButton.type = "button";
+      bigButton.addEventListener("click", () =>
+        commit(
+          entries.map((e) =>
+            e.id === entry.id ? { id: e.id, big: !e.big } : e,
+          ),
+        ),
+      );
+      row.appendChild(bigButton);
+    }
+    row.appendChild(handle(row));
+    shown.appendChild(row);
+  }
+  const rest = options.filter((option) => !byId.has(option.value));
+  for (const option of rest) {
+    const row = element("div", "vl-row");
+    row.dataset.value = option.value;
+    row.dataset.label = option.label;
+    const plus = element("button", "vl-dot plus", "+");
+    plus.type = "button";
+    plus.setAttribute("aria-label", `Show ${option.label}`);
+    plus.addEventListener("click", () =>
+      commit(entries.concat([{ id: option.value, big: false }])),
+    );
+    row.appendChild(plus);
+    row.appendChild(element("span", "vl-name", option.label));
+    hidden.appendChild(row);
+  }
+  // The mockup's shape: a heading, then the card of rows — one pair per
+  // list, so Shown and Hidden each sit in their own inset card.
+  const wrap = element("div", "value-editor");
+  if (shown.childElementCount > 0) {
+    wrap.appendChild(element("div", "set-head", "Shown"));
+    const shownCard = element("div", "set-group");
+    shownCard.appendChild(shown);
+    wrap.appendChild(shownCard);
+  }
+  wrap.appendChild(element("div", "set-head", "Hidden"));
+  const hiddenCard = element("div", "set-group");
+  hiddenCard.appendChild(hidden);
+  wrap.appendChild(hiddenCard);
+  return wrap;
 }
 
+// This device's two lists, drawn into the templates the page moves in.
 function renderDeviceDisplay() {
-  buildDeviceList("device-display-lastshot", "lastShot", true);
-  buildDeviceList("device-display-table", "table", false);
+  const pick = deviceDisplay();
+  const options = METRIC_FIELDS.map((f) => ({ value: f[4], label: f[0] }));
+  const fill = (hostId, entries, big, onChange) => {
+    const host = $(hostId);
+    if (!host) return;
+    clear(host);
+    host.appendChild(valueListView(options, entries, big, onChange));
+  };
+  fill("device-display-lastshot", pick.lastShot, true, (next) => {
+    const pickNow = deviceDisplay();
+    pickNow.lastShot = next.map((entry) => ({
+      id: entry.id,
+      big: entry.big === true,
+    }));
+    saveDeviceDisplay(pickNow);
+  });
+  fill(
+    "device-display-table",
+    pick.table.map((id) => ({ id, big: false })),
+    false,
+    (next) => {
+      const pickNow = deviceDisplay();
+      pickNow.table = next.map((entry) => entry.id);
+      saveDeviceDisplay(pickNow);
+    },
+  );
 }
 
 $("device-display-lastshot-reset").addEventListener("click", () => {
@@ -1865,7 +2277,7 @@ function applyCardLevel() {
   document.documentElement.dataset.cards = level;
   const button = $("card-level-button");
   const name = cardLevelName(level);
-  button.textContent = name;
+  $("card-level-label").textContent = name;
   button.setAttribute(
     "aria-label",
     `Home cards: ${name}. Activate to change the layout (Full, Compact, Dots).`,

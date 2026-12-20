@@ -2804,7 +2804,7 @@ async fn secure_only_values_stay_behind_https() {
     let secure_cookie = pair_on(&secure, &tbase, &format!("https://127.0.0.1:{}", harness.server.port), &harness).await;
     let plain_cookie = pair_on(&plain, &harness.base, &harness.base, &harness).await;
 
-    // Over HTTPS the name shows; the password never does, only "Set". The
+    // Over HTTPS the name shows; the password never does, only "Saved". The
     // settings model is its own endpoint now.
     let tls_state: serde_json::Value = secure
         .get(format!("{tbase}/api/settings"))
@@ -2889,7 +2889,7 @@ async fn secure_only_values_stay_behind_https() {
     );
 
     // The password is write-only: after a write over HTTPS it still never
-    // comes back, and the row says "Set".
+    // comes back, and the row says "Saved".
     let wrote = secure
         .post(format!("{tbase}/api/action"))
         .header(COOKIE, &secure_cookie)
@@ -2914,7 +2914,7 @@ async fn secure_only_values_stay_behind_https() {
         .unwrap();
     let tls_json = serde_json::to_string(&tls_state).unwrap();
     assert!(!tls_json.contains("TOPSECRET"), "the password came back");
-    assert!(tls_json.contains("\"Set\""), "the row shows the status");
+    assert!(tls_json.contains("\"Saved\""), "the row shows the status");
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 

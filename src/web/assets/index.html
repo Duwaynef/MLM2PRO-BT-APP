@@ -39,19 +39,6 @@
   </div>
 
   <main id="app" class="screen" hidden>
-    <div class="tabbar">
-      <nav class="tabs" role="tablist" aria-label="Pages">
-        <button id="tab-home" class="tab selected" role="tab" aria-selected="true" type="button">Home</button>
-        <button id="tab-shots" class="tab" role="tab" aria-selected="false" type="button">Shots</button>
-        <button id="tab-settings" class="tab" role="tab" aria-selected="false" type="button">Settings</button>
-      </nav>
-      <!-- The Home cards' layout: one button cycles Full / Compact / Dots.
-           The pick lives in this browser alone, like the other device-local
-           rows; app.js keeps the label and the accessible name in step. -->
-      <button id="card-level-button" class="button card-level-button" type="button"
-              aria-label="Home cards: Full. Activate to change the layout (Full, Compact, Dots).">Full</button>
-    </div>
-
     <section id="page-home" class="page">
       <!-- Dots level: one row of three coloured circles — the colour each
            section's status bar carries — with the section's status in the
@@ -152,6 +139,31 @@
       </article>
     </section>
 
+    <!-- The bottom bar, on every page and every shape: icons with labels,
+         and the Home cards' level as a fourth item (one tap cycles Full /
+         Compact / Dots; the pick lives in this browser alone, like the
+         other device-local rows). app.js keeps label and accessible name
+         in step. -->
+    <nav class="tabbar" aria-label="Pages">
+      <button id="tab-home" class="tab selected" role="tab" aria-selected="true" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 11l8-7 8 7v9H4z"/></svg>
+        <span class="tab-label">Home</span>
+      </button>
+      <button id="tab-shots" class="tab" role="tab" aria-selected="false" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>
+        <span class="tab-label">Shots</span>
+      </button>
+      <button id="tab-settings" class="tab" role="tab" aria-selected="false" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M6 6l2 2M16 16l2 2M6 18l2-2M16 8l2-2"/></svg>
+        <span class="tab-label">Settings</span>
+      </button>
+      <button id="card-level-button" class="tab card-level-button" type="button"
+              aria-label="Home cards: Full. Activate to change the layout (Full, Compact, Dots).">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>
+        <span class="tab-label" id="card-level-label">Full</span>
+      </button>
+    </nav>
+
     <div id="confirm-dialog" class="modal" hidden>
       <div class="modal-card confirm-card" role="dialog" aria-modal="true" aria-labelledby="confirm-text">
         <p id="confirm-text" role="status"></p>
@@ -172,67 +184,96 @@
         <div id="card-popup-host" class="card-popup-host"></div>
       </div>
     </div>
-    <section id="page-settings" class="page" hidden>
-      <article class="card" aria-labelledby="settings-title">
-        <h2 id="settings-title">Settings</h2>
-        <input id="settings-search" class="settings-search" type="search"
-               placeholder="Search settings" aria-label="Search settings"
-               autocomplete="off" autocorrect="off" spellcheck="false">
-        <div id="settings-form" class="settings-form"></div>
-        <p id="settings-message" class="message" role="status"></p>
-      </article>
-      <!-- This device's own look: stored in this browser alone, never a
-           write to the computer. Its rows live apart from the computer's
-           theme rows in the sections above. -->
-      <article class="card device-card" aria-labelledby="device-title">
-        <h2 id="device-title">This device</h2>
-        <p class="device-note">
-          This device's own theme and contrast, saved in this browser only —
-          the computer's settings never change.
-        </p>
-        <div class="setting-row">
-          <label for="device-theme">Theme:</label>
-          <select id="device-theme"></select>
+    <section id="page-settings" class="page settings-page" hidden>
+      <!-- The settings shell: the main list on the left and the open page on
+           the right from 700 px up; on a phone the list and the page take
+           the whole shell and the browser's Back (and the swipe) walks the
+           history the pages push. -->
+      <div id="settings-shell" class="settings-shell">
+        <div id="settings-list-pane" class="settings-pane">
+          <div class="settings-col">
+            <div class="settings-search-wrap">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+              <input id="settings-search" class="settings-search" type="search"
+                     placeholder="Search settings" aria-label="Search settings"
+                     autocomplete="off" autocorrect="off" spellcheck="false">
+            </div>
+            <div id="settings-list" class="settings-list"></div>
+            <p id="settings-message" class="message" role="status"></p>
+          </div>
         </div>
-        <div class="setting-row" id="device-dark-row" hidden>
-          <label for="device-dark">Dark or light:</label>
-          <select id="device-dark">
-            <option value="dark">Dark</option>
-            <option value="light">Light</option>
-          </select>
+        <div id="settings-detail-pane" class="settings-pane" hidden>
+          <div class="settings-nav">
+            <button id="settings-back" class="settings-back" type="button" hidden>
+              <span class="settings-back-arrow" aria-hidden="true">‹</span>
+              <span id="settings-back-label"></span>
+            </button>
+            <h2 id="settings-title" class="settings-title"></h2>
+          </div>
+          <div class="settings-col">
+            <div id="settings-page" class="settings-page-body"></div>
+          </div>
         </div>
-        <div class="setting-row">
-          <label for="device-contrast">Contrast:</label>
-          <select id="device-contrast"></select>
+      </div>
+      <!-- The rows this browser keeps for itself. They live in the page as
+           static markup (the ids the script reaches for) and the script
+           moves them into the This Phone pages, so their listeners and their
+           place in this browser's memory survive every render. -->
+      <div id="settings-templates" hidden>
+        <div id="device-look-template">
+          <div class="setting-row">
+            <label for="device-theme">Theme</label>
+            <select id="device-theme"></select>
+          </div>
+          <div class="setting-row" id="device-dark-row" hidden>
+            <label for="device-dark">Dark or light</label>
+            <select id="device-dark">
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="device-contrast">Contrast</label>
+            <select id="device-contrast"></select>
+          </div>
         </div>
-        <p class="device-note">
-          Auto uses higher contrast if this device asks for it, and
-          otherwise matches the computer. Any other level applies to this
-          device only.
-        </p>
-        <h3 class="device-display-title">This device's display</h3>
-        <p class="device-note">
-          Which values this phone or tablet shows — saved in this browser
-          only. The computer's own lists above stay the computer's.
-        </p>
-        <p class="field-label" id="device-display-lastshot-label">
-          Last Shot values:
-        </p>
-        <div id="device-display-lastshot" class="device-value-list"
-             aria-labelledby="device-display-lastshot-label"></div>
-        <button id="device-display-lastshot-reset" class="button reset-button"
-                type="button">Reset</button>
-        <p class="field-label" id="device-display-table-label">Shot rows:</p>
-        <div id="device-display-table" class="device-value-list"
-             aria-labelledby="device-display-table-label"></div>
-        <button id="device-display-table-reset" class="button reset-button"
-                type="button">Reset</button>
-      </article>
-      <article class="card" aria-labelledby="update-title">
-        <h2 id="update-title">App update</h2>
-        <div id="update-body"></div>
-        <p id="update-message" class="message" role="status"></p>
-      </article>
+        <div id="device-videos-template">
+          <div class="setting-row check">
+            <div class="check-row">
+              <input type="checkbox" id="setting-auto-videos">
+              <label for="setting-auto-videos">Automatic videos</label>
+            </div>
+          </div>
+          <div class="setting-row" id="setting-auto-videos-angle-row" hidden>
+            <div class="segmented" role="group" aria-label="Automatic videos show">
+              <button class="button seg" data-angle="1" type="button">Shot Vision</button>
+              <button class="button seg" data-angle="2" type="button">Impact Vision</button>
+              <button class="button seg" data-angle="0" type="button">Both</button>
+            </div>
+          </div>
+          <div class="setting-row check">
+            <div class="check-row">
+              <input type="checkbox" id="setting-auto-videos-close">
+              <label for="setting-auto-videos-close">Close after playing</label>
+            </div>
+          </div>
+        </div>
+        <div id="device-lastshot-template">
+          <div id="device-display-lastshot"></div>
+          <button id="device-display-lastshot-reset" class="reset-round" type="button"
+                  aria-label="Put back the default Last Shot values" title="Put back the default values">↺</button>
+        </div>
+        <div id="device-table-template">
+          <div id="device-display-table"></div>
+          <button id="device-display-table-reset" class="reset-round" type="button"
+                  aria-label="Put back the default shot rows" title="Put back the default values">↺</button>
+        </div>
+        <article class="card" id="update-card-template" aria-labelledby="update-title">
+          <h2 id="update-title">App update</h2>
+          <div id="update-body"></div>
+          <p id="update-message" class="message" role="status"></p>
+        </article>
+      </div>
     </section>
   </main>
 

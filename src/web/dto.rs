@@ -320,6 +320,11 @@ pub struct SectionDto {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SettingsDto {
     pub sections: Vec<SectionDto>,
+    /// Where every row lives on the redesigned pages: the main list, the
+    /// pages and their groups. Static data from the typed table, so the
+    /// placement is testable in specs.rs and the page script renders from
+    /// it instead of guessing.
+    pub pages: &'static [crate::web::specs::PageDef],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -681,6 +686,7 @@ fn settings_dto(state: &UiState, secure: bool) -> SettingsDto {
             secure,
             state.pureplay_simulator_active(),
         ),
+        pages: crate::web::specs::layout(),
     }
 }
 
