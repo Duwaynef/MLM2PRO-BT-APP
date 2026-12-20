@@ -1059,6 +1059,21 @@ pub fn draw_restore_icon(painter: &egui::Painter, rect: egui::Rect, color: egui:
     ));
 }
 
+/// Draws the hamburger — three lines — centred in `rect`, like the other
+/// `draw_*` icons: the egui font has no such glyph.
+pub fn draw_menu_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let c = rect.center();
+    let half_w = rect.height() * 0.22;
+    let stroke = egui::Stroke::new(1.8_f32, color);
+    for dy in [-0.16_f32, 0.0, 0.16] {
+        let y = c.y + rect.height() * dy;
+        painter.line_segment(
+            [egui::pos2(c.x - half_w, y), egui::pos2(c.x + half_w, y)],
+            stroke,
+        );
+    }
+}
+
 /// The play triangle of the round play button, centred in `rect`.
 pub fn draw_play_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
     let c = rect.center();

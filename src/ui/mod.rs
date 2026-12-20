@@ -232,9 +232,6 @@ pub struct AppShell {
     shot_filters: shot_filters::ShotFilters,
     /// The advanced rules window, while it is open.
     show_shot_filters: bool,
-    /// "Export CSV" was pressed with filters on and waits for the choice
-    /// between the filtered list and the whole one.
-    ask_export: bool,
     shot_replay_state: Option<replay_window::ShotReplayWindowState>,
     /// Where its window is, while it is open.
     shot_replay_window: Option<WindowMemory>,
@@ -356,7 +353,6 @@ impl AppShell {
             confirm_clear_shots: None,
             shot_filters: Default::default(),
             show_shot_filters: false,
-            ask_export: false,
             shot_replay_state: None,
             shot_replay_window: None,
             // The Last Shot window at start, if the setting says so.
@@ -837,75 +833,6 @@ impl AppShell {
         // The draft must not roll the switch back if it is dirty.
         if let Some(updated) = write_path(&self.settings_draft, path, &value) {
             self.settings_draft = updated;
-        }
-    }
-
-    /// The question "Export CSV" asks with filters on: the filtered list or
-    /// the whole one. Drawn with the other questions, so it sits on top of
-    /// the table.
-    fn render_export_choice(&mut self, ui_state: &UiState, egui_ctx: &egui::Context) {
-        if !self.ask_export {
-            return;
-        }
-        let (filtered, all) =
-            match shot_filters::export_choice(&ui_state.shot_store, &self.shot_filters) {
-                shot_filters::ExportChoice::Question { filtered, all } => (filtered, all),
-                // Nothing to choose between any more: the question closes.
-                shot_filters::ExportChoice::Direct => {
-                    self.ask_export = false;
-                    return;
-                }
-            };
-        #[derive(Clone, Copy, PartialEq)]
-        enum Answer {
-            Filtered,
-            All,
-            Cancel,
-        }
-        let mut answer = None;
-        egui::Modal::new(egui::Id::new("export_choice_dialog"))
-            .frame(egui::Frame::new())
-            .show(egui_ctx, |ui| {
-                dialog_frame(egui_ctx, ui, 520.0, |ui| {
-                    ui.label("The shot list is filtered. What should the CSV hold?");
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(theme::accent_button(
-                                egui_ctx,
-                                &format!(
-                                    "Export filtered ({})",
-                                    sessions::count(filtered, "shot")
-                                ),
-                            ))
-                            .clicked()
-                        {
-                            answer = Some(Answer::Filtered);
-                        }
-                        if ui
-                            .button(format!("Export all ({})", sessions::count(all, "shot")))
-                            .clicked()
-                        {
-                            answer = Some(Answer::All);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            answer = Some(Answer::Cancel);
-                        }
-                    });
-                });
-            });
-        match answer {
-            Some(Answer::Filtered) => {
-                self.ask_export = false;
-                home::run_export(self, ui_state, true);
-            }
-            Some(Answer::All) => {
-                self.ask_export = false;
-                home::run_export(self, ui_state, false);
-            }
-            Some(Answer::Cancel) => self.ask_export = false,
-            // The question stays until it is answered.
-            None => {}
         }
     }
 
@@ -1676,7 +1603,6 @@ impl eframe::App for AppShell {
         }
 
         // The switch and unsaved-text questions, last so they sit on top.
-        self.render_export_choice(&ui_state, egui_ctx);
         self.render_dialogs(egui_ctx);
     }
 
@@ -4269,6 +4195,26 @@ mod tests {
             panic!("the Shot Data table never came into view");
         }
 
+        /// Clicks the Shot Data toolbar's hamburger button — the rect the
+        /// last frame recorded for it, as it carries no text to find — so
+        /// its menu opens the way a user opens it.
+        fn open_shot_menu(&mut self) {
+            let rect = crate::ui::home::SHOT_MENU_BUTTON
+                .with(|b| *b.borrow())
+                .expect("the hamburger button was drawn");
+            let pos = rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.frame(Vec::new());
+        }
+
         /// Resize all windows and draw until they have settled.
         fn resize(&mut self, width: f32, height: f32) {
             self.screen.borrow_mut().size = Some(egui::vec2(width, height));
@@ -5879,12 +5825,145 @@ mod tests {
         }
     }
 
-    /// With a filter on, "Export CSV" asks which list the CSV holds — the
-    /// filtered one or the whole one — and Cancel keeps both. With no filter
-    /// it exports straight away, as today.
+    /// The toolbar's one row: the filters join the header while there is
+    /// room — setting a Club or a Show choice never makes a second row by
+    /// itself, the boxes not changing size. The old estimate wrapped the row
+    /// here (it counted slack and the buttons that have since moved into the
+    /// hamburger menu); the measured row keeps one line from the smallest
+    /// window up.
     #[test]
-    fn export_csv_asks_between_the_filtered_and_the_whole() {
-        let mut test = WindowTest::new("filters-export");
+    fn the_toolbar_keeps_one_row_while_there_is_room() {
+        let mut test = WindowTest::new("toolbar-one-row");
+        test.store_shots(&[
+            ("f4", "7I", "Good", 4),
+            ("f3", "PT", "Good", 3),
+            ("f2", "7I", "Bad", 2),
+            ("f1", "DR", "Good", 1),
+        ]);
+        let row_of = |test: &WindowTest, needle: &str| -> f32 {
+            let (_, texts) = test.window(MAIN);
+            texts
+                .iter()
+                .find(|t| t.text == needle)
+                .map(|t| t.rect.center().y)
+                .unwrap_or_else(|| panic!("no \"{needle}\" drawn"))
+        };
+        // The minimum, a medium and a wide window: the filters join the
+        // header, and a Club and a Show choice set, they stay on that one
+        // row — the boxes did not change size, so nothing breaks it.
+        for (w, h) in [(960.0, 560.0), (1100.0, 700.0), (1280.0, 720.0)] {
+            test.resize(w, h);
+            test.scroll_to_shot_table();
+            let title_y = row_of(&test, "Shot Data");
+            assert!(
+                (row_of(&test, "Club: All") - title_y).abs() < 10.0,
+                "{w}: the filters join the header"
+            );
+            test.app.shot_filters.club = "7I".into();
+            test.app.shot_filters.kind = shot_filters::ShotKind::FullSwings;
+            test.resize(w, h);
+            test.scroll_to_shot_table();
+            let title_y = row_of(&test, "Shot Data");
+            assert!(
+                (row_of(&test, "Club: 7I") - title_y).abs() < 10.0,
+                "{w}: setting the club keeps the one row"
+            );
+            assert!(
+                (row_of(&test, "Show: Full swings") - title_y).abs() < 10.0,
+                "{w}: setting Show keeps the one row"
+            );
+            assert!(
+                (row_of(&test, "Clear filters") - title_y).abs() < 10.0,
+                "{w}: Clear filters stands beside them on the same row"
+            );
+            test.app.shot_filters.clear();
+        }
+    }
+
+    /// Where there is truly no room — the export feedback standing beside a
+    /// full header at the smallest window — the filters take their own row
+    /// instead of clipping.
+    #[test]
+    fn the_toolbar_breaks_the_row_only_when_there_is_no_room() {
+        let mut test = WindowTest::new("toolbar-no-room");
+        test.store_shots(&[("f2", "7I", "Good", 2), ("f1", "PT", "Good", 1)]);
+        test.app.shot_filters.club = "7I".into();
+        // The export feedback widens the header past what the smallest
+        // window holds: the filters drop to their own row.
+        test.app.export_feedback = Some((true, std::time::Instant::now()));
+        test.resize(960.0, 560.0);
+        test.scroll_to_shot_table();
+        let (_, texts) = test.window(MAIN);
+        let y_of = |needle: &str| -> f32 {
+            texts
+                .iter()
+                .find(|t| t.text == needle)
+                .map(|t| t.rect.center().y)
+                .unwrap_or_else(|| panic!("no \"{needle}\" drawn"))
+        };
+        let title_y = y_of("Shot Data");
+        assert!(
+            (y_of("Club: 7I") - title_y).abs() > 20.0,
+            "the filters take their own row when there is no room"
+        );
+        // And nothing leaves the window: the header's widgets all stay inside.
+        let size = ["Club: 7I", "Show: Full swings", "Clear filters", "Load session..."]
+            .iter()
+            .filter_map(|needle| texts.iter().find(|t| t.text == *needle))
+            .map(|t| t.rect.max.x)
+            .fold(0.0, f32::max);
+        assert!(size <= 960.0, "a header widget leaves the window at {size}");
+    }
+
+    /// The hamburger menu carries the rows the toolbar moved: Customize,
+    /// Sessions, Clear All and the Export CSV entry. The header itself no
+    /// longer draws them, and Escape closes the menu again.
+    #[test]
+    fn the_hamburger_menu_carries_the_moved_rows() {
+        let mut test = WindowTest::new("toolbar-menu");
+        test.store_shots(&[("f2", "7I", "Good", 2), ("f1", "PT", "Good", 1)]);
+        test.ctx
+            .update_settings(|s| s.video.group_shots_by_session = true);
+        test.resize(1280.0, 720.0);
+        test.scroll_to_shot_table();
+        // The header carries the picker and the hamburger only: none of the
+        // moved rows is a button any more.
+        assert!(!main_has(&test, "Clear All"));
+        assert!(!main_has(&test, "Export CSV"));
+        let before = main_texts(&test)
+            .iter()
+            .filter(|t| *t == "Customize")
+            .count();
+        // The hamburger opens the menu with the moved rows.
+        test.open_shot_menu();
+        let after = main_texts(&test)
+            .iter()
+            .filter(|t| *t == "Customize")
+            .count();
+        assert_eq!(after, before + 1, "the menu carries Customize");
+        assert!(main_has(&test, "Sessions"));
+        assert!(main_has(&test, "Clear All"));
+        assert!(main_has(&test, "Export CSV"));
+        // Escape closes it again.
+        test.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+            repeat: false,
+        }]);
+        test.frame(Vec::new());
+        assert!(!main_has(&test, "Clear All"));
+        assert!(!main_has(&test, "Export CSV"));
+    }
+
+    /// The Export CSV entry of the hamburger menu: with no filter the export
+    /// runs straight away, as the old button did. With a filter on, the
+    /// entry opens the submenu of the two lists — the question it used to
+    /// ask — and each entry writes its list.
+    #[test]
+    fn the_export_csv_entry_runs_and_the_submenu_asks_the_lists() {
+        let mut test = WindowTest::new("toolbar-export");
         test.store_shots(&[("f2", "7I", "Good", 2), ("f1", "PT", "Good", 1)]);
         test.resize(1280.0, 720.0);
         test.scroll_to_shot_table();
@@ -5920,43 +5999,54 @@ mod tests {
             std::fs::read_to_string(files.last().expect("an export").path()).unwrap()
         };
 
-        // No filter: the export runs straight away, no question.
+        // No filter: the entry exports the whole list straight away.
         {
+            test.open_shot_menu();
             let pos = at(&test, "Export CSV").center();
             click_at(&mut test, pos);
-            assert!(!main_shows(&test, "What should the CSV hold"));
             let csv = newest_csv(&test);
             assert!(csv.contains("7I") && csv.contains("PT"), "the whole list");
-            // The feedback label stands in for the button for two seconds;
-            // the test does not wait them out.
+            // The export closed the menu. The feedback label stands beside
+            // the hamburger for two seconds; the test does not wait them out.
+            assert!(!main_has(&test, "Export CSV"));
             test.app.export_feedback = None;
         }
 
-        // With a filter on, the question comes — and Cancel leaves it all.
+        // With a filter on, the entry opens the submenu with the two lists.
         test.app.shot_filters.club = "7I".into();
         test.resize(1280.0, 720.0);
         test.scroll_to_shot_table();
         {
+            test.open_shot_menu();
+            // The submenu opens on hover: the pointer on the entry. An
+            // Area's first frame is its invisible sizing pass, so the
+            // submenu is drawn on the frame after the hover lands.
             let pos = at(&test, "Export CSV").center();
-            click_at(&mut test, pos);
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            test.frame(Vec::new());
             assert!(main_has(&test, "Export filtered (1 shot)"));
             assert!(main_has(&test, "Export all (2 shots)"));
-            let pos = at(&test, "Cancel").center();
-            click_at(&mut test, pos);
-            assert!(!main_shows(&test, "What should the CSV hold"));
-            assert!(main_has(&test, "Export CSV"));
-        }
-
-        // The filtered export writes only the matching shots.
-        {
-            let pos = at(&test, "Export CSV").center();
-            click_at(&mut test, pos);
+            // Picking the filtered list writes only the matching shots.
             let pos = at(&test, "Export filtered (1 shot)").center();
             click_at(&mut test, pos);
-            assert!(!main_shows(&test, "What should the CSV hold"));
+            assert!(!main_has(&test, "Export CSV"), "the menu closed");
             let csv = newest_csv(&test);
             assert!(csv.contains("7I"), "the filtered shot is in");
             assert!(!csv.contains("PT"), "the filtered-out shot is not");
+            test.app.export_feedback = None;
+        }
+
+        // And the whole one still writes every shot.
+        {
+            test.open_shot_menu();
+            let pos = at(&test, "Export CSV").center();
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            test.frame(Vec::new());
+            let pos = at(&test, "Export all (2 shots)").center();
+            click_at(&mut test, pos);
+            let csv = newest_csv(&test);
+            assert!(csv.contains("7I") && csv.contains("PT"), "the whole list");
+            test.app.export_feedback = None;
         }
     }
 

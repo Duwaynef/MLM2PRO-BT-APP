@@ -60,6 +60,10 @@ thread_local! {
     pub(crate) static HOME_TITLES:
         std::cell::RefCell<Vec<(HomeChip, egui::Rect)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The Shot Data toolbar's hamburger button: it carries no text for the
+    /// tests to find, so the last frame leaves its rect here for a click.
+    pub(crate) static SHOT_MENU_BUTTON: std::cell::RefCell<Option<egui::Rect>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Note one control row of `card`: its vertical band and its cell count, in
@@ -84,6 +88,7 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         HOME_CHOICE.with(|c| c.borrow_mut().clear());
         HOME_AUTO_BTN.with(|c| c.borrow_mut().clear());
         HOME_TITLES.with(|t| t.borrow_mut().clear());
+        SHOT_MENU_BUTTON.with(|b| *b.borrow_mut() = None);
     }
     let total_width = ui.available_width();
     let spacing = 8.0;
@@ -904,65 +909,40 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         // The rows the filters leave: indexes into the store, newest first.
         let filtering = app.shot_filters.is_filtering();
         let shown = shot_filters::matching(&state.shot_store, &app.shot_filters);
+        // The export feedback the old button used to carry: it stands beside
+        // the hamburger for the two seconds after an export.
+        let feedback = app
+            .export_feedback
+            .map(|(ok, _)| if ok { "Exported!" } else { "Export Failed" });
         // The filter controls join the header when they fit beside its other
-        // controls, and take their own stable row when they do not: a narrow
-        // window never clips them, and the row never appears or disappears
-        // with the filters' state.
-        let inline = filter_row_fits_inline(ui, filtering, state);
-        let export_label = match app.export_feedback {
-            Some((true, _)) => "Exported!",
-            Some((false, _)) => "Export Failed",
-            None => "Export CSV",
-        };
+        // controls, and take their own row only when they truly do not: a
+        // narrow window never clips them, and setting a Club or a Show choice
+        // never makes a second row by itself — the boxes do not change size.
+        let inline = filter_row_fits_inline(
+            ui,
+            filtering,
+            state.shot_store.len(),
+            shown.len(),
+            app.shot_filters.active_rules(),
+            feedback,
+        );
         ui.horizontal(|ui| {
             theme::section_title(ui, "Shot Data");
-            if ui
-                .button("Customize")
-                .on_hover_text(
-                    "Choose which columns this table shows, in which order, and how much room they get",
-                )
-                .clicked()
-            {
-                toggle_home_customize(ui.ctx(), HomeCard::Table);
-            }
             if inline {
                 filter_controls(app, ui, state, &shown);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(export_label)
-                    .on_hover_text("Export displayed shots to CSV")
-                    .clicked()
-                {
-                    match shot_filters::export_choice(&state.shot_store, &app.shot_filters) {
-                        shot_filters::ExportChoice::Direct => run_export(app, state, false),
-                        shot_filters::ExportChoice::Question { .. } => {
-                            // With filters on, the choice is asked: the
-                            // filtered list or the whole one.
-                            app.ask_export = true;
-                        }
-                    }
-                }
-                let listed = state.shot_store.len();
-                if ui
-                    .add_enabled(listed > 0, egui::Button::new("Clear All"))
-                    .on_hover_text("Empty this list, or delete its shots")
-                    .clicked()
-                {
-                    app.confirm_clear_shots = match app.confirm_clear_shots.take() {
-                        Some(_) => None,
-                        None => Some(state.shot_store.clone()),
-                    };
-                }
-                if state.settings.video.group_shots_by_session
-                    && ui
-                        .button("Sessions")
-                        .on_hover_text("All saved sessions with their shots, size and longest hits")
-                        .clicked()
-                {
-                    app.open_sessions(ui.ctx());
+                // Added first -> flush right: the hamburger menu, and the
+                // session picker where it has always been. Customize,
+                // Sessions, Clear All and Export CSV moved into the menu.
+                let burger = hamburger_button(ui);
+                if burger.clicked() {
+                    toggle_shot_menu(ui.ctx(), burger.rect);
                 }
                 sessions::picker(ui, &app.ctx, state);
+                if let Some(text) = feedback {
+                    ui.weak(text);
+                }
             });
         });
         if !inline {
@@ -972,6 +952,7 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 filter_controls(app, ui, state, &shown);
             });
         }
+        shot_data_menu(app, ui, state);
         let asked_for = app.confirm_clear_shots.as_ref();
         if asked_for.is_some_and(|list| !Arc::ptr_eq(list, &state.shot_store)) {
             app.confirm_clear_shots = None;
@@ -1082,10 +1063,18 @@ fn club_menu_label(club: &str) -> String {
 }
 
 /// Whether the filter controls fit beside the header's other controls at
-/// this width — measured the way the table measures its columns, so a wide
-/// window keeps the one row and a narrow one gets the stable second row
-/// instead of clipped controls.
-fn filter_row_fits_inline(ui: &egui::Ui, filtering: bool, state: &UiState) -> bool {
+/// this width. Measured widget by widget — the title at its own galley, the
+/// two menus at their fixed widths, the buttons at their text plus the
+/// theme's padding — with the layout's own gaps counted exactly once, so the
+/// second row appears only when the widgets truly cannot share one row.
+fn filter_row_fits_inline(
+    ui: &egui::Ui,
+    filtering: bool,
+    total: usize,
+    shown: usize,
+    rules: usize,
+    feedback: Option<&str>,
+) -> bool {
     let body_size = egui::TextStyle::Body.resolve(ui.style()).size;
     let button_size = egui::TextStyle::Button.resolve(ui.style()).size;
     let text_w = |text: &str, size: f32| -> f32 {
@@ -1096,33 +1085,276 @@ fn filter_row_fits_inline(ui: &egui::Ui, filtering: bool, state: &UiState) -> bo
                 .x
         })
     };
-    // A button's chrome: its padding twice and a border's worth of slack.
-    let pad = ui.spacing().button_padding.x * 2.0 + 4.0;
+    // A button's chrome: exactly what egui adds around its text.
+    let pad = ui.spacing().button_padding.x * 2.0;
+    let gap = ui.spacing().item_spacing.x;
     let mut need = 0.0;
-    // Left: the title and Customize.
-    need += text_w("Shot Data", 18.0) + 6.0;
-    need += text_w("Customize", button_size) + pad;
-    // The filter controls: the two menus at their fixed widths, Advanced,
-    // the count and, while filtering, Clear filters.
-    need += 150.0 + 8.0;
-    need += 150.0 + 8.0;
-    need += text_w("Advanced (0)", button_size) + pad + 8.0;
-    need += text_w("000 of 000", body_size) + 8.0;
+    // The title's own row: accent bar, the gap and space before the galley.
+    need += 3.5 + gap + 2.0 + text_w("Shot Data", 18.0);
+    // The filters: the two menus at their fixed widths, Advanced, the count
+    // and, while filtering, Clear filters.
+    need += gap + 150.0;
+    need += gap + 150.0;
+    need += gap + text_w(&format!("Advanced ({rules})"), button_size) + pad;
+    need += gap + text_w(&format!("{shown} of {total}"), body_size);
     if filtering {
-        need += text_w("Clear filters", button_size) + pad + 8.0;
+        need += gap + text_w("Clear filters", button_size) + pad;
     }
-    // Right: the export button, Clear All, the Sessions button and the
-    // session picker.
-    need += text_w("Export CSV", button_size) + pad;
-    need += text_w("Clear All", button_size) + pad;
-    if state.settings.video.group_shots_by_session {
-        need += text_w("Sessions", button_size) + pad;
+    // The right group: the hamburger, the session picker at its fixed width,
+    // and the export feedback while it stands.
+    need += gap + SHOT_MENU_BUTTON_W;
+    need += gap + 210.0;
+    if let Some(text) = feedback {
+        need += gap + text_w(text, body_size);
     }
-    need += 210.0;
-    // The gaps between the row's widgets, and slack for the estimate: a row
-    // that might not fit takes the second one, never the clipping.
-    need += ui.spacing().item_spacing.x * 8.0 + 24.0;
     need <= ui.available_width()
+}
+
+/// The Shot Data toolbar's hamburger button: three painted lines — the egui
+/// font has no such glyph — in a plain button beside its neighbours. Its
+/// width is a constant so the fit measurement and the button agree.
+const SHOT_MENU_BUTTON_W: f32 = 34.0;
+/// The menu's and the export submenu's widths: wide enough for the export
+/// entries' counts without clipping.
+const SHOT_MENU_W: f32 = 190.0;
+const SHOT_MENU_SUB_W: f32 = 230.0;
+
+fn hamburger_button(ui: &mut egui::Ui) -> egui::Response {
+    let resp = ui.add(egui::Button::new("").min_size(egui::vec2(SHOT_MENU_BUTTON_W, 0.0)));
+    theme::draw_menu_icon(
+        ui.painter(),
+        resp.rect,
+        ui.ctx().style().visuals.strong_text_color(),
+    );
+    #[cfg(test)]
+    SHOT_MENU_BUTTON.with(|b| *b.borrow_mut() = Some(resp.rect));
+    resp.on_hover_text("Customize, Sessions, Clear All and Export CSV")
+}
+
+fn shot_menu_anchor_id() -> egui::Id {
+    egui::Id::new("shot_data_menu_anchor")
+}
+
+fn shot_menu_sub_rect_id() -> egui::Id {
+    egui::Id::new("shot_data_menu_sub_rect")
+}
+
+/// The hamburger opens under its button; a second press closes it. A fresh
+/// open starts with the export submenu shut.
+fn toggle_shot_menu(ctx: &egui::Context, anchor: egui::Rect) {
+    ctx.data_mut(|d| {
+        let open = d.get_temp::<egui::Rect>(shot_menu_anchor_id()).is_some();
+        if open {
+            d.remove::<egui::Rect>(shot_menu_anchor_id());
+        } else {
+            d.insert_temp(shot_menu_anchor_id(), anchor);
+        }
+        d.remove::<egui::Rect>(shot_menu_sub_rect_id());
+    });
+}
+
+/// The hamburger menu: the rows the toolbar moved here. Customize, Sessions
+/// and Clear All keep their old behaviour, and Export CSV carries the
+/// filtered/all choice — the question the button used to ask with a filter
+/// on — as a submenu beside the menu. The menu floats in an Area: it never
+/// moves the layout behind it, and it closes on Escape, on a press that
+/// completes outside it, or when the page behind is scrolled.
+fn shot_data_menu(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let Some(anchor) = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::Rect>(shot_menu_anchor_id()))
+    else {
+        return;
+    };
+    let screen = ui.ctx().screen_rect();
+    // Under the button, shifted left at the screen's right edge and lifted
+    // when the screen runs out below it: the menu never leaves the screen.
+    let pos = egui::pos2(
+        anchor
+            .min
+            .x
+            .min(screen.max.x - SHOT_MENU_W - 8.0)
+            .max(screen.min.x + 8.0),
+        (anchor.max.y + 4.0)
+            .min((screen.max.y - 200.0).max(screen.min.y + 8.0))
+            .max(screen.min.y + 8.0),
+    );
+    let mut close = false;
+    let mut want_export = false;
+    let mut direct_export = false;
+    let mut export_rect = egui::Rect::NOTHING;
+    let mut menu_rect = egui::Rect::NOTHING;
+    let with_filter = matches!(
+        shot_filters::export_choice(&state.shot_store, &app.shot_filters),
+        shot_filters::ExportChoice::Question { .. }
+    );
+    egui::Area::new(shot_menu_anchor_id().with("area"))
+        .fixed_pos(pos)
+        .order(egui::Order::Tooltip)
+        .show(ui.ctx(), |ui| {
+            menu_rect = egui::Frame::popup(&ui.ctx().style())
+                .show(ui, |ui| {
+                    ui.set_width(SHOT_MENU_W);
+                    if ui
+                        .button("Customize")
+                        .on_hover_text(
+                            "Choose which columns this table shows, in which order, and how much room they get",
+                        )
+                        .clicked()
+                    {
+                        toggle_home_customize(ui.ctx(), HomeCard::Table);
+                        close = true;
+                    }
+                    if state.settings.video.group_shots_by_session
+                        && ui
+                            .button("Sessions")
+                            .on_hover_text("All saved sessions with their shots, size and longest hits")
+                            .clicked()
+                    {
+                        app.open_sessions(ui.ctx());
+                        close = true;
+                    }
+                    let listed = state.shot_store.len();
+                    if ui
+                        .add_enabled(listed > 0, egui::Button::new("Clear All"))
+                        .on_hover_text("Empty this list, or delete its shots")
+                        .clicked()
+                    {
+                        app.confirm_clear_shots = match app.confirm_clear_shots.take() {
+                            Some(_) => None,
+                            None => Some(state.shot_store.clone()),
+                        };
+                        close = true;
+                    }
+                    let export = ui.button("Export CSV");
+                    export_rect = export.rect;
+                    if with_filter {
+                        // A filter is on: the choice between the lists is a
+                        // submenu beside the menu, opened by hover or click.
+                        if export.clicked() || export.hovered() {
+                            want_export = true;
+                        }
+                        // The little triangle that says a submenu follows,
+                        // painted beside the words: the font has no glyph.
+                        let tri_w = 5.0;
+                        let tri_h = 9.0;
+                        let cx = export_rect.max.x - 10.0;
+                        let cy = export_rect.center().y;
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(cx, cy - tri_h / 2.0),
+                                egui::pos2(cx + tri_w, cy),
+                                egui::pos2(cx, cy + tri_h / 2.0),
+                            ],
+                            ui.visuals().weak_text_color(),
+                            egui::Stroke::NONE,
+                        ));
+                    } else if export.clicked() {
+                        // Nothing to choose between: the export runs as it
+                        // always did without filters.
+                        direct_export = true;
+                    }
+                })
+                .response
+                .rect;
+        });
+    if direct_export {
+        run_export(app, state, false);
+        close = true;
+    }
+    // The export submenu. It stays open while the pointer is on the entry,
+    // inside the menu or inside the submenu itself, so crossing the menu to
+    // reach it never shuts it.
+    let prev_sub = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::Rect>(shot_menu_sub_rect_id()));
+    let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
+    let over_menu = pointer.is_some_and(|p| menu_rect.contains(p));
+    let over_sub = prev_sub.is_some_and(|r| pointer.is_some_and(|p| r.contains(p)));
+    let mut sub_rect_now = egui::Rect::NOTHING;
+    if want_export || (prev_sub.is_some() && (over_menu || over_sub)) {
+        // Beside the menu, on the side with room: the menu sits at the
+        // window's right edge, so this is normally to its left, level with
+        // the entry that opened it.
+        let x = if menu_rect.max.x + SHOT_MENU_SUB_W <= screen.max.x {
+            menu_rect.max.x
+        } else {
+            (menu_rect.min.x - SHOT_MENU_SUB_W).max(screen.min.x)
+        };
+        let y = export_rect
+            .min
+            .y
+            .min((screen.max.y - 140.0).max(screen.min.y))
+            .max(screen.min.y);
+        let mut answer = None;
+        let sub_resp = egui::Area::new(shot_menu_anchor_id().with("sub"))
+            .fixed_pos(egui::pos2(x, y))
+            .order(egui::Order::Tooltip)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(&ui.ctx().style()).show(ui, |ui| {
+                    ui.set_width(SHOT_MENU_SUB_W);
+                    match shot_filters::export_choice(&state.shot_store, &app.shot_filters) {
+                        shot_filters::ExportChoice::Question { filtered, all } => {
+                            if ui
+                                .button(format!(
+                                    "Export filtered ({})",
+                                    sessions::count(filtered, "shot")
+                                ))
+                                .on_hover_text("The shots the filters leave")
+                                .clicked()
+                            {
+                                answer = Some(true);
+                            }
+                            if ui
+                                .button(format!(
+                                    "Export all ({})",
+                                    sessions::count(all, "shot")
+                                ))
+                                .on_hover_text("Every shot in the list")
+                                .clicked()
+                            {
+                                answer = Some(false);
+                            }
+                        }
+                        shot_filters::ExportChoice::Direct => {}
+                    }
+                });
+            });
+        sub_rect_now = sub_resp.response.rect;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(shot_menu_sub_rect_id(), sub_rect_now));
+        if let Some(filtered) = answer {
+            run_export(app, state, filtered);
+            close = true;
+        }
+    } else {
+        ui.ctx()
+            .data_mut(|d| d.remove::<egui::Rect>(shot_menu_sub_rect_id()));
+    }
+    // Close when a row was picked, on Escape, or on a press that completes
+    // outside everything — the replay stats menu's rule: closing on the
+    // press frame would swallow every option click. A scroll closes it too:
+    // the page behind moves, and the anchor is no longer under the button.
+    let outside = ui.ctx().input(|i| {
+        let pos = i
+            .pointer
+            .interact_pos()
+            .unwrap_or(egui::pos2(-99.0, -99.0));
+        i.key_pressed(egui::Key::Escape)
+            || i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+            || (i.pointer.any_released()
+                && !anchor.contains(pos)
+                && !menu_rect.contains(pos)
+                && !sub_rect_now.contains(pos))
+    });
+    if close || outside {
+        ui.ctx().data_mut(|d| {
+            d.remove::<egui::Rect>(shot_menu_anchor_id());
+            d.remove::<egui::Rect>(shot_menu_sub_rect_id());
+        });
+    }
 }
 
 /// What "Clear All" is to clear. Deleting takes this second click.
