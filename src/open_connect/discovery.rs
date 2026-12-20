@@ -52,6 +52,10 @@ pub struct SimulatorTarget {
     /// Address to connect to: the listener's own, or loopback for a wildcard.
     pub addr: String,
     pub port: u16,
+    /// The owning process when the search could name it (0 when it could
+    /// not): the hotkey remote brings this process's window to the front
+    /// and checks its elevation before sending keys.
+    pub owner_pid: u32,
 }
 
 /// The wire protocol a target speaks. All protocol and split-packet decisions
@@ -327,6 +331,7 @@ fn targets_from(
                 label: "Built-in test simulator".to_string(),
                 addr: connect_addr(listener),
                 port: tester,
+                owner_pid: u32::try_from(our_pid).unwrap_or(0),
             });
             continue;
         }
@@ -343,11 +348,16 @@ fn targets_from(
         // The listener to represent the group: the one on the simulator's
         // known port when the group has one, else the best address.
         let listener = best_listener(&group, preferred_port(simulator, tester));
+        let owner_pid = match &key {
+            GroupKey::Owner(owner) => u32::try_from(*owner).unwrap_or(0),
+            GroupKey::Port(_) => 0,
+        };
         targets.push(SimulatorTarget {
             simulator,
             label,
             addr: connect_addr(listener),
             port: listener.port,
+            owner_pid,
         });
     }
     targets.sort_by_key(|t| (t.port, t.label.clone()));
@@ -1164,6 +1174,8 @@ pub fn settings_target(oc: &crate::settings::OpenConnectSettings) -> SimulatorTa
         addr: oc.gs_pro_ip.trim().to_string(),
         // The user's port wins for every choice.
         port: oc.gs_pro_port,
+        // A fixed choice names no process; the search's targets do.
+        owner_pid: 0,
     }
 }
 

@@ -418,6 +418,7 @@ async fn every_action_and_refusal_follows_desktop_state() {
             label: "GSPro".into(),
             addr: "127.0.0.1".into(),
             port: 921,
+            owner_pid: 0,
         }];
     });
     assert_eq!(post(serde_json::json!({ "action": "simulatorChoose", "index": 9 })).send().await.unwrap().status(), 409);
@@ -703,6 +704,7 @@ async fn dto_never_carries_made_up_secrets() {
             label: "GSPro".into(),
             addr: "192.0.2.55".into(),
             port: 921,
+            owner_pid: 0,
         }];
         ui.tournament = Tournament::On;
         ui.relay_unverified = true;
@@ -2351,6 +2353,7 @@ async fn e2e_web_server_harness() {
                                         label: label.clone(),
                                         addr: "127.0.0.1".into(),
                                         port: 921,
+                                        owner_pid: 0,
                                     })
                                     .collect();
                             });

@@ -1168,6 +1168,7 @@ mod tests {
             label: "Pureplay".to_string(),
             addr: "127.0.0.1".to_string(),
             port,
+            owner_pid: 0,
         }
     }
 

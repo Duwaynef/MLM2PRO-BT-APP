@@ -4079,12 +4079,14 @@ mod tests {
                         label: "GSPro".into(),
                         addr: "127.0.0.1".into(),
                         port: 1500,
+                        owner_pid: 0,
                     },
                     crate::open_connect::SimulatorTarget {
                         simulator: crate::open_connect::FoundSimulator::InfiniteTees,
                         label: "Infinite Tees".into(),
                         addr: "127.0.0.1".into(),
                         port: 1501,
+                        owner_pid: 0,
                     },
                 ];
             });
@@ -6229,6 +6231,7 @@ mod tests {
                 label: "TestSim".into(),
                 addr: "127.0.0.1".into(),
                 port: 1500,
+                owner_pid: 0,
             });
         });
         test.resize(1280.0, 720.0);
@@ -6310,6 +6313,7 @@ mod tests {
                 label: "TestSim".into(),
                 addr: "127.0.0.1".into(),
                 port: 1500,
+                owner_pid: 0,
             });
         });
         test.resize(1280.0, 720.0);
@@ -6381,6 +6385,7 @@ mod tests {
                                     label: "TestSim".into(),
                                     addr: "127.0.0.1".into(),
                                     port: 1500,
+                                    owner_pid: 0,
                                 }
                             });
                             ui.gspro_status = LONG_STATUS.into();
@@ -6893,12 +6898,14 @@ mod tests {
                     label: "GSPro".into(),
                     addr: "127.0.0.1".into(),
                     port: 1500,
+                    owner_pid: 0,
                 },
                 crate::open_connect::SimulatorTarget {
                     simulator: crate::open_connect::FoundSimulator::InfiniteTees,
                     label: "Infinite Tees".into(),
                     addr: "127.0.0.1".into(),
                     port: 1501,
+                    owner_pid: 0,
                 },
             ];
         });

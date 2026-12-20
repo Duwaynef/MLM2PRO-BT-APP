@@ -2009,6 +2009,9 @@ pub struct AppSettings {
     pub web: WebSettings,
     pub monitors: MonitorsSettings,
     pub home_panels: HomePanelsSettings,
+    /// The hotkey remote: the `Remote` section. New keys only need a
+    /// default — a file without the section takes it.
+    pub remote: crate::remote::settings::RemoteSettings,
 }
 
 impl AppSettings {
@@ -2137,6 +2140,7 @@ fn parse(mut document: Map<String, Value>) -> Parsed {
         video: section(&mut document, "", "Video", &mut ignored),
         web: section(&mut document, "", "Web", &mut ignored),
         home_panels: section(&mut document, "", "HomePanels", &mut ignored),
+        remote: section(&mut document, "", "Remote", &mut ignored),
         monitors: MonitorsSettings {
             active_monitor,
             rapsodo_model,
@@ -2149,6 +2153,9 @@ fn parse(mut document: Map<String, Value>) -> Parsed {
     // The custom slots are always exactly three with usable names, whatever
     // the file carried.
     settings.application_settings.normalize_custom_themes();
+    // The remote's limits (layout count, versions, names) are clamped the
+    // same way, whatever a hand-edited file carried.
+    settings.remote.normalize();
     Parsed {
         settings,
         version,
@@ -2259,7 +2266,7 @@ impl SettingsJsonCache {
 /// Paths the Undo bar never covers: the window places, the link data and
 /// everything the drivers or windows write, and the switches that disconnect
 /// the unit on purpose.
-const UNDO_IGNORED: [&str; 21] = [
+const UNDO_IGNORED: [&str; 22] = [
     "/ApplicationSettings/MainWindow",
     "/Video/ReplayWindow",
     "/Video/LastShotWindow",
@@ -2285,6 +2292,10 @@ const UNDO_IGNORED: [&str; 21] = [
     "/Monitors/Mlm2xPro/KmsCache",
     // Auto's detection is driver data, not a user edit.
     "/Monitors/RapsodoDetected",
+    // The remote's layouts are edited through the typed operations of the
+    // Remote tab and the PC editor, never on the Settings page; its Undo
+    // bar does not reach them.
+    "/Remote",
 ];
 
 /// Whether the Undo bar ignores this path, itself or one of its children.
@@ -2977,6 +2988,40 @@ pub(crate) mod distinctive {
         s.video.popup_linger_secs = 9;
         s.video.popup_window.scale = 2.0;
         s.application_settings.main_window.maximized = true;
+
+        // The remote: every field differs from the default.
+        s.remote.enabled = true;
+        s.remote.auto_select = true;
+        s.remote.bring_to_front = false;
+        s.remote.active_layout = "putting".to_string();
+        s.remote.overrides.insert(
+            "general/gspro".to_string(),
+            crate::remote::settings::BuiltinOverride {
+                hidden: vec!["scorecard".to_string()],
+                order: Vec::new(),
+                cards: vec![crate::remote::settings::CardOverride {
+                    action: "mulligan".to_string(),
+                    show_label: Some(false),
+                    size: Some(crate::remote::cards::CardSize::Wide),
+                    color: Some(crate::remote::cards::CardColor::Accent),
+                    double_tap: None,
+                    hold: None,
+                }],
+            },
+        );
+        s.remote.custom_layouts.push(crate::remote::settings::CustomLayout {
+            id: "cl-distinctive".to_string(),
+            name: "Distinctive Layout".to_string(),
+            from: "general/gspro".to_string(),
+            cards: Vec::new(),
+            versions: vec![crate::remote::settings::LayoutVersion {
+                slot: crate::remote::settings::DeviceSlot::TabletLandscape,
+                cards: vec![crate::remote::settings::CardPlacement {
+                    action: "mulligan".to_string(),
+                    size: crate::remote::cards::CardSize::Large,
+                }],
+            }],
+        });
 
         s
     }
@@ -4495,6 +4540,8 @@ mod tests {
             // Added after version 0: the path and port each simulator
             // choice remembers.
             "/OpenConnect/SimulatorSlots",
+            // Added after version 0: the hotkey remote's section.
+            "/Remote",
         ];
         fn unchanged(path: String, a: &Value, default: &Value, out: &mut Vec<String>) {
             match (a, default) {
@@ -4763,7 +4810,8 @@ mod tests {
             }
         }
         assert_eq!(saved["Monitors"]["ActiveMonitor"], "Mlm2Pro");
-        assert_eq!(saved.as_object().unwrap().len(), 9, "{saved}");
+        // 9 sections plus the new Remote one.
+        assert_eq!(saved.as_object().unwrap().len(), 10, "{saved}");
 
         // The old file is kept, and the new one needs no further upgrade.
         let backups = siblings(&path, ".before-upgrade-");

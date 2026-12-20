@@ -2560,6 +2560,11 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // choose for.
     ("/Video/PreloadMode", R_PC),
     ("/Video/LosslessCompression", R_PC),
+    // The hotkey remote's layouts: structured data edited through the typed
+    // operations of the Remote tab (part 2) and the PC editor (part 3), not
+    // through settings rows — the app writes it, like the window places and
+    // the driver data above. One prefix covers the section's leaves.
+    ("/Remote", R_DRIVER),
     ("/Monitors/SquareGolf/BallWindow/Position", R_DRIVER),
     ("/Monitors/SquareGolf/BallWindow/Size", R_DRIVER),
     ("/Monitors/SquareGolf/AlignmentWindow/Position", R_DRIVER),

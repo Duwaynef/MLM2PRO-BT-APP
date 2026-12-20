@@ -3914,6 +3914,16 @@ mod tests {
         "Video.HwDetection",
         "Video.PopupWindow",
         "ApplicationSettings.MainWindow",
+        // The hotkey remote: edited through the typed operations of the
+        // Remote tab and the PC editor (part 2/3), never on the Settings
+        // page — the page's draft never holds it, and merging a stale draft
+        // over live remote edits would drop them.
+        "Remote.Enabled",
+        "Remote.AutoSelect",
+        "Remote.BringToFront",
+        "Remote.ActiveLayout",
+        "Remote.Overrides",
+        "Remote.CustomLayouts",
     ];
 
     /// The settings as JSON, with each monitor lifted to a section of its own
