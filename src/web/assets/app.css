@@ -1345,7 +1345,7 @@ html[data-cards="dots"] .card-dots {
 .set-chev { color: var(--muted); font-size: 22px; line-height: 1; margin-left: auto; }
 .set-row-name { flex: 1; min-width: 0; color: var(--strong); overflow-wrap: anywhere; }
 .set-note { flex-basis: 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.set-locked { flex: 1; color: var(--muted); font-size: 13px; text-align: right; }
+.set-locked { flex-basis: 100%; color: var(--muted); font-size: 13px; }
 .set-plain { color: var(--muted); font-size: 15px; }
 .set-plain-wrap { margin-left: auto; }
 .set-value-link {

@@ -1370,6 +1370,7 @@ function renderSettingsPage() {
   back.hidden = wide && !parent;
   $("settings-title").textContent = page.title;
   const fields = fieldMap();
+  settingRow.handoffNote = undefined; // the certificate note rides once per page
   // A segmented row first (the replay stats' size), then the groups.
   if (page.segment) {
     const field = fields.get(page.segment);
@@ -1454,11 +1455,14 @@ function settingRow(field) {
   row.appendChild(name);
   if (field.value === null) {
     // Locked, or HTTPS-only over plain HTTP (a write-only password meets
-    // this first): shown with the reason, and the offer to continue over
-    // HTTPS when the computer answers on the secure side.
-    row.appendChild(element("span", "set-locked", field.note || "Set on the computer"));
+    // this first): the reason and the offer sit under the name, each on
+    // its own line, so neither is squeezed. The certificate note rides
+    // under the first handoff link of the page only.
+    row.appendChild(element("div", "set-locked", field.note || "Set on the computer"));
     if (field.secure && httpsHandoffAvailable()) {
-      row.appendChild(handoffRow("Continue over HTTPS", true));
+      const first = settingRow.handoffNote === undefined;
+      settingRow.handoffNote = first;
+      row.appendChild(handoffRow("Continue over HTTPS", first));
     }
     return row;
   }
