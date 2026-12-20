@@ -127,6 +127,86 @@ pub(crate) fn find_ffmpeg_for_host() -> Option<PathBuf> {
     resolve_ffmpeg(exe_dir.as_deref(), std::env::var_os("PATH"), &fallbacks)
 }
 
+/// The nice value a Unix replay child runs at: mild enough that replay work
+/// still gets plenty of CPU when nothing else needs it, but it yields to
+/// audio, the UI and the shot path.
+#[cfg(unix)]
+pub(crate) const REPLAY_NICE: i32 = 10;
+
+/// Start a replay-work child (`ffmpeg` decode or encode) at below-normal
+/// priority, so audio, the UI and the shot path take the CPU first.
+///
+/// Windows starts the child (with `CREATE_NO_WINDOW`, which this function
+/// owns — a caller must not set creation flags itself) and sets
+/// `BELOW_NORMAL_PRIORITY_CLASS` right away: the loader's few milliseconds at
+/// normal priority are far ahead of the heavy decode, which only begins once
+/// the child has set itself up. `ResumeThread` cannot finish that job from a
+/// process handle — it wants a thread handle — so a suspended start would
+/// need thread enumeration for no real gain.
+/// Unix applies the mild [`REPLAY_NICE`] right after the spawn for the same
+/// reason.
+///
+/// Only replay work goes through here. Live cameras, putting tracking, shot
+/// recording and the hardware-detection probes keep the normal priority —
+/// detection in particular measures hardware and software at the same
+/// priority, and that comparability must stay.
+pub(crate) fn spawn_replay_child(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{
+            SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+        };
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let child = cmd.spawn()?;
+        // windows-sys names the Win32 handle `isize`; std hands out a raw
+        // pointer, so cast at the boundary.
+        let handle = child.as_raw_handle() as _;
+        unsafe {
+            // Best effort: if the class cannot be set, the child still runs,
+            // at normal priority — a slightly louder hiccup beats a missing
+            // picture.
+            SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        Ok(child)
+    }
+    #[cfg(unix)]
+    {
+        let child = cmd.spawn()?;
+        // Best effort: a failure here only means the child keeps the
+        // priority it inherited.
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, child.id() as libc::id_t, REPLAY_NICE);
+        }
+        Ok(child)
+    }
+}
+
+/// Lower the calling thread — the clip-reading thread's pixel work — so
+/// replay processing yields to audio and the UI. The same Windows/Unix split
+/// as [`spawn_replay_child`], and equally best effort.
+pub(crate) fn lower_current_thread() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, REPLAY_NICE);
+        }
+    }
+}
+
 /// Start `ffmpeg` once for nothing. Windows scans a new program when it is first
 /// started, which took 12 s after an update; better now than when the first
 /// picture is wanted. Blocks meanwhile.
@@ -826,5 +906,94 @@ mod tests {
             assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
             assert!(dirs.contains(&PathBuf::from("/usr/bin")));
         }
+    }
+
+    /// The replay child starts, runs and finishes: on Windows this walks the
+    /// whole start-and-priority path.
+    #[test]
+    fn spawn_replay_child_runs_the_child() {
+        let mut cmd = match find_ffmpeg_for_host() {
+            Some(exe) => {
+                let mut c = std::process::Command::new(exe);
+                c.arg("-version");
+                c
+            }
+            // No ffmpeg on this host (the build PC): this test binary itself,
+            // filtered to a test that does not exist, starts, prints nothing
+            // and exits — enough to prove the start and the priority set
+            // without an opener command (the external-open scan forbids
+            // those by name).
+            None => {
+                let Ok(exe) = std::env::current_exe() else {
+                    return;
+                };
+                let mut c = std::process::Command::new(exe);
+                c.arg("--exact").arg("no_such_replay_priority_test");
+                c
+            }
+        };
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = spawn_replay_child(&mut cmd).expect("the replay child starts");
+        // A bounded wait: a child that was never resumed would hang here.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match child.try_wait().expect("the child can be polled") {
+                Some(status) => {
+                    assert!(status.success(), "the replay child failed");
+                    break;
+                }
+                None => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the replay child never finished"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    /// The Unix child carries the mild nice while it runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_unix_replay_child_runs_at_the_mild_nice() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("2")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = spawn_replay_child(&mut cmd).expect("sleep starts");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id()))
+            .expect("the child is alive");
+        // Field 19 of /proc/pid/stat is the nice; the comm field can hold
+        // spaces and parentheses, so parse after the last ')'.
+        let after = stat
+            .rsplit_once(')')
+            .map(|(_, rest)| rest)
+            .expect("the stat format");
+        let nice: i32 = after
+            .split_whitespace()
+            .nth(16)
+            .and_then(|field| field.parse().ok())
+            .expect("the nice field");
+        assert_eq!(nice, REPLAY_NICE);
+        let _ = child.wait();
+    }
+
+    /// The lowered thread reports its nice.
+    #[cfg(unix)]
+    #[test]
+    fn the_lowered_thread_reports_its_nice() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            lower_current_thread();
+            let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            tx.send(nice).expect("the report arrives");
+        });
+        let nice = rx.recv().expect("the thread reports");
+        assert_eq!(nice, REPLAY_NICE);
     }
 }

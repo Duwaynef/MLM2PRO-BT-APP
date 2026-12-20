@@ -332,6 +332,14 @@ async fn run_with_registry(
 
     ctx.logger.info("Application Started");
 
+    // One line of hardware identity for log bundles, off the startup path:
+    // a slow query (the GPU enumeration, an `lspci` run) must not delay the
+    // app, and the line never carries a hostname, user name, serial or path.
+    {
+        let logger = ctx.logger.clone();
+        std::thread::spawn(move || crate::sysinfo::log_once(&logger));
+    }
+
     // Demo knob for screenshots and tests: MLM2PRO_CHARGING_DEMO presets the
     // Home charging badge (charging / full / notcharging / unknown) so the
     // charging states can be seen without a unit. Never set in normal use.

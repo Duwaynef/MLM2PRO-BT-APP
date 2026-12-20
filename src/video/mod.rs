@@ -30,6 +30,10 @@ mod pump;
 mod source;
 mod timeline;
 
+// Replay children start at below-normal priority (see `ffmpeg.rs`); the
+// impact re-encode outside this module reaches the helper through here.
+pub(crate) use ffmpeg::spawn_replay_child;
+
 use std::time::Duration;
 
 /// Default decode frame rate for both live and replay pumps.

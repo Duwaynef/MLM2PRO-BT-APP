@@ -714,6 +714,10 @@ impl FramePump {
                     .unwrap_or_else(|| path.clone())
             })
             .unwrap_or_default();
+        // The file pump is replay work: below-normal priority, so audio and
+        // the UI take the CPU first. The live pump (the alignment and preview
+        // cameras) is real-time and keeps the normal priority.
+        let low_priority = !is_live;
         let launch = move |offset: Option<f64>| -> std::io::Result<Child> {
             let args: Vec<String> = match (&retry, offset) {
                 (Some(file), Some(offset)) => {
@@ -725,13 +729,17 @@ impl FramePump {
             cmd.args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let child = cmd.spawn()?;
+            let child = if low_priority {
+                crate::video::ffmpeg::spawn_replay_child(&mut cmd)?
+            } else {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                cmd.spawn()?
+            };
             crate::video::memtrace::track_spawn(child.id(), job, &job_name);
             Ok(child)
         };

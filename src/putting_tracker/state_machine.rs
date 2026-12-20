@@ -53,6 +53,9 @@ pub struct PuttResult {
     pub speed_multiplier: f32,
     /// The resting ball's average radius, in pixels.
     pub ball_radius_px: f32,
+    /// The configured camera rate; the caller overlays the camera's own
+    /// measured rate before the putt is logged or sent (see
+    /// `camera::logged_camera_fps`).
     pub camera_fps: u32,
     /// The speed is the tracker's own measurement: no speed multiplier is
     /// set. A Pureplay recorded round requires that.

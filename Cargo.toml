@@ -98,12 +98,16 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 display-info = "0.5"
 
 # Listener search (`src/open_connect/discovery.rs`): the TCP listener table
-# with owner pids and the image name of a pid, on Windows. Version already in
-# the lock file through other dependencies.
+# with owner pids and the image name of a pid, on Windows. The startup system
+# line (`src/sysinfo.rs`) reads the registry for the OS, CPU and GPU names and
+# `GlobalMemoryStatusEx`/`GetLogicalProcessorInformation` for RAM and cores.
+# Version already in the lock file through other dependencies.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 # Hotkey remote key injection on Windows: SendInput scan codes

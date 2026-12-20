@@ -33,6 +33,7 @@ mod settings_upgrade;
 mod shot_store;
 mod state;
 mod status;
+mod sysinfo;
 mod ui;
 mod shot_optimizer;
 mod update_marker;

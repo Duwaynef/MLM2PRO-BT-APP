@@ -1,7 +1,10 @@
 //! A local clip's properties and all its frames, so that scrubbing can show any
 //! of them at once instead of waiting for a decoder to seek.
 
-use super::ffmpeg::{file_args, find_ffmpeg_for_host, hwaccel_failed, hwaccel_name, mark_hwaccel_failed};
+use super::ffmpeg::{
+    file_args, find_ffmpeg_for_host, hwaccel_failed, hwaccel_name, lower_current_thread,
+    mark_hwaccel_failed, spawn_replay_child,
+};
 use super::pump::YuvColor;
 use super::Frame;
 use crate::settings::PreloadMode;
@@ -772,26 +775,22 @@ fn load(
     let Some(exe) = exe_override.map(Path::to_path_buf).or_else(find_ffmpeg_for_host) else {
         return;
     };
-    let command = || {
-        #[allow(unused_mut)]
-        let mut cmd = Command::new(&exe);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd
-    };
+    // Replay work yields to audio, the UI and the shot path: this thread
+    // (probe wait, read, pixel compression) and its ffmpeg children all run
+    // at below-normal priority. The children get their flags from the helper.
+    lower_current_thread();
+    let command = || Command::new(&exe);
     // The probe runs as a child of its own, registered so dropping the clip
     // kills a probe that hangs instead of leaking the child and the thread.
-    let probe = command()
-        .args(["-hide_banner", "-i"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn();
+    let probe = {
+        let mut cmd = command();
+        cmd.args(["-hide_banner", "-i"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        spawn_replay_child(&mut cmd)
+    };
     let Ok(mut probe) = probe else { return };
     let Some(mut stderr) = probe.stderr.take() else {
         return;
@@ -872,8 +871,9 @@ fn load(
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        let child = command()
-            .args(file_args(
+        let child = {
+            let mut cmd = command();
+            cmd.args(file_args(
                 &path.to_string_lossy(),
                 offset,
                 width,
@@ -884,8 +884,9 @@ fn load(
             ))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+            .stderr(Stdio::null());
+            spawn_replay_child(&mut cmd)
+        };
         let Ok(mut child) = child else { return };
         // Registered while it reads, so dropping the clip kills a child hung
         // on a pipe; the reading goes on from here when it is released.

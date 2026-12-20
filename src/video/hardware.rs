@@ -408,6 +408,12 @@ fn run_detection(
 
 /// One timed run: `None` when it failed, crashed or hung past the limit.
 /// `job` and `clip` name the run in the memory log's per-process entries.
+///
+/// Detection children keep the normal priority on purpose: hardware and
+/// software are measured through this one path, so the two stay comparable,
+/// and the probes are short enough not to matter. Replay work that runs at
+/// below-normal priority (see [`crate::video::ffmpeg::spawn_replay_child`])
+/// must never come through here.
 fn run_timed(
     exe: &Path,
     args: &[&str],

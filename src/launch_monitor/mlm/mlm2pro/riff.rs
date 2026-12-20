@@ -479,20 +479,17 @@ pub fn generate_impact_video(frames: &Path, out: &Path) -> Result<(), String> {
     let mut errors = Vec::new();
     for encoder in candidates {
         let mut cmd = std::process::Command::new(&exe);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let output = cmd
-            .args(impact_video_args(encoder, out))
+        cmd.args(impact_video_args(encoder, out))
             .current_dir(frames)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .map_err(|e| format!("failed to spawn ffmpeg: {e}"))?;
+            .stderr(std::process::Stdio::piped());
+        // Replay re-encode: below-normal priority, so audio, the UI and the
+        // shot path take the CPU first (the helper owns the Windows flags).
+        let output = crate::video::spawn_replay_child(&mut cmd)
+            .map_err(|e| format!("failed to spawn ffmpeg: {e}"))?
+            .wait_with_output()
+            .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
         if output.status.success() {
             return Ok(());
         }

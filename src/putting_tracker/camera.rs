@@ -541,6 +541,19 @@ impl Rate {
     }
 }
 
+/// The frame rate a putt reports: the camera's own measured rate (the frames
+/// it delivered in the last second, rounded) when the counter has samples,
+/// else the configured one. The setting is 0 for automatic, so reporting the
+/// configured value alone would log 0 forever.
+fn logged_camera_fps(measured_per_second: f32, configured: u32) -> u32 {
+    let measured = measured_per_second.round();
+    if measured >= 1.0 {
+        measured as u32
+    } else {
+        configured
+    }
+}
+
 /// Runs a tracking session: one thread reads the camera, so that no frame is
 /// missed, several unpack and search the frames, and this one puts the results
 /// in order. Unpacking one 4K frame takes about as long as a frame lasts at
@@ -804,7 +817,10 @@ fn track_frames(
                 raw_speed_mph: r.raw_speed_mph,
                 speed_multiplier: r.speed_multiplier,
                 ball_radius_px: r.ball_radius_px,
-                camera_fps: r.camera_fps,
+                // The rate the camera actually delivered, not the configured
+                // one: the setting is 0 for automatic, and the log line (and
+                // anything reading it) wants the real number.
+                camera_fps: logged_camera_fps(captured_rate.per_second(), r.camera_fps),
                 speed_measured: r.speed_measured,
             };
             let delivered = emit_shot(gate, &on_shot, putt);
@@ -896,6 +912,19 @@ fn fill_preview_rgba(
 mod tests {
     use super::*;
     use nokhwa::utils::{FrameFormat, Resolution};
+
+    /// The putt reports the camera's measured rate, not the configured one:
+    /// automatic (0) must not log 0 forever, and a real 59.94 reads as 60.
+    #[test]
+    fn the_putt_reports_the_measured_camera_rate() {
+        assert_eq!(logged_camera_fps(59.94, 0), 60);
+        assert_eq!(logged_camera_fps(30.0, 0), 30);
+        assert_eq!(logged_camera_fps(12.5, 30), 13);
+        // No samples yet (or almost none): fall back to the configured rate.
+        assert_eq!(logged_camera_fps(0.0, 30), 30);
+        assert_eq!(logged_camera_fps(0.4, 60), 60);
+        assert_eq!(logged_camera_fps(0.0, 0), 0);
+    }
 
     /// DEF-24: a tracker that was never started reports "finished" (nothing to
     /// reap) and leaves the snapshot idle.
