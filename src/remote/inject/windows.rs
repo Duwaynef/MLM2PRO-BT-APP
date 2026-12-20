@@ -25,10 +25,11 @@
 
 use super::{InjectError, KeyInjector, KeyStep, Refusal, RefusalKind, TargetInfo};
 use crate::remote::keys::{KeyTok, Mod};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, VIRTUAL_KEY, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, VIRTUAL_KEY,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -146,7 +147,7 @@ fn send_step(step: KeyStep, up: bool) -> Result<(), InjectError> {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(0),
                 wScan: u16::from(scan),
-                dwFlags: flags,
+                dwFlags: KEYBD_EVENT_FLAGS(flags),
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -245,7 +246,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// Find the simulator's visible windows by process id.
 fn windows_of_pid(pid: u32) -> Vec<HWND> {
     let mut state = FindState { pid, found: Vec::new() };
-    let mut lparam = LPARAM(std::ptr::addr_of_mut!(state).cast());
+    let mut lparam = LPARAM(std::ptr::addr_of_mut!(state) as isize);
     unsafe {
         let _ = EnumWindows(Some(collect_window), lparam);
     }
@@ -257,7 +258,7 @@ impl KeyInjector for WinInjector {
         "windows"
     }
 
-    fn prepare(&self, target: &TargetInfo) -> Result<(), Refusal> {
+    fn prepare(&mut self, target: &TargetInfo) -> Result<(), Refusal> {
         if target.pid == 0 {
             return Ok(());
         }
@@ -277,7 +278,7 @@ impl KeyInjector for WinInjector {
         Ok(())
     }
 
-    fn bring_to_front(&self, target: &TargetInfo) -> Result<(), Refusal> {
+    fn bring_to_front(&mut self, target: &TargetInfo) -> Result<(), Refusal> {
         if target.pid == 0 {
             return Err(Refusal::new(
                 RefusalKind::BringToFront,
@@ -319,11 +320,11 @@ impl KeyInjector for WinInjector {
         ))
     }
 
-    fn press(&self, step: KeyStep) -> Result<(), InjectError> {
+    fn press(&mut self, step: KeyStep) -> Result<(), InjectError> {
         send_step(step, false)
     }
 
-    fn release(&self, step: KeyStep) -> Result<(), InjectError> {
+    fn release(&mut self, step: KeyStep) -> Result<(), InjectError> {
         send_step(step, true)
     }
 }
