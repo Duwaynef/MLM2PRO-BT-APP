@@ -8,6 +8,7 @@
 //! [`LaunchMonitor`]: crate::launch_monitor::LaunchMonitor
 
 use crate::launch_monitor::mlm2pro::Mlm2ProView;
+use crate::logger::LogLevel;
 use crate::launch_monitor::{
     ArmIntent, ChargeState, LaunchMonitorKind, MonitorCommand, MonitorEvent, MonitorFuture,
     MonitorHandle, MonitorLinkState, MonitorRegistry, MonitorServices,
@@ -140,6 +141,15 @@ fn create_monitor(
     ));
     ctx.set_active_monitor(&monitor);
     Some((monitor, event_rx))
+}
+
+/// The one-line startup summary: the monitor this run connects to, the
+/// Bluetooth adapter state, and the log level in force, so a support log says
+/// for itself whether trace was on. No unit data ever reaches it.
+fn startup_summary_line(monitor: &str, adapter: &str, level: LogLevel) -> String {
+    format!(
+        "Diagnostics: launch monitor {monitor}, Bluetooth adapter {adapter}, log level {level:?}"
+    )
 }
 
 /// Final teardown of `monitor`, after any disconnect that is already running.
@@ -382,6 +392,30 @@ async fn run_with_registry(
     let Some((mut monitor, mut event_rx)) = create_monitor(&ctx, registry, kind) else {
         return;
     };
+    // The support line every log should carry: what this run was told to
+    // connect to, whether the computer has a Bluetooth adapter to scan with,
+    // and the log level in force - a log that looks empty then says for
+    // itself whether trace was on. The adapter query runs off the startup
+    // path: a slow or broken Bluetooth stack delays nothing, and its answer
+    // reaches only this one line.
+    {
+        let logger = ctx.logger.clone();
+        let level = ctx.logger.level();
+        let monitor = registry
+            .descriptor(kind)
+            .map(|d| d.short_name.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        tokio::spawn(async move {
+            let adapter = match crate::ble::BleCentral::default().adapter_present().await {
+                Ok(true) => "present",
+                Ok(false) => "none",
+                // The stack's error text can name the adapter; the line
+                // carries no hardware detail beyond its presence.
+                Err(_) => "unknown (the Bluetooth stack did not answer)",
+            };
+            logger.info(startup_summary_line(&monitor, adapter, level));
+        });
+    }
 
     let plan = StartupPlan::new(opts);
     if plan.services {
@@ -1745,6 +1779,23 @@ mod tests {
         assert!(!headless.update_check, "no GUI to show an update in");
         let disconnect_only = plan(true, true);
         assert!(!disconnect_only.services && !disconnect_only.update_check);
+    }
+
+    /// The startup summary carries the monitor, the adapter state and the log
+    /// level, so a support log says for itself whether trace was on. The
+    /// 2026-12-20 tester ran most of a session at Info level and the log
+    /// looked empty; the level in the line ends that question.
+    #[test]
+    fn the_startup_summary_names_monitor_adapter_and_level() {
+        let line = startup_summary_line("MLM2XPRO", "none", LogLevel::Info);
+        assert!(line.contains("MLM2XPRO"), "{line}");
+        assert!(line.contains("Bluetooth adapter none"), "{line}");
+        assert!(line.contains("log level Info"), "{line}");
+        let traced = startup_summary_line("MLM2PRO", "present", LogLevel::Trace);
+        assert!(traced.contains("Bluetooth adapter present"), "{traced}");
+        assert!(traced.contains("log level Trace"), "{traced}");
+        let unknown = startup_summary_line("MLM2XPRO", "unknown", LogLevel::Debug);
+        assert!(unknown.contains("Bluetooth adapter unknown"), "{unknown}");
     }
 
     /// Run the real backend headless against a loopback GSPro and report

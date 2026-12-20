@@ -50,6 +50,13 @@ impl BleCentral {
         Ok(adapters.into_iter().next())
     }
 
+    /// Whether this computer has a Bluetooth adapter at all, for the startup
+    /// support line: only the adapters listing is asked for, and a stack that
+    /// cannot answer gives `Err` instead of holding the caller up.
+    pub async fn adapter_present(&self) -> Result<bool> {
+        Ok(self.adapter().await?.is_some())
+    }
+
     /// Scan for up to `window` and return the best match of `filter`.
     ///
     /// Only devices that are in range now count. Operating systems also list
