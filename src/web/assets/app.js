@@ -216,6 +216,11 @@ function showPage(name) {
   if (name === "settings") {
     fetchSettings();
     if (settingsModel) renderSettingsTab();
+    // The wide shell opens with a page selected, like the mockup: the
+    // right pane is never blank on open. Back still returns to the list.
+    if (settingsView === null && window.innerWidth >= 700) {
+      openSettingsPage("monitor", true);
+    }
   }
 }
 
@@ -1553,6 +1558,8 @@ function settingRow(field) {
       }
     });
     row.appendChild(input);
+    // The mockup keeps the unit beside the number ("10 s", "98 %").
+    if (field.unit) row.appendChild(element("span", "set-unit", field.unit));
   } else {
     const input = element("input");
     input.type = "text";
