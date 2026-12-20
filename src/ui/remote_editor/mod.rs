@@ -246,7 +246,10 @@ fn left_panel(
                         .map(|d| d.id)
                         .unwrap_or("gspro"),
                 };
-                let selected = matches!(selection, Selection::Builtin { template: t, .. } if *t == template);
+                // Only one row is ever highlighted: the simulator's own row
+                // carries the General built-in, so the General template row
+                // stays plain (the mockup highlights one).
+                let selected = matches!(selection, Selection::Builtin { template: t, .. } if *t == template && template != Template::General);
                 list_row(ui, &palette, template.label(), "", selected, || {
                     state.selection = Selection::Builtin { template, sim };
                     state.card = None;
@@ -420,12 +423,15 @@ fn center_panel(
         ui.colored_label(theme::Palette::of(ctx).warning, refusal);
     }
     ui.add_space(4.0);
-    // The frame: the device's proportions, as large as fits.
+    // The frame: the device's proportions, as large as fits, with room for
+    // the drag hint below it.
     let available = ui.available_size();
+    let avail_rect = ui.available_rect_before_wrap();
     let (aw, ah) = frame_aspect(slot);
-    let scale = (available.x / aw).min(available.y / ah).min(1.6);
+    let hint_h = 24.0;
+    let scale = (available.x / aw).min(((available.y - hint_h).max(0.0)) / ah).min(1.6);
     let frame = Rect::from_center_size(
-        ui.available_rect_before_wrap().center(),
+        Pos2::new(avail_rect.center().x, avail_rect.min.y + (avail_rect.height() - hint_h) / 2.0),
         Vec2::new(aw * scale, ah * scale),
     );
     let boxes = layout_preview(preview, frame);
@@ -456,8 +462,14 @@ fn center_panel(
             state.card.as_deref() == Some(card.action.as_str()),
         );
     }
-    ui.add_space(2.0);
-    ui.weak("Drag cards to move them. Drag a corner to resize.");
+    // The hint sits below the frame, centred like the mockup, never over it.
+    painter.text(
+        Pos2::new(frame.center().x, frame.max.y + 8.0),
+        egui::Align2::CENTER_TOP,
+        "Drag cards to move them. Drag a corner to resize.",
+        egui::FontId::proportional(11.0),
+        palette.muted,
+    );
     handle_drags(ui, state, &boxes, preview, selection, settings, slot);
 }
 
@@ -615,10 +627,18 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
         // The cards within the band.
         let mut row_y = band.top() + head_h;
         for row in rows {
+            // The row always fills the band's width: the card spans scale so
+            // the row's units add up to the whole grid, so no row ever shows
+            // an empty cell (a full 4-unit row is untouched, the mockup's).
+            let sum: usize = row
+                .iter()
+                .map(|&i| col_span(preview.groups[g].cards[i].size).min(COLS))
+                .sum();
+            let factor = if sum == 0 { 1.0 } else { COLS as f32 / sum as f32 };
             let mut x = band.left();
             for &i in row {
                 let card = &preview.groups[g].cards[i];
-                let span = col_span(card.size).min(COLS) as f32;
+                let span = col_span(card.size).min(COLS) as f32 * factor;
                 let r = Rect::from_two_pos(
                     Pos2::new(x + 1.0, row_y + 1.0),
                     Pos2::new(x + span * col_w - 1.0, row_y + row_h - 1.0),
@@ -703,7 +723,7 @@ pub fn switch_row(
             }
             let cx = if on { rect.right() - 11.0 } else { rect.left() + 11.0 };
             ui.painter()
-                .circle_filled(egui::pos2(cx, rect.center().y), 9.0, palette.text);
+                .circle_filled(egui::pos2(cx, rect.center().y), 9.0, palette.strong);
             clicked = response.clicked();
         });
     });
@@ -771,7 +791,7 @@ fn draw_card(
             egui::Align2::CENTER_CENTER,
             card.label.clone(),
             egui::FontId::proportional(10.0),
-            palette.text,
+            palette.strong,
         );
     }
     if !matches!(card.hold, crate::remote::cards::HoldMode::Off) {

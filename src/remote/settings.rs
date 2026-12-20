@@ -427,7 +427,9 @@ impl RemoteSettings {
                     size: change
                         .and_then(|c| c.size)
                         .unwrap_or(button.default_size),
-                    color: change.and_then(|c| c.color).unwrap_or_default(),
+                    color: change
+                    .and_then(|c| c.color)
+                    .unwrap_or_else(|| crate::remote::defs::default_color(button.icon)),
                     key,
                     double_tap: change.and_then(|c| c.double_tap),
                     hold: change
@@ -544,7 +546,9 @@ impl CustomLayout {
                     .to_string(),
                 show_label: change.and_then(|c| c.show_label).unwrap_or(true),
                 size: placement.size,
-                color: change.and_then(|c| c.color).unwrap_or_default(),
+                color: change
+                    .and_then(|c| c.color)
+                    .unwrap_or_else(|| crate::remote::defs::default_color(button.icon)),
                 key: change.and_then(|c| c.key).or(button.key),
                 double_tap: change.and_then(|c| c.double_tap),
                 hold: change

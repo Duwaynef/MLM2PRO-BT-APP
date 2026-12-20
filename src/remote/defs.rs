@@ -112,6 +112,18 @@ pub const ICONS: &[&str] = &[
     "weather",
 ];
 
+/// The colour token a built-in icon carries by default: the mockup tints
+/// the putter green, the mulligan orange and the reset aim with the accent;
+/// everything else carries the theme's normal text colour.
+pub fn default_color(icon: &str) -> super::cards::CardColor {
+    match icon {
+        "putter" => super::cards::CardColor::Ok,
+        "mulligan" => super::cards::CardColor::Warn,
+        "aim_reset" => super::cards::CardColor::Accent,
+        _ => super::cards::CardColor::None,
+    }
+}
+
 /// The hold a button defaults to. `SendAfter` is never a definition default:
 /// it is a user choice on top of the built-in (the engine validates it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -291,7 +303,7 @@ static GS_PRO: SimDef = SimDef {
             buttons: &[
                 ButtonDef { action: "club_up", label: "Club up", icon: "club_up", key: k(KeyTok::I), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
                 ButtonDef { action: "club_down", label: "Club down", icon: "club_down", key: k(KeyTok::K), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-                ButtonDef { action: "putter", label: "Putter", icon: "putter", key: k(KeyTok::U), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Putting] },
+                ButtonDef { action: "putter", label: "Putter", icon: "putter", key: k(KeyTok::U), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Putting] },
             ],
         },
         GroupDef {
@@ -299,10 +311,10 @@ static GS_PRO: SimDef = SimDef {
             label: "Shot",
             buttons: &[
                 // "Control + M: Mulligan ... press Control and M together".
-                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: ctrl(KeyTok::M), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: ctrl(KeyTok::M), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
                 // "Spacebar: Fast forward. Holding the spacebar will speed
                 // up the ball flight/roll" — a hold, so KeepDown by default.
-                ButtonDef { action: "fast_forward", label: "Fast forward", icon: "fast_forward", key: k(KeyTok::Space), hold_default: HoldDefault::KeepDown, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "fast_forward", label: "Fast forward", icon: "fast_forward", key: k(KeyTok::Space), hold_default: HoldDefault::KeepDown, default_size: CardSize::Wide, templates: &[Template::Minimal] },
             ],
         },
         GroupDef {
@@ -319,8 +331,8 @@ static GS_PRO: SimDef = SimDef {
             id: "menus",
             label: "Menus",
             buttons: &[
-                ButtonDef { action: "scorecard", label: "Scorecard", icon: "scorecard", key: k(KeyTok::T), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
-                ButtonDef { action: "hide_ui", label: "Hide UI", icon: "hide_ui", key: k(KeyTok::H), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "scorecard", label: "Scorecard", icon: "scorecard", key: k(KeyTok::T), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
+                ButtonDef { action: "hide_ui", label: "Hide UI", icon: "hide_ui", key: k(KeyTok::H), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
             ],
         },
         GroupDef {
@@ -354,15 +366,15 @@ static PUREPLAY: SimDef = SimDef {
             buttons: &[
                 ButtonDef { action: "club_up", label: "Club up", icon: "club_up", key: k(KeyTok::I), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
                 ButtonDef { action: "club_down", label: "Club down", icon: "club_down", key: k(KeyTok::K), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-                ButtonDef { action: "putter", label: "Select putter", icon: "putter", key: k(KeyTok::U), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Putting] },
+                ButtonDef { action: "putter", label: "Select putter", icon: "putter", key: k(KeyTok::U), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Putting] },
             ],
         },
         GroupDef {
             id: "shot",
             label: "Shot",
             buttons: &[
-                ButtonDef { action: "fast_forward", label: "Fast forward", icon: "fast_forward", key: k(KeyTok::Space), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
-                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: ctrl(KeyTok::M), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "fast_forward", label: "Fast forward", icon: "fast_forward", key: k(KeyTok::Space), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
+                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: ctrl(KeyTok::M), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
                 ButtonDef { action: "skip", label: "Skip", icon: "skip", key: k(KeyTok::F7), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
             ],
         },
@@ -392,8 +404,8 @@ static PUREPLAY: SimDef = SimDef {
             id: "menus",
             label: "Menus",
             buttons: &[
-                ButtonDef { action: "scorecard", label: "Scorecard", icon: "scorecard", key: k(KeyTok::T), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
-                ButtonDef { action: "hide_ui", label: "Hide HUD", icon: "hide_ui", key: k(KeyTok::H), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "scorecard", label: "Scorecard", icon: "scorecard", key: k(KeyTok::T), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
+                ButtonDef { action: "hide_ui", label: "Hide HUD", icon: "hide_ui", key: k(KeyTok::H), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
             ],
         },
         GroupDef {
@@ -431,7 +443,7 @@ static MAXBOGEY: SimDef = SimDef {
             buttons: &[
                 // "Space — Hit the shot (or putt on the green)".
                 ButtonDef { action: "hit_shot", label: "Hit shot", icon: "hit_shot", key: k(KeyTok::Space), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal, Template::Putting] },
-                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: k(KeyTok::M), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: k(KeyTok::M), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
                 ButtonDef { action: "unplayable", label: "Unplayable", icon: "unplayable", key: k(KeyTok::U), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
             ],
         },
@@ -464,7 +476,7 @@ static MAXBOGEY: SimDef = SimDef {
             label: "View",
             buttons: &[
                 // "H — Hide or show every panel", "F11 — Full screen".
-                ButtonDef { action: "hide_ui", label: "Hide panels", icon: "hide_ui", key: k(KeyTok::H), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "hide_ui", label: "Hide panels", icon: "hide_ui", key: k(KeyTok::H), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
                 ButtonDef { action: "fullscreen", label: "Full screen", icon: "fullscreen", key: k(KeyTok::F11), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
             ],
         },
@@ -504,8 +516,8 @@ static MUNI_GOLF: SimDef = SimDef {
             label: "Shot",
             buttons: &[
                 // "Hold Space: speed up the ball flight".
-                ButtonDef { action: "fast_forward", label: "Fast forward", icon: "fast_forward", key: k(KeyTok::Space), hold_default: HoldDefault::KeepDown, default_size: CardSize::Small, templates: &[Template::Minimal] },
-                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: k(KeyTok::M), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "fast_forward", label: "Fast forward", icon: "fast_forward", key: k(KeyTok::Space), hold_default: HoldDefault::KeepDown, default_size: CardSize::Wide, templates: &[Template::Minimal] },
+                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: k(KeyTok::M), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
                 ButtonDef { action: "shot_preview", label: "Shot preview", icon: "shot_preview", key: k(KeyTok::P), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
                 ButtonDef { action: "replay", label: "Shot replay", icon: "replay", key: k(KeyTok::V), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
             ],
@@ -523,7 +535,7 @@ static MUNI_GOLF: SimDef = SimDef {
             id: "menus",
             label: "Menus",
             buttons: &[
-                ButtonDef { action: "scorecard", label: "Scorecard", icon: "scorecard", key: k(KeyTok::S), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "scorecard", label: "Scorecard", icon: "scorecard", key: k(KeyTok::S), hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
                 ButtonDef { action: "tee_mode", label: "Tee move mode", icon: "tee_mode", key: k(KeyTok::T), hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
             ],
         },
@@ -569,15 +581,15 @@ static INFINITE_TEES: SimDef = SimDef {
             buttons: &[
                 ButtonDef { action: "club_up", label: "Club up", icon: "club_up", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
                 ButtonDef { action: "club_down", label: "Club down", icon: "club_down", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[] },
-                ButtonDef { action: "putter", label: "Putter", icon: "putter", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Putting] },
+                ButtonDef { action: "putter", label: "Putter", icon: "putter", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Putting] },
             ],
         },
         GroupDef {
             id: "shot",
             label: "Shot",
             buttons: &[
-                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
-                ButtonDef { action: "fast_forward", label: "Fast forward", icon: "fast_forward", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "mulligan", label: "Mulligan", icon: "mulligan", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
+                ButtonDef { action: "fast_forward", label: "Fast forward", icon: "fast_forward", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
             ],
         },
         GroupDef {
@@ -594,8 +606,8 @@ static INFINITE_TEES: SimDef = SimDef {
             id: "menus",
             label: "Menus",
             buttons: &[
-                ButtonDef { action: "scorecard", label: "Scorecard", icon: "scorecard", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
-                ButtonDef { action: "hide_ui", label: "Hide UI", icon: "hide_ui", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Small, templates: &[Template::Minimal] },
+                ButtonDef { action: "scorecard", label: "Scorecard", icon: "scorecard", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
+                ButtonDef { action: "hide_ui", label: "Hide UI", icon: "hide_ui", key: None, hold_default: HoldDefault::Off, default_size: CardSize::Wide, templates: &[Template::Minimal] },
             ],
         },
         GroupDef {
