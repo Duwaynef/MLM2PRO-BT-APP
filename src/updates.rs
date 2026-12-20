@@ -266,6 +266,35 @@ fn select_best_update(
         .max_by_key(|(version, _)| *version)
 }
 
+/// What a check reports when nothing on the channel is newer than this app.
+/// The preview channel offers every tag it carries, so nothing newer simply
+/// means up to date. The stable channel is up to date when it holds a full
+/// release the user already has — and only empty when it holds no full
+/// release to offer at all. (`select_best_update` returns `None` for both
+/// "nothing newer" and "the channel is empty"; reading both as empty told a
+/// stable user on the newest full release that no stable release exists.)
+fn no_newer_outcome(releases: &[GitHubRelease], include_previews: bool) -> ChannelCheck {
+    if include_previews {
+        return ChannelCheck::UpToDate;
+    }
+    // The same releases the stable channel would offer were one of them
+    // newer: not draft, not a preview, a tag that parses to a full version.
+    let holds_full = releases.iter().any(|release| {
+        !release.draft
+            && !release.prerelease
+            && release
+                .tag_name
+                .as_deref()
+                .and_then(parse_release_tag)
+                .is_some_and(|version| version.preview.is_none())
+    });
+    if holds_full {
+        ChannelCheck::UpToDate
+    } else {
+        ChannelCheck::NoReleaseOnChannel
+    }
+}
+
 /// The channel's outcome: the newest release of it that is newer than this
 /// app, or what the channel holds instead. The preview channel offers
 /// preview and full tags alike; the stable channel only full releases, and
@@ -288,17 +317,17 @@ pub async fn check_for_updates(
         .map_err(|e| format!("GitHub's answer makes no sense ({})", describe(e)))?;
 
     let include_previews = channel.offers_previews();
+    // When nothing is newer, the outcome depends on what the channel holds:
+    // decided from the list before the selection consumes it.
+    let no_newer = no_newer_outcome(&releases, include_previews);
     let Some((version, release)) =
         select_best_update(releases, &current_app_version(), include_previews)
     else {
-        let found = if include_previews {
-            logger.debug("No updates found.");
-            ChannelCheck::UpToDate
-        } else {
-            logger.debug("No stable release on this channel.");
-            ChannelCheck::NoReleaseOnChannel
-        };
-        return Ok(found);
+        match &no_newer {
+            ChannelCheck::UpToDate => logger.debug("No updates found."),
+            _ => logger.debug("No stable release on this channel."),
+        }
+        return Ok(no_newer);
     };
     for asset in &release.assets {
         logger.debug(format!("Asset: {} ({} bytes)", asset.name, asset.size));
@@ -656,16 +685,33 @@ fn install_files(
     has_ffmpeg: bool,
     logger: &AppLogger,
 ) -> Result<(), String> {
-    let (exe_name, ffmpeg_name) = if cfg!(windows) {
-        ("MLM2PRO-BT-APP.exe", "ffmpeg.exe")
+    let exe_name = if cfg!(windows) {
+        "MLM2PRO-BT-APP.exe"
     } else {
-        ("mlm2pro-bt-app", "ffmpeg")
+        "mlm2pro-bt-app"
     };
     let new_exe = find_file(unpacked, exe_name)
         .ok_or_else(|| "The downloaded archive does not contain the app.".to_string())?;
     replace_file(&new_exe, &installation.target)
         .map_err(|e| format!("The app could not be replaced: {e}"))?;
+    // The FFmpeg step never skips what comes after it: most releases ship
+    // an identical FFmpeg, and the help files must refresh even then.
+    replace_bundled_ffmpeg(installation, unpacked, has_ffmpeg, logger);
+    update_help_files(&installation.dir, unpacked, logger);
+    Ok(())
+}
 
+/// The bundled FFmpeg and its notices, replaced when this install carries
+/// one (or should carry one). Best effort: every outcome is logged and the
+/// update goes on — this step never decides what comes after it.
+#[cfg(not(target_os = "macos"))]
+fn replace_bundled_ffmpeg(
+    installation: &Installation,
+    unpacked: &Path,
+    has_ffmpeg: bool,
+    logger: &AppLogger,
+) {
+    let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     // On Linux the app may have been copied to a folder like `~/.local/bin`. An
     // FFmpeg there is the user's, and a new one would hide that of the system.
     let ffmpeg = installation.dir.join(ffmpeg_name);
@@ -674,16 +720,16 @@ fn install_files(
     let missing = !has_ffmpeg && !ffmpeg.is_file();
     let wanted = cfg!(windows) || ours || missing;
     let Some(new_ffmpeg) = find_file(unpacked, ffmpeg_name).filter(|_| wanted) else {
-        return Ok(());
+        return;
     };
     if same_content(&new_ffmpeg, &ffmpeg) {
         logger.info("FFmpeg is up to date");
-        return Ok(());
+        return;
     }
     // The new version works with the previous one as well.
     if let Err(e) = replace_file(&new_ffmpeg, &ffmpeg) {
         logger.warn(format!("{} was not updated: {e}", ffmpeg.display()));
-        return Ok(());
+        return;
     }
     logger.info("FFmpeg was updated");
     // They also mark it as ours for the next update.
@@ -694,8 +740,6 @@ fn install_files(
             }
         }
     }
-    update_help_files(&installation.dir, unpacked, logger);
-    Ok(())
 }
 
 /// What comes with the bundled FFmpeg.
@@ -1176,22 +1220,32 @@ mod tests {
 
     /// The channel truth table: what each channel offers over a mix of tags,
     /// and what an empty result means. The preview channel with nothing newer
-    /// is up to date; the stable one with no full release newer than the app
-    /// has no release to offer — never an older version, never "up to date".
+    /// is up to date. The stable one is up to date when it holds full releases
+    /// the user already has, and has no release to offer only when it holds no
+    /// full release at all — never an older version is offered, but an empty
+    /// channel is not the same as an up-to-date one. (C3-7: reading "nothing
+    /// newer" as "the channel is empty" told a stable user on the newest full
+    /// release that no stable release exists.)
     #[test]
     fn the_channel_truth_table() {
         use crate::settings::UpdateChannel;
         let outcome = |tags: &[&str], current: &str, channel: UpdateChannel| -> &'static str {
-            let releases = tags.iter().map(|tag| release(tag)).collect();
-            match select_best_update(releases, &version(current), channel.offers_previews()) {
+            let releases: Vec<GitHubRelease> = tags.iter().map(|tag| release(tag)).collect();
+            match select_best_update(
+                releases.clone(),
+                &version(current),
+                channel.offers_previews(),
+            ) {
                 Some((_, release)) => {
                     let tag = release.tag_name.unwrap();
                     // An offer is always newer than the app: never a downgrade.
                     assert!(version(&tag) > version(current), "{tag} is not newer");
                     "update"
                 }
-                None if channel.offers_previews() => "up-to-date",
-                None => "no-release",
+                None => match no_newer_outcome(&releases, channel.offers_previews()) {
+                    ChannelCheck::UpToDate => "up-to-date",
+                    _ => "no-release",
+                },
             }
         };
         let all = [
@@ -1207,27 +1261,58 @@ mod tests {
             outcome(&["preview-2-1-0-1"], "v2.0.0", UpdateChannel::Preview),
             "update"
         );
-        // The stable channel never offers a preview build: with only previews
-        // newer, it has no release to offer.
+        // The stable channel never offers a preview build, and a channel with
+        // only previews holds no full release: nothing to offer.
         assert_eq!(
             outcome(&["preview-2-1-0-1"], "v2.0.0", UpdateChannel::Stable),
             "no-release"
         );
-        // A full release older than the app is not offered either.
+        // A full release the app is ahead of is not offered, but the channel
+        // holds it, so a stable user is up to date — not "no release yet".
         assert_eq!(
             outcome(&["v2.0.5"], "preview-2-1-0-10", UpdateChannel::Stable),
-            "no-release"
+            "up-to-date"
         );
         // Nothing newer on the channel.
         assert_eq!(
             outcome(&all, "preview-2-1-0-10", UpdateChannel::Preview),
             "up-to-date"
         );
-        assert_eq!(outcome(&all, "v2.0.5", UpdateChannel::Stable), "no-release");
+        // The app is on the channel's newest full release: up to date.
+        assert_eq!(outcome(&all, "v2.0.5", UpdateChannel::Stable), "up-to-date");
         // An empty channel: the preview one is up to date, the stable one has
         // no release yet.
         assert_eq!(outcome(&[], "v2.0.0", UpdateChannel::Preview), "up-to-date");
         assert_eq!(outcome(&[], "v2.0.0", UpdateChannel::Stable), "no-release");
+    }
+
+    /// C3-7: the "nothing newer" outcome on its own. A stable channel holding
+    /// full releases the user already has is up to date; only a channel with
+    /// no full release to offer is empty. Drafts and previews do not count as
+    /// the full releases the channel holds.
+    #[test]
+    fn nothing_newer_means_up_to_date_when_the_channel_holds_releases() {
+        // Full releases the user is already on.
+        let full: Vec<GitHubRelease> =
+            ["v2.0.5", "v2.0.1"].iter().map(|tag| release(tag)).collect();
+        assert_eq!(no_newer_outcome(&full, false), ChannelCheck::UpToDate);
+        // Only previews: no full release to offer.
+        let previews: Vec<GitHubRelease> =
+            ["preview-2-1-0-2"].iter().map(|tag| release(tag)).collect();
+        assert_eq!(no_newer_outcome(&previews, false), ChannelCheck::NoReleaseOnChannel);
+        // A draft full release is not one the channel offers.
+        let mut draft = release("v2.0.5");
+        draft.draft = true;
+        assert_eq!(no_newer_outcome(&[draft], false), ChannelCheck::NoReleaseOnChannel);
+        // A preview tag with the flag forgotten is still not a full release.
+        let mut unflagged = release("preview-3-0-0-1");
+        unflagged.prerelease = false;
+        assert_eq!(no_newer_outcome(&[unflagged], false), ChannelCheck::NoReleaseOnChannel);
+        // An empty stable channel is empty.
+        assert_eq!(no_newer_outcome(&[], false), ChannelCheck::NoReleaseOnChannel);
+        // The preview channel is up to date with nothing newer, empty or not.
+        assert_eq!(no_newer_outcome(&[], true), ChannelCheck::UpToDate);
+        assert_eq!(no_newer_outcome(&previews, true), ChannelCheck::UpToDate);
     }
 
     #[test]
@@ -1525,6 +1610,49 @@ mod tests {
             )
             .unwrap();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// C3-6: the help files refresh even when the archive's FFmpeg is the
+    /// install's own. `install_files` used to return at every FFmpeg
+    /// outcome — unchanged, absent or replace-failed — before reaching
+    /// `update_help_files`, and most releases ship an identical FFmpeg, so
+    /// an installed `docs/` and README never caught up.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_help_files_refresh_even_when_ffmpeg_is_unchanged() {
+        let (_keep, dir) = temp_dir();
+        let unpacked = dir.join("unpacked");
+        fs::create_dir_all(unpacked.join("docs")).unwrap();
+        fs::write(unpacked.join("README.md"), "new readme").unwrap();
+        fs::write(unpacked.join("docs/shot-history.md"), "new docs").unwrap();
+        // The archive's FFmpeg is the very one the install carries. The
+        // program is named for the platform, as install_files looks for it.
+        let exe_name = if cfg!(windows) {
+            "MLM2PRO-BT-APP.exe"
+        } else {
+            "mlm2pro-bt-app"
+        };
+        fs::write(unpacked.join("ffmpeg"), "same").unwrap();
+        fs::write(unpacked.join(exe_name), "v5").unwrap();
+        let install = dir.join("install");
+        fs::create_dir_all(install.join("docs")).unwrap();
+        fs::write(install.join("ffmpeg"), "same").unwrap();
+        fs::write(install.join("FFMPEG-LICENSE.txt"), "l").unwrap();
+        fs::write(install.join("README.md"), "old").unwrap();
+        fs::write(install.join("docs/shot-history.md"), "old").unwrap();
+        fs::write(install.join(exe_name), "v4").unwrap();
+
+        let installation = Installation::of_file(install.join(exe_name)).unwrap();
+        install_files(&installation, &unpacked, true, &logger(&dir)).unwrap();
+
+        assert_eq!(fs::read(install.join(exe_name)).unwrap(), b"v5");
+        assert_eq!(fs::read(install.join("ffmpeg")).unwrap(), b"same", "left alone");
+        assert_eq!(fs::read(install.join("README.md")).unwrap(), b"new readme");
+        assert_eq!(
+            fs::read(install.join("docs/shot-history.md")).unwrap(),
+            b"new docs"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

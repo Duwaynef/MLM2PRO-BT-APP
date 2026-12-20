@@ -1351,10 +1351,14 @@ impl SharedContext {
     }
 
     /// The same, by shot number: the XPRO driver knows the number, not the
-    /// store id.
+    /// store id. Numbers restart each run, so the mark stays in the current
+    /// session — an older session's shot with the same number is not this
+    /// run's download.
     pub fn mark_shot_video_failed_by_number(&self, number: u64) {
         self.mark_videos_failed(|st| {
-            st.shot.shot_number == number as i32 && st.angle1.is_none()
+            st.session == *self.session_id
+                && st.shot.shot_number == number as i32
+                && st.angle1.is_none()
         });
     }
 
@@ -1368,15 +1372,18 @@ impl SharedContext {
         });
     }
 
-    /// The shared half: every listed shot the predicate picks turns to
-    /// "failed" in both lists, and its JSON is rewritten on the worker.
+    /// The shared half: every listed shot the predicate picks that a clip
+    /// was actually expected for (`VideoFlag::Expected`) turns to "failed"
+    /// in both lists, its JSON is rewritten on the worker, and the repaint
+    /// makes the screens follow. A shot that never waited for a clip — test,
+    /// relay, auto-download off — keeps its flag and its file.
     fn mark_videos_failed(&self, pred: impl Fn(&StoredShot) -> bool) {
         let updated = {
             let mut ui = self.lock_ui();
             let mut updated: Vec<StoredShot> = Vec::new();
             let mut visit = |list: &mut Vec<StoredShot>| {
                 for st in list.iter_mut() {
-                    if pred(st) && st.video != crate::shot_store::VideoFlag::Failed {
+                    if pred(st) && st.video == crate::shot_store::VideoFlag::Expected {
                         st.video = crate::shot_store::VideoFlag::Failed;
                         updated.push(st.clone());
                     }
@@ -1394,11 +1401,15 @@ impl SharedContext {
             }
             updated
         };
+        if updated.is_empty() {
+            return;
+        }
         if let Some(tx) = &self.shot_store_tx {
             for stored in updated {
                 let _ = tx.send(ShotStoreJob::Rewrite(Box::new(stored)));
             }
         }
+        self.request_repaint();
     }
 
     /// Wait until every shot-store job sent so far has been done. Tests and
@@ -2384,6 +2395,97 @@ mod tests {
         let shot = ctx.read_ui(|ui| ui.shot_store[0].clone());
         let videos = crate::web::dto::video_line(&shot, true, &ctx.shots_dir());
         assert_eq!(videos[0].status, crate::web::dto::VideoStatus::Ready);
+    }
+
+    /// C3-5: a link drop marks only the shots a clip was actually expected
+    /// for. Test/relay/auto-download-off shots (`video == None`) were flipped
+    /// to Failed and their JSON rewritten though no clip was ever coming, and
+    /// the flip asked for no repaint of its own.
+    #[test]
+    fn a_link_drop_only_marks_the_shots_that_were_waiting_for_a_clip() {
+        let (_guard, ctx, _dir) = test_ctx("video-linkdrop");
+        // No download capability: the first shot waits for no clip.
+        ctx.record_shot(sample_record(1));
+        ctx.set_monitor_capabilities(crate::launch_monitor::MonitorCapabilities {
+            shot_video_download: true,
+            ..crate::launch_monitor::MonitorCapabilities::NONE
+        });
+        // The second one waits.
+        ctx.record_shot(sample_record(2));
+
+        let before = ctx.repaint_count();
+        ctx.mark_session_videos_failed();
+
+        let flags = ctx.read_ui(|ui| {
+            ui.shot_store
+                .iter()
+                .map(|s| (s.shot.shot_number, s.video))
+                .collect::<Vec<_>>()
+        });
+        let flag_of = |num: i32| flags.iter().find(|(n, _)| *n == num).map(|(_, v)| *v);
+        assert_eq!(
+            flag_of(1),
+            Some(crate::shot_store::VideoFlag::None),
+            "a shot that never waited for a clip stays unmarked"
+        );
+        assert_eq!(
+            flag_of(2),
+            Some(crate::shot_store::VideoFlag::Failed),
+            "the shot that waited still turns failed"
+        );
+        assert!(
+            ctx.repaint_count() > before,
+            "the flip asks for the repaint that shows it"
+        );
+    }
+
+    /// C3-5: the by-number mark stays in the current session. Shot numbers
+    /// restart each run, so after a restart an XPRO mark found an older
+    /// session's shot with the same number and rewrote it to Failed.
+    #[test]
+    fn the_by_number_mark_stays_in_the_current_session() {
+        let (_guard, ctx, _dir) = test_ctx("video-cross-session");
+        // An older session's shot, with the number this run is about to record.
+        let mut old = crate::shot_store::StoredShot::new(
+            "shot-old-session".into(),
+            SystemTime::now(),
+            sample_record(9),
+        );
+        old.session = "older-session".into();
+        crate::shot_store::save_shot(&ctx.shots_dir(), &old).unwrap();
+        ctx.update_settings(|s| s.video.auto_load_shot_history = true);
+        ctx.load_shot_store();
+        // The shot this run records: it waits for its clip.
+        ctx.set_monitor_capabilities(crate::launch_monitor::MonitorCapabilities {
+            shot_video_download: true,
+            ..crate::launch_monitor::MonitorCapabilities::NONE
+        });
+        ctx.record_shot(sample_record(9));
+
+        ctx.mark_shot_video_failed_by_number(9);
+
+        let flags = ctx.read_ui(|ui| {
+            ui.shot_store
+                .iter()
+                .map(|s| (s.session.clone(), s.video))
+                .collect::<Vec<_>>()
+        });
+        let current = ctx.session_id.to_string();
+        assert!(
+            flags.iter().any(
+                |(session, video)| *session == current
+                    && *video == crate::shot_store::VideoFlag::Failed
+            ),
+            "the current session's shot turns failed: {flags:?}"
+        );
+        assert_eq!(
+            flags
+                .iter()
+                .find(|(session, _)| session == "older-session")
+                .map(|(_, video)| *video),
+            Some(crate::shot_store::VideoFlag::None),
+            "an older session's shot with the same number is untouched"
+        );
     }
 
     #[test]

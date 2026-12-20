@@ -783,14 +783,20 @@ async fn run_with_registry(
                         start_update_install(&ctx);
                     }
                     Some(tag) => {
-                        ctx.set_update_install_state(UpdateInstallState::Error(format!(
-                            "The update available changed since the page loaded ({tag}). Check for updates again."
-                        )));
+                        // An install already in flight keeps its own state;
+                        // the refusal is for a quiet updater only.
+                        if !ctx.read_ui(|ui| ui.update_install_state.is_busy()) {
+                            ctx.set_update_install_state(UpdateInstallState::Error(format!(
+                                "The update available changed since the page loaded ({tag}). Check for updates again."
+                            )));
+                        }
                     }
                     None => {
-                        ctx.set_update_install_state(UpdateInstallState::Error(
-                            "No update is available right now. Check for updates again.".to_string(),
-                        ));
+                        if !ctx.read_ui(|ui| ui.update_install_state.is_busy()) {
+                            ctx.set_update_install_state(UpdateInstallState::Error(
+                                "No update is available right now. Check for updates again.".to_string(),
+                            ));
+                        }
                     }
                 }
             }
@@ -801,6 +807,13 @@ async fn run_with_registry(
                 }
             }
             BackendCommand::Shutdown => {
+                // Release any key the controller holds before the teardown:
+                // a normal exit is covered by RemoteController::drop, and
+                // disconnect()'s set_simulator(None) releases through the
+                // remote sync — but the crash/kill path this guards must not
+                // lean on either. The marker is the scannable proof it ran.
+                ctx.remote_release_all();
+                ctx.logger.info("Shutdown: remote keys released");
                 let _ = crate::video::kill_all_live_pumps();
                 web.shutdown().await;
                 let _ = tokio::time::timeout(SHUTDOWN_DISCONNECT_TIMEOUT, putting.shutdown()).await;
@@ -893,6 +906,10 @@ pub(crate) fn write_marker_for_phone(ctx: &SharedContext, tag: &str) {
 /// `main` starts the new version once everything is shut down.
 fn start_update_install(ctx: &SharedContext) {
     let Some(update) = ctx.begin_update_install() else {
+        // Busy or nothing installable: the phone's pending flag must not
+        // linger, or a later desktop install success would be read as the
+        // phone's and write its marker (and serve the page next run).
+        ctx.set_phone_update_pending(false);
         return;
     };
     let ctx = ctx.clone();
@@ -917,6 +934,10 @@ fn start_update_install(ctx: &SharedContext) {
             Err(e) => {
                 ctx.logger.error(format!("Update failed: {e}"));
                 ctx.show_snackbar(format!("Update failed: {e}"), 8);
+                // The install failed and keeps running: no marker is written,
+                // so the phone's pending flag ends here — a later desktop
+                // success must not be read as the phone's.
+                ctx.set_phone_update_pending(false);
                 ctx.set_update_install_state(UpdateInstallState::Error(e));
             }
         }
@@ -1072,6 +1093,204 @@ mod tests {
         ctx.logger.flush_now();
         let log = read_app_log(&dir);
         assert!(log.contains("Shutdown: WedgedManager manager disconnect exceeded"));
+    }
+
+    /// C3-3: `Shutdown` releases the keys the remote controller holds. The
+    /// effect below is also reached through `disconnect()`'s
+    /// `set_simulator(None)` → remote sync (a held key always has a target,
+    /// so the sync releases it) and through `RemoteController::drop`; the
+    /// explicit release at the top of the arm is the crash/kill-path proof,
+    /// and the scannable marker is what pins that it ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_releases_a_held_remote_key() {
+        use crate::remote::cards::{CardColor, CardSize, HoldMode, ResolvedCard};
+        use crate::remote::inject::fakes::{FakeClock, FakeInjector};
+        use crate::remote::inject::KeyStep;
+        use crate::remote::settings::RemoteSettings;
+        use crate::remote::{KeyCombo, KeyTok, RemoteController};
+
+        let (_guard, dir) = temp_test_dir("c3-3-shutdown");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+
+        let clock = FakeClock::default();
+        let inj = FakeInjector::new(clock);
+        let events = inj.events();
+        let ctrl = Arc::new(RemoteController::spawn(Box::new(inj)).expect("thread"));
+        ctx.set_remote_for_test(ctrl.clone());
+        let settings = RemoteSettings { enabled: true, ..Default::default() };
+        ctrl.update(
+            &settings,
+            Some(&crate::remote::ConnectionInfo {
+                local: true,
+                pid: 42,
+                label: "GSPro".to_string(),
+            }),
+        );
+        let _ = ctrl.held_action(); // Round trip: the update went through.
+        let hold = ResolvedCard {
+            action: "fast_forward".to_string(),
+            group: "g".to_string(),
+            label: "Fast forward".to_string(),
+            icon: "mulligan".to_string(),
+            show_label: true,
+            size: CardSize::Small,
+            color: CardColor::None,
+            key: Some(KeyCombo::parse("space").expect("key")),
+            double_tap: None,
+            hold: HoldMode::KeepDown,
+            changed: false,
+        };
+        ctrl.press(&hold).unwrap();
+        let _ = ctrl.held_action();
+        assert_eq!(
+            ctrl.held_action().as_deref(),
+            Some("fast_forward"),
+            "the hold must be in effect before the shutdown"
+        );
+
+        let run = tokio::spawn(run(
+            ctx.clone(),
+            rx,
+            BackendOptions { headless: true, disconnect_only: true },
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ctx.send(BackendCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("run() must exit on Shutdown")
+            .unwrap();
+
+        // The key held at shutdown time is released, not left down.
+        assert_eq!(ctrl.held_action(), None, "shutdown left the remote key held");
+        assert!(
+            events.steps().iter().any(|(step, up)| *up && *step == KeyStep::Key(KeyTok::Space)),
+            "the held space key was never released: {:?}",
+            events.steps()
+        );
+        // And the explicit release ran: the scannable marker (the effect
+        // above is also reachable through disconnect()'s remote sync, so the
+        // marker is what pins the Shutdown-arm call itself).
+        let log = read_app_log(&dir);
+        assert!(
+            log.contains("Shutdown: remote keys released"),
+            "the Shutdown-arm release did not run; appLog tail: {}",
+            log.lines().rev().take(6).collect::<Vec<_>>().join(" | ")
+        );
+    }
+
+    /// C3-8: a phone install request that could not start (the updater is
+    /// busy) leaves no pending flag behind, or a later desktop install
+    /// success would be read as the phone's and write its marker — serving
+    /// the page the next run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_updater_clears_the_phone_pending_flag() {
+        let (_guard, dir) = temp_test_dir("c3-8-busy");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir, tx);
+        // The updater is busy: begin_update_install refuses to start.
+        ctx.set_update_install_state(UpdateInstallState::Downloading {
+            downloaded: 0,
+            total: None,
+        });
+        ctx.set_phone_update_pending(true);
+        assert!(ctx.phone_update_pending());
+
+        start_update_install(&ctx);
+
+        assert!(
+            !ctx.phone_update_pending(),
+            "a request that could not start leaves no phone flag behind"
+        );
+    }
+
+    /// C3-8: a failed install leaves no pending flag behind, for the same
+    /// reason. The update carries no archive name for this computer, so the
+    /// download is refused before any network is touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_install_clears_the_phone_pending_flag() {
+        let (_guard, dir) = temp_test_dir("c3-8-err");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir, tx);
+        // Self-updateable (the urls are there) but no archive name: the
+        // download refuses before the network.
+        let update = crate::updates::UpdateInfo {
+            tag_name: "v9.9.9".to_string(),
+            html_url: "https://example.test/r".to_string(),
+            asset_name: None,
+            asset_url: Some("https://example.test/a".to_string()),
+            sha256sums_url: Some("https://example.test/s".to_string()),
+            body: None,
+            is_prerelease: false,
+        };
+        ctx.update_ui(|ui| ui.available_update = Some(update));
+        ctx.set_phone_update_pending(true);
+        assert!(ctx.phone_update_pending());
+
+        start_update_install(&ctx);
+
+        // The install fails into the Error state, and the flag ends with it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let state = loop {
+            let state = ctx.read_ui(|ui| ui.update_install_state.clone());
+            if matches!(state, UpdateInstallState::Error(_)) || Instant::now() >= deadline {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(
+            matches!(state, UpdateInstallState::Error(_)),
+            "the install must fail into the Error state, got {state:?}"
+        );
+        assert!(
+            !ctx.phone_update_pending(),
+            "a failed install leaves no phone flag behind"
+        );
+    }
+
+    /// C3-8: a phone install request whose version no longer matches (or has
+    /// no update at all) refuses a *quiet* updater, but must not overwrite an
+    /// install already in flight with an Error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stale_phone_request_leaves_an_in_flight_install_alone() {
+        let (_guard, dir) = temp_test_dir("c3-8-guard");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        // An update is on offer, and an install of it is in flight.
+        let update = crate::updates::UpdateInfo {
+            tag_name: "v2.0.5".to_string(),
+            html_url: "https://example.test/r".to_string(),
+            asset_name: Some("archive".to_string()),
+            asset_url: Some("https://example.test/a".to_string()),
+            sha256sums_url: Some("https://example.test/s".to_string()),
+            body: None,
+            is_prerelease: false,
+        };
+        ctx.update_ui(|ui| ui.available_update = Some(update));
+        ctx.set_update_install_state(UpdateInstallState::Downloading {
+            downloaded: 0,
+            total: None,
+        });
+
+        let run = tokio::spawn(run(
+            ctx.clone(),
+            rx,
+            BackendOptions { headless: true, disconnect_only: true },
+        ));
+        // Both commands queue on the channel; the loop takes them in order,
+        // so the stale request is handled before the shutdown ends the run.
+        ctx.send(BackendCommand::PhoneInstallUpdate { version: "v9.9.9".to_string() });
+        ctx.send(BackendCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("run() must exit on Shutdown")
+            .unwrap();
+
+        let state = ctx.read_ui(|ui| ui.update_install_state.clone());
+        assert!(
+            !matches!(state, UpdateInstallState::Error(_)),
+            "the in-flight install keeps its state, not an Error: {state:?}"
+        );
     }
 
     /// Turning the gate off in Settings while a session waits for alignment

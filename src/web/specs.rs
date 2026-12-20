@@ -124,9 +124,11 @@ pub struct Spec {
     pub pureplay_lock: bool,
     /// The key a fresh file does not have until the user picks one
     /// (`/ApplicationSettings/UpdateChannel`): the walk test lets the row's
-    /// pointer be missing there, the read model shows the value in force
-    /// instead, and the row carries no restore default — putting the default
-    /// back would mean un-picking, which the typed write list cannot express.
+    /// pointer be missing there, and the read model shows the value in force
+    /// instead. The pick saves through the inserted leaf, and the desktop's
+    /// Undo bar un-picks it with a Null write; the row itself still carries
+    /// no restore default — a "put the default back" control on the page
+    /// would be a new visible control, not a write-list change.
     pub unset_ok: bool,
     pub note: &'static str,
 }

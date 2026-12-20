@@ -4249,23 +4249,30 @@ fn the_hevc_watchdog_judges_both_clips_of_the_pair() {
 }
 
 /// The hotkey remote's stuck-key rules on the page: the press handler
-/// captures the pointer (a slide-off never leaves a key down), the release
-/// waits for the press in flight (a quick tap cannot release before the
-/// press lands), and a refused release is never silently treated as
+/// captures the pointer (a slide-off never leaves a key down), holds are
+/// tracked per pointer id (a second finger cannot strand the first), the
+/// release waits for the press in flight (a quick tap cannot release before
+/// the press lands), and a refused release is never silently treated as
 /// released.
 #[test]
 fn the_remote_press_captures_and_the_release_waits_for_it() {
     // A Windows checkout writes the assets with CRLF; the scans are LF-based.
     let js = include_str!("assets/app.js").replace("\r\n", "\n");
-    let start = js.find("function remotePressStart(card)").expect("remotePressStart exists");
+    let start = js
+        .find("function remotePressStart(card, pointerId)")
+        .expect("remotePressStart exists");
     let end = start + js[start..].find("function remoteDragStart").expect("the block ends");
     let body = &js[start..end];
     assert!(
-        body.contains("remotePressPending = action("),
+        body.contains("remoteHolds.set(pointerId, entry)"),
+        "each pointer's hold is its own entry"
+    );
+    assert!(
+        body.contains("entry.pending = action("),
         "the press keeps its in-flight promise"
     );
     assert!(
-        body.contains("Promise.resolve(pending)") && body.contains("remoteRelease"),
+        body.contains("Promise.resolve(entry.pending)") && body.contains("remoteRelease"),
         "the release waits for the press in flight before it goes"
     );
     assert!(
@@ -4280,7 +4287,7 @@ fn the_remote_press_captures_and_the_release_waits_for_it() {
     let card_btn_end = card_btn + js[card_btn..].find("function remoteGroup").expect("it ends");
     let handler = &js[card_btn..card_btn_end];
     let press_at = handler
-        .find("remotePressStart(card);")
+        .find("remotePressStart(card, ev.pointerId);")
         .expect("the non-edit press handler exists");
     let before = &handler[..press_at];
     assert!(

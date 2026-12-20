@@ -2222,6 +2222,12 @@ pub fn read_path<'a>(json: &'a Value, pointer: &str) -> Option<&'a Value> {
 /// same way a file is: through [`parse`], so a value the schema cannot use
 /// gets its default instead of breaking the rest. `None` when the path does
 /// not exist or the value did not come back unchanged.
+///
+/// A leaf the document does not carry yet is inserted — the update channel
+/// stays out of a fresh file until it is picked, and the phone's first pick
+/// goes through here. [`Value::Null`] un-picks: the field's own
+/// `skip_serializing_if` writes the key out again, and its absence reads back
+/// as the write.
 pub fn write_path(settings: &AppSettings, pointer: &str, value: &Value) -> Option<AppSettings> {
     let mut document = settings_document(settings);
     // The version of the layout this document is in, so [`upgrade`] is a
@@ -2231,17 +2237,64 @@ pub fn write_path(settings: &AppSettings, pointer: &str, value: &Value) -> Optio
         .as_object_mut()
         .expect("settings are an object")
         .insert(VERSION_KEY.to_string(), CURRENT_VERSION.into());
-    let target = document.pointer_mut(pointer)?;
-    *target = value.clone();
+    set_path(&mut document, pointer, value.clone());
     let parsed = parse(document.as_object()?.clone());
     if !parsed.ignored.is_empty() {
         return None;
     }
     // A theme, model and the like fall back silently; make sure it took.
-    if settings_document(&parsed.settings).pointer(pointer)? != value {
+    // An un-pick (Null) comes back as the key gone — the pick gone with it.
+    let after = settings_document(&parsed.settings);
+    let read_back = after.pointer(pointer);
+    let took = match value {
+        Value::Null => read_back.is_none_or(|v| v == &Value::Null),
+        other => read_back == Some(other),
+    };
+    if !took {
         return None;
     }
     Some(parsed.settings)
+}
+
+/// Put `value` at `pointer`, inserting the object levels and the leaf the
+/// path names when the document does not carry them yet. A segment that
+/// cannot hold a value — a scalar in the way, an array index past the end —
+/// leaves the document untouched, so the caller's read-back refuses it.
+fn set_path(document: &mut Value, pointer: &str, value: Value) {
+    let segments: Vec<&str> = pointer.split('/').skip(1).collect();
+    let Some((last, parents)) = segments.split_last() else {
+        return;
+    };
+    let mut target = document;
+    for segment in parents {
+        target = match target {
+            Value::Object(map) => map
+                .entry(segment.to_string())
+                .or_insert_with(|| Value::Object(serde_json::Map::new())),
+            Value::Array(list) => match segment.parse::<usize>() {
+                Ok(index) => match list.get_mut(index) {
+                    Some(slot) => slot,
+                    None => return,
+                },
+                Err(_) => return,
+            },
+            _ => return,
+        };
+    }
+    match target {
+        Value::Object(map) => {
+            map.insert(last.to_string(), value);
+        }
+        Value::Array(list) => {
+            // Only a fresh append: an index past the end would leave a hole.
+            if let Ok(index) = last.parse::<usize>() {
+                if index == list.len() {
+                    list.push(value);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The JSON of the live and the default settings, each serialized once per
@@ -2339,6 +2392,20 @@ fn diff_into(path: String, before: &Value, after: &Value, out: &mut Vec<(String,
                 match b.get(key) {
                     Some(bv) => diff_into(child, av, bv, out),
                     None => out.push((child, av.clone())),
+                }
+            }
+            // A key only the after document carries: the first pick of a
+            // setting a fresh file leaves out (the update channel). Putting
+            // it back is un-picking — the Null [`write_path`] takes as the
+            // un-pick.
+            for (key, bv) in b {
+                if !a.contains_key(key) {
+                    let child = if path.is_empty() {
+                        format!("/{key}")
+                    } else {
+                        format!("{path}/{key}")
+                    };
+                    diff_into(child, &Value::Null, bv, out);
                 }
             }
         }
@@ -5612,6 +5679,75 @@ mod tests {
             !paths.iter().any(|p| p.starts_with("/Monitors/Mlm2Pro/WifiMode")),
             "the switch stays out of the Undo bar: {paths:?}"
         );
+    }
+
+    /// C3-4: the first pick of a setting a fresh file leaves out (the update
+    /// channel) saves through [`write_path`]'s leaf insertion, and the Undo
+    /// bar records it as the Null un-pick. Before the fix `write_path`
+    /// refused a missing path — the phone could never pick the channel from
+    /// a fresh file — and `undo_diff` walked only the before document's
+    /// keys, so the first pick was invisible to the Undo bar.
+    #[test]
+    fn the_first_pick_of_an_unset_channel_saves_and_un_picks() {
+        let fresh = AppSettings::default();
+        let pointer = "/ApplicationSettings/UpdateChannel";
+        // A fresh file carries no key at all.
+        assert!(read_path(&settings_document(&fresh), pointer).is_none());
+
+        // The pick saves through the inserted leaf.
+        let picked = write_path(&fresh, pointer, &serde_json::json!("Stable"))
+            .expect("the first pick saves");
+        assert_eq!(
+            picked.application_settings.update_channel,
+            Some(UpdateChannel::Stable)
+        );
+        assert_eq!(
+            read_path(&settings_document(&picked), pointer),
+            Some(&serde_json::json!("Stable"))
+        );
+
+        // The Undo bar sees the first pick: putting it back is the un-pick.
+        let diff = undo_diff(&settings_document(&fresh), &settings_document(&picked));
+        assert_eq!(
+            diff,
+            vec![(pointer.to_string(), serde_json::json!(null))],
+            "the first pick is recorded as the un-pick"
+        );
+
+        // And the un-pick write restores the fresh file: the key is out.
+        let undone = write_path(&picked, pointer, &serde_json::json!(null))
+            .expect("the un-pick saves");
+        assert_eq!(undone.application_settings.update_channel, None);
+        assert!(read_path(&settings_document(&undone), pointer).is_none());
+
+        // A change of an existing pick still works the old way.
+        let changed = write_path(&picked, pointer, &serde_json::json!("Preview"))
+            .expect("changing the pick saves");
+        assert_eq!(
+            changed.application_settings.update_channel,
+            Some(UpdateChannel::Preview)
+        );
+    }
+
+    /// A path the schema does not know is still refused: the inserted leaf
+    /// lands in `ignored`, and the write fails rather than corrupting the
+    /// file with a key the loader drops.
+    #[test]
+    fn an_unknown_leaf_is_still_refused() {
+        let fresh = AppSettings::default();
+        assert!(write_path(
+            &fresh,
+            "/ApplicationSettings/NoSuchSetting",
+            &serde_json::json!(1)
+        )
+        .is_none());
+        // And a scalar in the way: the write refuses, the document is whole.
+        assert!(write_path(
+            &fresh,
+            "/ApplicationSettings/Theme/Deeper",
+            &serde_json::json!("x")
+        )
+        .is_none());
     }
 
     #[test]
