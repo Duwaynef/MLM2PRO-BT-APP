@@ -2571,7 +2571,7 @@ pub static LAYOUT: [PageDef; 27] = [
             grp(
                 "unit",
                 "",
-                "Switching either row reconnects the unit.",
+                "Monitor switches the driver; a Model pick applies on the next connect.",
                 &["activeMonitor", "rapsodoModel", "sgoModel"],
                 &[],
                 "",
@@ -2580,7 +2580,7 @@ pub static LAYOUT: [PageDef; 27] = [
             grp(
                 "connection",
                 "Connection",
-                "Changing how it connects disconnects the launch monitor.",
+                "Switching the mode reconnects the unit; names and passwords apply on the next connect.",
                 &[
                     "mlm2proConnectionMode",
                     "mlm2xproConnectionMode",
@@ -2716,7 +2716,7 @@ pub static LAYOUT: [PageDef; 27] = [
             grp(
                 "shot-data",
                 "Shot data",
-                "Waiting holds each shot up to 3.5 seconds so club path and attack angle go with it.",
+                "Waiting holds each shot up to 3.5 seconds so club path and attack angle go with it; split-packet simulators ignore it.",
                 &["waitForClubData"],
                 &[nav("simulator-split-packets", "Split packets")],
                 "",
