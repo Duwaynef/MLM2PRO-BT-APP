@@ -9,7 +9,6 @@ use super::protocol::{
     self, event, BallAlignment, BallPosition, ClubParameters, Command, CommandResult, DeviceInfo,
     DeviceParams, ShotParameters,
 };
-use chrono::{Datelike, Timelike};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -130,13 +129,21 @@ pub struct Session {
     last_failed: Option<(Command, i32)>,
 }
 
+/// The `SetDeviceTime` (6000) payload. The unit answers the old FW4.x
+/// date-parts shape with error 1 "key 'epoch' not found" (2026-12-20 log,
+/// XPRO FW 1.12.7), so it wants a Unix epoch. The vendor notes do not
+/// document the field — 6000 is `enc=0`, fire-and-forget with
+/// `expectedEvents=[]` — and Unix seconds UTC is the inference: a wrong
+/// unit would show up as a wrong unit clock, never as a broken session.
+fn device_time_payload(epoch_seconds: i64) -> Value {
+    json!({ "epoch": epoch_seconds })
+}
+
 impl Session {
     pub fn new(desired: Desired, peer_id: Option<String>) -> Self {
-        let now = chrono::Local::now();
-        let time = json!({
-            "year": now.year(), "month": now.month(), "day": now.day(),
-            "hour": now.hour(), "minute": now.minute(), "second": now.second(),
-        });
+        // XPRO FW 1.12.7 wants a Unix epoch for 6000; `timestamp()` is UTC
+        // seconds since 1970 whatever the local zone.
+        let time = device_time_payload(chrono::Utc::now().timestamp());
         let mut handshake = VecDeque::from([(Command::SetDeviceTime, time)]);
         if let Some(id) = peer_id {
             handshake.push_back((Command::SetPartnerId, json!({ "PartnerId": id })));
@@ -685,6 +692,37 @@ mod tests {
             .iter()
             .filter(|o| matches!(o, Output::Shot(..)))
             .count()
+    }
+
+    /// The 2026-12-20 unit answered 6000 with error 1 "key 'epoch' not
+    /// found": the handshake must carry an integer epoch, not the old
+    /// FW4.x date parts, and nothing else.
+    #[test]
+    fn the_time_command_sent_at_connect_carries_an_epoch() {
+        let mut talk = Talk::new(desired());
+        let command = talk.sent().unwrap();
+        assert_eq!(command["CommandID"], 6000);
+        assert_eq!(command["CommandName"], "APICommand::SetDeviceTime");
+        let data = &command["Data"];
+        let epoch = data["epoch"].as_i64().expect("an integer epoch key");
+        assert!(
+            (1_735_689_600..4_102_444_800).contains(&epoch),
+            "epoch out of a sane range: {epoch}"
+        );
+        assert!(data.get("year").is_none(), "the old date-parts are gone");
+        assert_eq!(data.as_object().unwrap().len(), 1, "the epoch alone");
+    }
+
+    #[test]
+    fn the_device_time_payload_is_the_injected_epoch_alone() {
+        // A fixed instant injected as the clock: the payload must carry
+        // exactly that integer epoch and nothing else — no date parts, no
+        // secret data.
+        let epoch = 1_700_000_000_i64;
+        let payload = device_time_payload(epoch);
+        assert_eq!(payload["epoch"].as_i64(), Some(epoch));
+        assert_eq!(payload.as_object().unwrap().len(), 1);
+        assert!(payload.as_object().unwrap().contains_key("epoch"));
     }
 
     #[test]
