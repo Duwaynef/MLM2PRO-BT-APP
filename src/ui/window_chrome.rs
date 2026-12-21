@@ -434,9 +434,107 @@ pub fn edge_resize_zones(ctx: &egui::Context) {
     }
 }
 
+/// Whether the frameless window wears its 1 px outer border: with the title
+/// bar hidden, and not while the window fills the screen (maximized or
+/// fullscreen), where an edge line would only eat a pixel of content.
+pub fn border_wanted(hide_title_bar: bool, maximized: bool, fullscreen: bool) -> bool {
+    hide_title_bar && !maximized && !fullscreen
+}
+
+/// The border's colour: the theme's border, slightly brighter while the
+/// window has focus and muted while it has not.
+pub fn border_color(palette: &theme::Palette, focused: bool) -> egui::Color32 {
+    if focused {
+        palette.border.lerp_to_gamma(palette.strong, 0.25)
+    } else {
+        palette.border.gamma_multiply(0.7)
+    }
+}
+
+/// A crisp 1 px stroke just inside the frameless main window's edge, so the
+/// window reads as a window on any background. Call beside
+/// [`edge_resize_zones`]; draws nothing while maximized or fullscreen.
+pub fn draw_window_border(ctx: &egui::Context) {
+    let (maximized, fullscreen, focused) = ctx.input(|i| {
+        let v = i.viewport();
+        (
+            v.maximized.unwrap_or(false),
+            v.fullscreen.unwrap_or(false),
+            v.focused.unwrap_or(true),
+        )
+    });
+    if !border_wanted(true, maximized, fullscreen) {
+        return;
+    }
+    let palette = theme::Palette::of(ctx);
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("window_border"),
+    ));
+    painter.rect_stroke(
+        ctx.screen_rect(),
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(1.0_f32, border_color(&palette, focused)),
+        egui::StrokeKind::Inside,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The border shapes a frame draws, given the viewport flags.
+    fn border_shapes(maximized: bool, fullscreen: bool) -> Vec<egui::epaint::RectShape> {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let info = egui::ViewportInfo {
+            maximized: Some(maximized),
+            fullscreen: Some(fullscreen),
+            ..Default::default()
+        };
+        raw.viewports.insert(egui::ViewportId::ROOT, info);
+        let out = ctx.run(raw, draw_window_border);
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::epaint::Shape::Rect(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The 1 px inside stroke draws around the window when the title bar is
+    /// hidden and the window is neither maximized nor fullscreen, and is
+    /// skipped in both of those.
+    #[test]
+    fn the_window_border_draws_unless_maximized_or_fullscreen() {
+        assert!(border_wanted(true, false, false));
+        assert!(!border_wanted(false, false, false), "needs the hidden title bar");
+        assert!(!border_wanted(true, true, false), "maximized skips it");
+        assert!(!border_wanted(true, false, true), "fullscreen skips it");
+
+        let drawn = border_shapes(false, false);
+        assert_eq!(drawn.len(), 1, "one border rect when normal");
+        assert_eq!(drawn[0].stroke.width, 1.0);
+        assert_eq!(drawn[0].stroke_kind, egui::StrokeKind::Inside);
+        assert_eq!(drawn[0].rect.max, egui::pos2(800.0, 600.0));
+        assert!(border_shapes(true, false).is_empty(), "maximized draws none");
+        assert!(border_shapes(false, true).is_empty(), "fullscreen draws none");
+    }
+
+    /// Focused is brighter than unfocused.
+    #[test]
+    fn the_border_is_brighter_when_focused() {
+        let palette = theme::Palette::of(&egui::Context::default());
+        let (on, off) = (border_color(&palette, true), border_color(&palette, false));
+        assert_ne!(on, off);
+    }
 
     /// Every zone is a thin strip inside the window: the edges span the whole
     /// side, the corners are squares, and none of them leaves the rect.
