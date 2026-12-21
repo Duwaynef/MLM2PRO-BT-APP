@@ -151,6 +151,9 @@ pub struct Session {
     /// ([`Session::set_comm_key`]). Encrypts 10008/10011/10021 and opens
     /// encrypted answers.
     comm_key: [u8; 32],
+    /// Which key material `comm_key` is, for the log only (`static`,
+    /// `factory-null` or `profile`; never the key itself).
+    comm_key_label: &'static str,
     /// Whether the one code-14 retry under the factory-null `COMM_KEY` was
     /// spent (see [`Session::key_fallback`]).
     key_fallback_used: bool,
@@ -222,6 +225,7 @@ impl Session {
             auth_fallback: None,
             last_failed: None,
             comm_key: protocol::comm_seed().unwrap_or([0u8; 32]),
+            comm_key_label: "static",
             key_fallback_used: false,
             clock_wait: None,
             partner_id,
@@ -241,8 +245,9 @@ impl Session {
     }
 
     /// The active session comm key (see the field).
-    pub fn set_comm_key(&mut self, key: [u8; 32]) {
+    pub fn set_comm_key(&mut self, key: [u8; 32], label: &'static str) {
         self.comm_key = key;
+        self.comm_key_label = label;
     }
 
     #[cfg(test)]
@@ -479,11 +484,13 @@ impl Session {
             return;
         }
         if code == CODE_KEY_REJECTED {
+            let previous = self.comm_key_label;
             if let Some(retry) = self.key_fallback(&pending, now) {
                 out.push(Output::Log(format!(
-                    "{} was refused with code 14 under the static key - retrying once \
-                     with the factory-null comm key",
-                    pending.command.name()
+                    "{} was refused with code 14 under the {previous} key - retrying once \
+                     with the {} comm key",
+                    pending.command.name(),
+                    self.comm_key_label
                 )));
                 self.retry = Some(retry);
                 return;
@@ -581,6 +588,7 @@ impl Session {
         };
         self.key_fallback_used = true;
         self.comm_key = key;
+        self.comm_key_label = "factory-null";
         Some(Retry {
             command: pending.command,
             data,
@@ -925,7 +933,7 @@ mod tests {
         let mut wanted = desired();
         wanted.armed = true;
         let mut talk = Talk::new(wanted);
-        talk.session.set_comm_key([7u8; 32]);
+        talk.session.set_comm_key([7u8; 32], "profile");
         assert_eq!(talk.session.comm_key(), [7u8; 32]);
         loop {
             let command = talk.sent().unwrap();

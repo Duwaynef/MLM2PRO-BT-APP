@@ -41,6 +41,7 @@ use super::monitor::Shared;
 use super::protocol::{self, Command};
 use super::session::{Desired, Output, Session};
 use super::trace::{TraceLog, TAG_LAN};
+use crate::logger::LogLevel;
 use crate::launch_monitor::mlm::bootstrap::{self, LinkProfile};
 use crate::launch_monitor::mlm::curvezmq::CurveDealer;
 use crate::launch_monitor::mlm::ids;
@@ -177,6 +178,23 @@ impl AuthVariant {
             Self::NullKeysPlaintext => "the factory null licence's keys, unencrypted",
         }
     }
+
+    /// The comm-key source this form talks under, for the log only.
+    pub fn key_label(self) -> &'static str {
+        match self {
+            Self::ProfileKeys => "profile",
+            Self::NullKeys | Self::NullKeysPlaintext => "factory-null",
+        }
+    }
+
+    /// The key source and body form, for the log only.
+    pub fn form_label(self) -> &'static str {
+        match self {
+            Self::ProfileKeys => "profile, encrypted",
+            Self::NullKeys => "factory-null, encrypted",
+            Self::NullKeysPlaintext => "factory-null, plaintext",
+        }
+    }
 }
 
 /// One prepared authentication command: the wire data and what it means.
@@ -189,6 +207,16 @@ struct AuthCommand {
     partner_id: String,
     /// The comm key the session talks under once this form is accepted.
     key: [u8; 32],
+}
+
+/// The unit's own `Message` text for a refusal line, or nothing when empty.
+/// The trace scrubs every line; the unit never puts key material in it.
+fn refusal_suffix(message: Option<&str>) -> String {
+    message
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(", unit says: {m}"))
+        .unwrap_or_default()
 }
 
 /// The factory-null licence's partner id: the zero UUID.
@@ -517,6 +545,10 @@ pub async fn connect(
         match exchange_material(profile.as_ref()) {
             None => step.skip_with("no exchange material"),
             Some(material) => {
+                trace.log(
+                    LogLevel::Info,
+                    &format!("CoAP :5683 uploading the {} exchange material", material.source),
+                );
                 let upload = tokio::time::timeout(
                     EXCHANGE_TIMEOUT,
                     bootstrap::upload_exchange_blob_xpro(
@@ -525,6 +557,7 @@ pub async fn connect(
                         &material.comm_seed,
                         &material.exchange_blob,
                         &material.peer_id,
+                        &|line| trace.log(LogLevel::Info, &format!("CoAP :5683 {line}")),
                     ),
                 )
                 .await;
@@ -573,7 +606,9 @@ pub async fn connect(
     // while it answers 10001 within milliseconds: do not wait that long.
     session.set_clock_wait(LAN_CLOCK_WAIT);
     let auth = auth_commands(profile.as_ref());
-    session.set_comm_key(auth.first().map_or_else(licence_comm_key, |a| a.key));
+    let first_label = auth.first().map_or("factory-null", |a| a.variant.key_label());
+    session.set_comm_key(auth.first().map_or_else(licence_comm_key, |a| a.key), first_label);
+    trace.log(LogLevel::Info, &format!("comm key: {first_label}"));
     if let Some(first) = auth.first() {
         session.append_handshake(vec![(Command::ApiAuthenticate, first.data.clone())]);
     }
@@ -690,6 +725,7 @@ fn exchange_material(profile: Option<&LinkProfile>) -> Option<ExchangeMaterial> 
                 comm_seed: profile.comm_seed.clone(),
                 exchange_blob: profile.exchange_blob.clone(),
                 peer_id: bootstrap::static_peer_id().unwrap_or_default(),
+                source: "profile",
             });
         }
     }
@@ -699,6 +735,7 @@ fn exchange_material(profile: Option<&LinkProfile>) -> Option<ExchangeMaterial> 
             comm_seed: licence.comm_key.clone(),
             exchange_blob: licence.dh_data.clone(),
             peer_id: licence.partner_id.clone(),
+            source: "factory-null",
         }),
         _ => None,
     }
@@ -709,6 +746,8 @@ struct ExchangeMaterial {
     comm_seed: String,
     exchange_blob: String,
     peer_id: String,
+    /// `profile` or `factory-null`: the log label, never a value.
+    source: &'static str,
 }
 
 /// Whether a one-shot provisioning replay is owed after an authentication
@@ -1065,7 +1104,11 @@ impl LanConnection {
                 // The unit took the keys: the session talks under that
                 // form's comm key from here on.
                 if let Some(accepted) = self.auth.get(self.auth_tried) {
-                    self.session.set_comm_key(accepted.key);
+                    self.session.set_comm_key(accepted.key, accepted.variant.key_label());
+                    trace.log(
+                        LogLevel::Info,
+                        &format!("comm key: {} (authentication accepted)", accepted.variant.key_label()),
+                    );
                 }
                 // The session setup runs on.
                 self.open_session_step(trace);
@@ -1090,6 +1133,7 @@ impl LanConnection {
                 // The unit's own words with the refusal, for the trace. The
                 // message is the unit's text; the trace scrubs it like every
                 // line, and no key material is ever in it.
+                let unit_message = message.clone().filter(|m| !m.trim().is_empty());
                 if let Some(text) = message.filter(|m| !m.trim().is_empty()) {
                     trace.note(&format!(
                         "the authentication command result: code {code} ({}), the unit says: {text}",
@@ -1105,12 +1149,14 @@ impl LanConnection {
                 }
                 self.auth_tried += 1;
                 let next = self.auth.get(self.auth_tried).cloned();
+                let unit_text = refusal_suffix(unit_message.as_deref());
+                let form = variant.map(|v| v.form_label()).unwrap_or("?");
                 match next {
                     Some(next) => {
                         trace.error(
                             "authentication",
                             &format!(
-                                "the unit refused {} with code {code} ({})",
+                                "the unit refused {} [{form}] with code {code} ({}){unit_text}",
                                 variant.map(|v| v.label()).unwrap_or("?"),
                                 protocol::error_text(code)
                             ),
@@ -1126,13 +1172,13 @@ impl LanConnection {
                     None => {
                         if let Some(mut guard) = self.auth_step.take() {
                             guard.fail_if_open(format!(
-                                "the unit refused authentication (code {code}, {}) after {} attempt(s)",
+                                "the unit refused authentication [{form}] (code {code}, {}) after {} attempt(s){unit_text}",
                                 protocol::error_text(code),
                                 self.auth_tried
                             ));
                         }
                         Flow::Stop(RunEnd::Lost(format!(
-                            "the unit refused authentication (code {code}, {})",
+                            "the unit refused authentication [{form}] (code {code}, {}){unit_text}",
                             protocol::error_text(code)
                         )))
                     }
@@ -1265,6 +1311,10 @@ impl LanConnection {
     async fn reprovision(&mut self, trace: &TraceLog) {
         if self.ports.probe_ports {
             if let Some(material) = exchange_material(self.profile.as_ref()) {
+                trace.log(
+                    LogLevel::Info,
+                    &format!("CoAP :5683 re-uploading the {} exchange material", material.source),
+                );
                 let upload = tokio::time::timeout(
                     EXCHANGE_TIMEOUT,
                     bootstrap::upload_exchange_blob_xpro(
@@ -1273,6 +1323,7 @@ impl LanConnection {
                         &material.comm_seed,
                         &material.exchange_blob,
                         &material.peer_id,
+                        &|line| trace.log(LogLevel::Info, &format!("CoAP :5683 {line}")),
                     ),
                 )
                 .await;
@@ -1304,7 +1355,11 @@ impl LanConnection {
         self.auth = auth_commands(self.profile.as_ref());
         self.auth_tried = 0;
         if let Some(first) = self.auth.first() {
-            self.session.set_comm_key(first.key);
+            self.session.set_comm_key(first.key, first.variant.key_label());
+            trace.log(
+                LogLevel::Info,
+                &format!("comm key: {} (re-authentication)", first.variant.key_label()),
+            );
             self.session.push_reprovision_handshake(first.data.clone());
             self.auth_in_flight = Some(first.variant);
             self.last_auth_partner_id = Some(first.partner_id.clone());

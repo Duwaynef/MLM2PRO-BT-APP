@@ -554,7 +554,42 @@ fn result_line(what: &str, number: u32, result: &protocol::CommandResult) -> Str
         protocol::error_text(result.error_code),
         result.message.as_deref().unwrap_or("<no message>"),
         result.is_scrambled
-    )
+    ) + &format!(", data: {}", data_summary(&result.data))
+}
+
+/// A compact, secret-free shape of a reply's `Data`: keys with numbers,
+/// booleans and status words; addresses reduced to their last number;
+/// every other text only by its length.
+fn data_summary(data: &Value) -> String {
+    match data {
+        Value::Null => "<none>".to_string(),
+        Value::String(text) => format!("<text, {} chars>", text.len()),
+        Value::Object(map) if map.is_empty() => "{}".to_string(),
+        Value::Object(map) => {
+            let fields: Vec<String> = map
+                .iter()
+                .map(|(key, value)| {
+                    let lower = key.to_ascii_lowercase();
+                    let shown = match value {
+                        Value::Bool(_) | Value::Number(_) | Value::Null => value.to_string(),
+                        Value::String(text) if lower.contains("ip") || lower.contains("addr") => {
+                            trace_loggable(text)
+                        }
+                        Value::String(text) if lower.contains("status") || lower.contains("state") => {
+                            format!("{:?}", text.chars().take(32).collect::<String>())
+                        }
+                        Value::String(text) => format!("<{} chars>", text.len()),
+                        Value::Array(items) => format!("[{} items]", items.len()),
+                        Value::Object(inner) => format!("{{{} keys}}", inner.len()),
+                    };
+                    format!("{key}={shown}")
+                })
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        }
+        Value::Array(items) => format!("[{} items]", items.len()),
+        other => other.to_string(),
+    }
 }
 
 /// The join answer line, for the tests that pin it.
@@ -678,6 +713,10 @@ pub(crate) async fn wait_for_join_result(
         // message text.
         trace.log(LogLevel::Info, &join_answer_line(number, &result));
         let data = protocol::open_data(result.data, result.is_scrambled)?;
+        trace.log(
+            LogLevel::Info,
+            &format!("join answer: opened data: {}", data_summary(&data)),
+        );
         return Ok(if result.error_code == protocol::SUCCESS {
             match join_reply_ip(&data) {
                 Some(ip) => JoinOutcome::Joined { ip },
@@ -1084,6 +1123,12 @@ mod tests {
             ..result
         };
         assert!(join_answer_line(4, &silent).contains("<no message>"));
+        assert!(line.contains("data: <none>"), "{line}");
+        let shaped = serde_json::json!({"IP": "192.168.1.77", "Status": "ok", "Key": "abcdef", "Code": 3});
+        let summary = data_summary(&shaped);
+        assert!(summary.contains("IP=") && !summary.contains("192.168.1.77"), "{summary}");
+        assert!(summary.contains("Status=\"ok\"") && summary.contains("Key=<6 chars>"), "{summary}");
+        assert!(!summary.contains("abcdef"), "{summary}");
     }
 
     #[test]

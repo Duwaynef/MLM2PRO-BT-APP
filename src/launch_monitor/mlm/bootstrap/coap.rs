@@ -308,6 +308,7 @@ pub async fn upload_exchange_blob_xpro(
     comm_seed: &str,
     exchange_blob: &str,
     peer_id: &str,
+    on_attempt: &(dyn Fn(&str) + Sync),
 ) -> Result<bool> {
     upload_dh_data_limited(
         &format!("{ip}:{port}"),
@@ -318,6 +319,7 @@ pub async fn upload_exchange_blob_xpro(
         Some(XPRO_COAP_ATTEMPT_TIMEOUT),
         XPRO_COAP_RETRY_DELAY,
         XPRO_COAP_POST_SUCCESS_SETTLE,
+        on_attempt,
     )
     .await
 }
@@ -340,8 +342,19 @@ async fn upload_dh_data_to_dest(
         None,
         retry_delay,
         settle_delay,
+        &|_| {},
     )
     .await
+}
+
+/// A short, secret-free description of a failed request.
+fn outcome_text(error: &BootstrapError) -> String {
+    match error {
+        BootstrapError::Timeout => "no reply (timeout)".to_string(),
+        BootstrapError::UnexpectedResponse(what) => format!("unexpected reply ({what})"),
+        BootstrapError::InvalidArgument(what) => format!("invalid {what}"),
+        other => format!("failed: {other}"),
+    }
 }
 
 /// The shared ladder. `attempt_timeout` bounds one whole `/cert` + `/dh`
@@ -357,6 +370,7 @@ async fn upload_dh_data_limited(
     attempt_timeout: Option<Duration>,
     retry_delay: Duration,
     settle_delay: Duration,
+    on_attempt: &(dyn Fn(&str) + Sync),
 ) -> Result<bool> {
     if comm_seed.trim().is_empty() {
         return Err(BootstrapError::InvalidArgument("client public key".to_string()));
@@ -373,9 +387,28 @@ async fn upload_dh_data_limited(
             tokio::time::sleep(retry_delay).await;
         }
 
+        let n = attempt + 1;
+        // Only the outcome of each request is reported: never a key, the
+        // exchange blob or the partner id.
         let one_attempt = async {
-            send_coap_cert_to(dest, peer_id).await?;
-            send_coap_dh_to(dest, comm_seed, exchange_blob, peer_id).await
+            let cert = send_coap_cert_to(dest, peer_id).await;
+            match &cert {
+                Ok(reply) => on_attempt(&format!(
+                    "attempt {n}/{max_attempts} /cert: answered ({} chars)",
+                    reply.len()
+                )),
+                Err(e) => on_attempt(&format!("attempt {n}/{max_attempts} /cert: {}", outcome_text(e))),
+            }
+            cert?;
+            let dh = send_coap_dh_to(dest, comm_seed, exchange_blob, peer_id).await;
+            match &dh {
+                Ok(true) => on_attempt(&format!("attempt {n}/{max_attempts} /dh: reply ok")),
+                Ok(false) => on_attempt(&format!(
+                    "attempt {n}/{max_attempts} /dh: reply was not \"ok\""
+                )),
+                Err(e) => on_attempt(&format!("attempt {n}/{max_attempts} /dh: {}", outcome_text(e))),
+            }
+            dh
         };
         let outcome = match attempt_timeout {
             Some(limit) => tokio::time::timeout(limit, one_attempt)
@@ -383,6 +416,9 @@ async fn upload_dh_data_limited(
                 .unwrap_or(Err(BootstrapError::Timeout)),
             None => one_attempt.await,
         };
+        if matches!(outcome, Err(BootstrapError::Timeout)) {
+            on_attempt(&format!("attempt {n}/{max_attempts}: timed out"));
+        }
         match outcome {
             Ok(true) => {
                 tokio::time::sleep(settle_delay).await;
@@ -690,6 +726,7 @@ mod tests {
             Some(Duration::from_millis(80)),
             Duration::ZERO,
             Duration::ZERO,
+            &|_| {},
         )
         .await
         .unwrap();
