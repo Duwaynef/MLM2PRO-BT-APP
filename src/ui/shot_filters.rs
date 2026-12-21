@@ -349,25 +349,6 @@ pub fn matching(store: &[StoredShot], filters: &ShotFilters) -> Vec<usize> {
         .collect()
 }
 
-/// What "Export CSV" does with filters on: nothing to ask (no filters, or an
-/// empty list — the export runs straight away as today), or the question
-/// between the filtered list and the whole one, with the counts it shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportChoice {
-    Direct,
-    Question { filtered: usize, all: usize },
-}
-
-pub fn export_choice(store: &[StoredShot], filters: &ShotFilters) -> ExportChoice {
-    if store.is_empty() || !filters.is_filtering() {
-        return ExportChoice::Direct;
-    }
-    ExportChoice::Question {
-        filtered: matching(store, filters).len(),
-        all: store.len(),
-    }
-}
-
 /// The advanced rules window's viewport.
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("shot_filters_window")
@@ -1199,35 +1180,6 @@ mod tests {
         ];
         assert_eq!(clubs_in(&store), vec!["", "7I", "DR", "PT"]);
         assert_eq!(clubs_in(&[]), Vec::<String>::new());
-    }
-
-    /// The export question: nothing to ask without filters or with an empty
-    /// list; the counts of the two lists with filters on.
-    #[test]
-    fn export_choice_asks_only_with_filters_on() {
-        let store = [
-            stored("7I", "Good", 1),
-            stored("PT", "Good", 2),
-            stored("7I", "Bad", 3),
-        ];
-        let none = ShotFilters::default();
-        assert_eq!(export_choice(&store, &none), ExportChoice::Direct);
-
-        let club = ShotFilters {
-            club: "7I".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            export_choice(&store, &club),
-            ExportChoice::Question {
-                filtered: 2,
-                all: 3
-            }
-        );
-
-        // An empty list exports as today, filters or not.
-        assert_eq!(export_choice(&[], &club), ExportChoice::Direct);
-        assert_eq!(export_choice(&[], &none), ExportChoice::Direct);
     }
 
     /// Clear goes back to no filters, whatever was on.

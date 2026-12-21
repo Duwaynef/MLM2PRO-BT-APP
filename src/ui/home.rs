@@ -974,12 +974,21 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 filter_controls(app, ui, state, &shown);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Added first -> flush right: the hamburger menu, and the
-                // session picker where it has always been. Customize,
-                // Sessions, Clear All and Export CSV moved into the menu.
+                // Added first -> flush right: the hamburger menu, then
+                // Customize beside it, then the session picker. Sessions,
+                // Clear All and the CSV exports live in the menu.
                 let burger = hamburger_button(ui);
                 if burger.clicked() {
                     toggle_shot_menu(ui.ctx(), burger.rect);
+                }
+                if ui
+                    .button("Customize")
+                    .on_hover_text(
+                        "Choose which columns this table shows, in which order, and how much room they get",
+                    )
+                    .clicked()
+                {
+                    toggle_home_customize(ui.ctx(), HomeCard::Table);
                 }
                 sessions::picker(ui, &app.ctx, state);
                 if let Some(text) = feedback {
@@ -1145,6 +1154,7 @@ fn filter_row_fits_inline(
     // The right group: the hamburger, the session picker at its fixed width,
     // and the export feedback while it stands.
     need += gap + SHOT_MENU_BUTTON_W;
+    need += gap + text_w("Customize", button_size) + pad;
     need += gap + 210.0;
     if let Some(text) = feedback {
         need += gap + text_w(text, body_size);
@@ -1156,10 +1166,8 @@ fn filter_row_fits_inline(
 /// font has no such glyph — in a plain button beside its neighbours. Its
 /// width is a constant so the fit measurement and the button agree.
 const SHOT_MENU_BUTTON_W: f32 = 34.0;
-/// The menu's and the export submenu's widths: wide enough for the export
-/// entries' counts without clipping.
+/// The menu's width: wide enough for the export entries without clipping.
 const SHOT_MENU_W: f32 = 190.0;
-const SHOT_MENU_SUB_W: f32 = 230.0;
 
 fn hamburger_button(ui: &mut egui::Ui) -> egui::Response {
     let h = ui.spacing().interact_size.y.max(26.0);
@@ -1171,19 +1179,15 @@ fn hamburger_button(ui: &mut egui::Ui) -> egui::Response {
     );
     #[cfg(test)]
     SHOT_MENU_BUTTON.with(|b| *b.borrow_mut() = Some(resp.rect));
-    resp.on_hover_text("Customize, Sessions, Clear All and Export CSV")
+    resp.on_hover_text("Sessions, Clear All and CSV export")
 }
 
 fn shot_menu_anchor_id() -> egui::Id {
     egui::Id::new("shot_data_menu_anchor")
 }
 
-fn shot_menu_sub_rect_id() -> egui::Id {
-    egui::Id::new("shot_data_menu_sub_rect")
-}
-
 /// The hamburger opens under its button; a second press closes it. A fresh
-/// open starts with the export submenu shut.
+/// open starts clean.
 fn toggle_shot_menu(ctx: &egui::Context, anchor: egui::Rect) {
     ctx.data_mut(|d| {
         let open = d.get_temp::<egui::Rect>(shot_menu_anchor_id()).is_some();
@@ -1192,16 +1196,16 @@ fn toggle_shot_menu(ctx: &egui::Context, anchor: egui::Rect) {
         } else {
             d.insert_temp(shot_menu_anchor_id(), anchor);
         }
-        d.remove::<egui::Rect>(shot_menu_sub_rect_id());
     });
 }
 
-/// The hamburger menu: the rows the toolbar moved here. Customize, Sessions
-/// and Clear All keep their old behaviour, and Export CSV carries the
-/// filtered/all choice — the question the button used to ask with a filter
-/// on — as a submenu beside the menu. The menu floats in an Area: it never
-/// moves the layout behind it, and it closes on Escape, on a press that
-/// completes outside it, or when the page behind is scrolled.
+/// The hamburger menu: Sessions, Clear All and the two CSV exports — all of
+/// the list, or only what the filters leave. Customize stays on the header
+/// row. The menu is one plain popup, like the replay menus: a popup frame
+/// under the button, its right edge on the button's, every entry a
+/// full-width left-aligned row. It floats in an Area, so it never moves the
+/// layout behind it, and it closes on Escape, on a press that completes
+/// outside it, or when the page behind is scrolled.
 fn shot_data_menu(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let Some(anchor) = ui
         .ctx()
@@ -1210,12 +1214,10 @@ fn shot_data_menu(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         return;
     };
     let screen = ui.ctx().screen_rect();
-    // Under the button, shifted left at the screen's right edge and lifted
-    // when the screen runs out below it: the menu never leaves the screen.
+    // Right edges level, shifted into the screen and lifted when the screen
+    // runs out below it: the menu never leaves the screen.
     let pos = egui::pos2(
-        anchor
-            .min
-            .x
+        (anchor.max.x - SHOT_MENU_W)
             .min(screen.max.x - SHOT_MENU_W - 8.0)
             .max(screen.min.x + 8.0),
         (anchor.max.y + 4.0)
@@ -1223,14 +1225,11 @@ fn shot_data_menu(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             .max(screen.min.y + 8.0),
     );
     let mut close = false;
-    let mut want_export = false;
-    let mut direct_export = false;
-    let mut export_rect = egui::Rect::NOTHING;
+    let mut export: Option<bool> = None;
     let mut menu_rect = egui::Rect::NOTHING;
-    let with_filter = matches!(
-        shot_filters::export_choice(&state.shot_store, &app.shot_filters),
-        shot_filters::ExportChoice::Question { .. }
-    );
+    let listed = state.shot_store.len();
+    let filtering = app.shot_filters.is_filtering();
+    let filtered_count = shot_filters::matching(&state.shot_store, &app.shot_filters).len();
     egui::Area::new(shot_menu_anchor_id().with("area"))
         .fixed_pos(pos)
         .order(egui::Order::Tooltip)
@@ -1238,141 +1237,62 @@ fn shot_data_menu(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             menu_rect = egui::Frame::popup(&ui.ctx().style())
                 .show(ui, |ui| {
                     ui.set_width(SHOT_MENU_W);
-                    if ui
-                        .button("Customize")
-                        .on_hover_text(
-                            "Choose which columns this table shows, in which order, and how much room they get",
-                        )
-                        .clicked()
-                    {
-                        toggle_home_customize(ui.ctx(), HomeCard::Table);
-                        close = true;
-                    }
-                    if state.settings.video.group_shots_by_session
-                        && ui
-                            .button("Sessions")
-                            .on_hover_text("All saved sessions with their shots, size and longest hits")
-                            .clicked()
-                    {
-                        app.open_sessions(ui.ctx());
-                        close = true;
-                    }
-                    let listed = state.shot_store.len();
-                    if ui
-                        .add_enabled(listed > 0, egui::Button::new("Clear All"))
-                        .on_hover_text("Empty this list, or delete its shots")
-                        .clicked()
-                    {
-                        app.confirm_clear_shots = match app.confirm_clear_shots.take() {
-                            Some(_) => None,
-                            None => Some(state.shot_store.clone()),
-                        };
-                        close = true;
-                    }
-                    let export = ui.button("Export CSV");
-                    export_rect = export.rect;
-                    if with_filter {
-                        // A filter is on: the choice between the lists is a
-                        // submenu beside the menu, opened by hover or click.
-                        if export.clicked() || export.hovered() {
-                            want_export = true;
-                        }
-                        // The little triangle that says a submenu follows,
-                        // painted beside the words: the font has no glyph.
-                        let tri_w = 5.0;
-                        let tri_h = 9.0;
-                        let cx = export_rect.max.x - 10.0;
-                        let cy = export_rect.center().y;
-                        ui.painter().add(egui::Shape::convex_polygon(
-                            vec![
-                                egui::pos2(cx, cy - tri_h / 2.0),
-                                egui::pos2(cx + tri_w, cy),
-                                egui::pos2(cx, cy + tri_h / 2.0),
-                            ],
-                            ui.visuals().weak_text_color(),
-                            egui::Stroke::NONE,
-                        ));
-                    } else if export.clicked() {
-                        // Nothing to choose between: the export runs as it
-                        // always did without filters.
-                        direct_export = true;
-                    }
+                    ui.with_layout(
+                        egui::Layout::top_down_justified(egui::Align::LEFT),
+                        |ui| {
+                            if state.settings.video.group_shots_by_session
+                                && ui
+                                    .button("Sessions")
+                                    .on_hover_text(
+                                        "All saved sessions with their shots, size and longest hits",
+                                    )
+                                    .clicked()
+                            {
+                                app.open_sessions(ui.ctx());
+                                close = true;
+                            }
+                            if ui
+                                .add_enabled(listed > 0, egui::Button::new("Clear All"))
+                                .on_hover_text("Empty this list, or delete its shots")
+                                .clicked()
+                            {
+                                app.confirm_clear_shots = match app.confirm_clear_shots.take() {
+                                    Some(_) => None,
+                                    None => Some(state.shot_store.clone()),
+                                };
+                                close = true;
+                            }
+                            ui.separator();
+                            if ui
+                                .button("Export all (CSV)")
+                                .on_hover_text(format!(
+                                    "Every shot in the list ({})",
+                                    sessions::count(listed, "shot")
+                                ))
+                                .clicked()
+                            {
+                                export = Some(false);
+                            }
+                            if ui
+                                .add_enabled(filtering, egui::Button::new("Export filtered (CSV)"))
+                                .on_hover_text(format!(
+                                    "The shots the filters leave ({})",
+                                    sessions::count(filtered_count, "shot")
+                                ))
+                                .on_disabled_hover_text("Turn a filter on to export only its shots")
+                                .clicked()
+                            {
+                                export = Some(true);
+                            }
+                        },
+                    );
                 })
                 .response
                 .rect;
         });
-    if direct_export {
-        run_export(app, state, false);
+    if let Some(filtered) = export {
+        run_export(app, state, filtered);
         close = true;
-    }
-    // The export submenu. It stays open while the pointer is on the entry,
-    // inside the menu or inside the submenu itself, so crossing the menu to
-    // reach it never shuts it.
-    let prev_sub = ui
-        .ctx()
-        .data(|d| d.get_temp::<egui::Rect>(shot_menu_sub_rect_id()));
-    let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
-    let over_menu = pointer.is_some_and(|p| menu_rect.contains(p));
-    let over_sub = prev_sub.is_some_and(|r| pointer.is_some_and(|p| r.contains(p)));
-    let mut sub_rect_now = egui::Rect::NOTHING;
-    if want_export || (prev_sub.is_some() && (over_menu || over_sub)) {
-        // Beside the menu, on the side with room: the menu sits at the
-        // window's right edge, so this is normally to its left, level with
-        // the entry that opened it.
-        let x = if menu_rect.max.x + SHOT_MENU_SUB_W <= screen.max.x {
-            menu_rect.max.x
-        } else {
-            (menu_rect.min.x - SHOT_MENU_SUB_W).max(screen.min.x)
-        };
-        let y = export_rect
-            .min
-            .y
-            .min((screen.max.y - 140.0).max(screen.min.y))
-            .max(screen.min.y);
-        let mut answer = None;
-        let sub_resp = egui::Area::new(shot_menu_anchor_id().with("sub"))
-            .fixed_pos(egui::pos2(x, y))
-            .order(egui::Order::Tooltip)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(&ui.ctx().style()).show(ui, |ui| {
-                    ui.set_width(SHOT_MENU_SUB_W);
-                    match shot_filters::export_choice(&state.shot_store, &app.shot_filters) {
-                        shot_filters::ExportChoice::Question { filtered, all } => {
-                            if ui
-                                .button(format!(
-                                    "Export filtered ({})",
-                                    sessions::count(filtered, "shot")
-                                ))
-                                .on_hover_text("The shots the filters leave")
-                                .clicked()
-                            {
-                                answer = Some(true);
-                            }
-                            if ui
-                                .button(format!(
-                                    "Export all ({})",
-                                    sessions::count(all, "shot")
-                                ))
-                                .on_hover_text("Every shot in the list")
-                                .clicked()
-                            {
-                                answer = Some(false);
-                            }
-                        }
-                        shot_filters::ExportChoice::Direct => {}
-                    }
-                });
-            });
-        sub_rect_now = sub_resp.response.rect;
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(shot_menu_sub_rect_id(), sub_rect_now));
-        if let Some(filtered) = answer {
-            run_export(app, state, filtered);
-            close = true;
-        }
-    } else {
-        ui.ctx()
-            .data_mut(|d| d.remove::<egui::Rect>(shot_menu_sub_rect_id()));
     }
     // Close when a row was picked, on Escape, or on a press that completes
     // outside everything — the replay stats menu's rule: closing on the
@@ -1387,15 +1307,11 @@ fn shot_data_menu(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             || i.events
                 .iter()
                 .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
-            || (i.pointer.any_released()
-                && !anchor.contains(pos)
-                && !menu_rect.contains(pos)
-                && !sub_rect_now.contains(pos))
+            || (i.pointer.any_released() && !anchor.contains(pos) && !menu_rect.contains(pos))
     });
     if close || outside {
         ui.ctx().data_mut(|d| {
             d.remove::<egui::Rect>(shot_menu_anchor_id());
-            d.remove::<egui::Rect>(shot_menu_sub_rect_id());
         });
     }
 }
