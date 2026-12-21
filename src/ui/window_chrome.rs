@@ -441,16 +441,17 @@ pub fn border_wanted(hide_title_bar: bool, maximized: bool, fullscreen: bool) ->
     hide_title_bar && !maximized && !fullscreen
 }
 
-/// The border's colour: a subtle translucent hairline (white on dark themes,
-/// black on light ones), about 7% while the window has focus and about 3%
-/// while it has not. No panel frame draws its own outer stroke (the toolbar
-/// and central panel use stroke-less frames), so nothing doubles it up.
+/// The border's colour: an opaque, subtle hairline (a little lighter than the
+/// toolbar on dark themes, a little darker than the surface on light ones),
+/// stronger while the window has focus. Opaque colours avoid the gamma-blend
+/// brightening of translucent strokes, so all four edges look the same. No
+/// panel frame draws its own outer stroke, so nothing doubles it up.
 pub fn border_color(palette: &theme::Palette, focused: bool) -> egui::Color32 {
     match (palette.dark, focused) {
-        (true, true) => egui::Color32::from_white_alpha(18),
-        (true, false) => egui::Color32::from_white_alpha(8),
-        (false, true) => egui::Color32::from_black_alpha(26),
-        (false, false) => egui::Color32::from_black_alpha(12),
+        (true, true) => egui::Color32::from_rgb(48, 54, 65),
+        (true, false) => egui::Color32::from_rgb(38, 43, 52),
+        (false, true) => egui::Color32::from_rgb(198, 204, 212),
+        (false, false) => egui::Color32::from_rgb(218, 223, 230),
     }
 }
 
