@@ -356,7 +356,7 @@ pub(super) fn nav_items(
 
 // ── Status pills ────────────────────────────────────────────────────────
 
-fn monitor_bar(app: &AppShell, state: &UiState) -> MonitorBar {
+pub(super) fn monitor_bar(app: &AppShell, state: &UiState) -> MonitorBar {
     let status = app.ctx.monitor_status();
     MonitorBar::from(
         state.monitor_link.or_else(|| status.as_ref().map(|s| s.link)),

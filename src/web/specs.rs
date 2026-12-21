@@ -3349,6 +3349,9 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // The main window's own chrome: a choice about the computer's window
     // itself, picked on the computer's Settings page, where the window is.
     ("/ApplicationSettings/HideTitleBar", R_PC),
+    // The computer's system tray: a choice about the computer's own window.
+    ("/ApplicationSettings/TrayEnabled", R_PC),
+    ("/ApplicationSettings/MinimizeToTray", R_PC),
     // The desktop's shape language and page arrangement: the phone page has
     // its own layout and takes only the colours.
     ("/ApplicationSettings/DesignStyle", R_PC),

@@ -265,7 +265,7 @@ pub fn window_buttons(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
     if min.on_hover_text("Minimize").clicked() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        app.minimize_main_window(ctx);
     }
 
     let color = ctx.style().visuals.strong_text_color();

@@ -28,6 +28,7 @@ mod pureplay;
 #[allow(dead_code)]
 mod remote;
 mod transform;
+mod tray;
 mod settings;
 mod settings_upgrade;
 mod shot_store;

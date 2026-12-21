@@ -2,7 +2,7 @@
 //! shares. Whatever only one of them needs comes from its [`MonitorUiPanel`].
 
 use crate::launch_monitor::{
-    unit_is_up, LaunchMonitorKind, MonitorDescriptor, MonitorRegistry, MonitorUiContext,
+    unit_is_up, MonitorCommand, LaunchMonitorKind, MonitorDescriptor, MonitorRegistry, MonitorUiContext,
     MonitorUiPanel, SwitchPick,
 };
 use eframe::egui;
@@ -47,6 +47,7 @@ mod tester_window;
 
 use self::replay_player::ReplayAngle;
 use self::window_place::WindowMemory;
+use crate::tray;
 use crate::settings::{write_path, SettingsJsonCache};
 use crate::shot_store::StoredShot;
 use crate::state::{BackendCommand, SharedContext, SimulatorPhase, UiState, UpdateInstallState};
@@ -251,6 +252,13 @@ pub struct AppShell {
     /// The drawn close button was pressed: the update treats it exactly like
     /// a close request from the window manager — see [`window_chrome`].
     chrome_close_pressed: bool,
+    /// The system tray, while the setting is on and this desktop has one.
+    tray: Option<crate::tray::Tray>,
+    /// Starting the tray failed on this desktop: not tried again until the
+    /// setting is switched off and on.
+    tray_failed: bool,
+    /// The window is hidden to the tray (so a minimize is not noticed twice).
+    hidden_to_tray: bool,
     /// The drag of the frameless main window: the offset of the pointer from
     /// the window's outer top left, from the moment the bar's empty space was
     /// grabbed until the button is released.
@@ -371,6 +379,9 @@ impl AppShell {
             main_window,
             hide_title_bar,
             chrome_close_pressed: false,
+            tray: None,
+            tray_failed: false,
+            hidden_to_tray: false,
             chrome_drag_grab: None,
             last_replay_prompt,
             pending_replay: None,
@@ -979,6 +990,97 @@ impl AppShell {
         }
     }
 
+    /// Starts or stops the tray as the setting says, keeps its menu labels
+    /// on the live link states and carries out what was clicked in it.
+    fn sync_tray(&mut self, egui_ctx: &egui::Context, state: &UiState) {
+        let app = &state.settings.application_settings;
+        if !app.tray_enabled {
+            self.tray = None;
+            self.tray_failed = false;
+            if std::mem::take(&mut self.hidden_to_tray) {
+                // Never leave the window hidden with no tray to bring it back.
+                tray::show_window(egui_ctx);
+            }
+            return;
+        }
+        if self.tray.is_none() && !self.tray_failed {
+            self.tray = tray::Tray::start(egui_ctx);
+            self.tray_failed = self.tray.is_none();
+        }
+        let view = tray::TrayView {
+            monitor: layouts::monitor_bar(self, state),
+            simulator: state.simulator_link.phase,
+        };
+        let Some(tray) = self.tray.as_mut() else {
+            return;
+        };
+        tray.set_view(view);
+        let actions = tray.drain();
+        let active = tray.is_active();
+        if self.hidden_to_tray && !active {
+            // The tray host went away while hidden: bring the window back.
+            self.hidden_to_tray = false;
+            tray::show_window(egui_ctx);
+        }
+        for action in actions {
+            self.run_tray_action(action, egui_ctx, state);
+        }
+    }
+
+    /// One tray click, as the same commands the Home cards send.
+    fn run_tray_action(
+        &mut self,
+        action: tray::TrayAction,
+        egui_ctx: &egui::Context,
+        state: &UiState,
+    ) {
+        match tray::effect_for(action) {
+            tray::TrayEffect::ShowWindow => {
+                self.hidden_to_tray = false;
+                tray::show_window(egui_ctx);
+            }
+            // The tray's callback already closed the window; the close meets
+            // `forced_exit` above and leaves through `on_exit`'s Shutdown.
+            tray::TrayEffect::Quit => egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            tray::TrayEffect::Monitor(command) => {
+                let cx = MonitorUiContext {
+                    ctx: &self.ctx,
+                    state,
+                };
+                let held_back = matches!(command, MonitorCommand::Connect)
+                    && self.monitor_panel.intercept_connect(egui_ctx, &cx);
+                if held_back {
+                    // The driver asks something first (a Wi-Fi prompt): it
+                    // shows in the window.
+                    self.hidden_to_tray = false;
+                    tray::show_window(egui_ctx);
+                } else {
+                    self.ctx.send(command);
+                }
+            }
+            tray::TrayEffect::Backend(command) => self.ctx.send(command),
+        }
+    }
+
+    fn hide_to_tray(&mut self, egui_ctx: &egui::Context) {
+        self.hidden_to_tray = true;
+        egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// The main window's minimize button: hides to the tray when that is on,
+    /// minimizes otherwise.
+    pub(crate) fn minimize_main_window(&mut self, egui_ctx: &egui::Context) {
+        let hides = tray::hides_to_tray(
+            &self.ctx.get_settings().application_settings,
+            self.tray.as_ref().is_some_and(|t| t.is_active()),
+        );
+        if hides {
+            self.hide_to_tray(egui_ctx);
+        } else {
+            egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
     /// What the unsaved-text question leads to, once its text is settled.
     fn resolve_unsaved(&mut self, then: UnsavedThen, egui_ctx: &egui::Context) {
         match then {
@@ -1053,16 +1155,35 @@ impl eframe::App for AppShell {
         let ui_state = self.ctx.snapshot();
         // An update installation or a requested exit is never held up by
         // unsaved text: it is discarded.
-        let forced_exit =
-            ui_state.should_exit || ui_state.update_install_state.is_installing();
+        self.sync_tray(egui_ctx, &ui_state);
+        let tray_quit = self.tray.as_ref().is_some_and(|t| t.quit_requested());
+        let forced_exit = ui_state.should_exit
+            || ui_state.update_install_state.is_installing()
+            || tray_quit;
+        let hides = tray::hides_to_tray(
+            &ui_state.settings.application_settings,
+            self.tray.as_ref().is_some_and(|t| t.is_active()),
+        );
         // The frameless main window's drawn close button asks exactly what
         // the system close button asks: the same unsaved-text question and
         // the same close after it.
         let os_close = egui_ctx.input(|i| i.viewport().close_requested());
         let chrome_close = std::mem::take(&mut self.chrome_close_pressed);
+        let os_minimized = egui_ctx.input(|i| i.viewport().minimized) == Some(true);
         if forced_exit {
             self.discard_unsaved();
             egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if (os_close || chrome_close)
+            && tray::close_decision(hides, forced_exit) == tray::CloseDecision::HideToTray
+        {
+            // Close to the tray: the window goes, the app and the links stay.
+            if os_close {
+                egui_ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            self.hide_to_tray(egui_ctx);
+        } else if hides && os_minimized && !self.hidden_to_tray {
+            // The system's own minimize (title bar, taskbar) hides as well.
+            self.hide_to_tray(egui_ctx);
         } else if (os_close || chrome_close) && self.has_unsaved_text(&ui_state) {
             // The window close button: ask about unsaved text first.
             if os_close {

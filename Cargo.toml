@@ -80,6 +80,9 @@ libc = "0.2"
 # compiled with, and the libei one can hang where no portal answers.
 # MIT license, rust-version 1.85.
 enigo = { version = "0.6", default-features = false, features = ["libei_tokio"] }
+# System tray (`src/tray.rs`): the StatusNotifierItem over D-Bus, pure Rust
+# (zbus), so no libappindicator/GTK dev package is needed on the CI runner.
+ksni = "0.3"
 
 # The MLM2PRO USB bridge helper (`src/bin/mlm2pro_usb_bridge`): a user-space
 # RNDIS driver for macOS, where the OS ships no RNDIS driver. nusb is pure
@@ -96,6 +99,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # Window placement (`src/ui/window_place.rs`).
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 display-info = "0.5"
+# System tray (`src/tray.rs`) on Windows and macOS (the native shell icon /
+# NSStatusItem); Linux uses ksni above.
+tray-icon = { version = "0.21", default-features = false }
 
 # Listener search (`src/open_connect/discovery.rs`): the TCP listener table
 # with owner pids and the image name of a pid, on Windows. The startup system

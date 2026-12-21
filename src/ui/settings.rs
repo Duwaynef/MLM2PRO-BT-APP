@@ -136,6 +136,8 @@ pub(super) const APPLICATION_RESTORE: &[&str] = &[
     "/ApplicationSettings/UiLayout",
     "/ApplicationSettings/UiScalePercent",
     "/ApplicationSettings/HideTitleBar",
+    "/ApplicationSettings/TrayEnabled",
+    "/ApplicationSettings/MinimizeToTray",
     // The Home page's rows, under Appearance.
     "/HomePanels/LastShotPanel/Density",
     "/HomePanels/ShotsTable/Density",
@@ -790,6 +792,64 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 "",
             );
             render_zoom_row(app, right, state);
+            // The system tray: both apply at once.
+            let (_, slot) = check_row(right, |ui| {
+                if ui
+                    .checkbox(
+                        &mut app.settings_draft.application_settings.tray_enabled,
+                        "Enable System Tray",
+                    )
+                    .on_hover_text(
+                        "Shows the app in the system tray, with a right-click menu to \
+                         show the window, connect or disconnect the launch monitor and \
+                         the simulator, or quit. Without a tray on this desktop the app \
+                         runs as before.",
+                    )
+                    .changed()
+                {
+                    app.settings_dirty = true;
+                }
+            });
+            restore_in(
+                right,
+                slot,
+                &app.ctx,
+                &state.settings,
+                &mut app.settings_json,
+                &mut app.settings_draft,
+                &mut app.undo,
+                &["/ApplicationSettings/TrayEnabled"],
+                "",
+            );
+            let tray_on = app.settings_draft.application_settings.tray_enabled;
+            let (_, slot) = check_row(right, |ui| {
+                ui.add_enabled_ui(tray_on, |ui| {
+                    if ui
+                        .checkbox(
+                            &mut app.settings_draft.application_settings.minimize_to_tray,
+                            "Minimize / Close to Tray",
+                        )
+                        .on_hover_text(
+                            "The window's close and minimize buttons hide the window to \
+                             the tray instead. Use Quit in the tray menu to exit.",
+                        )
+                        .changed()
+                    {
+                        app.settings_dirty = true;
+                    }
+                });
+            });
+            restore_in(
+                right,
+                slot,
+                &app.ctx,
+                &state.settings,
+                &mut app.settings_json,
+                &mut app.settings_draft,
+                &mut app.undo,
+                &["/ApplicationSettings/MinimizeToTray"],
+                "",
+            );
             // A tidy block of buttons, left-aligned like the rows above.
             setting_row(right, "", |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3920,6 +3980,8 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
         draft.application_settings.backup_log_on_rotate;
     target.application_settings.custom_themes = draft.application_settings.custom_themes.clone();
     target.application_settings.hide_title_bar = draft.application_settings.hide_title_bar;
+    target.application_settings.tray_enabled = draft.application_settings.tray_enabled;
+    target.application_settings.minimize_to_tray = draft.application_settings.minimize_to_tray;
 }
 
 /// A full-width stacked settings section card. When `scroll_target` matches

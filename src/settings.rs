@@ -504,6 +504,18 @@ pub struct ApplicationSettings {
     /// window — every other window keeps its title bar.
     #[serde(default)]
     pub hide_title_bar: bool,
+    /// Show the app's icon in the system tray (notification area / menu
+    /// bar), with a right-click menu: show the window, connect or
+    /// disconnect the launch monitor and the simulator, quit. Off by
+    /// default; where no tray exists (no StatusNotifier host) the app logs
+    /// it and runs as if this were off.
+    #[serde(default)]
+    pub tray_enabled: bool,
+    /// With the tray on, the window's close and minimize buttons hide the
+    /// window to the tray instead of closing or minimizing it; Quit in the
+    /// tray menu is then the way out. Off by default.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
 }
 
 fn default_ui_scale() -> u32 {
@@ -627,6 +639,8 @@ impl Default for ApplicationSettings {
             custom_themes: default_custom_themes(),
             main_window: WindowGeometry::default(),
             hide_title_bar: false,
+            tray_enabled: false,
+            minimize_to_tray: false,
         }
     }
 }
@@ -2600,6 +2614,8 @@ pub fn setting_label(pointer: &str) -> String {
         "/ApplicationSettings/DesignStyle" => "Style",
         "/ApplicationSettings/UiLayout" => "Layout",
         "/ApplicationSettings/UiScalePercent" => "App Zoom",
+        "/ApplicationSettings/TrayEnabled" => "Enable System Tray",
+        "/ApplicationSettings/MinimizeToTray" => "Minimize / Close to Tray",
         "/ApplicationSettings/CustomThemes" => "Custom Theme",
         "/ApplicationSettings/CustomThemes/0/Name" => "Custom Theme Name",
         "/ApplicationSettings/CustomThemes/1/Name" => "Custom Theme Name",
@@ -3071,6 +3087,8 @@ pub(crate) mod distinctive {
         s.application_settings.ui_scale_percent = 137;
         s.application_settings.update_channel = Some(UpdateChannel::Stable);
         s.application_settings.hide_title_bar = true;
+        s.application_settings.tray_enabled = true;
+        s.application_settings.minimize_to_tray = true;
 
         s.open_connect.simulator = Simulator::Custom;
         s.open_connect.auto_connect = false;
@@ -4928,6 +4946,10 @@ mod tests {
             // Added after version 0: the main window's hidden title bar,
             // off until the user picks it on.
             "/ApplicationSettings/HideTitleBar",
+            // Added after version 0: the system tray switches, off until
+            // the user picks them on.
+            "/ApplicationSettings/TrayEnabled",
+            "/ApplicationSettings/MinimizeToTray",
             // Added after version 0: the path and port each simulator
             // choice remembers.
             "/OpenConnect/SimulatorSlots",
@@ -5008,6 +5030,8 @@ mod tests {
                 custom_themes: default_custom_themes(),
                 main_window: WindowGeometry::default(),
                 hide_title_bar: false,
+                tray_enabled: false,
+                minimize_to_tray: false,
             }
         );
         assert_eq!(
