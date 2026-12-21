@@ -5,6 +5,7 @@
 //! [`NativePuttingTracker::snapshot`] each frame. Detected putts are delivered
 //! through a callback to [`crate::putting::PuttingManager::submit_native_putt`].
 
+pub mod ball_match;
 mod balls;
 mod camera;
 mod capture;

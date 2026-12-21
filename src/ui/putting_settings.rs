@@ -40,6 +40,9 @@ pub struct PanelInput<'a> {
     /// The guided-calibration state; the window owns it, the panel drives it.
     pub calib: &'a mut CalibState,
     pub ball_picker: &'a mut BallPicker,
+    /// "Pick Ball (Auto-Match)" is on: the window's next click in the picture
+    /// is taken as the ball.
+    pub pick_ball: &'a mut bool,
     pub snap: &'a TrackerSnapshot,
     /// Index and name of each camera, `None` while they are looked for.
     pub cameras: Option<&'a [(u32, String)]>,
@@ -282,6 +285,28 @@ fn ball_detection(ui: &mut egui::Ui, input: &mut PanelInput) {
     panel::section(ui, "ball", "Ball Detection", summary, true, |ui| {
         // Its rows come and go, see `panel::section`.
         ui.scope(|ui| picker.show(ui, ctx, cfg));
+        let pick = &mut *input.pick_ball;
+        let text = if *pick {
+            "Cancel Picking"
+        } else {
+            "Pick Ball (Auto-Match)"
+        };
+        let button = if *pick {
+            theme::accent_button(ui.ctx(), text)
+        } else {
+            egui::Button::new(text)
+        };
+        let size = egui::vec2(ui.available_width(), 28.0);
+        if ui
+            .add_sized(size, button)
+            .on_hover_text("Then click directly on the ball in the camera view: color and size are set from it.")
+            .clicked()
+        {
+            *pick = !*pick;
+        }
+        if *pick {
+            panel::note(ui, "Click directly on the ball in the camera view");
+        }
         for (i, label, max, hover) in [
             (
                 0,
@@ -883,6 +908,7 @@ mod tests {
                                 calib_auto: &mut false,
                                 calib: &mut calib_state,
                                 ball_picker: &mut picker,
+                                pick_ball: &mut false,
                                 snap: &snap,
                                 cameras: Some(&cameras),
                             };
@@ -940,6 +966,7 @@ mod tests {
                         calib_auto: &mut true,
                         calib: &mut calib_state,
                         ball_picker: &mut picker,
+                        pick_ball: &mut false,
                         snap: &TrackerSnapshot::default(),
                         cameras: Some(&[]),
                     };
@@ -1070,6 +1097,7 @@ mod tests {
                             calib_auto: &mut true,
                         calib: &mut calib_state,
                             ball_picker: &mut BallPicker::default(),
+                            pick_ball: &mut false,
                             snap,
                             cameras: Some(&[]),
                         };

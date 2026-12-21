@@ -1,5 +1,6 @@
 //! Native Rust putting tracker window (separate native OS viewport).
 
+use crate::putting_tracker::ball_match::auto_match_ball;
 use crate::putting_tracker::calib::{display_to_tracking, CalibMode, CalibState};
 use crate::putting_tracker::{NativePuttingConfig, NativePuttingTracker, TrackerState};
 use crate::state::SharedContext;
@@ -36,6 +37,8 @@ pub struct PuttingWindowState {
     pub settings_visible: bool,
     pub camera_controls: CameraControlsPanel,
     pub ball_picker: BallPicker,
+    /// "Pick Ball (Auto-Match)" is on: the next click in the picture is the ball.
+    pub pick_ball: bool,
 }
 
 impl PuttingWindowState {
@@ -55,6 +58,7 @@ impl PuttingWindowState {
             settings_visible: true,
             camera_controls: CameraControlsPanel::default(),
             ball_picker: BallPicker::default(),
+            pick_ball: false,
         }
     }
 }
@@ -196,6 +200,7 @@ fn render_inner(
                     calib_auto: &mut state.calib_auto,
                     calib: &mut state.calib,
                     ball_picker: &mut state.ball_picker,
+                    pick_ball: &mut state.pick_ball,
                     snap: &snap,
                     cameras: (!state.camera_scanning).then_some(&state.cameras[..]),
                 };
@@ -216,6 +221,7 @@ fn render_inner(
             state.draft = saved;
             state.calib.reset();
             state.ball_picker = BallPicker::default();
+            state.pick_ball = false;
             cfg_changed = true;
         }
     }
@@ -276,9 +282,11 @@ fn render_inner(
     // Preview area. While calibrating it takes clicks: a click lands in the
     // tracking picture — the same pixel space the tracker measures in.
     let calibrating = state.calib.mode != CalibMode::Off;
+    // Calibration marks win over picking the ball.
+    let picking = state.pick_ball && !calibrating;
     let response = ui.allocate_rect(
         ui.available_rect_before_wrap(),
-        if calibrating {
+        if calibrating || picking {
             egui::Sense::click()
         } else {
             egui::Sense::hover()
@@ -305,6 +313,20 @@ fn render_inner(
                 // sure it is there when both marks are in.
                 if state.calib.mode == CalibMode::Enter && !state.settings_visible {
                     state.settings_visible = true;
+                }
+            }
+        }
+    }
+
+    if picking {
+        if response.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                pick_ball_at(app_ctx, state, &snap, rect, pos);
+                if !state.pick_ball {
+                    cfg_changed = true;
                 }
             }
         }
@@ -464,6 +486,19 @@ fn render_inner(
                 );
             }
 
+            if picking {
+                let text = painter.layout(
+                    "Click directly on the ball in the camera view".to_string(),
+                    egui::FontId::proportional(16.0),
+                    egui::Color32::WHITE,
+                    (disp_w - 24.0).max(120.0),
+                );
+                let at = egui::pos2(to_disp.x + (disp_w - text.size().x) / 2.0, to_disp.y + 8.0);
+                let back = egui::Rect::from_min_size(at, text.size()).expand(5.0);
+                painter.rect_filled(back, 4.0, egui::Color32::from_black_alpha(190));
+                painter.galley(at, text, egui::Color32::WHITE);
+            }
+
             // Guided calibration: the marks, the line between them and its
             // pixel distance, and what to do next. The marks live in the
             // tracking picture; map_tracked puts them on screen.
@@ -536,6 +571,56 @@ fn render_inner(
     }
     if cfg_changed && tracker.is_running() {
         tracker.update_config(state.draft.clone());
+    }
+}
+
+/// A click while picking the ball: match color and size from the newest frame
+/// and put them into the draft. Picking ends on a match; a miss says why and
+/// keeps picking.
+fn pick_ball_at(
+    app_ctx: &SharedContext,
+    state: &mut PuttingWindowState,
+    snap: &crate::putting_tracker::TrackerSnapshot,
+    rect: egui::Rect,
+    pos: egui::Pos2,
+) {
+    let (w, h) = (snap.width as usize, snap.height as usize);
+    if w == 0 || h == 0 || snap.rgba.len() != w * h * 4 {
+        app_ctx.show_snackbar("Start the camera first, then click the ball.", 3);
+        return;
+    }
+    // The click in frame pixels: the picture is contain-fit in the rect.
+    let size = (w as f32, h as f32);
+    let Some(frame_pt) = display_to_tracking(
+        (pos.x - rect.min.x, pos.y - rect.min.y),
+        (rect.width(), rect.height()),
+        size,
+        size,
+    ) else {
+        return;
+    };
+    match auto_match_ball(&snap.rgba, w, h, frame_pt.0, frame_pt.1, &state.draft) {
+        Some(found) => {
+            // The tracker measures in a smaller picture than the frame.
+            let scale = if snap.tracking_size.1 > 0.0 {
+                snap.tracking_size.1 / h as f32
+            } else {
+                1.0
+            };
+            found.apply(&mut state.draft, scale);
+            state.pick_ball = false;
+            app_ctx.show_snackbar(
+                format!(
+                    "Matched ball (~{:.0} px) — fine-tune below if needed",
+                    found.radius_px * scale
+                ),
+                4,
+            );
+        }
+        None => app_ctx.show_snackbar(
+            "No ball found there — click the middle of the ball and try again.",
+            4,
+        ),
     }
 }
 
