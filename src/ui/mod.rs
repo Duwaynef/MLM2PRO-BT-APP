@@ -5002,6 +5002,37 @@ mod tests {
     }
 
     #[test]
+    fn the_video_tab_saves_the_popup_choice_live() {
+        use crate::settings::AfterEachShot;
+        let mut test = onboarding_test("welcome-video", false);
+        let egui_ctx = test.egui_ctx.clone();
+        onboarding::open(&mut test.app, &egui_ctx);
+        assert!(welcome_open(&mut test));
+        let pos = welcome_rect(&test, "Video").expect("tab drawn").center();
+        welcome_click(&mut test, pos);
+        assert_eq!(test.app.onboarding.tab, onboarding::Tab::Video);
+        for tab in ["Look & Feel", "Video", "What's New", "Video"] {
+            let pos = welcome_rect(&test, tab).expect("tab drawn").center();
+            welcome_click(&mut test, pos);
+        }
+        assert_eq!(test.app.onboarding.tab, onboarding::Tab::Video);
+        for (label, expected) in [
+            ("Shot Replay Window", AfterEachShot::ReplayWindow),
+            ("Video Popup", AfterEachShot::Popup),
+        ] {
+            let pos = welcome_rect(&test, label).expect("choice drawn").center();
+            welcome_click(&mut test, pos);
+            assert_eq!(AfterEachShot::of(&test.ctx.get_settings().video), expected);
+        }
+        assert!(welcome_open(&mut test));
+        assert!(!test.ctx.get_settings().application_settings.onboarded_v2);
+        let text = std::fs::read_to_string(test.dir.join("Settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["Video"]["ReplayAsPopup"], true);
+        assert_eq!(json["ApplicationSettings"]["OnboardedV2"], false);
+    }
+
+    #[test]
     fn look_and_feel_choices_apply_live_and_save() {
         use crate::settings::{AppTheme, DesignStyle, UiLayout};
         let mut test = onboarding_test("welcome-look", false);

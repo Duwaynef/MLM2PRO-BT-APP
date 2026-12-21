@@ -9,7 +9,10 @@
 
 use super::settings::Section;
 use super::{theme, ActivePage, AppShell};
-use crate::settings::{AppTheme, DesignStyle, UiLayout};
+use crate::settings::{AfterEachShot, AppTheme, DesignStyle, UiLayout};
+use crate::launch_monitor::mlm2xpro::mode::ConnectionMode as Mlm2xProMode;
+use crate::launch_monitor::LaunchMonitorKind;
+use crate::launch_monitor::mlm2pro::ConnectionMode as Mlm2ProMode;
 use eframe::egui;
 
 /// The window's two tabs.
@@ -18,15 +21,17 @@ pub(super) enum Tab {
     #[default]
     WhatsNew,
     LookAndFeel,
+    Video,
 }
 
 impl Tab {
-    pub(super) const ALL: [Self; 2] = [Self::WhatsNew, Self::LookAndFeel];
+    pub(super) const ALL: [Self; 3] = [Self::WhatsNew, Self::LookAndFeel, Self::Video];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::WhatsNew => "What's New",
             Self::LookAndFeel => "Look & Feel",
+            Self::Video => "Video",
         }
     }
 }
@@ -63,6 +68,8 @@ pub(super) enum Action {
     Theme(AppTheme),
     Style(DesignStyle),
     Layout(UiLayout),
+    /// Video tab choice: applied live, the window stays open.
+    AfterShot(AfterEachShot),
 }
 
 /// The look settings the Look & Feel tab shows as selected.
@@ -72,6 +79,9 @@ struct Look {
     theme: AppTheme,
     style: DesignStyle,
     layout: UiLayout,
+    after_shot: AfterEachShot,
+    /// The active monitor is in Bluetooth-only mode: no videos until Wi-Fi or USB.
+    bluetooth_only: bool,
 }
 
 /// One feature the guide names.
@@ -153,6 +163,10 @@ pub(super) fn apply(app: &mut AppShell, egui_ctx: &egui::Context, action: Action
                 .update_settings(|s| s.application_settings.ui_layout = layout);
             return;
         }
+        Action::AfterShot(choice) => {
+            app.ctx.update_settings(|s| choice.apply(&mut s.video));
+            return;
+        }
         Action::Close | Action::Jump(_) => {}
     }
     app.onboarding.open = false;
@@ -182,12 +196,24 @@ pub(super) fn update(app: &mut AppShell, egui_ctx: &egui::Context, scale_percent
     }
     let mut chosen: Option<Action> = None;
     let tab = app.onboarding.tab;
-    let live = app.ctx.get_settings().application_settings;
+    let all = app.ctx.get_settings();
+    let live = &all.application_settings;
+    let bluetooth_only = match all.monitors.active_monitor {
+        LaunchMonitorKind::Mlm2Pro => {
+            all.monitors.mlm2pro.connection_mode == Mlm2ProMode::ThirdPartyBle
+        }
+        LaunchMonitorKind::Mlm2xPro => {
+            all.monitors.mlm2xpro.connection_mode == Mlm2xProMode::Bluetooth
+        }
+        _ => false,
+    };
     let look = Look {
         dark: live.dark_theme,
         theme: live.theme,
         style: live.design_style,
         layout: live.ui_layout,
+        after_shot: AfterEachShot::of(&all.video),
+        bluetooth_only,
     };
     let still_open = theme::show_secondary_window(
         egui_ctx,
@@ -245,6 +271,7 @@ fn body(ui: &mut egui::Ui, tab: Tab, look: Look) -> Option<Action> {
                         "Everything you know is still here. These are the biggest new things."
                     }
                     Tab::LookAndFeel => "Make it yours. Every choice applies and saves at once.",
+                    Tab::Video => "Choose what opens after each shot. It saves at once.",
                 };
                 ui.label(egui::RichText::new(sub).color(palette.muted));
             });
@@ -257,6 +284,11 @@ fn body(ui: &mut egui::Ui, tab: Tab, look: Look) -> Option<Action> {
                 }
                 Tab::LookAndFeel => {
                     if let Some(action) = look_and_feel(ui, look) {
+                        chosen = Some(action);
+                    }
+                }
+                Tab::Video => {
+                    if let Some(action) = video_tab(ui, look) {
                         chosen = Some(action);
                     }
                 }
@@ -319,6 +351,45 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
             }
         }
     });
+    ui.vertical_centered(|ui| {
+        if ui
+            .add(theme::accent_button(ui.ctx(), "Get Started"))
+            .clicked()
+        {
+            chosen = Some(Action::Close);
+        }
+    });
+    chosen
+}
+
+/// The Video tab: what opens after each shot.
+fn video_tab(ui: &mut egui::Ui, look: Look) -> Option<Action> {
+    let palette = theme::Palette::of(ui.ctx());
+    let mut chosen = None;
+    group(ui, "After Each Shot", |ui| {
+        for option in AfterEachShot::ALL {
+            if choice(ui, option.label(), look.after_shot == option) {
+                chosen = Some(Action::AfterShot(option));
+            }
+        }
+    });
+    ui.label(
+        egui::RichText::new(
+            "Shot videos come from your launch monitor over Wi-Fi or a USB cable.",
+        )
+        .color(palette.text),
+    );
+    if look.bluetooth_only {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Your monitor is on Bluetooth only right now, so no videos arrive yet. \
+                 Your choice is saved and starts working once you connect over Wi-Fi or USB.",
+            )
+            .color(palette.muted),
+        );
+    }
+    ui.add_space(12.0);
     ui.vertical_centered(|ui| {
         if ui
             .add(theme::accent_button(ui.ctx(), "Get Started"))
