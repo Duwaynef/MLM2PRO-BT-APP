@@ -278,6 +278,7 @@ pub(super) const VIDEO_RESTORE: &[&str] = &[
     "/Video/DontKeepVideos",
     "/Video/MaxSavedRounds",
     "/Video/MaxStorageMb",
+    "/Video/PruneVideosOnly",
     "/Video/ReduceLiveVideo",
     "/Video/DecodeHardware",
     "/Video/EncodeHardware",
@@ -3336,6 +3337,33 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &["/Video/MaxStorageMb"],
         "",
     );
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.video.prune_videos_only,
+                "Only delete videos on cleanup (keep shot data)",
+            )
+            .on_hover_text(
+                "When the round count or the storage limit cleans up old rounds, \
+                 only their video clips are deleted; the shot numbers and CSV \
+                 stay. Off deletes the whole old round.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/PruneVideosOnly"],
+        "",
+    );
     note(
         ui,
         "The oldest rounds are deleted when a shot is saved. The round being played is never deleted.",
@@ -4094,6 +4122,7 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.video.dont_keep_videos = draft.video.dont_keep_videos;
     target.video.max_saved_rounds = draft.video.max_saved_rounds;
     target.video.max_storage_mb = draft.video.max_storage_mb;
+    target.video.prune_videos_only = draft.video.prune_videos_only;
     target.video.auto_resume_tilt_stream = draft.video.auto_resume_tilt_stream;
     target.video.reduce_live_video = draft.video.reduce_live_video;
     target.video.replay_as_popup = draft.video.replay_as_popup;

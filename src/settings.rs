@@ -1455,6 +1455,10 @@ pub struct VideoSettings {
     /// deleted until it fits (the round being played never is). `0` is no
     /// cap.
     pub max_storage_mb: u64,
+    /// When the round count or the size cap prunes old rounds, delete only
+    /// their video clips and keep the shot data (CSV, metadata). Off by
+    /// default: the whole old round is deleted.
+    pub prune_videos_only: bool,
     /// Open the Shot Replay window automatically when a new shot video has
     /// been downloaded and attached to its shot.
     pub auto_open_shot_replay: bool,
@@ -1871,6 +1875,7 @@ impl Default for VideoSettings {
             dont_keep_videos: false,
             max_saved_rounds: 0,
             max_storage_mb: 0,
+            prune_videos_only: false,
             auto_open_shot_replay: true,
             auto_resume_tilt_stream: true,
             alignment_overlay_enabled: true,
@@ -2700,6 +2705,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/Video/DontKeepVideos" => "Play Videos Without Keeping Them",
         "/Video/MaxSavedRounds" => "Keep Shots for",
         "/Video/MaxStorageMb" => "Storage Limit",
+        "/Video/PruneVideosOnly" => "Only Delete Videos on Cleanup",
         "/Video/ReduceLiveVideo" => "Reduce Live Video Quality",
         "/Video/DecodeHardware" => "Video Decode Hardware",
         "/Video/EncodeHardware" => "Video Encode Hardware",
@@ -3260,6 +3266,7 @@ pub(crate) mod distinctive {
         s.video.dont_keep_videos = true;
         s.video.max_saved_rounds = 5;
         s.video.max_storage_mb = 2048;
+        s.video.prune_videos_only = true;
         s.video.auto_resume_tilt_stream = false;
         s.video.alignment_overlay_enabled = false;
         s.video.preload_mode = PreloadMode::FullFrame;
@@ -4945,6 +4952,7 @@ mod tests {
             "/Video/DontKeepVideos",
             "/Video/MaxSavedRounds",
             "/Video/MaxStorageMb",
+            "/Video/PruneVideosOnly",
             // The scrub preload mode arrived later; the old file keeps the
             // default, which is today's behaviour.
             "/Video/PreloadMode",

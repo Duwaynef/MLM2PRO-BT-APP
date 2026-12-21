@@ -499,11 +499,14 @@ fn tree_size(path: &Path) -> u64 {
 /// `max_rounds`; the newest `max_rounds` other rounds stay. Then the oldest
 /// other rounds go until the folder is within `max_bytes`; if the active
 /// round alone is over the cap, that is logged by the caller, not fixed.
+/// With `videos_only`, those rounds lose only their clip files; the shot
+/// data, CSV and metadata stay.
 pub fn apply_retention(
     shots: &Path,
     max_rounds: u32,
     max_bytes: u64,
     active: Option<&str>,
+    videos_only: bool,
 ) -> RetentionReport {
     let mut report = RetentionReport::default();
     if max_rounds == 0 && max_bytes == 0 {
@@ -534,17 +537,36 @@ pub fn apply_retention(
         let mut total = tree_size(shots);
         let gone: u64 = doomed
             .iter()
-            .map(|(_, list)| round_bytes(shots, list))
+            .map(|(_, list)| {
+                if videos_only {
+                    video_bytes(shots, list)
+                } else {
+                    round_bytes(shots, list)
+                }
+            })
             .sum();
         total = total.saturating_sub(gone);
         // Oldest kept rounds go first; `kept` is newest first.
         while total > max_bytes {
             let Some((key, list)) = kept.pop() else { break };
-            total = total.saturating_sub(round_bytes(shots, &list));
+            let freed = if videos_only {
+                video_bytes(shots, &list)
+            } else {
+                round_bytes(shots, &list)
+            };
+            total = total.saturating_sub(freed);
             doomed.push((key, list));
         }
     }
-    for (_, list) in doomed {
+    for (_, mut list) in doomed {
+        if videos_only {
+            for shot in list.iter_mut() {
+                if shot.video_count() > 0 {
+                    report.videos_removed += usize::from(strip_videos(shots, shot));
+                }
+            }
+            continue;
+        }
         let removed = delete_shots(shots, &list);
         if removed > 0 {
             report.rounds_removed += 1;
@@ -552,6 +574,14 @@ pub fn apply_retention(
         }
     }
     report
+}
+
+/// Bytes of the clip files alone of these shots.
+fn video_bytes(shots: &Path, list: &[StoredShot]) -> u64 {
+    list.iter()
+        .flat_map(|s| [1, 2].into_iter().filter_map(|slot| shot_video_path(shots, s, slot)))
+        .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+        .sum()
 }
 
 fn round_bytes(shots: &Path, list: &[StoredShot]) -> u64 {
@@ -876,7 +906,7 @@ mod tests {
         let shots = shots_dir(&dir);
         let rounds: Vec<String> = (1..=5).map(|d| make_round(&shots, &dir, d, 1, 10)).collect();
         // Day 5 is the active round; keep the newest two others.
-        let report = apply_retention(&shots, 2, 0, Some(&rounds[4]));
+        let report = apply_retention(&shots, 2, 0, Some(&rounds[4]), false);
         assert_eq!(report.rounds_removed, 2);
         assert_eq!(
             sessions_left(&shots),
@@ -884,7 +914,7 @@ mod tests {
         );
         assert!(!shots.join(&rounds[0]).exists());
         // Unlimited changes nothing.
-        assert!(apply_retention(&shots, 0, 0, None).is_empty());
+        assert!(apply_retention(&shots, 0, 0, None, false).is_empty());
         assert_eq!(sessions_left(&shots).len(), 3);
     }
 
@@ -899,7 +929,7 @@ mod tests {
         assert!(one > 400_000);
         // Room for a bit over two rounds; the clip files in `dir` are outside.
         let cap = one * 5 / 2;
-        let report = apply_retention(&shots, 0, cap, Some(&rounds[3]));
+        let report = apply_retention(&shots, 0, cap, Some(&rounds[3]), false);
         assert_eq!(report.rounds_removed, 2);
         assert!(tree_size(&shots) <= cap);
         assert_eq!(
@@ -907,15 +937,70 @@ mod tests {
             vec![rounds[2].clone(), rounds[3].clone()]
         );
         // A cap smaller than the active round alone never deletes it.
-        apply_retention(&shots, 0, 1, Some(&rounds[3]));
+        apply_retention(&shots, 0, 1, Some(&rounds[3]), false);
         assert_eq!(sessions_left(&shots), vec![rounds[3].clone()]);
+    }
+
+    fn assert_round_kept_without_clips(shots: &Path, session: &str) {
+        let list: Vec<StoredShot> = load_shots(shots)
+            .into_iter()
+            .filter(|s| s.session == session)
+            .collect();
+        assert!(!list.is_empty());
+        assert!(list.iter().all(|s| s.video_count() == 0));
+        assert!(session_csv_path(shots, session, true).is_file());
+        assert!(!std::fs::read_dir(shots.join(session))
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "mp4")));
+    }
+
+    #[test]
+    fn videos_only_max_saved_rounds_keeps_shot_data() {
+        let (_keep, dir) = temp_shots_dir("retention-rounds-videos");
+        let shots = shots_dir(&dir);
+        let rounds: Vec<String> = (1..=4).map(|d| make_round(&shots, &dir, d, 2, 10)).collect();
+        let report = apply_retention(&shots, 1, 0, Some(&rounds[3]), true);
+        assert_eq!(report.rounds_removed, 0);
+        assert_eq!(report.videos_removed, 4);
+        assert_eq!(sessions_left(&shots).len(), 4);
+        assert_round_kept_without_clips(&shots, &rounds[0]);
+        assert_round_kept_without_clips(&shots, &rounds[1]);
+        for r in &rounds[2..] {
+            assert!(load_shots(&shots)
+                .iter()
+                .filter(|s| &s.session == r)
+                .all(|s| s.clip_available(&shots, 1)));
+        }
+    }
+
+    #[test]
+    fn videos_only_max_storage_keeps_shot_data() {
+        let (_keep, dir) = temp_shots_dir("retention-size-videos");
+        let shots = shots_dir(&dir);
+        let rounds: Vec<String> = (1..=4)
+            .map(|d| make_round(&shots, &dir, d, 1, 400_000))
+            .collect();
+        let one = round_bytes(&shots, &load_shots(&shots)[..1]);
+        let cap = one * 5 / 2;
+        let report = apply_retention(&shots, 0, cap, Some(&rounds[3]), true);
+        assert_eq!(report.rounds_removed, 0);
+        assert_eq!(report.videos_removed, 2);
+        assert!(tree_size(&shots) <= cap);
+        assert_eq!(sessions_left(&shots).len(), 4);
+        assert_round_kept_without_clips(&shots, &rounds[0]);
+        assert_round_kept_without_clips(&shots, &rounds[1]);
+        assert!(load_shots(&shots)
+            .iter()
+            .filter(|s| s.session == rounds[2])
+            .all(|s| s.clip_available(&shots, 1)));
     }
 
     #[test]
     fn retention_survives_a_missing_folder() {
         let (_keep, dir) = temp_shots_dir("retention-missing");
         let shots = shots_dir(&dir);
-        assert!(apply_retention(&shots, 1, 1, None).is_empty());
+        assert!(apply_retention(&shots, 1, 1, None, false).is_empty());
         assert_eq!(remove_all_videos(&shots, None), 0);
     }
 

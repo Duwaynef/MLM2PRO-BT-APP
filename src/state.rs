@@ -1352,6 +1352,7 @@ impl SharedContext {
                 video.max_saved_rounds,
                 video.max_storage_mb.saturating_mul(1024 * 1024),
                 Some(&active),
+                video.prune_videos_only,
             );
             if video.dont_keep_videos && (end_of_run || startup) {
                 let keep = (!end_of_run).then_some(active.as_str());
