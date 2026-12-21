@@ -3612,6 +3612,15 @@ mod tests {
 
         // The three buttons at the right end of the bar, in their order:
         // minimize, maximize, close from left to right, inside the one row.
+        if !window_chrome::draws_window_buttons() {
+            // macOS keeps its native traffic lights: the bar draws no
+            // window buttons of its own, and no frameless handling applies.
+            assert!(
+                button_rects(&test).is_none(),
+                "native traffic lights: no drawn window buttons"
+            );
+            return;
+        }
         let rects = button_rects(&test).expect("the window buttons were drawn");
         for r in rects {
             assert!(
