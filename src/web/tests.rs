@@ -4577,3 +4577,49 @@ fn the_card_sheet_rows_keep_their_own_controls() {
         "the page writes the bare icon name"
     );
 }
+
+/// The collapsed Shots row shows a club pill plus Carry, Total and Ball
+/// Speed; the shot number and the time live in the expanded view only.
+#[test]
+fn the_collapsed_shot_row_has_pill_and_stats_and_the_meta_is_expanded_only() {
+    let js = include_str!("assets/app.js");
+    let css = include_str!("assets/app.css");
+    for needle in [
+        "function shotClubCode(",
+        "function fillShotStats(",
+        "element(\"span\", \"club-pill\")",
+        "[\"Carry\", \"carry\"",
+        "[\"Total\", \"total\"",
+        "[\"Ball\", \"ball_speed\"",
+        "row.meta.hidden = row.details.hidden;",
+    ] {
+        assert!(js.contains(needle), "app.js lacks {needle:?}");
+    }
+    let at = js.find("function fillShotStats(").expect("fillShotStats");
+    let stats = js[at..].split("\nfunction ").next().unwrap_or("");
+    assert!(!stats.contains("shot.number") && !stats.contains("toLocaleTimeString"));
+    assert!(js.contains("`Shot #${shot.number} · ${new Date(shot.created_at * 1000).toLocaleTimeString()}`"));
+    assert!(!js.contains("row.sub.textContent"), "the old sub line is gone");
+    assert!(css.contains(".club-pill") && css.contains(".shot-meta[hidden]"));
+}
+
+/// The scrub bar maps onto the clip's real playable time and clamps: the
+/// seek target never comes from fps*time alone, so a frame rate that differs
+/// from the file's cannot aim past the end.
+#[test]
+fn the_scrub_bar_maps_onto_the_playable_duration_and_clamps() {
+    let js = include_str!("assets/app.js");
+    for needle in [
+        "function playableEnd(video)",
+        "seekable.end(seekable.length - 1)",
+        "function scrubFrames(end, fps)",
+        "function frameSeconds(frame, frames, end)",
+        "function secondsFrame(time, frames, end)",
+        "Math.min((f + 0.5) / (frames + 1) * end, Math.max(0, end - 0.001))",
+        "video.currentTime = frameSeconds(frame, frames, end);",
+        "secondsFrame(video.currentTime, frames, end)",
+    ] {
+        assert!(js.contains(needle), "app.js lacks {needle:?}");
+    }
+    assert!(!js.contains("(frame + 0.5) / clipFps()"), "old fps-only seek maths is back");
+}

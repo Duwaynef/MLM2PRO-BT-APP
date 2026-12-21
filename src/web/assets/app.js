@@ -866,6 +866,38 @@ function fillShotDetails(row, shot) {
   }
 }
 
+// A short club tag for the collapsed row: "7 Iron" -> "7I", "Driver" -> "DR",
+// "Pitching Wedge" -> "PW"; a code already short is kept (upper-cased).
+function shotClubCode(club) {
+  const name = String(club || "").trim();
+  if (!name) return "?";
+  if (name.length <= 3) return name.toUpperCase();
+  const words = name.split(/[\s_-]+/).filter(Boolean);
+  const num = /^\d+$/.test(words[0]) ? words[0] : "";
+  if (num && words.length > 1) return (num + words[1][0]).toUpperCase();
+  if (words.length > 1) return words.map((w) => w[0]).join("").slice(0, 3).toUpperCase();
+  return name.slice(0, 2).toUpperCase();
+}
+
+// Carry, Total and Ball Speed: the collapsed row's three readable numbers.
+function fillShotStats(row, shot) {
+  const m = shot.metrics;
+  const sig = JSON.stringify([m.carry, m.total, m.ball_speed]);
+  if (sig === row.statsSig) return;
+  row.statsSig = sig;
+  clear(row.stats);
+  for (const [label, key, digits, unit] of [
+    ["Carry", "carry", 0, "yd"],
+    ["Total", "total", 0, "yd"],
+    ["Ball", "ball_speed", 0, "mph"],
+  ]) {
+    const item = element("span", "shot-stat");
+    item.appendChild(element("small", "shot-stat-label", label));
+    item.appendChild(element("b", "shot-stat-value", `${fmt(m[key], digits)} ${unit}`));
+    row.stats.appendChild(item);
+  }
+}
+
 function renderShotList(list, shotRowCache) {
   if (state.shots.length === 0) {
     shotRowCache.clear();
@@ -882,11 +914,13 @@ function renderShotList(list, shotRowCache) {
     seen.add(shot.id);
     let row = shotRowCache.get(shot.id);
     if (!row) {
-      const title = element("div", "shot-title");
-      const sub = element("div", "shot-sub");
+      const pill = element("span", "club-pill");
+      const stats = element("div", "shot-stats");
       const main = element("div", "shot-main");
-      main.appendChild(title);
-      main.appendChild(sub);
+      main.appendChild(pill);
+      main.appendChild(stats);
+      const meta = element("div", "shot-meta");
+      meta.hidden = true;
       const videos = element("div", "shot-videos");
       // The tap view exists from the first render and is filled with it:
       // a past shot must never open empty because the fill only ran while
@@ -895,8 +929,9 @@ function renderShotList(list, shotRowCache) {
       details.hidden = true;
       row = {
         element: element("div", "shot-row"),
-        title,
-        sub,
+        pill,
+        stats,
+        meta,
         videos,
         videoSig: null,
         details,
@@ -904,21 +939,24 @@ function renderShotList(list, shotRowCache) {
       };
       row.element.appendChild(main);
       row.element.appendChild(videos);
+      row.element.appendChild(meta);
       row.element.appendChild(details);
       // Tap the row for everything the unit measured; the video buttons
       // keep their own taps.
       row.element.addEventListener("click", (event) => {
         if (event.target.closest(".video-btn")) return;
         row.details.hidden = !row.details.hidden;
+        row.meta.hidden = row.details.hidden;
         row.element.classList.toggle("open", !row.details.hidden);
       });
       shotRowCache.set(shot.id, row);
       list.appendChild(row.element);
     }
-    row.title.textContent = `${shot.club || "?"} · ${fmt(shot.metrics.ball_speed, 1)} mph`;
-    const spin = Number.isFinite(shot.metrics.spin_rate) && shot.metrics.spin_rate > 0
-      ? String(Math.round(shot.metrics.spin_rate)) : "—";
-    row.sub.textContent = `#${shot.number} · spin ${spin} rpm · ${new Date(shot.created_at * 1000).toLocaleTimeString()}`;
+    row.pill.textContent = shotClubCode(shot.club);
+    row.pill.title = shot.club || "";
+    fillShotStats(row, shot);
+    // The shot number and time live in the expanded view only.
+    row.meta.textContent = `Shot #${shot.number} · ${new Date(shot.created_at * 1000).toLocaleTimeString()}`;
     fillShotDetails(row, shot);
     // Rebuild the video buttons only when they actually change, so an in-place
     // patch does not replace a button mid-tap.
@@ -3135,8 +3173,35 @@ function setScrubFill() {
   slider.style.setProperty("--fill", `${pct}%`);
 }
 
-function frameSeconds(frame) {
-  return (frame + 0.5) / clipFps(); // middle of the frame, not its start.
+// The playable length of the clip in seconds: the media's own duration,
+// cut to what the browser can actually seek to. 0 while unknown.
+function playableEnd(video) {
+  let end = Number.isFinite(video.duration) ? video.duration : 0;
+  const seekable = video.seekable;
+  if (seekable && seekable.length > 0) {
+    const last = seekable.end(seekable.length - 1);
+    if (Number.isFinite(last) && last > 0 && last < end) end = last;
+  }
+  return end > 0 ? end : 0;
+}
+
+// The slider spans 0..frames, and that is mapped onto the real playable
+// time, so a frame rate in the metadata that differs from the file's can
+// never aim a seek past the end (the old fps*time maths did, and the
+// picture jumped about over the last third of the bar).
+function scrubFrames(end, fps) {
+  return Math.max(0, Math.round(end * fps) - 1);
+}
+function frameSeconds(frame, frames, end) {
+  if (!(end > 0)) return 0;
+  const f = Math.min(Math.max(0, frame), frames);
+  // Middle of the frame, not its start; never past the last playable instant.
+  return Math.min((f + 0.5) / (frames + 1) * end, Math.max(0, end - 0.001));
+}
+function secondsFrame(time, frames, end) {
+  if (!(end > 0)) return 0;
+  const f = Math.floor(time / end * (frames + 1));
+  return Math.min(frames, Math.max(0, f));
 }
 
 function pauseVideo() {
@@ -3183,12 +3248,12 @@ function trackVideo() {
   const slider = $("video-frame");
   const step = () => {
     if ($("video-modal").hidden) return;
-    const duration = Number.isFinite(video.duration) ? video.duration : 0;
-    const frames = Math.max(0, Math.round(duration * clipFps()) - 1);
+    const end = playableEnd(video);
+    const frames = scrubFrames(end, clipFps());
     slider.max = String(frames);
     if (document.activeElement !== slider) {
       // Floor: seeking to the middle of frame n must not read as n+1.
-      const frame = Math.min(frames, Math.floor(video.currentTime * clipFps()));
+      const frame = secondsFrame(video.currentTime, frames, end);
       slider.value = String(frame);
       $("video-frame-number").textContent = String(frame);
     }
@@ -3518,8 +3583,10 @@ $("video-b").addEventListener("error", () => {
 });
 $("video-frame").addEventListener("input", (e) => {
   const video = $("video");
-  const frame = Number(e.currentTarget.value);
-  video.currentTime = frameSeconds(frame);
+  const end = playableEnd(video);
+  const frames = scrubFrames(end, clipFps());
+  const frame = Math.min(frames, Math.max(0, Number(e.currentTarget.value) || 0));
+  video.currentTime = frameSeconds(frame, frames, end);
   $("video-frame-number").textContent = String(frame);
   setScrubFill();
   trackVideo();

@@ -420,9 +420,18 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 .detail-item { display: flex; justify-content: space-between; gap: 6px; font-size: 13px; }
 .detail-label { color: var(--muted); overflow-wrap: anywhere; }
 .detail-value { color: var(--strong); font-weight: 650; white-space: nowrap; }
-.shot-main { min-width: 0; }
-.shot-title { color: var(--strong); font-size: 16px; font-weight: 700; overflow-wrap: anywhere; }
-.shot-sub { color: var(--muted); font-size: 13px; margin-top: 2px; overflow-wrap: anywhere; }
+.shot-main { min-width: 0; display: flex; align-items: center; gap: 10px; }
+.club-pill {
+  flex: 0 0 auto; min-width: 38px; text-align: center; padding: 4px 8px;
+  border-radius: 999px; border: 1px solid var(--border);
+  color: var(--strong); font-size: 14px; font-weight: 750;
+}
+.shot-stats { display: flex; flex-wrap: wrap; gap: 2px 14px; min-width: 0; }
+.shot-stat { display: flex; flex-direction: column; line-height: 1.2; white-space: nowrap; }
+.shot-stat-label { color: var(--muted); font-size: 11px; }
+.shot-stat-value { color: var(--strong); font-size: 15px; font-weight: 700; }
+.shot-meta { grid-column: 1 / -1; color: var(--muted); font-size: 13px; padding-top: 6px; border-top: 1px solid var(--border); }
+.shot-meta[hidden] { display: none; }
 .shot-videos { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
 /* The buttons grow with their content (app.js gives both the widest one's
    width); wrapping stacks them instead of pushing text out of the card. */
