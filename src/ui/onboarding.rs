@@ -2,7 +2,8 @@
 //! original app. It names the biggest new things, each with a button that
 //! jumps to where it lives. Closing it any way — the close button, Escape,
 //! "Get Started" or a jump button — marks it seen (`OnboardedV2`) and saves,
-//! so it never opens by itself again; About has a button to open it anew.
+//! so its top-bar button goes away; it never opens by itself, and Help has a
+//! button to open it anew.
 //! Every colour comes from the theme palette and every shape from the style
 //! tokens.
 
@@ -17,11 +18,10 @@ pub(super) struct Onboarding {
 }
 
 impl Onboarding {
-    /// Open at start for a file that has not seen the guide.
-    pub(super) fn for_settings(settings: &crate::settings::AppSettings) -> Self {
-        Self {
-            open: !settings.application_settings.onboarded_v2,
-        }
+    /// Closed at start: an unseen guide is offered by a top-bar button, never
+    /// opened by itself.
+    pub(super) fn for_settings(_settings: &crate::settings::AppSettings) -> Self {
+        Self { open: false }
     }
 }
 
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn opens_only_for_a_file_that_has_not_seen_it() {
         let mut settings = AppSettings::default();
-        assert!(Onboarding::for_settings(&settings).open);
+        assert!(!Onboarding::for_settings(&settings).open);
         settings.application_settings.onboarded_v2 = true;
         assert!(!Onboarding::for_settings(&settings).open);
     }

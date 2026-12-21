@@ -1462,6 +1462,7 @@ impl eframe::App for AppShell {
                                     }
 
                                     update_button(&self.ctx, ui, &ui_state);
+                                    welcome_button(self, egui_ctx, ui, &ui_state);
 
                                     if trace_logging_active(&self.ctx) {
                                         let warn = theme::warn(egui_ctx);
@@ -1793,6 +1794,30 @@ fn trace_logging_active(ctx: &SharedContext) -> bool {
 }
 
 /// Top-bar button for an available update, or the progress of its installation.
+/// Label of the top-bar button that opens the 2.0 welcome guide.
+const WELCOME_BUTTON: &str = "Welcome 2.0";
+
+/// The accent button that opens the welcome guide, drawn only until the guide
+/// was seen (`OnboardedV2`); closing the guide any way hides it.
+fn welcome_button(
+    app: &mut AppShell,
+    egui_ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &UiState,
+) {
+    if state.settings.application_settings.onboarded_v2 {
+        return;
+    }
+    let clicked = ui
+        .add(theme::accent_button(egui_ctx, WELCOME_BUTTON).corner_radius(14.0))
+        .on_hover_text("See what is new in 2.0")
+        .clicked();
+    if clicked {
+        onboarding::open(app, egui_ctx);
+    }
+    ui.add_space(4.0);
+}
+
 fn update_button(ctx: &SharedContext, ui: &mut egui::Ui, state: &UiState) {
     let Some(update) = &state.available_update else {
         return;
@@ -4850,9 +4875,14 @@ mod tests {
     }
 
     #[test]
-    fn the_welcome_guide_opens_only_until_it_was_seen() {
+    fn the_welcome_guide_never_opens_by_itself_and_its_button_shows_until_seen() {
         let mut fresh = onboarding_test("welcome-fresh", false);
-        assert!(welcome_open(&mut fresh), "an unseen guide opens at start");
+        assert!(!welcome_open(&mut fresh), "no auto-open at start");
+        let pos = main_exact_rect(&fresh, WELCOME_BUTTON)
+            .expect("the top-bar button is drawn while unseen")
+            .center();
+        click_at(&mut fresh, pos);
+        assert!(welcome_open(&mut fresh), "the button opens the guide");
         let (_, texts) = fresh.window(onboarding::TITLE);
         for button in [
             "Appearance Settings",
@@ -4864,6 +4894,28 @@ mod tests {
         }
         let mut seen = onboarding_test("welcome-seen", true);
         assert!(!welcome_open(&mut seen), "a seen guide stays closed");
+        assert!(
+            main_exact_rect(&seen, WELCOME_BUTTON).is_none(),
+            "a seen guide has no top-bar button"
+        );
+    }
+
+    #[test]
+    fn the_top_bar_button_hides_once_the_guide_is_closed() {
+        let mut test = onboarding_test("welcome-hide", false);
+        test.draw();
+        assert!(main_exact_rect(&test, WELCOME_BUTTON).is_some());
+        let egui_ctx = test.egui_ctx.clone();
+        onboarding::open(&mut test.app, &egui_ctx);
+        assert!(welcome_open(&mut test));
+        onboarding::apply(&mut test.app, &egui_ctx, onboarding::Action::Close);
+        assert!(seen_on_disk(&test));
+        test.draw();
+        test.draw();
+        assert!(
+            main_exact_rect(&test, WELCOME_BUTTON).is_none(),
+            "the button is gone once the guide was closed"
+        );
     }
 
     #[test]
@@ -4873,8 +4925,9 @@ mod tests {
             ("welcome-start", onboarding::FEATURES[3].action),
         ] {
             let mut test = onboarding_test(tag, false);
-            assert!(welcome_open(&mut test));
             let egui_ctx = test.egui_ctx.clone();
+            onboarding::open(&mut test.app, &egui_ctx);
+            assert!(welcome_open(&mut test));
             onboarding::apply(&mut test.app, &egui_ctx, action);
             assert!(test.ctx.get_settings().application_settings.onboarded_v2);
             assert!(seen_on_disk(&test), "Settings.json carries the flag");
@@ -4907,6 +4960,8 @@ mod tests {
     #[test]
     fn the_welcome_guide_closes_with_escape_and_comes_back_from_help() {
         let mut test = onboarding_test("welcome-escape", false);
+        let egui_ctx = test.egui_ctx.clone();
+        onboarding::open(&mut test.app, &egui_ctx);
         assert!(welcome_open(&mut test));
         let escape = egui::Event::Key {
             key: egui::Key::Escape,

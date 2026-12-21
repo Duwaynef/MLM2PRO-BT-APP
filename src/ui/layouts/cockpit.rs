@@ -49,6 +49,7 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 monitor_pill(app, ctx, ui, state, false);
                 trace_warning(app, ctx, ui, state);
                 super::super::update_button(&app.ctx, ui, state);
+                super::super::welcome_button(app, ctx, ui, state);
             });
         });
     central(app, ctx, state, egui::Margin::same(12), home);

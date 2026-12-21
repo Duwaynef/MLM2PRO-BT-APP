@@ -52,6 +52,7 @@ fn dock(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                     nav_items(app, ctx, ui, state, false);
                     trace_warning(app, ctx, ui, state);
                     super::super::update_button(&app.ctx, ui, state);
+                    super::super::welcome_button(app, ctx, ui, state);
                 });
             });
         });
