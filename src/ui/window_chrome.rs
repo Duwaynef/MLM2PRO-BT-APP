@@ -441,13 +441,15 @@ pub fn border_wanted(hide_title_bar: bool, maximized: bool, fullscreen: bool) ->
     hide_title_bar && !maximized && !fullscreen
 }
 
-/// The border's colour: the theme's border, slightly brighter while the
-/// window has focus and muted while it has not.
+/// The border's colour: a subtle translucent hairline (white on dark themes,
+/// black on light ones), about 12% while the window has focus and about 5.5%
+/// while it has not.
 pub fn border_color(palette: &theme::Palette, focused: bool) -> egui::Color32 {
-    if focused {
-        palette.border.lerp_to_gamma(palette.strong, 0.25)
-    } else {
-        palette.border.gamma_multiply(0.7)
+    match (palette.dark, focused) {
+        (true, true) => egui::Color32::from_white_alpha(30),
+        (true, false) => egui::Color32::from_white_alpha(14),
+        (false, true) => egui::Color32::from_black_alpha(40),
+        (false, false) => egui::Color32::from_black_alpha(20),
     }
 }
 
