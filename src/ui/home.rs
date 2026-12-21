@@ -131,10 +131,16 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     }
 
     // ── Hero metrics + Shot Data ────────────────────────────────────────
-    render_hero_metrics(app, ui, state);
+    // A small outer margin keeps the two cards off the window border.
+    let side = egui::Frame::new().inner_margin(egui::Margin::symmetric(CARD_SIDE_MARGIN, 0));
+    side.show(ui, |ui| render_hero_metrics(app, ui, state));
     ui.add_space(12.0);
-    render_shot_card(app, ui, state);
+    side.show(ui, |ui| render_shot_card(app, ui, state));
 }
+
+/// Horizontal outer margin (px) on each side of the Last Shot and Shot Data
+/// cards.
+const CARD_SIDE_MARGIN: i8 = 6;
 
 /// The Simulator software card: header, status banner with its badges and
 /// the simulator's buttons. The top bar's chip popup reuses it as it is.
@@ -1031,7 +1037,7 @@ fn filter_controls(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, shown
     };
     let mut pick: Option<String> = None;
     egui::ComboBox::from_id_salt("shot_filter_club")
-        .width(150.0)
+        .width(138.0)
         .selected_text(club_label)
         .show_ui(ui, |ui| {
             if ui
@@ -1055,7 +1061,7 @@ fn filter_controls(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, shown
 
     // The Show menu: the choice lives in the filters, the menu only changes it.
     egui::ComboBox::from_id_salt("shot_filter_kind")
-        .width(150.0)
+        .width(138.0)
         .selected_text(app.shot_filters.kind.label())
         .show_ui(ui, |ui| {
             for option in shot_filters::ShotKind::ALL {
@@ -1129,8 +1135,8 @@ fn filter_row_fits_inline(
     need += 3.5 + gap + 2.0 + text_w("Shot Data", 18.0);
     // The filters: the two menus at their fixed widths, Advanced, the count
     // and, while filtering, Clear filters.
-    need += gap + 150.0;
-    need += gap + 150.0;
+    need += gap + 138.0;
+    need += gap + 138.0;
     need += gap + text_w(&format!("Advanced ({rules})"), button_size) + pad;
     need += gap + text_w(&format!("{shown} of {total}"), body_size);
     if filtering {
