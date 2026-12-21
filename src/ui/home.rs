@@ -2168,6 +2168,10 @@ fn home_customize_popup(
                 let _ = egui::ComboBox::from_id_salt(("home_density", which))
                     .selected_text(density.label())
                     .show_ui(ui, |ui| {
+                    // Roomier option cells: padding inside each and space
+                    // between them.
+                    ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     for option in crate::settings::HomeDensity::ALL {
                         if ui
                             .selectable_value(&mut density, option, option.label())
@@ -2384,6 +2388,21 @@ fn smallest_for(
         .collect()
 }
 
+/// Centre one cell's content in its column. The table's own cell layout
+/// only vertical-centres: a single label or button hugs the left edge of
+/// the cell, so the header and the data would centre on different points.
+/// A centred sub-UI fills the cell and centres within it.
+fn cell_centered<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let desired = ui.layout();
+    let layout = egui::Layout::centered_and_justified(egui::Direction::TopDown)
+        .with_main_wrap(false)
+        .with_cross_justify(false)
+        .with_main_align(desired.main_align)
+        .with_cross_align(desired.cross_align);
+    ui.allocate_new_ui(egui::UiBuilder::new().layout(layout), add)
+        .inner
+}
+
 fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, shown: &[usize]) {
     let scale = state.settings.home_panels.shots_table.density.scale();
     let header_height = 32.0 * scale;
@@ -2420,7 +2439,13 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
         .id_salt("shot_table")
         .striped(true)
         .resizable(true)
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        // Every cell — the header row and the data alike — centres its text
+        // in the column, so a row reads as centred columns instead of text
+        // hugging the left edge of each cell.
+        .cell_layout(egui::Layout {
+            main_align: egui::Align::Center,
+            ..egui::Layout::left_to_right(egui::Align::Center)
+        })
         .auto_shrink([true, false])
         .min_scrolled_height(body_height)
         .max_scroll_height(body_height);
@@ -2441,12 +2466,14 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
         .header(header_height, |mut header| {
             for (title, _, _) in &cols {
                 header.col(|ui| {
-                    ui.label(
-                        egui::RichText::new(*title)
-                            .strong()
-                            .size(base * scale)
-                            .color(header_text),
-                    );
+                    cell_centered(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(*title)
+                                .strong()
+                                .size(base * scale)
+                                .color(header_text),
+                        );
+                    });
                 });
             }
         })
@@ -2466,63 +2493,73 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
                     match kind {
                         TableCol::Shot => {
                             row.col(|ui| {
-                                ui.label(
-                                    egui::RichText::new(s.shot_number.to_string()).size(base * scale),
-                                );
+                                cell_centered(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(s.shot_number.to_string()).size(base * scale),
+                                    );
+                                });
                             });
                         }
                         TableCol::Result => {
                             row.col(|ui| {
-                                let color = match s.result.as_str() {
-                                    "Good" => palette.readable(palette.good),
-                                    "Bad" | "Invalid" => palette.readable(palette.error),
-                                    _ => ui.visuals().text_color(),
-                                };
-                                ui.label(
-                                    egui::RichText::new(&s.result)
-                                        .color(color)
-                                        .strong()
-                                        .size(base * scale),
-                                );
+                                cell_centered(ui, |ui| {
+                                    let color = match s.result.as_str() {
+                                        "Good" => palette.readable(palette.good),
+                                        "Bad" | "Invalid" => palette.readable(palette.error),
+                                        _ => ui.visuals().text_color(),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(&s.result)
+                                            .color(color)
+                                            .strong()
+                                            .size(base * scale),
+                                    );
+                                });
                             });
                         }
                         TableCol::Club => {
                             row.col(|ui| {
-                                ui.label(egui::RichText::new(&s.club).size(base * scale));
+                                cell_centered(ui, |ui| {
+                                    ui.label(egui::RichText::new(&s.club).size(base * scale));
+                                });
                             });
                         }
                         TableCol::Metric(id) => {
                             row.col(|ui| {
-                                let text = egui::RichText::new(table_cell(*id, s)).size(base * scale);
-                                ui.label(if strong { text.strong() } else { text });
+                                cell_centered(ui, |ui| {
+                                    let text = egui::RichText::new(table_cell(*id, s)).size(base * scale);
+                                    ui.label(if strong { text.strong() } else { text });
+                                });
                             });
                         }
                         TableCol::Replay => {
                             row.col(|ui| {
-                                // Per-shot replay: opens that shot in a
-                                // dedicated OS window (metrics + both angles
-                                // + scrub + speed).
-                                let videos = stored.video_count();
-                                // Less vertical padding, so the button fits
-                                // the row.
-                                ui.spacing_mut().button_padding.y = 3.0;
-                                let btn = ui.add(
-                                    // ASCII-only glyph: the bundled egui font
-                                    // has no U+25B6 (renders as a tofu box).
-                                    egui::Button::new(
-                                        egui::RichText::new(">").strong().size(base * scale),
-                                    )
-                                    .min_size(egui::vec2(34.0 * scale, 24.0 * scale)),
-                                );
-                                let hover = if videos > 0 {
-                                    format!("Replay this shot in its own window ({videos} clip(s))")
-                                } else {
-                                    "Replay this shot in its own window (no video clips stored)"
-                                        .to_string()
-                                };
-                                if btn.on_hover_text(hover).clicked() {
-                                    replay_row = Some(idx);
-                                }
+                                cell_centered(ui, |ui| {
+                                    // Per-shot replay: opens that shot in a
+                                    // dedicated OS window (metrics + both angles
+                                    // + scrub + speed).
+                                    let videos = stored.video_count();
+                                    // Less vertical padding, so the button fits
+                                    // the row.
+                                    ui.spacing_mut().button_padding.y = 3.0;
+                                    let btn = ui.add(
+                                        // ASCII-only glyph: the bundled egui font
+                                        // has no U+25B6 (renders as a tofu box).
+                                        egui::Button::new(
+                                            egui::RichText::new(">").strong().size(base * scale),
+                                        )
+                                        .min_size(egui::vec2(34.0 * scale, 24.0 * scale)),
+                                    );
+                                    let hover = if videos > 0 {
+                                        format!("Replay this shot in its own window ({videos} clip(s))")
+                                    } else {
+                                        "Replay this shot in its own window (no video clips stored)"
+                                            .to_string()
+                                    };
+                                    if btn.on_hover_text(hover).clicked() {
+                                        replay_row = Some(idx);
+                                    }
+                                });
                             });
                         }
                     }

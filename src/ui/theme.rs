@@ -451,6 +451,10 @@ pub fn apply(ctx: &egui::Context, (source, level): ThemeKey) {
         // Height of a one-line button, so labels and checkboxes line up with the
         // buttons, dropdowns and inputs next to them.
         style.spacing.interact_size.y = 31.0;
+        // Slightly bigger scroll bars than egui's 2 / 6: the thin (hidden)
+        // bar and the one that expands under the pointer.
+        style.spacing.scroll.floating_width = 4.0;
+        style.spacing.scroll.bar_width = 9.0;
     });
 }
 

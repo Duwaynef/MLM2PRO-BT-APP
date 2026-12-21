@@ -5915,6 +5915,44 @@ mod tests {
         assert!(size <= 960.0, "a header widget leaves the window at {size}");
     }
 
+    /// Every column of the Shot Data table centres its text: the header and
+    /// the data of one column share one centre, wherever the text sits inside
+    /// the column. Left-aligned they would centre on different points — the
+    /// header and the cell are rarely the same width.
+    #[test]
+    fn the_shot_table_centers_its_data_under_matching_headers() {
+        let mut test = WindowTest::new("table-centered");
+        test.store_shots(&[("c1", "7I", "Success", 7)]);
+        test.resize(1280.0, 720.0);
+        test.scroll_to_shot_table();
+        let (_, texts) = test.window(MAIN);
+        let centre = |needle: &str| -> f32 {
+            // The lowest match: the table sits below the Last Shot panel,
+            // which draws some of the same words (its own "Ball Speed").
+            texts
+                .iter()
+                .filter(|t| t.text == needle)
+                .max_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y))
+                .unwrap_or_else(|| panic!("no \"{needle}\" drawn"))
+                .rect
+                .center()
+                .x
+        };
+        for (header, cell) in [
+            ("Shot", "7"),
+            ("Result", "Success"),
+            ("Club", "7I"),
+            ("Ball Speed", "148.00 mph"),
+            ("Club Speed", "0.00 mph"),
+        ] {
+            let (h, c) = (centre(header), centre(cell));
+            assert!(
+                (h - c).abs() < 2.0,
+                "{header} at {h} and {cell} at {c} are not centred together"
+            );
+        }
+    }
+
     /// The hamburger menu carries the rows the toolbar moved: Customize,
     /// Sessions, Clear All and the Export CSV entry. The header itself no
     /// longer draws them, and Escape closes the menu again.
