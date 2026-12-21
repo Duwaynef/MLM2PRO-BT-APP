@@ -55,9 +55,10 @@ impl KeyInjector for MacInjector {
         }
         // Only user applications are tracked; a simulator without an
         // application has no window to bring forward.
-        let Some(app) =
-            unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(target.pid as _) }
-        else {
+        let app = unsafe {
+            NSRunningApplication::runningApplicationWithProcessIdentifier(target.pid as _)
+        };
+        let Some(app) = app else {
             return Err(Refusal::new(
                 RefusalKind::BringToFront,
                 format!(
@@ -67,9 +68,7 @@ impl KeyInjector for MacInjector {
             ));
         };
         unsafe {
-            app.activateWithOptions(
-                NSApplicationActivationOptions::ActivateAllWindows,
-            );
+            app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
         }
         // Verify it actually became frontmost before any key goes out.
         for _ in 0..20 {

@@ -400,7 +400,7 @@ fn sysctl_bytes(name: &str) -> Option<Vec<u8>> {
             c_name.as_ptr(),
             std::ptr::null_mut(),
             &mut len,
-            std::ptr::null(),
+            std::ptr::null_mut(),
             0,
         )
     } != 0
@@ -414,7 +414,7 @@ fn sysctl_bytes(name: &str) -> Option<Vec<u8>> {
             c_name.as_ptr(),
             buf.as_mut_ptr().cast(),
             &mut len,
-            std::ptr::null(),
+            std::ptr::null_mut(),
             0,
         )
     } != 0

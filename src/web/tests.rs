@@ -3601,7 +3601,8 @@ fn the_page_scripts_never_inject_markup() {
 /// clear of all four edges.
 #[test]
 fn the_safe_areas_reach_every_edge_and_every_page() {
-    let css = include_str!("assets/app.css");
+    let css = include_str!("assets/app.css").replace("\r\n", "\n");
+    let css = css.as_str();
     let html = include_str!("assets/index.html");
     for side in ["top", "right", "bottom", "left"] {
         assert!(
@@ -3650,7 +3651,8 @@ fn the_safe_areas_reach_every_edge_and_every_page() {
 /// content so the bar rides above it. A browser tab keeps the dynamic unit.
 #[test]
 fn the_bottom_bar_reaches_the_bottom_edge_and_the_installed_app_follows_100vh() {
-    let css = include_str!("assets/app.css");
+    let css = include_str!("assets/app.css").replace("\r\n", "\n");
+    let css = css.as_str();
     let html = include_str!("assets/index.html");
     // The bar: fixed on the bottom edge, its background and top border on
     // every pixel of it, the buttons inset above the home indicator as always.
@@ -4451,7 +4453,8 @@ fn the_remote_press_captures_and_the_release_waits_for_it() {
 /// outside the render so they stay selected across its re-renders.
 #[test]
 fn the_remote_edits_name_a_layout_and_the_modifiers_stick() {
-    let js = include_str!("assets/app.js");
+    let js = include_str!("assets/app.js").replace("\r\n", "\n");
+    let js = js.as_str();
     let start = js.find("function remoteLayoutId(r)").expect("remoteLayoutId exists");
     let end = start + js[start..].find("function remoteCardPatch").expect("it ends");
     assert!(
