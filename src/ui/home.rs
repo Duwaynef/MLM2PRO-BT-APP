@@ -670,6 +670,7 @@ fn render_hero_metrics(
         // or in the top bar — never touches it, in any of its three states.
         let level = last_shot_level(state, ui.ctx().screen_rect().height());
         let hint = format!("{} — click for {}", level.label(), level.next().label());
+        let compact = level == LastShotLevel::Compact;
         ui.horizontal(|ui| {
             if ui
                 .small_button(match level {
@@ -681,6 +682,20 @@ fn render_hero_metrics(
                 .clicked()
             {
                 set_last_shot_level(&app.ctx, level.next());
+            }
+            if compact {
+                // Compact is one row: chevron, Customize and the slim tiles.
+                if ui
+                    .button("Customize")
+                    .on_hover_text(
+                        "Choose which values this panel shows, in which order, and how much room they get",
+                    )
+                    .clicked()
+                {
+                    toggle_home_customize(ui.ctx(), HomeCard::Panel);
+                }
+                render_collapsed_bar(ui, &app.ctx, state, latest_shot, level);
+                return;
             }
             // The title itself is the second way to open or close the panel,
             // like the chevron: the same accent bar and the same text, and
@@ -731,8 +746,11 @@ fn render_hero_metrics(
         if home_customize_open(ui.ctx()) == Some(HomeCard::Panel) {
             home_customize_popup(ui.ctx(), &app.ctx, state, HomeCard::Panel);
         }
+        if compact {
+            return;
+        }
         if level.one_row() {
-            render_collapsed_bar(ui, &app.ctx, state, latest_shot, level);
+            ui.horizontal(|ui| render_collapsed_bar(ui, &app.ctx, state, latest_shot, level));
             return;
         }
         ui.add_space(8.0);
@@ -786,24 +804,22 @@ fn render_collapsed_bar(
     let slim = level.slim();
     let hidden = crate::ui::replay_stats::overflow_cards(ui, &cards, row_w, slim, scale);
     let (rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, slim, row_w, true, scale);
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(row_w, row_h),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                let mut rects = Vec::new();
-                crate::ui::replay_stats::draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, scale);
-            },
-        );
-        if hidden > 0
-            && ui
-                .button(format!("+{hidden}"))
-                .on_hover_text("More values — click to expand the panel")
-                .clicked()
-        {
-            set_last_shot_level(ctx, LastShotLevel::Expanded);
-        }
-    });
+    ui.allocate_ui_with_layout(
+        egui::vec2(row_w, row_h),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            let mut rects = Vec::new();
+            crate::ui::replay_stats::draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, scale);
+        },
+    );
+    if hidden > 0
+        && ui
+            .button(format!("+{hidden}"))
+            .on_hover_text("More values — click to expand the panel")
+            .clicked()
+    {
+        set_last_shot_level(ctx, LastShotLevel::Expanded);
+    }
 }
 
 /// The level the Last Shot card shows: the saved one, or — for a file that

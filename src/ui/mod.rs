@@ -3424,12 +3424,41 @@ mod tests {
                     ys.push(y);
                 }
             }
-            let top = drawn.iter().find(|d| d.text == "Last Shot").map(|d| d.rect.min.y).unwrap();
+            let title = drawn.iter().find(|d| d.text == "Last Shot").map(|d| d.rect.min.y);
+            let first_card = drawn
+                .iter()
+                .filter(|d| d.rect.min.y < limit && labels.contains(&d.text.as_str()))
+                .map(|d| d.rect.min.y)
+                .fold(f32::MAX, f32::min);
+            let top = title.unwrap_or(first_card);
             let bottom = drawn
                 .iter()
                 .filter(|d| d.rect.min.y < limit && labels.contains(&d.text.as_str()))
                 .map(|d| d.rect.max.y)
                 .fold(top, f32::max);
+            // Compact has no title and shares one row with Customize.
+            if level == LastShotLevel::Compact {
+                assert!(title.is_none(), "Compact draws no \"Last Shot\" label");
+                let custom = drawn
+                    .iter()
+                    .filter(|d| d.rect.min.y < limit && d.text == "Customize")
+                    .map(|d| d.rect.center().y)
+                    .next()
+                    .expect("Compact draws Customize");
+                let card_row = drawn
+                    .iter()
+                    .filter(|d| d.rect.min.y < limit && labels.contains(&d.text.as_str()))
+                    .map(|d| d.rect.min.y)
+                    .fold(f32::MAX, f32::min);
+                let card_bottom = bottom;
+                assert!(
+                    custom > card_row - 4.0 && custom < card_bottom + 4.0,
+                    "Customize shares the tiles' row"
+                );
+            } else {
+                assert!(title.is_some(), "{level:?} draws the \"Last Shot\" title");
+                assert!(first_card > top + 10.0, "{level:?}: tiles sit under the header row");
+            }
             (ys.len(), cards, bottom - top)
         };
         let (rows_x, cards_x, high_x) = measure(&mut test, LastShotLevel::Expanded, HomeDensity::Compact);
@@ -3508,11 +3537,16 @@ mod tests {
             .update_settings(|s| s.home_panels.last_shot_panel.level = Some(crate::settings::LastShotLevel::Expanded));
         test.resize(1280.0, 720.0);
         assert!(has(&test, "v"), "starts Expanded");
-        for glyph in ["-", "^", "v"] {
-            let pos = at(&test, "Last Shot").center();
-            click_at(&mut test, pos);
-            assert!(has(&test, glyph), "the title cycles the level to {glyph}");
-        }
+        let pos = at(&test, "Last Shot").center();
+        click_at(&mut test, pos);
+        assert!(has(&test, "-"), "the title cycles the level to Standard");
+        let pos = at(&test, "-").center();
+        click_at(&mut test, pos);
+        assert!(has(&test, "^"), "the chevron cycles to Compact");
+        assert!(!has(&test, "Last Shot"), "Compact has no title");
+        let pos = at(&test, "^").center();
+        click_at(&mut test, pos);
+        assert!(has(&test, "v"), "the chevron cycles back to Expanded");
         // Every page the other window buttons are on carries it too.
         { let pos = at(&test, "Settings").center(); click_at(&mut test, pos); }
         assert!(has(&test, "Shot Window"), "the Settings page carries it");
