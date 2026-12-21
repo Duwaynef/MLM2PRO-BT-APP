@@ -1116,12 +1116,15 @@ async fn a_unit_that_answers_nothing_ends_the_attempt() {
     let log = h.log();
     assert!(log.sentinels >= 1, "the sentinel reached the unit");
     let ids = log.ids();
-    for id in [10026, 6000, 4029] {
+    // A silent 6000 on the LAN skips 4029/10026/10007 and goes straight
+    // to 10001 (v3lib `setPartnerIdAndTime`).
+    for id in [10026, 6000, 10001] {
         assert!(ids.contains(&id), "command {id} reached the unit: {ids:?}");
     }
     let time = ids.iter().position(|id| *id == 6000).expect("time sync ran");
-    let partner = ids.iter().position(|id| *id == 4029).expect("partner id ran");
-    assert!(time < partner, "the clock is synced before the partner id: {ids:?}");
+    let auth = ids.iter().position(|id| *id == 10001).expect("auth ran");
+    assert!(time < auth, "the clock is synced before the auth: {ids:?}");
+    assert!(!ids.contains(&4029), "a silent 6000 skips the partner id: {ids:?}");
     // The log carries the conclusive lines: the one-shot silence count and
     // the gate's summary.
     let text = h.log_text();

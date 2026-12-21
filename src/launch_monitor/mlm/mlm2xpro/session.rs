@@ -768,6 +768,29 @@ impl Session {
                 out.push(notice("The launch monitor did not get ready. Click ARM to try again."));
             }
             self.finish(&pending, Some(-1));
+            // Mirror `v3lib.dis` `setPartnerIdAndTime` (0x1a0010 -> 0x1a0084):
+            // on the LAN a silent 6000 skips the rest of the pre-auth
+            // handshake (4029, 10026, 10007) and goes straight to 10001.
+            if pending.command == Command::SetDeviceTime
+                && self.clock_wait.is_some()
+                && self
+                    .handshake
+                    .iter()
+                    .any(|(c, _)| *c == Command::ApiAuthenticate)
+            {
+                while self
+                    .handshake
+                    .front()
+                    .is_some_and(|(c, _)| *c != Command::ApiAuthenticate)
+                {
+                    self.handshake.pop_front();
+                }
+                out.push(Output::Log(
+                    "no answer to SetDeviceTime - skipping the rest of the handshake, \
+                     authenticating now"
+                        .to_string(),
+                ));
+            }
         }
         out
     }
@@ -1647,6 +1670,26 @@ mod tests {
         );
         let next = talk.sent().unwrap();
         assert_ne!(next["CommandID"], 6000, "the handshake moved on after 2 s");
+    }
+
+    #[test]
+    fn a_silent_6000_on_the_lan_goes_straight_to_10001() {
+        let mut talk = Talk::new(desired());
+        talk.session.set_clock_wait(Duration::from_millis(1500));
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        let first = talk.sent().unwrap();
+        assert_eq!(first["CommandID"], 6000);
+        let outputs = talk.wait(1600);
+        assert!(
+            outputs.iter().any(|o| matches!(o, Output::Log(t) if t.contains("no answer to"))),
+            "{outputs:?}"
+        );
+        let next = talk.sent().unwrap();
+        assert_eq!(
+            next["CommandID"], 10001,
+            "4029, 10026 and 10007 are skipped after a silent 6000"
+        );
     }
 
     #[test]

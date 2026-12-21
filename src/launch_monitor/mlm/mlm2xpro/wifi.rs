@@ -159,49 +159,6 @@ impl JoinNumbering {
     }
 }
 
-/// One prepared authentication form: what the log calls it and its wire
-/// data. The data is key material and never reaches a log line.
-struct JoinAuthAttempt {
-    label: &'static str,
-    data: Value,
-}
-
-/// The factory null licence's two authentication forms, encrypted first:
-/// the V3 form — the vendor's `encrypt()` output, the body with the UTC
-/// `TS` scrambled under the static Bluetooth key — and, for the firmware
-/// that wants the unencrypted form, the same three keys as plain JSON.
-/// `None` when an embedded value could not be unscrambled: then no
-/// authentication goes out and the join runs without it.
-fn join_auth_attempts() -> Option<Vec<JoinAuthAttempt>> {
-    let licence = ids::factory_null_licence().ok()?;
-    // The join authenticates over Bluetooth, so the static Bluetooth key
-    // (`BLUETOOTH_COMMUNICATION_KEY`, APK `connectBleWifi` /
-    // `onBleLegEstablished`) encrypts it - not the licence's own comm key,
-    // which is for TCP.
-    let key = protocol::comm_seed().ok()?;
-    let encrypted = protocol::auth_body_encrypted(
-        &licence.partner_id,
-        &licence.api_key,
-        &licence.secret_key,
-        &key,
-    )
-    .ok()?;
-    Some(vec![
-        JoinAuthAttempt {
-            label: "the encrypted V3 form",
-            data: encrypted,
-        },
-        JoinAuthAttempt {
-            label: "the plaintext form",
-            data: json!({
-                "PartnerId": licence.partner_id,
-                "ApiKey": licence.api_key,
-                "SecretKey": licence.secret_key,
-            }),
-        },
-    ])
-}
-
 /// The `GetNetworkStatus` request body: the empty string, exactly as the
 /// vendor library's `GetNetworkStatusHandler` sends it (libV3Lib.so
 /// @0x1b5370: `CommandID: 1055`, `CommandName: "GetNetworkStatus"`,
@@ -241,9 +198,8 @@ fn status_reply_line(data: &Value) -> String {
 /// (`session::prejoin_handshake`): the unit's time, the partner id (it
 /// completes on event 9040), the device info. A step that fails or times out
 /// is logged plainly and the join is attempted anyway - the log must show
-/// what happened. Between the handshake and the join, the factory null
-/// licence authentication runs ([`run_join_auth`]): encrypted first,
-/// plaintext on a real refusal, never fatal. The join itself goes out once,
+/// what happened. No authentication (`10001`) goes out before the join, as
+/// in the APK. The join itself goes out once,
 /// encrypted: the vendor never retries it in clear after a refusal, code 14
 /// included.
 pub async fn provision(
@@ -289,20 +245,8 @@ pub async fn provision(
     )
     .await;
 
-    // The vendor's connect authenticates before it joins; whether an
-    // authenticated session clears the join's error 14 is exactly what the
-    // next runs test, so nothing here may abort the join.
-    run_join_auth(
-        peripheral,
-        &mut notifications,
-        &mut deframer,
-        &command,
-        &mut numbering,
-        trace,
-        logger,
-    )
-    .await;
-
+    // The APK (`switchToClientMode` -> `connectBleWifi`) never sends 10001
+    // before 1008: 6000 -> 4029 (9040) -> 10026 -> 1008.
     let password = encrypt_wifi_password(phrase, &random_salt())?;
     let request = connect_network_request(ssid, &password);
     let join_number = numbering.take();
@@ -728,190 +672,6 @@ pub(crate) async fn wait_for_join_result(
     }
 }
 
-/// The factory null licence authentication the join path runs between the
-/// pre-join handshake and `ConnectNetwork`: the vendor's connect
-/// authenticates before it joins, and an authenticated session is the
-/// standing test of whether that clears the join's error 14. Two forms,
-/// encrypted first; the plaintext one goes out only when the unit refuses
-/// the encrypted one with a code other than 103/16 — it knows the command,
-/// but not these keys ([`protocol::auth_refusal_wants_plaintext`]). Nothing
-/// here is fatal: a refusal, a timeout or a write failure all carry on to
-/// the join, and the log says what happened. `numbering` spends one number
-/// per attempt that goes out, so the join's number follows them all.
-async fn run_join_auth(
-    peripheral: &Peripheral,
-    notifications: &mut super::link::Notifications,
-    deframer: &mut super::framing::Deframer,
-    command: &btleplug::api::Characteristic,
-    numbering: &mut JoinNumbering,
-    trace: &TraceLog,
-    logger: &AppLogger,
-) {
-    let Some(attempts) = join_auth_attempts() else {
-        trace.log(
-            LogLevel::Info,
-            "pre-join auth: the factory null licence could not be built - the join goes on \
-             without authentication",
-        );
-        return;
-    };
-    let mut attempts = attempts.into_iter();
-    let Some(first) = attempts.next() else {
-        return;
-    };
-    let first_number = numbering.take();
-    let AuthAttemptEnd::Answered(first_result) = auth_attempt(
-        peripheral,
-        notifications,
-        deframer,
-        command,
-        first_number,
-        &first,
-        trace,
-        logger,
-    )
-    .await
-    else {
-        // No verdict: no retry, and the join goes on.
-        return;
-    };
-    trace.log(
-        LogLevel::Info,
-        &result_line(
-            &format!("pre-join auth [{}]", first.label),
-            first_number,
-            &first_result,
-        ),
-    );
-    if first_result.error_code == protocol::SUCCESS {
-        trace.log(LogLevel::Info, "pre-join auth: accepted - the join goes on");
-        return;
-    }
-    if !protocol::auth_refusal_wants_plaintext(first_result.error_code) {
-        trace.log(
-            LogLevel::Info,
-            &format!(
-                "pre-join auth: the unit does not use this command (code {}) - the join goes \
-                 on without authentication",
-                first_result.error_code
-            ),
-        );
-        return;
-    }
-    // The plaintext form, once.
-    let Some(second) = attempts.next() else {
-        return;
-    };
-    let second_number = numbering.take();
-    let AuthAttemptEnd::Answered(second_result) = auth_attempt(
-        peripheral,
-        notifications,
-        deframer,
-        command,
-        second_number,
-        &second,
-        trace,
-        logger,
-    )
-    .await
-    else {
-        return;
-    };
-    trace.log(
-        LogLevel::Info,
-        &result_line(
-            &format!("pre-join auth [{}]", second.label),
-            second_number,
-            &second_result,
-        ),
-    );
-    if second_result.error_code == protocol::SUCCESS {
-        trace.log(
-            LogLevel::Info,
-            &format!("pre-join auth [{}]: accepted - the join goes on", second.label),
-        );
-    } else {
-        trace.log(
-            LogLevel::Info,
-            &format!(
-                "pre-join auth [{}]: refused - the join goes on anyway",
-                second.label
-            ),
-        );
-    }
-}
-
-/// What one authentication attempt ended with: the unit's command result,
-/// however it read, or nothing (the write failed, the unit did not answer,
-/// or the stream ended).
-enum AuthAttemptEnd {
-    Answered(protocol::CommandResult),
-    Unanswered,
-}
-
-/// Send one authentication form and wait for the unit's verdict on it. The
-/// body never reaches the log — only the label, the length and the verdict;
-/// [`TraceLog`] scrubs the verdict's message like every other line.
-#[allow(clippy::too_many_arguments)]
-async fn auth_attempt(
-    peripheral: &Peripheral,
-    notifications: &mut super::link::Notifications,
-    deframer: &mut super::framing::Deframer,
-    command: &btleplug::api::Characteristic,
-    number: u32,
-    attempt: &JoinAuthAttempt,
-    trace: &TraceLog,
-    logger: &AppLogger,
-) -> AuthAttemptEnd {
-    let message = protocol::encode(Command::ApiAuthenticate, number, &attempt.data);
-    trace.log(
-        LogLevel::Trace,
-        &format!(
-            "pre-join auth [{}]: {} (id 10001) seq {number}, {} bytes to {} (body not logged)",
-            attempt.label,
-            Command::ApiAuthenticate.name(),
-            message.len(),
-            command.uuid
-        ),
-    );
-    if let Err(e) =
-        write_framed(peripheral, command, &message, trace, logger, "pre-join auth request").await
-    {
-        trace.log(
-            LogLevel::Error,
-            &format!(
-                "pre-join auth [{}]: the write failed ({e:#}) - the join goes on anyway",
-                attempt.label
-            ),
-        );
-        return AuthAttemptEnd::Unanswered;
-    }
-    let wait = Command::ApiAuthenticate.timeout();
-    match wait_for_result(
-        notifications,
-        deframer,
-        number,
-        Command::ApiAuthenticate,
-        wait,
-        trace,
-        "pre-join auth",
-    )
-    .await
-    {
-        Some(result) => AuthAttemptEnd::Answered(result),
-        None => {
-            trace.log(
-                LogLevel::Info,
-                &format!(
-                    "pre-join auth [{}]: no answer within {wait:?} - the join goes on",
-                    attempt.label
-                ),
-            );
-            AuthAttemptEnd::Unanswered
-        }
-    }
-}
-
 /// The join verification the vendor's BleWifi recovery runs:
 /// `GetNetworkStatus` (1055) over the same Bluetooth link, when the join
 /// reply carried no address or the join went unanswered. The request is the
@@ -1228,81 +988,6 @@ mod tests {
         // first command after it is number 3.
         let mut numbering = JoinNumbering::after_prejoin(2);
         assert_eq!(numbering.take(), 3);
-    }
-
-    /// The two authentication forms: the encrypted one opens under the
-    /// factory comm key and carries the vendor's UTC `TS`; the plaintext
-    /// one is the three keys as JSON, with no `TS`. The values themselves
-    /// are never printed - only their shape and that they are the
-    /// licence's.
-    #[test]
-    fn the_join_auth_attempts_are_the_licences_two_forms() {
-        let attempts = join_auth_attempts().expect("the licence builds");
-        assert_eq!(attempts.len(), 2, "encrypted first, then plaintext");
-        let licence = ids::factory_null_licence().expect("the licence unscrambles");
-        // The encrypted form: a base64 string that opens under the
-        // licence's own comm key, carrying the four V3 fields.
-        let encrypted = attempts[0]
-            .data
-            .as_str()
-            .expect("the encrypted form is a string");
-        use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(encrypted).unwrap();
-        let key = protocol::comm_seed().expect("the static Bluetooth key decodes");
-        let licence_key = protocol::decode_comm_key(&licence.comm_key).unwrap();
-        if licence_key != key {
-            assert!(
-                crate::transform::unscramble_with_offset(&bytes, &licence_key, &protocol::COMM_OFFSET)
-                    .ok()
-                    .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
-                    .is_none(),
-                "the join auth must not open under the licence comm key"
-            );
-        }
-        let plain = crate::transform::unscramble_with_offset(&bytes, &key, &protocol::COMM_OFFSET)
-            .expect("the body opens under the static Bluetooth key");
-        let body: Value = serde_json::from_slice(&plain).expect("the body is JSON");
-        assert!(
-            body["PartnerId"] == Value::String(licence.partner_id.clone()),
-            "the encrypted form carries the licence's partner id"
-        );
-        assert!(
-            body["ApiKey"] == Value::String(licence.api_key.clone()),
-            "the encrypted form carries the licence's api key"
-        );
-        assert!(
-            body["SecretKey"] == Value::String(licence.secret_key.clone()),
-            "the encrypted form carries the licence's secret key"
-        );
-        assert!(
-            body["TS"].as_str().is_some_and(|ts| !ts.is_empty()),
-            "the encrypted form carries the vendor's UTC TS"
-        );
-        // The plaintext form: the same three keys as JSON, and nothing
-        // else - no TS, no fourth field.
-        let plain_body = attempts[1]
-            .data
-            .as_object()
-            .expect("the plaintext form is a JSON object");
-        assert_eq!(plain_body.len(), 3, "the three keys alone");
-        assert!(
-            plain_body["PartnerId"] == Value::String(licence.partner_id.clone()),
-            "the plaintext form carries the licence's partner id"
-        );
-        assert!(
-            plain_body["ApiKey"] == Value::String(licence.api_key.clone()),
-            "the plaintext form carries the licence's api key"
-        );
-        assert!(
-            plain_body["SecretKey"] == Value::String(licence.secret_key.clone()),
-            "the plaintext form carries the licence's secret key"
-        );
-        assert!(
-            plain_body.get("TS").is_none(),
-            "the plaintext form has no TS"
-        );
-        // The labels differ, so the log tells the two attempts apart.
-        assert_ne!(attempts[0].label, attempts[1].label);
     }
 
     /// The `GetNetworkStatus` request the join verification sends: the
