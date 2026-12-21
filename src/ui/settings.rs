@@ -330,8 +330,13 @@ pub(super) fn monitor_changed(egui_ctx: &egui::Context) {
 /// Point the page's navigation and scroll at the Debug section, where the
 /// log level lives.
 pub(super) fn show_log_level(app: &AppShell, egui_ctx: &egui::Context) {
+    show_section(app, egui_ctx, &Section::Debug);
+}
+
+/// Point the page's navigation and scroll at one section.
+pub(super) fn show_section(app: &AppShell, egui_ctx: &egui::Context, wanted: &Section) {
     let sections = Section::all(app.monitor_panel.settings_sections());
-    let Some(index) = sections.iter().position(|s| matches!(s, Section::Debug)) else {
+    let Some(index) = sections.iter().position(|s| s == wanted) else {
         return;
     };
     egui_ctx.data_mut(|d| {
@@ -562,6 +567,9 @@ fn render_undo_bar(app: &mut AppShell, ui: &mut egui::Ui) {
     let page = ui.max_rect();
     let content_left = page.left() + SETTINGS_TREE_WIDTH;
     let bar_width = (page.right() - content_left - 24.0).max(120.0);
+    // Centred over the content area (right of the section list): the bar is
+    // as wide as its text needs, up to the content's width, and the area's
+    // pivot puts its middle on the content's middle.
     egui::Area::new(egui::Id::new("settings_undo_bar"))
         .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(egui::pos2(
@@ -572,7 +580,7 @@ fn render_undo_bar(app: &mut AppShell, ui: &mut egui::Ui) {
         .show(ui.ctx(), |ui| {
             // One line while the content is wide enough: the bar wraps only
             // when the text really does not fit.
-            ui.set_width(bar_width);
+            ui.set_max_width(bar_width);
             let palette = theme::Palette::of(ui.ctx());
             theme::StyleTokens::of(ui.ctx())
                 .popup_frame(&palette)
@@ -4232,6 +4240,8 @@ mod tests {
         "ApplicationSettings.ContrastLevel",
         "ApplicationSettings.DesignStyle",
         "ApplicationSettings.UiLayout",
+        // The welcome guide writes its own seen flag.
+        "ApplicationSettings.OnboardedV2",
         "ApplicationSettings.DebugConsole",
         "ApplicationSettings.UiScalePercent",
         // OpenConnect: simulator-identity flags owned by the simulator

@@ -516,6 +516,10 @@ pub struct ApplicationSettings {
     /// tray menu is then the way out. Off by default.
     #[serde(default)]
     pub minimize_to_tray: bool,
+    /// The 2.0 welcome guide was shown (and closed) once. Written by the
+    /// guide itself, never by the Settings page.
+    #[serde(default)]
+    pub onboarded_v2: bool,
 }
 
 fn default_ui_scale() -> u32 {
@@ -641,6 +645,7 @@ impl Default for ApplicationSettings {
             hide_title_bar: false,
             tray_enabled: false,
             minimize_to_tray: false,
+            onboarded_v2: false,
         }
     }
 }
@@ -2273,6 +2278,11 @@ impl AppSettings {
     pub fn restored_defaults(&self) -> Self {
         Self {
             monitors: self.monitors.restored_defaults(),
+            // Having seen the welcome guide is not a preference to reset.
+            application_settings: ApplicationSettings {
+                onboarded_v2: self.application_settings.onboarded_v2,
+                ..ApplicationSettings::default()
+            },
             ..Self::default()
         }
     }
@@ -3113,6 +3123,7 @@ pub(crate) mod distinctive {
         s.application_settings.hide_title_bar = true;
         s.application_settings.tray_enabled = true;
         s.application_settings.minimize_to_tray = true;
+        s.application_settings.onboarded_v2 = true;
 
         s.open_connect.simulator = Simulator::Custom;
         s.open_connect.auto_connect = false;
@@ -5004,6 +5015,8 @@ mod tests {
             // the user picks them on.
             "/ApplicationSettings/TrayEnabled",
             "/ApplicationSettings/MinimizeToTray",
+            // Added after version 0: the 2.0 welcome guide's seen flag.
+            "/ApplicationSettings/OnboardedV2",
             // Added after version 0: the path and port each simulator
             // choice remembers.
             "/OpenConnect/SimulatorSlots",
@@ -5086,6 +5099,7 @@ mod tests {
                 hide_title_bar: false,
                 tray_enabled: false,
                 minimize_to_tray: false,
+                onboarded_v2: false,
             }
         );
         assert_eq!(

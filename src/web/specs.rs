@@ -3408,6 +3408,8 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // The computer's system tray: a choice about the computer's own window.
     ("/ApplicationSettings/TrayEnabled", R_PC),
     ("/ApplicationSettings/MinimizeToTray", R_PC),
+    // The computer's own welcome guide: seen once, on the computer.
+    ("/ApplicationSettings/OnboardedV2", R_PC),
     // The desktop's shape language and page arrangement: the phone page has
     // its own layout and takes only the colours.
     ("/ApplicationSettings/DesignStyle", R_PC),

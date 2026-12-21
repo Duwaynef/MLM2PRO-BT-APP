@@ -40,6 +40,16 @@ pub(super) struct LayoutState {
 /// Draw the shell of a layout other than Classic: its bars, its Home page,
 /// and the Settings and Help pages inside its frame.
 pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState, layout: UiLayout) {
+    // The frameless top strip, the rail and the content margins leave parts
+    // of the window to no panel: paint the page colour under everything so
+    // no unpainted band or seam shows between them, in any theme.
+    if matches!(layout, UiLayout::Cockpit | UiLayout::Canvas) {
+        ctx.layer_painter(egui::LayerId::background()).rect_filled(
+            ctx.screen_rect(),
+            0.0,
+            theme::Palette::of(ctx).surface,
+        );
+    }
     match layout {
         UiLayout::Classic => {}
         UiLayout::Cockpit => cockpit::show(app, ctx, state),

@@ -991,6 +991,18 @@ fn render_about(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     ui.add_space(12.0);
     theme::card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        theme::section_title(ui, "Welcome Guide");
+        ui.add_space(6.0);
+        ui.label("A short tour of what is new in 2.0, with shortcuts to the settings.");
+        ui.add_space(6.0);
+        if ui.button("Show Welcome Guide").clicked() {
+            crate::ui::onboarding::open(app, ui.ctx());
+        }
+    });
+
+    ui.add_space(12.0);
+    theme::card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         theme::section_title(ui, "Updates");
         ui.add_space(6.0);
         render_updates(app, ui, state);

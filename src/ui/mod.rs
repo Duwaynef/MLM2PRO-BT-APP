@@ -25,6 +25,7 @@ mod last_shot_window;
 mod layouts;
 pub mod metric_picker;
 mod log_export_window;
+mod onboarding;
 mod network_search;
 mod panel;
 mod putting_settings;
@@ -202,6 +203,8 @@ pub struct AppShell {
     /// File dialog for exporting or importing the settings, while it is open.
     settings_transfer: Option<settings_transfer::Transfer>,
     log_export: log_export_window::LogExport,
+    /// The 2.0 welcome guide, open until it has been seen.
+    onboarding: onboarding::Onboarding,
     putting_tracker: Arc<crate::putting_tracker::NativePuttingTracker>,
     /// The last "a putt is being tracked" value handed to the backend, so the
     /// phone-triggered update refusal can wait for a live putt (K2) without
@@ -315,6 +318,7 @@ impl AppShell {
         // The main window's chrome, as it starts: read before
         // `initial_settings` moves into the draft below.
         let hide_title_bar = initial_settings.application_settings.hide_title_bar;
+        let onboarding = onboarding::Onboarding::for_settings(&initial_settings);
 
         Self {
             ctx,
@@ -348,6 +352,7 @@ impl AppShell {
             exe_picker: None,
             settings_transfer: None,
             log_export: Default::default(),
+            onboarding,
             putting_tracker,
             putt_busy_reported,
             show_putting_window: false,
@@ -1214,6 +1219,7 @@ impl eframe::App for AppShell {
                 .update_settings(|s| s.application_settings.main_window = geometry);
         }
         log_export_window::update(self, egui_ctx, scale_percent);
+        onboarding::update(self, egui_ctx, scale_percent);
 
         self.sync_draft(&ui_state.settings);
         self.sync_monitor(egui_ctx, ui_state.active_monitor);
@@ -1925,6 +1931,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
 
         // A changed setting reaches the draft once the shell has seen it.
@@ -1975,6 +1982,7 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
         // The shell is built while a product monitor is active; the mock
         // takes over afterwards, the way the backend would.
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
         let (event_tx, _events) = tokio::sync::mpsc::unbounded_channel();
         let mut registry = MonitorRegistry::with_defaults();
@@ -2044,6 +2052,7 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
         // The shell runs the default driver (MLM2PRO); the mock is only the
         // unit whose link state drives `unit_is_up`.
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
         assert_eq!(
             app.monitor_panel.kind(),
@@ -2118,6 +2127,7 @@ mod tests {
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let egui_ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
 
         // The simulator address field, with text being typed into it.
@@ -2254,6 +2264,7 @@ mod tests {
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let egui_ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
         let input = |events: Vec<egui::Event>| egui::RawInput {
             events,
@@ -2377,6 +2388,7 @@ mod tests {
         // registered, which is what the unsaved-text question watches; it is
         // set before the shell takes its draft copy.
         ctx.update_settings(|s| s.monitors.mlm2pro.native_wifi.wifi_ssid = "OldNet".into());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
         app.page = ActivePage::Settings;
         let state = ctx.snapshot();
@@ -2410,6 +2422,7 @@ mod tests {
         // No such camera: the tracker keeps trying, which is all that matters.
         ctx.update_settings(|s| s.putting.native_putting.camera_index = 99);
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
         let mut select = |club: &str| {
             ctx.set_gspro_club(club);
@@ -2452,6 +2465,7 @@ mod tests {
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let egui_ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
 
         ctx.record_shot(crate::measurement::ShotRecord {
@@ -2512,6 +2526,7 @@ mod tests {
         let ctx = SharedContext::new_in_dir(dir, tx);
         let egui_ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
 
         app.open_last_shot_replay(&egui_ctx);
@@ -2555,6 +2570,7 @@ mod tests {
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let egui_ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
         ctx.update_settings(|s| {
             s.video.auto_open_shot_replay = true;
@@ -2698,6 +2714,7 @@ mod tests {
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let egui_ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
 
         // Impact only, in the window the prompt opens.
@@ -4462,6 +4479,9 @@ mod tests {
             let empty = std::rc::Rc::new(std::cell::Cell::new(0));
             let screen = std::rc::Rc::default();
             let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+            // The welcome guide is tested on its own; the other tests expect
+            // the ordinary Home screen.
+            ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
             let app = AppShell::new(&cc, ctx.clone());
             Self {
                 dir,
@@ -4805,6 +4825,103 @@ mod tests {
             let (size, texts, _) = found.unwrap_or_else(|| panic!("no {title}")).1;
             (*size, texts.clone())
         }
+    }
+
+    /// A test shell for the welcome guide: `seen` is the saved flag it starts from.
+    fn onboarding_test(tag: &str, seen: bool) -> WindowTest {
+        let mut test = WindowTest::new(tag);
+        test.ctx
+            .update_settings(|s| s.application_settings.onboarded_v2 = seen);
+        test.app.onboarding = onboarding::Onboarding::for_settings(&test.ctx.get_settings());
+        test.resize(1280.0, 720.0);
+        test
+    }
+
+    fn welcome_open(test: &mut WindowTest) -> bool {
+        test.draw()
+            .iter()
+            .any(|t| t.as_deref() == Some(onboarding::TITLE))
+    }
+
+    fn seen_on_disk(test: &WindowTest) -> bool {
+        let text = std::fs::read_to_string(test.dir.join("Settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        json["ApplicationSettings"]["OnboardedV2"] == serde_json::Value::Bool(true)
+    }
+
+    #[test]
+    fn the_welcome_guide_opens_only_until_it_was_seen() {
+        let mut fresh = onboarding_test("welcome-fresh", false);
+        assert!(welcome_open(&mut fresh), "an unseen guide opens at start");
+        let (_, texts) = fresh.window(onboarding::TITLE);
+        for button in [
+            "Appearance Settings",
+            "Video Settings",
+            "Phone & Tablet",
+            "Get Started",
+        ] {
+            assert!(texts.iter().any(|t| t.text == button), "{button} is drawn");
+        }
+        let mut seen = onboarding_test("welcome-seen", true);
+        assert!(!welcome_open(&mut seen), "a seen guide stays closed");
+    }
+
+    #[test]
+    fn closing_or_getting_started_marks_the_guide_seen_and_saves() {
+        for (tag, action) in [
+            ("welcome-close", onboarding::Action::Close),
+            ("welcome-start", onboarding::FEATURES[3].action),
+        ] {
+            let mut test = onboarding_test(tag, false);
+            assert!(welcome_open(&mut test));
+            let egui_ctx = test.egui_ctx.clone();
+            onboarding::apply(&mut test.app, &egui_ctx, action);
+            assert!(test.ctx.get_settings().application_settings.onboarded_v2);
+            assert!(seen_on_disk(&test), "Settings.json carries the flag");
+            assert!(!welcome_open(&mut test), "and it does not come back");
+            assert_eq!(test.app.page, ActivePage::Home);
+        }
+    }
+
+    #[test]
+    fn a_feature_button_marks_the_guide_seen_and_shows_its_settings() {
+        for feature in &onboarding::FEATURES[..3] {
+            let mut test = onboarding_test("welcome-jump", false);
+            let egui_ctx = test.egui_ctx.clone();
+            onboarding::apply(&mut test.app, &egui_ctx, feature.action);
+            assert!(test.ctx.get_settings().application_settings.onboarded_v2);
+            assert!(seen_on_disk(&test));
+            assert_eq!(test.app.page, ActivePage::Settings, "{}", feature.button);
+            let onboarding::Action::Jump(section) = feature.action else {
+                panic!("a feature button jumps");
+            };
+            let sections = settings::Section::all(test.app.monitor_panel.settings_sections());
+            let wanted = sections.iter().position(|s| *s == section).unwrap();
+            let active = test
+                .egui_ctx
+                .data(|d| d.get_temp::<usize>(egui::Id::new("settings_tree_active")));
+            assert_eq!(active, Some(wanted), "{}", feature.button);
+        }
+    }
+
+    #[test]
+    fn the_welcome_guide_closes_with_escape_and_comes_back_from_help() {
+        let mut test = onboarding_test("welcome-escape", false);
+        assert!(welcome_open(&mut test));
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        test.draw_with(vec![escape]);
+        assert!(test.ctx.get_settings().application_settings.onboarded_v2);
+        assert!(!welcome_open(&mut test));
+        // Help's button opens it again, whatever the saved flag.
+        let egui_ctx = test.egui_ctx.clone();
+        onboarding::open(&mut test.app, &egui_ctx);
+        assert!(welcome_open(&mut test));
     }
 
     /// From the smallest to a large screen and back, in all proportions.
@@ -7709,6 +7826,7 @@ mod tests {
         let ctx = SharedContext::new_in_dir(dir.clone(), tx);
         let egui_ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
         let mut frame = eframe::Frame::_new_kittest();
         let mut shown = || {
