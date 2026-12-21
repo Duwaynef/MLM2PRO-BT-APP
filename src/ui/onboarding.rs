@@ -465,17 +465,19 @@ fn label_text(
 fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
     let palette = theme::Palette::of(ui.ctx());
     let mut chosen = None;
-    group(ui, "Brightness", |ui| {
+    group(ui, "Design", |ui| {
         ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Brightness").color(palette.text));
             for (label, dark) in [("Dark", true), ("Light", false)] {
                 if choice(ui, label, look.dark == dark) {
                     chosen = Some(Action::Dark(dark));
                 }
             }
         });
-    });
-    group(ui, "Color Scheme", |ui| {
-        for (i, (rect, response)) in tiles(ui, "theme", 3, AppTheme::ALL.len(), 54.0)
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new("Color Scheme").strong().color(palette.strong));
+        ui.add_space(2.0);
+        for (i, (rect, response)) in tiles(ui, "theme", 5, AppTheme::ALL.len(), 32.0)
             .into_iter()
             .enumerate()
         {
@@ -484,8 +486,8 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
             let swatch = theme::Palette::new(option, look.dark, theme::ContrastLevel::Standard);
             let painter = tile_box(ui, rect, &response, selected);
             let mini = egui::Rect::from_min_size(
-                rect.min + egui::vec2(8.0, 8.0),
-                egui::vec2(52.0, rect.height() - 16.0),
+                rect.min + egui::vec2(6.0, 6.0),
+                egui::vec2(38.0, rect.height() - 12.0),
             );
             painter.rect_filled(mini, 4.0, swatch.surface);
             let inner = mini.shrink(4.0);
@@ -513,9 +515,10 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
                 chosen = Some(Action::Theme(option));
             }
         }
-    });
-    group(ui, "Design Style", |ui| {
-        for (i, (rect, response)) in tiles(ui, "style", 3, DesignStyle::ALL.len(), 48.0)
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Design Style").strong().color(palette.strong));
+        ui.add_space(2.0);
+        for (i, (rect, response)) in tiles(ui, "style", 3, DesignStyle::ALL.len(), 30.0)
             .into_iter()
             .enumerate()
         {
@@ -524,8 +527,8 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
             let tokens = theme::StyleTokens::new(option, &palette);
             let painter = tile_box(ui, rect, &response, selected);
             let mini = egui::Rect::from_min_size(
-                rect.min + egui::vec2(8.0, 8.0),
-                egui::vec2(36.0, rect.height() - 16.0),
+                rect.min + egui::vec2(6.0, 6.0),
+                egui::vec2(30.0, rect.height() - 12.0),
             );
             painter.rect_filled(mini, tokens.card_radius.min(12.0) * 0.7, tokens.card_fill(&palette));
             painter.rect_stroke(
@@ -547,7 +550,7 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
         }
     });
     group(ui, "Layout", |ui| {
-        for (i, (rect, response)) in tiles(ui, "layout", 4, UiLayout::ALL.len(), 116.0)
+        for (i, (rect, response)) in tiles(ui, "layout", 4, UiLayout::ALL.len(), 72.0)
             .into_iter()
             .enumerate()
         {
@@ -556,12 +559,12 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
             let painter = tile_box(ui, rect, &response, selected);
             let thumb = egui::Rect::from_min_max(
                 rect.min + egui::vec2(8.0, 8.0),
-                egui::pos2(rect.max.x - 8.0, rect.max.y - 30.0),
+                egui::pos2(rect.max.x - 8.0, rect.max.y - 21.0),
             );
             layout_wireframe(&painter, thumb, option, &palette);
             label_text(
                 &painter,
-                egui::pos2(rect.center().x, rect.max.y - 15.0),
+                egui::pos2(rect.center().x, rect.max.y - 11.0),
                 egui::Align2::CENTER_CENTER,
                 option.label(),
                 selected,
@@ -904,5 +907,42 @@ mod tests {
                 .application_settings
                 .onboarded_v2
         );
+    }
+
+    #[test]
+    fn look_and_feel_fits_the_default_window() {
+        let ctx = egui::Context::default();
+        let look = Look {
+            dark: true,
+            theme: AppTheme::ALL[0],
+            style: DesignStyle::ALL[0],
+            layout: UiLayout::ALL[0],
+            after_shot: AfterEachShot::of(&AppSettings::default().video),
+            bluetooth_only: false,
+        };
+        let mut content = 0.0;
+        let mut room = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        hero(ui, Tab::LookAndFeel);
+                        ui.add_space(8.0);
+                        room = ui.available_height() - FOOTER_H;
+                        let top = ui.cursor().min.y;
+                        look_and_feel(ui, look);
+                        content = ui.cursor().min.y - top;
+                    });
+                },
+            );
+        }
+        assert!(content <= room, "content {content} > room {room}");
     }
 }
