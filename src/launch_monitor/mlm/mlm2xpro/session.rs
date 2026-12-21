@@ -83,6 +83,9 @@ pub enum Output {
     NotSignedIn(Command, i32),
 }
 
+/// The unit's code for a command it could not open under the key used.
+const CODE_KEY_REJECTED: i32 = 14;
+
 /// What the user reads when the unit wants the vendor's activation.
 pub const ACTIVATION_NOTICE: &str =
     "This MLM2XPRO must be activated by Rapsodo first, which this app cannot do yet.";
@@ -148,6 +151,13 @@ pub struct Session {
     /// ([`Session::set_comm_key`]). Encrypts 10008/10011/10021 and opens
     /// encrypted answers.
     comm_key: [u8; 32],
+    /// Whether the one code-14 retry under the factory-null `COMM_KEY` was
+    /// spent (see [`Session::key_fallback`]).
+    key_fallback_used: bool,
+    /// A shorter wait for `SetDeviceTime` (6000), which the LAN sets: right
+    /// after the CoAP exchange the unit may stay silent on it while it
+    /// answers `10001` at once.
+    clock_wait: Option<Duration>,
     /// The partner id the handshake announced (`SetPartnerId`), kept for a
     /// re-provisioning handshake.
     partner_id: Option<String>,
@@ -212,7 +222,21 @@ impl Session {
             auth_fallback: None,
             last_failed: None,
             comm_key: protocol::comm_seed().unwrap_or([0u8; 32]),
+            key_fallback_used: false,
+            clock_wait: None,
             partner_id,
+        }
+    }
+
+    /// Cap the wait for the clock command's answer (see the field).
+    pub fn set_clock_wait(&mut self, wait: Duration) {
+        self.clock_wait = Some(wait);
+    }
+
+    fn wait_for(&self, command: Command) -> Duration {
+        match (command, self.clock_wait) {
+            (Command::SetDeviceTime, Some(wait)) => wait.min(command.timeout()),
+            _ => command.timeout(),
         }
     }
 
@@ -357,7 +381,7 @@ impl Session {
             command,
             number: self.number,
             data,
-            deadline: now + command.timeout(),
+            deadline: now + self.wait_for(command),
             attempts,
         });
         Some(message)
@@ -454,6 +478,17 @@ impl Session {
             });
             return;
         }
+        if code == CODE_KEY_REJECTED {
+            if let Some(retry) = self.key_fallback(&pending, now) {
+                out.push(Output::Log(format!(
+                    "{} was refused with code 14 under the static key - retrying once \
+                     with the factory-null comm key",
+                    pending.command.name()
+                )));
+                self.retry = Some(retry);
+                return;
+            }
+        }
         // Without its result event the partner id is not accepted yet.
         if pending.command == Command::SetPartnerId && code == protocol::SUCCESS {
             self.pending = Some(pending);
@@ -510,6 +545,50 @@ impl Session {
         }
     }
 
+    /// Code 14 under the static Bluetooth key: a unit the CoAP upload
+    /// re-keyed to the factory-null `COMM_KEY` no longer opens commands
+    /// sealed with the static key. Once per session the key switches to the
+    /// factory one and the refused command (10001, 10008, 10011, 10021) goes
+    /// out again; the authentication body is rebuilt under the new key.
+    fn key_fallback(&mut self, pending: &Pending, now: Instant) -> Option<Retry> {
+        if self.key_fallback_used
+            || !matches!(
+                pending.command,
+                Command::ApiAuthenticate
+                    | Command::SetSessionInfo
+                    | Command::ConfigureSleep
+                    | Command::SetClub
+            )
+            || protocol::comm_seed().ok() != Some(self.comm_key)
+        {
+            return None;
+        }
+        let licence = crate::launch_monitor::mlm::ids::factory_null_licence().ok()?;
+        let key = protocol::decode_comm_key(&licence.comm_key).ok()?;
+        if key == self.comm_key {
+            return None;
+        }
+        let data = if pending.command == Command::ApiAuthenticate {
+            protocol::auth_body_encrypted(
+                &licence.partner_id,
+                &licence.api_key,
+                &licence.secret_key,
+                &key,
+            )
+            .ok()?
+        } else {
+            pending.data.clone()
+        };
+        self.key_fallback_used = true;
+        self.comm_key = key;
+        Some(Retry {
+            command: pending.command,
+            data,
+            at: now,
+            attempts: 1,
+        })
+    }
+
     fn command_data(&mut self, command: Command, data: &Value, out: &mut Vec<Output>) {
         match command {
             Command::GetDeviceInfo => self.device_info(data, out),
@@ -543,8 +622,9 @@ impl Session {
         };
         // Any message shows the link works.
         self.heartbeat.missed = 0;
+        let routed = envelope.routed_event_id();
         let data = envelope.data;
-        match envelope.event_id {
+        match routed {
             event::COMMAND_RESULT => match serde_json::from_value(data) {
                 Ok(result) => self.command_result(result, now, &mut out),
                 Err(e) => out.push(Output::Log(format!("unreadable command result: {e}"))),
@@ -1483,6 +1563,97 @@ mod tests {
         let outputs = talk.wait(1000);
         assert!(matches!(&outputs[0], Output::Shot(_, None, _)));
         assert_eq!(shots(&talk.receive(&fixtures::event(2039, Value::Null))), 0);
+    }
+
+    #[test]
+    fn code_14_under_the_static_key_retries_once_under_the_factory_null_key() {
+        let licence = crate::launch_monitor::mlm::ids::factory_null_licence().unwrap();
+        let factory = protocol::decode_comm_key(&licence.comm_key).unwrap();
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        let mut refused = false;
+        let mut retried = false;
+        while let Some(command) = talk.sent() {
+            let id = command["CommandID"].as_u64().unwrap();
+            if id == 10008 {
+                if !refused {
+                    refused = true;
+                    assert_eq!(open_sent(&command)["BallType"], 1);
+                    talk.answer(&command, 14, Value::Null);
+                    continue;
+                }
+                let body = protocol::open_data_with(command["Data"].clone(), true, &factory)
+                    .expect("the retry opens under the factory-null key");
+                assert_eq!(body["BallType"], 1);
+                retried = true;
+                assert_eq!(talk.session.comm_key(), factory);
+            }
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            } else {
+                talk.answer(&command, 0, Value::Null);
+            }
+        }
+        assert!(refused && retried);
+    }
+
+    #[test]
+    fn code_14_on_the_auth_rebuilds_it_under_the_factory_null_key_once() {
+        let licence = crate::launch_monitor::mlm::ids::factory_null_licence().unwrap();
+        let factory = protocol::decode_comm_key(&licence.comm_key).unwrap();
+        let mut talk = Talk::new(desired());
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        let mut auths = Vec::new();
+        while let Some(command) = talk.sent() {
+            match command["CommandID"].as_u64().unwrap() {
+                4029 => {
+                    talk.receive(&fixtures::event(9040, Value::Null));
+                }
+                10001 => {
+                    auths.push(command["Data"].clone());
+                    talk.answer(&command, 14, Value::Null);
+                }
+                _ => {
+                    talk.answer(&command, 0, Value::Null);
+                }
+            }
+        }
+        assert_eq!(auths.len(), 2, "one retry, no more: {auths:?}");
+        let body = protocol::open_data_with(auths[1].clone(), true, &factory)
+            .expect("the second auth opens under the factory-null key");
+        assert_eq!(body["PartnerId"], licence.partner_id);
+    }
+
+    #[test]
+    fn the_lan_can_cap_the_clock_wait() {
+        let mut talk = Talk::new(desired());
+        talk.session.set_clock_wait(Duration::from_secs(2));
+        let first = talk.sent().unwrap();
+        assert_eq!(first["CommandID"], 6000);
+        let outputs = talk.wait(2100);
+        assert!(
+            outputs.iter().any(|o| matches!(o, Output::Log(t) if t.contains("no answer to"))),
+            "{outputs:?}"
+        );
+        let next = talk.sent().unwrap();
+        assert_ne!(next["CommandID"], 6000, "the handshake moved on after 2 s");
+    }
+
+    #[test]
+    fn device_params_pushed_under_event_2006_are_not_a_shot() {
+        let mut talk = Talk::new(desired());
+        let message = serde_json::to_vec(&json!({
+            "EventID": 2006, "EventName": "APIEvent::DeviceParams",
+            "EventNumber": 1, "DeviceID": 0, "IsEncrypted": false,
+            "Data": { "BatteryLevel": 80 },
+        }))
+        .unwrap();
+        let outputs = talk.session.on_message(&message, talk.now);
+        assert!(outputs.iter().any(|o| matches!(o, Output::Params(_))), "{outputs:?}");
+        assert!(!outputs.iter().any(|o| matches!(o, Output::Notice(_))), "{outputs:?}");
+        assert_eq!(shots(&talk.wait(3000)), 0);
     }
 
     #[test]

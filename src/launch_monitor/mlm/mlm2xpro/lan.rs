@@ -69,6 +69,8 @@ const ANNOUNCE_WAIT: Duration = Duration::from_secs(3);
 /// ZMTP keep-alive and the silence limit.
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const SILENCE_LIMIT: Duration = Duration::from_secs(30);
+/// How long the LAN waits for the answer to `6000` before it goes on to `10001`.
+const LAN_CLOCK_WAIT: Duration = Duration::from_millis(1500);
 const TICK: Duration = Duration::from_millis(50);
 /// The port probe and the pre-authentication device info.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -567,6 +569,9 @@ pub async fn connect(
             .ok()
     });
     let mut session = Session::new(desired, peer_id);
+    // After the CoAP exchange the unit may ignore 6000 for the full 10 s
+    // while it answers 10001 within milliseconds: do not wait that long.
+    session.set_clock_wait(LAN_CLOCK_WAIT);
     let auth = auth_commands(profile.as_ref());
     session.set_comm_key(auth.first().map_or_else(licence_comm_key, |a| a.key));
     if let Some(first) = auth.first() {

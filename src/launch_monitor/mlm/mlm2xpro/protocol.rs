@@ -346,6 +346,19 @@ pub struct Envelope {
     pub data: Value,
 }
 
+impl Envelope {
+    /// The event id to route by. The unit pushes `DeviceParams` under
+    /// `EventID 2006` (`EventName: "APIEvent::DeviceParams"`), the id shot
+    /// parameters use too, so a name that says `DeviceParams` wins.
+    pub fn routed_event_id(&self) -> u16 {
+        if self.event_name.contains("DeviceParams") {
+            event::DEVICE_PARAMS
+        } else {
+            self.event_id
+        }
+    }
+}
+
 /// The vendor's fixed offset for Bluetooth. The seed is [`STATIC_COMM_SEED_HEX`].
 pub(crate) const COMM_OFFSET: [u8; 16] = *b"rpsdmBdM\x01bR\x02cks!";
 

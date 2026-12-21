@@ -65,8 +65,8 @@ impl JoinOutcome {
     /// The vendor app's names for the join error codes.
     pub fn advice(code: i32) -> &'static str {
         match code {
-            14 => "The unit could not use its join key material. Charge it and try again; \
-                   if it persists the unit may need service.",
+            14 => "The unit rejected the encryption key it was sent. It may have been re-keyed \
+                   or may need activation by Rapsodo; power-cycle it and try again.",
             18 => "The Wi-Fi password is wrong.",
             19 => "That Wi-Fi network name was not found. Check the spelling and that the \
                    unit is in range of the router.",
@@ -81,12 +81,17 @@ impl JoinOutcome {
 /// AES-256-CBC under the static V3 key with the vendor's fixed IV, base64.
 /// An empty password stays empty. `salt` is injectable for tests.
 pub fn encrypt_wifi_password(phrase: &str, salt: &str) -> Result<String> {
+    encrypt_wifi_password_with(phrase, salt, &static_comm_key()?)
+}
+
+/// [`encrypt_wifi_password`] under another key: the factory-null `COMM_KEY`
+/// a unit that was re-keyed (the CoAP upload) answers with.
+pub fn encrypt_wifi_password_with(phrase: &str, salt: &str, key: &[u8; 32]) -> Result<String> {
     if phrase.is_empty() {
         return Ok(String::new());
     }
     let plain = [phrase, salt].concat();
-    let key = static_comm_key()?;
-    let coded = crate::transform::scramble_with_offset(plain.as_bytes(), &key, &protocol::COMM_OFFSET)
+    let coded = crate::transform::scramble_with_offset(plain.as_bytes(), key, &protocol::COMM_OFFSET)
         .context("encrypting the Wi-Fi password")?;
     use base64::Engine as _;
     Ok(base64::engine::general_purpose::STANDARD.encode(coded))
@@ -99,6 +104,11 @@ pub fn random_salt() -> String {
     (0..4)
         .map(|_| char::from(rng.gen_range(b'A'..=b'Z')))
         .collect()
+}
+
+/// The factory-null licence's `COMM_KEY` (what a re-keyed unit expects).
+pub(crate) fn factory_comm_key() -> Option<[u8; 32]> {
+    protocol::decode_comm_key(&ids::factory_null_licence().ok()?.comm_key).ok()
 }
 
 fn static_comm_key() -> Result<[u8; 32]> {
@@ -318,6 +328,44 @@ pub async fn provision(
         trace,
     )
     .await;
+    // Code 14 under the static key: the unit was re-keyed to the factory-null
+    // COMM_KEY (the CoAP upload). One retry encrypted with that key.
+    let join_answer = match join_answer {
+        Ok(JoinOutcome::Refused(14)) => match factory_comm_key() {
+            Some(key) => {
+                trace.log(
+                    LogLevel::Warning,
+                    "the join was refused with code 14 under the static key - \
+                     retrying once with the factory-null comm key",
+                );
+                let password = encrypt_wifi_password_with(phrase, &random_salt(), &key)?;
+                let request = connect_network_request(ssid, &password);
+                let retry_number = numbering.take();
+                let message = protocol::encode(Command::ConnectNetwork, retry_number, &request);
+                let shape = redacted_request(&request);
+                trace.message(&super::trace::Message {
+                    direction: "TX",
+                    id: Command::ConnectNetwork.id(),
+                    name: Command::ConnectNetwork.name(),
+                    seq: retry_number,
+                    payload: &message,
+                    decoded: Some(&shape),
+                    reply_ms: None,
+                });
+                write_framed(peripheral, &command, &message, trace, logger, "join retry").await?;
+                wait_for_join_result(
+                    &mut notifications,
+                    &mut deframer,
+                    retry_number,
+                    PROVISION_TIMEOUT,
+                    trace,
+                )
+                .await
+            }
+            None => Ok(JoinOutcome::Refused(14)),
+        },
+        other => other,
+    };
     // The join went unanswered: the unit may still be on the network. The
     // vendor's recovery verifies with GetNetworkStatus before any
     // conclusion; with no address from it either, the caller falls back to
@@ -1065,6 +1113,17 @@ mod tests {
     }
 
     #[test]
+    fn the_password_retry_encrypts_under_the_factory_null_comm_key() {
+        let key = factory_comm_key().expect("the factory comm key");
+        let coded = encrypt_wifi_password_with("hunter2phrase", "SALT", &key).unwrap();
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&coded).unwrap();
+        let plain =
+            crate::transform::unscramble_with_offset(&bytes, &key, &protocol::COMM_OFFSET).unwrap();
+        assert_eq!(String::from_utf8(plain).unwrap(), "hunter2phraseSALT");
+    }
+
+    #[test]
     fn an_empty_password_stays_empty_and_the_salt_is_letters() {
         assert_eq!(encrypt_wifi_password("", "XXXX").unwrap(), "");
         let salt = random_salt();
@@ -1097,7 +1156,8 @@ mod tests {
         assert!(JoinOutcome::advice(18).contains("password"));
         assert!(JoinOutcome::advice(19).contains("network name"));
         assert!(JoinOutcome::advice(20).contains("associate"));
-        assert!(JoinOutcome::advice(14).contains("key material"));
+        assert!(JoinOutcome::advice(14).contains("encryption key"));
+        assert!(!JoinOutcome::advice(14).contains("Charge it"));
         assert!(!JoinOutcome::advice(999).is_empty());
     }
 
