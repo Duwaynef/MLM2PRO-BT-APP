@@ -7,8 +7,6 @@ mod alignment_window;
 mod debug_tool;
 mod settings_sections;
 mod usb_bridge_prompt;
-mod wifi_picker;
-mod wifi_prompt;
 
 use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView};
 use crate::launch_monitor::{
@@ -22,7 +20,7 @@ use alignment_window::{set_alignment_gate, AlignmentWindowState, VideoTab, Windo
 use debug_tool::DebugTool;
 use eframe::egui;
 use usb_bridge_prompt::UsbBridgePrompt;
-use wifi_prompt::WifiPrompt;
+use crate::launch_monitor::mlm::wifi_prompt::{self, WifiPrompt};
 
 const HOME_ACTIONS: [MonitorAction; 1] = [MonitorAction {
     label: "Check Token",
@@ -73,7 +71,7 @@ pub struct Mlm2ProPanel {
     show_web_api_details: bool,
     debug_tool: DebugTool,
     /// Asks for the Wi-Fi settings a connection needs, while it is open.
-    wifi_prompt: Option<WifiPrompt>,
+    pub(crate) wifi_prompt: Option<WifiPrompt>,
     /// The window has saved settings the Settings page does not know yet.
     wifi_saved: bool,
     /// Asks which program provides the USB link on macOS, while it is open.

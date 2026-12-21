@@ -660,7 +660,8 @@ impl Mlm2xProMonitor {
             attempt,
             self.mode().label(),
         ));
-        trace.add_link_secrets(&settings.wifi_ssid, &settings.wifi_phrase, None);
+        let saved_wifi = super::super::wifi_credentials::load(&self.shared.ctx.get_settings());
+        trace.add_link_secrets(&saved_wifi.ssid, &saved_wifi.phrase, None);
         for (serial, profile) in &settings.link_cache {
             trace.add_secret(serial, "serial");
             trace.add_link_secrets("", "", Some(profile));
@@ -880,8 +881,8 @@ impl Mlm2xProMonitor {
         serial: Option<String>,
         trace: &Arc<TraceLog>,
     ) -> Result<()> {
-        let settings = self.shared.ctx.get_settings().monitors.mlm2xpro;
-        if settings.wifi_ssid.trim().is_empty() {
+        let saved_wifi = super::super::wifi_credentials::load(&self.shared.ctx.get_settings());
+        if !saved_wifi.is_set() {
             anyhow::bail!(
                 "no Wi-Fi network is configured: enter the network name and password in Settings first"
             );
@@ -902,8 +903,8 @@ impl Mlm2xProMonitor {
             .ok();
         let outcome = wifi::provision(
             &found.peripheral,
-            settings.wifi_ssid.trim(),
-            &settings.wifi_phrase,
+            &saved_wifi.ssid,
+            &saved_wifi.phrase,
             peer_id,
             trace,
             &self.shared.ctx.logger,
@@ -932,9 +933,10 @@ impl Mlm2xProMonitor {
         // only ever adds an address, so it can no longer fail a join that
         // already worked.
         // The address: the reply, then mDNS, then the saved one.
+        let link_cache = self.shared.ctx.get_settings().monitors.mlm2xpro.link_cache;
         let saved = serial
             .as_deref()
-            .and_then(|s| settings.link_cache.get(s))
+            .and_then(|s| link_cache.get(s))
             .and_then(|p| (!p.last_known_ip.is_empty()).then_some(p.last_known_ip.as_str()));
         let ip = wifi::learn_ip(reply_ip.as_deref(), serial.as_deref().unwrap_or(""), saved, trace)
             .await

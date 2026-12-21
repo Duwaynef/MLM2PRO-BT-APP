@@ -1,6 +1,9 @@
-//! Asks how the MLM2PRO is to get onto Wi-Fi: "Connect" opens this window in
-//! Wi-Fi mode as long as nothing is configured
-//! ([`NativeWifiSettings::is_configured`]).
+//! The one Wi-Fi setup window of both Rapsodo units. The MLM2PRO asks how it
+//! is to get onto Wi-Fi ("Connect" opens this window in Wi-Fi mode as long as
+//! nothing is configured, [`NativeWifiSettings::is_configured`]); the MLM2XPRO
+//! has no scan or hotspot, so its window is the typed name and password with
+//! the computer's own network preselected. Both save the one network through
+//! [`super::wifi_credentials`].
 //!
 //! [`NativeWifiSettings::is_configured`]: crate::launch_monitor::mlm2pro::settings::NativeWifiSettings::is_configured
 
@@ -17,6 +20,9 @@ const MAX_PHRASE_BYTES: usize = 64;
 /// What the user has entered so far.
 #[derive(Default)]
 pub struct WifiPrompt {
+    unit: PromptUnit,
+    /// The computer's network was offered once; a cleared box stays empty.
+    prefilled: bool,
     choice: Option<WifiMode>,
     ssid: String,
     phrase: String,
@@ -29,6 +35,23 @@ pub struct WifiPrompt {
     other: bool,
 }
 
+/// Which unit the window serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptUnit {
+    #[default]
+    Mlm2Pro,
+    Mlm2xPro,
+}
+
+impl PromptUnit {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mlm2Pro => "MLM2PRO",
+            Self::Mlm2xPro => "MLM2XPRO",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Button {
     Save,
@@ -36,10 +59,19 @@ enum Button {
 }
 
 pub fn viewport_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("mlm2pro_wifi_prompt")
+    egui::ViewportId::from_hash_of("rapsodo_wifi_prompt")
 }
 
 impl WifiPrompt {
+    /// The MLM2XPRO's window: always a home network, typed.
+    pub fn for_xpro() -> Self {
+        Self {
+            unit: PromptUnit::Mlm2xPro,
+            choice: Some(WifiMode::LocalNetwork),
+            ..Self::default()
+        }
+    }
+
     /// Draw the window. Returns `false` once it is done with.
     pub fn render(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) -> bool {
         let scale_percent = cx
@@ -51,7 +83,7 @@ impl WifiPrompt {
         let still_open = theme::show_secondary_window(
             egui_ctx,
             viewport_id(),
-            "MLM2PRO — Wi-Fi Setup",
+            format!("{} — Wi-Fi Setup", self.unit.name()),
             [560.0, 600.0],
             [440.0, 420.0],
             scale_percent,
@@ -75,12 +107,20 @@ impl WifiPrompt {
     }
 
     fn content(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) -> Option<Button> {
-        theme::section_title(ui, "How should the MLM2PRO connect?");
+        let choices: &[(WifiMode, &str)] = match self.unit {
+            PromptUnit::Mlm2Pro => &[
+                (WifiMode::LocalNetwork, "Home Wi-Fi"),
+                (WifiMode::DirectAp, "Hotspot"),
+            ],
+            PromptUnit::Mlm2xPro => &[],
+        };
+        if self.unit == PromptUnit::Mlm2xPro {
+            theme::section_title(ui, "Which Wi-Fi network should the MLM2XPRO join?");
+        } else {
+            theme::section_title(ui, "How should the MLM2PRO connect?");
+        }
         ui.add_space(6.0);
-        for (mode, label) in [
-            (WifiMode::LocalNetwork, "Home Wi-Fi"),
-            (WifiMode::DirectAp, "Hotspot"),
-        ] {
+        for &(mode, label) in choices {
             ui.radio_value(
                 &mut self.choice,
                 Some(mode),
@@ -119,17 +159,34 @@ impl WifiPrompt {
 
     fn home_wifi(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) {
         let device = cx.state.mlm2pro();
-        // The computer's own network, when the scan has it: Home Wi-Fi has
-        // to be the same network the unit joins, so preselect it.
+        let xpro = self.unit == PromptUnit::Mlm2xPro;
+        // The computer's own network: Home Wi-Fi has to be the same network
+        // the unit joins, so preselect it (the MLM2PRO when its scan lists
+        // it, the scanless MLM2XPRO whenever it is known).
         let this_computer = crate::launch_monitor::mlm::wifi_current::cached();
-        if self.ssid.is_empty() {
-            if let Some(name) = &this_computer {
-                if device.wifi_scan_results.iter().any(|(ssid, _)| ssid == name) {
-                    self.ssid = name.clone();
-                }
+        if let Some(name) = this_computer.as_deref() {
+            if let Some(preset) = preselect(
+                self.ssid.is_empty() && !self.prefilled,
+                xpro,
+                name,
+                &device.wifi_scan_results,
+            ) {
+                self.ssid = preset;
+                self.prefilled = true;
             }
         }
-        let (pick, scan_clicked) = super::wifi_picker::row(
+        if xpro {
+            ui.add_space(4.0);
+            ui.label("Wi-Fi Network Name:");
+            ui.add(
+                theme::text_input(&mut self.ssid)
+                    .hint_text("Name of the network")
+                    .desired_width(f32::INFINITY),
+            );
+            self.password_box(ui);
+            return;
+        }
+        let (pick, scan_clicked) = crate::launch_monitor::mlm::wifi_picker::row(
             ui,
             "mlm2pro_wifi_setup_scan",
             &device.wifi_scan_results,
@@ -144,19 +201,19 @@ impl WifiPrompt {
                 .send(MonitorCommand::from(Mlm2ProCommand::ScanWifiForSetup));
         }
         match pick {
-            super::wifi_picker::Pick::Selected(ssid) => {
+            crate::launch_monitor::mlm::wifi_picker::Pick::Selected(ssid) => {
                 self.ssid = ssid;
                 self.other = false;
             }
-            super::wifi_picker::Pick::Other => self.other = true,
-            super::wifi_picker::Pick::None => {}
+            crate::launch_monitor::mlm::wifi_picker::Pick::Other => self.other = true,
+            crate::launch_monitor::mlm::wifi_picker::Pick::None => {}
         }
         if self.scanned {
             ui.add(egui::Label::new(&cx.state.lm_status).wrap());
         }
         // The name box is only for a name the unit did not list: a hidden or
         // unscanned network.
-        if super::wifi_picker::name_box_needed(
+        if crate::launch_monitor::mlm::wifi_picker::name_box_needed(
             &device.wifi_scan_results,
             &self.ssid,
             self.other,
@@ -169,6 +226,10 @@ impl WifiPrompt {
                     .desired_width(f32::INFINITY),
             );
         }
+        self.password_box(ui);
+    }
+
+    fn password_box(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.label("Wi-Fi Password:");
         ui.horizontal(|ui| {
@@ -208,14 +269,18 @@ impl WifiPrompt {
 
     fn save_and_connect(&mut self, ctx: &SharedContext) {
         let Some(mode) = self.choice else { return };
+        let xpro = self.unit == PromptUnit::Mlm2xPro;
         ctx.update_settings(|s| {
-            let wifi = &mut s.monitors.mlm2pro.native_wifi;
-            wifi.wifi_mode = mode;
             if mode == WifiMode::LocalNetwork {
-                wifi.wifi_ssid = self.ssid.trim().to_string();
-                wifi.wifi_phrase = std::mem::take(&mut self.phrase);
-                // Otherwise connecting stops short of sending them to the unit.
-                wifi.auto_provision_wifi = true;
+                super::wifi_credentials::store(s, &self.ssid, std::mem::take(&mut self.phrase));
+            }
+            if !xpro {
+                let wifi = &mut s.monitors.mlm2pro.native_wifi;
+                wifi.wifi_mode = mode;
+                if mode == WifiMode::LocalNetwork {
+                    // Otherwise connecting stops short of sending them to the unit.
+                    wifi.auto_provision_wifi = true;
+                }
             }
         });
         ctx.send(MonitorCommand::Connect);
@@ -227,6 +292,12 @@ impl WifiPrompt {
             ctx.send(MonitorCommand::Disconnect);
         }
     }
+}
+
+/// The network to put in an empty name box: the computer's own, when the
+/// MLM2PRO's scan lists it or for the scanless MLM2XPRO.
+fn preselect(wanted: bool, xpro: bool, pc: &str, scan: &[(String, i32)]) -> Option<String> {
+    (wanted && (xpro || scan.iter().any(|(ssid, _)| ssid == pc))).then(|| pc.to_string())
 }
 
 #[cfg(test)]
@@ -557,6 +628,46 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(ssid, "HomeNet", "the scan's own network is preselected");
         crate::launch_monitor::mlm::wifi_current::set_runner(None);
+    }
+
+    #[test]
+    fn the_xpro_preselects_the_computers_network_without_a_scan() {
+        let pc = "HomeNet";
+        let scan = [("Other".to_string(), 10)];
+        // MLM2PRO: only when its scan lists it.
+        assert_eq!(preselect(true, false, pc, &scan), None);
+        assert_eq!(
+            preselect(true, false, pc, &[("HomeNet".into(), 5)]),
+            Some("HomeNet".into())
+        );
+        // MLM2XPRO: has no scan, so the computer's network is enough...
+        assert_eq!(preselect(true, true, pc, &[]), Some("HomeNet".into()));
+        // ...but never over something already typed or cleared.
+        assert_eq!(preselect(false, true, pc, &[]), None);
+    }
+
+    #[test]
+    fn the_xpro_window_saves_the_one_shared_network() {
+        let mut t = Test::new("xpro-save");
+        let mut prompt = WifiPrompt::for_xpro();
+        assert_eq!(prompt.problem(), Some("Enter the name of your Wi-Fi network."));
+        prompt.ssid = " XproNet ".into();
+        prompt.phrase = "xpro-pass".into();
+        assert_eq!(prompt.problem(), None);
+        prompt.save_and_connect(&t.ctx);
+        assert_eq!(t.sent(), ["SettingsUpdated", "Monitor(Connect)"]);
+        // The MLM2PRO reads the same values, and its mode is untouched.
+        let wifi = t.wifi();
+        assert_eq!(wifi.wifi_ssid, "XproNet");
+        assert_eq!(wifi.wifi_phrase, "xpro-pass");
+        assert_eq!(wifi.wifi_mode, NativeWifiSettings::default().wifi_mode);
+        assert!(!wifi.auto_provision_wifi, "the MLM2PRO's switch is its own");
+        let saved = crate::launch_monitor::mlm::wifi_credentials::load(&t.ctx.get_settings());
+        assert_eq!((saved.ssid.as_str(), saved.phrase.as_str()), ("XproNet", "xpro-pass"));
+        let file = std::fs::read_to_string(t.dir.join("Settings.json")).unwrap();
+        assert!(!file.contains("xpro-pass"), "{file}");
+        // Saved under the MLM2PRO's old keys, so existing files keep working.
+        assert!(file.contains("\"WifiSsid\": \"XproNet\""), "{file}");
     }
 
     /// Sixteen networks: the menu shows at least eight of them without

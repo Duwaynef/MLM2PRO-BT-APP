@@ -493,8 +493,8 @@ impl Harness {
         ctx.update_settings(|s| {
             s.application_settings.log_level = LogLevel::Trace;
             s.video.auto_download_shot_videos = true;
-            s.monitors.mlm2xpro.wifi_ssid = WIFI_SSID.into();
-            s.monitors.mlm2xpro.wifi_phrase = WIFI_PHRASE.into();
+            s.monitors.mlm2pro.native_wifi.wifi_ssid = WIFI_SSID.into();
+            s.monitors.mlm2pro.native_wifi.wifi_phrase = WIFI_PHRASE.into();
             // These tests were written against the waiting behaviour (club
             // data merges into the shot packet); the no-wait mode has its
             // own tests.

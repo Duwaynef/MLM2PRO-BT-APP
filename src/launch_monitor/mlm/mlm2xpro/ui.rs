@@ -19,6 +19,7 @@ use crate::ui::shot_videos;
 use crate::ui::form::{
     self, check_row, combo, note, restore_in, setting_row, valid_any, TextSection,
 };
+use crate::launch_monitor::mlm::wifi_prompt::{self, WifiPrompt};
 use eframe::egui;
 use serde_json::json;
 
@@ -27,6 +28,8 @@ pub struct Mlm2xProPanel {
     /// The "Shot Videos" section exists only in the modes that carry video:
     /// `update` sets it from the settings every frame, before anything draws.
     video_capable: bool,
+    /// The shared Wi-Fi window, open while Connect finds no saved network.
+    wifi_prompt: Option<WifiPrompt>,
 }
 
 /// The rows the generic Video page used to draw, under the same keys and
@@ -58,6 +61,24 @@ impl MonitorUiPanel for Mlm2xProPanel {
             cx.ctx.get_settings().monitors.mlm2xpro.connection_mode,
             ConnectionMode::Wifi | ConnectionMode::Usb
         );
+    }
+
+    fn intercept_connect(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) -> bool {
+        if !needs_wifi_prompt(cx.state.settings.monitors.mlm2xpro.connection_mode, &cx.state.settings)
+        {
+            return false;
+        }
+        self.wifi_prompt.get_or_insert_with(WifiPrompt::for_xpro);
+        crate::ui::theme::focus_window(egui_ctx, wifi_prompt::viewport_id());
+        true
+    }
+
+    fn windows(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) {
+        if let Some(prompt) = &mut self.wifi_prompt {
+            if !prompt.render(egui_ctx, cx) {
+                self.wifi_prompt = None;
+            }
+        }
     }
 
     fn settings_sections(&self) -> &'static [MonitorSettingsSection] {
@@ -377,18 +398,19 @@ fn wifi_setup(
 ) {
     ui.add_space(6.0);
     let mut dirty = false;
+    // The one saved network both Rapsodo units share (the MLM2PRO's keys).
     let (ssid, phrase) = {
-        let xpro = &draft.monitors.mlm2xpro;
-        (xpro.wifi_ssid.clone(), xpro.wifi_phrase.clone())
+        let saved = &draft.monitors.mlm2pro.native_wifi;
+        (saved.wifi_ssid.clone(), saved.wifi_phrase.clone())
     };
     edit.edits.field(
         ui,
-        "xpro_wifi_ssid",
+        "wifi_ssid",
         "Wi-Fi Network Name",
         TextSection::Monitor(0),
         &ssid,
-        Some("xpro_wifi"),
-        "/Monitors/Mlm2xPro/WifiSsid",
+        Some("wifi"),
+        "/Monitors/Mlm2Pro/WifiSsid",
         valid_any,
         false,
         false,
@@ -400,12 +422,12 @@ fn wifi_setup(
     );
     edit.edits.field(
         ui,
-        "xpro_wifi_phrase",
+        "wifi_phrase",
         "Wi-Fi Password",
         TextSection::Monitor(0),
         &phrase,
-        Some("xpro_wifi"),
-        "/Monitors/Mlm2xPro/WifiPassword",
+        Some("wifi"),
+        "/Monitors/Mlm2Pro/WifiPassword",
         valid_any,
         true,
         false,
@@ -417,8 +439,14 @@ fn wifi_setup(
     );
     note(
         ui,
-        "Sent to the unit over Bluetooth when connecting; from the next connection.",
+        "The same network as the MLM2PRO's. Sent to the unit over Bluetooth when connecting; from the next connection.",
     );
+}
+
+/// Connect asks first in Wi-Fi mode while no network is saved.
+fn needs_wifi_prompt(mode: ConnectionMode, settings: &AppSettings) -> bool {
+    mode == ConnectionMode::Wifi
+        && !crate::launch_monitor::mlm::wifi_credentials::load(settings).is_set()
 }
 
 fn connected_unit(ui: &mut egui::Ui, unit: &ConnectedUnit) {
@@ -501,5 +529,37 @@ mod tests {
         // Back to Bluetooth: the section is gone again.
         ctx.update_settings(|s| s.monitors.mlm2xpro.connection_mode = ConnectionMode::Bluetooth);
         assert_eq!(titles(&mut panel, &ctx), Vec::<&str>::new());
+    }
+
+    /// Connect in Wi-Fi mode asks for the network while none is saved; a
+    /// network the MLM2PRO saved already counts, so no second popup.
+    #[test]
+    fn connect_asks_for_wifi_until_the_shared_network_is_saved() {
+        let dir = crate::testdirs::TempDirGuard::new("xpro-wifi-prompt");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.path().to_path_buf(), tx);
+        let egui_ctx = egui::Context::default();
+        let mut panel = Mlm2xProPanel::default();
+        ctx.update_settings(|s| s.monitors.mlm2xpro.connection_mode = ConnectionMode::Wifi);
+        let ask = |panel: &mut Mlm2xProPanel| {
+            let state = ctx.snapshot();
+            panel.intercept_connect(&egui_ctx, &MonitorUiContext { ctx: &ctx, state: &state })
+        };
+        assert!(ask(&mut panel), "nothing saved: the popup opens");
+        assert!(panel.wifi_prompt.is_some());
+
+        // The MLM2PRO's saved network is the XPRO's network.
+        ctx.update_settings(|s| {
+            crate::launch_monitor::mlm::wifi_credentials::store(s, "HomeNet", "pw".into())
+        });
+        panel.wifi_prompt = None;
+        assert!(!ask(&mut panel), "saved by either unit: no popup");
+
+        // Bluetooth mode never asks.
+        ctx.update_settings(|s| {
+            crate::launch_monitor::mlm::wifi_credentials::store(s, "", String::new());
+            s.monitors.mlm2xpro.connection_mode = ConnectionMode::Bluetooth;
+        });
+        assert!(!ask(&mut panel));
     }
 }

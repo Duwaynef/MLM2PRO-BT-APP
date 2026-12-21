@@ -2469,8 +2469,8 @@ pub fn setting_label(pointer: &str) -> String {
         "/Monitors/Mlm2xPro/SleepSeconds" => "Sleep After",
         "/Monitors/Mlm2xPro/TurnOffSeconds" => "Switch Off After",
         "/Monitors/Mlm2xPro/ConnectionMode" => "Connection Mode",
-        "/Monitors/Mlm2xPro/WifiSsid" => "Wi-Fi Network Name",
-        "/Monitors/Mlm2xPro/WifiPassword" => "Wi-Fi Password",
+        
+        
         "/Putting/PuttingEnabled" => "Enable Putting",
         "/Putting/UseNativePutting" => "Use Built-in Putting",
         "/Putting/OnlyLaunchWhenPutting" => "Open and Close Putting Window With the Putter",
@@ -2993,8 +2993,8 @@ pub(crate) mod distinctive {
         s.monitors.mlm2xpro.send_club_selection = false;
         s.monitors.mlm2xpro.sleep_seconds = 600;
         s.monitors.mlm2xpro.turn_off_seconds = 900;
-        s.monitors.mlm2xpro.wifi_ssid = "DistinctiveXproNet".to_string();
-        s.monitors.mlm2xpro.wifi_phrase = "DistinctiveXproPass".to_string();
+        s.monitors.mlm2pro.native_wifi.wifi_ssid = "DistinctiveXproNet".to_string();
+        s.monitors.mlm2pro.native_wifi.wifi_phrase = "DistinctiveXproPass".to_string();
         let mut xpro_cache = std::collections::BTreeMap::new();
         xpro_cache.insert(
             "distinctive-xpro-serial".to_string(),
@@ -5807,8 +5807,6 @@ mod tests {
     #[test]
     fn the_xpro_rows_have_their_labels() {
         assert_eq!(setting_label("/Monitors/Mlm2xPro/ConnectionMode"), "Connection Mode");
-        assert_eq!(setting_label("/Monitors/Mlm2xPro/WifiSsid"), "Wi-Fi Network Name");
-        assert_eq!(setting_label("/Monitors/Mlm2xPro/WifiPassword"), "Wi-Fi Password");
     }
 
     /// A missing key means one play, not endless; a saved count — endless

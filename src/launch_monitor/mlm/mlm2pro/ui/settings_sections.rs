@@ -281,7 +281,7 @@ impl Mlm2ProPanel {
                         }
                     }
                     let shown = edit.edits.shown("wifi_ssid", &ssid);
-                    let (pick, scan_clicked) = super::wifi_picker::row(
+                    let (pick, scan_clicked) = crate::launch_monitor::mlm::wifi_picker::row(
                         left,
                         "mlm2pro_wifi_settings_scan",
                         &device.wifi_scan_results,
@@ -294,14 +294,14 @@ impl Mlm2ProPanel {
                         cx.ctx.send(MonitorCommand::ScanWifiNetworks);
                     }
                     match pick {
-                        super::wifi_picker::Pick::Selected(name) => {
+                        crate::launch_monitor::mlm::wifi_picker::Pick::Selected(name) => {
                             edit.edits.fill("wifi_ssid", &name);
                             self.wifi_other = false;
                         }
-                        super::wifi_picker::Pick::Other => self.wifi_other = true,
-                        super::wifi_picker::Pick::None => {}
+                        crate::launch_monitor::mlm::wifi_picker::Pick::Other => self.wifi_other = true,
+                        crate::launch_monitor::mlm::wifi_picker::Pick::None => {}
                     }
-                    if super::wifi_picker::name_box_needed(
+                    if crate::launch_monitor::mlm::wifi_picker::name_box_needed(
                         &device.wifi_scan_results,
                         &shown,
                         self.wifi_other,

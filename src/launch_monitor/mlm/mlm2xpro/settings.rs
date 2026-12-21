@@ -108,12 +108,8 @@ pub struct Mlm2xProSettings {
     /// the unit's own times.
     pub sleep_seconds: u32,
     pub turn_off_seconds: u32,
-    /// The Wi-Fi network the unit joins in [`ConnectionMode::Wifi`].
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub wifi_ssid: String,
-    /// Its password, `enc:<hex>` on disk like the MLM2PRO's.
-    #[serde(rename = "WifiPassword", deserialize_with = "deserialize_null_default")]
-    pub wifi_phrase: String,
+    // The Wi-Fi network the unit joins is the MLM2PRO's saved one, shared
+    // through `mlm::wifi_credentials`; there are no XPRO copies.
     /// Per-serial link data for the LAN modes, maintained by the driver.
     #[serde(rename = "KmsCache", default, deserialize_with = "deserialize_null_default")]
     pub link_cache: BTreeMap<String, LinkProfile>,
@@ -130,8 +126,6 @@ impl Default for Mlm2xProSettings {
             send_club_selection: true,
             sleep_seconds: 0,
             turn_off_seconds: 0,
-            wifi_ssid: String::new(),
-            wifi_phrase: String::new(),
             link_cache: BTreeMap::new(),
         }
     }
@@ -150,8 +144,6 @@ impl Mlm2xProSettings {
         self.send_club_selection = draft.send_club_selection;
         self.sleep_seconds = draft.sleep_seconds;
         self.turn_off_seconds = draft.turn_off_seconds;
-        self.wifi_ssid = draft.wifi_ssid.clone();
-        self.wifi_phrase = draft.wifi_phrase.clone();
     }
 
     /// Defaults, except for the cached link data.
@@ -163,16 +155,14 @@ impl Mlm2xProSettings {
     }
 
     fn coded_values_mut(&mut self) -> impl Iterator<Item = &mut String> {
-        [&mut self.wifi_phrase].into_iter().chain(
-            self.link_cache.values_mut().flat_map(|creds| {
-                [
-                    &mut creds.comm_seed,
-                    &mut creds.exchange_blob,
-                    &mut creds.session_seed_a,
-                    &mut creds.session_seed_b,
-                ]
-            }),
-        )
+        self.link_cache.values_mut().flat_map(|creds| {
+            [
+                &mut creds.comm_seed,
+                &mut creds.exchange_blob,
+                &mut creds.session_seed_a,
+                &mut creds.session_seed_b,
+            ]
+        })
     }
 
     /// Turn every coded value into its on-disk `enc:<hex>` form.
@@ -212,8 +202,6 @@ mod tests {
             "SendClubSelection",
             "SleepSeconds",
             "TurnOffSeconds",
-            "WifiSsid",
-            "WifiPassword",
             "KmsCache",
         ] {
             assert!(json.get(key).is_some(), "{key}");
@@ -254,27 +242,10 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_survives_a_save_and_load_with_its_coded_password() {
-        let mut settings = Mlm2xProSettings {
-            connection_mode: ConnectionMode::Wifi,
-            wifi_ssid: "HomeNet".into(),
-            wifi_phrase: "secret phrase".into(),
-            ..Mlm2xProSettings::default()
-        };
-        settings.scramble_coded_values().unwrap();
-        let json = serde_json::to_value(&settings).unwrap();
-        assert!(
-            json["WifiPassword"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("enc:")),
-            "{}",
-            json["WifiPassword"]
-        );
-        let mut loaded: Mlm2xProSettings = serde_json::from_value(json).unwrap();
-        assert!(!loaded.unscramble_coded_values());
-        assert_eq!(loaded.connection_mode, ConnectionMode::Wifi);
-        assert_eq!(loaded.wifi_ssid, "HomeNet");
-        assert_eq!(loaded.wifi_phrase, "secret phrase");
+    fn the_xpro_keeps_no_wifi_copy_of_its_own() {
+        // The network is the MLM2PRO's saved one (see `wifi_credentials`).
+        let json = serde_json::to_value(Mlm2xProSettings::default()).unwrap();
+        assert!(json.get("WifiSsid").is_none() && json.get("WifiPassword").is_none());
     }
 
     #[test]
@@ -283,9 +254,9 @@ mod tests {
         live.link_cache
             .insert("S1".into(), LinkProfile::default());
         let mut draft = live.clone();
-        draft.wifi_ssid = "NewNet".into();
+        draft.device_name_filter = "NewName".into();
         live.merge_draft(&draft);
-        assert_eq!(live.wifi_ssid, "NewNet");
+        assert_eq!(live.device_name_filter, "NewName");
         assert_eq!(live.link_cache.len(), 1, "the driver's cache stays");
     }
 }
