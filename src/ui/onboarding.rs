@@ -9,19 +9,43 @@
 
 use super::settings::Section;
 use super::{theme, ActivePage, AppShell};
+use crate::settings::{AppTheme, DesignStyle, UiLayout};
 use eframe::egui;
 
-/// The window's state: open or not.
+/// The window's two tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Tab {
+    #[default]
+    WhatsNew,
+    LookAndFeel,
+}
+
+impl Tab {
+    pub(super) const ALL: [Self; 2] = [Self::WhatsNew, Self::LookAndFeel];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::WhatsNew => "What's New",
+            Self::LookAndFeel => "Look & Feel",
+        }
+    }
+}
+
+/// The window's state: open or not, and which tab shows.
 #[derive(Default)]
 pub(super) struct Onboarding {
     pub(super) open: bool,
+    pub(super) tab: Tab,
 }
 
 impl Onboarding {
     /// Closed at start: an unseen guide is offered by a top-bar button, never
     /// opened by itself.
     pub(super) fn for_settings(_settings: &crate::settings::AppSettings) -> Self {
-        Self { open: false }
+        Self {
+            open: false,
+            tab: Tab::WhatsNew,
+        }
     }
 }
 
@@ -32,6 +56,22 @@ pub(super) enum Action {
     Close,
     /// Close it and show this Settings section.
     Jump(Section),
+    /// Show this tab; the window stays open.
+    Tab(Tab),
+    /// Look & Feel choices: applied live, the window stays open.
+    Dark(bool),
+    Theme(AppTheme),
+    Style(DesignStyle),
+    Layout(UiLayout),
+}
+
+/// The look settings the Look & Feel tab shows as selected.
+#[derive(Clone, Copy)]
+struct Look {
+    dark: bool,
+    theme: AppTheme,
+    style: DesignStyle,
+    layout: UiLayout,
 }
 
 /// One feature the guide names.
@@ -86,6 +126,35 @@ pub(super) fn open(app: &mut AppShell, egui_ctx: &egui::Context) {
 
 /// Close the guide, remember it was seen and, for a jump, show the section.
 pub(super) fn apply(app: &mut AppShell, egui_ctx: &egui::Context, action: Action) {
+    // The tab and look choices keep the window open; they save through the
+    // settings context, which repaints the app and this window at once.
+    match action {
+        Action::Tab(tab) => {
+            app.onboarding.tab = tab;
+            return;
+        }
+        Action::Dark(dark) => {
+            app.ctx
+                .update_settings(|s| s.application_settings.dark_theme = dark);
+            return;
+        }
+        Action::Theme(theme) => {
+            app.ctx
+                .update_settings(|s| s.application_settings.theme = theme);
+            return;
+        }
+        Action::Style(style) => {
+            app.ctx
+                .update_settings(|s| s.application_settings.design_style = style);
+            return;
+        }
+        Action::Layout(layout) => {
+            app.ctx
+                .update_settings(|s| s.application_settings.ui_layout = layout);
+            return;
+        }
+        Action::Close | Action::Jump(_) => {}
+    }
     app.onboarding.open = false;
     // Persists Settings.json; a no-op write is skipped.
     if !app
@@ -112,6 +181,14 @@ pub(super) fn update(app: &mut AppShell, egui_ctx: &egui::Context, scale_percent
         return;
     }
     let mut chosen: Option<Action> = None;
+    let tab = app.onboarding.tab;
+    let live = app.ctx.get_settings().application_settings;
+    let look = Look {
+        dark: live.dark_theme,
+        theme: live.theme,
+        style: live.design_style,
+        layout: live.ui_layout,
+    };
     let still_open = theme::show_secondary_window(
         egui_ctx,
         viewport_id(),
@@ -123,23 +200,34 @@ pub(super) fn update(app: &mut AppShell, egui_ctx: &egui::Context, scale_percent
             if vp_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 chosen = Some(Action::Close);
             }
-            if let Some(action) = body(ui) {
+            if let Some(action) = body(ui, tab, look) {
                 chosen = Some(action);
             }
         },
     );
     if let Some(action) = chosen {
         apply(app, egui_ctx, action);
+        if !matches!(action, Action::Close | Action::Jump(_)) {
+            egui_ctx.request_repaint();
+        }
     } else if !still_open {
         apply(app, egui_ctx, Action::Close);
     }
 }
 
 /// The window's content; the action the user picked, if any.
-fn body(ui: &mut egui::Ui) -> Option<Action> {
+fn body(ui: &mut egui::Ui, tab: Tab, look: Look) -> Option<Action> {
     let palette = theme::Palette::of(ui.ctx());
-    let tokens = theme::StyleTokens::of(ui.ctx());
     let mut chosen = None;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        for candidate in Tab::ALL {
+            if theme::pill_tab_button(ui, candidate.label(), candidate == tab, 28.0).clicked() {
+                chosen = Some(Action::Tab(candidate));
+            }
+        }
+    });
+    ui.add_space(4.0);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -152,14 +240,137 @@ fn body(ui: &mut egui::Ui) -> Option<Action> {
                         .color(palette.strong),
                 );
                 ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Everything you know is still here. These are the biggest new things.",
-                    )
-                    .color(palette.muted),
-                );
+                let sub = match tab {
+                    Tab::WhatsNew => {
+                        "Everything you know is still here. These are the biggest new things."
+                    }
+                    Tab::LookAndFeel => "Make it yours. Every choice applies and saves at once.",
+                };
+                ui.label(egui::RichText::new(sub).color(palette.muted));
             });
             ui.add_space(12.0);
+            match tab {
+                Tab::WhatsNew => {
+                    if let Some(action) = whats_new(ui) {
+                        chosen = Some(action);
+                    }
+                }
+                Tab::LookAndFeel => {
+                    if let Some(action) = look_and_feel(ui, look) {
+                        chosen = Some(action);
+                    }
+                }
+            }
+        });
+    chosen
+}
+
+/// One labelled choice button; filled with the accent while selected.
+fn choice(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    theme::pill_tab_button(ui, label, selected, 26.0).clicked()
+}
+
+fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let palette = theme::Palette::of(ui.ctx());
+    let tokens = theme::StyleTokens::of(ui.ctx());
+    tokens.card_frame(&palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            egui::RichText::new(title)
+                .size(17.0)
+                .strong()
+                .color(palette.strong),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(add);
+    });
+    ui.add_space(8.0);
+}
+
+/// The Look & Feel tab: brightness, colour scheme, design style and layout.
+fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
+    let mut chosen = None;
+    group(ui, "Brightness", |ui| {
+        for (label, dark) in [("Dark", true), ("Light", false)] {
+            if choice(ui, label, look.dark == dark) {
+                chosen = Some(Action::Dark(dark));
+            }
+        }
+    });
+    group(ui, "Color Scheme", |ui| {
+        for option in AppTheme::ALL {
+            let swatch = theme::Palette::new(option, look.dark, theme::ContrastLevel::Standard);
+            if theme_button(ui, option, look.theme == option, &swatch) {
+                chosen = Some(Action::Theme(option));
+            }
+        }
+    });
+    group(ui, "Design Style", |ui| {
+        for option in DesignStyle::ALL {
+            if choice(ui, option.label(), look.style == option) {
+                chosen = Some(Action::Style(option));
+            }
+        }
+    });
+    group(ui, "Layout", |ui| {
+        for option in UiLayout::ALL {
+            if choice(ui, option.label(), look.layout == option) {
+                chosen = Some(Action::Layout(option));
+            }
+        }
+    });
+    ui.vertical_centered(|ui| {
+        if ui
+            .add(theme::accent_button(ui.ctx(), "Get Started"))
+            .clicked()
+        {
+            chosen = Some(Action::Close);
+        }
+    });
+    chosen
+}
+
+/// A theme button with three small swatches of that theme's own palette.
+fn theme_button(
+    ui: &mut egui::Ui,
+    option: AppTheme,
+    selected: bool,
+    swatch: &theme::Palette,
+) -> bool {
+    let clicked = ui
+        .horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 14.0), egui::Sense::hover());
+            let painter = ui.painter();
+            let part = rect.width() / 3.0;
+            for (i, color) in [swatch.surface, swatch.card, swatch.accent]
+                .into_iter()
+                .enumerate()
+            {
+                let cell = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(part * i as f32, 0.0),
+                    egui::vec2(part, rect.height()),
+                );
+                painter.rect_filled(cell, 0.0, color);
+            }
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.0_f32, swatch.border),
+                egui::StrokeKind::Inside,
+            );
+            choice(ui, option.name(), selected)
+        })
+        .inner;
+    clicked
+}
+
+/// The What's New tab: the four feature cards.
+fn whats_new(ui: &mut egui::Ui) -> Option<Action> {
+    let palette = theme::Palette::of(ui.ctx());
+    let tokens = theme::StyleTokens::of(ui.ctx());
+    let mut chosen = None;
+    {
+        {
             for feature in &FEATURES {
                 tokens.card_frame(&palette).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -190,7 +401,8 @@ fn body(ui: &mut egui::Ui) -> Option<Action> {
                         .color(palette.muted),
                 );
             });
-        });
+        }
+    }
     chosen
 }
 

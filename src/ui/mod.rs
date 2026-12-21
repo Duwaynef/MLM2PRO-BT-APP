@@ -4957,6 +4957,103 @@ mod tests {
         }
     }
 
+    /// A text the welcome window drew exactly, and where.
+    fn welcome_rect(test: &WindowTest, text: &str) -> Option<egui::Rect> {
+        let (_, texts) = test.window(onboarding::TITLE);
+        texts.iter().find(|d| d.text == text).map(|d| d.rect)
+    }
+
+    /// A full click inside the welcome window (its events come with `draw_with`).
+    fn welcome_click(test: &mut WindowTest, pos: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        test.draw_with(vec![egui::Event::PointerMoved(pos)]);
+        test.draw_with(vec![button(true)]);
+        test.draw_with(vec![button(false)]);
+        test.draw();
+        test.draw();
+    }
+
+    #[test]
+    fn the_welcome_tabs_switch_back_and_forth() {
+        let mut test = onboarding_test("welcome-tabs", false);
+        let egui_ctx = test.egui_ctx.clone();
+        onboarding::open(&mut test.app, &egui_ctx);
+        assert!(welcome_open(&mut test));
+        assert_eq!(test.app.onboarding.tab, onboarding::Tab::WhatsNew);
+        assert!(welcome_rect(&test, "Appearance Settings").is_some());
+        assert!(welcome_rect(&test, "Brightness").is_none());
+        for _ in 0..2 {
+            let pos = welcome_rect(&test, "Look & Feel").expect("tab drawn").center();
+            welcome_click(&mut test, pos);
+            assert_eq!(test.app.onboarding.tab, onboarding::Tab::LookAndFeel);
+            assert!(welcome_rect(&test, "Brightness").is_some());
+            assert!(welcome_rect(&test, "Appearance Settings").is_none());
+            let pos = welcome_rect(&test, "What's New").expect("tab drawn").center();
+            welcome_click(&mut test, pos);
+            assert_eq!(test.app.onboarding.tab, onboarding::Tab::WhatsNew);
+            assert!(welcome_rect(&test, "Appearance Settings").is_some());
+        }
+        assert!(welcome_open(&mut test), "switching tabs keeps it open");
+    }
+
+    #[test]
+    fn look_and_feel_choices_apply_live_and_save() {
+        use crate::settings::{AppTheme, DesignStyle, UiLayout};
+        let mut test = onboarding_test("welcome-look", false);
+        let egui_ctx = test.egui_ctx.clone();
+        onboarding::open(&mut test.app, &egui_ctx);
+        onboarding::apply(
+            &mut test.app,
+            &egui_ctx,
+            onboarding::Action::Tab(onboarding::Tab::LookAndFeel),
+        );
+        assert!(welcome_open(&mut test));
+        let click = |test: &mut WindowTest, label: &str| {
+            let pos = welcome_rect(test, label)
+                .unwrap_or_else(|| panic!("{label} drawn"))
+                .center();
+            welcome_click(test, pos);
+        };
+        click(&mut test, "Light");
+        assert!(!test.ctx.get_settings().application_settings.dark_theme);
+        click(&mut test, "Dark");
+        assert!(test.ctx.get_settings().application_settings.dark_theme);
+        click(&mut test, "Glacier");
+        assert_eq!(
+            test.ctx.get_settings().application_settings.theme,
+            AppTheme::Glacier
+        );
+        for style in DesignStyle::ALL {
+            click(&mut test, style.label());
+            assert_eq!(
+                test.ctx.get_settings().application_settings.design_style,
+                style
+            );
+        }
+        for layout in UiLayout::ALL {
+            click(&mut test, layout.label());
+            assert_eq!(
+                test.ctx.get_settings().application_settings.ui_layout,
+                layout
+            );
+        }
+        assert!(welcome_open(&mut test), "choices keep the guide open");
+        assert!(!test.ctx.get_settings().application_settings.onboarded_v2);
+        let text = std::fs::read_to_string(test.dir.join("Settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["ApplicationSettings"]["Theme"], "Glacier");
+        assert_eq!(json["ApplicationSettings"]["DesignStyle"], "TacticalPro");
+        assert_eq!(json["ApplicationSettings"]["UiLayout"], "RangeHud");
+        click(&mut test, "Get Started");
+        assert!(seen_on_disk(&test));
+        assert!(!welcome_open(&mut test));
+    }
+
     #[test]
     fn the_welcome_guide_closes_with_escape_and_comes_back_from_help() {
         let mut test = onboarding_test("welcome-escape", false);
