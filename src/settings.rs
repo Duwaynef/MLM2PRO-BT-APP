@@ -1092,17 +1092,6 @@ impl PreloadMode {
         }
     }
 
-    /// The short name the closed drop-down shows beside the angle buttons:
-    /// the row keeps its line at every window width.
-    pub fn short_label(self) -> &'static str {
-        match self {
-            PreloadMode::NoPreload => "No preload",
-            PreloadMode::QuarterFull => "Quarter size",
-            PreloadMode::SmallCompact => "Small, compact",
-            PreloadMode::Preload512 => "512 MB",
-            PreloadMode::FullFrame => "Full frame",
-        }
-    }
 
     /// What the choice does, for the drop-down's hover.
     pub fn hint(self) -> &'static str {

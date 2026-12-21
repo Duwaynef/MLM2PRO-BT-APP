@@ -313,16 +313,12 @@ fn shot_replays_tab_only_shows_where_videos_are_stored() {
     let shown = texts(&output);
     let dir = w.ctx.shots_dir().display().to_string();
     assert!(shown.iter().any(|t| t == "No shot replays yet."));
-    assert!(shown.iter().any(|t| t == &dir), "{dir} not shown");
-    // The directory is shown — that is this test's whole point — and its
-    // name carries the process id, which once was 9012, one of the forbidden
-    // numbers below. The scan is for every other text on the tab.
+    // The storage location is the "Saved in" link's hover, not page text.
+    assert!(shown.iter().any(|t| t == "Saved in"), "{shown:?}");
+    assert!(!shown.iter().any(|t| t == &dir), "{dir} is hover text only");
     for t in &shown {
         assert!(
-            t == &dir
-                || (!t.contains("9012")
-                    && !t.contains("ZMQFileTransfer")
-                    && !t.contains("64646")),
+            !t.contains("9012") && !t.contains("ZMQFileTransfer") && !t.contains("64646"),
             "technical text shown: {t}"
         );
     }

@@ -18,6 +18,9 @@ pub struct ReplayBrowser {
     /// The stats band's own state: its Customize popup and its drag, held
     /// here so the host window's top bar and the band share one popup.
     stats_controls: crate::ui::replay_stats::StatsControls,
+    /// The top bar's picker chose another shot: the next [`Self::ui`] points
+    /// the player at it.
+    switch_pending: bool,
 }
 
 impl ReplayBrowser {
@@ -31,26 +34,39 @@ impl ReplayBrowser {
         self.player.comparing()
     }
 
-    /// The host window's top bar Compare control for this page: every saved
-    /// shot with clips beside the selected one; the pick starts or stops the
-    /// comparing, and [`ReplayBrowser::ui`] feeds it to the player.
-    pub fn render_compare_control(&mut self, ui: &mut egui::Ui, ui_state: &UiState) {
-        let selected = self.shot.as_deref();
+    /// The host window's top bar controls for this page, left side: the shot
+    /// picker with Older / Newer and "n of m", then the "Saved in" link. A
+    /// pick is applied by the next [`ReplayBrowser::ui`].
+    pub fn render_shot_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ui_state: &UiState,
+        shots_dir: &Path,
+    ) {
         let candidates: Vec<&StoredShot> = ui_state
             .shot_store
             .iter()
-            .filter(|s| s.video_count() > 0 && Some(s.id.as_str()) != selected)
+            .filter(|s| s.video_count() > 0)
             .collect();
-        match crate::ui::replay_player::render_compare_button(
-            ui,
-            &candidates,
-            self.compare_with.as_deref(),
-            "compare_menu_shot_replays",
-        ) {
-            crate::ui::replay_player::ComparePick::Start(id) => self.compare_with = Some(id),
-            crate::ui::replay_player::ComparePick::Stop => self.compare_with = None,
-            crate::ui::replay_player::ComparePick::None => {}
+        if !candidates.is_empty() {
+            let selected = self.shot.as_deref();
+            let current = candidates
+                .iter()
+                .position(|s| Some(s.id.as_str()) == selected)
+                .unwrap_or(0);
+            let picked = shot_picker(ui, &candidates, current);
+            if picked != current {
+                self.shot = Some(candidates[picked].id.clone());
+                self.switch_pending = true;
+            }
         }
+        saved_in_link(ui, shots_dir);
+    }
+
+    /// The playback hamburger menu (video RAM / scrub preload, Lossless) for
+    /// the host window's top bar.
+    pub fn render_playback_menu(&mut self, ui: &mut egui::Ui) {
+        self.player.render_playback_menu(ui, "playback_menu_shot_replays");
     }
 
     /// See [`ReplayPlayer::take_picked_preload`].
@@ -88,7 +104,6 @@ impl ReplayBrowser {
             self.player.close();
             ui.add_space(8.0);
             ui.label(egui::RichText::new("No shot replays yet.").strong());
-            storage_location(ui, shots_dir);
             // Better known before the first shot than after it.
             if self.player.ffmpeg_missing() {
                 ui.separator();
@@ -118,11 +133,9 @@ impl ReplayBrowser {
             .iter()
             .position(|s| Some(s.id.as_str()) == selected);
         let current = current.unwrap_or(0);
-        let picked = shot_picker(ui, &candidates, current, shots_dir);
-
-        let shot = candidates[picked];
-        if picked != current {
-            self.shot = Some(shot.id.clone());
+        let shot = candidates[current];
+        // The top bar's picker chose it (it already set `self.shot`).
+        if std::mem::take(&mut self.switch_pending) {
             self.player.configure_for_shot(shot);
             self.player.restart_from_zero(shot, shots_dir);
         }
@@ -138,29 +151,45 @@ impl ReplayBrowser {
         }
         self.player
             .set_overlays(ui_state.settings.video.overlay_toggles());
-        self.player.show(
+        // The Compare control sits at the right end of the angle row: every
+        // saved shot with clips beside the shown one.
+        let others: Vec<&StoredShot> = candidates
+            .iter()
+            .copied()
+            .filter(|s| s.id != shot.id)
+            .collect();
+        let mut compare_with = self.compare_with.clone();
+        let mut compare_ui = |ui: &mut egui::Ui| {
+            match crate::ui::replay_player::render_compare_button(
+                ui,
+                &others,
+                compare_with.as_deref(),
+                "compare_menu_shot_replays",
+            ) {
+                crate::ui::replay_player::ComparePick::Start(id) => compare_with = Some(id),
+                crate::ui::replay_player::ComparePick::Stop => compare_with = None,
+                crate::ui::replay_player::ComparePick::None => {}
+            }
+        };
+        self.player.show_with(
             ui,
             shot,
             shots_dir,
             "inline_replay",
             &ui_state.settings.video.replay_stats,
+            Some(&mut compare_ui),
         );
+        self.compare_with = compare_with;
     }
 }
 
 /// Which of `shots` (newest first) to show. Returns its index.
-fn shot_picker(
-    ui: &mut egui::Ui,
-    shots: &[&StoredShot],
-    current: usize,
-    shots_dir: &Path,
-) -> usize {
+fn shot_picker(ui: &mut egui::Ui, shots: &[&StoredShot], current: usize) -> usize {
     let mut picked = current;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Shot:").strong());
+    ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt("inline_replay_shot_picker")
             .selected_text(shots[current].label())
-            .width(300.0)
+            .width(170.0)
             .show_ui(ui, |ui| {
                 for (i, shot) in shots.iter().enumerate() {
                     let label = ui.selectable_label(i == current, shot.label());
@@ -179,20 +208,52 @@ fn shot_picker(
         }
         ui.weak(format!("{} of {}", current + 1, shots.len()));
     });
-    storage_location(ui, shots_dir);
     picked
 }
 
-/// Where shot replay videos are saved, as selectable text.
-fn storage_location(ui: &mut egui::Ui, shots_dir: &Path) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Saved in:").weak());
-        ui.add(
-            egui::Label::new(egui::RichText::new(shots_dir.display().to_string()).monospace())
-                .truncate()
-                .selectable(true),
-        );
-    });
+/// Where shot replay videos are saved: a folder icon and "Saved in", the
+/// location on hover, a click opens the folder.
+pub(crate) fn saved_in_link(ui: &mut egui::Ui, shots_dir: &Path) -> egui::Response {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().weak_text_color();
+    let galley = ui.painter().layout_no_wrap("Saved in".to_string(), font, color);
+    let icon_w = 16.0;
+    let size = egui::vec2(icon_w + 4.0 + galley.size().x, galley.size().y.max(16.0));
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let color = if resp.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        color
+    };
+    // A small folder: a tab on top of a body.
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.min.x + icon_w / 2.0, rect.center().y),
+        egui::vec2(icon_w, 11.0),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(
+        egui::Rect::from_min_size(icon.min - egui::vec2(0.0, 2.0), egui::vec2(6.0, 3.0)),
+        1.0,
+        color,
+    );
+    painter.rect_stroke(
+        icon,
+        1.5,
+        egui::Stroke::new(1.5_f32, color),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(rect.min.x + icon_w + 4.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Shot videos are saved in {}\nClick to open the folder", shots_dir.display()));
+    if resp.clicked() {
+        let _ = crate::external::open_path(None, shots_dir);
+    }
+    resp
 }
 
 #[cfg(test)]
@@ -287,7 +348,11 @@ mod tests {
                     ..Default::default()
                 };
                 let output = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| browser.ui(ui, state, &dir));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        // The host's top bar carries the shot controls.
+                        browser.render_shot_controls(ui, state, &dir);
+                        browser.ui(ui, state, &dir);
+                    });
                 });
                 let shapes = output.shapes.iter();
                 texts = shapes
@@ -478,7 +543,6 @@ mod tests {
                 };
                 let output = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        browser.render_compare_control(ui, state);
                         browser.ui(ui, state, &dir);
                     });
                 });
@@ -518,6 +582,78 @@ mod tests {
             "{texts:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The layout of the page and its host's top bar: the shot picker, Older
+    /// / Newer and the "Saved in" link are top bar controls; Compare sits on
+    /// the angle row; Lossless and the video RAM choice are not on the page
+    /// but in the hamburger menu.
+    #[test]
+    fn the_replay_layout_moves_the_controls_to_the_top_bar_and_menu() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("browser-layout");
+        let dir = temp_guard.path().to_path_buf();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = SharedContext::new_in_dir(dir.clone(), tx).snapshot();
+        state.shot_store = vec![stored(2, 2), stored(1, 2)].into();
+        put_clip_files(&state.shot_store, &dir);
+        let ctx = egui::Context::default();
+        let app = &state.settings.application_settings;
+        crate::ui::theme::apply(&ctx, crate::ui::theme::theme_key(app));
+        let mut browser = ReplayBrowser::default();
+        let run = |browser: &mut ReplayBrowser, menu: bool| {
+            let mut out: Vec<String> = Vec::new();
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1080.0, 760.0),
+                    )),
+                    ..Default::default()
+                };
+                let texts_of = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+                    shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        browser.render_shot_controls(ui, &state, &dir);
+                        if menu {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::new("playback_menu_shot_replays"),
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(900.0, 10.0),
+                                        egui::vec2(34.0, 20.0),
+                                    ),
+                                )
+                            });
+                            browser.render_playback_menu(ui);
+                        }
+                        browser.ui(ui, &state, &dir);
+                    });
+                });
+                out = texts_of(&output.shapes);
+            }
+            out
+        };
+        let all = run(&mut browser, false);
+        for wanted in ["Older", "Newer", "1 of 2", "Saved in", "Compare", "Shot Vision"] {
+            assert!(all.iter().any(|t| t == wanted), "{wanted}: {all:?}");
+        }
+        for gone in ["Lossless", "Saved in:", "Shot:"] {
+            assert!(!all.iter().any(|t| t == gone), "{gone} is not on the page: {all:?}");
+        }
+        // The hamburger menu carries them.
+        let open = run(&mut browser, true);
+        for wanted in ["Lossless", "Video memory (scrub preload)"] {
+            assert!(open.iter().any(|t| t == wanted), "{wanted}: {open:?}");
+        }
+        browser.stop();
     }
 
     #[test]

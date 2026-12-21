@@ -966,6 +966,7 @@ impl ReplayPlayer {
     /// Everything about a shot: its numbers, the angles, the video and its
     /// controls. All replay windows show this. `stats` is the shared stats
     /// band setting of both replay windows.
+    #[cfg(test)]
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -973,6 +974,20 @@ impl ReplayPlayer {
         shots_dir: &Path,
         id_prefix: &str,
         stats: &crate::settings::ReplayStatsSettings,
+    ) {
+        self.show_with(ui, shot, shots_dir, id_prefix, stats, None);
+    }
+
+    /// [`Self::show`] with a host control (the Compare button) drawn at the
+    /// right end of the angle row.
+    pub(crate) fn show_with(
+        &mut self,
+        ui: &mut egui::Ui,
+        shot: &StoredShot,
+        shots_dir: &Path,
+        id_prefix: &str,
+        stats: &crate::settings::ReplayStatsSettings,
+        angle_row_extra: Option<&mut dyn FnMut(&mut egui::Ui)>,
     ) {
         if self.ffmpeg_missing() {
             // Clips opened now would stay unreadable after FFmpeg is installed.
@@ -998,7 +1013,7 @@ impl ReplayPlayer {
             crate::ui::replay_stats::render_band(ui, shot, stats);
         }
         ui.add_space(6.0);
-        self.render_angle_bar(ui, shot, shots_dir, id_prefix);
+        self.render_angle_bar(ui, shot, shots_dir, id_prefix, angle_row_extra);
         ui.separator();
         if self.render_tiles(ui, id_prefix, shot) {
             self.toggle_play(shot, shots_dir);
@@ -1925,7 +1940,9 @@ impl ReplayPlayer {
         shot: &StoredShot,
         shots_dir: &Path,
         id_prefix: &str,
+        extra: Option<&mut dyn FnMut(&mut egui::Ui)>,
     ) {
+        let _ = id_prefix;
         let palette = theme::Palette::of(ui.ctx());
         let comparing = self.compare.is_some();
         ui.horizontal(|ui| {
@@ -2028,49 +2045,101 @@ impl ReplayPlayer {
                 }
             }
             });
-            // The preload drop-down and the lossless check sit at the row's
+            // The host's own control (the Compare button) sits at the row's
             // far right: the angle buttons and the clip info stay on the
-            // left, the scrub bar and the transport keep their whole space,
-            // and at narrow widths the controls wrap nothing — their labels
-            // stay short enough for the row's own line.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut chosen = None;
-                egui::ComboBox::from_id_salt(format!("preload_mode_{id_prefix}"))
-                    .selected_text(self.preload.short_label())
-                    .show_ui(ui, |ui| {
+            // left, the scrub bar and the transport keep their whole space.
+            if let Some(extra) = extra {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    extra(ui);
+                });
+            }
+        });
+    }
+
+    /// The playback hamburger menu of the replay top bars: the hamburger
+    /// button and, under it, the video RAM / scrub preload choice and the
+    /// **Lossless** switch — the two controls that used to sit on the angle
+    /// row. The picks reach the window through [`Self::take_picked_preload`]
+    /// and [`Self::take_picked_lossless`]. The menu floats in an Area (the
+    /// Compare list's own pattern): Escape or a press that completes outside
+    /// it closes it.
+    pub(crate) fn render_playback_menu(&mut self, ui: &mut egui::Ui, menu_id: &str) {
+        let resp = ui.add(egui::Button::new("").min_size(egui::vec2(PLAYBACK_MENU_BUTTON_W, 0.0)));
+        theme::draw_menu_icon(
+            ui.painter(),
+            resp.rect,
+            ui.ctx().style().visuals.strong_text_color(),
+        );
+        let resp = resp.on_hover_text("Video memory (scrub preload) and Lossless compression");
+        let key = egui::Id::new(menu_id);
+        if resp.clicked() {
+            ui.ctx().data_mut(|d| {
+                if d.get_temp::<egui::Rect>(key).is_some() {
+                    d.remove::<egui::Rect>(key);
+                } else {
+                    d.insert_temp(key, resp.rect);
+                }
+            });
+        }
+        let Some(anchor) = ui.ctx().data(|d| d.get_temp::<egui::Rect>(key)) else {
+            return;
+        };
+        let screen = ui.ctx().screen_rect();
+        let pos = egui::pos2(
+            anchor
+                .min
+                .x
+                .min(screen.max.x - PLAYBACK_MENU_W - 8.0)
+                .max(screen.min.x + 8.0),
+            anchor.max.y + 4.0,
+        );
+        let mut menu_rect = egui::Rect::NOTHING;
+        egui::Area::new(key.with("area"))
+            .fixed_pos(pos)
+            .order(egui::Order::Tooltip)
+            .show(ui.ctx(), |ui| {
+                menu_rect = egui::Frame::popup(&ui.ctx().style())
+                    .show(ui, |ui| {
+                        ui.set_width(PLAYBACK_MENU_W);
+                        ui.weak("Video memory (scrub preload)")
+                            .on_hover_text("How scrubbing preloads frames. Playback always streams the file at full quality.");
                         for mode in PreloadMode::ALL {
                             if ui
                                 .selectable_label(mode == self.preload, mode.label())
                                 .on_hover_text(mode.hint())
                                 .clicked()
                             {
-                                chosen = Some(mode);
+                                self.picked_preload = Some(mode);
                             }
+                        }
+                        ui.separator();
+                        // Nothing to compress with no preload: the switch
+                        // stands still.
+                        let mut lossless_on = self.lossless;
+                        let check = ui
+                            .add_enabled(
+                                self.preload != PreloadMode::NoPreload,
+                                egui::Checkbox::new(&mut lossless_on, "Lossless"),
+                            )
+                            .on_hover_text(
+                                "Lossless compression: the held frames are stored compressed — the same pictures in less memory, decompressed for the frame shown.",
+                            );
+                        if check.clicked() && lossless_on != self.lossless {
+                            self.picked_lossless = Some(lossless_on);
                         }
                     })
                     .response
-                    .on_hover_text(
-                        "How scrubbing preloads frames. Playback always streams the file at full quality.",
-                    );
-                if let Some(mode) = chosen {
-                    self.picked_preload = Some(mode);
-                }
-                ui.add_space(8.0);
-                // Nothing to compress with no preload: the check stands still.
-                let mut lossless_on = self.lossless;
-                let check = ui
-                    .add_enabled(
-                        self.preload != PreloadMode::NoPreload,
-                        egui::Checkbox::new(&mut lossless_on, "Lossless"),
-                    )
-                    .on_hover_text(
-                        "Lossless compression: the held frames are stored compressed — the same pictures in less memory, decompressed for the frame shown.",
-                    );
-                if check.clicked() && lossless_on != self.lossless {
-                    self.picked_lossless = Some(lossless_on);
-                }
+                    .rect;
             });
+        // Close only when the click completes outside, never on the press.
+        let outside = ui.ctx().input(|i| {
+            let at = i.pointer.interact_pos().unwrap_or(egui::pos2(-99.0, -99.0));
+            i.key_pressed(egui::Key::Escape)
+                || (i.pointer.any_released() && !anchor.contains(at) && !menu_rect.contains(at))
         });
+        if outside {
+            ui.ctx().data_mut(|d| d.remove::<egui::Rect>(key));
+        }
     }
 
     /// The shape (width / height) each pane is laid out with: the slot's
@@ -2619,6 +2688,10 @@ fn shot_short(shot: &StoredShot) -> String {
         )
     }
 }
+
+/// Width of the playback hamburger button, and of its menu.
+const PLAYBACK_MENU_BUTTON_W: f32 = 34.0;
+const PLAYBACK_MENU_W: f32 = 230.0;
 
 /// What the top bar's Compare control asks for: the shot the user just
 /// picked to compare against, or whether to stop comparing.

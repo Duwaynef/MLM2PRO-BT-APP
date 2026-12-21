@@ -189,16 +189,19 @@ fn render_body(
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             let row_w = ui.available_width();
-            let title_max = (row_w - 460.0).max(60.0);
+            let title_max = (row_w - 560.0).max(60.0);
             let title = crate::ui::video_tiles::truncate_label(
                 &format!("Shot replay · {}", shot.id),
                 title_max,
             );
             ui.label(egui::RichText::new(title).strong().size(18.0));
+            crate::ui::replay_browser::saved_in_link(ui, &shots_dir);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Close").clicked() {
                     vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                // Video RAM / scrub preload and Lossless live in the menu.
+                state.player.render_playback_menu(ui, "playback_menu_replay_window");
                 if let Some(stats) = crate::ui::replay_stats::render_controls(
                     ui,
                     &ui_state.settings.video.replay_stats,
@@ -206,25 +209,6 @@ fn render_body(
                     overflow,
                 ) {
                     ctx.update_settings(|s| s.video.replay_stats = stats);
-                }
-                // The compare control, beside the stats controls: every
-                // saved shot with clips beside this one.
-                let candidates: Vec<&StoredShot> = ui_state
-                    .shot_store
-                    .iter()
-                    .filter(|s| s.video_count() > 0 && s.id != shot.id)
-                    .collect();
-                match crate::ui::replay_player::render_compare_button(
-                    ui,
-                    &candidates,
-                    state.compare_with.as_deref(),
-                    "compare_menu_replay_window",
-                ) {
-                    crate::ui::replay_player::ComparePick::Start(id) => {
-                        state.compare_with = Some(id)
-                    }
-                    crate::ui::replay_player::ComparePick::Stop => state.compare_with = None,
-                    crate::ui::replay_player::ComparePick::None => {}
                 }
             });
         },
@@ -244,13 +228,35 @@ fn render_body(
         state.compare_with = None;
     }
     state.player.set_overlays(ui_state.settings.video.overlay_toggles());
-    state.player.show(
+    // The Compare control sits at the right end of the angle row: every
+    // saved shot with clips beside this one.
+    let candidates: Vec<&StoredShot> = ui_state
+        .shot_store
+        .iter()
+        .filter(|s| s.video_count() > 0 && s.id != shot.id)
+        .collect();
+    let mut compare_with = state.compare_with.clone();
+    let mut compare_ui = |ui: &mut egui::Ui| {
+        match crate::ui::replay_player::render_compare_button(
+            ui,
+            &candidates,
+            compare_with.as_deref(),
+            "compare_menu_replay_window",
+        ) {
+            crate::ui::replay_player::ComparePick::Start(id) => compare_with = Some(id),
+            crate::ui::replay_player::ComparePick::Stop => compare_with = None,
+            crate::ui::replay_player::ComparePick::None => {}
+        }
+    };
+    state.player.show_with(
         ui,
         &shot,
         &shots_dir,
         "standalone_replay",
         &ui_state.settings.video.replay_stats,
+        Some(&mut compare_ui),
     );
+    state.compare_with = compare_with;
 }
 
 #[cfg(test)]

@@ -511,6 +511,11 @@ fn render_inner(
             {
                 vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            if state.tab == VideoTab::Replay {
+                // Shot selection, Older / Newer and "Saved in" live here.
+                let shots_dir = ctx.shots_dir();
+                state.replay.render_shot_controls(ui, ui_state, &shots_dir);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tabs = [
                     (VideoTab::Replay, "Shot Replays"),
@@ -538,8 +543,9 @@ fn render_inner(
                     ) {
                         ctx.update_settings(|s| s.video.replay_stats = stats);
                     }
-                    // The compare control, beside the stats controls.
-                    state.replay.render_compare_control(ui, ui_state);
+                    // The playback menu (video RAM, Lossless), beside the
+                    // stats controls.
+                    state.replay.render_playback_menu(ui);
                 }
             });
         },
