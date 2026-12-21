@@ -887,6 +887,10 @@ async fn run_with_registry(
                 // writer must not hold the exit), and so is every log line
                 // the teardown produced.
                 ctx.drain_shot_store_within(SHUTDOWN_DISCONNECT_TIMEOUT);
+                // Clips the user chose not to keep go with the run.
+                if ctx.get_settings().video.dont_keep_videos {
+                    ctx.apply_retention_at_boundary(true);
+                }
                 ctx.logger.flush_now();
                 break;
             }

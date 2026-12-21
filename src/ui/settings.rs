@@ -275,6 +275,9 @@ pub(super) const VIDEO_RESTORE: &[&str] = &[
     "/Video/AutoOpenShotReplay",
     "/Video/AutoLoadShotHistory",
     "/Video/GroupShotsBySession",
+    "/Video/DontKeepVideos",
+    "/Video/MaxSavedRounds",
+    "/Video/MaxStorageMb",
     "/Video/ReduceLiveVideo",
     "/Video/DecodeHardware",
     "/Video/EncodeHardware",
@@ -3175,6 +3178,29 @@ fn hw_detection_note(
     }
 }
 
+/// The round counts the "Keep Shots for" menu offers (`0` is all).
+pub(crate) const RETENTION_ROUNDS: [u32; 8] = [0, 1, 2, 3, 5, 10, 20, 50];
+/// The size limits the menu offers, in megabytes (`0` is none).
+pub(crate) const RETENTION_STORAGE_MB: [u64; 7] = [0, 500, 1024, 2048, 5120, 10240, 20480];
+
+pub(crate) fn retention_rounds_text(rounds: u32) -> String {
+    match rounds {
+        0 => "All Rounds".to_string(),
+        1 => "Last Round".to_string(),
+        n => format!("Last {n} Rounds"),
+    }
+}
+
+pub(crate) fn retention_storage_text(mb: u64) -> String {
+    if mb == 0 {
+        "Unlimited".to_string()
+    } else if mb >= 1024 && mb.is_multiple_of(1024) {
+        format!("{} GB", mb / 1024)
+    } else {
+        format!("{mb} MB")
+    }
+}
+
 fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // What happens to the shots' files. The rows that need a Rapsodo unit —
     // the video download ("Shot Vision" and "Impact Vision" clips), the
@@ -3206,6 +3232,113 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &mut app.undo,
         &["/Video/GroupShotsBySession"],
         "",
+    );
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.video.dont_keep_videos,
+                "Play Videos Without Keeping Them",
+            )
+            .on_hover_text(
+                "Shot videos play as usual during the session; their files are \
+                 deleted when the app closes, or at the next start after a \
+                 crash. The shot numbers stay. Off keeps every video.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/DontKeepVideos"],
+        "",
+    );
+    let rounds = app.settings_draft.video.max_saved_rounds;
+    let (_, slot) = setting_row(ui, "Keep Shots for:", |ui| {
+        combo(
+            ui,
+            "max_saved_rounds",
+            &retention_rounds_text(rounds),
+            form::MENU_WIDTH,
+            |ui| {
+                let mut options = RETENTION_ROUNDS.to_vec();
+                if !options.contains(&rounds) {
+                    options.push(rounds);
+                }
+                for option in options {
+                    if ui
+                        .selectable_value(
+                            &mut app.settings_draft.video.max_saved_rounds,
+                            option,
+                            retention_rounds_text(option),
+                        )
+                        .changed()
+                    {
+                        app.settings_dirty = true;
+                    }
+                }
+            },
+        );
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/MaxSavedRounds"],
+        "",
+    );
+    let storage = app.settings_draft.video.max_storage_mb;
+    let (_, slot) = setting_row(ui, "Storage Limit:", |ui| {
+        combo(
+            ui,
+            "max_storage_mb",
+            &retention_storage_text(storage),
+            form::MENU_WIDTH,
+            |ui| {
+                let mut options = RETENTION_STORAGE_MB.to_vec();
+                if !options.contains(&storage) {
+                    options.push(storage);
+                }
+                for option in options {
+                    if ui
+                        .selectable_value(
+                            &mut app.settings_draft.video.max_storage_mb,
+                            option,
+                            retention_storage_text(option),
+                        )
+                        .changed()
+                    {
+                        app.settings_dirty = true;
+                    }
+                }
+            },
+        );
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/MaxStorageMb"],
+        "",
+    );
+    note(
+        ui,
+        "The oldest rounds are deleted when a shot is saved. The round being played is never deleted.",
     );
     let (_, slot) = check_row(ui, |ui| {
         if ui
@@ -3958,6 +4091,9 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.video.auto_open_shot_replay = draft.video.auto_open_shot_replay;
     target.video.auto_load_shot_history = draft.video.auto_load_shot_history;
     target.video.group_shots_by_session = draft.video.group_shots_by_session;
+    target.video.dont_keep_videos = draft.video.dont_keep_videos;
+    target.video.max_saved_rounds = draft.video.max_saved_rounds;
+    target.video.max_storage_mb = draft.video.max_storage_mb;
     target.video.auto_resume_tilt_stream = draft.video.auto_resume_tilt_stream;
     target.video.reduce_live_video = draft.video.reduce_live_video;
     target.video.replay_as_popup = draft.video.replay_as_popup;
@@ -4716,6 +4852,9 @@ mod tests {
             "/Video/EncodeHardware",
             "/Video/AutoLoadShotHistory",
             "/Video/GroupShotsBySession",
+            "/Video/DontKeepVideos",
+            "/Video/MaxSavedRounds",
+            "/Video/MaxStorageMb",
             "/Video/ReduceLiveVideo",
             "/Video/ReplayAsPopup",
             "/Video/ReplayWaitForBoth",

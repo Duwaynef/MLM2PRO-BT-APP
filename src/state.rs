@@ -1214,6 +1214,7 @@ impl SharedContext {
         // be worked on while a queued write is still coming.
         self.drain_shot_store();
         let _io = self.shot_store_io.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_retention_locked(false, true);
         let shots_dir = self.shots_dir();
         if let Err(e) = std::fs::create_dir_all(&shots_dir) {
             self.logger.error(format!(
@@ -1330,6 +1331,78 @@ impl SharedContext {
             Err(e) => self.logger.error(format!("ShotStore: {e}")),
         }
         self.append_to_session_csv(&shots_dir, stored);
+        self.apply_retention_locked(false, false);
+    }
+
+    /// Run the retention settings on `shots/`: the round count and the size
+    /// cap, never touching the session being played. With `end_of_run` (clean
+    /// exit) or at startup, "play videos without keeping them" deletes the
+    /// clips too. Never panics: failures are logged and the app goes on.
+    /// The caller holds `shot_store_io`.
+    fn apply_retention_locked(&self, end_of_run: bool, startup: bool) {
+        let video = self.get_settings().video;
+        let shots_dir = self.shots_dir();
+        if !shots_dir.is_dir() {
+            return;
+        }
+        let active = (*self.session_id).to_string();
+        let run = || {
+            let mut report = shot_store::apply_retention(
+                &shots_dir,
+                video.max_saved_rounds,
+                video.max_storage_mb.saturating_mul(1024 * 1024),
+                Some(&active),
+            );
+            if video.dont_keep_videos && (end_of_run || startup) {
+                let keep = (!end_of_run).then_some(active.as_str());
+                report.videos_removed = shot_store::remove_all_videos(&shots_dir, keep);
+            }
+            report
+        };
+        let report = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(report) => report,
+            Err(_) => {
+                self.logger.error("ShotStore: retention cleanup failed (panic)");
+                return;
+            }
+        };
+        if report.is_empty() {
+            return;
+        }
+        self.logger.info(format!(
+            "ShotStore: retention removed {} round(s) with {} shot(s) and the clips of {} shot(s)",
+            report.rounds_removed,
+            report.shots_removed.len(),
+            report.videos_removed
+        ));
+        // The lists must not show shots that are gone, or clips that are.
+        let gone: HashSet<&str> = report.shots_removed.iter().map(String::as_str).collect();
+        if !gone.is_empty() || report.videos_removed > 0 {
+            let strip = report.videos_removed > 0;
+            self.update_ui(|ui| {
+                let clean = |list: &mut Vec<StoredShot>| {
+                    list.retain(|s| !gone.contains(s.id.as_str()));
+                    if strip && end_of_run {
+                        for s in list.iter_mut() {
+                            s.angle1 = None;
+                            s.angle2 = None;
+                        }
+                    }
+                };
+                clean(Arc::make_mut(&mut ui.shot_store));
+                if let Some(live) = ui.live_store.as_mut() {
+                    clean(Arc::make_mut(live));
+                }
+            });
+        }
+    }
+
+    /// Retention at startup (before the history is listed) and, with
+    /// `end_of_run`, at a clean exit.
+    pub fn apply_retention_at_boundary(&self, end_of_run: bool) {
+        self.drain_shot_store();
+        let _io = self.shot_store_io.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_retention_locked(end_of_run, !end_of_run);
     }
 
     /// The worker's half of a changed video flag: rewrite the shot's JSON.
@@ -1827,6 +1900,9 @@ impl SharedContext {
         };
         self.show_updated_shot(stored);
         self.discard_temp_clip(clip);
+        if attached.is_some() {
+            self.apply_retention_locked(false, false);
+        }
         attached
     }
 

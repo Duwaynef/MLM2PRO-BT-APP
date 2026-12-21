@@ -1443,6 +1443,18 @@ pub struct VideoSettings {
     pub auto_load_shot_history: bool,
     /// Store new shots in one folder per session instead of one per shot.
     pub group_shots_by_session: bool,
+    /// Play shot videos during the session but delete the clips when the
+    /// app closes (and on the next start after a crash). The shot numbers
+    /// stay. Off by default: every clip is kept.
+    pub dont_keep_videos: bool,
+    /// How many earlier rounds (sessions) to keep on disk besides the one
+    /// being played; the oldest are deleted when a shot is saved. `0` keeps
+    /// every round.
+    pub max_saved_rounds: u32,
+    /// Size cap of the shots folder in megabytes; the oldest rounds are
+    /// deleted until it fits (the round being played never is). `0` is no
+    /// cap.
+    pub max_storage_mb: u64,
     /// Open the Shot Replay window automatically when a new shot video has
     /// been downloaded and attached to its shot.
     pub auto_open_shot_replay: bool,
@@ -1856,6 +1868,9 @@ impl Default for VideoSettings {
             reduce_live_video: false,
             auto_load_shot_history: false,
             group_shots_by_session: true,
+            dont_keep_videos: false,
+            max_saved_rounds: 0,
+            max_storage_mb: 0,
             auto_open_shot_replay: true,
             auto_resume_tilt_stream: true,
             alignment_overlay_enabled: true,
@@ -2682,6 +2697,9 @@ pub fn setting_label(pointer: &str) -> String {
         "/Video/AutoOpenShotReplay" => "After Each Shot",
         "/Video/AutoLoadShotHistory" => "Load Previous Shots on Startup",
         "/Video/GroupShotsBySession" => "Save Each Session in Its Own Folder",
+        "/Video/DontKeepVideos" => "Play Videos Without Keeping Them",
+        "/Video/MaxSavedRounds" => "Keep Shots for",
+        "/Video/MaxStorageMb" => "Storage Limit",
         "/Video/ReduceLiveVideo" => "Reduce Live Video Quality",
         "/Video/DecodeHardware" => "Video Decode Hardware",
         "/Video/EncodeHardware" => "Video Encode Hardware",
@@ -3239,6 +3257,9 @@ pub(crate) mod distinctive {
         s.video.auto_open_shot_replay = false;
         s.video.auto_load_shot_history = true;
         s.video.group_shots_by_session = false;
+        s.video.dont_keep_videos = true;
+        s.video.max_saved_rounds = 5;
+        s.video.max_storage_mb = 2048;
         s.video.auto_resume_tilt_stream = false;
         s.video.alignment_overlay_enabled = false;
         s.video.preload_mode = PreloadMode::FullFrame;
@@ -4874,6 +4895,27 @@ mod tests {
     /// come from the fixture, or nobody would notice if it got lost. Settings
     /// added after version 0 belong in the list of exceptions.
     #[test]
+    fn retention_settings_default_to_keeping_everything_and_round_trip() {
+        let d = VideoSettings::default();
+        assert!(!d.dont_keep_videos);
+        assert_eq!((d.max_saved_rounds, d.max_storage_mb), (0, 0));
+        let mut custom = AppSettings::default();
+        custom.video.dont_keep_videos = true;
+        custom.video.max_saved_rounds = 7;
+        custom.video.max_storage_mb = 5120;
+        let json = serde_json::to_value(&custom).unwrap();
+        assert_eq!(json["Video"]["DontKeepVideos"], true);
+        assert_eq!(json["Video"]["MaxSavedRounds"], 7);
+        assert_eq!(json["Video"]["MaxStorageMb"], 5120);
+        let back: VideoSettings = serde_json::from_value(json["Video"].clone()).unwrap();
+        assert_eq!(back.max_storage_mb, 5120);
+        assert!(back.dont_keep_videos);
+        // An old file without the keys keeps everything.
+        let old: VideoSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old, VideoSettings::default());
+    }
+
+    #[test]
     fn flat_fixture_changes_every_setting() {
         const ADDED_LATER: &[&str] = &[
             "/ApplicationSettings/MainWindow",
@@ -4899,6 +4941,10 @@ mod tests {
             "/Video/AutoLoadShotHistory",
             "/Video/GroupShotsBySession",
             "/Video/AutoOpenShotReplay",
+            // Retention: keep everything by default.
+            "/Video/DontKeepVideos",
+            "/Video/MaxSavedRounds",
+            "/Video/MaxStorageMb",
             // The scrub preload mode arrived later; the old file keeps the
             // default, which is today's behaviour.
             "/Video/PreloadMode",
