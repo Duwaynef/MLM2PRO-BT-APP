@@ -228,6 +228,10 @@ pub struct Tray {
 impl Tray {
     /// Starts the tray; `None` (logged) when this system cannot show one.
     pub fn start(ctx: &egui::Context) -> Option<Self> {
+        // Test workers are not the main thread; macOS AppKit menus panic there.
+        if cfg!(test) {
+            return None;
+        }
         let (tx, rx) = mpsc::channel();
         let quit = Arc::new(AtomicBool::new(false));
         let view = TrayView::default();
