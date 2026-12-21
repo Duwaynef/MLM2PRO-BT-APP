@@ -3582,8 +3582,11 @@ mod tests {
         let temp_guard = crate::testdirs::TempDirGuard::new("late-join");
         let dir = temp_guard.path().to_path_buf();
         let (Some(swing), Some(impact)) = (
-            sample_clip(&dir, "join-swing", "320x240", 20, 25),
-            sample_clip(&dir, "join-impact", "240x320", 6, 3),
+            // Long clips (4 s and 5 s): the first must still be playing, and
+            // the second's pump still running, when a loaded runner finally
+            // reports the late attach. 0.8 s / 2 s clips ended first.
+            sample_clip(&dir, "join-swing", "320x240", 100, 25),
+            sample_clip(&dir, "join-impact", "240x320", 15, 3),
         ) else {
             let _ = std::fs::remove_dir_all(&dir);
             return;
