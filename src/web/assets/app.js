@@ -71,12 +71,27 @@ function applyPalette(palette, short, dark) {
     if (palette[key]) document.documentElement.style.setProperty(cssName, palette[key]);
   }
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  applyGlassTokens(palette, short);
   // Light mode is a CSS switch too: the category squares pick their
   // light-mode variants from it.
   document.documentElement.dataset.dark = dark ? "1" : "0";
   const surface = short ? palette.su : palette.surface;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta && surface) meta.content = surface;
+}
+
+// Apple Liquid Glass tokens, derived from the palette being painted: the
+// frosted surface (card and the stronger bar tint) and the specular edge
+// are mixes of the palette's own colours, never typed colours. The page's
+// CSS holds the same formulas, so a browser without this script is right.
+function applyGlassTokens(palette, short) {
+  const card = short ? palette.ca : palette.card;
+  const panel = short ? palette.pa : palette.panel;
+  const strong = short ? palette.sg : palette.strong;
+  const root = document.documentElement.style;
+  if (card) root.setProperty("--glass-bg", `color-mix(in srgb, ${card} 62%, transparent)`);
+  if (panel) root.setProperty("--glass-bg-strong", `color-mix(in srgb, ${panel} 78%, transparent)`);
+  if (strong) root.setProperty("--glass-edge", `color-mix(in srgb, ${strong} 28%, transparent)`);
 }
 
 function setTheme(theme) {
@@ -1982,10 +1997,42 @@ function deviceLook() {
       theme: raw && typeof raw.theme === "string" ? raw.theme : "pc",
       dark: raw && raw.dark === "light" ? "light" : "dark",
       level: raw && typeof raw.level === "string" ? raw.level : "auto",
+      style: raw && typeof raw.style === "string" ? raw.style : "pc",
     };
   } catch {
-    return { theme: "pc", dark: "dark", level: "auto" };
+    return { theme: "pc", dark: "dark", level: "auto", style: "pc" };
   }
+}
+
+// The six design style presets: the page's `data-style` values, in the
+// desktop's order. The computer's own style travels in `appearance.pc`
+// (`designStyle`); this device may carry its own ("Follow PC" is "pc").
+const DESIGN_STYLES = [
+  { id: "liquid-slate", label: "Liquid Slate" },
+  { id: "nordic-precision", label: "Nordic Precision" },
+  { id: "tour-broadcast", label: "Tour Broadcast" },
+  { id: "obsidian-glass", label: "Obsidian Glass" },
+  { id: "soft-studio", label: "Soft Studio" },
+  { id: "tactical-pro", label: "Tactical Pro" },
+];
+// Styles that wear Apple Liquid Glass (frosted cards, floating pill bar).
+const GLASS_STYLES = ["liquid-slate", "obsidian-glass", "soft-studio"];
+
+// Follow PC (the default, and the fallback for an unknown stored style)
+// paints the computer's style; any of the six paints its own.
+function resolveStyle(look, appearance) {
+  const known = (id) => DESIGN_STYLES.some((s) => s.id === id);
+  let id = look && known(look.style) ? look.style : "pc";
+  if (id === "pc") {
+    const pc = appearance && appearance.pc ? appearance.pc.designStyle : null;
+    id = known(pc) ? pc : "liquid-slate";
+  }
+  return { style: id, glass: GLASS_STYLES.includes(id) };
+}
+
+function applyStyle(resolved) {
+  document.documentElement.dataset.style = resolved.style;
+  document.documentElement.dataset.glass = resolved.glass ? "1" : "0";
 }
 
 function saveDeviceLook(next) {
@@ -2044,9 +2091,9 @@ function resolveLook(look, appearance) {
 // whenever it differs. The write happens only when the paint really moved,
 // not with every patch.
 let lastSavedPaint = "";
-function saveDevicePaint(palette, dark, level) {
+function saveDevicePaint(palette, dark, level, style) {
   try {
-    const next = JSON.stringify({ palette, dark, level });
+    const next = JSON.stringify({ palette, dark, level, style });
     if (next === lastSavedPaint) return;
     lastSavedPaint = next;
     localStorage.setItem(DEVICE_PAINT_KEY, next);
@@ -2063,6 +2110,7 @@ function applyStoredPaint() {
     if (typeof raw.level === "string") {
       document.documentElement.dataset.level = raw.level.toLowerCase();
     }
+    if (raw.style) applyStyle(resolveStyle({ style: raw.style }, null));
   } catch {
     // Nothing stored yet, or damaged: the default paint stays until the
     // read model arrives.
@@ -2079,11 +2127,14 @@ function applyLook() {
   if (resolved) {
     applyPalette(resolved.palette, true, resolved.dark);
     document.documentElement.dataset.level = resolved.level.toLowerCase();
-    saveDevicePaint(resolved.palette, resolved.dark, resolved.level);
+    const styled = resolveStyle(deviceLook(), state.appearance);
+    applyStyle(styled);
+    saveDevicePaint(resolved.palette, resolved.dark, resolved.level, styled.style);
   } else if (state.theme) {
     // The read model carries no appearance (it always does in this build):
     // the computer's own palette is the page's look.
     setTheme(state.theme);
+    applyStyle(resolveStyle(deviceLook(), state.appearance));
     if (state.theme.high_contrast) document.documentElement.dataset.level = "high";
   }
 }
@@ -2124,6 +2175,10 @@ function renderDeviceLook() {
       ...appearance.builtin.map((t) => ({ value: t.id, label: t.label })),
       ...appearance.custom.map((t) => ({ value: t.id, label: t.label })),
     ]);
+    rebuildSelect($("device-style"), [
+      { value: "pc", label: "Follow PC" },
+      ...DESIGN_STYLES.map((s) => ({ value: s.id, label: s.label })),
+    ]);
     rebuildSelect(contrastSelect, [
       { value: "auto", label: "Auto" },
       ...appearance.levels.map((l) => ({ value: l.id, label: l.label })),
@@ -2144,8 +2199,13 @@ function renderDeviceLook() {
     changed = true;
   }
   if (changed) saveDeviceLook(look);
+  if (look.style !== "pc" && !DESIGN_STYLES.some((s) => s.id === look.style)) {
+    look.style = "pc";
+    saveDeviceLook(look);
+  }
   themeSelect.value = look.theme;
   contrastSelect.value = look.level;
+  $("device-style").value = look.style;
   // The dark-or-light row belongs to a built-in theme the device picked
   // itself: "Same as PC" follows the computer, a custom slot follows its
   // background's luminance.
@@ -2157,6 +2217,7 @@ function renderDeviceLook() {
     ["device-theme", "device-theme-value"],
     ["device-dark", "device-dark-value"],
     ["device-contrast", "device-contrast-value"],
+    ["device-style", "device-style-value"],
   ]) {
     const sel = $(selId);
     const val = $(valId);
@@ -2180,6 +2241,13 @@ $("device-dark").addEventListener("change", () => {
   const next = deviceLook();
   next.dark = $("device-dark").value === "light" ? "light" : "dark";
   saveDeviceLook(next);
+  applyLook();
+});
+$("device-style").addEventListener("change", () => {
+  const next = deviceLook();
+  next.style = $("device-style").value;
+  saveDeviceLook(next);
+  renderDeviceLook();
   applyLook();
 });
 $("device-contrast").addEventListener("change", () => {

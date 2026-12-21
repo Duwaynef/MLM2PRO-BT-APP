@@ -35,6 +35,32 @@
   --safe-left: env(safe-area-inset-left, 0px);
   /* The fixed bottom bar's height: the body pads the content clear of it. */
   --tabbar: 62px;
+  /* Content colours the theme does not own: the video letterbox and the
+     ink drawn over it. Everything else below derives from the palette. */
+  --video-bg: #000000;
+  --video-ink: #ffffff;
+  /* Derived from the palette, never typed: the idle grey of a status bar,
+     and the ink on a state-coloured fill (dark mode: the page colour, light
+     mode: the strong text colour, so it reads on both). */
+  --idle: color-mix(in srgb, var(--muted) 70%, var(--panel));
+  --state-ink: var(--surface);
+  /* Style preset tokens (html[data-style] overrides them below). */
+  --r-card: 12px;
+  --r-ctl: 10px;
+  --hair: 1px;
+  --pad-card: 12px;
+  --gap-card: 12px;
+  --numeral: normal;
+  --card-shadow: none;
+  /* Apple Liquid Glass, derived from the active palette. app.js refreshes
+     the three colours from the palette it paints; these are the same
+     formulas, so the CSS is right before the script runs. */
+  --glass-bg: color-mix(in srgb, var(--card) 62%, transparent);
+  --glass-bg-strong: color-mix(in srgb, var(--panel) 78%, transparent);
+  --glass-edge: color-mix(in srgb, var(--strong) 28%, transparent);
+  --glass-blur: 22px;
+  --glass-saturate: 1.6;
+  --glass-shadow: color-mix(in srgb, var(--video-bg) 28%, transparent);
 }
 
 * { box-sizing: border-box; }
@@ -214,24 +240,24 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   border-radius: 8px;
   padding: 8px 12px;
   margin-bottom: 8px;
-  color: #fff;
+  color: var(--video-ink);
   font-size: 17px;
   font-weight: 750;
   letter-spacing: 0.02em;
-  background: #788496;
+  background: var(--idle);
   /* One line always: a status that does not fit truncates with an ellipsis
      and the title carries the whole text on hover; the card never grows. */
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.status-banner.ok { background: var(--ok); color: #06170f; }
-.status-banner.warn { background: var(--warn); color: #241a05; }
-.status-banner.off { background: var(--warn); color: #241a05; }
-.status-banner.danger { background: var(--danger); color: #fff; }
+.status-banner.ok { background: var(--ok); color: var(--state-ink); }
+.status-banner.warn { background: var(--warn); color: var(--state-ink); }
+.status-banner.off { background: var(--warn); color: var(--state-ink); }
+.status-banner.danger { background: var(--danger); color: var(--on-accent); }
 /* Connecting keeps the desktop's own blue-grey, not the idle grey. */
-.status-banner.connecting { background: #788496; color: #fff; }
-.status-banner.idle { background: #788496; color: #fff; }
+.status-banner.connecting { background: var(--idle); color: var(--video-ink); }
+.status-banner.idle { background: var(--idle); color: var(--video-ink); }
 
 /* The static boot line and the lost banner: full-width rows at the top of
    the page. The boot line is visible without any JavaScript until the
@@ -268,7 +294,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   white-space: nowrap;
 }
 .pill.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.pill.armed { background: var(--ok); border-color: var(--ok); color: #06170f; }
+.pill.armed { background: var(--ok); border-color: var(--ok); color: var(--state-ink); }
 /* The charging bolt beside the battery, like the desktop badge: shown only
    while the unit charges, its title says the charging state's own words. */
 .pill.charge {
@@ -277,7 +303,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   color: var(--ok-text, var(--ok));
 }
 .pill.charge[hidden] { display: none; }
-.pill.warn { background: var(--warn); border-color: var(--warn); color: #241a05; }
+.pill.warn { background: var(--warn); border-color: var(--warn); color: var(--state-ink); }
 
 .button-row { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .button-row.small .button { min-height: 44px; font-size: 16px; padding: 6px 12px; }
@@ -301,7 +327,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 /* A disabled coloured button greys out exactly like a plain one. */
 .button.primary:disabled, .button.ok:disabled { background: var(--button); border-color: var(--border); color: var(--strong); }
 .button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.button.ok { background: var(--ok); border-color: var(--ok); color: #06170f; }
+.button.ok { background: var(--ok); border-color: var(--ok); color: var(--state-ink); }
 .button.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .choices { display: grid; gap: 6px; margin-top: 8px; }
@@ -527,19 +553,19 @@ input[type="checkbox"]:checked::after {
   z-index: 80;
   max-width: min(92vw, 560px);
   background: var(--danger);
-  color: #fff;
+  color: var(--video-ink);
   border-radius: 10px;
   padding: 10px 14px;
   font-size: 15px;
   font-weight: 650;
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--video-bg) 50%, transparent);
 }
 
 .modal {
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: rgba(0, 0, 0, 0.78);
+  background: color-mix(in srgb, var(--video-bg) 78%, transparent);
   display: grid;
   place-items: center;
   padding: max(10px, var(--safe-top)) max(10px, var(--safe-right)) max(10px, var(--safe-bottom)) max(10px, var(--safe-left));
@@ -560,7 +586,7 @@ video {
   width: 100%;
   max-height: 56vh;
   max-height: 56dvh;
-  background: #000;
+  background: var(--video-bg);
   border-radius: 8px;
   object-fit: contain;
 }
@@ -569,7 +595,7 @@ video {
    be, the scrub bar under it (frame number at its right end) and one slim
    control row under that. On a short landscape phone the bar overlays the
    picture, translucent, and hides after 3 s without touch. ── */
-.video-modal { padding: 0; background: #000; }
+.video-modal { padding: 0; background: var(--video-bg); }
 .video-modal .modal-card {
   width: 100%;
   height: 100vh;
@@ -581,7 +607,7 @@ video {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  background: #000;
+  background: var(--video-bg);
 }
 .video-modal video {
   flex: 1 1 auto;
@@ -590,7 +616,7 @@ video {
   width: 100%;
   border-radius: 0;
   object-fit: contain;
-  background: #000;
+  background: var(--video-bg);
 }
 .video-title {
   position: absolute;
@@ -600,8 +626,8 @@ video {
   margin: 0;
   padding: 4px 10px;
   border-radius: 10px;
-  background: rgba(0, 0, 0, 0.55);
-  color: #fff;
+  background: color-mix(in srgb, var(--video-bg) 55%, transparent);
+  color: var(--video-ink);
   font-size: 14px;
 }
 .video-x {
@@ -613,8 +639,8 @@ video {
   min-height: 44px;
   border: 0;
   border-radius: 10px;
-  background: rgba(0, 0, 0, 0.55);
-  color: #fff;
+  background: color-mix(in srgb, var(--video-bg) 55%, transparent);
+  color: var(--video-ink);
   font-size: 20px;
   line-height: 1;
 }
@@ -763,11 +789,11 @@ video {
     left: 0;
     right: 0;
     bottom: 0;
-    background: rgba(8, 10, 14, 0.62);
+    background: color-mix(in srgb, var(--video-bg) 62%, transparent);
     transition: opacity 0.25s ease;
   }
   .video-bottom.bar-hidden { opacity: 0; pointer-events: none; }
-  .video-bottom .frame-num { color: #cfd8e3; }
+  .video-bottom .frame-num { color: var(--strong); }
   /* The bar keeps its two slim rows over the picture — scrub above, controls
      and the angle row side by side — so the picture keeps its full size. */
   .video-bottom {
@@ -817,7 +843,7 @@ video {
   height: 88px;
   margin: -44px 0 0 -44px;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.55);
+  background: color-mix(in srgb, var(--video-bg) 55%, transparent);
   pointer-events: none;
   display: flex;
   align-items: center;
@@ -837,12 +863,12 @@ video {
   margin-left: 7px;
   border-top: 17px solid transparent;
   border-bottom: 17px solid transparent;
-  border-left: 28px solid #fff;
+  border-left: 28px solid var(--video-ink);
 }
 .video-flash.flash-pause::before {
   width: 26px;
   height: 30px;
-  background: linear-gradient(90deg, #fff 0 9px, transparent 9px 17px, #fff 17px 26px);
+  background: linear-gradient(90deg, var(--video-ink) 0 9px, transparent 9px 17px, var(--video-ink) 17px 26px);
 }
 @media (prefers-reduced-motion: reduce) {
   .video-modal .swipe-spring { transition: none; }
@@ -1119,7 +1145,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   margin: 6px 0 10px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: var(--panel, rgba(255, 255, 255, 0.06));
+  background: var(--panel);
   font-size: 13px;
   line-height: 1.45;
   white-space: pre-wrap;
@@ -1134,7 +1160,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.82);
+  background: color-mix(in srgb, var(--video-bg) 82%, transparent);
   padding: 24px;
 }
 .update-overlay[hidden] {
@@ -1144,8 +1170,8 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   width: min(420px, 100%);
   padding: 22px 20px;
   border-radius: 12px;
-  background: var(--card, #1c1f26);
-  color: var(--text, #e8eaf0);
+  background: var(--card);
+  color: var(--text);
   text-align: center;
 }
 .update-overlay-card h2 {
@@ -1160,14 +1186,14 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
 .update-bar {
   height: 8px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.14);
+  background: color-mix(in srgb, var(--strong) 14%, transparent);
   overflow: hidden;
 }
 .update-bar-fill {
   height: 100%;
   width: 0%;
   border-radius: 4px;
-  background: var(--accent, #4f8cff);
+  background: var(--accent);
   transition: width 0.3s ease;
 }
 .update-bar-fill.indeterminate {
@@ -1270,13 +1296,13 @@ html[data-cards="dots"] .card-dots {
   height: 26px;
   border-radius: 50%;
   /* The idle grey is the status banner's own, as is every other colour. */
-  background: #788496;
+  background: var(--idle);
   border: 1px solid var(--border);
 }
 .dot-circle.ok { background: var(--ok); border-color: var(--ok); }
 .dot-circle.warn { background: var(--warn); border-color: var(--warn); }
 .dot-circle.danger { background: var(--danger); border-color: var(--danger); }
-.dot-circle.connecting { background: #788496; }
+.dot-circle.connecting { background: var(--idle); }
 
 /* The popup: one section's card, the viewport's width at most, the page's
    card chrome kept (the host is bare) and the card's own controls scrolling
@@ -1302,8 +1328,8 @@ html[data-cards="dots"] .card-dots {
   min-height: 40px;
   border: 0;
   border-radius: 10px;
-  background: rgba(0, 0, 0, 0.35);
-  color: #fff;
+  background: color-mix(in srgb, var(--video-bg) 35%, transparent);
+  color: var(--video-ink);
   font-size: 18px;
   line-height: 1;
   cursor: pointer;
@@ -1474,6 +1500,7 @@ html[data-cards="dots"] .card-dots {
 /* Light mode: deeper hues so the white glyph and the tile keep their
    contrast on a light page; the high contrast level outlines the tile. */
 html[data-dark="0"] {
+  --state-ink: var(--strong);
   --cat-device: #59606f;
   --cat-monitor: #2273c0;
   --cat-sim: #6a4bc4;
@@ -1581,7 +1608,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   background: var(--on-accent);
   top: 2px;
   left: 2px;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 2px 4px color-mix(in srgb, var(--video-bg) 40%, transparent);
   transition: left 0.15s;
 }
 .set-switch.on { background: var(--accent); }
@@ -1883,4 +1910,91 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
 .set-reset-btn {
   background: none; border: 0; color: var(--accent); font: inherit;
   cursor: pointer; min-height: 44px; padding: 4px 10px; flex: none;
+}
+
+/* ── Design style presets (html[data-style], the PC's or this phone's own) ──
+   Each style moves only tokens: radii, hairline width, card padding and
+   gap, numeral style and the card's lift. Liquid Slate is the default. */
+html[data-style="nordic-precision"] {
+  --r-card: 6px; --r-ctl: 6px; --hair: 1px; --pad-card: 12px; --gap-card: 10px;
+  --numeral: tabular-nums;
+}
+html[data-style="tour-broadcast"] {
+  --r-card: 4px; --r-ctl: 4px; --hair: 2px; --pad-card: 14px; --gap-card: 10px;
+  --numeral: tabular-nums;
+}
+html[data-style="obsidian-glass"] {
+  --r-card: 18px; --r-ctl: 14px; --hair: 1px; --pad-card: 14px; --gap-card: 14px;
+  --numeral: proportional-nums;
+  --card-shadow: 0 8px 28px var(--glass-shadow);
+}
+html[data-style="soft-studio"] {
+  --r-card: 22px; --r-ctl: 16px; --hair: 0px; --pad-card: 16px; --gap-card: 16px;
+  --numeral: proportional-nums;
+  --card-shadow: 0 6px 20px var(--glass-shadow);
+}
+html[data-style="tactical-pro"] {
+  --r-card: 2px; --r-ctl: 2px; --hair: 1px; --pad-card: 8px; --gap-card: 8px;
+  --numeral: tabular-nums slashed-zero;
+}
+html[data-style] .card {
+  border-width: var(--hair);
+  border-radius: var(--r-card);
+  padding: var(--pad-card);
+  box-shadow: var(--card-shadow);
+}
+html[data-style] .grid { gap: var(--gap-card); }
+html[data-style] .button, html[data-style] .tab { border-radius: var(--r-ctl); }
+html[data-style] .metric-value, html[data-style] .status-banner, html[data-style] .pill {
+  font-variant-numeric: var(--numeral);
+}
+html[data-style] .status-banner { border-radius: var(--r-ctl); }
+
+/* ── Apple Liquid Glass: frosted cards, a floating pill tab bar and a
+   specular hairline along the top edge. On for the glass styles
+   (html[data-glass="1"], set by app.js). Every colour is a palette token. */
+html[data-glass="1"] { --tabbar: 78px; }
+html[data-glass="1"] .card {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border-color: var(--glass-edge);
+  box-shadow: inset 0 1px 0 var(--glass-edge), var(--card-shadow);
+}
+html[data-glass="1"] .tabbar {
+  left: max(12px, var(--safe-left));
+  right: max(12px, var(--safe-right));
+  bottom: max(8px, var(--safe-bottom));
+  padding: 5px 8px;
+  border: 1px solid var(--glass-edge);
+  border-radius: 999px;
+  background: var(--glass-bg-strong);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: inset 0 1px 0 var(--glass-edge), 0 10px 30px var(--glass-shadow);
+}
+html[data-glass="1"] .tab { border-radius: 999px; }
+html[data-glass="1"] .tab.selected { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+@media (max-height: 500px) {
+  html[data-glass="1"] { --tabbar: 62px; }
+}
+/* The clean opaque fallback: a device that asks for less transparency, or a
+   browser without backdrop-filter, gets solid palette surfaces. */
+@media (prefers-reduced-transparency: reduce) {
+  html[data-glass="1"] {
+    --glass-bg: var(--card);
+    --glass-bg-strong: var(--panel);
+    --glass-edge: var(--border);
+  }
+  html[data-glass="1"] .card, html[data-glass="1"] .tabbar {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  html[data-glass="1"] {
+    --glass-bg: var(--card);
+    --glass-bg-strong: var(--panel);
+    --glass-edge: var(--border);
+  }
 }

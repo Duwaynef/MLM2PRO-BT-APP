@@ -224,6 +224,24 @@ pub struct PcLookDto {
     pub theme: &'static str,
     pub dark: bool,
     pub level: &'static str,
+    /// The computer's active design style as the page's `data-style` value
+    /// (`liquid-slate`, `nordic-precision`, ...), so a device that follows
+    /// the PC paints the same style preset.
+    #[serde(rename = "designStyle")]
+    pub design_style: &'static str,
+}
+
+/// The page's `data-style` value of a design style.
+pub(crate) fn style_slug(style: crate::settings::DesignStyle) -> &'static str {
+    use crate::settings::DesignStyle;
+    match style {
+        DesignStyle::LiquidSlate => "liquid-slate",
+        DesignStyle::NordicPrecision => "nordic-precision",
+        DesignStyle::TourBroadcast => "tour-broadcast",
+        DesignStyle::ObsidianGlass => "obsidian-glass",
+        DesignStyle::SoftStudio => "soft-studio",
+        DesignStyle::TacticalPro => "tactical-pro",
+    }
 }
 
 /// One contrast level as the device's picker shows it.
@@ -1012,6 +1030,7 @@ pub(crate) fn appearance_dto(settings: &AppSettings) -> AppearanceDto {
             theme: app.theme.name(),
             dark: app.dark_theme,
             level: app.contrast_level.name(),
+            design_style: style_slug(app.design_style),
         },
         levels: ContrastLevel::ALL
             .iter()

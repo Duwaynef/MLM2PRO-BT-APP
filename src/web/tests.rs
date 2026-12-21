@@ -4626,3 +4626,107 @@ fn the_scrub_bar_maps_onto_the_playable_duration_and_clamps() {
     }
     assert!(!js.contains("(frame + 0.5) / clipFps()"), "old fps-only seek maths is back");
 }
+
+#[tokio::test]
+async fn the_design_style_travels_in_the_appearance_table() {
+    use crate::settings::DesignStyle;
+    let (ctx, _rx, _guard) = context("design-style");
+    let mut settings = ctx.get_settings();
+    let expected = [
+        (DesignStyle::LiquidSlate, "liquid-slate"),
+        (DesignStyle::NordicPrecision, "nordic-precision"),
+        (DesignStyle::TourBroadcast, "tour-broadcast"),
+        (DesignStyle::ObsidianGlass, "obsidian-glass"),
+        (DesignStyle::SoftStudio, "soft-studio"),
+        (DesignStyle::TacticalPro, "tactical-pro"),
+    ];
+    assert_eq!(expected.len(), DesignStyle::ALL.len());
+    let js = include_str!("assets/app.js");
+    for (style, slug) in expected {
+        settings.application_settings.design_style = style;
+        let appearance = super::dto::appearance_dto(&settings);
+        let json = serde_json::to_value(&appearance).unwrap();
+        assert_eq!(json["pc"]["designStyle"], slug);
+        assert!(js.contains(&format!("id: \"{slug}\"")), "{slug} missing in app.js");
+    }
+}
+
+#[test]
+fn the_styles_and_the_liquid_glass_are_live_css_with_a_solid_fallback() {
+    let css = include_str!("assets/app.css");
+    for slug in [
+        "nordic-precision",
+        "tour-broadcast",
+        "obsidian-glass",
+        "soft-studio",
+        "tactical-pro",
+    ] {
+        assert!(css.contains(&format!("html[data-style=\"{slug}\"]")), "{slug}");
+    }
+    for token in ["--glass-bg:", "--glass-bg-strong:", "--glass-edge:", "--glass-blur:", "--glass-saturate:"] {
+        assert!(css.contains(token), "{token}");
+    }
+    assert!(css.contains("html[data-glass=\"1\"] .tabbar"));
+    assert!(css.contains("border-radius: 999px"));
+    assert!(css.contains("inset 0 1px 0 var(--glass-edge)"));
+    let reduced = css
+        .split("@media (prefers-reduced-transparency: reduce)")
+        .nth(1)
+        .expect("reduced-transparency fallback");
+    let reduced = &reduced[..reduced.find("@supports").unwrap_or(reduced.len())];
+    assert!(reduced.contains("--glass-bg: var(--card)") && reduced.contains("backdrop-filter: none"));
+    assert!(css.contains("@supports not ((backdrop-filter: blur(1px))"));
+}
+
+#[test]
+fn the_page_css_outside_the_root_block_has_no_colour_literals() {
+    let css = include_str!("assets/app.css");
+    let mut bad = Vec::new();
+    for (n, line) in css.lines().enumerate() {
+        let t = line.trim_start();
+        // The root block and the category tiles define the palette's defaults.
+        if t.starts_with("--") {
+            continue;
+        }
+        let b = t.as_bytes();
+        let hex = (0..b.len()).any(|i| {
+            b[i] == b'#'
+                && b.get(i + 1..i + 4).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+                && t.contains(':')
+                && !t.starts_with('#')
+                && !t[..i].ends_with(|c: char| c.is_alphanumeric())
+        });
+        if hex || t.contains("rgba(") || t.contains("rgb(") {
+            bad.push((n + 1, t.to_string()));
+        }
+    }
+    assert!(bad.is_empty(), "colour literals in app.css: {bad:?}");
+}
+
+#[test]
+fn the_phone_follows_the_pc_style_or_keeps_its_own() {
+    let js = include_str!("assets/app.js");
+    let html = include_str!("assets/index.html");
+    // Follow PC is the stored default and the fallback; the six styles are listed.
+    assert!(js.contains("style: raw && typeof raw.style === \"string\" ? raw.style : \"pc\""));
+    assert!(js.contains("function resolveStyle(look, appearance)"));
+    assert!(js.contains("appearance.pc.designStyle"));
+    assert!(js.contains("{ value: \"pc\", label: \"Follow PC\" }"));
+    for label in [
+        "Liquid Slate",
+        "Nordic Precision",
+        "Tour Broadcast",
+        "Obsidian Glass",
+        "Soft Studio",
+        "Tactical Pro",
+    ] {
+        assert!(js.contains(&format!("label: \"{label}\"")), "{label}");
+    }
+    assert!(js.contains("document.documentElement.dataset.style = resolved.style"));
+    assert!(js.contains("function applyGlassTokens("));
+    assert!(html.contains("id=\"device-style\"") && html.contains("id=\"device-style-value\""));
+    // The device's choice lives in the device-look store, never in a PC write.
+    let block = js.split("function resolveStyle").nth(1).unwrap();
+    let block = &block[..block.find("function saveDeviceLook").unwrap_or(block.len()).min(900)];
+    assert!(!block.contains("action("));
+}
