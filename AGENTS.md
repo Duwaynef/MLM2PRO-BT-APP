@@ -7,6 +7,7 @@ The details are in `.agents/skills/`. **Before reading or changing an area below
 
 | Area | Skill |
 |---|---|
+| **Any color, theme token, card, toolbar, popup, menu, banner, badge, focus ring, window chrome, breakpoint, safe-area, type size or spacing on desktop or web; UI modernization / Liquid Glass** | **`ui-design-rules`** — `~/Projects/research/.agents/skills/ui-design-rules/SKILL.md` |
 | `settings.rs`, `settings_upgrade.rs`, Settings page, `form.rs` | `app-settings` |
 | `src/ui/`, windows, Home page, `src/video/` | `app-ui-shell` |
 | `src/web/` (phone and tablet page) | `tablet-web-page` |
@@ -37,6 +38,7 @@ The details are in `.agents/skills/`. **Before reading or changing an area below
 - While a Pureplay simulator is active (`UiState::pureplay_simulator_active()`), test shots, relay shots and external putting stay refused and only measured values are sent.
 - Never send the Kiyo Pro Ultra `exposure_time_absolute` or guessed commands.
 - Write the Square Golf driver from the protocol specification; never copy code from other connectors or vendor software (nor from the Pureplay repository). Square alignment is corrected in software, never stored in the unit.
+- **Theme ownership (see `ui-design-rules`):** app themes control 100% of GUI colors on desktop AND the phone/tablet page; desktop and mobile have separate theme settings except when the device is set to "Follow PC"; no hardcoded RGB/hex colors in UI views — every color comes from a semantic theme token.
 
 ## GUI rules
 - The Home cards (Simulator, launch monitor, Putting) have **never more than 2 rows of controls** under the status banner, in every state and at every window size. A new control takes a free cell; it never adds a row or a column.
