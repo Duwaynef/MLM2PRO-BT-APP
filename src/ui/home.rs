@@ -1156,7 +1156,8 @@ const SHOT_MENU_W: f32 = 190.0;
 const SHOT_MENU_SUB_W: f32 = 230.0;
 
 fn hamburger_button(ui: &mut egui::Ui) -> egui::Response {
-    let resp = ui.add(egui::Button::new("").min_size(egui::vec2(SHOT_MENU_BUTTON_W, 0.0)));
+    let h = ui.spacing().interact_size.y.max(26.0);
+    let resp = ui.add(egui::Button::new("").min_size(egui::vec2(SHOT_MENU_BUTTON_W, h)));
     theme::draw_menu_icon(
         ui.painter(),
         resp.rect,

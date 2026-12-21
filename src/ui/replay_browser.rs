@@ -211,7 +211,7 @@ fn shot_picker(ui: &mut egui::Ui, shots: &[&StoredShot], current: usize) -> usiz
     picked
 }
 
-/// Where shot replay videos are saved: a folder icon and "Saved in", the
+/// Where shot replay videos are saved: "Saved in" and a folder icon, the
 /// location on hover, a click opens the folder.
 pub(crate) fn saved_in_link(ui: &mut egui::Ui, shots_dir: &Path) -> egui::Response {
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -225,9 +225,9 @@ pub(crate) fn saved_in_link(ui: &mut egui::Ui, shots_dir: &Path) -> egui::Respon
     } else {
         color
     };
-    // A small folder: a tab on top of a body.
+    // A small folder: a tab on top of a body, after the text.
     let icon = egui::Rect::from_center_size(
-        egui::pos2(rect.min.x + icon_w / 2.0, rect.center().y),
+        egui::pos2(rect.max.x - icon_w / 2.0, rect.center().y),
         egui::vec2(icon_w, 11.0),
     );
     let painter = ui.painter();
@@ -243,7 +243,7 @@ pub(crate) fn saved_in_link(ui: &mut egui::Ui, shots_dir: &Path) -> egui::Respon
         egui::StrokeKind::Inside,
     );
     painter.galley(
-        egui::pos2(rect.min.x + icon_w + 4.0, rect.center().y - galley.size().y / 2.0),
+        egui::pos2(rect.min.x, rect.center().y - galley.size().y / 2.0),
         galley,
         color,
     );

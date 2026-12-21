@@ -537,9 +537,10 @@ impl AppShell {
         theme::focus_window(egui_ctx, replay_window::replay_viewport_id());
     }
 
-    /// The top bar's "Shot Window" button: open the Shot Replay window on the
-    /// newest shot instead of the standalone Last Shot window (whose code
-    /// stays). Without any shot there is nothing to replay and nothing opens.
+    /// Open the Shot Replay window on the newest shot (the top bar no longer
+    /// has a button for it). Without any shot there is nothing to replay and
+    /// nothing opens.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_last_shot_replay(&mut self, egui_ctx: &egui::Context) {
         let newest = self.ctx.read_ui(|ui| ui.shot_store.first().cloned());
         if let Some(shot) = newest {
@@ -1324,25 +1325,6 @@ impl eframe::App for AppShell {
                                         .clicked()
                                     {
                                         self.open_putting_window(egui_ctx);
-                                    }
-
-                                    // The Last Shot window's button, where the
-                                    // other window buttons live: same pill, same
-                                    // hover, same always-enabled condition the
-                                    // panel's old button had.
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Shot Window").strong(),
-                                            )
-                                            .corner_radius(14.0),
-                                        )
-                                        .on_hover_text(
-                                            "Open the Shot Replay window on the newest shot.",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.open_last_shot_replay(egui_ctx);
                                     }
 
                                     let cx = MonitorUiContext {
@@ -3526,8 +3508,12 @@ mod tests {
         test.resize(1280.0, 720.0);
         // Home: the top bar carries the window button beside the others and
         // the panel no longer carries its own.
-        assert!(has(&test, "Shot Window"), "the top bar carries Shot Window");
+        assert!(!has(&test, "Shot Window"), "the top bar has no Shot Window button");
         assert!(has(&test, "Putting Cam"), "beside the other window buttons");
+        assert!(
+            at(&test, "Alignment").min.x < at(&test, "Shot Replays").min.x,
+            "Alignment comes before Shot Replays"
+        );
         assert!(
             !has(&test, "Open in window"),
             "the panel's old button is gone"
@@ -3549,9 +3535,9 @@ mod tests {
         assert!(has(&test, "v"), "the chevron cycles back to Expanded");
         // Every page the other window buttons are on carries it too.
         { let pos = at(&test, "Settings").center(); click_at(&mut test, pos); }
-        assert!(has(&test, "Shot Window"), "the Settings page carries it");
+        assert!(!has(&test, "Shot Window"), "the Settings page has none");
         { let pos = at(&test, "Help").center(); click_at(&mut test, pos); }
-        assert!(has(&test, "Shot Window"), "the Help page carries it");
+        assert!(!has(&test, "Shot Window"), "the Help page has none");
         { let pos = at(&test, "Home").center(); click_at(&mut test, pos); }
         // The minimum window in every cards state: one toolbar row, nothing
         // pushed out of it.
@@ -3560,7 +3546,7 @@ mod tests {
             test.ctx.update_settings(|s| s.home_panels.cards_state = state);
             test.resize(960.0, 560.0);
             let bar = screen(&test);
-            for needle in ["Shot Window", "Putting Cam", "Home"] {
+            for needle in ["Putting Cam", "Home"] {
                 let (_, r) = bar
                     .iter()
                     .find(|(t, _)| t == needle)
@@ -3760,7 +3746,7 @@ mod tests {
             }
             let screen = test.screen.borrow();
             let (_, drawn, _) = &screen.windows[MAIN];
-            for needle in ["Shot Window", "Putting Cam", "Home"] {
+            for needle in ["Putting Cam", "Home"] {
                 let r = drawn
                     .iter()
                     .find(|d| d.text == needle)

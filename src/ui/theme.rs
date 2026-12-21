@@ -1067,10 +1067,13 @@ pub fn draw_restore_icon(painter: &egui::Painter, rect: egui::Rect, color: egui:
 /// `draw_*` icons: the egui font has no such glyph.
 pub fn draw_menu_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
     let c = rect.center();
-    let half_w = rect.height() * 0.22;
+    // A fixed size, so the icon is the same crisp 14 px mark in every button
+    // whatever its height; the y positions snap to whole pixels so the three
+    // lines stay sharp.
+    let half_w = 7.0_f32;
     let stroke = egui::Stroke::new(1.8_f32, color);
-    for dy in [-0.16_f32, 0.0, 0.16] {
-        let y = c.y + rect.height() * dy;
+    for dy in [-4.5_f32, 0.0, 4.5] {
+        let y = (c.y + dy).round();
         painter.line_segment(
             [egui::pos2(c.x - half_w, y), egui::pos2(c.x + half_w, y)],
             stroke,

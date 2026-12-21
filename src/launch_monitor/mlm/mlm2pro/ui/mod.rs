@@ -200,6 +200,15 @@ impl MonitorUiPanel for Mlm2ProPanel {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) {
+        // The bar is right-to-left: the first button added sits furthest
+        // right, so the bar reads Alignment, then Shot Replays.
+        self.tab_button(
+            ui,
+            cx.ctx,
+            VideoTab::Replay,
+            "Shot Replays",
+            "Watch saved shot videos in their own OS window",
+        );
         self.tab_button(
             ui,
             cx.ctx,
@@ -208,13 +217,6 @@ impl MonitorUiPanel for Mlm2ProPanel {
             "Opens Alignment in its own OS window:\n\
              line up and level the launch monitor\n\
              and check ball placement",
-        );
-        self.tab_button(
-            ui,
-            cx.ctx,
-            VideoTab::Replay,
-            "Shot Replays",
-            "Watch saved shot videos in their own OS window",
         );
     }
 
@@ -419,17 +421,17 @@ mod tests {
         };
 
         let (labels, open, tab) = click("Shot Replays");
-        assert_eq!(labels, ["Alignment", "Shot Replays (open)"]);
+        assert_eq!(labels, ["Shot Replays (open)", "Alignment"]);
         assert!(open && tab == VideoTab::Replay);
 
         let (labels, open, tab) = click("Alignment");
-        assert_eq!(labels, ["Alignment (open)", "Shot Replays"]);
+        assert_eq!(labels, ["Shot Replays", "Alignment (open)"]);
         assert!(open && tab == VideoTab::Alignment, "switched, not closed");
 
         let (_, open, _) = click("Shot Replays");
         assert!(open);
         let (labels, open, _) = click("Shot Replays (open)");
-        assert_eq!(labels, ["Alignment", "Shot Replays"]);
+        assert_eq!(labels, ["Shot Replays", "Alignment"]);
         assert!(!open);
 
         // Alignment does not come back on the tab used last.

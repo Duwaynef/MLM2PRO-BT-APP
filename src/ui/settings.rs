@@ -36,9 +36,6 @@ enum Section {
     Monitor(usize),
     Putting,
     Video,
-    /// The Home page's own cards: the two lists' density and where the
-    /// status cards live.
-    Home,
     Tablet,
     Debug,
 }
@@ -55,7 +52,6 @@ impl Section {
         all.extend(placed(SectionPlacement::AfterLaunchMonitor));
         all.extend([Self::Putting, Self::Video]);
         all.extend(placed(SectionPlacement::AfterVideo));
-        all.push(Self::Home);
         all.push(Self::Tablet);
         all.push(Self::Debug);
         all
@@ -69,7 +65,6 @@ impl Section {
             Self::Monitor(i) => app.monitor_panel.settings_sections()[i].title,
             Self::Putting => "Putting",
             Self::Video => "Video",
-            Self::Home => "Home",
             Self::Tablet => "Phone & Tablet Page",
             Self::Debug => "Debug",
         }
@@ -97,7 +92,6 @@ impl Section {
             }
             Self::Putting => render_putting(app, ui, state),
             Self::Video => render_video(app, ui, state),
-            Self::Home => render_home(app, ui, state),
             Self::Tablet => render_tablet(app, ui, state),
             Self::Debug => render_debug(app, ui, state),
         }
@@ -114,7 +108,6 @@ impl Section {
             Self::Monitor(i) => app.monitor_panel.settings_sections()[i].restore,
             Self::Putting => PUTTING_RESTORE,
             Self::Video => VIDEO_RESTORE,
-            Self::Home => HOME_RESTORE,
             Self::Tablet => TABLET_RESTORE,
             Self::Debug => DEBUG_RESTORE,
         }
@@ -141,6 +134,10 @@ pub(super) const APPLICATION_RESTORE: &[&str] = &[
     "/ApplicationSettings/ContrastLevel",
     "/ApplicationSettings/UiScalePercent",
     "/ApplicationSettings/HideTitleBar",
+    // The Home page's rows, under Appearance.
+    "/HomePanels/LastShotPanel/Density",
+    "/HomePanels/ShotsTable/Density",
+    "/HomePanels/CardsState",
     // The custom theme names (typed boxes have no row of their own restore
     // button; they count towards the section's "N changed" like the rest).
     "/ApplicationSettings/CustomThemes/0/Name",
@@ -177,12 +174,6 @@ pub(super) const PUTTING_RESTORE: &[&str] = &[
     "/Putting/KeepPuttingCamOnTop",
     "/Putting/HideExeLogs",
 ];
-pub(super) const HOME_RESTORE: &[&str] = &[
-    "/HomePanels/LastShotPanel/Density",
-    "/HomePanels/ShotsTable/Density",
-    "/HomePanels/CardsState",
-];
-
 /// The Home page's own rows: the two cards' density and where the status
 /// cards live. The value lists are edited in each card's own Customize
 /// popup, on the page they change.
@@ -370,6 +361,21 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             .selectable(false),
                         );
                         resp.on_hover_text(line);
+                        ui.add_space(6.0);
+                        // A jump straight to the remote's layouts, pinned
+                        // above the build line, outside the section list.
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 32.0],
+                                egui::Button::new("Remote Hotkey Layout"),
+                            )
+                            .on_hover_text(
+                                "Open the editor for the phone remote's layouts, cards and keys.",
+                            )
+                            .clicked()
+                        {
+                            app.open_remote_editor(ui.ctx());
+                        }
                         ui.add_space(6.0);
                         egui::ScrollArea::vertical()
                             .id_salt("settings_tree_scroll")
@@ -714,6 +720,8 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 "",
             );
             note(left, "Applies after restarting the app");
+            // The Home page's rows, still under Appearance.
+            render_home(app, left, state);
         },
         |right, app| {
             // Right: zoom, then the export / import / restore block. Log file
@@ -1216,6 +1224,24 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &["/Web/Enabled"],
         "",
     );
+
+    // The hotkey remote's own main switch: the very setting the Remote
+    // layouts editor's "Enabled" switch writes (`Remote.Enabled`), written
+    // the same way, straight to the live settings, never through the draft.
+    let remote_on = state.settings.remote.enabled;
+    let (_, _slot) = check_row(ui, |ui| {
+        let mut on = remote_on;
+        if ui
+            .checkbox(&mut on, "Enable Remote Hotkeys")
+            .on_hover_text(
+                "Lets the phone or tablet page press the simulator's own keys. The same \
+                 switch as Enabled in the Remote layouts editor.",
+            )
+            .changed()
+        {
+            change_with_undo(app, |s| s.remote.enabled = on);
+        }
+    });
 
     let mut port = u64::from(app.settings_draft.web.port);
     let (_, slot) = setting_row(ui, "Port:", |ui| {
@@ -4088,15 +4114,14 @@ mod tests {
                 Section::Putting,
                 Section::Video,
                 Section::Monitor(0),
-                Section::Home,
                 Section::Tablet,
                 Section::Debug,
             ]
         );
         // With no monitor sections at all the page is still complete:
-        // Application, Simulator, Launch Monitor, Putting, Video, Home, the
-        // Phone & Tablet Page and Debug.
-        assert_eq!(Section::all(&[]).len(), 8);
+        // Application (which carries the Home rows), Simulator, Launch
+        // Monitor, Putting, Video, the Phone & Tablet Page and Debug.
+        assert_eq!(Section::all(&[]).len(), 7);
     }
 
     /// Every text of one rendered frame with its position.
