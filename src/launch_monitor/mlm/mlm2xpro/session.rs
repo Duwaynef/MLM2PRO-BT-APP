@@ -68,13 +68,24 @@ pub enum Output {
     /// The connection is of no use; do not reconnect.
     Unusable(String),
     Lost(&'static str),
-    /// The answer to `ApiAuthenticate`: whether it worked and the unit's code.
-    /// Only the LAN modes send that command, so the Bluetooth link never sees
-    /// it. The driver may retry once with other key material.
-    AuthFinished(bool, i32),
+    /// The answer to `ApiAuthenticate`: whether it worked, the unit's code
+    /// and the unit's message. Both the LAN modes and the Bluetooth link
+    /// send that command; the LAN task may retry with other key material,
+    /// and the Bluetooth link queues its one plaintext retry itself (see
+    /// [`Session::set_auth_fallback`]), then carries on either way.
+    AuthFinished(bool, i32, Option<String>),
     /// Event 2038: a file on the unit is ready to download.
     FileReady(Value),
+    /// A post-login command (never `ApiAuthenticate`) was refused with code
+    /// 2 ("not signed in") or 3 ("licence limitation"). The LAN task may
+    /// recover (re-provision and re-authenticate); a transport with no
+    /// recovery shows the activation notice for it ([`ACTIVATION_NOTICE`]).
+    NotSignedIn(Command, i32),
 }
+
+/// What the user reads when the unit wants the vendor's activation.
+pub const ACTIVATION_NOTICE: &str =
+    "This MLM2XPRO must be activated by Rapsodo first, which this app cannot do yet.";
 
 struct Pending {
     command: Command,
@@ -123,10 +134,23 @@ pub struct Session {
     /// arriving within [`CLUB_DATA_AGE`] belongs to it.
     last_sent_at: Option<Instant>,
     heartbeat: Heartbeat,
+    /// The Bluetooth diagnostic's plaintext fallback for `ApiAuthenticate`
+    /// ([`Session::set_auth_fallback`]): once the encrypted form is refused
+    /// with a code other than 103/16, it goes back at the front of the
+    /// handshake. The LAN task walks its own key forms and never sets it.
+    auth_fallback: Option<Value>,
     /// The last command the unit refused, with its code; the trace's
     /// session-setup failure line names it. The authentication refusal is
     /// the trace's own step, so it is not recorded here.
     last_failed: Option<(Command, i32)>,
+    /// The active session comm key: the static Bluetooth key by default, the
+    /// licence's (or profile's) on TCP once the LAN task sets it
+    /// ([`Session::set_comm_key`]). Encrypts 10008/10011/10021 and opens
+    /// encrypted answers.
+    comm_key: [u8; 32],
+    /// The partner id the handshake announced (`SetPartnerId`), kept for a
+    /// re-provisioning handshake.
+    partner_id: Option<String>,
 }
 
 /// The `SetDeviceTime` (6000) payload. The unit answers the old FW4.x
@@ -145,6 +169,11 @@ fn device_time_payload(epoch_seconds: i64) -> Value {
 /// ConnectNetwork (`ConnectionManager.connectNetworkLocked`,
 /// `V3RdcBleConnector.switchToClientMode`); the session adds CheckBattery.
 /// One builder, so the two paths cannot drift apart.
+///
+/// `ApiAuthenticate` (10001) runs AFTER these — the APK's `syncClock` /
+/// `SetDeviceTime` always precedes V3 `APIAuthenticate`, because the
+/// encrypted auth payload embeds the UTC `TS` — which [`Session::append_handshake`]
+/// queues behind them, ahead of the session setup.
 pub(crate) fn prejoin_handshake(peer_id: Option<String>) -> Vec<(Command, Value)> {
     // XPRO FW 1.12.7 wants a Unix epoch for 6000; `timestamp()` is UTC
     // seconds since 1970 whatever the local zone.
@@ -159,6 +188,7 @@ pub(crate) fn prejoin_handshake(peer_id: Option<String>) -> Vec<(Command, Value)
 
 impl Session {
     pub fn new(desired: Desired, peer_id: Option<String>) -> Self {
+        let partner_id = peer_id.clone();
         let mut handshake: VecDeque<(Command, Value)> = prejoin_handshake(peer_id).into();
         handshake.push_back((Command::CheckBattery, Value::Null));
         Self {
@@ -179,8 +209,50 @@ impl Session {
             shot: None,
             last_sent_at: None,
             heartbeat: Heartbeat::default(),
+            auth_fallback: None,
             last_failed: None,
+            comm_key: protocol::comm_seed().unwrap_or([0u8; 32]),
+            partner_id,
         }
+    }
+
+    /// The active session comm key (see the field).
+    pub fn set_comm_key(&mut self, key: [u8; 32]) {
+        self.comm_key = key;
+    }
+
+    #[cfg(test)]
+    pub fn comm_key(&self) -> [u8; 32] {
+        self.comm_key
+    }
+
+    /// Queue a re-provisioning handshake in front of everything else: the
+    /// unit's clock (`6000`), the partner id (`4029`, completing on `9040`)
+    /// and then `auth` (`10001`) — the order of the APK's
+    /// `setPartnerIdAndTime` + `syncDeviceClock` before `APIAuthenticate` on
+    /// a new connection. The commands are numbered after everything sent so
+    /// far, so no old answer can be mistaken for theirs.
+    pub fn push_reprovision_handshake(&mut self, auth: Value) {
+        self.push_handshake_front(Command::ApiAuthenticate, auth);
+        let steps = prejoin_handshake(self.partner_id.clone());
+        for (command, data) in steps.into_iter().rev() {
+            if command != Command::GetDeviceInfo {
+                self.push_handshake_front(command, data);
+            }
+        }
+    }
+
+    /// Forget what the session setup already sent, so the setup runs again
+    /// after a recovery: the unit was re-provisioned and the settings that
+    /// were refused (or lost) are sent anew.
+    pub fn redo_setup(&mut self) {
+        self.info_sent = None;
+        self.club_sent = None;
+        self.sleep_sent = None;
+        self.in_session = false;
+        self.armed = false;
+        self.held = false;
+        self.arm_after = None;
     }
 
     pub fn is_armed(&self) -> bool {
@@ -222,21 +294,36 @@ impl Session {
         self.arm_after = None;
     }
 
-    /// Commands sent before the normal handshake, for a transport that must
-    /// authenticate first. They are numbered and answered like any other.
-    pub fn prepend_handshake(&mut self, commands: Vec<(Command, Value)>) {
-        if commands.is_empty() {
-            return;
-        }
-        let rest = std::mem::take(&mut self.handshake);
-        self.handshake = commands.into_iter().collect();
-        self.handshake.extend(rest);
+    /// Commands sent after the whole handshake, for a transport that must
+    /// authenticate before the session setup: the APK runs `syncClock` /
+    /// `SetDeviceTime` (6000) before V3 `APIAuthenticate` (10001), because
+    /// the encrypted auth payload embeds the UTC `TS` — the unit's clock
+    /// must already be set. Appending keeps that order: the prejoin
+    /// commands and `CheckBattery` first, the new commands next, and the
+    /// session setup ([`Desired`], from `SetSessionInfo` 10008 on) only
+    /// once the handshake is empty. They are numbered and answered like
+    /// any other.
+    pub fn append_handshake(&mut self, commands: Vec<(Command, Value)>) {
+        self.handshake.extend(commands);
     }
 
     /// Put a command back at the front of the handshake, e.g. to retry
-    /// authentication once with other key material after a refusal.
+    /// authentication once with other key material after a refusal. By
+    /// then the clock is already synced, so the front is the right place.
     pub fn push_handshake_front(&mut self, command: Command, data: Value) {
         self.handshake.push_front((command, data));
+    }
+
+    /// Queue the `ApiAuthenticate` plaintext fallback for the Bluetooth
+    /// diagnostic, once. When the encrypted form is refused with a code
+    /// other than 103 ("unknown command") and 16 ("not supported"), the
+    /// session puts this form back at the front of the handshake — the
+    /// clock is already synced by then — and the session setup follows
+    /// whatever the unit's verdict is. A refusal with those two codes, or
+    /// no answer at all, gets no retry: the session carries straight on.
+    /// The LAN task walks its own key forms and never calls this.
+    pub fn set_auth_fallback(&mut self, data: Value) {
+        self.auth_fallback = Some(data);
     }
 
     /// Continue the command numbering after commands the transport already
@@ -265,7 +352,7 @@ impl Session {
             }
         };
         self.number += 1;
-        let message = protocol::encode(command, self.number, &data);
+        let message = protocol::encode_with_key(command, self.number, &data, &self.comm_key);
         self.pending = Some(Pending {
             command,
             number: self.number,
@@ -375,10 +462,10 @@ impl Session {
         let ok = code == protocol::SUCCESS
             || (pending.command == Command::StartSession && code == protocol::IN_SESSION);
         if pending.command == Command::ApiAuthenticate {
-            out.push(Output::AuthFinished(ok, code));
+            out.push(Output::AuthFinished(ok, code, result.message.clone()));
         }
         if ok {
-            match protocol::open_data(result.data, result.is_scrambled) {
+            match protocol::open_data_with(result.data, result.is_scrambled, &self.comm_key) {
                 Ok(data) => self.command_data(pending.command, &data, out),
                 Err(e) => out.push(Output::Log(format!("unreadable answer: {e:#}"))),
             }
@@ -393,16 +480,34 @@ impl Session {
             // The LAN task retries authentication with other key material;
             // an activation notice there would be wrong.
             if protocol::needs_activation(code) && pending.command != Command::ApiAuthenticate {
-                out.push(Output::Notice(
-                    "This MLM2XPRO must be activated by Rapsodo first, which this app cannot \
-                     do yet."
-                        .to_string(),
-                ));
+                if matches!(code, 2 | 3) {
+                    // The transport decides: the LAN task may recover once.
+                    out.push(Output::NotSignedIn(pending.command, code));
+                } else {
+                    out.push(Output::Notice(ACTIVATION_NOTICE.to_string()));
+                }
             } else if pending.command == Command::Arm {
                 out.push(notice(protocol::arm_advice(code)));
             }
         }
         self.finish(&pending, (!ok).then_some(code));
+        // The Bluetooth diagnostic's plaintext fallback: a real refusal of
+        // the encrypted form — the unit knows the command but not these
+        // keys — puts the plain JSON form back at the front, once. The
+        // session setup follows whatever the unit's verdict is, so this is
+        // never fatal. (After `finish`: it pops the handshake's front when
+        // it is the answered command.)
+        if pending.command == Command::ApiAuthenticate
+            && !ok
+            && protocol::auth_refusal_wants_plaintext(code)
+        {
+            if let Some(data) = self.auth_fallback.take() {
+                out.push(Output::Log(format!(
+                    "the authentication refusal (code {code}) queues one plaintext retry"
+                )));
+                self.push_handshake_front(Command::ApiAuthenticate, data);
+            }
+        }
     }
 
     fn command_data(&mut self, command: Command, data: &Value, out: &mut Vec<Output>) {
@@ -429,7 +534,7 @@ impl Session {
     /// Take a message, already taken out of its Bluetooth packets.
     pub fn on_message(&mut self, message: &[u8], now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
-        let envelope = match protocol::decode(message) {
+        let envelope = match protocol::decode_with(message, &self.comm_key) {
             Ok(envelope) => envelope,
             Err(e) => {
                 out.push(Output::Log(format!("unreadable message: {e:#}")));
@@ -698,11 +803,172 @@ mod tests {
         }
     }
 
+    /// The plain data of an encrypting command as sent, opened under the
+    /// static Bluetooth key (what a default session uses).
+    fn open_sent(command: &Value) -> Value {
+        assert_eq!(command["IsEncrypted"], true, "{command}");
+        let key = protocol::comm_seed().unwrap();
+        protocol::open_data_with(command["Data"].clone(), true, &key).expect("the data opens")
+    }
+
+    #[test]
+    fn set_session_info_sleep_and_club_go_out_encrypted_with_a_utc_ts() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        wanted.sleep = Some((600, 900));
+        let mut talk = Talk::new(wanted);
+        let mut seen = std::collections::HashMap::new();
+        while let Some(command) = talk.sent() {
+            let id = command["CommandID"].as_u64().unwrap();
+            if [10008, 10011, 10021].contains(&id) {
+                assert!(command["Data"].is_string(), "{id} is base64, not JSON");
+                seen.insert(id, open_sent(&command));
+            }
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            } else {
+                talk.answer(&command, 0, Value::Null);
+            }
+        }
+        assert_eq!(seen[&10011]["SleepSec"], 600);
+        assert_eq!(seen[&10008]["BallType"], 1);
+        assert_eq!(seen[&10021]["ClubType"], "DR");
+        for body in seen.values() {
+            let ts = body["TS"].as_str().expect("a TS");
+            // dd-MM-yyyy-HH-mm-ss
+            assert!(chrono::NaiveDateTime::parse_from_str(ts, "%d-%m-%Y-%H-%M-%S").is_ok(), "{ts}");
+        }
+    }
+
+    #[test]
+    fn the_session_encrypts_under_its_active_comm_key() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session.set_comm_key([7u8; 32]);
+        assert_eq!(talk.session.comm_key(), [7u8; 32]);
+        loop {
+            let command = talk.sent().unwrap();
+            let id = command["CommandID"].as_u64().unwrap();
+            if id == 10008 {
+                let data = command["Data"].clone();
+                let body = protocol::open_data_with(data.clone(), true, &[7u8; 32]).unwrap();
+                assert_eq!(body["BallType"], 1);
+                let static_key = protocol::comm_seed().unwrap();
+                assert!(
+                    crate::transform::unscramble_with_offset(
+                        &base64::Engine::decode(
+                            &base64::engine::general_purpose::STANDARD,
+                            data.as_str().unwrap()
+                        )
+                        .unwrap(),
+                        &static_key,
+                        &protocol::COMM_OFFSET
+                    )
+                    .ok()
+                    .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
+                    .is_none(),
+                    "the static key must not open a TCP session's data"
+                );
+                break;
+            }
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            } else {
+                talk.answer(&command, 0, Value::Null);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reprovision_handshake_runs_the_clock_and_partner_id_before_the_auth() {
+        let mut talk = Talk::new(desired());
+        let ids = talk.run();
+        assert_eq!(ids, [6000, 4029, 10026, 10007]);
+        talk.session.push_reprovision_handshake(json!("<auth>"));
+        let mut again = Vec::new();
+        for _ in 0..3 {
+            let command = talk.sent().unwrap();
+            let id = command["CommandID"].as_u64().unwrap();
+            again.push(id);
+            if id == 6000 {
+                assert!(command["Data"]["epoch"].is_i64());
+            }
+            if id == 4029 {
+                assert_eq!(command["Data"]["PartnerId"], "partner");
+                talk.receive(&fixtures::event(9040, Value::Null));
+            } else {
+                talk.answer(&command, 0, Value::Null);
+            }
+        }
+        assert_eq!(again, [6000, 4029, 10001]);
+    }
+
+    #[test]
+    fn codes_2_and_3_on_post_login_commands_are_reported_but_not_on_the_auth() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        for code in [2, 3] {
+            let mut talk = Talk::new(wanted.clone());
+            let mut outputs = Vec::new();
+            while let Some(command) = talk.sent() {
+                match command["CommandID"].as_u64().unwrap() {
+                    4029 => outputs = talk.receive(&fixtures::event(9040, Value::Null)),
+                    10008 => {
+                        outputs = talk.answer(&command, code, Value::Null);
+                        break;
+                    }
+                    _ => outputs = talk.answer(&command, 0, Value::Null),
+                };
+            }
+            assert!(
+                outputs
+                    .iter()
+                    .any(|o| matches!(o, Output::NotSignedIn(Command::SetSessionInfo, c) if *c == code)),
+                "{outputs:?}"
+            );
+        }
+        let mut talk = Talk::new(wanted);
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        let mut outputs = Vec::new();
+        while let Some(command) = talk.sent() {
+            match command["CommandID"].as_u64().unwrap() {
+                4029 => outputs = talk.receive(&fixtures::event(9040, Value::Null)),
+                10001 => {
+                    outputs = talk.answer(&command, 2, Value::Null);
+                    break;
+                }
+                _ => outputs = talk.answer(&command, 0, Value::Null),
+            };
+        }
+        assert!(
+            !outputs.iter().any(|o| matches!(o, Output::NotSignedIn(..))),
+            "10001 itself never triggers the recovery: {outputs:?}"
+        );
+    }
+
+    #[test]
+    fn the_auth_command_waits_15_seconds() {
+        assert_eq!(Command::ApiAuthenticate.timeout(), Duration::from_secs(15));
+    }
+
     fn shots(outputs: &[Output]) -> usize {
         outputs
             .iter()
             .filter(|o| matches!(o, Output::Shot(..)))
             .count()
+    }
+
+    /// A command result carrying the unit's message, as a refusal does.
+    fn result_with_message(number: u32, error: i32, message: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "EventID": 10100, "EventName": "APIEvent::CommandResult",
+            "EventNumber": 1, "DeviceID": 0, "IsEncrypted": false,
+            "Data": {"CommandNumber": number, "CommandID": 0, "ErrorCode": error,
+                     "Message": message, "Data": {}, "IsEncrypted": false},
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -882,7 +1148,7 @@ mod tests {
         talk.answer(&sleep, 0, Value::Null);
         let sleep = talk.sent().unwrap();
         assert_eq!(sleep["CommandID"], 10011);
-        assert_eq!(sleep["Data"]["SleepSec"], 300);
+        assert_eq!(open_sent(&sleep)["SleepSec"], 300);
         talk.answer(&sleep, 0, Value::Null);
 
         let info = talk.sent().unwrap();
@@ -892,7 +1158,7 @@ mod tests {
         talk.answer(&info, 0, Value::Null);
         let info = talk.sent().unwrap();
         assert_eq!(info["CommandID"], 10008);
-        assert_eq!(info["Data"]["Handedness"], 0);
+        assert_eq!(open_sent(&info)["Handedness"], 0);
         talk.answer(&info, 0, Value::Null);
         assert_eq!(talk.run(), [10002, 10021, 10004]);
     }
@@ -938,6 +1204,232 @@ mod tests {
         assert_eq!(talk.sent().unwrap()["CommandID"], 4029, "given up");
     }
 
+    /// The unit's verdict on `ApiAuthenticate` — code and message — rides the
+    /// `AuthFinished` output, for the trace's auth line, and the session
+    /// carries on either way. The auth runs after the vendor's handshake, in
+    /// the APK's order: the encrypted payload embeds the UTC `TS`, so
+    /// `SetDeviceTime` (6000) has already set the unit's clock.
+    #[test]
+    fn an_auth_refusal_reports_the_verdict_and_carries_on() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        // The vendor's three and the battery check run first.
+        for id in [6000, 4029, 10026, 10007] {
+            let command = talk.sent().expect("the handshake runs first");
+            assert_eq!(command["CommandID"], id);
+            talk.answer(&command, 0, Value::Null);
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            }
+        }
+        // Then the authentication, and its refusal reports the verdict...
+        let command = talk.sent().expect("the auth runs after the handshake");
+        assert_eq!(command["CommandID"], 10001);
+        let outputs = talk.receive(&result_with_message(5, 4, "sign-in failed"));
+        assert!(
+            outputs.iter().any(
+                |o| matches!(o, Output::AuthFinished(false, 4, Some(m)) if m == "sign-in failed")
+            ),
+            "the verdict carries the code and the unit's message: {outputs:?}"
+        );
+        // Not fatal: no activation notice, and the session setup follows.
+        assert!(
+            !outputs
+                .iter()
+                .any(|o| matches!(o, Output::Notice(_))),
+            "an auth refusal is not an activation notice: {outputs:?}"
+        );
+        let next = talk.sent().expect("the handshake moved on");
+        assert_eq!(next["CommandID"], 10008, "SetSessionInfo follows the auth");
+    }
+
+    /// A Bluetooth `ApiAuthenticate` the unit never answers is not fatal
+    /// either: the timeout is logged like any other no-answer, there is no
+    /// verdict to report, and the session setup follows.
+    #[test]
+    fn an_unanswered_auth_never_blocks_the_session() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        for id in [6000, 4029, 10026, 10007] {
+            let command = talk.sent().expect("the handshake runs first");
+            assert_eq!(command["CommandID"], id);
+            talk.answer(&command, 0, Value::Null);
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            }
+        }
+        let command = talk.sent().expect("the auth runs after the handshake");
+        assert_eq!(command["CommandID"], 10001);
+        let outputs = talk.wait(15_000);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Log(t) if t.contains("no answer to"))),
+            "the timeout is logged: {outputs:?}"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|o| matches!(o, Output::AuthFinished(..))),
+            "a timeout has no verdict to report: {outputs:?}"
+        );
+        let next = talk.sent().expect("the handshake moved on");
+        assert_eq!(next["CommandID"], 10008, "SetSessionInfo follows the auth");
+    }
+
+    /// The APK's handshake order, end to end: `syncClock` / `SetDeviceTime`
+    /// (6000) first — the encrypted auth payload embeds the UTC `TS`, so the
+    /// unit's clock must already be set — then the partner id, the device
+    /// info and the battery check, then `APIAuthenticate` (10001), and only
+    /// then the session setup (`SetSessionInfo` 10008 and after).
+    #[test]
+    fn the_auth_runs_after_the_prejoin_handshake_and_before_the_session_setup() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        assert_eq!(
+            talk.run(),
+            [6000, 4029, 10026, 10007, 10001, 10008, 10002, 10021, 10004]
+        );
+        assert!(talk.session.is_armed());
+    }
+
+    /// Run the vendor's handshake and the battery check, answering every
+    /// step with success; returns the command the session sends next.
+    fn run_handshake(talk: &mut Talk) -> Value {
+        for id in [6000, 4029, 10026, 10007] {
+            let command = talk.sent().expect("the handshake runs first");
+            assert_eq!(command["CommandID"], id);
+            talk.answer(&command, 0, Value::Null);
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            }
+        }
+        talk.sent().expect("the next command follows")
+    }
+
+    /// The Bluetooth diagnostic's two-form walk: the encrypted form is
+    /// refused with a real code, the session queues the plaintext fallback
+    /// at the front of the handshake — one retry only — and the session
+    /// setup follows whatever the verdict is, with the numbering carrying
+    /// on across both attempts.
+    #[test]
+    fn the_refused_encrypted_auth_retries_once_in_plaintext() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<encrypted>"))]);
+        talk.session.set_auth_fallback(json!({
+            "PartnerId": "p", "ApiKey": "a", "SecretKey": "s",
+        }));
+        let first = run_handshake(&mut talk);
+        // The encrypted form goes out after the vendor's three...
+        assert_eq!(first["CommandID"], 10001);
+        assert_eq!(first["CommandNumber"], 5);
+        assert_eq!(first["IsEncrypted"], true, "the encrypted form");
+        // ...and is refused with a real code: the verdict rides the output,
+        // and the refusal queues the plaintext retry.
+        let outputs = talk.answer(&first, 4, Value::Null);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::AuthFinished(false, 4, _))),
+            "the refusal reports its verdict: {outputs:?}"
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Log(t) if t.contains("plaintext retry"))),
+            "the refusal queues the plaintext retry: {outputs:?}"
+        );
+        // The plaintext retry goes out next — before any session setup.
+        let second = talk.sent().expect("the plaintext retry follows");
+        assert_eq!(second["CommandID"], 10001);
+        assert_eq!(second["CommandNumber"], 6, "the numbering carries on");
+        assert_eq!(second["IsEncrypted"], false, "the plaintext form");
+        assert_eq!(
+            second["Data"],
+            json!({"PartnerId": "p", "ApiKey": "a", "SecretKey": "s"})
+        );
+        // Accepted: the session setup follows, and no third auth goes out.
+        talk.answer(&second, 0, Value::Null);
+        assert_eq!(talk.run(), [10008, 10002, 10021, 10004]);
+    }
+
+    /// A refusal the unit gives for a command it does not use (103 "unknown
+    /// command", 16 "not supported") gets no plaintext retry: the session
+    /// carries straight on to the setup.
+    #[test]
+    fn an_unsupported_auth_gets_no_plaintext_retry() {
+        for code in [103, 16] {
+            let mut wanted = desired();
+            wanted.armed = true;
+            let mut talk = Talk::new(wanted);
+            talk.session
+                .append_handshake(vec![(Command::ApiAuthenticate, json!("<encrypted>"))]);
+            talk.session.set_auth_fallback(json!({"PartnerId": "p"}));
+            let command = run_handshake(&mut talk);
+            assert_eq!(command["CommandID"], 10001);
+            let outputs = talk.answer(&command, code, Value::Null);
+            assert!(
+                outputs
+                    .iter()
+                    .any(|o| matches!(o, Output::AuthFinished(false, c, _) if *c == code)),
+                "code {code} reports its verdict: {outputs:?}"
+            );
+            assert!(
+                !outputs
+                    .iter()
+                    .any(|o| matches!(o, Output::Log(t) if t.contains("plaintext retry"))),
+                "code {code} queues no retry: {outputs:?}"
+            );
+            let next = talk.sent().expect("the handshake moved on");
+            assert_eq!(next["CommandID"], 10008, "code {code}: the setup follows");
+        }
+    }
+
+    /// The plaintext retry happens once: when it is refused too, no third
+    /// attempt goes out — the session setup follows.
+    #[test]
+    fn the_plaintext_retry_happens_only_once() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<encrypted>"))]);
+        talk.session.set_auth_fallback(json!({"PartnerId": "p"}));
+        let first = run_handshake(&mut talk);
+        assert_eq!(first["CommandID"], 10001);
+        talk.answer(&first, 4, Value::Null);
+        let second = talk.sent().expect("the plaintext retry follows");
+        assert_eq!(second["CommandID"], 10001);
+        // The plaintext form is refused too — and there the walk stops.
+        let outputs = talk.answer(&second, 5, Value::Null);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::AuthFinished(false, 5, _))),
+            "the second refusal reports its verdict: {outputs:?}"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|o| matches!(o, Output::Log(t) if t.contains("plaintext retry"))),
+            "no third attempt goes out: {outputs:?}"
+        );
+        let next = talk.sent().expect("the handshake moved on");
+        assert_eq!(next["CommandID"], 10008, "the setup follows the walk");
+    }
+
     #[test]
     fn a_refused_arm_waits_for_the_user() {
         let mut wanted = desired();
@@ -954,7 +1446,7 @@ mod tests {
         assert!(!talk.session.is_armed());
         assert!(outputs
             .iter()
-            .any(|o| matches!(o, Output::Notice(t) if t.contains("activated"))));
+            .any(|o| matches!(o, Output::NotSignedIn(Command::Arm, 2))));
         wanted.arm_requests = 1;
         talk.session.set_desired(wanted);
         assert_eq!(talk.run(), [10004]);

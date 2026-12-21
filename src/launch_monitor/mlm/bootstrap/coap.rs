@@ -284,12 +284,77 @@ pub async fn upload_exchange_blob(
     .await
 }
 
+/// The MLM2XPRO's `/cert` + `/dh` attempt limits (APK-verified): 5 attempts,
+/// 8 s for one whole attempt, 1 s between attempts and 1 s after a success.
+/// The MLM2PRO keeps its own constants above, untouched.
+pub const XPRO_COAP_MAX_ATTEMPTS: usize = 5;
+pub const XPRO_COAP_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
+pub const XPRO_COAP_RETRY_DELAY: Duration = Duration::from_secs(1);
+pub const XPRO_COAP_POST_SUCCESS_SETTLE: Duration = Duration::from_secs(1);
+
+/// The longest the XPRO ladder can run against a peer that never answers:
+/// every attempt hits its timeout, with the delay between attempts and the
+/// settle after a late success. Callers bound the ladder above this.
+pub const XPRO_COAP_LADDER_MAX: Duration = Duration::from_secs(
+    XPRO_COAP_ATTEMPT_TIMEOUT.as_secs() * XPRO_COAP_MAX_ATTEMPTS as u64
+        + XPRO_COAP_RETRY_DELAY.as_secs() * (XPRO_COAP_MAX_ATTEMPTS as u64 - 1)
+        + XPRO_COAP_POST_SUCCESS_SETTLE.as_secs(),
+);
+
+/// The MLM2XPRO's upload: [`upload_exchange_blob`] under the XPRO limits.
+pub async fn upload_exchange_blob_xpro(
+    ip: &str,
+    port: u16,
+    comm_seed: &str,
+    exchange_blob: &str,
+    peer_id: &str,
+) -> Result<bool> {
+    upload_dh_data_limited(
+        &format!("{ip}:{port}"),
+        comm_seed,
+        exchange_blob,
+        peer_id,
+        XPRO_COAP_MAX_ATTEMPTS,
+        Some(XPRO_COAP_ATTEMPT_TIMEOUT),
+        XPRO_COAP_RETRY_DELAY,
+        XPRO_COAP_POST_SUCCESS_SETTLE,
+    )
+    .await
+}
+
 async fn upload_dh_data_to_dest(
     dest: &str,
     comm_seed: &str,
     exchange_blob: &str,
     peer_id: &str,
     max_attempts: usize,
+    retry_delay: Duration,
+    settle_delay: Duration,
+) -> Result<bool> {
+    upload_dh_data_limited(
+        dest,
+        comm_seed,
+        exchange_blob,
+        peer_id,
+        max_attempts,
+        None,
+        retry_delay,
+        settle_delay,
+    )
+    .await
+}
+
+/// The shared ladder. `attempt_timeout` bounds one whole `/cert` + `/dh`
+/// attempt (`None`: only the per-request [`COAP_TIMEOUT`] applies, the
+/// MLM2PRO's behaviour); an attempt that runs out counts as failed.
+#[allow(clippy::too_many_arguments)]
+async fn upload_dh_data_limited(
+    dest: &str,
+    comm_seed: &str,
+    exchange_blob: &str,
+    peer_id: &str,
+    max_attempts: usize,
+    attempt_timeout: Option<Duration>,
     retry_delay: Duration,
     settle_delay: Duration,
 ) -> Result<bool> {
@@ -308,16 +373,22 @@ async fn upload_dh_data_to_dest(
             tokio::time::sleep(retry_delay).await;
         }
 
-        match send_coap_cert_to(dest, peer_id).await {
-            Ok(_) => match send_coap_dh_to(dest, comm_seed, exchange_blob, peer_id).await {
-                Ok(true) => {
-                    tokio::time::sleep(settle_delay).await;
-                    return Ok(true);
-                }
-                Ok(false) => {}
-                Err(e @ (BootstrapError::InvalidArgument(_) | BootstrapError::Scramble(_))) => return Err(e),
-                Err(_) => {}
-            },
+        let one_attempt = async {
+            send_coap_cert_to(dest, peer_id).await?;
+            send_coap_dh_to(dest, comm_seed, exchange_blob, peer_id).await
+        };
+        let outcome = match attempt_timeout {
+            Some(limit) => tokio::time::timeout(limit, one_attempt)
+                .await
+                .unwrap_or(Err(BootstrapError::Timeout)),
+            None => one_attempt.await,
+        };
+        match outcome {
+            Ok(true) => {
+                tokio::time::sleep(settle_delay).await;
+                return Ok(true);
+            }
+            Ok(false) => {}
             Err(e @ (BootstrapError::InvalidArgument(_) | BootstrapError::Scramble(_))) => return Err(e),
             Err(_) => {}
         }
@@ -577,6 +648,54 @@ mod tests {
             Duration::from_secs(1),
             "1 s settle after a successful upload"
         );
+    }
+
+    /// The MLM2XPRO's own limits (APK): 5 attempts, 8 s per attempt, 1 s
+    /// delays; the MLM2PRO's 10 x 15 s constants stay as they were.
+    #[test]
+    fn xpro_coap_limits_are_5_attempts_8s_1s_and_leave_the_pro_alone() {
+        assert_eq!(XPRO_COAP_MAX_ATTEMPTS, 5);
+        assert_eq!(XPRO_COAP_ATTEMPT_TIMEOUT, Duration::from_secs(8));
+        assert_eq!(XPRO_COAP_RETRY_DELAY, Duration::from_secs(1));
+        assert_eq!(XPRO_COAP_POST_SUCCESS_SETTLE, Duration::from_secs(1));
+        assert_eq!(XPRO_COAP_LADDER_MAX, Duration::from_secs(45));
+        assert_eq!(COAP_UPLOAD_MAX_ATTEMPTS, 10);
+        assert_eq!(COAP_TIMEOUT, Duration::from_secs(15));
+    }
+
+    /// An XPRO attempt that gets no answer in its window counts as failed,
+    /// and the ladder ends after the attempt budget with `Ok(false)`.
+    #[tokio::test]
+    async fn xpro_attempt_timeout_fails_the_attempt_and_the_ladder_ends() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut seen = 0;
+            // Never answers; counts the /cert requests the ladder sends.
+            while let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_millis(600), sock.recv_from(&mut buf)).await
+            {
+                seen += 1;
+            }
+            seen
+        });
+        let started = std::time::Instant::now();
+        let ok = upload_dh_data_limited(
+            &addr.to_string(),
+            "comm-key",
+            "dh-data",
+            "partner",
+            3,
+            Some(Duration::from_millis(80)),
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(!ok);
+        assert!(started.elapsed() < Duration::from_secs(2), "the attempt window bounds each try");
+        assert_eq!(server.await.unwrap(), 3, "one /cert per attempt");
     }
 
     /// Parse a CoAP datagram header the way a real stack does (RFC 7252 §3):

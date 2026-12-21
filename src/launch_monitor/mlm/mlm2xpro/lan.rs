@@ -13,18 +13,28 @@
 //!
 //! What the vendor library (`libV3Lib.so`, disassembled) confirms: the wire
 //! ids of this driver's commands, the `PIPIPI_DR`/`POPOPO` sentinels in its
-//! `ZMQDealerRouterConnection`, the `:32501` RDC port, the `:64646`/`:64660`
-//! file-transfer ports — and that it has **no CoAP** at all, so the MLM2PRO's
-//! CoAP exchange is not part of this chain.
+//! `ZMQDealerRouterConnection`, the `:32501` RDC port and the `:64646`/`:64660`
+//! file-transfer ports. The library itself has no CoAP — but the 2.1.3 app
+//! around it registers the client key on the unit before it authenticates
+//! (`ConnectionManager.uploadDhData` + `reconnectForProvisioning`), so this
+//! chain runs the MLM2PRO's CoAP exchange (`/cert` + `/dh` on `:5683`) when
+//! there is a link profile's exchange blob — or the factory null licence's
+//! DH data — and reopens the DEALER after a successful upload, exactly the
+//! vendor's order.
 //!
-//! What it does not confirm, and this module therefore bounds and traces:
-//! the server-key mechanism (the vendor library has its own `ZMQKeyManager`;
-//! the `:53560` probe here is the MLM2PRO's), and the key material the unit
-//! wants for `APIAuthenticate` — the likelier cloud-profile form first, then
-//! null keys once, logging which worked.
+//! What is not confirmed on a unit, and this module therefore bounds and
+//! traces: the server-key mechanism (the vendor library has its own
+//! `ZMQKeyManager`; the `:53560` probe here is the MLM2PRO's), and the key
+//! material the unit wants for `APIAuthenticate` — the likelier
+//! cloud-profile form first, then the factory null licence's keys encrypted
+//! under its own comm key, then the same keys in the plaintext form some
+//! firmware expects, logging which worked. A refusal with code 2 or 3 after
+//! a successful exchange replays the provisioning once, the vendor's repair
+//! path.
 //!
 //! Unconfirmed on a unit and visible in the trace when it matters: the USB
-//! subnet and ids, and whether the `:53560` seed probe works on an MLM2XPRO.
+//! subnet and ids, whether the unit serves CoAP at all, and whether the
+//! `:53560` seed probe works on an MLM2XPRO.
 
 use super::files;
 use super::monitor::Shared;
@@ -65,6 +75,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 const INFO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cloud profile fetch bound.
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The CoAP exchange bound: the XPRO ladder (5 attempts x 8 s, 1 s between
+/// them and 1 s after a success: [`bootstrap::XPRO_COAP_LADDER_MAX`], 45 s)
+/// plus a margin, so the ladder's own limits are what ends it. A unit that
+/// does not answer CoAP at all ends the exchange without it.
+const EXCHANGE_TIMEOUT: Duration =
+    Duration::from_secs(bootstrap::XPRO_COAP_LADDER_MAX.as_secs() + 5);
 /// Between a teardown command and the next.
 const TEARDOWN_SETTLE: Duration = Duration::from_millis(300);
 /// The first-answer gate: when not one frame of any kind has arrived from the
@@ -80,16 +96,18 @@ const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(120);
 const DRAIN_CAP: Duration = Duration::from_millis(500);
 
 /// The steps of a LAN attempt, in order. The Wi-Fi join steps come before
-/// them and are planned by the caller, when there are any. Authentication
-/// comes before the session setup: the unit takes the keys first, and the
-/// setup is done when the unit is armed.
-const PLAN: [&str; 9] = [
+/// them and are planned by the caller, when there are any. The CoAP exchange
+/// comes before the authentication, and the authentication before the
+/// session setup: the unit takes the keys first, and the setup is done when
+/// the unit is armed.
+const PLAN: [&str; 10] = [
     "port probe",
     "CurveZMQ server seed",
     "CurveZMQ handshake",
     "PIPIPI_DR sentinel",
     "device identity",
     "link profile",
+    "CoAP exchange",
     "authentication",
     "session setup",
     "teardown",
@@ -141,15 +159,20 @@ impl LanPorts {
 pub enum AuthVariant {
     /// The cloud link profile's session keys, encrypted under its comm key.
     ProfileKeys,
-    /// Empty session keys, encrypted under the static V3 key.
+    /// The factory null licence's keys, encrypted under the licence's own
+    /// comm key, with the vendor's UTC timestamp.
     NullKeys,
+    /// The factory null licence's keys as plain JSON (`IsEncrypted: false`),
+    /// the fallback for firmware that wants the unencrypted form.
+    NullKeysPlaintext,
 }
 
 impl AuthVariant {
     pub fn label(self) -> &'static str {
         match self {
             Self::ProfileKeys => "the cloud profile's keys",
-            Self::NullKeys => "null session keys",
+            Self::NullKeys => "the factory null licence's keys",
+            Self::NullKeysPlaintext => "the factory null licence's keys, unencrypted",
         }
     }
 }
@@ -159,6 +182,68 @@ impl AuthVariant {
 struct AuthCommand {
     variant: AuthVariant,
     data: Value,
+    /// The partner id this form authenticates as (the servicing-only guard
+    /// reads it; it is an id, not key material).
+    partner_id: String,
+    /// The comm key the session talks under once this form is accepted.
+    key: [u8; 32],
+}
+
+/// The factory-null licence's partner id: the zero UUID.
+const ZERO_PARTNER_ID: &str = "00000000-0000-0000-0000-000000000000";
+
+/// The partner id the unit is told on the LAN (`4029`): the licence's, the
+/// zero UUID for the factory null — not the static Bluetooth partner id
+/// (APK `ConnectTCPHandler` → `setPartnerIdAndTime`).
+fn lan_partner_id() -> Option<String> {
+    ids::factory_null_licence().ok().map(|l| l.partner_id)
+}
+
+/// The comm key of a TCP conversation before an authentication form is
+/// accepted: the licence's, or the static key when it does not decode.
+fn licence_comm_key() -> [u8; 32] {
+    ids::factory_null_licence()
+        .ok()
+        .and_then(|l| protocol::decode_comm_key(&l.comm_key).ok())
+        .or_else(|| static_comm_key().ok())
+        .unwrap_or([0u8; 32])
+}
+
+/// What to do with a post-login command the unit refused with code 2 or 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostLoginRecovery {
+    /// Not a recovery case (`10001` itself, or another code).
+    NotApplicable,
+    /// Re-provision and re-authenticate, once per session.
+    Reactivate,
+    /// The one-shot guard was already spent.
+    AlreadyTried,
+    /// Code 3 on the factory-null (zero UUID) partner: the unit only
+    /// accepts servicing commands for it; reactivating cannot help.
+    ServicingOnly,
+}
+
+/// The `{2, 3}` recovery rule (the APK's `V3ApiManager` returns early for
+/// `APIAuthenticate` itself, smali:172323): post-login commands only, never
+/// `10001`; the servicing-only guard first, then the one-shot epoch guard.
+fn post_login_recovery(
+    command: Command,
+    code: i32,
+    last_auth_partner_id: Option<&str>,
+    already_recovered: bool,
+) -> PostLoginRecovery {
+    if command == Command::ApiAuthenticate || !matches!(code, 2 | 3) {
+        return PostLoginRecovery::NotApplicable;
+    }
+    let factory_null = last_auth_partner_id.is_some_and(|p| p.trim().eq_ignore_ascii_case(ZERO_PARTNER_ID));
+    if code == 3 && factory_null {
+        return PostLoginRecovery::ServicingOnly;
+    }
+    if already_recovered {
+        PostLoginRecovery::AlreadyTried
+    } else {
+        PostLoginRecovery::Reactivate
+    }
 }
 
 /// Whether something listens on `addr`: a refusal counts as an answer (the
@@ -204,6 +289,18 @@ pub struct LanConnection {
     auth_in_flight: Option<AuthVariant>,
     /// How many authentication commands were already answered.
     auth_tried: usize,
+    /// Whether the CoAP exchange went through in this attempt: the unit is
+    /// already (or partly) provisioned, so a code 2/3 refusal replays the
+    /// provisioning once instead of walking the key forms.
+    coap_exchanged: bool,
+    /// The one-shot provisioning replay already ran.
+    provision_replayed: bool,
+    /// The one-shot `{2, 3}` recovery for post-login commands already ran
+    /// in this session.
+    post_login_recovered: bool,
+    /// The partner id of the authentication form last sent (the
+    /// servicing-only guard).
+    last_auth_partner_id: Option<String>,
     /// The authentication step, open until the unit answers or the attempt
     /// ends; dropping it without a result would mark it NOT REACHED.
     auth_step: Option<super::trace::StepGuard>,
@@ -357,7 +454,7 @@ pub async fn connect(
                 break;
             };
             for frame in frames {
-                if let Ok(envelope) = protocol::decode(&frame) {
+                if let Ok(envelope) = protocol::decode_with(&frame, &licence_comm_key()) {
                     if matches!(
                         envelope.event_id,
                         protocol::event::DEVICE_INFO | protocol::event::COMMAND_RESULT
@@ -402,24 +499,86 @@ pub async fn connect(
         step.ok_with("taken from the saved cache");
     }
 
-    // Step 7: the authentication, in front of the session's own commands.
-    // Only the first variant is queued; a refusal puts the next one back.
-    // The vendor library has no CoAP, so there is no exchange step here
-    // (the MLM2PRO's chain has one).
-    let peer_id = protocol::peer_id()
-        .inspect_err(|e| trace.note(&format!("no partner id - {e:#}")))
-        .ok();
+    // Step 7: the CoAP exchange. The vendor library itself has no CoAP, but
+    // the 2.1.3 app registers the client key on the unit before it
+    // authenticates (ConnectionManager.uploadDhData +
+    // reconnectForProvisioning): POST /cert then /dh on :5683 with the
+    // link profile's exchange blob — or the factory null licence's DH data
+    // when there is no profile. A successful upload resets the unit's ZMQ
+    // state, so the DEALER is reopened — fresh seed, fresh CURVE connection,
+    // sentinel — before the authentication goes out.
+    let step = trace.step("CoAP exchange");
+    let mut coap_exchanged = false;
+    if !ports.probe_ports {
+        step.skip_with("the offline tests");
+    } else {
+        match exchange_material(profile.as_ref()) {
+            None => step.skip_with("no exchange material"),
+            Some(material) => {
+                let upload = tokio::time::timeout(
+                    EXCHANGE_TIMEOUT,
+                    bootstrap::upload_exchange_blob_xpro(
+                        ip,
+                        bootstrap::COAP_PORT,
+                        &material.comm_seed,
+                        &material.exchange_blob,
+                        &material.peer_id,
+                    ),
+                )
+                .await;
+                match upload {
+                    Ok(Ok(true)) => match reopen_dealer(ip, &ports).await {
+                        Ok((reopened, frames)) => {
+                            dealer = reopened;
+                            early_frames.extend(frames);
+                            coap_exchanged = true;
+                            step.ok_with(
+                                "the unit took the exchange; the DEALER was reopened",
+                            );
+                        }
+                        Err(e) => step.fail(format!(
+                            "the unit took the exchange, but the DEALER could not be reopened: {e:#}"
+                        )),
+                    },
+                    Ok(Ok(false)) => step.fail(
+                        "the unit never answered the exchange; carrying on without it",
+                    ),
+                    Ok(Err(e)) => step.fail(format!("the exchange failed: {e:#}")),
+                    Err(_) => step.fail(
+                        "the exchange timed out; carrying on without it",
+                    ),
+                }
+            }
+        }
+    }
+
+    // Step 8: the authentication, after the session's own handshake and
+    // ahead of its setup. The APK runs `syncClock` / `SetDeviceTime` (6000)
+    // before V3 `APIAuthenticate`, because the encrypted payload embeds the
+    // UTC `TS` — the unit's clock must already be set — so the first form is
+    // queued behind the prejoin handshake (and CheckBattery), not in front
+    // of it. Only the first variant is queued; a refusal puts the next one
+    // back at the front, the clock now synced.
+    // On the LAN `4029` carries the licence's partner id (the zero UUID of
+    // the factory null), not the static Bluetooth one.
+    let peer_id = lan_partner_id().or_else(|| {
+        protocol::peer_id()
+            .inspect_err(|e| trace.note(&format!("no partner id - {e:#}")))
+            .ok()
+    });
     let mut session = Session::new(desired, peer_id);
     let auth = auth_commands(profile.as_ref());
+    session.set_comm_key(auth.first().map_or_else(licence_comm_key, |a| a.key));
     if let Some(first) = auth.first() {
-        session.prepend_handshake(vec![(Command::ApiAuthenticate, first.data.clone())]);
+        session.append_handshake(vec![(Command::ApiAuthenticate, first.data.clone())]);
     }
     // The manual GetDeviceInfo above took command number 1, when it was sent.
     if device_info_queried {
         session.resume_numbering_at(2);
     }
     let auth_in_flight = auth.first().map(|a| a.variant);
-    // Step 8: the session setup is done when the unit is armed, which
+    let last_auth_partner_id = auth.first().map(|a| a.partner_id.clone());
+    // Step 9: the session setup is done when the unit is armed, which
     // happens after the authentication; with no authentication to do, it
     // starts here.
     let (auth_step, session_step) = if auth.is_empty() {
@@ -428,8 +587,11 @@ pub async fn connect(
         (None, Some(trace.step("session setup")))
     } else {
         trace.note(&format!(
-            "{} authentication form(s) prepared; the first goes first, the rest on a refusal",
-            auth.len()
+            "{} authentication form(s) prepared; {} goes first, the rest on a refusal",
+            auth.len(),
+            auth.first()
+                .map(|a| a.variant.label())
+                .unwrap_or("?")
         ));
         (Some(trace.step("authentication")), None)
     };
@@ -442,6 +604,10 @@ pub async fn connect(
         auth,
         auth_in_flight,
         auth_tried: 0,
+        coap_exchanged,
+        provision_replayed: false,
+        post_login_recovered: false,
+        last_auth_partner_id,
         auth_step,
         session_step,
         serial,
@@ -455,46 +621,130 @@ pub async fn connect(
 }
 
 /// The authentication commands, likeliest first: the cloud profile's keys,
-/// then null keys. Only the forms the unit could plausibly want; never more
-/// than two.
+/// then the factory null licence — encrypted under its own comm key with the
+/// vendor's UTC timestamp, then the same keys in the plaintext form some
+/// firmware expects.
 fn auth_commands(profile: Option<&LinkProfile>) -> Vec<AuthCommand> {
-    let peer = bootstrap::static_peer_id().unwrap_or_default();
-    let static_key = static_comm_key().ok();
     let mut commands = Vec::new();
     if let Some(profile) = profile.filter(|p| p.is_complete()) {
-        if let Some(key) = decode_key(&profile.comm_seed).or(static_key) {
+        let peer = bootstrap::static_peer_id().unwrap_or_default();
+        if let Some(key) = decode_key(&profile.comm_seed).or(static_comm_key().ok()) {
             commands.push(AuthCommand {
                 variant: AuthVariant::ProfileKeys,
-                data: auth_data(&profile.session_seed_a, &profile.session_seed_b, &peer, &key),
+                data: protocol::auth_body_encrypted(
+                    &peer,
+                    &profile.session_seed_a,
+                    &profile.session_seed_b,
+                    &key,
+                )
+                .expect("the key and offset are valid"),
+                partner_id: peer.clone(),
+                key,
             });
-            if let Some(key) = static_key {
-                commands.push(AuthCommand {
-                    variant: AuthVariant::NullKeys,
-                    data: auth_data("", "", &peer, &key),
-                });
-            }
         }
-    } else if let Some(key) = static_key {
+    }
+    // The factory null licence: the vendor app's built-in keys, encrypted
+    // under the licence's own comm key — and, for the firmware that wants
+    // the unencrypted form, the same keys as plain JSON.
+    if let Ok(licence) = ids::factory_null_licence() {
+        if let Some(key) = decode_key(&licence.comm_key) {
+            commands.push(AuthCommand {
+                variant: AuthVariant::NullKeys,
+                data: protocol::auth_body_encrypted(
+                    &licence.partner_id,
+                    &licence.api_key,
+                    &licence.secret_key,
+                    &key,
+                )
+                .expect("the key and offset are valid"),
+                partner_id: licence.partner_id.clone(),
+                key,
+            });
+        }
         commands.push(AuthCommand {
-            variant: AuthVariant::NullKeys,
-            data: auth_data("", "", &peer, &key),
+            variant: AuthVariant::NullKeysPlaintext,
+            data: json!({
+                "PartnerId": licence.partner_id,
+                "ApiKey": licence.api_key,
+                "SecretKey": licence.secret_key,
+            }),
+            partner_id: licence.partner_id.clone(),
+            key: licence_comm_key(),
         });
     }
     commands
 }
 
-/// The auth body as it goes on the wire: scrambled JSON, base64.
-fn auth_data(api_key: &str, secret_key: &str, peer: &str, key: &[u8; 32]) -> Value {
-    let body = json!({
-        "ApiKey": api_key,
-        "PartnerId": peer,
-        "SecretKey": secret_key,
-    });
-    let plain = serde_json::to_vec(&body).expect("plain values serialize");
-    let scrambled =
-        crate::transform::scramble_with_offset(&plain, key, &protocol::COMM_OFFSET)
-    .expect("the key and offset are valid");
-    Value::String(base64::engine::general_purpose::STANDARD.encode(scrambled))
+/// The exchange blob to upload before the authentication: the link
+/// profile's, or the factory null licence's DH data when there is no profile
+/// (or none carrying a blob). `None` when there is nothing to upload.
+fn exchange_material(profile: Option<&LinkProfile>) -> Option<ExchangeMaterial> {
+    if let Some(profile) = profile {
+        if !profile.exchange_blob.is_empty() && !profile.comm_seed.is_empty() {
+            return Some(ExchangeMaterial {
+                comm_seed: profile.comm_seed.clone(),
+                exchange_blob: profile.exchange_blob.clone(),
+                peer_id: bootstrap::static_peer_id().unwrap_or_default(),
+            });
+        }
+    }
+    // The factory null licence always carries its DH data.
+    match ids::factory_null_licence() {
+        Ok(licence) if !licence.dh_data.is_empty() => Some(ExchangeMaterial {
+            comm_seed: licence.comm_key.clone(),
+            exchange_blob: licence.dh_data.clone(),
+            peer_id: licence.partner_id.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// One CoAP exchange's three values.
+struct ExchangeMaterial {
+    comm_seed: String,
+    exchange_blob: String,
+    peer_id: String,
+}
+
+/// Whether a one-shot provisioning replay is owed after an authentication
+/// refusal: codes 2 ("not signed in") and 3 ("licence limitation") mean the
+/// unit wants provisioning. When the exchange already went through — the
+/// unit is already or partly provisioned — and it still refuses, the
+/// provisioning is redone once, the vendor's repair path; a refusal with no
+/// exchange behind it walks the key forms instead.
+fn replay_owed(code: i32, coap_exchanged: bool, provision_replayed: bool) -> bool {
+    matches!(code, 2 | 3) && coap_exchanged && !provision_replayed
+}
+
+/// Reopen the DEALER after the CoAP exchange: the upload resets the unit's
+/// ZMQ state, so the server seed is fetched again and a fresh CURVE
+/// connection with its sentinel replaces the old socket. Returns the new
+/// dealer and the frames that arrive before the first command.
+async fn reopen_dealer(ip: &str, ports: &LanPorts) -> Result<(CurveDealer, Vec<Vec<u8>>)> {
+    let addr: SocketAddr = format!("{ip}:{}", ports.rdc)
+        .parse()
+        .with_context(|| format!("the unit address {ip} is not usable"))?;
+    let exchange = tokio::time::timeout(
+        PROFILE_TIMEOUT,
+        bootstrap::fetch_server_seed_v3(ip, ports.seed),
+    )
+    .await
+    .context("the seed probe timed out")?
+    .context("the unit did not hand out a CurveZMQ server key")?;
+    let mut dealer = CurveDealer::connect(addr, &exchange.seed, HANDSHAKE_TIMEOUT)
+        .await
+        .with_context(|| "the CURVE handshake failed".to_string())?;
+    dealer
+        .send(&[SENTINEL_CONNECT])
+        .await
+        .context("sending the PIPIPI_DR sentinel failed")?;
+    let mut early_frames = Vec::new();
+    match tokio::time::timeout(ANNOUNCE_WAIT, dealer.recv()).await {
+        Ok(Ok(frames)) => early_frames.extend(frames),
+        Ok(Err(e)) => return Err(anyhow!("{e}")),
+        Err(_) => {}
+    }
+    Ok((dealer, early_frames))
 }
 
 fn decode_key(b64: &str) -> Option<[u8; 32]> {
@@ -586,7 +836,7 @@ impl LanConnection {
             while !early.is_empty() {
                 let frame = early.remove(0);
                 self.trace_inbound(&frame, trace, &mut sent_at);
-                if let Flow::Stop(end) = self.feed(frame, shared, trace) {
+                if let Flow::Stop(end) = self.feed(frame, shared, trace).await {
                     return end;
                 }
             }
@@ -600,7 +850,7 @@ impl LanConnection {
                 Event::Frames(Ok(frames)) => {
                     for frame in frames {
                         self.trace_inbound(&frame, trace, &mut sent_at);
-                        if let Flow::Stop(end) = self.feed(frame, shared, trace) {
+                        if let Flow::Stop(end) = self.feed(frame, shared, trace).await {
                             return end;
                         }
                     }
@@ -660,7 +910,7 @@ impl LanConnection {
                     }
                     trace.repeat("link alive", "");
                     for output in self.session.tick(now) {
-                        if let Flow::Stop(end) = self.handle_output(output, shared, trace) {
+                        if let Flow::Stop(end) = self.handle_output(output, shared, trace).await {
                             return end;
                         }
                     }
@@ -690,10 +940,10 @@ impl LanConnection {
     }
 
     /// Feed one frame to the session and handle its outputs.
-    fn feed(&mut self, frame: Vec<u8>, shared: &Arc<Shared>, trace: &TraceLog) -> Flow {
+    async fn feed(&mut self, frame: Vec<u8>, shared: &Arc<Shared>, trace: &TraceLog) -> Flow {
         self.frames_seen += 1;
         for output in self.session.on_message(&frame, Instant::now()) {
-            match self.handle_output(output, shared, trace) {
+            match self.handle_output(output, shared, trace).await {
                 Flow::Continue => {}
                 stop => return stop,
             }
@@ -790,16 +1040,16 @@ impl LanConnection {
         });
     }
 
-    /// One session output: the auth retry lives here, everything else goes to
-    /// the driver.
-    fn handle_output(
+    /// One session output: the auth retry and the provisioning replay live
+    /// here, everything else goes to the driver.
+    async fn handle_output(
         &mut self,
         output: Output,
         shared: &Arc<Shared>,
         trace: &TraceLog,
     ) -> Flow {
         match output {
-            Output::AuthFinished(true, _) => {
+            Output::AuthFinished(true, _, _) => {
                 let variant = self.auth_in_flight.take();
                 if let Some(guard) = self.auth_step.take() {
                     guard.ok_with(format!(
@@ -807,11 +1057,19 @@ impl LanConnection {
                         variant.map(|v| v.label()).unwrap_or("an unknown form")
                     ));
                 }
-                // The unit took the keys: the session setup runs on.
+                // The unit took the keys: the session talks under that
+                // form's comm key from here on.
+                if let Some(accepted) = self.auth.get(self.auth_tried) {
+                    self.session.set_comm_key(accepted.key);
+                }
+                // The session setup runs on.
                 self.open_session_step(trace);
                 Flow::Continue
             }
-            Output::AuthFinished(false, code) => {
+            Output::NotSignedIn(command, code) => {
+                self.post_login_refused(command, code, shared, trace).await
+            }
+            Output::AuthFinished(false, code, message) => {
                 let variant = self.auth_in_flight.take();
                 // The unit does not use this command at all: carry on.
                 if matches!(code, 103 | 16) {
@@ -823,6 +1081,22 @@ impl LanConnection {
                     }
                     self.open_session_step(trace);
                     return Flow::Continue;
+                }
+                // The unit's own words with the refusal, for the trace. The
+                // message is the unit's text; the trace scrubs it like every
+                // line, and no key material is ever in it.
+                if let Some(text) = message.filter(|m| !m.trim().is_empty()) {
+                    trace.note(&format!(
+                        "the authentication command result: code {code} ({}), the unit says: {text}",
+                        protocol::error_text(code)
+                    ));
+                }
+                // One-shot provisioning replay: the unit is already (or
+                // partly) provisioned and still wants it - redo the exchange
+                // and re-authenticate once, before walking the key forms.
+                if replay_owed(code, self.coap_exchanged, self.provision_replayed) {
+                    self.provision_replayed = true;
+                    return self.replay_provisioning(code, variant, trace).await;
                 }
                 self.auth_tried += 1;
                 let next = self.auth.get(self.auth_tried).cloned();
@@ -841,6 +1115,7 @@ impl LanConnection {
                         self.session
                             .push_handshake_front(Command::ApiAuthenticate, next.data.clone());
                         self.auth_in_flight = Some(next.variant);
+                        self.last_auth_partner_id = Some(next.partner_id.clone());
                         Flow::Continue
                     }
                     None => {
@@ -893,6 +1168,145 @@ impl LanConnection {
                 shared.handle(output);
                 Flow::Continue
             }
+        }
+    }
+
+    /// The one-shot provisioning replay after a code 2/3 authentication
+    /// refusal: redo the CoAP exchange, reopen the DEALER when it went
+    /// through, and send the first authentication form again, freshly built
+    /// with a new timestamp. The vendor's repair path is exactly this
+    /// (`uploadDhData` + `reconnectForProvisioning` + `auth`).
+    async fn replay_provisioning(
+        &mut self,
+        code: i32,
+        variant: Option<AuthVariant>,
+        trace: &TraceLog,
+    ) -> Flow {
+        trace.error(
+            "authentication",
+            &format!(
+                "the unit refused {} with code {code} ({}) although the provisioning went through; replaying it once",
+                variant.map(|v| v.label()).unwrap_or("?"),
+                protocol::error_text(code)
+            ),
+            Some(code),
+            "re-provisioning and re-authenticating",
+        );
+        self.reprovision(trace).await;
+        self.queue_reauthentication(trace);
+        Flow::Continue
+    }
+
+    /// A post-login command (10008, 10011, ...) was refused with code 2 or
+    /// 3. The recovery rule ([`post_login_recovery`]): never for `10001`
+    /// itself; the servicing-only guard first (code 3 on the zero-UUID
+    /// partner: log it and do not reactivate); otherwise one reactivation
+    /// per session — re-provision, re-run the clock and partner id,
+    /// re-authenticate, and send the setup again.
+    async fn post_login_refused(
+        &mut self,
+        command: Command,
+        code: i32,
+        shared: &Arc<Shared>,
+        trace: &TraceLog,
+    ) -> Flow {
+        let notice = || {
+            shared.handle(Output::Notice(super::session::ACTIVATION_NOTICE.to_string()));
+        };
+        match post_login_recovery(
+            command,
+            code,
+            self.last_auth_partner_id.as_deref(),
+            self.post_login_recovered,
+        ) {
+            PostLoginRecovery::NotApplicable => {}
+            PostLoginRecovery::ServicingOnly => {
+                trace.note(&format!(
+                    "{} was refused with code {code} ({}): the factory null licence is \
+                     servicing-only; not reactivating",
+                    command.name(),
+                    protocol::error_text(code)
+                ));
+                notice();
+            }
+            PostLoginRecovery::AlreadyTried => {
+                trace.note(&format!(
+                    "{} was refused with code {code} again after the one recovery of this session",
+                    command.name()
+                ));
+                notice();
+            }
+            PostLoginRecovery::Reactivate => {
+                self.post_login_recovered = true;
+                trace.error(
+                    "session",
+                    &format!(
+                        "the unit refused {} with code {code} ({})",
+                        command.name(),
+                        protocol::error_text(code)
+                    ),
+                    Some(code),
+                    "re-provisioning and re-authenticating once",
+                );
+                self.reprovision(trace).await;
+                self.session.redo_setup();
+                self.queue_reauthentication(trace);
+            }
+        }
+        Flow::Continue
+    }
+
+    /// Redo the CoAP exchange and reopen the DEALER when it went through.
+    async fn reprovision(&mut self, trace: &TraceLog) {
+        if self.ports.probe_ports {
+            if let Some(material) = exchange_material(self.profile.as_ref()) {
+                let upload = tokio::time::timeout(
+                    EXCHANGE_TIMEOUT,
+                    bootstrap::upload_exchange_blob_xpro(
+                        &self.ip,
+                        bootstrap::COAP_PORT,
+                        &material.comm_seed,
+                        &material.exchange_blob,
+                        &material.peer_id,
+                    ),
+                )
+                .await;
+                match upload {
+                    Ok(Ok(true)) => match reopen_dealer(&self.ip, &self.ports).await {
+                        Ok((dealer, frames)) => {
+                            self.dealer = dealer;
+                            self.early_frames.extend(frames);
+                            trace.note("the exchange went through again; the DEALER was reopened");
+                        }
+                        Err(e) => {
+                            trace.note(&format!("the DEALER could not be reopened: {e:#}"))
+                        }
+                    },
+                    Ok(Ok(false)) => trace.note("the unit never answered the exchange again"),
+                    Ok(Err(e)) => trace.note(&format!("the exchange failed again: {e:#}")),
+                    Err(_) => trace.note("the exchange timed out again"),
+                }
+            }
+        }
+    }
+
+    /// The authentication goes again on the new connection: the clock
+    /// (`6000`) and the partner id (`4029` → `9040`) first — the APK's
+    /// `setPartnerIdAndTime` + `syncDeviceClock` that precede
+    /// `APIAuthenticate` — then the first form, freshly built with a new
+    /// timestamp, and the remaining forms after it on a refusal.
+    fn queue_reauthentication(&mut self, trace: &TraceLog) {
+        self.auth = auth_commands(self.profile.as_ref());
+        self.auth_tried = 0;
+        if let Some(first) = self.auth.first() {
+            self.session.set_comm_key(first.key);
+            self.session.push_reprovision_handshake(first.data.clone());
+            self.auth_in_flight = Some(first.variant);
+            self.last_auth_partner_id = Some(first.partner_id.clone());
+            trace.note(&format!(
+                "authentication: replaying the clock and partner id, then {}",
+                first.variant.label()
+            ));
         }
     }
 
@@ -950,10 +1364,16 @@ fn command_of(message: &[u8]) -> (u16, String, u32) {
 
 /// The decoded form of an outbound message for the trace. A scrambled body is
 /// a base64 blob; it is replaced here by its shape, the trace hides secret
-/// fields too.
+/// fields too. The authentication body is key material in every form — the
+/// encrypted one and the plaintext fallback alike — so it never reaches the
+/// trace at all.
 fn decoded_message(message: &[u8]) -> Option<Value> {
     let mut value: Value = serde_json::from_slice(message).ok()?;
-    if value.get("IsEncrypted").and_then(Value::as_bool) == Some(true) {
+    let is_auth = value.get("CommandID").and_then(Value::as_u64)
+        == Some(u64::from(Command::ApiAuthenticate.id()));
+    if is_auth {
+        value["Data"] = json!("<authentication payload hidden>");
+    } else if value.get("IsEncrypted").and_then(Value::as_bool) == Some(true) {
         let len = value.get("Data").and_then(Value::as_str).map_or(0, str::len);
         value["Data"] = json!(format!("<scrambled, {len} bytes>"));
     }
@@ -963,6 +1383,16 @@ fn decoded_message(message: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Open an encrypted auth body under `key`; the values are never
+    /// printed, only their shape is checked.
+    fn open_auth_body(data: &Value, key: &[u8; 32]) -> Option<Value> {
+        let text = data.as_str()?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(text).ok()?;
+        let plain =
+            crate::transform::unscramble_with_offset(&bytes, key, &protocol::COMM_OFFSET).ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
 
     #[test]
     fn the_auth_commands_follow_the_profile_when_there_is_one() {
@@ -974,27 +1404,176 @@ mod tests {
             ..Default::default()
         };
         let commands = auth_commands(Some(&profile));
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 3);
         assert_eq!(commands[0].variant, AuthVariant::ProfileKeys);
         assert_eq!(commands[1].variant, AuthVariant::NullKeys);
-        // The data is a base64 blob that opens back to the auth body.
-        let text = commands[0].data.as_str().unwrap();
-        let bytes = base64::engine::general_purpose::STANDARD.decode(text).unwrap();
+        assert_eq!(commands[2].variant, AuthVariant::NullKeysPlaintext);
+        // The first is the profile's keys, encrypted under the profile's
+        // comm key, with the vendor's timestamp.
         let key = decode_key(&profile.comm_seed).unwrap();
-        let plain =
-            crate::transform::unscramble_with_offset(&bytes, &key, &protocol::COMM_OFFSET).unwrap();
-        let body: Value = serde_json::from_slice(&plain).unwrap();
+        let body = open_auth_body(&commands[0].data, &key).expect("the body opens");
         assert_eq!(body["ApiKey"], "key-a");
         assert_eq!(body["SecretKey"], "key-b");
+        assert!(body["TS"].as_str().is_some_and(|ts| !ts.is_empty()));
+        // The second is the factory null licence's keys, encrypted under
+        // the licence's own comm key - not empty strings any more.
+        let licence = ids::factory_null_licence().expect("the licence unscrambles");
+        let factory_key = decode_key(&licence.comm_key).expect("the factory comm key");
+        let body = open_auth_body(&commands[1].data, &factory_key).expect("the body opens");
+        assert!(
+            body["ApiKey"] == licence.api_key && body["SecretKey"] == licence.secret_key,
+            "the factory form carries the licence's keys"
+        );
+        assert_eq!(body["PartnerId"], licence.partner_id);
+        assert!(body["TS"].as_str().is_some_and(|ts| !ts.is_empty()));
+        // And the third carries the same keys as plain JSON, unencrypted.
+        let body = commands[2].data.as_object().expect("plain JSON");
+        assert!(
+            body.get("ApiKey").and_then(Value::as_str) == Some(licence.api_key.as_str())
+                && body.get("SecretKey").and_then(Value::as_str)
+                    == Some(licence.secret_key.as_str()),
+            "the plaintext form carries the licence's keys"
+        );
+        assert!(body.get("TS").is_none(), "the plaintext form has no timestamp");
     }
 
     #[test]
-    fn without_a_profile_only_the_null_form_exists() {
+    fn without_a_profile_the_factory_forms_carry_on() {
         let commands = auth_commands(None);
-        assert_eq!(commands.len(), 1);
+        assert_eq!(commands.len(), 2);
         assert_eq!(commands[0].variant, AuthVariant::NullKeys);
+        assert_eq!(commands[1].variant, AuthVariant::NullKeysPlaintext);
+        // An incomplete profile is no profile.
         let incomplete = LinkProfile::default();
-        assert_eq!(auth_commands(Some(&incomplete)).len(), 1);
+        assert_eq!(auth_commands(Some(&incomplete)).len(), 2);
+    }
+
+    /// The exchange material: the profile's blob first, the factory null
+    /// licence's DH data when there is no profile or none with a blob.
+    #[test]
+    fn the_exchange_material_prefers_the_profile_then_the_licence() {
+        let profile = LinkProfile {
+            comm_seed: "comm".into(),
+            exchange_blob: "blob".into(),
+            ..Default::default()
+        };
+        let material = exchange_material(Some(&profile)).expect("the profile's material");
+        assert_eq!(material.comm_seed, "comm");
+        assert_eq!(material.exchange_blob, "blob");
+        // No profile, and an incomplete one: the factory null licence.
+        let licence = ids::factory_null_licence().expect("the licence unscrambles");
+        for profile in [None, Some(&LinkProfile::default())] {
+            let material = exchange_material(profile).expect("the licence's material");
+            assert_eq!(material.comm_seed, licence.comm_key);
+            assert_eq!(material.exchange_blob, licence.dh_data);
+            assert_eq!(material.peer_id, licence.partner_id);
+        }
+        // A profile without a blob still falls back to the licence.
+        let without_blob = LinkProfile {
+            comm_seed: "comm".into(),
+            ..Default::default()
+        };
+        let material = exchange_material(Some(&without_blob)).expect("the licence's material");
+        assert_eq!(material.exchange_blob, licence.dh_data);
+    }
+
+    /// The one-shot replay: owed on codes 2 and 3 only when the exchange
+    /// already went through, and only once.
+    #[test]
+    fn the_provisioning_replay_is_owed_once_per_attempt() {
+        assert!(replay_owed(2, true, false));
+        assert!(replay_owed(3, true, false));
+        assert!(!replay_owed(2, false, false), "nothing provisioned yet");
+        assert!(!replay_owed(4, true, false), "another code walks the forms");
+        assert!(
+            !replay_owed(2, true, true),
+            "the replay runs at most once per attempt"
+        );
+    }
+
+    /// The XPRO ladder (5 x 8 s + delays = 45 s) fits inside the outer cap.
+    #[test]
+    fn the_exchange_cap_covers_the_xpro_coap_ladder() {
+        assert!(EXCHANGE_TIMEOUT >= Duration::from_secs(45));
+        assert!(EXCHANGE_TIMEOUT > bootstrap::XPRO_COAP_LADDER_MAX);
+    }
+
+    /// On the LAN `4029` carries the licence's partner id, the factory null's
+    /// zero UUID - not the static Bluetooth partner id.
+    #[test]
+    fn the_lan_partner_id_is_the_licences_zero_uuid() {
+        let id = lan_partner_id().expect("the licence unscrambles");
+        assert_eq!(id, ZERO_PARTNER_ID);
+        assert_ne!(Some(id), protocol::peer_id().ok());
+    }
+
+    /// Each form carries the partner id it authenticates as and the comm
+    /// key the session then talks under: the licence's, for the factory
+    /// forms (TCP), and the profile's for the profile form.
+    #[test]
+    fn the_auth_forms_carry_their_partner_id_and_session_key() {
+        let licence = ids::factory_null_licence().unwrap();
+        let commands = auth_commands(None);
+        for command in &commands {
+            assert_eq!(command.partner_id, licence.partner_id);
+            assert_eq!(command.key, licence_comm_key());
+        }
+        assert_eq!(
+            licence_comm_key(),
+            protocol::decode_comm_key(&licence.comm_key).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_code_2_3_recovery_never_applies_to_the_auth_and_is_one_shot() {
+        use PostLoginRecovery::*;
+        let other = Some("11111111-2222-3333-4444-555555555555");
+        // Never for 10001 itself, in any code.
+        for code in [2, 3] {
+            assert_eq!(
+                post_login_recovery(Command::ApiAuthenticate, code, other, false),
+                NotApplicable
+            );
+        }
+        // Other codes are not this recovery.
+        assert_eq!(
+            post_login_recovery(Command::SetSessionInfo, 4, other, false),
+            NotApplicable
+        );
+        // Post-login commands recover once.
+        for code in [2, 3] {
+            assert_eq!(
+                post_login_recovery(Command::SetSessionInfo, code, other, false),
+                Reactivate
+            );
+            assert_eq!(
+                post_login_recovery(Command::SetSessionInfo, code, other, true),
+                AlreadyTried
+            );
+        }
+    }
+
+    /// Code 3 on the zero-UUID (factory null) partner is servicing-only:
+    /// no reactivation, whether or not the one-shot is spent. Code 2 on it
+    /// still recovers.
+    #[test]
+    fn code_3_on_the_zero_uuid_partner_is_servicing_only() {
+        use PostLoginRecovery::*;
+        let zero = Some(ZERO_PARTNER_ID);
+        for spent in [false, true] {
+            assert_eq!(
+                post_login_recovery(Command::StartSession, 3, zero, spent),
+                ServicingOnly
+            );
+        }
+        assert_eq!(
+            post_login_recovery(Command::StartSession, 2, zero, false),
+            Reactivate
+        );
+        assert_eq!(
+            post_login_recovery(Command::ApiAuthenticate, 3, zero, false),
+            NotApplicable
+        );
     }
 
     #[test]
@@ -1019,6 +1598,22 @@ mod tests {
         let scrambled = protocol::encode(Command::SetClub, 4, &json!({"ClubType": "DR"}));
         let decoded = decoded_message(&scrambled).unwrap();
         assert!(decoded["Data"].as_str().unwrap().contains("scrambled"));
+        // The authentication body is key material in every form: hidden
+        // whether encrypted or plaintext.
+        let encrypted = protocol::encode(
+            Command::ApiAuthenticate,
+            5,
+            &json!("<base64 blob>"),
+        );
+        let decoded = decoded_message(&encrypted).unwrap();
+        assert!(decoded["Data"].as_str().unwrap().contains("hidden"));
+        let plaintext = protocol::encode(
+            Command::ApiAuthenticate,
+            6,
+            &json!({"PartnerId": "p", "ApiKey": "a", "SecretKey": "s"}),
+        );
+        let decoded = decoded_message(&plaintext).unwrap();
+        assert!(decoded["Data"].as_str().unwrap().contains("hidden"));
     }
 
     #[tokio::test]
@@ -1067,5 +1662,54 @@ mod tests {
         assert!(line.contains("answered nothing"), "{line}");
         assert!(line.contains("8 command(s) sent"), "{line}");
         assert!(line.contains("120 s"), "{line}");
+    }
+
+    /// The APK's handshake ordering: `syncClock` / `SetDeviceTime` (6000)
+    /// always runs before V3 `APIAuthenticate` (10001), because the
+    /// encrypted auth payload embeds the UTC `TS` — the unit's clock must
+    /// already be set. The auth is therefore queued after the prejoin
+    /// handshake (time, partner id, device info) and the battery check,
+    /// and the session setup (`SetSessionInfo` 10008 and after) follows it.
+    #[test]
+    fn the_auth_is_queued_after_the_vendor_handshake_and_before_the_setup() {
+        let mut session = Session::new(
+            Desired {
+                armed: true,
+                arm_requests: 0,
+                club: Some("DR".into()),
+                info: super::super::session::SessionInfo {
+                    ball_type: 1,
+                    session_type: 3,
+                    barometer: 1013.0,
+                    temperature: 20.0,
+                    handedness: 1,
+                },
+                sleep: None,
+                wait_for_club: true,
+            },
+            Some("partner".into()),
+        );
+        session.append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        let now = Instant::now();
+        let mut ids = Vec::new();
+        while ids.len() < 9 {
+            let Some(message) = session.next_message(now) else {
+                panic!("the session stopped at {ids:?}, before the setup ran");
+            };
+            let value: Value = serde_json::from_slice(&message).unwrap();
+            let id = value["CommandID"].as_u64().unwrap();
+            let number = value["CommandNumber"].as_u64().unwrap() as u32;
+            ids.push(id);
+            session.on_message(&protocol::fixtures::result(number, 0, Value::Null), now);
+            if id == 4029 {
+                // The partner id is only accepted with its result event.
+                session.on_message(&protocol::fixtures::event(9040, Value::Null), now);
+            }
+        }
+        assert_eq!(
+            ids,
+            [6000, 4029, 10026, 10007, 10001, 10008, 10002, 10021, 10004],
+            "the auth runs after the vendor's handshake, before the setup"
+        );
     }
 }

@@ -29,7 +29,7 @@ use super::ids::STATIC_PEER_ID_HEX;
 /// persistence layer.
 pub use super::profile::LinkProfile;
 pub use cloud::fetch_link_profile;
-pub use coap::{upload_exchange_blob, COAP_PORT};
+pub use coap::{upload_exchange_blob, upload_exchange_blob_xpro, COAP_PORT, XPRO_COAP_LADDER_MAX};
 #[cfg(test)]
 pub(crate) use zmtp_seed::tests::serve_server_seed;
 pub use zmtp_seed::{

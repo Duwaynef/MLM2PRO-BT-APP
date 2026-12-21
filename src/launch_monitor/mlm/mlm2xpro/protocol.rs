@@ -3,11 +3,11 @@
 use crate::launch_monitor::mlm::ids::{
     unscramble_embedded, STATIC_COMM_SEED_HEX, STATIC_PEER_ID_HEX,
 };
-use crate::transform::unscramble_with_offset;
+use crate::transform::{scramble_with_offset, unscramble_with_offset};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -46,9 +46,14 @@ pub enum Command {
     /// mode sends it while provisioning. The wire id is the one the vendor
     /// library's `ConnectNetworkHandler` sends (`sendAndWaitRaw`, id 1008).
     ConnectNetwork,
-    /// Ask the unit which network it is on. BLE or LAN; the experimental
-    /// modes may use it for diagnostics. The wire id is the one the vendor
-    /// library's `GetNetworkStatusHandler` sends (id 1055).
+    /// Ask the unit which network it is on. BLE or LAN; the join path runs
+    /// it as the vendor's recovery does, to verify a join whose reply
+    /// carried no address. The wire id is the one the vendor library's
+    /// `GetNetworkStatusHandler` sends (id 1055), and the layout is proven
+    /// from that handler (libV3Lib.so @0x1b5370): `Data` is the empty
+    /// string, `IsEncrypted` false. The vendor's own wait is 5 s
+    /// (@0x1b53c0), and the native code verifies joins with it
+    /// (`BleWifi` recovery, @0x15c47c).
     GetNetworkStatus,
 }
 
@@ -102,8 +107,10 @@ impl Command {
         }
     }
 
-    /// A fixed property of the command. Only `Resume` really carries
-    /// scrambled data.
+    /// The command's usual encryption. `ApiAuthenticate` is the exception:
+    /// it has both the encrypted form (the flag is what [`encode`] writes
+    /// for it) and a plaintext fallback, and the body's shape tells them
+    /// apart there. Only `Resume` else really carries scrambled data.
     pub fn is_scrambled(self) -> bool {
         matches!(
             self,
@@ -118,7 +125,12 @@ impl Command {
     pub fn timeout(self) -> Duration {
         Duration::from_secs(match self {
             Self::ConfigureSleep => 5,
+            // The vendor's own wait for the network status
+            // (`GetNetworkStatusHandler`, libV3Lib.so @0x1b53c0).
+            Self::GetNetworkStatus => 5,
             Self::SetPartnerId => 8,
+            // The APK's wait for the sign-in (`APIAuthenticate`).
+            Self::ApiAuthenticate => 15,
             // The vendor's own wait for a 30 s request: Timeout*1000 + 5000.
             Self::ConnectNetwork => 35,
             _ => 10,
@@ -171,15 +183,121 @@ struct Outbound<'a> {
 }
 
 /// The JSON of one command; `Value::Null` for no data.
+///
+/// `ApiAuthenticate` has two wire forms and the envelope says which: the
+/// encrypted one carries a base64 string body ([`auth_body_encrypted`]), the
+/// plaintext fallback a JSON object. Every other command keeps its fixed
+/// flag.
+///
+/// `SetSessionInfo`, `ConfigureSleep` and `SetClub` carry `IsEncrypted:
+/// true` and are encrypted under the static Bluetooth key here; a session on
+/// another key uses [`encode_with_key`].
 pub fn encode(command: Command, number: u32, data: &Value) -> Vec<u8> {
+    match comm_seed() {
+        Ok(key) => encode_with_key(command, number, data, &key),
+        Err(_) => encode_with_key(command, number, data, &[0u8; 32]),
+    }
+}
+
+/// Whether the command's `Data` goes out encrypted under the session key
+/// (`V3ApiManager.runExecuteCommand`, `isEncrypted=true`): 10008, 10011,
+/// 10021. `ApiAuthenticate` builds its own body ([`auth_body_encrypted`]).
+pub fn encrypts_data(command: Command) -> bool {
+    matches!(
+        command,
+        Command::SetSessionInfo | Command::ConfigureSleep | Command::SetClub
+    )
+}
+
+/// [`encode`] with the active session comm `key`: the encrypting commands'
+/// data gets the UTC `TS` added and is scrambled under `key` with
+/// [`COMM_OFFSET`], base64 on the wire - the vendor's `encrypt()`.
+pub fn encode_with_key(command: Command, number: u32, data: &Value, key: &[u8; 32]) -> Vec<u8> {
+    let sealed;
+    let data = if encrypts_data(command) && !data.is_string() {
+        sealed = seal_data(data, key).unwrap_or_else(|_| data.clone());
+        &sealed
+    } else {
+        data
+    };
+    let is_scrambled = match command {
+        Command::ApiAuthenticate => data.is_string(),
+        other => other.is_scrambled(),
+    };
     let message = Outbound {
         command_id: command.id(),
         command_name: command.name(),
         command_number: number,
         data,
-        is_scrambled: command.is_scrambled(),
+        is_scrambled,
     };
     serde_json::to_vec(&message).expect("plain values always serialize")
+}
+
+/// `data` plus the vendor's UTC `TS`, scrambled under `key` and base64'd.
+pub fn seal_data(data: &Value, key: &[u8; 32]) -> Result<Value> {
+    let mut body = match data {
+        Value::Object(map) => map.clone(),
+        Value::Null => Map::new(),
+        other => {
+            let mut map = Map::new();
+            map.insert("Data".into(), other.clone());
+            map
+        }
+    };
+    body.insert("TS".into(), Value::String(auth_timestamp()));
+    let plain = serde_json::to_vec(&Value::Object(body)).context("the body does not serialize")?;
+    let scrambled = scramble_with_offset(&plain, key, &COMM_OFFSET)
+        .context("the body could not be scrambled")?;
+    Ok(Value::String(
+        base64::engine::general_purpose::STANDARD.encode(scrambled),
+    ))
+}
+
+/// The UTC timestamp of an `ApiAuthenticate` payload, in the vendor's
+/// `dd-MM-yyyy-HH-mm-ss` shape: its `encrypt()` adds a `TS` to the body
+/// before encrypting it (Rapsodo Golf 2.1.3, `V3ApiManager.encrypt`).
+pub fn auth_timestamp() -> String {
+    chrono::Utc::now().format("%d-%m-%Y-%H-%M-%S").to_string()
+}
+
+/// The V3 `ApiAuthenticate` body: the keys plus the UTC timestamp, in the
+/// vendor's field order.
+pub fn auth_body(partner_id: &str, api_key: &str, secret_key: &str) -> Value {
+    json!({
+        "PartnerId": partner_id,
+        "ApiKey": api_key,
+        "SecretKey": secret_key,
+        "TS": auth_timestamp(),
+    })
+}
+
+/// The encrypted `ApiAuthenticate` wire data: [`auth_body`] scrambled under
+/// `key` with [`COMM_OFFSET`] and base64-encoded — the form the vendor's
+/// `encrypt()` produces for `IsEncrypted: true`.
+pub fn auth_body_encrypted(
+    partner_id: &str,
+    api_key: &str,
+    secret_key: &str,
+    key: &[u8; 32],
+) -> Result<Value> {
+    let plain = serde_json::to_vec(&auth_body(partner_id, api_key, secret_key))
+        .context("the auth body does not serialize")?;
+    let scrambled = scramble_with_offset(&plain, key, &COMM_OFFSET)
+        .context("the auth body could not be scrambled")?;
+    Ok(Value::String(
+        base64::engine::general_purpose::STANDARD.encode(scrambled),
+    ))
+}
+
+/// Decode a base64 comm key into its 32 bytes.
+pub fn decode_comm_key(text: &str) -> Result<[u8; 32]> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .context("the comm key is not base64")?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow!("the comm key is not 32 bytes"))
 }
 
 /// Events. 9040 and 10100 answer commands.
@@ -240,7 +358,8 @@ pub fn peer_id() -> Result<String> {
     built_in(STATIC_PEER_ID_HEX)
 }
 
-fn comm_seed() -> Result<[u8; 32]> {
+/// The static Bluetooth communication key (`BLUETOOTH_COMMUNICATION_KEY`).
+pub(crate) fn comm_seed() -> Result<[u8; 32]> {
     let text = built_in(STATIC_COMM_SEED_HEX)?;
     let key = base64::engine::general_purpose::STANDARD.decode(text)?;
     key.try_into().map_err(|_| anyhow!("key of the wrong size"))
@@ -248,6 +367,13 @@ fn comm_seed() -> Result<[u8; 32]> {
 
 /// `data`, unscrambled if it says so: base64 of the scrambled JSON.
 pub fn open_data(data: Value, is_scrambled: bool) -> Result<Value> {
+    open_data_with(data, is_scrambled, &comm_seed()?)
+}
+
+/// [`open_data`] under the active session comm `key`: the licence's on TCP,
+/// the static Bluetooth one over BLE. When `key` is not the static key and
+/// does not open the data, the static key gets one try.
+pub fn open_data_with(data: Value, is_scrambled: bool, key: &[u8; 32]) -> Result<Value> {
     if !is_scrambled {
         return Ok(data);
     }
@@ -255,13 +381,27 @@ pub fn open_data(data: Value, is_scrambled: bool) -> Result<Value> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(text)?;
     // The vendor's app strips an IV some messages start with.
     let bytes = bytes.strip_prefix(&COMM_OFFSET).unwrap_or(&bytes);
-    let plain = unscramble_with_offset(bytes, &comm_seed()?, &COMM_OFFSET)?;
-    serde_json::from_slice(&plain).context("unscrambled data is not JSON")
+    let open = |key: &[u8; 32]| -> Result<Value> {
+        let plain = unscramble_with_offset(bytes, key, &COMM_OFFSET)?;
+        serde_json::from_slice(&plain).context("unscrambled data is not JSON")
+    };
+    match open(key) {
+        Ok(value) => Ok(value),
+        Err(first) => match comm_seed() {
+            Ok(static_key) if &static_key != key => open(&static_key).map_err(|_| first),
+            _ => Err(first),
+        },
+    }
 }
 
 pub fn decode(message: &[u8]) -> Result<Envelope> {
+    decode_with(message, &comm_seed()?)
+}
+
+/// [`decode`] under the active session comm `key` ([`open_data_with`]).
+pub fn decode_with(message: &[u8], key: &[u8; 32]) -> Result<Envelope> {
     let mut envelope: Envelope = serde_json::from_slice(message)?;
-    envelope.data = open_data(std::mem::take(&mut envelope.data), envelope.is_scrambled)
+    envelope.data = open_data_with(std::mem::take(&mut envelope.data), envelope.is_scrambled, key)
         .with_context(|| format!("event {}", envelope.event_id))?;
     Ok(envelope)
 }
@@ -336,6 +476,16 @@ pub fn arm_advice(code: i32) -> &'static str {
 /// Whether the code means the unit wants the vendor's activation first.
 pub fn needs_activation(code: i32) -> bool {
     matches!(code, 2..=5)
+}
+
+/// Whether an `ApiAuthenticate` refusal with this code deserves the
+/// plaintext retry: 103 ("unknown command") and 16 ("not supported") mean
+/// the unit does not use 10001 at all, in either form; every other refusal
+/// is the unit's verdict on the key material, and the unencrypted form is
+/// worth one try. The LAN key walk and the join path's authentication both
+/// follow this rule.
+pub fn auth_refusal_wants_plaintext(code: i32) -> bool {
+    !matches!(code, 103 | 16)
 }
 
 fn number(data: &Value, key: &str) -> Option<f64> {
@@ -626,11 +776,75 @@ mod tests {
             String::from_utf8(json).unwrap(),
             r#"{"CommandID":10004,"CommandName":"APICommand::ArmDevice","CommandNumber":7,"Data":null,"IsEncrypted":false}"#
         );
+        // 10021's data is encrypted: envelope fields as written, Data a
+        // base64 string that opens to the club and a UTC TS.
         let json = encode(Command::SetClub, 8, &json!({"ClubType": "PT"}));
-        assert_eq!(
-            String::from_utf8(json).unwrap(),
-            r#"{"CommandID":10021,"CommandName":"APICommand::SetGolfClubType","CommandNumber":8,"Data":{"ClubType":"PT"},"IsEncrypted":true}"#
-        );
+        let value: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["CommandID"], 10021);
+        assert_eq!(value["CommandName"], "APICommand::SetGolfClubType");
+        assert_eq!(value["CommandNumber"], 8);
+        assert_eq!(value["IsEncrypted"], true);
+        let body = open_data(value["Data"].clone(), true).unwrap();
+        assert_eq!(body["ClubType"], "PT");
+        assert!(body["TS"].is_string());
+    }
+
+    #[test]
+    fn set_session_info_sleep_and_club_encrypt_under_the_given_key() {
+        let key = [9u8; 32];
+        for (command, data) in [
+            (Command::SetSessionInfo, json!({"BallType": 1})),
+            (Command::ConfigureSleep, json!({"SleepSec": 5, "TurnOffSec": 9})),
+            (Command::SetClub, json!({"ClubType": "DR"})),
+        ] {
+            assert!(encrypts_data(command));
+            let value: Value =
+                serde_json::from_slice(&encode_with_key(command, 1, &data, &key)).unwrap();
+            assert_eq!(value["IsEncrypted"], true);
+            let sealed = value["Data"].clone();
+            assert!(sealed.is_string(), "{command:?}");
+            let body = open_data_with(sealed, true, &key).unwrap();
+            for (k, v) in data.as_object().unwrap() {
+                assert_eq!(&body[k], v);
+            }
+            let ts = body["TS"].as_str().unwrap();
+            assert!(chrono::NaiveDateTime::parse_from_str(ts, "%d-%m-%Y-%H-%M-%S").is_ok());
+        }
+        // Everything else stays as it was: no sealing, no change.
+        assert!(!encrypts_data(Command::Arm));
+        assert!(!encrypts_data(Command::ApiAuthenticate));
+    }
+
+    /// The vendor's wait for the sign-in is 15 s; the rest keep their own.
+    #[test]
+    fn the_auth_timeout_is_15_seconds() {
+        assert_eq!(Command::ApiAuthenticate.timeout(), Duration::from_secs(15));
+        assert_eq!(Command::Arm.timeout(), Duration::from_secs(10));
+    }
+
+    /// Incoming encrypted data opens under the active session key (the
+    /// licence's on TCP), with the static key as the one fallback.
+    #[test]
+    fn incoming_data_opens_under_the_active_session_key() {
+        let tcp_key = [3u8; 32];
+        let sealed = seal_data(&json!({"A": 1}), &tcp_key).unwrap();
+        let body = open_data_with(sealed.clone(), true, &tcp_key).unwrap();
+        assert_eq!(body["A"], 1);
+        // The static key alone cannot open it.
+        let static_key = comm_seed().unwrap();
+        assert!(open_data(sealed.clone(), true).is_err());
+        // An envelope decodes under the key it is given.
+        let envelope = serde_json::to_vec(&json!({
+            "EventID": 2001, "EventName": "x", "EventNumber": 1, "DeviceID": 0,
+            "IsEncrypted": true, "Data": sealed,
+        }))
+        .unwrap();
+        assert_eq!(decode_with(&envelope, &tcp_key).unwrap().data["A"], 1);
+        assert!(decode(&envelope).is_err());
+        // Data sealed under the static key still opens when the session key
+        // differs (BLE data on a LAN session key).
+        let ble = seal_data(&json!({"B": 2}), &static_key).unwrap();
+        assert_eq!(open_data_with(ble, true, &tcp_key).unwrap()["B"], 2);
     }
 
     #[test]
@@ -672,6 +886,95 @@ mod tests {
             value.as_object_mut().unwrap().remove(key);
             assert!(decode(value.to_string().as_bytes()).is_err(), "{key}");
         }
+    }
+
+    /// The V3 auth body carries the UTC timestamp in the vendor's shape,
+    /// and the encrypted form opens back under the comm key.
+    #[test]
+    fn the_auth_body_carries_the_utc_timestamp_and_opens_under_the_key() {
+        let body = auth_body("partner-id", "api-key", "secret-key");
+        assert_eq!(body["PartnerId"], "partner-id");
+        assert_eq!(body["ApiKey"], "api-key");
+        assert_eq!(body["SecretKey"], "secret-key");
+        // The vendor's `dd-MM-yyyy-HH-mm-ss` UTC shape.
+        let ts = body["TS"].as_str().expect("a timestamp string");
+        let parts: Vec<&str> = ts.split('-').collect();
+        assert_eq!(parts.len(), 6, "the TS has the vendor's shape: {ts}");
+        assert!(parts[0].len() == 2 && parts[0].parse::<u32>().is_ok_and(|d| (1..=31).contains(&d)));
+        assert!(parts[2].len() == 4 && parts[2].parse::<u32>().is_ok());
+
+        let key = [3u8; 32];
+        let data = auth_body_encrypted("partner-id", "api-key", "secret-key", &key).unwrap();
+        let text = data.as_str().expect("the encrypted form is a string");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(text).unwrap();
+        let plain = unscramble_with_offset(&bytes, &key, &COMM_OFFSET).unwrap();
+        let opened: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(opened["ApiKey"], "api-key");
+        assert_eq!(opened["SecretKey"], "secret-key");
+        assert!(opened["TS"].as_str().is_some_and(|ts| !ts.is_empty()));
+    }
+
+    /// The two `ApiAuthenticate` forms: the envelope's `IsEncrypted` follows
+    /// the body's shape — a base64 string is the encrypted form, a JSON
+    /// object the plaintext fallback.
+    #[test]
+    fn api_authenticate_encryption_follows_the_body_shape() {
+        // The encrypted form is a base64 string; the shape is what counts.
+        let encrypted = Value::String("cGxhaW4=".into());
+        let json = encode(Command::ApiAuthenticate, 1, &encrypted);
+        assert!(
+            String::from_utf8(json).unwrap().contains(r#""IsEncrypted":true"#),
+            "the encrypted form says so"
+        );
+        let plain = json!({"PartnerId": "p", "ApiKey": "a", "SecretKey": "s"});
+        let json = encode(Command::ApiAuthenticate, 2, &plain);
+        assert!(
+            String::from_utf8(json).unwrap().contains(r#""IsEncrypted":false"#),
+            "the plaintext fallback does not"
+        );
+        // Every other command keeps its fixed flag.
+        let json = encode(Command::SetClub, 3, &json!({"ClubType": "PT"}));
+        assert!(String::from_utf8(json).unwrap().contains(r#""IsEncrypted":true"#));
+    }
+
+    /// The `GetNetworkStatus` request exactly as the vendor library's
+    /// `GetNetworkStatusHandler` sends it (libV3Lib.so @0x1b5370): id 1055,
+    /// the plain handler name, `IsEncrypted: false` and the empty string as
+    /// `Data` — not null, not an object. The wait is the vendor's 5 s
+    /// (@0x1b53c0).
+    #[test]
+    fn the_network_status_request_is_the_empty_string_unencrypted() {
+        let json = encode(Command::GetNetworkStatus, 7, &Value::String(String::new()));
+        assert_eq!(
+            String::from_utf8(json).unwrap(),
+            r#"{"CommandID":1055,"CommandName":"GetNetworkStatus","CommandNumber":7,"Data":"","IsEncrypted":false}"#
+        );
+        assert!(!Command::GetNetworkStatus.is_scrambled());
+        assert_eq!(Command::GetNetworkStatus.timeout(), Duration::from_secs(5));
+    }
+
+    /// The plaintext-retry rule: 103 and 16 mean the unit does not use the
+    /// command at all; every other refusal is a verdict on the keys and
+    /// earns the unencrypted form one try.
+    #[test]
+    fn the_plaintext_retry_rule_follows_the_unit_codes() {
+        assert!(!auth_refusal_wants_plaintext(103), "unknown command");
+        assert!(!auth_refusal_wants_plaintext(16), "not supported");
+        assert!(auth_refusal_wants_plaintext(4), "sign-in failed");
+        assert!(auth_refusal_wants_plaintext(5), "unauthorized device");
+        assert!(auth_refusal_wants_plaintext(14), "invalid seed");
+    }
+
+    #[test]
+    fn comm_keys_decode_to_32_bytes() {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let key = [5u8; 32];
+        let text = engine.encode(key);
+        assert_eq!(decode_comm_key(&text).unwrap(), key);
+        assert_eq!(decode_comm_key(&format!(" {text} ")).unwrap(), key);
+        assert!(decode_comm_key(&engine.encode([1u8; 31])).is_err());
+        assert!(decode_comm_key("not base64!").is_err());
     }
 
     #[test]

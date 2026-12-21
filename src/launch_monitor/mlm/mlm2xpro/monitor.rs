@@ -23,11 +23,13 @@ use crate::launch_monitor::{
     MonitorDescriptor, MonitorEvent, MonitorFuture, MonitorLinkState, MonitorServices,
     MonitorStatus, TransportKind,
 };
+use crate::launch_monitor::mlm::ids;
 use crate::open_connect::normalize_club_code;
 use crate::state::SharedContext;
 use anyhow::{anyhow, Context, Result};
 use btleplug::api::{Characteristic, Peripheral as _};
 use btleplug::platform::Peripheral;
+use serde_json::{json, Value};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -394,9 +396,34 @@ impl Shared {
             Output::Log(text) => self.log_line(LogLevel::Debug, &format!("MLM2XPRO: {text}")),
             // Both end the connection, which is the task's job.
             Output::Unusable(_) | Output::Lost(_) => {}
-            // Both belong to the LAN task, which handles them itself; the
-            // Bluetooth link never produces them.
-            Output::AuthFinished(_, _) | Output::FileReady(_) => {}
+            // The authentication verdict. The Bluetooth link sends
+            // APIAuthenticate as a diagnostic: the encrypted form first,
+            // and on a real refusal the session queues its one plaintext
+            // retry itself, so a refusal here is "carrying on", not yet
+            // "to session setup"; the LAN task handles its own verdicts
+            // and never forwards them.
+            Output::AuthFinished(true, _, _) => self.log_line(
+                LogLevel::Info,
+                "MLM2XPRO: APIAuthenticate accepted; continuing to session setup",
+            ),
+            Output::AuthFinished(false, code, message) => {
+                let text = message
+                    .filter(|m| !m.trim().is_empty())
+                    .map_or_else(String::new, |m| format!("; the unit says: {m}"));
+                self.log_line(
+                    LogLevel::Warning,
+                    &format!(
+                        "MLM2XPRO: APIAuthenticate refused (code {code}, {}){text}; \
+                         the session carries on",
+                        protocol::error_text(code)
+                    ),
+                );
+            }
+            Output::FileReady(_) => {}
+            // Bluetooth has no re-provisioning: the activation notice.
+            Output::NotSignedIn(_, _) => self
+                .ctx
+                .show_snackbar(super::session::ACTIVATION_NOTICE.to_string(), 5),
         }
     }
 
@@ -637,6 +664,21 @@ impl Mlm2xProMonitor {
         for (serial, profile) in &settings.link_cache {
             trace.add_secret(serial, "serial");
             trace.add_link_secrets("", "", Some(profile));
+        }
+        // The factory null licence's values are key material like any
+        // other: registered so no line of the trace can carry them.
+        if let Ok(licence) = ids::factory_null_licence() {
+            for secret in [
+                licence.partner_id,
+                licence.api_key,
+                licence.secret_key,
+                licence.comm_key,
+                licence.dh_data,
+            ] {
+                if !secret.is_empty() {
+                    trace.add_secret(&secret, "licence key");
+                }
+            }
         }
         trace.attempt_header(unit_hint, "");
         self.shared.set_trace(Some(Arc::clone(&trace)));
@@ -879,15 +921,16 @@ impl Mlm2xProMonitor {
                 );
             }
         };
-        // Where the vendor's BleWifi recovery verifies the join with
-        // GetNetworkStatus (1055). We do not send it: the notes prove the
-        // reply (V3NetworkStatusResult{SSID,Mode,IpAddress}) but not a
-        // request layout, and not which leg the recovery check travels on.
-        // Sending an unproven command could fail a join that already worked.
-        trace.log(
-            LogLevel::Trace,
-            "GetNetworkStatus (1055) join verification not sent - request layout and transport unproven",
-        );
+        // The join verification the vendor's BleWifi recovery runs —
+        // GetNetworkStatus (1055) — goes out inside `wifi::provision`
+        // itself, over the same Bluetooth link, whenever the join reply
+        // carried no address or the join went unanswered. Its layout is
+        // proven from the vendor library's `GetNetworkStatusHandler`
+        // (libV3Lib.so @0x1b5370: `Data` the empty string, `IsEncrypted`
+        // false; the vendor's wait is 5 s, @0x1b53c0) and the native code
+        // verifies joins with it (@0x15c47c). The check is non-fatal and
+        // only ever adds an address, so it can no longer fail a join that
+        // already worked.
         // The address: the reply, then mDNS, then the saved one.
         let saved = serial
             .as_deref()
@@ -1080,7 +1123,24 @@ impl Mlm2xProMonitor {
                 )
             })
             .ok();
-        let session = Session::new(shared.desired(), peer_id);
+        let mut session = Session::new(shared.desired(), peer_id);
+        // The vendor's factory-null licence authentication, as a diagnostic
+        // over pure Bluetooth: does this firmware accept 10001 at all, and
+        // does an authenticated session change the unit's mind? It runs
+        // after the vendor's handshake — the APK always syncs the clock
+        // (SetDeviceTime 6000) before V3 APIAuthenticate, because the
+        // encrypted payload embeds the UTC TS — and ahead of the session
+        // setup. Two forms: the encrypted V3 one first, and on a real
+        // refusal (a code other than 103/16) the plaintext one once,
+        // queued through the session's fallback. A refusal, a timeout or a
+        // write failure is not fatal - `Shared::handle` logs the unit's
+        // verdict and the session carries on to SetSessionInfo either way.
+        if let Some(data) = ble_auth_data() {
+            session.append_handshake(vec![(protocol::Command::ApiAuthenticate, data)]);
+            if let Some(fallback) = ble_auth_plaintext() {
+                session.set_auth_fallback(fallback);
+            }
+        }
         shared.set_unit(Some(ConnectedUnit {
             name,
             ..ConnectedUnit::default()
@@ -1124,6 +1184,40 @@ impl Mlm2xProMonitor {
         let shared = Arc::clone(&self.shared);
         Box::pin(async move { shared.update_unit() })
     }
+}
+
+/// The factory-null licence `ApiAuthenticate` data for the Bluetooth path:
+/// the encrypted V3 form. Over pure Bluetooth the vendor app encrypts under
+/// the static Bluetooth key (`BLUETOOTH_COMMUNICATION_KEY`, as in
+/// `onBleLegEstablished` / `connectBleDirect` / `connectBleWifi`), not the
+/// licence's comm key (that one is for TCP, `connectTcpDevice`). `None`
+/// when an embedded value could not be unscrambled — then no
+/// authentication goes out and the session runs without it.
+fn ble_auth_data() -> Option<Value> {
+    let licence = ids::factory_null_licence().ok()?;
+    let key = protocol::comm_seed().ok()?;
+    protocol::auth_body_encrypted(
+        &licence.partner_id,
+        &licence.api_key,
+        &licence.secret_key,
+        &key,
+    )
+    .ok()
+}
+
+/// The factory-null licence's plaintext `ApiAuthenticate` body for the
+/// Bluetooth path: the same three keys as plain JSON (`IsEncrypted:
+/// false`), the form some firmware wants. The one retry the session queues
+/// when the encrypted form is refused with a code other than 103/16; `None`
+/// when an embedded value could not be unscrambled. The values are key
+/// material and never reach a log line.
+fn ble_auth_plaintext() -> Option<Value> {
+    let licence = ids::factory_null_licence().ok()?;
+    Some(json!({
+        "PartnerId": licence.partner_id,
+        "ApiKey": licence.api_key,
+        "SecretKey": licence.secret_key,
+    }))
 }
 
 fn characteristic(p: &Peripheral, uuid: Uuid) -> Result<Characteristic> {
@@ -1345,6 +1439,51 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
     use tokio::sync::mpsc::UnboundedReceiver;
+
+    /// Open an encrypted `10001` body under `key`, if it opens as JSON.
+    fn open_auth(data: &Value, key: &[u8; 32]) -> Option<Value> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.as_str()?)
+            .ok()?;
+        let plain =
+            crate::transform::unscramble_with_offset(&bytes, key, &protocol::COMM_OFFSET).ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    /// Pure-BLE `10001` is encrypted under the static Bluetooth key and
+    /// does not open under the licence's comm key; TCP `10001` is the
+    /// reverse.
+    #[test]
+    fn ble_auth_uses_the_static_key_and_tcp_auth_the_licence_key() {
+        let licence = ids::factory_null_licence().expect("the licence unscrambles");
+        let static_key = protocol::comm_seed().expect("the static key decodes");
+        let licence_key = protocol::decode_comm_key(&licence.comm_key).unwrap();
+        assert_ne!(static_key, licence_key, "the two keys must differ");
+
+        let ble = ble_auth_data().expect("the BLE auth builds");
+        let body = open_auth(&ble, &static_key).expect("BLE 10001 opens under the static key");
+        assert!(body["PartnerId"] == Value::String(licence.partner_id.clone()));
+        assert!(body["TS"].as_str().is_some_and(|ts| !ts.is_empty()));
+        assert!(
+            open_auth(&ble, &licence_key).is_none_or(|b| b["PartnerId"] != body["PartnerId"]),
+            "BLE 10001 must not open under the licence comm key"
+        );
+
+        let tcp = protocol::auth_body_encrypted(
+            &licence.partner_id,
+            &licence.api_key,
+            &licence.secret_key,
+            &licence_key,
+        )
+        .unwrap();
+        let body = open_auth(&tcp, &licence_key).expect("TCP 10001 opens under the licence key");
+        assert!(body["PartnerId"] == Value::String(licence.partner_id.clone()));
+        assert!(
+            open_auth(&tcp, &static_key).is_none_or(|b| b["PartnerId"] != body["PartnerId"]),
+            "TCP 10001 must not open under the static key"
+        );
+    }
 
     struct Fixture {
         dir: PathBuf,

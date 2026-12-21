@@ -151,6 +151,10 @@ struct AuthSeen {
     profile_key: bool,
     /// The body opened under the static V3 key.
     static_key: bool,
+    /// The body opened under the factory null licence's comm key.
+    factory_key: bool,
+    /// The plaintext fallback: the body was the JSON itself.
+    plaintext: bool,
     api_key_empty: bool,
 }
 
@@ -196,11 +200,29 @@ fn event(id: u16, name: &str, data: Value) -> Value {
     })
 }
 
-/// Open which key the auth body was encrypted under, if any.
+/// Open which key the auth body was encrypted under, if any. The plaintext
+/// fallback needs no key: its body is the JSON itself.
 fn auth_seen(envelope: &Value, profile: &LinkProfile) -> Option<AuthSeen> {
     use base64::Engine as _;
-    let data = envelope.get("Data")?.as_str()?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    let data = envelope.get("Data")?;
+    let empty_api = |body: &serde_json::Map<String, Value>| {
+        body.get("ApiKey")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+    };
+    if let Some(body) = data.as_object() {
+        return Some(AuthSeen {
+            profile_key: false,
+            static_key: false,
+            factory_key: true,
+            plaintext: true,
+            api_key_empty: empty_api(body),
+        });
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.as_str()?)
+        .ok()?;
     let opens = |key: &[u8; 32]| {
         crate::transform::unscramble_with_offset(&bytes, key, &protocol::COMM_OFFSET)
             .ok()
@@ -211,20 +233,25 @@ fn auth_seen(envelope: &Value, profile: &LinkProfile) -> Option<AuthSeen> {
         .ok()?
         .try_into()
         .ok()?;
-    let static_key = static_key();
-    let (under_profile, body) = match (opens(&profile_key), opens(&static_key)) {
-        (Some(body), _) => (true, body),
-        (None, Some(body)) => (false, body),
-        _ => return None,
-    };
+    let factory_key: [u8; 32] = base64::engine::general_purpose::STANDARD
+        .decode(ids::factory_null_licence().ok()?.comm_key.trim())
+        .ok()?
+        .try_into()
+        .ok()?;
+    let (under_profile, under_static, body) =
+        match (opens(&profile_key), opens(&static_key()), opens(&factory_key)) {
+            (Some(body), _, _) => (true, false, body),
+            (None, Some(body), _) => (false, true, body),
+            (None, None, Some(body)) => (false, false, body),
+            _ => return None,
+        };
+    let empty = serde_json::Map::new();
     Some(AuthSeen {
         profile_key: under_profile,
-        static_key: !under_profile,
-        api_key_empty: body
-            .get("ApiKey")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty(),
+        static_key: under_static,
+        factory_key: !under_profile && !under_static,
+        plaintext: false,
+        api_key_empty: empty_api(body.as_object().unwrap_or(&empty)),
     })
 }
 
@@ -452,9 +479,11 @@ struct Harness {
 }
 
 impl Harness {
-    /// Start every mock: the RDC channel with its seed bootstrap, the CoAP
-    /// mock, and - when `opts.files` is not empty - the chunked file server
-    /// with its own seed.
+    /// Start every mock: the RDC channel with its seed bootstrap, and - when
+    /// `opts.files` is not empty - the chunked file server with its own seed.
+    /// The CoAP exchange is not mocked: the harness connects with
+    /// `probe_ports: false`, which skips it (the connect step traces the
+    /// skip), so no fixed port is ever touched.
     async fn start(tag: &str, opts: XproOpts) -> Harness {
         let guard = crate::testdirs::TempDirGuard::new(&format!("e2e-{tag}"));
         let dir = guard.path().to_path_buf();
@@ -759,26 +788,37 @@ async fn a_full_session_runs_over_the_loopback_unit() {
     let profile = test_profile();
     h.connect(Some(SERIAL), Some(profile.clone())).await;
 
-    // The handshake, in the order the client promises.
-    wait_until_command(&h, 10001, 15).await;
+    // The handshake, in the order the APK promises: the vendor's three
+    // (time, partner id, device info), the battery check, then the
+    // authentication — its encrypted payload embeds the UTC TS, so the
+    // clock sync always runs first — and the session setup after it.
     wait_until_command(&h, 6000, 15).await;
     wait_until_command(&h, 4029, 15).await;
     wait_until_command(&h, 10026, 15).await;
     wait_until_command(&h, 10007, 15).await;
+    wait_until_command(&h, 10001, 15).await;
 
-    // Authentication went first and under the profile's keys.
     let log = h.log();
-    assert_eq!(log.ids().first(), Some(&10001), "auth is the first command");
     // This is also the proof of the vendor's post-join re-handshake: the
     // Wi-Fi join ends at start_lan -> lan::connect -> Session::new, and that
     // session re-runs the vendor's setPartnerIdAndTime on the new leg - time
     // FIRST, then the partner id (FINDINGS 4.2). The order above is the one
     // the vendor promises (its ConnectNetworkHandler re-runs it after
-    // setTransport/directConnect).
+    // setTransport/directConnect), with the authentication behind it: the
+    // encrypted auth body needs the synced clock.
     let ids = log.ids();
-    let time = ids.iter().position(|id| *id == 6000).expect("time sync ran");
-    let partner = ids.iter().position(|id| *id == 4029).expect("partner id ran");
-    assert!(time < partner, "the vendor syncs time before the partner id");
+    assert_eq!(
+        ids.first(),
+        Some(&6000),
+        "the clock sync is the first command: {ids:?}"
+    );
+    let pos = |id: u64| ids.iter().position(|x| *x == id).expect("the command ran");
+    assert!(pos(6000) < pos(4029), "the vendor syncs time before the partner id");
+    assert!(
+        pos(4029) < pos(10026) && pos(10026) < pos(10007) && pos(10007) < pos(10001),
+        "the auth runs after the whole vendor handshake: {ids:?}"
+    );
+    // And it ran under the profile's keys.
     assert!(!log.auth_attempts.is_empty(), "the auth body opened");
     assert!(
         log.auth_attempts[0].profile_key && !log.auth_attempts[0].api_key_empty,
@@ -844,14 +884,19 @@ async fn a_full_session_runs_over_the_loopback_unit() {
     assert!(text.contains("summary:"), "the attempt ends with a summary");
     assert!(text.contains("CurveZMQ handshake"), "the steps are named");
     // Authentication is planned and traced before the session setup, and the
-    // session setup is only OK once the unit is armed.
+    // session setup is only OK once the unit is armed. The CoAP exchange is
+    // planned seventh (the offline tests skip it).
     let auth_at = text
-        .find("step 7/9: authentication")
-        .expect("the authentication step is planned seventh");
+        .find("step 8/10: authentication")
+        .expect("the authentication step is planned eighth");
     let setup_at = text
-        .find("step 8/9: session setup")
-        .expect("the session setup step is planned eighth");
+        .find("step 9/10: session setup")
+        .expect("the session setup step is planned ninth");
     assert!(auth_at < setup_at, "auth comes before session setup");
+    assert!(
+        text.contains("CoAP exchange"),
+        "the CoAP exchange is a planned step: {text}"
+    );
     assert!(
         text.contains("armed and ready"),
         "the session setup is OK once the unit is armed: {text}"
@@ -871,10 +916,10 @@ async fn a_full_session_runs_over_the_loopback_unit() {
     }
 }
 
-/// The unit refuses the first authentication: the client tries the null-key
-/// form once, and that is what works.
+/// The unit refuses the first authentication: the client tries the factory
+/// null licence's keys once, and that is what works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_authentication_is_tried_once_more_with_null_keys() {
+async fn a_refused_authentication_is_tried_once_more_with_the_factory_keys() {
     let mut h = Harness::start(
         "auth-retry",
         XproOpts {
@@ -886,16 +931,25 @@ async fn a_refused_authentication_is_tried_once_more_with_null_keys() {
     )
     .await;
     h.connect(Some(SERIAL), Some(test_profile())).await;
-    wait_until_command(&h, 10007, 20).await;
+    // The handshake runs first; the first authentication's refusal is
+    // followed by the factory form, which the trace names once it works.
+    wait_until_text(&h, "worked with the factory null licence's keys", 30).await;
 
     let log = h.log();
     assert_eq!(log.count(10001), 2, "two authentication attempts");
     assert_eq!(log.auth_attempts.len(), 2);
     assert!(!log.auth_attempts[0].api_key_empty, "the first carries keys");
-    assert!(log.auth_attempts[1].api_key_empty, "the second carries none");
+    assert!(
+        log.auth_attempts[1].factory_key && !log.auth_attempts[1].api_key_empty,
+        "the second carries the factory null licence's keys: {:?}",
+        log.auth_attempts[1]
+    );
     // The trace names both forms and which worked.
     let text = h.log_text();
-    assert!(text.contains("worked with null session keys"), "{text}");
+    assert!(
+        text.contains("worked with the factory null licence's keys"),
+        "{text}"
+    );
     assert!(matches!(h.stop().await, RunEnd::Stopped));
 }
 
@@ -920,15 +974,15 @@ async fn a_refused_authentication_ends_the_attempt() {
         other => panic!("expected the attempt to end, got {other:?}"),
     }
     let log = h.log();
-    assert_eq!(log.count(10001), 2, "exactly two bounded attempts");
+    assert_eq!(log.count(10001), 3, "exactly three bounded attempts");
     let text = h.log_text();
     assert!(text.contains("summary:") && text.contains("refused"), "{text}");
     // The summary carries the plan numbers: authentication failed at its
     // place, and the session setup never started.
-    assert!(text.contains("7. authentication"), "{text}");
-    assert!(text.contains("8. session setup"), "{text}");
+    assert!(text.contains("8. authentication"), "{text}");
+    assert!(text.contains("9. session setup"), "{text}");
     assert!(
-        text.contains("8. session setup") && text.contains("NOT REACHED"),
+        text.contains("9. session setup") && text.contains("NOT REACHED"),
         "the session setup was never started: {text}"
     );
     if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
@@ -993,8 +1047,9 @@ async fn a_unit_without_authentication_carries_on() {
     )
     .await;
     h.connect(Some(SERIAL), Some(test_profile())).await;
-    wait_until_command(&h, 10007, 20).await;
-    assert!(h.log_text().contains("continuing without it"));
+    // The authentication runs after the handshake; wait for its verdict in
+    // the trace before stopping, so the check is not a race.
+    wait_until_text(&h, "continuing without it", 30).await;
     h.stop().await;
 }
 
@@ -1051,12 +1106,22 @@ async fn a_unit_that_answers_nothing_ends_the_attempt() {
         }
         other => panic!("the gate must end a silent unit's attempt, got {other:?}"),
     }
-    // The unit saw the sentinel and the commands; it answered none.
+    // The unit saw the sentinel and the commands of the reordered
+    // handshake the gate's window reached: the connect's device query,
+    // then the session's clock sync and the partner id — in the APK's
+    // order, time first. The authentication follows them in the queue
+    // (after the device info and the battery check, whose timeouts alone
+    // outlast this shortened window); the gate ends the attempt before
+    // they go out.
     let log = h.log();
     assert!(log.sentinels >= 1, "the sentinel reached the unit");
-    for id in [10026, 10001, 6000] {
-        assert!(log.ids().contains(&id), "command {id} reached the unit: {:?}", log.ids());
+    let ids = log.ids();
+    for id in [10026, 6000, 4029] {
+        assert!(ids.contains(&id), "command {id} reached the unit: {ids:?}");
     }
+    let time = ids.iter().position(|id| *id == 6000).expect("time sync ran");
+    let partner = ids.iter().position(|id| *id == 4029).expect("partner id ran");
+    assert!(time < partner, "the clock is synced before the partner id: {ids:?}");
     // The log carries the conclusive lines: the one-shot silence count and
     // the gate's summary.
     let text = h.log_text();
@@ -1339,7 +1404,8 @@ async fn a_rif_file_is_left_alone() {
 // ---------------------------------------------------------------------------
 
 /// USB mode: no serial, so the client asks the unit first and authenticates
-/// with the null keys, because there is nothing to fetch with.
+/// with the factory null licence's keys, because there is nothing to fetch
+/// with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usb_mode_connects_without_a_known_serial() {
     let mut h = Harness::start(
@@ -1355,9 +1421,16 @@ async fn usb_mode_connects_without_a_known_serial() {
     .await;
     h.connect(None, None).await;
     wait_until_command(&h, 10007, 25).await;
+    // The authentication runs after the handshake, so wait for it before
+    // counting: it must have gone exactly once, with the factory keys.
+    wait_until_command(&h, 10001, 25).await;
     let log = h.log();
     assert_eq!(log.count(10001), 1, "one authentication attempt");
-    assert!(log.auth_attempts[0].api_key_empty, "with null keys");
+    assert!(
+        log.auth_attempts[0].factory_key && !log.auth_attempts[0].api_key_empty,
+        "with the factory null licence's keys: {:?}",
+        log.auth_attempts[0]
+    );
     let text = h.log_text();
     assert!(text.contains("no serial arrived"), "{text}");
     assert!(text.contains("nothing arrived; continuing"), "{text}");
@@ -1451,6 +1524,199 @@ async fn no_address_in_the_reply_is_a_distinct_outcome() {
         .await
         .unwrap();
     assert_eq!(outcome, JoinOutcome::JoinedNoIp);
+}
+
+/// The join path's authentication walk, offline: the encrypted form is
+/// refused with a real code, the plaintext form is accepted, and the
+/// numbering carries on — the join takes the next number, and the 1055
+/// verification the one after. The unit's answers match the commands that
+/// asked for them, and nothing in the walk is fatal.
+#[tokio::test]
+async fn the_join_auth_walk_ends_with_the_join_and_the_verification() {
+    let (trace, _guard) = test_trace();
+    let mut deframer = framing::Deframer::default();
+    // The numbering the provision path spends: three pre-join steps, then
+    // the two authentication attempts, the join and the verification.
+    let mut numbering = wifi::JoinNumbering::after_prejoin(3);
+    let encrypted_auth = numbering.take();
+    let plaintext_auth = numbering.take();
+    let join = numbering.take();
+    let status = numbering.take();
+    assert_eq!(
+        (encrypted_auth, plaintext_auth, join, status),
+        (4, 5, 6, 7),
+        "one number per command, in order"
+    );
+    let mut stream = notifications(framed_all(&[
+        result(encrypted_auth as u64, 4, Value::Null),
+        result(plaintext_auth as u64, 0, Value::Null),
+        result(join as u64, 0, json!({"SSID": WIFI_SSID})),
+        result(
+            status as u64,
+            0,
+            json!({"SSID": WIFI_SSID, "Mode": "CLIENT", "IpAddress": "192.168.35.9"}),
+        ),
+    ]));
+    // The encrypted form's refusal, with a code that earns the retry.
+    let first = wifi::wait_for_result(
+        &mut stream,
+        &mut deframer,
+        encrypted_auth,
+        protocol::Command::ApiAuthenticate,
+        Duration::from_secs(5),
+        &trace,
+        "pre-join auth",
+    )
+    .await
+    .expect("the unit answers the first form");
+    assert_eq!(first.error_code, 4);
+    assert!(protocol::auth_refusal_wants_plaintext(first.error_code));
+    // The plaintext form, accepted.
+    let second = wifi::wait_for_result(
+        &mut stream,
+        &mut deframer,
+        plaintext_auth,
+        protocol::Command::ApiAuthenticate,
+        Duration::from_secs(5),
+        &trace,
+        "pre-join auth",
+    )
+    .await
+    .expect("the unit answers the second form");
+    assert_eq!(second.error_code, protocol::SUCCESS);
+    // The join: success, but no address in the reply.
+    let outcome = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        join,
+        Duration::from_secs(5),
+        &trace,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, JoinOutcome::JoinedNoIp);
+    // The verification carries the address.
+    let reply = wifi::wait_for_result(
+        &mut stream,
+        &mut deframer,
+        status,
+        protocol::Command::GetNetworkStatus,
+        Duration::from_secs(5),
+        &trace,
+        "join verification",
+    )
+    .await
+    .expect("the unit answers the verification");
+    assert_eq!(reply.error_code, protocol::SUCCESS);
+    let data = protocol::open_data(reply.data, reply.is_scrambled).unwrap();
+    assert_eq!(
+        wifi::join_reply_ip(&data),
+        Some("192.168.35.9".to_string()),
+        "the verification's address"
+    );
+}
+
+/// A unit that does not use the command at all (103) gets no plaintext
+/// retry: the walk stops, and the join takes the next number with no
+/// attempt in between.
+#[tokio::test]
+async fn an_unsupported_join_auth_gets_no_retry_and_the_join_goes_on() {
+    let (trace, _guard) = test_trace();
+    let mut deframer = framing::Deframer::default();
+    let mut numbering = wifi::JoinNumbering::after_prejoin(3);
+    let encrypted_auth = numbering.take();
+    // No plaintext attempt: the join takes the number right after.
+    let join = numbering.take();
+    assert_eq!((encrypted_auth, join), (4, 5));
+    let mut stream = notifications(framed_all(&[
+        result(encrypted_auth as u64, 103, Value::Null),
+        result(join as u64, 0, json!({"IpAddress": "192.168.35.9"})),
+    ]));
+    let first = wifi::wait_for_result(
+        &mut stream,
+        &mut deframer,
+        encrypted_auth,
+        protocol::Command::ApiAuthenticate,
+        Duration::from_secs(5),
+        &trace,
+        "pre-join auth",
+    )
+    .await
+    .expect("the unit answers");
+    assert_eq!(first.error_code, 103);
+    assert!(
+        !protocol::auth_refusal_wants_plaintext(first.error_code),
+        "103 means the unit does not use the command at all"
+    );
+    // The join goes on, with its own number, and answers with an address.
+    let outcome = wifi::wait_for_join_result(
+        &mut stream,
+        &mut deframer,
+        join,
+        Duration::from_secs(5),
+        &trace,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        JoinOutcome::Joined {
+            ip: "192.168.35.9".into()
+        }
+    );
+}
+
+/// The join went unanswered: `wait_for_join_result` ends with an error, and
+/// the provision path runs the verification anyway — here on a stream of
+/// its own, because on a live unit the verification's answer arrives after
+/// the join's timeout.
+#[tokio::test]
+async fn an_unanswered_join_still_runs_the_verification() {
+    let (trace, _guard) = test_trace();
+    let mut numbering = wifi::JoinNumbering::after_prejoin(3);
+    let _encrypted_auth = numbering.take();
+    let join = numbering.take();
+    let status = numbering.take();
+    // The join goes out and nothing answers.
+    let mut join_stream = notifications(Vec::new());
+    let mut deframer = framing::Deframer::default();
+    let err = wifi::wait_for_join_result(
+        &mut join_stream,
+        &mut deframer,
+        join,
+        Duration::from_millis(300),
+        &trace,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("stream ended"),
+        "the unanswered join ends the wait: {err}"
+    );
+    // The verification, on the unit's answer that comes after.
+    let mut status_stream = notifications(framed(&result(
+        status as u64,
+        0,
+        json!({"SSID": WIFI_SSID, "Mode": "CLIENT", "IpAddress": "192.168.35.9"}),
+    )));
+    let reply = wifi::wait_for_result(
+        &mut status_stream,
+        &mut deframer,
+        status,
+        protocol::Command::GetNetworkStatus,
+        Duration::from_secs(5),
+        &trace,
+        "join verification",
+    )
+    .await
+    .expect("the unit answers the verification");
+    assert_eq!(reply.error_code, protocol::SUCCESS);
+    let data = protocol::open_data(reply.data, reply.is_scrambled).unwrap();
+    assert_eq!(
+        wifi::join_reply_ip(&data),
+        Some("192.168.35.9".to_string()),
+        "the verification still carries the address"
+    );
 }
 
 /// A truncated packet is dropped, and the answer that follows still arrives.
@@ -1623,6 +1889,25 @@ fn file_step_numbers(text: &str) -> Vec<u32> {
 
 fn assert_no_secrets(text: &str) {
     let profile = test_profile();
+    // The factory null licence's values are secrets like any other; the
+    // assertion never prints one, only which kind leaked.
+    let licence = ids::factory_null_licence().expect("the licence unscrambles");
+    let licence_secrets = [
+        licence.partner_id.clone(),
+        licence.api_key.clone(),
+        licence.secret_key.clone(),
+        licence.comm_key.clone(),
+        licence.dh_data.clone(),
+    ];
+    for (kind, secret) in ["partner id", "api key", "secret key", "comm key", "dh data"]
+        .iter()
+        .zip(&licence_secrets)
+    {
+        assert!(
+            !text.contains(secret),
+            "the log leaks the factory null licence's {kind}"
+        );
+    }
     for secret in [
         WIFI_PHRASE,
         WIFI_SSID,
@@ -1746,9 +2031,13 @@ async fn the_export_holds_no_secret() {
         h.ctx.refresh_tournament();
         let profile = test_profile();
         h.connect(Some(SERIAL), Some(profile)).await;
-        wait_until_command(&h, 10001, 15).await;
+        // The handshake runs to the authentication (the clock first, the
+        // auth body's TS after it) before the shot events follow.
         wait_until_command(&h, 6000, 15).await;
         wait_until_command(&h, 4029, 15).await;
+        wait_until_command(&h, 10026, 15).await;
+        wait_until_command(&h, 10007, 15).await;
+        wait_until_command(&h, 10001, 15).await;
 
         let mut shot = fixtures::shot();
         if valid_spin {

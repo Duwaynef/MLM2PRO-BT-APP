@@ -22,8 +22,13 @@
 //! * [`files`] - event 2038 FileReady -> shot video downloads;
 //! * [`trace`] - the trace log for remote debugging, with its redaction.
 //!
-//! The protocol comes from static analysis of the vendor's 2.1.3 app and
-//! has **not been verified against a unit**.
+//! The protocol comes from static analysis of the vendor's 2.1.3 app. Parts
+//! of it are verified against a real unit (the 2026-12-20 log, FW 1.12.7:
+//! the handshake commands, the epoch time, the zero-numbered answers) and
+//! parts are still unconfirmed on hardware — the wire ids were cross-checked
+//! against the vendor library's disassembly, but the authentication forms,
+//! the CoAP exchange and the LAN seed probe have not been tried on a unit
+//! yet.
 //!
 //! Not implemented: cloud activation, live cameras, the alignment wizard,
 //! pause/resume and firmware updates.
