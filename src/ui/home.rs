@@ -1607,6 +1607,8 @@ pub struct ShotColumns {
     /// What the table was last given, for this much room.
     widths: Vec<f32>,
     room: f32,
+    /// The density scale the widths were made for.
+    scale: f32,
     /// What the table last had, and for how many frames with the same room.
     shown: Vec<f32>,
     frames: u32,
@@ -1614,10 +1616,16 @@ pub struct ShotColumns {
 
 impl ShotColumns {
     /// Returns whether the table has to take new [`Self::widths`].
-    fn fit(&mut self, room: f32, smallest: impl FnOnce() -> Vec<f32>) -> bool {
-        if !self.widths.is_empty() && (self.room - room).abs() < 0.5 {
+    fn fit(&mut self, room: f32, scale: f32, smallest: impl FnOnce() -> Vec<f32>) -> bool {
+        // A density change keeps the room but changes the text size, so it
+        // needs new widths too.
+        if !self.widths.is_empty()
+            && (self.room - room).abs() < 0.5
+            && (self.scale - scale).abs() < 1e-4
+        {
             return false;
         }
+        self.scale = scale;
         let smallest = smallest();
         if self.shares.len() != smallest.len() {
             self.shares = vec![1.0; smallest.len()];
@@ -2421,8 +2429,14 @@ fn smallest_for(
             .x
     };
     cols.iter()
-        .map(|(title, text, _)| (width(title).max(width(text)).max(36.0).ceil() + 1.0) * scale)
+        .map(|(title, text, _)| column_floor(width(title), width(text), scale))
         .collect()
+}
+
+/// Narrowest a column may be: its widest text (measured at the base size)
+/// scaled with the density, plus padding so neighbours never touch.
+fn column_floor(title_w: f32, text_w: f32, scale: f32) -> f32 {
+    (title_w.max(text_w).max(36.0).ceil() + 1.0) * scale + 8.0
 }
 
 /// Centre one cell's content in its column. The table's own cell layout
@@ -2470,7 +2484,7 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
     let gaps = (cols.len() - 1) as f32 * ui.spacing().item_spacing.x;
     let room = ui.available_width() - ui.spacing().scroll.allocated_width() - gaps;
     let columns = &mut app.shot_columns;
-    let refit = columns.fit(room, || smallest_for(ui, &cols, scale));
+    let refit = columns.fit(room, scale, || smallest_for(ui, &cols, scale));
 
     let mut table = TableBuilder::new(ui)
         .id_salt("shot_table")
@@ -2856,23 +2870,54 @@ mod tests {
     fn columns_the_user_changed_keep_their_proportions() {
         let smallest = || vec![10.0, 10.0];
         let mut columns = ShotColumns::default();
-        assert!(columns.fit(100.0, smallest));
+        assert!(columns.fit(100.0, 1.0, smallest));
         assert_eq!(columns.widths, [50.0, 50.0]);
         for _ in 0..5 {
-            assert!(!columns.fit(100.0, smallest));
+            assert!(!columns.fit(100.0, 1.0, smallest));
             columns.track(&[50.0, 50.0]);
         }
         // Dragged.
         columns.track(&[60.0, 40.0]);
         columns.track(&[75.0, 25.0]);
-        assert!(columns.fit(200.0, smallest));
+        assert!(columns.fit(200.0, 1.0, smallest));
         assert_eq!(columns.widths, [150.0, 50.0]);
         // Too small for that, and back: what the table does about it is not the
         // user's wish.
-        assert!(columns.fit(24.0, smallest));
+        assert!(columns.fit(24.0, 1.0, smallest));
         columns.track(&[14.0, 10.0]);
         columns.track(&[15.0, 10.0]);
-        assert!(columns.fit(100.0, smallest));
+        assert!(columns.fit(100.0, 1.0, smallest));
         assert_eq!(columns.widths, [75.0, 25.0]);
+    }
+    /// Comfortable and Spacious give every column more room than Compact,
+    /// enough for the scaled text, and a density change alone refits.
+    #[test]
+    fn denser_text_gets_wider_shot_columns() {
+        use crate::settings::HomeDensity;
+        let (title_w, text_w) = (40.0_f32, 52.0_f32);
+        let floor = |d: HomeDensity| column_floor(title_w, text_w, d.scale());
+        let (c, m, s) = (
+            floor(HomeDensity::Compact),
+            floor(HomeDensity::Comfortable),
+            floor(HomeDensity::Spacious),
+        );
+        assert!(c < m && m < s, "{c} < {m} < {s}");
+        for d in HomeDensity::ALL {
+            assert!(
+                floor(d) >= title_w.max(text_w) * d.scale(),
+                "{d:?} fits its scaled text"
+            );
+        }
+        let mut columns = ShotColumns::default();
+        let smallest = |d: HomeDensity| move || vec![column_floor(title_w, text_w, d.scale()); 2];
+        assert!(columns.fit(1000.0, 1.0, smallest(HomeDensity::Compact)));
+        assert!(!columns.fit(1000.0, 1.0, smallest(HomeDensity::Compact)));
+        assert!(
+            columns.fit(1000.0, 1.5, smallest(HomeDensity::Spacious)),
+            "same room, new density refits"
+        );
+        let tight = 2.0 * s;
+        assert!(columns.fit(tight, 1.5, smallest(HomeDensity::Spacious)));
+        assert!(columns.widths.iter().all(|w| *w >= s - 0.01));
     }
 }
