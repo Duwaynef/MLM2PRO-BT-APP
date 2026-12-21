@@ -66,11 +66,15 @@ fn home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let avail = ui.available_size();
     let top_h = (avail.y * 0.5).clamp(230.0, 400.0);
     let bottom_h = (avail.y - top_h - GAP).clamp(220.0, 400.0);
-    let wide = ((avail.x - GAP) * 0.58).floor();
-    let narrow = (avail.x - GAP - wide).floor();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Measured inside the scroll area: its scroll bar takes room
+            // from the right edge, and tiles sized from the outer width
+            // would run past it.
+            let inner_w = ui.available_width();
+            let wide = ((inner_w - GAP) * 0.58).floor();
+            let narrow = (inner_w - GAP - wide).floor();
             ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
             ui.horizontal_top(|ui| {
                 tile(ui, egui::vec2(wide, top_h), |ui| {

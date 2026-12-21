@@ -899,6 +899,14 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   /* The four monitor buttons stay on one row at tablet-portrait widths. */
   .button-row.small .button { flex: 1 1 0; min-width: 0; padding: 6px 4px; font-size: 14px; }
 }
+/* Three cards in two columns: Putting takes the whole second row instead of
+   leaving an empty cell beside it. */
+@media (min-width: 700px) {
+  .grid > #putting-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+/* No shot yet: the Last Shot card is only as tall as its message. */
+.last-shot.empty { flex: 0 0 auto; }
+.last-shot.empty .metrics { min-height: 0; flex: 0 0 auto; }
 /* Large iPads use the width instead of leaving margins. */
 @media (min-width: 1300px) {
   .screen { max-width: 1320px; }
@@ -1468,12 +1476,20 @@ html[data-cards="dots"] .card-dots {
   text-overflow: ellipsis;
 }
 .set-chev { color: var(--muted); font-size: 22px; line-height: 1; margin-left: auto; }
-.set-row-name { flex: 1; min-width: 0; color: var(--strong); overflow-wrap: anywhere; }
+.set-row-name { flex: 1; min-width: 0; color: var(--strong); overflow-wrap: break-word; }
 .set-note { flex-basis: 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 /* The compact locked / HTTPS-only row: the short reason on the right. */
 .set-locked { margin-left: auto; color: var(--muted); font-size: 14px; }
-.set-plain { color: var(--muted); font-size: 15px; }
-.set-plain-wrap { margin-left: auto; }
+.set-plain {
+  color: var(--muted);
+  font-size: 15px;
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.set-plain-wrap { margin-left: auto; min-width: 0; max-width: 55%; }
 .set-value-link {
   background: transparent;
   border: 0;
@@ -1578,6 +1594,10 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   border-radius: 8px;
   color: var(--muted);
   padding: 6px 8px;
+  /* A long value ends in an ellipsis, never mid-word, until it is focused. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .set-row input[type="number"]:focus, .set-row input[type="text"]:focus {
   background: var(--panel);

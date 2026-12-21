@@ -336,6 +336,9 @@ pub(super) fn show_log_level(app: &AppShell, egui_ctx: &egui::Context) {
     });
 }
 
+/// The width of the Settings page's section list on the left.
+const SETTINGS_TREE_WIDTH: f32 = 220.0;
+
 pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // The fields drawn below are the ones the page has this frame.
     app.text_edits.begin_frame();
@@ -343,7 +346,7 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         .frame(egui::Frame::new())
         .show_inside(ui, |ui| {
             // ── Left navigation tree ─────────────────────────────────────
-            let tree_w = 220.0;
+            let tree_w = SETTINGS_TREE_WIDTH;
             let active = ui
                 .ctx()
                 .data(|d| d.get_temp::<usize>(egui::Id::new("settings_tree_active")))
@@ -549,13 +552,23 @@ fn render_undo_bar(app: &mut AppShell, ui: &mut egui::Ui) {
     ui.ctx().request_repaint_after(left);
     let label = format!("Saved: {}", record.label);
     let mut undo_clicked = false;
+    // The bar sits over the settings content only, right of the section
+    // list, so it never covers the list's "Remote Hotkey Layout" button or
+    // the build line, in any layout.
+    let page = ui.max_rect();
+    let content_left = page.left() + SETTINGS_TREE_WIDTH;
+    let bar_width = (page.right() - content_left - 24.0).max(120.0);
     egui::Area::new(egui::Id::new("settings_undo_bar"))
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(egui::pos2(
+            (content_left + page.right()) / 2.0,
+            ui.ctx().screen_rect().bottom() - 14.0,
+        ))
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            // One line while the window is wide enough: the bar wraps only
+            // One line while the content is wide enough: the bar wraps only
             // when the text really does not fit.
-            ui.set_width(ui.ctx().screen_rect().width() - 48.0);
+            ui.set_width(bar_width);
             let palette = theme::Palette::of(ui.ctx());
             theme::StyleTokens::of(ui.ctx())
                 .popup_frame(&palette)

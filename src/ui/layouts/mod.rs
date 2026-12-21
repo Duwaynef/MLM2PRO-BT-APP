@@ -394,10 +394,28 @@ fn status_pill(
                 ui.label(egui::RichText::new(name).strong().size(13.0))
                     .on_hover_text(if hover.is_empty() { phrase } else { hover });
                 if !compact {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(phrase).color(palette.muted).size(12.0))
-                            .truncate(),
-                    );
+                    // Room for the button that follows, so a narrow rail
+                    // truncates the phrase instead of pushing the button
+                    // out past the pill.
+                    let button_room = action.map_or(0.0, |label| {
+                        let font = egui::TextStyle::Small.resolve(ui.style());
+                        let text = ui
+                            .painter()
+                            .layout_no_wrap(label.to_string(), font, palette.muted);
+                        text.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+                    });
+                    let room = (ui.available_width() - button_room).max(0.0);
+                    if room >= 24.0 {
+                        ui.scope(|ui| {
+                            ui.set_max_width(room);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(phrase).color(palette.muted).size(12.0),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
                 }
                 if let Some(label) = action {
                     pressed = ui.small_button(label).clicked();

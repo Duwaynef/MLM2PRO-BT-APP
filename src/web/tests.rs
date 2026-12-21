@@ -4730,3 +4730,22 @@ fn the_phone_follows_the_pc_style_or_keeps_its_own() {
     let block = &block[..block.find("function saveDeviceLook").unwrap_or(block.len()).min(900)];
     assert!(!block.contains("action("));
 }
+
+#[test]
+fn the_tablet_home_and_settings_stay_compact_and_clip_with_an_ellipsis() {
+    let css = include_str!("assets/app.css");
+    let js = include_str!("assets/app.js");
+    // Putting takes the second row alone instead of leaving an empty cell.
+    assert!(css.contains("#putting-card:last-child:nth-child(odd) { grid-column: 1 / -1; }"));
+    // An empty Last Shot stays compact, and app.js marks it.
+    assert!(css.contains(".last-shot.empty .metrics { min-height: 0;"));
+    assert!(js.contains("classList.toggle(\"empty\", !last)"));
+    // Long settings values end in an ellipsis, never mid-word.
+    let plain = css.split(".set-plain {").nth(1).expect("the plain value rule");
+    let plain = plain.split('}').next().unwrap();
+    for needle in ["overflow: hidden", "text-overflow: ellipsis", "white-space: nowrap", "min-width: 0"] {
+        assert!(plain.contains(needle), "{needle}");
+    }
+    // The This Phone subtitle names the resolved brightness for Follow PC.
+    assert!(js.contains("Follow PC (${word})"));
+}

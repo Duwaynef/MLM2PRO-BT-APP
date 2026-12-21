@@ -642,6 +642,10 @@ let metricTilesSig = "";
 function renderMetrics() {
   const host = $("last-metrics");
   const last = state.last_shot;
+  // With no shot the card stays compact (CSS), instead of growing into the
+  // room the page has left.
+  const card = host.closest(".last-shot");
+  if (card) card.classList.toggle("empty", !last);
   // Which values show, in which order and how big is this device's own
   // choice, stored beside its look; the computer's lists stay the
   // computer's. A value the unit did not measure gets no tile at all — the
@@ -1231,8 +1235,19 @@ function pageSummary(page) {
       const level = appearance && Array.isArray(appearance.levels)
         ? appearance.levels.find((l) => l.id === look.level)
         : null;
-      const dark = look.dark === "light" ? "Light" : "Dark";
-      return `${dark} · ${level ? level.label : "Auto contrast"}`;
+      // The resolved brightness, not the stored picker value: with "Follow
+      // PC" the computer decides, and the stored value would say Dark while
+      // the page renders Light.
+      const resolved = resolveLook(look, appearance);
+      const isDark = resolved ? resolved.dark : look.dark !== "light";
+      const word = isDark ? "Dark" : "Light";
+      const builtin = appearance && Array.isArray(appearance.builtin)
+        && appearance.builtin.some((t) => t.id === look.theme);
+      const custom = appearance && Array.isArray(appearance.custom)
+        && appearance.custom.some((t) => t.id === look.theme);
+      const followsPc = look.theme === "pc" || !(builtin || custom);
+      const brightness = followsPc ? `Follow PC (${word})` : word;
+      return `${brightness} · ${level ? level.label : "Auto contrast"}`;
     }
     case "monitor": {
       const model = value("rapsodoModel") || value("sgoModel");
