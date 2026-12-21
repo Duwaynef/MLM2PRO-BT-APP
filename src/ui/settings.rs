@@ -28,7 +28,7 @@ use std::time::Instant;
 /// Every section of the page, in the order it is stacked and listed in the
 /// navigation tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Section {
+pub(super) enum Section {
     Application,
     Simulator,
     LaunchMonitor,
@@ -41,7 +41,7 @@ enum Section {
 }
 
 impl Section {
-    fn all(monitor_sections: &[MonitorSettingsSection]) -> Vec<Self> {
+    pub(super) fn all(monitor_sections: &[MonitorSettingsSection]) -> Vec<Self> {
         let placed = |placement: SectionPlacement| {
             let sections = monitor_sections.iter().enumerate();
             sections
@@ -316,6 +316,19 @@ pub(super) fn monitor_changed(egui_ctx: &egui::Context) {
     egui_ctx.data_mut(|d| {
         let active = d.get_temp_mut_or_default::<usize>(egui::Id::new("settings_tree_active"));
         *active = (*active).min(launch_monitor.unwrap_or(0));
+    });
+}
+
+/// Point the page's navigation and scroll at the Debug section, where the
+/// log level lives.
+pub(super) fn show_log_level(app: &AppShell, egui_ctx: &egui::Context) {
+    let sections = Section::all(app.monitor_panel.settings_sections());
+    let Some(index) = sections.iter().position(|s| matches!(s, Section::Debug)) else {
+        return;
+    };
+    egui_ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("settings_tree_active"), index);
+        d.insert_temp(egui::Id::new("settings_scroll_target"), index);
     });
 }
 

@@ -1307,6 +1307,27 @@ impl eframe::App for AppShell {
 
                                     update_button(&self.ctx, ui, &ui_state);
 
+                                    if trace_logging_active(&self.ctx) {
+                                        let warn = theme::warn(egui_ctx);
+                                        let resp = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("\u{26A0} Trace Log")
+                                                        .color(theme::on_status(egui_ctx, warn))
+                                                        .strong(),
+                                                )
+                                                .fill(warn)
+                                                .corner_radius(14.0),
+                                            )
+                                            .on_hover_text(TRACE_WARNING_HOVER);
+                                        if resp.clicked() {
+                                            self.goto_page(ActivePage::Settings, &ui_state);
+                                            if self.page == ActivePage::Settings {
+                                                settings::show_log_level(self, egui_ctx);
+                                            }
+                                        }
+                                    }
+
                                     let putting_label = if self.show_putting_window {
                                         "Putting Cam (open)"
                                     } else {
@@ -1616,6 +1637,15 @@ impl eframe::App for AppShell {
         }
         self.ctx.send(BackendCommand::Shutdown);
     }
+}
+
+/// What the top bar's Trace warning says on hover.
+const TRACE_WARNING_HOVER: &str = "Trace logging is on. It writes very verbose logs, which can \
+slow the app down and fill the disk. Click to open Settings at the Log Level.";
+
+/// Whether the active log level is Trace, which the top bar warns about.
+fn trace_logging_active(ctx: &SharedContext) -> bool {
+    ctx.logger.level() == crate::logger::LogLevel::Trace
 }
 
 /// Top-bar button for an available update, or the progress of its installation.
@@ -4029,6 +4059,86 @@ mod tests {
                     .get_temp::<egui::Rect>(egui::Id::new("home_cards_menu")))
                 .is_none(),
             "the menu closes once the pick is applied"
+        );
+    }
+
+    /// The main window's rect of the drawn text `needle`, if any.
+    fn main_text_rect(test: &WindowTest, needle: &str) -> Option<egui::Rect> {
+        let screen = test.screen.borrow();
+        let (_, texts, _) = &screen.windows[MAIN];
+        texts.iter().find(|d| d.text.contains(needle)).map(|d| d.rect)
+    }
+
+    /// Trace logging is flagged in the top bar, and only Trace.
+    #[test]
+    fn the_top_bar_warns_only_while_trace_logging_is_on() {
+        use crate::logger::LogLevel;
+        let mut test = WindowTest::new("trace-warning");
+        test.resize(1280.0, 720.0);
+        for level in [
+            LogLevel::Error,
+            LogLevel::Warning,
+            LogLevel::Info,
+            LogLevel::Debug,
+        ] {
+            test.ctx.logger.set_level(level);
+            test.frame(Vec::new());
+            test.frame(Vec::new());
+            assert!(
+                main_text_rect(&test, "Trace Log").is_none(),
+                "{level:?} shows no Trace warning"
+            );
+        }
+        test.ctx.logger.set_level(LogLevel::Trace);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        let rect = main_text_rect(&test, "Trace Log").expect("Trace shows the warning");
+        assert!(rect.max.y <= 54.0, "the warning sits in the top bar: {rect:?}");
+        // Back below Trace: it goes away again.
+        test.ctx.logger.set_level(LogLevel::Info);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        assert!(main_text_rect(&test, "Trace Log").is_none());
+    }
+
+    /// A click on the Trace warning opens Settings at the Debug section, the
+    /// one holding the log level.
+    #[test]
+    fn the_trace_warning_opens_settings_at_the_log_level() {
+        let mut test = WindowTest::new("trace-warning-click");
+        test.resize(1280.0, 720.0);
+        test.ctx.logger.set_level(crate::logger::LogLevel::Trace);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        assert_eq!(test.app.page, ActivePage::Home);
+        let pos = main_text_rect(&test, "Trace Log")
+            .expect("the warning is drawn")
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        test.frame(vec![egui::Event::PointerMoved(pos)]);
+        test.frame(vec![button(true)]);
+        test.frame(vec![button(false)]);
+        assert_eq!(test.app.page, ActivePage::Settings);
+        for _ in 0..3 {
+            test.frame(Vec::new());
+        }
+        let debug = settings::Section::all(test.app.monitor_panel.settings_sections())
+            .iter()
+            .position(|s| matches!(s, settings::Section::Debug))
+            .expect("the page has a Debug section");
+        // The page consumed the scroll target; the tree marks Debug active.
+        let active = test
+            .egui_ctx
+            .data(|d| d.get_temp::<usize>(egui::Id::new("settings_tree_active")));
+        assert_eq!(active, Some(debug), "the Debug section is the active one");
+        assert!(
+            main_text_rect(&test, "Log Level").is_some(),
+            "the log level row is on the page"
         );
     }
 
