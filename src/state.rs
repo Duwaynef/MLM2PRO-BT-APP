@@ -1424,6 +1424,24 @@ impl SharedContext {
         }
     }
 
+    /// [`Self::drain_shot_store`], but gives up after `limit`: the exit must
+    /// not hang on a stuck writer. Returns whether the queue was drained.
+    pub fn drain_shot_store_within(&self, limit: Duration) -> bool {
+        let Some(tx) = &self.shot_store_tx else {
+            return true;
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if tx.send(ShotStoreJob::Barrier(reply_tx)).is_err() {
+            return true;
+        }
+        let done = reply_rx.recv_timeout(limit).is_ok();
+        if !done {
+            self.logger
+                .warn("Shutdown: the shot store did not finish in time - proceeding without it");
+        }
+        done
+    }
+
     fn append_to_session_csv(&self, shots_dir: &Path, stored: &StoredShot) {
         let csv = shot_store::session_csv_path(shots_dir, &stored.session, stored.grouped);
         let mut backlog = self.csv_backlog.lock().unwrap_or_else(|e| e.into_inner());

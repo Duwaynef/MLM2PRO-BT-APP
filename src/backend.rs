@@ -69,7 +69,9 @@ pub(crate) const SHUTDOWN_ACTIVE_DISCONNECT_TIMEOUT: Duration = Duration::from_s
 /// in-flight join, then the launch monitor. Callers joining the backend
 /// task must wait at least this long.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(
-    2 * SHUTDOWN_DISCONNECT_TIMEOUT.as_secs() + SHUTDOWN_ACTIVE_DISCONNECT_TIMEOUT.as_secs(),
+    // Putting, the unit's final disarm, the in-flight join, the shot store's
+    // last write, and the launch monitor's own session.
+    4 * SHUTDOWN_DISCONNECT_TIMEOUT.as_secs() + SHUTDOWN_ACTIVE_DISCONNECT_TIMEOUT.as_secs(),
 );
 
 /// How long [`BackendCommand::MonitorDelayed`] holds back the device I/O.
@@ -651,7 +653,9 @@ async fn run_with_registry(
                         .info(format!("Disconnect: killed {killed} live RTSP decoder(s)"));
                 }
                 if let Some(prev) = inflight_disconnect.take() {
-                    let _ = prev.await;
+                    // Bounded: a wedged earlier disconnect must not freeze
+                    // the command loop (and with it every later command).
+                    let _ = tokio::time::timeout(SHUTDOWN_DISCONNECT_TIMEOUT, prev).await;
                 }
                 inflight_disconnect = start_io(monitor.disconnect()).await;
             }
@@ -853,11 +857,36 @@ async fn run_with_registry(
                 let _ = tokio::time::timeout(SHUTDOWN_DISCONNECT_TIMEOUT, putting.shutdown()).await;
                 open_connect.stop_relay();
                 open_connect.disconnect();
+                // `disconnect` queued the unit's Disarm (and the withdrawal
+                // of a pending re-arm) on this very channel, behind the
+                // Shutdown just dequeued: the loop ends here, so they would
+                // never run and a closed app left an armed unit. Run them
+                // now, before the monitor is torn down.
+                while let Ok(queued) = cmd_rx.try_recv() {
+                    let command = match queued {
+                        BackendCommand::Monitor(c) | BackendCommand::MonitorDelayed(c)
+                            if matches!(
+                                c,
+                                MonitorCommand::Disarm | MonitorCommand::CancelPendingArm
+                            ) =>
+                        {
+                            c
+                        }
+                        _ => continue,
+                    };
+                    if matches!(command, MonitorCommand::Disarm) {
+                        ctx.set_simulator_armed(false);
+                    }
+                    if let Some(io) = execute(&ctx, &monitor, command) {
+                        let _ = tokio::time::timeout(SHUTDOWN_DISCONNECT_TIMEOUT, io).await;
+                    }
+                }
                 shut_down_monitor(&ctx, &monitor, &mut inflight_disconnect).await;
                 // Every shot written so far is on disk before the process
-                // goes on to the update or the exit, and so is every log
-                // line the teardown produced.
-                ctx.drain_shot_store();
+                // goes on to the update or the exit (within a bound: a stuck
+                // writer must not hold the exit), and so is every log line
+                // the teardown produced.
+                ctx.drain_shot_store_within(SHUTDOWN_DISCONNECT_TIMEOUT);
                 ctx.logger.flush_now();
                 break;
             }
@@ -1562,6 +1591,127 @@ mod tests {
             ]
         );
         assert_eq!(log.matches("command ignored").count(), 2, "{log}");
+    }
+
+    /// A driver that arms and disarms for real (an atomic) and logs each,
+    /// so a test sees whether the unit was disarmed and before which step.
+    struct ArmWatchMonitor(MonitorServices, Arc<std::sync::atomic::AtomicBool>);
+
+    static ARM_WATCH_CAPS: MonitorCapabilities = MonitorCapabilities {
+        remote_arm: true,
+        ..MonitorCapabilities::NONE
+    };
+
+    impl LaunchMonitor for ArmWatchMonitor {
+        fn kind(&self) -> LaunchMonitorKind {
+            LaunchMonitorKind::default()
+        }
+        fn capabilities(&self) -> &'static MonitorCapabilities {
+            &ARM_WATCH_CAPS
+        }
+        fn status(&self) -> MonitorStatus {
+            MonitorStatus {
+                link: MonitorLinkState::Connected,
+                armed: self.1.load(std::sync::atomic::Ordering::SeqCst),
+                text: "ARMWATCH".into(),
+                ..MonitorStatus::default()
+            }
+        }
+        fn start_background_tasks(&self) {}
+        fn connect(&self) -> MonitorFuture {
+            Box::pin(std::future::ready(()))
+        }
+        fn disconnect(&self) -> MonitorFuture {
+            let logger = self.0.ctx.logger.clone();
+            Box::pin(async move { logger.info("armwatch: disconnect sent") })
+        }
+        fn arm(&self, _intent: ArmIntent) -> MonitorFuture {
+            self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::ready(()))
+        }
+        fn disarm(&self) -> MonitorFuture {
+            self.1.store(false, std::sync::atomic::Ordering::SeqCst);
+            let logger = self.0.ctx.logger.clone();
+            Box::pin(async move { logger.info("armwatch: disarm sent") })
+        }
+        fn resubscribe(&self) -> MonitorFuture {
+            Box::pin(std::future::ready(()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Closing the app while the simulator holds the unit armed disarms the
+    /// unit — within the grace period, before the driver is torn down. The
+    /// Disarm the simulator disconnect queues sat behind the `Shutdown`
+    /// already dequeued and was dropped, leaving the unit armed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_the_app_disarms_an_armed_simulator_unit() {
+        use tokio::io::AsyncWriteExt;
+
+        let (_guard, dir) = temp_test_dir("close-disarms");
+        let gspro = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        ctx.update_settings(|s| {
+            s.launch_monitor.auto_start_launch_monitor = false;
+            s.open_connect.simulator = crate::settings::Simulator::Custom;
+            s.open_connect.gs_pro_ip = "127.0.0.1".to_string();
+            s.open_connect.gs_pro_port = gspro.local_addr().unwrap().port();
+        });
+        let mut registry = MonitorRegistry::default();
+        registry.register(MonitorDescriptor {
+            kind: LaunchMonitorKind::default(),
+            vendor: "Fake",
+            display_name: "ArmWatch",
+            short_name: "ArmWatch",
+            capabilities: |_| &ARM_WATCH_CAPS,
+            create: |services| {
+                Arc::new(ArmWatchMonitor(
+                    services,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ))
+            },
+            ui_panel: || unreachable!("the backend has no UI"),
+        });
+        let backend_ctx = ctx.clone();
+        let backend = tokio::spawn(async move {
+            let opts = BackendOptions {
+                headless: true,
+                disconnect_only: true,
+            };
+            run_with_registry(backend_ctx, rx, opts, &registry).await;
+        });
+
+        ctx.send(BackendCommand::ConnectGsPro);
+        let (mut sim, _) = tokio::time::timeout(Duration::from_secs(10), gspro.accept())
+            .await
+            .expect("connects to the simulator")
+            .unwrap();
+        sim.write_all(br#"{"Code":201,"Message":"","Player":{"Handed":"RH","Club":"DR"}}"#)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(ctx.monitor_status().is_some_and(|s| s.armed)
+            && ctx.read_ui(|ui| ui.simulator_armed))
+        {
+            assert!(Instant::now() < deadline, "the simulator never armed the unit");
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        ctx.send(BackendCommand::Shutdown);
+        // Well inside the ten-second simulator-gone grace.
+        tokio::time::timeout(Duration::from_secs(8), backend)
+            .await
+            .expect("the backend exits")
+            .unwrap();
+        ctx.logger.flush_now();
+        let log = read_app_log(&dir);
+        let disarm = log.find("armwatch: disarm sent");
+        let disconnect = log.find("armwatch: disconnect sent");
+        assert!(disarm.is_some(), "closing left the unit armed: {log}");
+        assert!(disarm < disconnect, "the disarm comes before the teardown: {log}");
     }
 
     /// Saving another monitor in the settings hands over to its driver: the old

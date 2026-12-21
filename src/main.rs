@@ -321,10 +321,10 @@ fn run_headless(
 /// logging rather than hanging if the join overruns.
 async fn join_backend_shutdown(
     ctx: &SharedContext,
-    handle: tokio::task::JoinHandle<()>,
+    mut handle: tokio::task::JoinHandle<()>,
     prefix: &str,
 ) -> bool {
-    match tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, handle).await {
+    match tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut handle).await {
         Ok(Ok(())) => true,
         Ok(Err(e)) => {
             ctx.logger
@@ -332,8 +332,11 @@ async fn join_backend_shutdown(
             false
         }
         Err(_) => {
+            // Stop the task: left running it would go on driving the device
+            // while the process exits.
+            handle.abort();
             ctx.logger
-                .error(format!("{prefix}: backend shutdown join timed out"));
+                .error(format!("{prefix}: backend shutdown join timed out - backend aborted"));
             false
         }
     }
