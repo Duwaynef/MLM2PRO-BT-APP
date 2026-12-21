@@ -22,6 +22,7 @@ mod debug;
 mod ffmpeg_notice;
 pub(crate) mod home;
 mod last_shot_window;
+mod layouts;
 pub mod metric_picker;
 mod log_export_window;
 mod network_search;
@@ -269,6 +270,9 @@ pub struct AppShell {
     web_qr_key: Option<String>,
     /// "Forget All Devices" waits for a second click, like Restore Defaults.
     tablet_forget_confirm: bool,
+    /// The Cockpit, Canvas and Range HUD layouts' own state: the shot picked
+    /// in their lists and the HUD's open drawer.
+    layout: layouts::LayoutState,
 }
 
 impl AppShell {
@@ -376,10 +380,33 @@ impl AppShell {
             web_qr: None,
             web_qr_key: None,
             tablet_forget_confirm: false,
+            layout: layouts::LayoutState::default(),
         }
     }
 
     /// Swap the driver-specific UI once the backend drives another monitor.
+    /// The page the shell shows in its central area. Home is vertical-only
+    /// scroll: the content UI's available_width is always the viewport width,
+    /// so cards/tiles/table size to fit the window instead of inflating to
+    /// their desired width. Every layout shows Settings and Help this way.
+    fn show_page(&mut self, ui: &mut egui::Ui, ui_state: &UiState) {
+        match self.page {
+            ActivePage::Home => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| home::render(self, ui, ui_state));
+            }
+            ActivePage::Settings => settings::render(self, ui, ui_state),
+            ActivePage::Help => {
+                if !self.kofi_texture_attempted {
+                    self.kofi_texture_attempted = true;
+                    self.kofi_texture = load_kofi_texture(ui.ctx());
+                }
+                about::render(self, ui, ui_state);
+            }
+        }
+    }
+
     fn sync_monitor(&mut self, egui_ctx: &egui::Context, active: LaunchMonitorKind) {
         if active == self.monitor.kind {
             return;
@@ -1090,6 +1117,8 @@ impl eframe::App for AppShell {
 
         let nav_height = 54.0;
         let chrome_on = self.hide_title_bar;
+        let layout = ui_state.settings.application_settings.ui_layout;
+        if layout == crate::settings::UiLayout::Classic {
         egui::TopBottomPanel::top("top_toolbar")
             .exact_height(nav_height)
             .frame(
@@ -1447,7 +1476,9 @@ impl eframe::App for AppShell {
                         });
                     });
             });
+        }
 
+        if layout == crate::settings::UiLayout::Classic {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1459,24 +1490,10 @@ impl eframe::App for AppShell {
                         ..egui::Margin::ZERO
                     }),
             )
-            .show(egui_ctx, |ui| match self.page {
-                // Vertical-only scroll: the content UI's available_width is
-                // always the viewport width, so cards/tiles/table size to fit
-                // the window instead of inflating to their desired width.
-                ActivePage::Home => {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| home::render(self, ui, &ui_state));
-                }
-                ActivePage::Settings => settings::render(self, ui, &ui_state),
-                ActivePage::Help => {
-                    if !self.kofi_texture_attempted {
-                        self.kofi_texture_attempted = true;
-                        self.kofi_texture = load_kofi_texture(ui.ctx());
-                    }
-                    about::render(self, ui, &ui_state);
-                }
-            });
+            .show(egui_ctx, |ui| self.show_page(ui, &ui_state));
+        } else {
+            layouts::show(self, egui_ctx, &ui_state, layout);
+        }
 
         if self.show_debug_console {
             debug::render_debug_console(self, egui_ctx, scale_percent);
@@ -4142,6 +4159,151 @@ mod tests {
         );
     }
 
+    /// A text the main window drew exactly, and where.
+    fn main_exact_rect(test: &WindowTest, text: &str) -> Option<egui::Rect> {
+        let screen = test.screen.borrow();
+        let (_, texts, _) = &screen.windows[MAIN];
+        texts.iter().find(|d| d.text == text).map(|d| d.rect)
+    }
+
+    /// A full click on the centre of `rect`.
+    fn click_at(test: &mut WindowTest, pos: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        test.frame(vec![egui::Event::PointerMoved(pos)]);
+        test.frame(vec![button(true)]);
+        test.frame(vec![button(false)]);
+        test.frame(Vec::new());
+    }
+
+    fn set_layout(test: &mut WindowTest, layout: crate::settings::UiLayout) {
+        test.ctx
+            .update_settings(|s| s.application_settings.ui_layout = layout);
+    }
+
+    /// Every layout draws without a panic at the smallest and the usual
+    /// sizes, in every design style, and shows its own navigation.
+    #[test]
+    fn every_layout_draws_at_every_size_and_style() {
+        use crate::settings::{DesignStyle, UiLayout};
+        let mut test = WindowTest::new("layouts-sizes");
+        test.store_shots(&[("a", "7I", "Good", 1), ("b", "PW", "Good", 2)]);
+        for layout in UiLayout::ALL {
+            set_layout(&mut test, layout);
+            for style in DesignStyle::ALL {
+                test.ctx
+                    .update_settings(|s| s.application_settings.design_style = style);
+                for (w, h) in [(960.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+                    test.resize(w, h);
+                    let what = format!("{layout:?} {style:?} {w}x{h}");
+                    match layout {
+                        UiLayout::Classic => assert!(main_has(&test, "Home"), "{what}"),
+                        UiLayout::Cockpit | UiLayout::Canvas => {
+                            assert!(main_has(&test, "Home"), "{what}");
+                            assert!(main_has(&test, "Settings"), "{what}");
+                            assert!(main_has(&test, "Last Shot"), "{what}");
+                            assert!(main_shows(&test, "#2"), "{what}");
+                        }
+                        UiLayout::RangeHud => {
+                            assert!(main_has(&test, "History"), "{what}");
+                            assert!(main_has(&test, "Replays"), "{what}");
+                            assert!(main_has(&test, "Settings"), "{what}");
+                        }
+                    }
+                    // Nothing of a layout other than Classic carries the
+                    // Classic toolbar's tabs.
+                    if layout != UiLayout::Classic {
+                        assert!(!main_has(&test, "Buy me a coffee"), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cockpit rail and the canvas dock move between the pages, and the
+    /// layout can be switched back live.
+    #[test]
+    fn cockpit_and_canvas_navigation_changes_the_page() {
+        use crate::settings::UiLayout;
+        for layout in [UiLayout::Cockpit, UiLayout::Canvas] {
+            let mut test = WindowTest::new("layouts-nav");
+            set_layout(&mut test, layout);
+            test.resize(1280.0, 720.0);
+            assert_eq!(test.app.page, ActivePage::Home);
+            for (label, page) in [
+                ("Settings", ActivePage::Settings),
+                ("Help", ActivePage::Help),
+                ("Home", ActivePage::Home),
+            ] {
+                let pos = main_exact_rect(&test, label)
+                    .unwrap_or_else(|| panic!("{layout:?} has no {label}"))
+                    .center();
+                click_at(&mut test, pos);
+                assert_eq!(test.app.page, page, "{layout:?} {label}");
+            }
+            set_layout(&mut test, UiLayout::Classic);
+            test.resize(1280.0, 720.0);
+            assert!(main_shows(&test, "Last Shot"));
+            assert!(!main_has(&test, "Shot Ticker"));
+        }
+    }
+
+    /// A ticker row picks the shot the layout shows.
+    #[test]
+    fn a_ticker_row_picks_the_shot() {
+        use crate::settings::UiLayout;
+        let mut test = WindowTest::new("layouts-pick");
+        test.store_shots(&[("a", "7I", "Good", 1), ("b", "PW", "Good", 2), ("c", "9I", "Good", 3)]);
+        set_layout(&mut test, UiLayout::Cockpit);
+        test.resize(1280.0, 720.0);
+        assert_eq!(test.app.layout.selected, None);
+        let row = main_text_rect(&test, "#1 ").expect("the oldest shot is listed");
+        click_at(&mut test, row.center());
+        assert_eq!(test.app.layout.selected.as_deref(), Some("a"));
+    }
+
+    /// The Range HUD's drawer opens from its buttons, closes by the button
+    /// again and by Escape, and the Settings drawer jumps to the page.
+    #[test]
+    fn the_range_hud_drawer_toggles() {
+        use crate::settings::UiLayout;
+        use super::layouts::Drawer;
+        let mut test = WindowTest::new("layouts-hud");
+        test.store_shots(&[("a", "7I", "Good", 1), ("b", "PW", "Good", 2)]);
+        set_layout(&mut test, UiLayout::RangeHud);
+        test.resize(1280.0, 720.0);
+        assert_eq!(test.app.layout.drawer, Drawer::Closed);
+        let pos = main_exact_rect(&test, "History").expect("History button").center();
+        click_at(&mut test, pos);
+        assert_eq!(test.app.layout.drawer, Drawer::History);
+        assert!(main_has(&test, "Shot History"));
+        click_at(&mut test, pos);
+        assert_eq!(test.app.layout.drawer, Drawer::Closed);
+        click_at(&mut test, pos);
+        assert_eq!(test.app.layout.drawer, Drawer::History);
+        let escape = |pressed| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        test.frame(vec![escape(true)]);
+        test.frame(vec![escape(false)]);
+        assert_eq!(test.app.layout.drawer, Drawer::Closed);
+        let pos = main_exact_rect(&test, "Settings").expect("Settings button").center();
+        click_at(&mut test, pos);
+        assert_eq!(test.app.layout.drawer, Drawer::Settings);
+        let jump = main_exact_rect(&test, "Open Settings").expect("jump").center();
+        click_at(&mut test, jump);
+        assert_eq!(test.app.page, ActivePage::Settings);
+        assert_eq!(test.app.layout.drawer, Drawer::Closed);
+    }
+
     /// An app whose windows are drawn by [`use_fake_windows`].
     struct WindowTest {
         dir: std::path::PathBuf,
@@ -4721,6 +4883,8 @@ mod tests {
         // the real window.
         test.ctx.update_settings(|s| {
             *s = crate::settings::distinctive::settings();
+            // These pages are measured in the Classic layout.
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
             s.application_settings.ui_scale_percent = 100;
         });
         let mut problems = Vec::new();
@@ -5314,6 +5478,8 @@ mod tests {
         test.app.page = ActivePage::Settings;
         test.ctx.update_settings(|s| {
             *s = crate::settings::distinctive::settings();
+            // These pages are measured in the Classic layout.
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
             s.application_settings.ui_scale_percent = 100;
         });
         test.app.settings_draft = test.ctx.get_settings();
@@ -5473,6 +5639,8 @@ mod tests {
         // default, whose label is the longest one.
         test.ctx.update_settings(|s| {
             *s = crate::settings::distinctive::settings();
+            // These pages are measured in the Classic layout.
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
             s.application_settings.ui_scale_percent = 100;
             s.monitors.mlm2pro.ball_type =
                 crate::launch_monitor::mlm2pro::settings::BallType::ChromeSoftX;
@@ -5774,6 +5942,8 @@ mod tests {
         // which draws the full group (Auto and Custom both show all rows).
         test.ctx.update_settings(|s| {
             *s = crate::settings::distinctive::settings();
+            // These pages are measured in the Classic layout.
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
             s.application_settings.ui_scale_percent = 100;
         });
         test.app.settings_draft = test.ctx.get_settings();
