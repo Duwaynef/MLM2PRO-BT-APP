@@ -1608,6 +1608,7 @@ impl eframe::App for AppShell {
         // thin strips at the very edge are the front layer, so a press there
         // resizes the window instead of reaching the content under it.
         if self.hide_title_bar && window_chrome::draws_window_buttons() {
+            window_chrome::draw_window_border(egui_ctx);
             window_chrome::edge_resize_zones(egui_ctx);
         }
 
@@ -3338,51 +3339,122 @@ mod tests {
             let (_, drawn, _) = &screen.windows[MAIN];
             drawn
                 .iter()
-                .find(|d| d.text == "v" || d.text == "^")
+                .find(|d| d.text == "v" || d.text == "^" || d.text == "-")
                 .map(|d| d.rect.center())
                 .expect("the Last Shot panel draws its chevron")
         };
+        use crate::settings::LastShotLevel;
+        let glyph = |level: LastShotLevel| match level {
+            LastShotLevel::Expanded => "v",
+            LastShotLevel::Standard => "-",
+            LastShotLevel::Compact => "^",
+        };
         for state in crate::settings::HomeCardsState::ALL {
-            for start_open in [true, false] {
-                test.ctx.update_settings(|s| s.home_panels.cards_state = state);
-                test.egui_ctx.data_mut(|d| {
-                    d.insert_temp(egui::Id::new("home_last_shot_open"), start_open);
+            for start in LastShotLevel::ALL {
+                test.ctx.update_settings(|s| {
+                    s.home_panels.cards_state = state;
+                    s.home_panels.last_shot_panel.level = Some(start);
                 });
                 test.resize(1280.0, 720.0);
-                let want = if start_open { "v" } else { "^" };
                 let shown = texts(&test);
                 assert!(
-                    shown.iter().any(|t| t == want),
-                    "cards state {state:?} open {start_open}: the chevron reads {want}, got {shown:?}"
+                    shown.iter().any(|t| t == glyph(start)),
+                    "cards state {state:?} level {start:?}: wrong chevron, got {shown:?}"
                 );
-                // The chevron flips the panel — in every cards state.
+                // The chevron cycles the level, in every cards state.
                 let pos = chevron(&test);
                 click_at(&mut test, pos);
-                let flipped = if start_open { "^" } else { "v" };
+                let next = start.next();
                 let shown = texts(&test);
                 assert!(
-                    shown.iter().any(|t| t == flipped),
-                    "cards state {state:?}: the chevron does not flip the panel, got {shown:?}"
+                    shown.iter().any(|t| t == glyph(next)),
+                    "cards state {state:?}: the chevron does not cycle {start:?} -> {next:?}, got {shown:?}"
                 );
-                // The cards button's three states never move it: the panel
-                // keeps the open state the chevron chose, and the flag it
-                // remembers stays the panel's own.
+                // The cards button's three states never move it.
                 for other in crate::settings::HomeCardsState::ALL {
                     test.ctx.update_settings(|s| s.home_panels.cards_state = other);
                     test.resize(1280.0, 720.0);
                     let shown = texts(&test);
                     assert!(
-                        shown.iter().any(|t| t == flipped),
-                        "the cards state {other:?} moved the Last Shot panel (was {state:?}, {flipped})"
+                        shown.iter().any(|t| t == glyph(next)),
+                        "the cards state {other:?} moved the Last Shot panel (was {state:?})"
                     );
                 }
-                let kept = test
-                    .egui_ctx
-                    .data(|d| d.get_temp::<bool>(egui::Id::new("home_last_shot_open")));
-                assert_eq!(kept, Some(!start_open), "the panel's flag was overwritten");
-                test.ctx.update_settings(|s| s.home_panels.cards_state = state);
+                assert_eq!(
+                    test.ctx.get_settings().home_panels.last_shot_panel.level,
+                    Some(next),
+                    "the panel's level was overwritten"
+                );
             }
         }
+    }
+
+    /// The Home Last Shot card's three display levels: Expanded wraps every
+    /// picked value over several rows, Standard and Compact draw one row
+    /// (Compact with slim cards), and every level honours the Customize
+    /// size.
+    #[test]
+    fn the_last_shot_card_draws_its_three_levels() {
+        use crate::settings::{HomeDensity, LastShotLevel};
+        let labels: Vec<&'static str> = crate::ui::shot_metrics::TILE_ORDER
+            .iter()
+            .map(|id| crate::ui::replay_stats::metric_card(*id, None).label)
+            .collect();
+        let mut test = WindowTest::new("last-shot-levels");
+        // Rows and the tallest card of the panel: only what sits above the
+        // Shot Data card counts (the table repeats some labels).
+        let measure = |test: &mut WindowTest, level: LastShotLevel, density: HomeDensity| {
+            test.ctx.update_settings(|s| {
+                s.home_panels.last_shot_panel.level = Some(level);
+                s.home_panels.last_shot_panel.density = density;
+            });
+            test.resize(1100.0, 760.0);
+            let (_, drawn) = test.window(MAIN);
+            let limit = drawn
+                .iter()
+                .find(|d| d.text == "Shot Data")
+                .map(|d| d.rect.min.y)
+                .expect("the Shot Data card is drawn");
+            let mut ys: Vec<i32> = Vec::new();
+            let mut cards = 0;
+            for d in drawn.iter().filter(|d| d.rect.min.y < limit && labels.contains(&d.text.as_str())) {
+                cards += 1;
+                let y = d.rect.min.y.round() as i32;
+                if !ys.iter().any(|v| (v - y).abs() <= 2) {
+                    ys.push(y);
+                }
+            }
+            let top = drawn.iter().find(|d| d.text == "Last Shot").map(|d| d.rect.min.y).unwrap();
+            let bottom = drawn
+                .iter()
+                .filter(|d| d.rect.min.y < limit && labels.contains(&d.text.as_str()))
+                .map(|d| d.rect.max.y)
+                .fold(top, f32::max);
+            (ys.len(), cards, bottom - top)
+        };
+        let (rows_x, cards_x, high_x) = measure(&mut test, LastShotLevel::Expanded, HomeDensity::Compact);
+        let (rows_s, cards_s, high_s) = measure(&mut test, LastShotLevel::Standard, HomeDensity::Compact);
+        let (rows_c, cards_c, high_c) = measure(&mut test, LastShotLevel::Compact, HomeDensity::Compact);
+        assert!(cards_x > 0 && cards_s > 0 && cards_c > 0, "every level draws cards");
+        assert_eq!(rows_s, 1, "Standard is one row");
+        assert_eq!(rows_c, 1, "Compact is one row");
+        assert!(rows_x >= rows_s, "Expanded never has fewer rows");
+        assert!(cards_x >= cards_s, "Expanded shows at least as many cards as Standard");
+        assert!(high_s > high_c, "Compact is slimmer than Standard: {high_s} vs {high_c}");
+        assert!(high_x >= high_s, "Expanded is at least as tall as Standard");
+        // The Customize size is honoured at every level.
+        for level in LastShotLevel::ALL {
+            let (_, _, small) = measure(&mut test, level, HomeDensity::Compact);
+            let (_, _, big) = measure(&mut test, level, HomeDensity::Spacious);
+            assert!(big > small, "{level:?} honours Spacious: {small} vs {big}");
+        }
+        // A saved level is what the card follows, and an unset one follows
+        // the window height.
+        test.ctx
+            .update_settings(|s| s.home_panels.last_shot_panel.level = None);
+        let state = test.ctx.snapshot();
+        assert_eq!(home::last_shot_level(&state, 720.0), LastShotLevel::Expanded);
+        assert_eq!(home::last_shot_level(&state, 600.0), LastShotLevel::Compact);
     }
 
     /// The Last Shot window's button lives in the top bar beside the other
@@ -3432,16 +3504,15 @@ mod tests {
             "the panel's old button is gone"
         );
         // The panel's title toggles it, like the chevron.
-        let before = if has(&test, "v") { "v" } else { "^" };
-        let pos = at(&test, "Last Shot").center();
-        click_at(&mut test, pos);
-        let after = if before == "v" { "^" } else { "v" };
-        assert!(
-            has(&test, after),
-            "the title does not toggle the panel: {before} stayed"
-        );
-        { let pos = at(&test, "Last Shot").center(); click_at(&mut test, pos); }
-        assert!(has(&test, before), "the title toggles back");
+        test.ctx
+            .update_settings(|s| s.home_panels.last_shot_panel.level = Some(crate::settings::LastShotLevel::Expanded));
+        test.resize(1280.0, 720.0);
+        assert!(has(&test, "v"), "starts Expanded");
+        for glyph in ["-", "^", "v"] {
+            let pos = at(&test, "Last Shot").center();
+            click_at(&mut test, pos);
+            assert!(has(&test, glyph), "the title cycles the level to {glyph}");
+        }
         // Every page the other window buttons are on carries it too.
         { let pos = at(&test, "Settings").center(); click_at(&mut test, pos); }
         assert!(has(&test, "Shot Window"), "the Settings page carries it");

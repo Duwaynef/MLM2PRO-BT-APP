@@ -2,6 +2,7 @@ use crate::launch_monitor::{ArmIntent, MonitorAction, MonitorCommand, MonitorUiC
 use crate::measurement::{format_shots_csv, ShotRecord};
 use crate::state::{BackendCommand, SimulatorPhase, Tournament, UiState};
 use crate::ui::{sessions, shot_filters, shot_metrics, theme};
+use crate::settings::LastShotLevel;
 use crate::ui::AppShell;
 use chrono::Local;
 use eframe::egui;
@@ -667,19 +668,19 @@ fn render_hero_metrics(
         // the chevron opens it; everywhere else it starts open. The state is
         // the panel's alone: the status cards' own state — drawn, collapsed
         // or in the top bar — never touches it, in any of its three states.
-        let default_open = ui.ctx().screen_rect().height() >= 640.0;
-        let open = ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(egui::Id::new("home_last_shot_open")))
-            .unwrap_or(default_open);
+        let level = last_shot_level(state, ui.ctx().screen_rect().height());
+        let hint = format!("{} — click for {}", level.label(), level.next().label());
         ui.horizontal(|ui| {
             if ui
-                .small_button(if open { "v" } else { "^" })
-                .on_hover_text(if open { "Collapse" } else { "Expand" })
+                .small_button(match level {
+                    LastShotLevel::Expanded => "v",
+                    LastShotLevel::Standard => "-",
+                    LastShotLevel::Compact => "^",
+                })
+                .on_hover_text(&hint)
                 .clicked()
             {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(egui::Id::new("home_last_shot_open"), !open));
+                set_last_shot_level(&app.ctx, level.next());
             }
             // The title itself is the second way to open or close the panel,
             // like the chevron: the same accent bar and the same text, and
@@ -708,12 +709,8 @@ fn render_hero_metrics(
             let title = ui.add(egui::Button::new(rich).frame(false));
             ui.ctx()
                 .data_mut(|d| d.insert_temp(hover_id, title.hovered()));
-            if title
-                .on_hover_text(if open { "Collapse" } else { "Expand" })
-                .clicked()
-            {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(egui::Id::new("home_last_shot_open"), !open));
+            if title.on_hover_text(&hint).clicked() {
+                set_last_shot_level(&app.ctx, level.next());
             }
             if ui
                 .button("Customize")
@@ -734,8 +731,8 @@ fn render_hero_metrics(
         if home_customize_open(ui.ctx()) == Some(HomeCard::Panel) {
             home_customize_popup(ui.ctx(), &app.ctx, state, HomeCard::Panel);
         }
-        if !open {
-            render_collapsed_bar(ui, state, latest_shot);
+        if level.one_row() {
+            render_collapsed_bar(ui, &app.ctx, state, latest_shot, level);
             return;
         }
         ui.add_space(8.0);
@@ -769,8 +766,10 @@ fn panel_cards(state: &UiState, latest_shot: Option<&ShotRecord>) -> Vec<crate::
 /// the rest behind the "+N" — which expands the panel.
 fn render_collapsed_bar(
     ui: &mut egui::Ui,
+    ctx: &crate::state::SharedContext,
     state: &UiState,
     latest_shot: Option<&ShotRecord>,
+    level: LastShotLevel,
 ) {
     let cards = panel_cards(state, latest_shot);
     if cards.is_empty() {
@@ -784,15 +783,16 @@ fn render_collapsed_bar(
     // The "+N" button's own room, kept clear of the row so nothing clips.
     let btn_room = 46.0 + crate::ui::last_shot_window::cards::GAP;
     let row_w = (width - btn_room).max(40.0);
-    let hidden = crate::ui::replay_stats::overflow_cards(ui, &cards, row_w, true, scale);
-    let (rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, true, row_w, true, scale);
+    let slim = level.slim();
+    let hidden = crate::ui::replay_stats::overflow_cards(ui, &cards, row_w, slim, scale);
+    let (rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, slim, row_w, true, scale);
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             egui::vec2(row_w, row_h),
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
                 let mut rects = Vec::new();
-                crate::ui::replay_stats::draw_rows(ui, &cards, &rows, row_h, true, &mut rects, scale);
+                crate::ui::replay_stats::draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, scale);
             },
         );
         if hidden > 0
@@ -801,10 +801,30 @@ fn render_collapsed_bar(
                 .on_hover_text("More values — click to expand the panel")
                 .clicked()
         {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new("home_last_shot_open"), true));
+            set_last_shot_level(ctx, LastShotLevel::Expanded);
         }
     });
+}
+
+/// The level the Last Shot card shows: the saved one, or — for a file that
+/// never chose — Expanded on a tall window and Compact at the minimum height,
+/// where the shot table needs the room.
+pub(crate) fn last_shot_level(state: &UiState, screen_height: f32) -> LastShotLevel {
+    state
+        .settings
+        .home_panels
+        .last_shot_panel
+        .level
+        .unwrap_or(if screen_height >= 640.0 {
+            LastShotLevel::Expanded
+        } else {
+            LastShotLevel::Compact
+        })
+}
+
+/// Save the Last Shot card's level.
+fn set_last_shot_level(ctx: &crate::state::SharedContext, level: LastShotLevel) {
+    ctx.update_settings(|s| s.home_panels.last_shot_panel.level = Some(level));
 }
 
 /// The open panel: every picked value as a full card in even aligned rows,

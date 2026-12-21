@@ -1892,12 +1892,61 @@ impl HomeCardsState {
     }
 }
 
+/// How much of the Home Last Shot card shows, like the Shot Replay stat
+/// sizes: Expanded is every picked value as full cards on as many rows as
+/// needed, Standard one row of full cards (as many tiles as fit), Compact one
+/// slim row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum LastShotLevel {
+    #[default]
+    Expanded,
+    Standard,
+    Compact,
+}
+
+impl LastShotLevel {
+    #[cfg(test)]
+    pub const ALL: [LastShotLevel; 3] = [
+        LastShotLevel::Expanded,
+        LastShotLevel::Standard,
+        LastShotLevel::Compact,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            LastShotLevel::Expanded => "Expanded",
+            LastShotLevel::Standard => "Standard",
+            LastShotLevel::Compact => "Compact",
+        }
+    }
+    /// The level the panel's button moves to next:
+    /// Expanded -> Standard -> Compact -> Expanded.
+    pub fn next(self) -> Self {
+        match self {
+            LastShotLevel::Expanded => LastShotLevel::Standard,
+            LastShotLevel::Standard => LastShotLevel::Compact,
+            LastShotLevel::Compact => LastShotLevel::Expanded,
+        }
+    }
+    /// True for the levels drawn as one row.
+    pub fn one_row(self) -> bool {
+        self != LastShotLevel::Expanded
+    }
+    /// True when the cards are the slim kind.
+    pub fn slim(self) -> bool {
+        self == LastShotLevel::Compact
+    }
+}
+
 /// One Home card's picked values in its order, and its density. The two Home
-/// cards keep separate lists: changing one never touches the other.
+/// cards keep separate lists: changing one never touches the other. `level`
+/// is only the Last Shot card's: `None` (a file without the key) lets the
+/// window height pick, as it always did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HomePanelSettings {
     pub values: Vec<crate::ui::shot_metrics::MetricId>,
     pub density: HomeDensity,
+    pub level: Option<LastShotLevel>,
 }
 
 /// The Home page's own settings: the Last Shot panel's and the Shot Data
@@ -1914,6 +1963,7 @@ impl Default for HomePanelSettings {
         Self {
             values: crate::ui::shot_metrics::TILE_ORDER.to_vec(),
             density: HomeDensity::Compact,
+            level: None,
         }
     }
 }
@@ -1924,10 +1974,12 @@ impl Default for HomePanelsSettings {
             last_shot_panel: HomePanelSettings {
                 values: crate::ui::shot_metrics::TILE_ORDER.to_vec(),
                 density: HomeDensity::Compact,
+                level: None,
             },
             shots_table: HomePanelSettings {
                 values: crate::ui::shot_metrics::TABLE_DEFAULT.to_vec(),
                 density: HomeDensity::Compact,
+                level: None,
             },
             cards_state: HomeCardsState::Expanded,
         }
@@ -1937,10 +1989,14 @@ impl Default for HomePanelsSettings {
 impl Serialize for HomePanelsSettings {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         let panel = |p: &HomePanelSettings| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "Values": p.values.iter().map(|v| serde_json::to_value(v).unwrap()).collect::<Vec<_>>(),
                 "Density": p.density,
-            })
+            });
+            if let Some(level) = p.level {
+                obj["Level"] = serde_json::json!(level);
+            }
+            obj
         };
         serde_json::json!({
             "LastShotPanel": panel(&self.last_shot_panel),
@@ -1983,8 +2039,16 @@ impl HomePanelsSettings {
             }
             let density = serde_json::from_value::<HomeDensity>(p.get("Density").cloned().unwrap_or(serde_json::Value::Null))
                 .unwrap_or(default.density);
-            let _ = p;
-            HomePanelSettings { values, density }
+            // A missing or damaged level stays unset: the window height picks.
+            let level = serde_json::from_value::<LastShotLevel>(
+                p.get("Level").cloned().unwrap_or(serde_json::Value::Null),
+            )
+            .ok();
+            HomePanelSettings {
+                values,
+                density,
+                level,
+            }
         };
         let default = HomePanelsSettings::default();
         let cards_state = serde_json::from_value::<HomeCardsState>(get("CardsState"))
@@ -2849,6 +2913,7 @@ pub(crate) mod distinctive {
                 rev
             },
             density: HomeDensity::Comfortable,
+            level: Some(LastShotLevel::Standard),
         };
         s.home_panels.shots_table = HomePanelSettings {
             values: {
@@ -2857,6 +2922,7 @@ pub(crate) mod distinctive {
                 rev
             },
             density: HomeDensity::Spacious,
+            level: None,
         };
         s.video.replay_stats = ReplayStatsSettings {
             size: ReplayStatsSize::Expanded,
@@ -3127,7 +3193,39 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
-        /// The Home panels section reads tolerantly: unknown and repeated ids
+    /// The Last Shot card's display level: a file without it stays unset (the
+    /// window height picks), every level survives a write and read, a damaged
+    /// value is dropped, and the button cycles through all three.
+    #[test]
+    fn the_last_shot_level_persists_and_defaults_cleanly() {
+        let old = HomePanelsSettings::sanitize(serde_json::json!({
+            "LastShotPanel": { "Values": ["Carry"], "Density": "Spacious" }
+        }));
+        assert_eq!(old.last_shot_panel.level, None);
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(json["LastShotPanel"].get("Level").is_none());
+        for level in LastShotLevel::ALL {
+            let mut s = HomePanelsSettings::default();
+            s.last_shot_panel.level = Some(level);
+            s.last_shot_panel.density = HomeDensity::Spacious;
+            let back = HomePanelsSettings::sanitize(serde_json::to_value(&s).unwrap());
+            assert_eq!(back, s, "{level:?} survives a restart");
+        }
+        let bad = HomePanelsSettings::sanitize(serde_json::json!({
+            "LastShotPanel": { "Level": "Huge" }
+        }));
+        assert_eq!(bad.last_shot_panel.level, None);
+        let mut level = LastShotLevel::Expanded;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(level);
+            level = level.next();
+        }
+        assert_eq!(seen, LastShotLevel::ALL.to_vec());
+        assert_eq!(level, LastShotLevel::Expanded, "the cycle closes");
+    }
+
+    /// The Home panels section reads tolerantly: unknown and repeated ids
     /// drop, a damaged list or density falls back to the default, and what
     /// survives writes back as it read.
     #[test]
