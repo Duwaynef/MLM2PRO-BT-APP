@@ -354,14 +354,19 @@ fn footer(ui: &mut egui::Ui, tab: Tab) -> Option<Action> {
         {
             chosen = Some(Action::Tab(Tab::ALL[index + 1]));
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(theme::accent_button(ui.ctx(), "Get Started").min_size(egui::vec2(120.0, 28.0)))
-                .clicked()
-            {
-                chosen = Some(Action::Close);
-            }
-        });
+        let rest = (ui.available_width() - 2.0).max(0.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(rest, 28.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui
+                    .add(theme::accent_button(ui.ctx(), "Get Started").min_size(egui::vec2(120.0, 28.0)))
+                    .clicked()
+                {
+                    chosen = Some(Action::Close);
+                }
+            },
+        );
     });
     chosen
 }
@@ -810,16 +815,19 @@ fn whats_new(ui: &mut egui::Ui) -> Option<Action> {
     let gap = 10.0;
     let col_w = ((ui.available_width() - gap) / 2.0).floor();
     let card_h = 168.0;
-    let margin = f32::from(tokens.card_margin);
+    let frame = tokens.card_frame(&palette);
+    let inset = frame.total_margin().sum();
     for (chunk, pair) in FEATURES.chunks(2).enumerate() {
         let first = chunk * 2;
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (offset, feature) in pair.iter().enumerate() {
-                ui.allocate_ui(egui::vec2(col_w, card_h), |ui| {
-                    tokens.card_frame(&palette).show(ui, |ui| {
-                        ui.set_width(col_w - 2.0 * margin - 2.0);
-                        ui.set_height(card_h - 2.0 * margin - 2.0);
+                ui.allocate_ui_with_layout(egui::vec2(col_w, card_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_width(col_w);
+                    ui.set_max_width(col_w);
+                    frame.show(ui, |ui| {
+                        ui.set_width(col_w - inset.x);
+                        ui.set_height(card_h - inset.y);
                         ui.horizontal(|ui| {
                             feature_icon(ui, first + offset);
                             ui.add(
