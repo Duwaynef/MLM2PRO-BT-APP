@@ -537,8 +537,19 @@ impl AppShell {
         theme::focus_window(egui_ctx, replay_window::replay_viewport_id());
     }
 
-    /// Open the Last Shot window (the top bar's "Shot Window" button). It follows
+    /// The top bar's "Shot Window" button: open the Shot Replay window on the
+    /// newest shot instead of the standalone Last Shot window (whose code
+    /// stays). Without any shot there is nothing to replay and nothing opens.
+    pub fn open_last_shot_replay(&mut self, egui_ctx: &egui::Context) {
+        let newest = self.ctx.read_ui(|ui| ui.shot_store.first().cloned());
+        if let Some(shot) = newest {
+            self.open_shot_replay(&shot, egui_ctx);
+        }
+    }
+
+    /// Open the Last Shot window (kept; the Settings page and tests use it). It follows
     /// the newest shot; opening it again while it is open raises it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_last_shot_window(&mut self, egui_ctx: &egui::Context) {
         if self.last_shot_state.is_none() {
             self.last_shot_state = Some(last_shot_window::LastShotWindowState::new());
@@ -1327,13 +1338,11 @@ impl eframe::App for AppShell {
                                             .corner_radius(14.0),
                                         )
                                         .on_hover_text(
-                                            "Open the Last Shot window: the newest shot's numbers big \
-                                             enough to read from the hitting position, drawings of what \
-                                             the unit measured, and the shot's videos.",
+                                            "Open the Shot Replay window on the newest shot.",
                                         )
                                         .clicked()
                                     {
-                                        self.open_last_shot_window(egui_ctx);
+                                        self.open_last_shot_replay(egui_ctx);
                                     }
 
                                     let cx = MonitorUiContext {
@@ -2339,6 +2348,40 @@ mod tests {
         assert!(app.show_shot_replay);
 
         // The shot-store worker finishes before the guard deletes the folder.
+        ctx.drain_shot_store();
+    }
+
+    /// The top bar's Shot Window button opens Shot Replay on the newest shot,
+    /// not the standalone Last Shot window; with no shot nothing opens.
+    #[test]
+    fn shot_window_button_opens_shot_replay_on_the_newest_shot() {
+        let _guard = crate::testdirs::TempDirGuard::new("ui-last-shot-redirect");
+        let dir = _guard.path().to_path_buf();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir, tx);
+        let egui_ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        let mut app = AppShell::new(&cc, ctx.clone());
+
+        app.open_last_shot_replay(&egui_ctx);
+        assert!(!app.show_shot_replay && app.last_shot_state.is_none());
+
+        for n in 1..=2 {
+            ctx.record_shot(crate::measurement::ShotRecord {
+                shot_number: n,
+                club: "7I".into(),
+                ball_speed: 117.3,
+                ..Default::default()
+            });
+        }
+        let newest = ctx.snapshot().shot_store[0].id.clone();
+        app.open_last_shot_replay(&egui_ctx);
+        assert!(app.show_shot_replay);
+        assert!(app.last_shot_state.is_none(), "no standalone Last Shot window");
+        assert_eq!(
+            app.shot_replay_state.as_ref().map(|s| s.shot_id.as_str()),
+            Some(newest.as_str())
+        );
         ctx.drain_shot_store();
     }
 
@@ -5705,7 +5748,13 @@ mod tests {
                     .rect
             };
             let first = header("Shot");
-            assert!(first.left() < 40.0);
+            // The header is centred in its column: it sits inside the
+            // table's clip, in the left part of the window.
+            let shot_clip = texts.iter().rfind(|t| t.text == "Shot").unwrap().clip;
+            assert!(
+                first.left() >= shot_clip.left() && first.center().x < size.x * 0.5,
+                "{first:?} {shot_clip:?} at {size:?}"
+            );
             // The table takes the whole width: the first column's clip spans
             // the window's content area. With the 24 columns a narrow window
             // scrolls sideways inside it instead of shrinking the columns.
