@@ -147,8 +147,11 @@ fn video_tile(
                     egui::vec2(area.x.max(1.0), area.y.max(1.0)),
                     egui::Sense::hover(),
                 );
-                ui.painter()
-                    .rect_filled(rect, 6.0, egui::Color32::from_gray(28));
+                ui.painter().rect_filled(
+                    rect,
+                    6.0,
+                    crate::ui::theme::video_bg(&crate::ui::theme::Palette::of(ui.ctx())),
+                );
                 if let Some(frame) = pump.next_frame() {
                     upload_texture(ui.ctx(), id, slot.tex, slot.size, &frame);
                 }

@@ -52,7 +52,7 @@ use crate::state::{BackendCommand, SharedContext, SimulatorPhase, UiState, Updat
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const KOFI_BLUE: egui::Color32 = egui::Color32::from_rgb(41, 171, 226);
+use self::theme::brand::KOFI_BLUE;
 /// The main window cannot be made smaller.
 pub const MIN_MAIN_SIZE: [f32; 2] = [960.0, 560.0];
 

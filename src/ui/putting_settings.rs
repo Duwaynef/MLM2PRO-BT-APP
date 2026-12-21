@@ -14,6 +14,7 @@ use crate::ui::theme;
 use eframe::egui;
 
 /// Colors of the zones, as in the picture.
+// CONTENT_COLOR: a zone drawn over the camera picture, never chrome.
 pub const START_ZONE: egui::Color32 = egui::Color32::from_rgb(60, 220, 60);
 pub const TRACK_ZONE: egui::Color32 = egui::Color32::from_rgb(0, 190, 220);
 

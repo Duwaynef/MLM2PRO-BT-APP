@@ -3,7 +3,7 @@
 //! hold-to-open buttons, and opaque secondary viewports).
 
 use crate::launch_monitor::ChargeState;
-use crate::settings::{AppTheme, ApplicationSettings};
+use crate::settings::{AppTheme, ApplicationSettings, DesignStyle};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -353,7 +353,7 @@ fn palette_id() -> egui::Id {
 }
 
 /// Opaque blend from `a` (`t = 0`) to `b` (`t = 1`).
-fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+pub(crate) fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     let t = t.clamp(0.0, 1.0);
     let ch = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
     egui::Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
@@ -370,7 +370,7 @@ pub fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
 }
 
 /// Black or white, whichever reads better on `fill`.
-fn text_on(fill: egui::Color32) -> egui::Color32 {
+pub fn text_on(fill: egui::Color32) -> egui::Color32 {
     if contrast(fill, egui::Color32::WHITE) >= contrast(fill, egui::Color32::BLACK) {
         egui::Color32::WHITE
     } else {
@@ -408,7 +408,7 @@ pub enum ThemeSource {
 }
 
 /// The settings that [`apply`] depends on.
-pub type ThemeKey = (ThemeSource, ContrastLevel);
+pub type ThemeKey = (ThemeSource, ContrastLevel, DesignStyle);
 
 pub fn theme_key(app: &ApplicationSettings) -> ThemeKey {
     let source = match app.theme.custom_slot() {
@@ -426,16 +426,20 @@ pub fn theme_key(app: &ApplicationSettings) -> ThemeKey {
             dark: app.dark_theme,
         },
     };
-    (source, app.contrast_level)
+    (source, app.contrast_level, app.design_style)
 }
 
 /// Install the palette, visuals, text sizes and spacing for every window.
-pub fn apply(ctx: &egui::Context, (source, level): ThemeKey) {
+pub fn apply(ctx: &egui::Context, (source, level, design): ThemeKey) {
     let palette = match source {
         ThemeSource::Builtin { theme, dark } => Palette::new(theme, dark, level),
         ThemeSource::Custom(colors) => Palette::from_custom(&colors, level),
     };
-    ctx.data_mut(|d| d.insert_temp(palette_id(), palette));
+    let tokens = StyleTokens::new(design, &palette);
+    ctx.data_mut(|d| {
+        d.insert_temp(palette_id(), palette);
+        d.insert_temp(style_id(), tokens);
+    });
     ctx.set_theme(if palette.dark {
         egui::Theme::Dark
     } else {
@@ -443,11 +447,16 @@ pub fn apply(ctx: &egui::Context, (source, level): ThemeKey) {
     });
     ctx.all_styles_mut(|style| {
         style.visuals = visuals(&palette);
+        tokens.shape_visuals(&mut style.visuals);
         style.text_styles = egui::style::default_text_styles();
         for font in style.text_styles.values_mut() {
             font.size += TEXT_SIZE_BUMP;
         }
         style.spacing.button_padding = BUTTON_PADDING;
+        if tokens.compact_density_scale != 1.0 {
+            style.spacing.button_padding.x *= tokens.compact_density_scale;
+            style.spacing.item_spacing.x *= tokens.compact_density_scale;
+        }
         // Height of a one-line button, so labels and checkboxes line up with the
         // buttons, dropdowns and inputs next to them.
         style.spacing.interact_size.y = 31.0;
@@ -969,7 +978,7 @@ pub fn pill_tab_button(
         text = text.color(palette.on_accent);
     }
     let mut btn = egui::Button::new(text)
-        .corner_radius(CORNER_RADIUS)
+        .corner_radius(StyleTokens::of(ui.ctx()).button_corner())
         .min_size(egui::vec2(0.0, min_height));
     if selected {
         btn = btn.fill(palette.accent);
@@ -1147,22 +1156,147 @@ pub fn draw_loop_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
     ));
 }
 
-/// Card padding between the border and the content.
-const CARD_MARGIN: i8 = 14;
-
-/// Card frame: soft surface, themed border, 8px rounding.
+/// Card frame: the active style's surface, themed border, rounding and
+/// padding (see [`StyleTokens::card_frame`]).
 pub fn card(ui: &egui::Ui) -> egui::Frame {
-    let palette = Palette::of(ui.ctx());
-    egui::Frame::new()
-        .fill(palette.card)
-        .stroke(palette.border_stroke())
-        .corner_radius(CORNER_RADIUS)
-        .inner_margin(egui::Margin::same(CARD_MARGIN))
+    StyleTokens::of(ui.ctx()).card_frame(&Palette::of(ui.ctx()))
 }
 
 /// Width a [`card`] adds around its content (padding and border, both sides).
 pub fn card_chrome(ctx: &egui::Context) -> f32 {
-    2.0 * (CARD_MARGIN as f32 + Palette::of(ctx).border_stroke().width)
+    let tokens = StyleTokens::of(ctx);
+    2.0 * (tokens.card_margin as f32 + tokens.card_stroke.width)
+}
+
+fn style_id() -> egui::Id {
+    egui::Id::new("mlm2pro_style_tokens")
+}
+
+/// The shape language of one [`DesignStyle`]: radii, border weight, padding
+/// and how far the card surface sits from the page. Colours stay the
+/// palette's; the style only reshapes and re-weights them, so every theme and
+/// contrast level keeps its floors. [`apply`] installs it beside the palette
+/// and [`card`], the pills, the banners and every widget read it from there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StyleTokens {
+    pub style: DesignStyle,
+    pub card_radius: f32,
+    pub button_radius: f32,
+    pub pill_radius: f32,
+    pub toolbar_radius: f32,
+    /// Card padding between the border and the content.
+    pub card_margin: i8,
+    /// The border width as a multiple of the contrast level's own width.
+    pub border_width: f32,
+    /// The card border: the palette's border colour at the style's width.
+    pub card_stroke: egui::Stroke,
+    /// How far the card fill moves from the palette's: positive toward the
+    /// strong colour (more contrast against the page), negative toward the
+    /// page. Ignored at High, which stays pure.
+    pub card_lift: f32,
+    /// 1.0 is the normal density; below 1.0 tightens horizontal padding and
+    /// spacing, above loosens them.
+    pub compact_density_scale: f32,
+}
+
+impl StyleTokens {
+    pub fn new(style: DesignStyle, palette: &Palette) -> Self {
+        // (card, button, pill, toolbar radius, margin, border multiple, lift, density)
+        let (card, button, pill, toolbar, margin, border, lift, density) = match style {
+            // Today's look: the reference every other style is measured from.
+            DesignStyle::LiquidSlate => (
+                CORNER_RADIUS,
+                2.0,
+                11.0,
+                TOOLBAR_CORNER_RADIUS,
+                14,
+                1.0,
+                0.0,
+                1.0,
+            ),
+            DesignStyle::NordicPrecision => (4.0, 2.0, 6.0, 4.0, 12, 1.0, -0.15, 1.0),
+            DesignStyle::TourBroadcast => (2.0, 1.0, 4.0, 2.0, 16, 1.5, 0.12, 1.0),
+            DesignStyle::ObsidianGlass => (14.0, 8.0, 14.0, 12.0, 16, 0.75, 0.08, 1.0),
+            DesignStyle::SoftStudio => (12.0, 8.0, 12.0, 10.0, 18, 0.75, -0.3, 1.1),
+            DesignStyle::TacticalPro => (0.0, 0.0, 2.0, 0.0, 10, 1.25, 0.18, 0.85),
+        };
+        let level_width = palette.border_stroke().width;
+        // High keeps its full width so the outlines stay unmistakable.
+        let width = if palette.level == ContrastLevel::High {
+            level_width.max(border * 1.0)
+        } else {
+            (level_width * border).max(0.75)
+        };
+        Self {
+            style,
+            card_radius: card,
+            button_radius: button,
+            pill_radius: pill,
+            toolbar_radius: toolbar,
+            card_margin: margin,
+            border_width: border,
+            card_stroke: egui::Stroke::new(width, palette.border),
+            card_lift: if palette.high_contrast { 0.0 } else { lift },
+            compact_density_scale: density,
+        }
+    }
+
+    /// The tokens [`apply`] installed; the default style's before one is.
+    pub fn of(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp(style_id()))
+            .unwrap_or_else(|| Self::new(DesignStyle::default(), &Palette::of(ctx)))
+    }
+
+    pub fn button_corner(&self) -> egui::CornerRadius {
+        egui::CornerRadius::same(self.button_radius.round() as u8)
+    }
+
+    /// The card fill of the style: the palette's card moved by `card_lift`.
+    pub fn card_fill(&self, palette: &Palette) -> egui::Color32 {
+        if self.card_lift >= 0.0 {
+            mix(palette.card, palette.strong, self.card_lift)
+        } else {
+            mix(palette.card, palette.surface, -self.card_lift)
+        }
+    }
+
+    pub fn card_frame(&self, palette: &Palette) -> egui::Frame {
+        egui::Frame::new()
+            .fill(self.card_fill(palette))
+            .stroke(self.card_stroke)
+            .corner_radius(self.card_radius)
+            .inner_margin(egui::Margin::same(self.card_margin))
+    }
+
+    /// Frame of popups, menus and floating bars: the panel colour, the
+    /// style's border and card rounding, a little less padding than a card.
+    pub fn popup_frame(&self, palette: &Palette) -> egui::Frame {
+        egui::Frame::new()
+            .fill(palette.panel)
+            .stroke(self.card_stroke)
+            .corner_radius(self.card_radius)
+            .inner_margin(egui::Margin::same((self.card_margin - 4).max(4)))
+    }
+
+    /// Widget rounding and the window frame, applied on top of [`visuals`].
+    fn shape_visuals(&self, v: &mut egui::Visuals) {
+        let r = self.button_corner();
+        let w = &mut v.widgets;
+        for state in [
+            &mut w.noninteractive,
+            &mut w.inactive,
+            &mut w.hovered,
+            &mut w.active,
+            &mut w.open,
+        ] {
+            state.corner_radius = r;
+        }
+        // egui's own window rounding is 6, two under today's card radius.
+        v.window_corner_radius =
+            egui::CornerRadius::same((self.card_radius - 2.0).max(0.0).round() as u8);
+        v.menu_corner_radius = v.window_corner_radius;
+        v.window_stroke.width = self.card_stroke.width;
+    }
 }
 
 /// Background fill for top/bottom panels and windows.
@@ -1224,7 +1358,7 @@ fn pill_response(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::R
     let text = if text.is_empty() { "--" } else { text };
     egui::Frame::new()
         .fill(color)
-        .corner_radius(11.0)
+        .corner_radius(StyleTokens::of(ui.ctx()).pill_radius)
         .inner_margin(egui::Margin::symmetric(9, 3))
         .show(ui, |ui| {
             ui.label(
@@ -1670,7 +1804,7 @@ fn banner_on_bg(
     let fg = on_status(ui.ctx(), bg);
     let frame = egui::Frame::new()
         .fill(bg)
-        .corner_radius(CORNER_RADIUS)
+        .corner_radius(StyleTokens::of(ui.ctx()).card_radius)
         .inner_margin(egui::Margin::symmetric(12, 7));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1688,9 +1822,130 @@ fn banner_on_bg(
     });
 }
 
+/// Brand colours: the few that belong to someone else and are not themed.
+pub mod brand {
+    /// Ko-fi's blue, the support button's fill.
+    pub const KOFI_BLUE: eframe::egui::Color32 = eframe::egui::Color32::from_rgb(41, 171, 226);
+}
+
+/// The one letterbox colour behind every video and camera preview: the
+/// page colour pushed almost to black (pure black at High), so a frame's
+/// own picture stands out and every window agrees.
+pub fn video_bg(palette: &Palette) -> egui::Color32 {
+    if palette.high_contrast {
+        egui::Color32::BLACK
+    } else {
+        mix(palette.surface, egui::Color32::BLACK, 0.85)
+    }
+}
+
+/// The accent of a Ball, Club or Flight value card: mid hues that read on
+/// both the dark and the light card; the label always names the value, so
+/// the colour is never the only cue.
+pub fn metric_group_color(
+    group: crate::ui::shot_metrics::MetricGroup,
+    palette: &Palette,
+) -> egui::Color32 {
+    use crate::ui::shot_metrics::MetricGroup;
+    match (group, palette.dark) {
+        (MetricGroup::Ball, true) => rgb(0x5B8DEF),
+        (MetricGroup::Ball, false) => rgb(0x2F6BD8),
+        (MetricGroup::Club, true) => rgb(0x43B581),
+        (MetricGroup::Club, false) => rgb(0x1E8E5A),
+        (MetricGroup::Flight, true) => rgb(0xE0A63C),
+        (MetricGroup::Flight, false) => rgb(0xB47712),
+    }
+}
+
+/// Text on a solid warning fill, drawn dark or light by the fill itself.
+pub fn on_warn(fill: egui::Color32) -> egui::Color32 {
+    text_on(fill)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every style has its own shape: no two share the whole token set, the
+    /// default is today's look, and the card frame follows the tokens.
+    #[test]
+    fn style_tokens_differ_between_all_six_styles() {
+        for level in ContrastLevel::ALL {
+            let p = Palette::new(AppTheme::Default, true, level);
+            let all: Vec<StyleTokens> = DesignStyle::ALL
+                .iter()
+                .map(|s| StyleTokens::new(*s, &p))
+                .collect();
+            for (i, a) in all.iter().enumerate() {
+                for b in &all[i + 1..] {
+                    assert_ne!(a, b, "{level:?}: {:?} vs {:?}", a.style, b.style);
+                    if level != ContrastLevel::High {
+                        let shape = |t: &StyleTokens| {
+                            (t.card_radius as i32, t.card_margin, t.pill_radius as i32)
+                        };
+                        assert_ne!(shape(a), shape(b), "{:?} vs {:?}", a.style, b.style);
+                    }
+                }
+            }
+        }
+        let p = Palette::new(AppTheme::Default, true, ContrastLevel::Standard);
+        let base = StyleTokens::new(DesignStyle::LiquidSlate, &p);
+        assert_eq!(base.card_radius, CORNER_RADIUS);
+        assert_eq!(base.card_margin, 14);
+        assert_eq!(base.card_stroke, p.border_stroke());
+        assert_eq!(base.card_fill(&p), p.card);
+        assert_eq!(base.compact_density_scale, 1.0);
+    }
+
+    /// Applying a style installs its tokens: cards and widgets change shape at
+    /// once, and High keeps its pure surfaces.
+    #[test]
+    fn apply_installs_the_style_tokens() {
+        let ctx = egui::Context::default();
+        let source = ThemeSource::Builtin {
+            theme: AppTheme::Default,
+            dark: true,
+        };
+        let mut chromes = Vec::new();
+        for style in DesignStyle::ALL {
+            apply(&ctx, (source, ContrastLevel::Standard, style));
+            assert_eq!(StyleTokens::of(&ctx).style, style);
+            chromes.push(card_chrome(&ctx) as i32);
+            assert_eq!(
+                ctx.style().visuals.widgets.inactive.corner_radius,
+                StyleTokens::of(&ctx).button_corner()
+            );
+        }
+        chromes.sort_unstable();
+        chromes.dedup();
+        assert!(
+            chromes.len() >= 4,
+            "styles pad cards differently: {chromes:?}"
+        );
+        apply(&ctx, (source, ContrastLevel::High, DesignStyle::SoftStudio));
+        let p = Palette::of(&ctx);
+        assert_eq!(
+            StyleTokens::of(&ctx).card_fill(&p),
+            p.card,
+            "High stays pure"
+        );
+    }
+
+    /// The shared video background and the group colours come from the palette.
+    #[test]
+    fn video_background_and_metric_colors_are_tokens() {
+        let dark = Palette::new(AppTheme::Default, true, ContrastLevel::Standard);
+        let high = Palette::new(AppTheme::Default, true, ContrastLevel::High);
+        assert!(luminance(video_bg(&dark)) < 0.02);
+        assert_eq!(video_bg(&high), egui::Color32::BLACK);
+        use crate::ui::shot_metrics::MetricGroup;
+        let light = Palette::new(AppTheme::Default, false, ContrastLevel::Standard);
+        for p in [dark, light] {
+            let colors = [MetricGroup::Ball, MetricGroup::Club, MetricGroup::Flight]
+                .map(|g| metric_group_color(g, &p));
+            assert!(colors[0] != colors[1] && colors[1] != colors[2] && colors[0] != colors[2]);
+        }
+    }
 
     /// Accent of the `Default` theme.
     const ACCENT: egui::Color32 = egui::Color32::from_rgb(56, 152, 236);
@@ -2175,6 +2430,7 @@ mod tests {
                 dark: false,
             },
             ContrastLevel::Standard,
+            DesignStyle::default(),
         );
         for _ in 0..3 {
             apply(&ctx, key);
@@ -2305,7 +2561,11 @@ mod tests {
         };
         apply(
             &ctx,
-            (ThemeSource::Custom(colors), ContrastLevel::Standard),
+            (
+                ThemeSource::Custom(colors),
+                ContrastLevel::Standard,
+                DesignStyle::default(),
+            ),
         );
         assert_eq!(status_color(&ctx, "CONNECTED"), colors.good);
         assert_eq!(status_color(&ctx, "DISCONNECTED"), colors.warning);

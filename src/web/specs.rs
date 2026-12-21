@@ -3349,6 +3349,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // The main window's own chrome: a choice about the computer's window
     // itself, picked on the computer's Settings page, where the window is.
     ("/ApplicationSettings/HideTitleBar", R_PC),
+    // The desktop's shape language and page arrangement: the phone page has
+    // its own layout and takes only the colours.
+    ("/ApplicationSettings/DesignStyle", R_PC),
+    ("/ApplicationSettings/UiLayout", R_PC),
     // The path and port each simulator choice remembers: written by the app
     // when the choice changes (on the desktop or from the phone's own
     // simulator row), and the page never shows a program path — not the one

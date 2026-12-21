@@ -312,7 +312,7 @@ fn render_inner(
 
     if w == 0 || h == 0 || snap.rgba.len() != expected_len {
         ui.painter()
-            .rect_filled(rect, 0.0, egui::Color32::from_rgb(24, 24, 26));
+            .rect_filled(rect, 0.0, theme::video_bg(&theme::Palette::of(ui.ctx())));
         let msg = if let Some(err) = &snap.error {
             err.as_str()
         } else if running {
@@ -390,6 +390,7 @@ fn render_inner(
             painter.rect_filled(
                 egui::Rect::from_two_pos(egui::pos2(sz_x0, roi_y0), egui::pos2(sz_x1, roi_y1)),
                 0.0,
+                // CONTENT_COLOR: the tracking region tint over the camera picture.
                 egui::Color32::from_rgba_unmultiplied(60, 220, 60, 28),
             );
             painter.rect_stroke(
@@ -459,7 +460,7 @@ fn render_inner(
                     egui::Align2::LEFT_TOP,
                     err,
                     egui::FontId::proportional(16.0),
-                    egui::Color32::from_rgb(255, 90, 90),
+                    theme::Palette::of(ui.ctx()).error,
                 );
             }
 
@@ -467,6 +468,7 @@ fn render_inner(
             // pixel distance, and what to do next. The marks live in the
             // tracking picture; map_tracked puts them on screen.
             if calibrating {
+                // CONTENT_COLOR: calibration marks over the camera picture.
                 const CALIB: egui::Color32 = egui::Color32::from_rgb(255, 105, 180);
                 if let Some(a) = state.calib.mark_a {
                     let ca = map_tracked(a.0, a.1);
@@ -538,6 +540,7 @@ fn render_inner(
 }
 
 /// Color of a blob that does not count as ball.
+// CONTENT_COLOR: ignored-area marks over the camera picture.
 const IGNORED: egui::Color32 = egui::Color32::from_rgb(255, 190, 70);
 
 fn tex_tuning() -> egui::TextureOptions {

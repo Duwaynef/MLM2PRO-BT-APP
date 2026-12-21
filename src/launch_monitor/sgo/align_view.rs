@@ -241,6 +241,7 @@ fn contents(ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, unit: Option<&Connecte
 
 /// The stick seen from above, with the direction of the unit straight up.
 fn picture(painter: &egui::Painter, rect: egui::Rect, angle: Option<f64>, fresh: bool) {
+    // CONTENT_COLOR: turf and centre line are the physical world, never chrome.
     const TURF: egui::Color32 = egui::Color32::from_rgb(45, 66, 42);
     const CENTER_LINE: egui::Color32 = egui::Color32::from_rgb(120, 130, 120);
     painter.rect_filled(rect, theme::CORNER_RADIUS, TURF);

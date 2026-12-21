@@ -163,11 +163,14 @@ fn off_color(p: &theme::Palette) -> egui::Color32 {
 /// The marker's outline ring and core, chosen so the marker reads on the
 /// track, on the band and off both in either theme.
 fn marker_colors(p: &theme::Palette) -> (egui::Color32, egui::Color32) {
-    if p.dark {
-        (p.card, egui::Color32::WHITE)
+    // Ring on the card's own colour, core pure white or black by the card's
+    // form, so the marker reads on the band and the track in every theme.
+    let core = if p.dark {
+        egui::Color32::WHITE
     } else {
-        (egui::Color32::WHITE, egui::Color32::from_rgb(0x21, 0x21, 0x21))
-    }
+        egui::Color32::BLACK
+    };
+    (p.card, core)
 }
 
 /// The one reference line at the bottom of the area.

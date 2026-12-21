@@ -288,6 +288,7 @@ pub fn dash_intervals(len: f32, on: f32, off: f32, phase: f32) -> Vec<(f32, f32)
 // dash intervals are in scaled view pixels.
 
 /// RS Ball Data ring colour (#FFFF00).
+// CONTENT_COLOR: the tracking box drawn over the alignment video, never chrome.
 pub const RS_BOX_COLOR_BALL: [u8; 3] = [0xFF, 0xFF, 0x00];
 /// RS Club Data ring + GS narrow ring colour (#FF6C21).
 pub const RS_BOX_COLOR_CLUB: [u8; 3] = [0xFF, 0x6C, 0x21];
@@ -295,6 +296,7 @@ pub const GS_BOX_COLOR_NARROW: [u8; 3] = RS_BOX_COLOR_CLUB;
 /// GS outer ring colour (#FCD34D).
 pub const GS_BOX_COLOR: [u8; 3] = [0xFC, 0xD3, 0x4D];
 /// Centre-line colour (both cameras) — opaque white.
+// CONTENT_COLOR: the centre line over the alignment video, never chrome.
 pub const CENTER_LINE_COLOR: [u8; 3] = [0xFF, 0xFF, 0xFF];
 /// GS centre-line alpha — opaque white over the grayscale Impact Vision feed.
 pub const GS_CENTER_LINE_ALPHA: u8 = 255;

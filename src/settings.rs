@@ -153,6 +153,122 @@ impl<'de> Deserialize<'de> for AppTheme {
     }
 }
 
+/// The look of the desktop UI's shapes: corner radii, border weight, padding
+/// and surface contrast. Colours stay the theme's; a style only reshapes them
+/// (see `ui::theme::StyleTokens`). A null, unknown or malformed name loads as
+/// the default instead of failing the file.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq, Hash)]
+pub enum DesignStyle {
+    #[default]
+    LiquidSlate,
+    NordicPrecision,
+    TourBroadcast,
+    ObsidianGlass,
+    SoftStudio,
+    TacticalPro,
+}
+
+impl DesignStyle {
+    pub const ALL: [Self; 6] = [
+        Self::LiquidSlate,
+        Self::NordicPrecision,
+        Self::TourBroadcast,
+        Self::ObsidianGlass,
+        Self::SoftStudio,
+        Self::TacticalPro,
+    ];
+
+    /// The name stored in `Settings.json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LiquidSlate => "LiquidSlate",
+            Self::NordicPrecision => "NordicPrecision",
+            Self::TourBroadcast => "TourBroadcast",
+            Self::ObsidianGlass => "ObsidianGlass",
+            Self::SoftStudio => "SoftStudio",
+            Self::TacticalPro => "TacticalPro",
+        }
+    }
+
+    /// The name the Settings page shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LiquidSlate => "Liquid Slate",
+            Self::NordicPrecision => "Nordic Precision",
+            Self::TourBroadcast => "Tour Broadcast",
+            Self::ObsidianGlass => "Obsidian Glass",
+            Self::SoftStudio => "Soft Studio",
+            Self::TacticalPro => "Tactical Pro",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DesignStyle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        Ok(raw
+            .as_str()
+            .and_then(|name| {
+                let name = name.trim();
+                Self::ALL
+                    .into_iter()
+                    .find(|s| s.name().eq_ignore_ascii_case(name))
+            })
+            .unwrap_or_default())
+    }
+}
+
+/// How the desktop's pages are arranged. Only `Classic` is drawn so far; the
+/// others are stored and offered so the layouts can arrive one at a time.
+/// Unknown values load as the default.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq, Hash)]
+pub enum UiLayout {
+    #[default]
+    Classic,
+    Cockpit,
+    Canvas,
+    RangeHud,
+}
+
+impl UiLayout {
+    pub const ALL: [Self; 4] = [Self::Classic, Self::Cockpit, Self::Canvas, Self::RangeHud];
+
+    /// The name stored in `Settings.json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Cockpit => "Cockpit",
+            Self::Canvas => "Canvas",
+            Self::RangeHud => "RangeHud",
+        }
+    }
+
+    /// The name the Settings page shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Cockpit => "Cockpit Command",
+            Self::Canvas => "Canvas Studio",
+            Self::RangeHud => "Range HUD",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UiLayout {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        Ok(raw
+            .as_str()
+            .and_then(|name| {
+                let name = name.trim();
+                Self::ALL
+                    .into_iter()
+                    .find(|s| s.name().eq_ignore_ascii_case(name))
+            })
+            .unwrap_or_default())
+    }
+}
+
 /// The longest a custom theme name can be. A longer name never widens a row:
 /// every place that shows one truncates it, and the Settings page refuses a
 /// longer typed one.
@@ -349,6 +465,12 @@ pub struct ApplicationSettings {
     /// phone's Auto maps to Standard or Enhanced.
     #[serde(default)]
     pub contrast_level: crate::ui::theme::ContrastLevel,
+    /// The shape language (radii, borders, padding); the colours stay the theme's.
+    #[serde(default)]
+    pub design_style: DesignStyle,
+    /// How the pages are arranged.
+    #[serde(default)]
+    pub ui_layout: UiLayout,
     pub debug_console: bool,
     #[serde(default = "default_true")]
     pub rotate_log_on_startup: bool,
@@ -494,6 +616,8 @@ impl Default for ApplicationSettings {
             dark_theme: true,
             theme: AppTheme::Default,
             contrast_level: crate::ui::theme::ContrastLevel::default(),
+            design_style: DesignStyle::default(),
+            ui_layout: UiLayout::default(),
             debug_console: false,
             rotate_log_on_startup: true,
             backup_log_on_rotate: false,
@@ -2473,6 +2597,8 @@ pub fn setting_label(pointer: &str) -> String {
         "/ApplicationSettings/Theme" => "Color Theme",
         "/ApplicationSettings/DarkTheme" => "Dark Mode",
         "/ApplicationSettings/ContrastLevel" => "Contrast",
+        "/ApplicationSettings/DesignStyle" => "Style",
+        "/ApplicationSettings/UiLayout" => "Layout",
         "/ApplicationSettings/UiScalePercent" => "App Zoom",
         "/ApplicationSettings/CustomThemes" => "Custom Theme",
         "/ApplicationSettings/CustomThemes/0/Name" => "Custom Theme Name",
@@ -2932,6 +3058,8 @@ pub(crate) mod distinctive {
         s.application_settings.dark_theme = false;
         s.application_settings.theme = AppTheme::Glacier;
         s.application_settings.contrast_level = crate::ui::theme::ContrastLevel::Enhanced;
+        s.application_settings.design_style = DesignStyle::ObsidianGlass;
+        s.application_settings.ui_layout = UiLayout::Cockpit;
         // One custom slot, named and coloured; the others stay default.
         s.application_settings.custom_themes[0].name = "Distinctive Theme".to_string();
         s.application_settings.custom_themes[0].colors.background = "#101418".to_string();
@@ -3734,6 +3862,43 @@ mod tests {
         settings.apply_simulator(Simulator::Auto);
         assert_eq!(settings.open_connect.gs_pro_exe, "");
         assert_eq!(settings.open_connect.gs_pro_port, MUNI_GOLF_PORT);
+    }
+
+    /// The style and the layout default for old files, round-trip by name and
+    /// fall back to the default for a null, unknown or malformed value without
+    /// touching the other settings.
+    #[test]
+    fn design_style_and_ui_layout_roundtrip_and_default() {
+        let app = read("{}").application_settings;
+        assert_eq!(app.design_style, DesignStyle::LiquidSlate);
+        assert_eq!(app.ui_layout, UiLayout::Classic);
+        for style in DesignStyle::ALL {
+            for layout in UiLayout::ALL {
+                let mut settings = AppSettings::default();
+                settings.application_settings.design_style = style;
+                settings.application_settings.ui_layout = layout;
+                let json = serde_json::to_string(&settings).unwrap();
+                assert!(json.contains(&format!("\"DesignStyle\":\"{}\"", style.name())));
+                assert!(json.contains(&format!("\"UiLayout\":\"{}\"", layout.name())));
+                let back = read(&json).application_settings;
+                assert_eq!((back.design_style, back.ui_layout), (style, layout));
+            }
+        }
+        for raw in ["null", "\"Nope\"", "7", "{}", "\"\""] {
+            let json = format!(
+                "{{\"ApplicationSettings\":{{\"DesignStyle\":{raw},\"UiLayout\":{raw},\"DarkTheme\":false}}}}"
+            );
+            let app = read(&json).application_settings;
+            assert_eq!(app.design_style, DesignStyle::LiquidSlate, "{raw}");
+            assert_eq!(app.ui_layout, UiLayout::Classic, "{raw}");
+            assert!(!app.dark_theme, "{raw}: the other settings survive");
+        }
+        let app = read(
+            r#"{"ApplicationSettings":{"DesignStyle":"tacticalpro","UiLayout":" RangeHud "}}"#,
+        )
+        .application_settings;
+        assert_eq!(app.design_style, DesignStyle::TacticalPro);
+        assert_eq!(app.ui_layout, UiLayout::RangeHud);
     }
 
     /// The slots survive a save and load, and a damaged entry falls back to
@@ -4694,6 +4859,9 @@ mod tests {
     fn flat_fixture_changes_every_setting() {
         const ADDED_LATER: &[&str] = &[
             "/ApplicationSettings/MainWindow",
+            // The style and the layout arrived with the design system.
+            "/ApplicationSettings/DesignStyle",
+            "/ApplicationSettings/UiLayout",
             "/Video/Replay",
             "/Video/Popup",
             "/Video/OptimizerEnabled",
@@ -4829,6 +4997,8 @@ mod tests {
                 dark_theme: false,
                 theme: AppTheme::Glacier,
                 contrast_level: crate::ui::theme::ContrastLevel::High,
+                design_style: DesignStyle::default(),
+                ui_layout: UiLayout::default(),
                 debug_console: true,
                 rotate_log_on_startup: false,
                 backup_log_on_rotate: true,

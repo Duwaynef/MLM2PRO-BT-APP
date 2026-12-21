@@ -16,6 +16,7 @@ const MARGIN_MM: f64 = 10.0;
 const BALL_RADIUS_MM: f64 = 21.35;
 /// Width of the far edge relative to the near one, for a view from behind.
 const FAR_WIDTH: f32 = 0.72;
+// CONTENT_COLOR: the turf and its surroundings are the physical world, never chrome.
 const TURF: egui::Color32 = egui::Color32::from_rgb(74, 122, 66);
 const SURROUNDINGS_COLOR: egui::Color32 = egui::Color32::from_rgb(45, 66, 42);
 const AREA_COLOR: egui::Color32 = egui::Color32::from_rgb(116, 134, 112);

@@ -9,18 +9,9 @@ use crate::ui::shot_metrics::{label_of, MetricGroup, MetricId, ShotMetric};
 use crate::ui::theme;
 use eframe::egui;
 
-/// The group accents: mid hues that read on both the dark and the light
-/// card. The label always names the value, so the colour is never the only
-/// cue.
-pub fn group_color(group: MetricGroup, dark: bool) -> egui::Color32 {
-    match (group, dark) {
-        (MetricGroup::Ball, true) => egui::Color32::from_rgb(0x5B, 0x8D, 0xEF),
-        (MetricGroup::Ball, false) => egui::Color32::from_rgb(0x2F, 0x6B, 0xD8),
-        (MetricGroup::Club, true) => egui::Color32::from_rgb(0x43, 0xB5, 0x81),
-        (MetricGroup::Club, false) => egui::Color32::from_rgb(0x1E, 0x8E, 0x5A),
-        (MetricGroup::Flight, true) => egui::Color32::from_rgb(0xE0, 0xA6, 0x3C),
-        (MetricGroup::Flight, false) => egui::Color32::from_rgb(0xB4, 0x77, 0x12),
-    }
+/// The group accent of a value card, from the theme's metric-group colours.
+pub fn group_color(group: MetricGroup, palette: &theme::Palette) -> egui::Color32 {
+    theme::metric_group_color(group, palette)
 }
 
 /// One value as the window shows it, everywhere: the number on its own, the
@@ -168,7 +159,6 @@ fn chrome(
     present: bool,
 ) -> (egui::Response, theme::Palette, egui::Color32) {
     let palette = theme::Palette::of(ui.ctx());
-    let dark = theme::is_dark(ui.ctx());
     let response = ui.allocate_rect(rect, egui::Sense::hover());
     ui.painter().rect(
         rect,
@@ -184,7 +174,7 @@ fn chrome(
     );
     #[cfg(test)]
     CARDS.with(|cards| cards.borrow_mut().push((rect, stripe)));
-    let accent = id.map_or(palette.accent, |id| group_color(id.group(), dark));
+    let accent = id.map_or(palette.accent, |id| group_color(id.group(), &palette));
     ui.painter()
         .rect_filled(stripe, egui::CornerRadius::same(2), accent);
     let strong = if present { palette.strong } else { palette.muted };

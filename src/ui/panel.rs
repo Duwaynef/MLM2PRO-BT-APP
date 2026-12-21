@@ -194,7 +194,7 @@ fn limit_width(ui: &egui::Ui) -> f32 {
 /// A yellow exclamation mark.
 fn warning_mark(painter: &egui::Painter, center: egui::Pos2) {
     painter.circle_filled(center, 8.0, theme::warn(painter.ctx()));
-    let dark = egui::Color32::from_rgb(30, 25, 10);
+    let dark = theme::on_warn(theme::warn(painter.ctx()));
     let at = |y: f32| center + egui::vec2(0.0, y);
     painter.line_segment([at(-4.5), at(1.0)], egui::Stroke::new(2.0_f32, dark));
     painter.circle_filled(at(4.0), 1.2, dark);

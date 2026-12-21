@@ -132,6 +132,8 @@ pub(super) const APPLICATION_RESTORE: &[&str] = &[
     "/ApplicationSettings/Theme",
     "/ApplicationSettings/DarkTheme",
     "/ApplicationSettings/ContrastLevel",
+    "/ApplicationSettings/DesignStyle",
+    "/ApplicationSettings/UiLayout",
     "/ApplicationSettings/UiScalePercent",
     "/ApplicationSettings/HideTitleBar",
     // The Home page's rows, under Appearance.
@@ -553,10 +555,8 @@ fn render_undo_bar(app: &mut AppShell, ui: &mut egui::Ui) {
             // when the text really does not fit.
             ui.set_width(ui.ctx().screen_rect().width() - 48.0);
             let palette = theme::Palette::of(ui.ctx());
-            egui::Frame::new()
-                .fill(palette.panel)
-                .stroke(palette.border_stroke())
-                .corner_radius(theme::CORNER_RADIUS)
+            theme::StyleTokens::of(ui.ctx())
+                .popup_frame(&palette)
                 .inner_margin(egui::Margin::symmetric(16, 8))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -737,8 +737,58 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             render_home(app, left, state);
         },
         |right, app| {
-            // Right: zoom, then the export / import / restore block. Log file
-            // handling lives in the Debug section.
+            // Right: style and layout, zoom, then the export / import / restore
+            // block. Log file handling lives in the Debug section.
+            let live_app = &state.settings.application_settings;
+            // Shape language and page arrangement; both apply at once.
+            let mut style = live_app.design_style;
+            let (_, slot) = setting_row(right, "Style:", |ui| {
+                combo(ui, "design_style", style.label(), form::MENU_WIDTH, |ui| {
+                    for option in crate::settings::DesignStyle::ALL {
+                        ui.selectable_value(&mut style, option, option.label());
+                    }
+                });
+            });
+            if style != live_app.design_style {
+                change_with_undo(app, |s| {
+                    s.application_settings.design_style = style;
+                });
+            }
+            restore_in(
+                right,
+                slot,
+                &app.ctx,
+                &state.settings,
+                &mut app.settings_json,
+                &mut app.settings_draft,
+                &mut app.undo,
+                &["/ApplicationSettings/DesignStyle"],
+                "",
+            );
+            let mut layout = live_app.ui_layout;
+            let (_, slot) = setting_row(right, "Layout:", |ui| {
+                combo(ui, "ui_layout", layout.label(), form::MENU_WIDTH, |ui| {
+                    for option in crate::settings::UiLayout::ALL {
+                        ui.selectable_value(&mut layout, option, option.label());
+                    }
+                });
+            });
+            if layout != live_app.ui_layout {
+                change_with_undo(app, |s| {
+                    s.application_settings.ui_layout = layout;
+                });
+            }
+            restore_in(
+                right,
+                slot,
+                &app.ctx,
+                &state.settings,
+                &mut app.settings_json,
+                &mut app.settings_draft,
+                &mut app.undo,
+                &["/ApplicationSettings/UiLayout"],
+                "",
+            );
             render_zoom_row(app, right, state);
             // A tidy block of buttons, left-aligned like the rows above.
             setting_row(right, "", |ui| {
@@ -3940,6 +3990,8 @@ mod tests {
         "ApplicationSettings.DarkTheme",
         "ApplicationSettings.Theme",
         "ApplicationSettings.ContrastLevel",
+        "ApplicationSettings.DesignStyle",
+        "ApplicationSettings.UiLayout",
         "ApplicationSettings.DebugConsole",
         "ApplicationSettings.UiScalePercent",
         // OpenConnect: simulator-identity flags owned by the simulator
@@ -4561,6 +4613,8 @@ mod tests {
             "/ApplicationSettings/Theme",
             "/ApplicationSettings/DarkTheme",
             "/ApplicationSettings/ContrastLevel",
+            "/ApplicationSettings/DesignStyle",
+            "/ApplicationSettings/UiLayout",
             "/ApplicationSettings/UiScalePercent",
             "/ApplicationSettings/LogLevel",
             "/ApplicationSettings/RotateLogOnStartup",

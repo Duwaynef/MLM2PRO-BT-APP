@@ -447,12 +447,17 @@ pub fn border_wanted(hide_title_bar: bool, maximized: bool, fullscreen: bool) ->
 /// brightening of translucent strokes, so all four edges look the same. No
 /// panel frame draws its own outer stroke, so nothing doubles it up.
 pub fn border_color(palette: &theme::Palette, focused: bool) -> egui::Color32 {
-    match (palette.dark, focused) {
-        (true, true) => egui::Color32::from_rgb(48, 54, 65),
-        (true, false) => egui::Color32::from_rgb(38, 43, 52),
-        (false, true) => egui::Color32::from_rgb(198, 204, 212),
-        (false, false) => egui::Color32::from_rgb(218, 223, 230),
-    }
+    // The toolbar colour moved toward the theme's own border colour: lighter
+    // than the bar on dark themes, darker on light ones, and whatever the
+    // contrast level makes the border (pure black/white at High, where the
+    // focused edge is the full border colour).
+    let strength = match (palette.high_contrast, focused) {
+        (true, true) => 1.0,
+        (true, false) => 0.6,
+        (false, true) => 0.55,
+        (false, false) => 0.3,
+    };
+    theme::mix(palette.panel, palette.border, strength)
 }
 
 /// A crisp 1 px stroke just inside the frameless main window's edge, so the
@@ -538,6 +543,38 @@ mod tests {
         let palette = theme::Palette::of(&egui::Context::default());
         let (on, off) = (border_color(&palette, true), border_color(&palette, false));
         assert_ne!(on, off);
+    }
+
+    /// The hairline is derived from the palette: it sits between the toolbar
+    /// colour and the border colour for every theme variant and contrast
+    /// level, and a custom palette moves it.
+    #[test]
+    fn the_border_follows_the_palette() {
+        use crate::settings::AppTheme;
+        let between = |v: u8, a: u8, b: u8| v >= a.min(b) && v <= a.max(b);
+        for theme in AppTheme::ALL {
+            for dark in [true, false] {
+                for level in theme::ContrastLevel::ALL {
+                    let p = theme::Palette::new(theme, dark, level);
+                    for focused in [true, false] {
+                        let c = border_color(&p, focused);
+                        assert!(
+                            between(c.r(), p.panel.r(), p.border.r())
+                                && between(c.g(), p.panel.g(), p.border.g())
+                                && between(c.b(), p.panel.b(), p.border.b()),
+                            "{theme:?} dark={dark} {level:?} focused={focused}: {c:?}"
+                        );
+                    }
+                    if level == theme::ContrastLevel::High {
+                        assert_eq!(border_color(&p, true), p.border);
+                    }
+                }
+            }
+        }
+        let mut custom = theme::Palette::of(&egui::Context::default());
+        let before = border_color(&custom, true);
+        custom.border = egui::Color32::from_rgb(200, 30, 30);
+        assert_ne!(border_color(&custom, true), before);
     }
 
     /// Every zone is a thin strip inside the window: the edges span the whole

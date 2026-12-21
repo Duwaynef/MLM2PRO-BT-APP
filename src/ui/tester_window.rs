@@ -32,11 +32,6 @@ const STRAIGHT_DEG: f64 = 0.5;
 /// The preview widens the launch angle so small putting errors are visible.
 const ANGLE_GAIN: f64 = 3.0;
 
-const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
-const BLUE: Color32 = Color32::from_rgb(100, 170, 255);
-const YELLOW: Color32 = Color32::from_rgb(235, 190, 80);
-const RED: Color32 = Color32::from_rgb(235, 100, 100);
-
 /// Port to offer: the one the app connects to, if it can be opened.
 fn default_port(settings: &OpenConnectSettings) -> u16 {
     let privileged = settings.gs_pro_port < 1024 && !cfg!(any(windows, target_os = "macos"));
@@ -227,15 +222,16 @@ impl TesterWindow {
             }
         });
         ui.horizontal(|ui| {
+            let palette = theme::Palette::of(ui.ctx());
             let (color, text) = match &state.status {
-                Status::Stopped => (Color32::GRAY, "STOPPED".to_string()),
-                Status::Listening => (YELLOW, "LISTENING".to_string()),
-                Status::Connected(peer) => (GREEN, format!("CONNECTED ({peer})")),
-                Status::Error(_) => (RED, "ERROR".to_string()),
+                Status::Stopped => (palette.muted, "STOPPED".to_string()),
+                Status::Listening => (palette.warning, "LISTENING".to_string()),
+                Status::Connected(peer) => (palette.good, format!("CONNECTED ({peer})")),
+                Status::Error(_) => (palette.error, "ERROR".to_string()),
             };
             let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().circle_filled(dot.center(), 5.0, color);
-            let readable = theme::Palette::of(ui.ctx()).readable(color);
+            let readable = palette.readable(color);
             ui.label(RichText::new(text).color(readable).strong());
             ui.separator();
             ui.label(format!("Shots: {}", state.shot_count));
@@ -243,7 +239,8 @@ impl TesterWindow {
             ui.label(format!("Messages: {}", state.message_count));
         });
         if let Status::Error(e) = &state.status {
-            let color = theme::Palette::of(ui.ctx()).readable(RED);
+            let palette = theme::Palette::of(ui.ctx());
+            let color = palette.readable(palette.error);
             ui.colored_label(color, e);
         }
     }
@@ -407,9 +404,9 @@ impl TesterWindow {
                 .show_rows(ui, height, visible.len(), |ui, range| {
                     for entry in &visible[range] {
                         let (arrow, color) = match entry.direction {
-                            Direction::Rx => ("RX <--", BLUE),
-                            Direction::Tx => ("TX -->", GREEN),
-                            Direction::Info => ("  --  ", Color32::GRAY),
+                            Direction::Rx => ("RX <--", palette.accent),
+                            Direction::Tx => ("TX -->", palette.good),
+                            Direction::Info => ("  --  ", palette.muted),
                         };
                         let line = format!("{} {arrow} {}", entry.time, entry.text)
                             .replace(['\r', '\n'], " ");
@@ -453,11 +450,11 @@ fn hla_shape(hla: f64, left_handed: bool) -> &'static str {
     }
 }
 
-fn hla_color(hla: f64) -> Color32 {
+fn hla_color(palette: &theme::Palette, hla: f64) -> Color32 {
     if hla.abs() <= STRAIGHT_DEG {
-        GREEN
+        palette.good
     } else {
-        YELLOW
+        palette.warning
     }
 }
 
@@ -487,7 +484,7 @@ fn last_shot_card(ui: &mut egui::Ui, shot: &Shot) {
                 _ => " (left)",
             };
             let title = format!("HLA: {}{side}", hla_shape(b.hla, shot.left_handed));
-            let color = palette.readable(hla_color(b.hla));
+            let color = palette.readable(hla_color(&palette, b.hla));
             big(ui, &title, format!("{:+.1}°", b.hla), color);
             ui.add_space(16.0);
             big(ui, "VLA", format!("{:.1}°", b.vla), strong);
@@ -536,13 +533,19 @@ fn trajectory(ui: &mut egui::Ui, ball: Option<&BallData>) {
     let size = egui::vec2(230.0, ui.available_height().clamp(180.0, 320.0));
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, Color32::from_rgb(24, 48, 32));
+    // The preview is a picture, so it sits on the shared video background
+    // with its marks lifted to read on it.
+    let palette = theme::Palette::of(ui.ctx());
+    let canvas = theme::video_bg(&palette);
+    let ink = theme::text_on(canvas);
+    let faint = theme::readable_on(&palette, palette.muted, canvas, 4.5);
+    painter.rect_filled(rect, 6.0, canvas);
     let origin = egui::pos2(rect.center().x - 10.0, rect.bottom() - 28.0);
     let reach = origin.y - rect.top() - 24.0;
     let font = egui::FontId::proportional(11.0);
     painter.extend(egui::Shape::dashed_line(
         &[origin, origin - egui::vec2(0.0, reach)],
-        egui::Stroke::new(1.5_f32, Color32::from_gray(170)),
+        egui::Stroke::new(1.5_f32, faint),
         6.0,
         4.0,
     ));
@@ -551,9 +554,9 @@ fn trajectory(ui: &mut egui::Ui, ball: Option<&BallData>) {
         egui::Align2::CENTER_TOP,
         "TARGET",
         font.clone(),
-        Color32::from_gray(190),
+        faint,
     );
-    painter.circle_filled(origin, 6.0, Color32::WHITE);
+    painter.circle_filled(origin, 6.0, ink);
     let Some(ball) = ball else { return };
 
     let full_scale = if ball.speed <= 25.0 { 25.0 } else { 200.0 };
@@ -564,23 +567,23 @@ fn trajectory(ui: &mut egui::Ui, ball: Option<&BallData>) {
     painter.arrow(
         origin,
         direction * length,
-        egui::Stroke::new(3.0_f32, hla_color(ball.hla)),
+        egui::Stroke::new(3.0_f32, hla_color(&palette, ball.hla)),
     );
 
     let bar = egui::Rect::from_min_max(
         egui::pos2(rect.right() - 22.0, origin.y - reach),
         egui::pos2(rect.right() - 10.0, origin.y),
     );
-    painter.rect_filled(bar, 2.0, Color32::from_black_alpha(120));
+    painter.rect_filled(bar, 2.0, theme::Palette::of(ui.ctx()).surface);
     let mut filled = bar;
     filled.set_top(bar.bottom() - bar.height() * fraction);
-    painter.rect_filled(filled, 2.0, BLUE);
+    painter.rect_filled(filled, 2.0, palette.accent);
     painter.text(
         egui::pos2(rect.right() - 4.0, rect.top() + 4.0),
         egui::Align2::RIGHT_TOP,
         format!("{full_scale:.0} mph"),
         font.clone(),
-        Color32::from_gray(190),
+        faint,
     );
     painter.text(
         egui::pos2(rect.center().x, rect.bottom() - 4.0),
@@ -590,7 +593,7 @@ fn trajectory(ui: &mut egui::Ui, ball: Option<&BallData>) {
             ball.speed, ball.hla
         ),
         font,
-        Color32::WHITE,
+        ink,
     );
 }
 

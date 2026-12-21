@@ -1055,7 +1055,7 @@ pub(crate) fn palette_dto(p: &crate::ui::theme::Palette) -> PaletteDto {
 fn theme_dto(settings: &AppSettings) -> ThemeDto {
     // The palette at the level the app runs, so the phone page previews the
     // same colours the PC shows — built-in or custom theme alike.
-    let (source, level) = theme::theme_key(&settings.application_settings);
+    let (source, level, _) = theme::theme_key(&settings.application_settings);
     let palette = match source {
         theme::ThemeSource::Builtin { theme, dark } => theme::Palette::new(theme, dark, level),
         theme::ThemeSource::Custom(colors) => theme::Palette::from_custom(&colors, level),
