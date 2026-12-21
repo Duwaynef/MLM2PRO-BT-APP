@@ -4888,6 +4888,7 @@ mod tests {
             "Appearance Settings",
             "Video Settings",
             "Phone & Tablet",
+            "System Tray",
             "Get Started",
         ] {
             assert!(texts.iter().any(|t| t.text == button), "{button} is drawn");
@@ -4922,7 +4923,7 @@ mod tests {
     fn closing_or_getting_started_marks_the_guide_seen_and_saves() {
         for (tag, action) in [
             ("welcome-close", onboarding::Action::Close),
-            ("welcome-start", onboarding::FEATURES[3].action),
+            ("welcome-start", onboarding::Action::Close),
         ] {
             let mut test = onboarding_test(tag, false);
             let egui_ctx = test.egui_ctx.clone();
@@ -5045,6 +5046,31 @@ mod tests {
         );
         assert!(welcome_open(&mut test));
         let click = |test: &mut WindowTest, label: &str| {
+            // The tab's content scrolls: bring the choice between the tab
+            // bar and the footer first.
+            for _ in 0..12 {
+                let pos = welcome_rect(test, label)
+                    .unwrap_or_else(|| panic!("{label} drawn"))
+                    .center();
+                let top = welcome_rect(test, "Look & Feel").unwrap().max.y + 8.0;
+                let bottom = welcome_rect(test, "Get Started").unwrap().min.y - 12.0;
+                let delta = if pos.y > bottom {
+                    -120.0
+                } else if pos.y < top {
+                    120.0
+                } else {
+                    break;
+                };
+                test.draw_with(vec![
+                    egui::Event::PointerMoved(egui::pos2(300.0, top + 40.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, delta),
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]);
+                test.draw();
+            }
             let pos = welcome_rect(test, label)
                 .unwrap_or_else(|| panic!("{label} drawn"))
                 .center();
