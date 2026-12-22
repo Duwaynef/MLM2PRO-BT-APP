@@ -2400,17 +2400,16 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
     let base = egui::TextStyle::Body.resolve(ui.style()).size;
 
     // The Shot column carries the same labels the layouts' shot tickers show
-    // (`shot_metrics::list_labels`): the shot's number, and its created time
-    // when another shot of the list shares the number.
-    let labels = crate::ui::shot_metrics::list_labels(
-        &shown
+    // (`shot_metrics::list_labels`), computed over the full store so a filter
+    // never changes a shot's label.
+    let all_labels = crate::ui::shot_metrics::list_labels(
+        &state
+            .shot_store
             .iter()
-            .map(|idx| {
-                let stored = &state.shot_store[*idx];
-                (stored.shot.shot_number, Some(stored.created_at))
-            })
+            .map(|stored| (stored.shot.shot_number, Some(stored.created_at)))
             .collect::<Vec<_>>(),
     );
+    let labels: Vec<String> = shown.iter().map(|&idx| all_labels[idx].clone()).collect();
     let widest_shot = shot_column_widest(&labels);
     // The fixed id columns stay; the picked metrics follow in their order;
     // the replay action closes the row.

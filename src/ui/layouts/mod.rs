@@ -325,6 +325,7 @@ fn status_pill(
                 // name it truncates to "MLM2PRO CONNECT…" in a narrow rail,
                 // and no width is set from the content — the pill takes the
                 // space it is given and the phrase wraps inside it.
+                ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -540,7 +541,6 @@ pub(super) fn kpi_grid(
         .take(max)
         .collect();
     let palette = theme::Palette::of(ui.ctx());
-    let tokens = theme::StyleTokens::of(ui.ctx());
     let gap = 8.0;
     let cols = cols.max(1);
     let width = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
@@ -551,20 +551,15 @@ pub(super) fn kpi_grid(
     // leaves room for the label and the number's full galley, descenders
     // included, inside the card's margin.
     let height = value_size + 40.0;
+    let frame = theme::card(ui).inner_margin(egui::Margin::symmetric(8, 5));
     for row in metrics.chunks(cols) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for metric in row {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-                ui.painter().rect(
-                    rect,
-                    tokens.card_radius,
-                    tokens.card_fill(&palette),
-                    tokens.card_stroke,
-                    egui::StrokeKind::Inside,
-                );
                 let inner = rect.shrink2(egui::vec2(8.0, 5.0));
+                ui.painter().add(frame.paint(inner));
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(inner)

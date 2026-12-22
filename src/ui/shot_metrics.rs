@@ -300,24 +300,27 @@ pub fn value(id: MetricId, shot: &ShotRecord) -> Option<f64> {
 }
 
 /// One label per shot of a shown list, newest first: the shot's own number,
-/// and the shot's created time appended when another shot of the same list
-/// carries that number — the unit's numbering restarts per session, so
-/// numbers collide across sessions and sources. The Shot Data table's Shot
-/// column and every layout's shot ticker label their rows from this one
-/// function, so a row reads the same in both and no two rows of a list look
-/// identical.
+/// and the shot's created time appended when any shot of the list shares a
+/// number with another — the unit's numbering restarts per session, so
+/// numbers collide across sessions and sources. When no number collides, all
+/// labels stay bare `#N`; when any number collides, every label carries its
+/// created time (to the minute first, then seconds, then index on a
+/// remaining collision). The Shot Data table's Shot column and every
+/// layout's shot ticker label their rows from this one function, so a row
+/// reads the same in both and no two rows of a list look identical.
 pub fn list_labels(numbers: &[(i32, Option<i64>)]) -> Vec<String> {
     use std::collections::{HashMap, HashSet};
     let mut counts: HashMap<i32, usize> = HashMap::new();
     for (number, _) in numbers {
         *counts.entry(*number).or_insert(0) += 1;
     }
+    let any_collision = counts.values().any(|&count| count >= 2);
     let mut used: HashSet<String> = HashSet::new();
     numbers
         .iter()
         .enumerate()
         .map(|(index, (number, created))| {
-            if counts[number] < 2 {
+            if !any_collision {
                 return format!("#{number}");
             }
             let at = created.and_then(|at| chrono::DateTime::from_timestamp(at, 0));

@@ -1830,7 +1830,6 @@ impl eframe::App for AppShell {
 const TRACE_WARNING_HOVER: &str = "Trace logging is on. It writes very verbose logs, which can \
 slow the app down and fill the disk. Click to open Settings at the Log Level.";
 
-/// Whether the active log level is Trace, which the top bar warns about.
 /// The icons of the navigation, drawn as lines so they take the text colour.
 /// The shell's own items and a driver's own nav entries (its `nav_toolbar`)
 /// draw from this one set, so every rail and dock reads with the same
@@ -1952,6 +1951,7 @@ pub(crate) fn nav_item(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Whether the active log level is Trace, which the top bar warns about.
 fn trace_logging_active(ctx: &SharedContext) -> bool {
     ctx.logger.level() == crate::logger::LogLevel::Trace
 }
@@ -5185,6 +5185,21 @@ mod tests {
             "the rail's pills are not at its bottom: {:?}",
             mon.rect
         );
+        let frames = test.screen.borrow().windows.get(MAIN).unwrap().2.clone();
+        let pill_rect = |label: &Drawn| {
+            frames
+                .iter()
+                .filter(|f| f.rect.contains(label.rect.center()))
+                .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                .unwrap_or_else(|| panic!("no pill frame around {:?}", label.text))
+                .rect
+        };
+        let sim_pill = pill_rect(sim);
+        let mon_pill = pill_rect(mon);
+        assert!(
+            (sim_pill.width() - mon_pill.width()).abs() < 0.5,
+            "the rail's pills have different widths: {sim_pill:?} and {mon_pill:?}"
+        );
     }
 
     /// The stat tiles of one row are a grid: every tile of a row shares its
@@ -5321,7 +5336,18 @@ mod tests {
             direct.iter().collect::<std::collections::HashSet<_>>().len() == 3,
             "the labels collide: {direct:?}"
         );
-        assert!(direct[0].starts_with("#1 · ") && direct[2].starts_with("#2"), "{direct:?}");
+        assert!(
+            direct[0].starts_with("#1 · ")
+                && direct[1].starts_with("#1 · ")
+                && direct[2].starts_with("#2 · "),
+            "{direct:?}"
+        );
+        let unique = crate::ui::shot_metrics::list_labels(&[
+            (1, Some(1_700_000_010)),
+            (2, Some(1_700_000_020)),
+            (3, Some(1_700_000_030)),
+        ]);
+        assert_eq!(unique, vec!["#1", "#2", "#3"]);
 
         // The table (Classic) and the ticker (Cockpit) show the same set.
         test.ctx.update_settings(|s| s.application_settings.ui_layout = crate::settings::UiLayout::Classic);
