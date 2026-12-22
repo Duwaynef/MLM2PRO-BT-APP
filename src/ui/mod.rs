@@ -1197,6 +1197,9 @@ impl eframe::App for AppShell {
             self.putt_busy_reported = putt_busy;
             self.ctx.set_putt_in_progress(putt_busy);
         }
+        // The first frame is drawn and the backend runs: an update restart
+        // has worked, and its evidence files go.
+        self.ctx.finish_update_restart();
         let ui_state = self.ctx.snapshot();
         // An update installation or a requested exit is never held up by
         // unsaved text: it is discarded.

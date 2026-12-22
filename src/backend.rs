@@ -342,7 +342,10 @@ async fn run_with_registry(
 
     let settings = ctx.get_settings();
 
-    ctx.logger.info("Application Started");
+    // After an update restart the first log line already says so.
+    if !ctx.started_by_update() {
+        ctx.logger.info("Application Started");
+    }
 
     // One line of hardware identity for log bundles, off the startup path:
     // a slow query (the GPU enumeration, an `lspci` run) must not delay the

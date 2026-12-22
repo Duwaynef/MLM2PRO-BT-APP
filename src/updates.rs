@@ -508,6 +508,8 @@ impl Installation {
 
 /// What [`start_installed_update`] runs.
 static INSTALLED_UPDATE: Mutex<Option<Command>> = Mutex::new(None);
+/// The release tag of what was installed, for the restart marker and log.
+static INSTALLED_TAG: Mutex<Option<String>> = Mutex::new(None);
 
 /// Install `update` in place of this app. The caller has to exit the app then;
 /// the new version is started by [`start_installed_update`].
@@ -555,6 +557,7 @@ pub async fn download_and_install_update(
     .await
     .map_err(|e| format!("The installation was interrupted: {e}"))??;
     *INSTALLED_UPDATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(command);
+    *INSTALLED_TAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(update.tag_name.clone());
     logger.info(format!("{} is installed", update.tag_name));
     Ok(())
 }
@@ -562,12 +565,18 @@ pub async fn download_and_install_update(
 /// Start the version that was installed, if any. Call this last: it uses the
 /// same devices, ports and files, and on macOS replaces the app once this
 /// process is gone.
-pub fn start_installed_update(logger: &AppLogger) {
+pub fn start_installed_update(logger: &AppLogger, data_dir: &Path) {
+    use crate::update_restart as restart;
     let command = INSTALLED_UPDATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
     let Some(mut command) = command else { return };
+    let tag = INSTALLED_TAG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_else(|| "?".to_string());
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -575,10 +584,29 @@ pub fn start_installed_update(logger: &AppLogger) {
     // Do not end together with the terminal this was started from.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    match command.spawn() {
-        Ok(_) => logger.info("Starting the new version"),
+    let from = current_version_display();
+    let name = restart::file_name(Path::new(command.get_program()));
+    // The marker goes down before the spawn: the new process reads it at its
+    // very start. The spawn result is added afterwards.
+    let mut marker = restart::RestartMarker::new(&from, &tag, std::process::id());
+    if let Err(e) = restart::begin_update(data_dir, &marker) {
+        logger.warn(format!("The update restart marker could not be written: {e}"));
+    }
+    logger.info(format!("Starting the new version {name} ({from} \u{2192} {tag})"));
+    // Not waited on: the child is the new app and runs on after this one.
+    let child = command.spawn();
+    match &child {
+        Ok(child) => logger.info(format!(
+            "The new version was started (process id {})",
+            child.id()
+        )),
         Err(e) => logger.error(format!("The new version could not be started: {e}")),
     }
+    restart::record_spawn(
+        data_dir,
+        &mut marker,
+        child.map(|c| c.id()).map_err(|e| e.to_string()),
+    );
 }
 
 /// Unpack `archive` in `staging` and put it in place. Returns how to start it.
@@ -596,7 +624,14 @@ fn install(
     extract_tar_gz(archive, &unpacked)?;
     let has_ffmpeg = crate::video::find_ffmpeg_for_host().is_some();
     install_files(installation, &unpacked, has_ffmpeg, logger)?;
-    Ok(Command::new(&installation.target))
+    // The new process knows it was started by an update, and from which
+    // version: every other part of the app ignores the flag.
+    let mut command = Command::new(&installation.target);
+    command.args([
+        crate::update_restart::AFTER_UPDATE_ARG,
+        &current_version_display(),
+    ]);
+    Ok(command)
 }
 
 #[cfg(target_os = "macos")]
@@ -692,7 +727,7 @@ fn install_files(
     };
     let new_exe = find_file(unpacked, exe_name)
         .ok_or_else(|| "The downloaded archive does not contain the app.".to_string())?;
-    replace_file(&new_exe, &installation.target)
+    replace_file(&new_exe, &installation.target, Some(logger))
         .map_err(|e| format!("The app could not be replaced: {e}"))?;
     // The FFmpeg step never skips what comes after it: most releases ship
     // an identical FFmpeg, and the help files must refresh even then.
@@ -729,7 +764,7 @@ fn replace_bundled_ffmpeg(
         return;
     }
     // The new version works with the previous one as well.
-    if let Err(e) = replace_file(&new_ffmpeg, &ffmpeg) {
+    if let Err(e) = replace_file(&new_ffmpeg, &ffmpeg, Some(logger)) {
         logger.warn(format!("{} was not updated: {e}", ffmpeg.display()));
         return;
     }
@@ -841,7 +876,7 @@ fn update_help_files(install_dir: &Path, unpacked: &Path, logger: &AppLogger) {
         if same_content(&new, &target) {
             return;
         }
-        if let Err(e) = replace_file(&new, &target) {
+        if let Err(e) = replace_file(&new, &target, None) {
             logger.warn(format!("{name} was not updated: {e}"));
         }
     };
@@ -854,7 +889,7 @@ fn update_help_files(install_dir: &Path, unpacked: &Path, logger: &AppLogger) {
         if is_plain_file(&target) && same_content(&new, &target) {
             return;
         }
-        if let Err(e) = replace_file(&new, &target) {
+        if let Err(e) = replace_file(&new, &target, None) {
             logger.warn(format!("{name} was not updated: {e}"));
         }
     };
@@ -957,34 +992,65 @@ fn same_content(a: &Path, b: &Path) -> bool {
 
 /// Move `new` to `target`, even if that is a running program.
 #[cfg(not(target_os = "macos"))]
-fn replace_file(new: &Path, target: &Path) -> std::io::Result<()> {
+fn replace_file(new: &Path, target: &Path, logger: Option<&AppLogger>) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(new, fs::Permissions::from_mode(0o755))?;
     }
     if cfg!(windows) {
-        replace_via_old(new, target)
+        replace_via_old(new, target, &mut |line| {
+            if let Some(logger) = logger {
+                logger.info(line);
+            }
+        })
     } else {
         fs::rename(new, target)
     }
 }
 
 /// Windows does not let a running program be overwritten, only renamed.
+/// Every step goes to `log` in plain words, with file names only.
 #[cfg(any(not(target_os = "macos"), test))]
-fn replace_via_old(new: &Path, target: &Path) -> std::io::Result<()> {
+fn replace_via_old(
+    new: &Path,
+    target: &Path,
+    log: &mut dyn FnMut(String),
+) -> std::io::Result<()> {
+    let name = crate::update_restart::file_name(target);
     if !target.exists() {
-        return fs::rename(new, target);
+        let result = fs::rename(new, target);
+        match &result {
+            Ok(()) => log(format!("Update: {name} did not exist; the new file was moved into place")),
+            Err(e) => log(format!("Update: moving the new {name} into place failed: {e}")),
+        }
+        return result;
     }
     let old = old_path(target);
+    let old_name = crate::update_restart::file_name(&old);
     let _ = fs::remove_file(&old);
-    fs::rename(target, &old)?;
-    if let Err(e) = fs::rename(new, target) {
-        let _ = fs::rename(&old, target);
+    if let Err(e) = fs::rename(target, &old) {
+        log(format!("Update: renaming {name} to {old_name} failed: {e}"));
         return Err(e);
     }
+    log(format!("Update: renamed the running {name} to {old_name}"));
+    if let Err(e) = fs::rename(new, target) {
+        log(format!("Update: moving the new {name} into place failed: {e}"));
+        let back = fs::rename(&old, target);
+        log(match &back {
+            Ok(()) => format!("Update: {old_name} was renamed back to {name}"),
+            Err(e2) => format!("Update: renaming {old_name} back to {name} failed: {e2}"),
+        });
+        return Err(e);
+    }
+    log(format!("Update: the new {name} is in place"));
     // Fails while it is running: `cleanup_old_update_artifacts` deletes it.
-    let _ = fs::remove_file(&old);
+    match fs::remove_file(&old) {
+        Ok(()) => log(format!("Update: {old_name} was deleted")),
+        Err(e) => log(format!(
+            "Update: {old_name} could not be deleted yet (expected while the old version runs; it is deleted at the next start): {e}"
+        )),
+    }
     Ok(())
 }
 
@@ -1717,14 +1783,22 @@ mod tests {
         let (_keep, dir) = temp_dir();
         let (new, target) = (dir.join("new.exe"), dir.join("app.exe"));
         fs::write(&target, "old").unwrap();
-        assert!(replace_via_old(&new, &target).is_err(), "there is no new");
+        let mut lines = Vec::new();
+        let mut log = |l: String| lines.push(l);
+        assert!(replace_via_old(&new, &target, &mut log).is_err(), "there is no new");
         assert_eq!(fs::read(&target).unwrap(), b"old");
 
         fs::write(&new, "new").unwrap();
         fs::write(old_path(&target), "older").unwrap();
-        replace_via_old(&new, &target).unwrap();
+        replace_via_old(&new, &target, &mut log).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert!(!new.exists() && !old_path(&target).exists());
+        let all = lines.join("\n");
+        assert!(all.contains("moving the new app.exe into place failed"), "{all}");
+        assert!(all.contains("app.exe.old was renamed back to app.exe"), "{all}");
+        assert!(all.contains("the new app.exe is in place") && all.contains("app.exe.old was deleted"));
+        let dir_text = dir.to_string_lossy().into_owned();
+        assert!(!all.contains(&dir_text), "no full path in the lines: {all}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1814,13 +1888,26 @@ mod tests {
         let mut command = Command::new("mkdir");
         command.arg(&started);
         *INSTALLED_UPDATE.lock().unwrap() = Some(command);
-        start_installed_update(&log);
+        INSTALLED_TAG.lock().unwrap().replace("v9.9.9".to_string());
+        start_installed_update(&log, &dir);
+        let marker = crate::update_restart::read_marker(&dir).expect("the marker is written");
+        assert_eq!(marker.to_version, "v9.9.9");
+        assert!(marker.child_pid.is_some() && marker.spawn_error.is_none());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !started.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(started.exists());
         assert!(INSTALLED_UPDATE.lock().unwrap().is_none());
+
+        // A program that cannot be started: the error is in the marker.
+        // (Same test: both use the one-slot statics.)
+        *INSTALLED_UPDATE.lock().unwrap() =
+            Some(Command::new(dir.join("no-such-program-for-the-update-test")));
+        INSTALLED_TAG.lock().unwrap().replace("v9.9.9".to_string());
+        start_installed_update(&log, &dir);
+        let marker = crate::update_restart::read_marker(&dir).expect("the marker is written");
+        assert!(marker.child_pid.is_none() && marker.spawn_error.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 

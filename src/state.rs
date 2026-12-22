@@ -755,6 +755,9 @@ pub struct SharedContext {
     /// port and connection the page ran on, served again after the restart
     /// even when the saved setting is off. Deleted as soon as it is read.
     web_override: Arc<Mutex<Option<WebOverride>>>,
+    /// What this start found about an update restart (see `update_restart`);
+    /// taken once the restarted app is up.
+    update_restart: Arc<Mutex<Option<crate::update_restart::Startup>>>,
 }
 
 /// The port and connection a phone-triggered update restarts the page on.
@@ -772,6 +775,12 @@ impl SharedContext {
     pub(crate) fn new_in_dir(data_dir: PathBuf, cmd_tx: UnboundedSender<BackendCommand>) -> Self {
         let settings_path = data_dir.join("Settings.json");
         let log_path = data_dir.join("appLog.log");
+        // An update restart keeps the old run's log before the logger opens.
+        let restart = crate::update_restart::begin_startup(
+            &data_dir,
+            crate::update_restart::after_update_from(),
+            crate::update_restart::now_unix(),
+        );
         let (settings, load_warning) = load_settings_with_warning(&settings_path);
         // A Trace run keeps the previous log: a crash or a restart must not
         // lose the evidence a tester is about to export. The backup folder is
@@ -785,6 +794,7 @@ impl SharedContext {
             keep_previous_log,
         );
         logger.set_level(settings.application_settings.log_level);
+        restart.announce(&logger);
         let mut ui_state = UiState::new(settings);
         // The GUI may draw before the backend has created the driver, so start
         // from what that driver is going to report.
@@ -819,6 +829,7 @@ impl SharedContext {
             phone_update_pending: Arc::new(AtomicBool::new(false)),
             remote_ctrl: Arc::new(Mutex::new(None)),
             web_override: Arc::new(Mutex::new(None)),
+            update_restart: Arc::new(Mutex::new(Some(restart))),
         };
         // The shot store's ordered worker: one thread drains the queue, so
         // every disk write happens in arrival order and no shot path waits
@@ -859,6 +870,25 @@ impl SharedContext {
 
     pub fn putt_in_progress(&self) -> bool {
         self.putt_in_progress.load(Ordering::SeqCst)
+    }
+
+    /// This process was started by the built-in update (`--after-update`).
+    pub fn started_by_update(&self) -> bool {
+        crate::update_restart::after_update_from().is_some()
+    }
+
+    /// The restarted app is up (first frame drawn, or headless startup done):
+    /// an update restart deletes its evidence files. Cheap after the first
+    /// call; a start by hand keeps them.
+    pub fn finish_update_restart(&self) {
+        let startup = self
+            .update_restart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(startup) = startup {
+            crate::update_restart::finish_startup(&self.data_dir, &startup, &self.logger);
+        }
     }
 
     /// The one-run web override, set at startup from the marker a phone

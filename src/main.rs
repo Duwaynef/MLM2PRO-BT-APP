@@ -40,6 +40,7 @@ mod ui;
 mod shot_optimizer;
 mod single_instance;
 mod update_marker;
+mod update_restart;
 mod updates;
 mod web;
 mod video;
@@ -81,6 +82,9 @@ struct CliOptions {
     ble_bond_policy: Option<String>,
     /// `--reprovision` (test option): the value as typed.
     reprovision: Option<String>,
+    /// `--after-update <version>`: the update started this process. Only
+    /// recorded in the restart logs; nothing else changes.
+    after_update: Option<String>,
 }
 
 const USAGE: &str = "\
@@ -114,6 +118,8 @@ Headless flags:
                          fetch and no CoAP; fetch-only: the cloud fetch and a
                          retry with its keys, never CoAP /cert /dh. Also settable
                          with MLM2PRO_REPROVISION; the flag wins.
+  --after-update <ver>   Set by the built-in update on the new process; only
+                         adds restart notes to the log. Do not use by hand.
   -h, --help             Print this help and exit
 
 Headless runs skip the alignment window. On FW 4.x Native Wi-Fi the device is
@@ -147,6 +153,7 @@ where
         headless: false,
         ble_bond_policy: None,
         reprovision: None,
+        after_update: None,
         disconnect_only: false,
         arm: false,
         disarm: false,
@@ -176,6 +183,12 @@ where
             "-h" | "--help" => return Ok(None),
             "--headless" => opts.headless = true,
             "--arm" => opts.arm = true,
+            update_restart::AFTER_UPDATE_ARG => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--after-update requires the previous version".to_string())?;
+                opts.after_update = Some(value.as_ref().to_string());
+            }
             "--reprovision" => {
                 let value = iter
                     .next()
@@ -323,6 +336,8 @@ fn run_headless(
         disconnect_only: opts.disconnect_only,
     };
     let backend_handle = runtime.spawn(backend::run(backend_ctx, cmd_rx, backend_opts));
+    // Headless startup is done once the backend runs.
+    ctx.finish_update_restart();
 
     let ok = runtime.block_on(async move {
         if opts.disconnect_only {
@@ -489,6 +504,15 @@ fn main() -> eframe::Result<()> {
         std::process::exit(remote::run_cli_test(rt));
     }
 
+    // Started by the built-in update: leave a note before anything can fail
+    // (a panic or a busy lock otherwise leaves no trace at all).
+    if let Some(from) = &opts.after_update {
+        let data_dir = settings::resolve_data_dir();
+        update_restart::set_after_update(from);
+        update_restart::install_early_panic_hook(data_dir.clone());
+        update_restart::note_start(&data_dir, from, &updates::current_version_display());
+    }
+
     // One GUI per data folder, checked before the log and the settings are
     // opened: a second instance would clobber both and fight over Bluetooth.
     // Unit tests never reach `main`; the cfg keeps the guard out of them.
@@ -502,6 +526,9 @@ fn main() -> eframe::Result<()> {
         ) {
             single_instance::Acquire::Acquired(lock) => Some(lock),
             single_instance::Acquire::Busy(path) => {
+                if opts.after_update.is_some() {
+                    update_restart::note_busy(&settings::resolve_data_dir());
+                }
                 eprintln!(
                     "MLM2PRO Bluetooth Connector is already running for this folder \
                      (lock held: {}). Exiting.",
@@ -619,7 +646,7 @@ fn main() -> eframe::Result<()> {
     // and the instance lock, which goes first.
     #[cfg(not(test))]
     drop(instance_lock);
-    updates::start_installed_update(&ctx.logger);
+    updates::start_installed_update(&ctx.logger, &ctx.data_dir);
     // The log thread's last wait: nothing queued leaves unwritten.
     ctx.logger.flush_now();
 
@@ -708,6 +735,17 @@ mod tests {
         .unwrap();
         assert_eq!(seq_custom.step_timeout_secs, Some(15));
         assert_eq!(seq_custom.timeout_secs, 180);
+
+        let after = parse_cli_args_from(["--after-update", "v1.2.3"]).unwrap().unwrap();
+        assert_eq!(after.after_update.as_deref(), Some("v1.2.3"));
+        assert!(!after.headless);
+        let both = parse_cli_args_from(["--headless", "--after-update", "v1", "--arm"])
+            .unwrap()
+            .unwrap();
+        assert!(both.headless && both.arm && both.after_update.is_some());
+        assert_eq!(parse_cli_args_from(["--headless"]).unwrap().unwrap().after_update, None);
+        assert!(parse_cli_args_from(["--after-update"]).is_err());
+        assert!(USAGE.contains("--after-update"));
 
         assert!(parse_cli_args_from(["--step-timeout", "10"]).is_err());
         assert!(parse_cli_args_from(["--sequence", "ble:connect", "--step-timeout", "0"]).is_err());

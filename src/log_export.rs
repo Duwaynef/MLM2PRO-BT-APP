@@ -7,15 +7,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 
-/// Writes `appLog.log`, its split files and the `logs/` folder of `data_dir`
-/// into the zip `dest`; with `include_settings` also `Settings.json` and its
+/// Writes `appLog.log`, its split files, the `logs/` folder of `data_dir` and
+/// the files of a failed update restart (`appLog.prev.log`, `update-start.txt`,
+/// `update-restart.json`) into the zip `dest`; with `include_settings` also `Settings.json` and its
 /// backups. Returns how many files it holds. `dest` is only replaced on success.
 pub fn export_logs(data_dir: &Path, dest: &Path, include_settings: bool) -> Result<usize> {
     let mut files = Vec::new();
     for entry in fs::read_dir(data_dir).context("the app folder cannot be read")? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_log = name == "appLog.log" || name.starts_with("appLog.log.");
+        let is_log = name == "appLog.log"
+            || name.starts_with("appLog.log.")
+            || crate::update_restart::FILES.contains(&name.as_str());
         let is_settings = name == "Settings.json" || name.starts_with("Settings.json.before-");
         if (is_log || (include_settings && is_settings)) && entry.file_type()?.is_file() {
             files.push((name, entry.path()));
@@ -131,6 +134,26 @@ mod tests {
         all.extend(logs);
         assert_eq!(names(&dest), all);
         assert!(!dir.join("out.zip.partial").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_files_of_an_update_restart_are_packed_when_they_exist() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("log-export-restart");
+        let dir = temp_guard.path().to_path_buf();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.zip");
+        fs::write(dir.join("appLog.log"), "log").unwrap();
+        assert_eq!(export_logs(&dir, &dest, false).unwrap(), 1);
+        for name in ["appLog.prev.log", "update-start.txt", "update-restart.json"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        assert_eq!(export_logs(&dir, &dest, false).unwrap(), 4);
+        assert_eq!(
+            names(&dest),
+            ["appLog.log", "appLog.prev.log", "update-restart.json", "update-start.txt"]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
