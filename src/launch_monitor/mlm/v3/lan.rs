@@ -92,6 +92,12 @@ const EXCHANGE_TIMEOUT: Duration =
 const TEARDOWN_SETTLE: Duration = Duration::from_millis(300);
 /// The longest the teardown waits for the answer to `1003 DisconnectDevice`
 /// (the protocol also wants about a second between `10003` and `POPOPO`).
+/// The wait after `EndSession` before `DisconnectDevice`: the protocol wants
+/// about a second (or the unit's `9042 SessionEnded`) so the unit does not
+/// stick in-session.
+const END_SESSION_SETTLE: Duration = Duration::from_millis(1000);
+/// `APIEvent::SessionEnded`.
+const SESSION_ENDED_EVENT: u64 = 9042;
 const DISCONNECT_DEVICE_WAIT: Duration = Duration::from_millis(1000);
 /// The first-answer gate: when not one frame of any kind has arrived from the
 /// unit this long after the conversation started, the attempt ends with a
@@ -1921,14 +1927,28 @@ impl LanConnection {
                 break;
             }
             sent_at.insert(seq, Instant::now());
-            let deadline = tokio::time::sleep(TEARDOWN_SETTLE);
+            let ends_session = command_of(&message).0 == Command::EndSession.id();
+            let deadline = tokio::time::sleep(if ends_session {
+                END_SESSION_SETTLE
+            } else {
+                TEARDOWN_SETTLE
+            });
             tokio::pin!(deadline);
             loop {
                 tokio::select! {
                     received = dealer.recv() => match received {
                         Ok(frames) => {
+                            let mut ended = false;
                             for frame in frames {
                                 trace_inbound_frame(&frame, trace, &mut sent_at);
+                                ended |= ends_session
+                                    && serde_json::from_slice::<Value>(&frame)
+                                        .ok()
+                                        .and_then(|v| v.get("EventID").and_then(Value::as_u64))
+                                        == Some(SESSION_ENDED_EVENT);
+                            }
+                            if ended {
+                                break;
                             }
                         }
                         Err(_) => break,

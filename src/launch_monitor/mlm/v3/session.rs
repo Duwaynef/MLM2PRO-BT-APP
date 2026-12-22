@@ -1213,14 +1213,21 @@ impl Session {
         )
     }
 
-    /// Commands that leave the unit idle, sent without waiting for answers.
+    /// Commands that leave the unit idle, sent without waiting for answers,
+    /// in the documented order: `Disarm` (only if armed, and never when one
+    /// is already in flight), then `EndSession` (once; the teardown waits
+    /// for it, the protocol's up-to-3 retries are for a connect that can
+    /// still be repaired, not for a socket that is closing).
     pub fn final_messages(&mut self) -> Vec<Vec<u8>> {
         let mut commands = Vec::new();
+        let disarm_in_flight = matches!(&self.pending, Some(p) if p.command == Command::Disarm);
+        if (self.armed || matches!(&self.pending, Some(p) if p.command == Command::Arm))
+            && !disarm_in_flight
+        {
+            commands.push(Command::Disarm);
+        }
         if self.in_session {
             commands.push(Command::EndSession);
-        }
-        if self.armed || matches!(&self.pending, Some(p) if p.command == Command::Arm) {
-            commands.push(Command::Disarm);
         }
         commands
             .into_iter()
@@ -1612,7 +1619,7 @@ mod tests {
             .iter()
             .map(|m| serde_json::from_slice::<Value>(m).unwrap()["CommandID"].clone())
             .collect();
-        assert_eq!(ids, [json!(10003), json!(10005)], "session ends first");
+        assert_eq!(ids, [json!(10005), json!(10003)], "disarm first, then the session ends");
 
         wanted.armed = false;
         talk.session.set_desired(wanted);

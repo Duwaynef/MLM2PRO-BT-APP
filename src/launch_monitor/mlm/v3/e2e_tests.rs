@@ -2995,10 +2995,57 @@ async fn the_export_holds_no_secret() {
             first_disarm < at("10003") && at("10003") < at("1003") && at("1003") < at("POPOPO"),
             "{order:?}"
         );
+        assert_eq!(
+            order.iter().filter(|o| *o == "10005").count(),
+            1,
+            "never a second Disarm: {order:?}"
+        );
+        assert_eq!(order.iter().filter(|o| *o == "10003").count(), 1, "{order:?}");
         let text = h.log_text();
         assert!(text.contains("DisconnectDevice"), "TX 1003 is traced: {text}");
         assert!(text.contains("teardown: DisconnectDevice (1003) answered"), "{text}");
         h.cleanup();
+    }
+
+    /// Stopped while armed: the teardown disarms once, then ends the session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_teardown_disarms_once_when_armed_and_not_at_all_when_not() {
+        for armed in [true, false] {
+            let mut h = Harness::start(
+                "teardown-armed",
+                XproOpts {
+                    announce: true,
+                    serial: Some(SERIAL.into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            h.connect(Some(SERIAL), Some(test_profile())).await;
+            wait_until_text(&h, "worked with", 30).await;
+            if armed {
+                h.shared.set_armed(true);
+                wait_until_command(&h, 10004, 15).await;
+                // The unit's 2007 confirms the arm before the stop.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            assert!(matches!(h.stop().await, RunEnd::Stopped));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while h.log().popopo == 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let order = h.log().order;
+            let count = |what: &str| order.iter().filter(|o| *o == what).count();
+            let at = |what: &str| order.iter().rposition(|o| o == what).unwrap_or(usize::MAX);
+            assert_eq!(count("10005"), usize::from(armed), "{order:?}");
+            // No session was ever started when nothing was armed: nothing to end.
+            assert_eq!(count("10003"), usize::from(armed), "{order:?}");
+            if armed {
+                assert!(at("10005") < at("10003"), "{order:?}");
+                assert!(at("10003") < at("1003"), "{order:?}");
+            }
+            assert!(at("1003") < at("POPOPO"), "{order:?}");
+            h.cleanup();
+        }
     }
 
     /// A unit that never answers 1003 does not hold the teardown up.
