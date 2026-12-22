@@ -814,6 +814,8 @@ mod tests {
     #[derive(Clone)]
     enum DiscoverStep {
         NotConnected,
+        /// Fails with a generic discovery error.
+        Err,
         /// Ok, but nothing is known - what a dead Windows link gives.
         EmptyOk,
         /// Ok, and these characteristics become known.
@@ -917,6 +919,9 @@ mod tests {
             Box::pin(async move {
                 match next_step(&self.discover_script, &self.discover_index) {
                     None | Some(DiscoverStep::NotConnected) => Err(btleplug::Error::NotConnected),
+                    Some(DiscoverStep::Err) => {
+                        Err(btleplug::Error::Other("gatt error".into()))
+                    }
                     Some(DiscoverStep::EmptyOk) => Ok(()),
                     Some(DiscoverStep::OkWith(uuids)) => {
                         self.characteristics.lock().unwrap().extend(uuids);
@@ -1271,6 +1276,27 @@ mod tests {
             link.connect_completed.load(Ordering::SeqCst),
             0,
             "the connect call never completed; the watcher carried the link"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_error_at_deadline_reports_service_discovery_failed() {
+        let (_guard, logger) = test_logger("ble-discover-err");
+        let required = req();
+        let policy = DiscoverPolicy {
+            deadline: Duration::from_millis(60),
+            connect_timeout: CONNECT_TIMEOUT,
+            retry: Duration::from_millis(20),
+            reconnect_on_empty: false,
+        };
+        let link = FakeLink::new(vec![ConnectStep::Ok], vec![DiscoverStep::Err]);
+        link.connected.store(true, Ordering::SeqCst);
+        let err = discover(&link, &Needed::All(&required), &logger, &policy)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").to_ascii_lowercase().contains("service discovery failed"),
+            "{err:#}"
         );
     }
 

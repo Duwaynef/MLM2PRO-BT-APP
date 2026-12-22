@@ -245,6 +245,7 @@ pub async fn provision(
     // write type follows the characteristic's properties, with the other type
     // as the fallback (the Windows stack refuses a type it does not list).
     let heartbeat = characteristic(peripheral, protocol::HEARTBEAT).ok();
+    let mut heartbeat_write_failed = false;
     if let Some(hb) = &heartbeat {
         let sub = subscribe_characteristic(peripheral, hb, Duration::from_secs(4)).await;
         let sub_text = match &sub {
@@ -263,20 +264,18 @@ pub async fn provision(
             );
         }
         trace.log(
-            if wrote.ok() { LogLevel::Info } else { LogLevel::Warning },
+            if wrote.ok() || !wrote.encryption_required {
+                LogLevel::Info
+            } else {
+                LogLevel::Warning
+            },
             &format!(
                 "heartbeat: subscribed {sub_text}, wrote 0x01 {}, {}",
                 wrote.ok(),
                 wrote.describe(hb.properties)
             ),
         );
-        if !wrote.ok() && !wrote.encryption_required {
-            trace.log(
-                LogLevel::Warning,
-                "heartbeat: the 0x01 write failed with both write types - the unit may not \
-                 answer the commands that follow",
-            );
-        }
+        heartbeat_write_failed = !wrote.ok() && !wrote.encryption_required;
     } else {
         trace.log(
             LogLevel::Warning,
@@ -296,7 +295,7 @@ pub async fn provision(
     // no answer can be mistaken for another command's.
     let mut numbering = JoinNumbering::after_prejoin(steps.len());
     let mut deframer = super::framing::Deframer::default();
-    run_prejoin(
+    let prejoin_answered = run_prejoin(
         peripheral,
         &mut notifications,
         &mut deframer,
@@ -306,6 +305,10 @@ pub async fn provision(
         logger,
     )
     .await;
+    if heartbeat_write_failed {
+        let (level, line) = heartbeat_failure_log(prejoin_answered);
+        trace.log(level, line);
+    }
 
     // The client-mode switch never sends 10001 before 1008: 6000 -> 4029 (9040) -> 10026 -> 1008.
     let password = encrypt_wifi_password(phrase, &random_salt())?;
@@ -453,6 +456,23 @@ pub async fn provision(
 /// 3000 ms for the time step, [`Command::SetPartnerId::timeout`] (8 s, the
 /// vendor's 8000 ms) for the partner id, the command's own timeout for the
 /// rest.
+/// Log level and line for a heartbeat `0x01` write that failed with both
+/// write types (outside the encryption-required case), decided once the
+/// pre-join commands ran.
+fn heartbeat_failure_log(any_reply: bool) -> (LogLevel, &'static str) {
+    if any_reply {
+        (
+            LogLevel::Info,
+            "heartbeat write not accepted; the link is answering, continuing",
+        )
+    } else {
+        (
+            LogLevel::Warning,
+            "heartbeat: the 0x01 write failed with both write types and no pre-join reply arrived",
+        )
+    }
+}
+
 async fn run_prejoin(
     peripheral: &Peripheral,
     notifications: &mut super::link::Notifications,
@@ -461,7 +481,8 @@ async fn run_prejoin(
     steps: Vec<(Command, Value)>,
     trace: &TraceLog,
     logger: &AppLogger,
-) {
+) -> bool {
+    let mut any_reply = false;
     for (index, (cmd, data)) in steps.into_iter().enumerate() {
         let number = index as u32 + 1;
         let wait = match cmd {
@@ -532,6 +553,7 @@ async fn run_prejoin(
                 // SetPartnerId completes on event 9040 (the vendor's
                 // expectedEvents=[9040]), not on a command result.
                 if envelope.event_id == event::SET_PARTNER_ID_RESULT {
+                    any_reply = true;
                     trace.log(
                         LogLevel::Info,
                         "pre-join SetPartnerId: completed (event 9040)",
@@ -551,6 +573,7 @@ async fn run_prejoin(
             if !protocol::result_matches(&result, number, cmd) {
                 continue;
             }
+            any_reply = true;
             trace.log(
                 LogLevel::Info,
                 &result_line(&format!("pre-join {}", cmd.name()), number, &result),
@@ -558,6 +581,7 @@ async fn run_prejoin(
             break;
         }
     }
+    any_reply
 }
 
 /// The unit's command result as one log line: its own code and message
@@ -1117,5 +1141,16 @@ mod tests {
         assert!(full.contains("192.168.35.9"), "{full}");
         let none = status_reply_line(&json!({"SSID": "x"}));
         assert!(none.contains("<none>"), "{none}");
+    }
+
+    #[test]
+    fn heartbeat_failure_warns_only_when_link_is_silent() {
+        let (level_ok, line_ok) = heartbeat_failure_log(true);
+        assert_eq!(level_ok, LogLevel::Info);
+        assert!(line_ok.contains("heartbeat write not accepted; the link is answering, continuing"));
+
+        let (level_silent, line_silent) = heartbeat_failure_log(false);
+        assert_eq!(level_silent, LogLevel::Warning);
+        assert!(line_silent.contains("no pre-join reply arrived"));
     }
 }

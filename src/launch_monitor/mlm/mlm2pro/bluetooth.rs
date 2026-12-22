@@ -46,8 +46,21 @@ const CMD_DISARM: [u8; 7] = [0x01, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00];
 const BLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const BLE_DISCOVER_TIMEOUT: Duration = Duration::from_secs(15);
 const BLE_GATT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Outer bound on one `open_link_with` call so a stalled manual connect fails
+/// fast with a clear error instead of hanging past the caller's timeout.
+const OPEN_LINK_TIMEOUT: Duration =
+    Duration::from_secs(BLE_CONNECT_TIMEOUT.as_secs() + BLE_DISCOVER_TIMEOUT.as_secs());
 /// How long one scan looks for a unit.
 const SCAN_WINDOW: Duration = Duration::from_secs(12);
+
+/// Whether a ThirdPartyBle connect error should trigger the one-shot BlueZ
+/// cache clear and retry (service discovery timeout or failure).
+fn should_recover_discovery_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    crate::ble::is_service_discovery_timeout(error)
+        || lower.contains("service discovery failed")
+        || lower.contains("connect/discovery timed out")
+}
 
 /// Connect and discover: done once the 3rd-party handshake pair is known,
 /// or a V3 set (an MLM2PRO on the V3 firmware, handed to the V3 engine).
@@ -200,6 +213,9 @@ pub struct BluetoothManager {
     /// Raised for an MLM2PRO on the V3 firmware: the driver runs its V3
     /// engine for it ([`mlm::v3::takeover`](crate::launch_monitor::mlm::v3::takeover)).
     v3_takeover: Arc<crate::launch_monitor::mlm::v3::V3Takeover>,
+    /// MAC of the unit whose last connect failed with a service discovery
+    /// timeout or failure, cleared at the start of each [`Self::discover_and_connect`].
+    discovery_timeout_mac: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl BluetoothManager {
@@ -229,6 +245,7 @@ impl BluetoothManager {
             heartbeat_running: Arc::new(AtomicBool::new(false)),
             driver_mode: Arc::new(std::sync::Mutex::new(driver_mode)),
             v3_takeover: Arc::default(),
+            discovery_timeout_mac: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -479,10 +496,49 @@ impl BluetoothManager {
         self.ctx.set_lm_status("LOOKING FOR DEVICES");
         self.ctx.logger.info("Bluetooth: Looking for devices");
 
+        *self
+            .discovery_timeout_mac
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         if let Err(e) = self.discover_inner().await {
             self.ctx
                 .logger
                 .error(format!("Error during device discovery: {e}"));
+        }
+
+        // One-shot stale-BlueZ-cache recovery after a discovery timeout or
+        // failure (Linux only; clear_bluez_cache is a no-op elsewhere).
+        let timed_out_mac = self
+            .discovery_timeout_mac
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let mut stale_bond = crate::ble::StaleBondRetry::new();
+        if let Some(mac) = timed_out_mac {
+            if stale_bond.should_clear("Service discovery timed out")
+                && !self.search_cancelled()
+                && !self.is_connected().await
+            {
+                crate::ble::clear_bluez_cache(&mac, &self.ctx.logger).await;
+                if !self.search_cancelled() {
+                    self.ctx.set_lm_status("LOOKING FOR DEVICES");
+                    if let Err(e) = self.discover_inner().await {
+                        self.ctx
+                            .logger
+                            .error(format!("Error during device discovery: {e}"));
+                    }
+                    let failed_again = self
+                        .discovery_timeout_mac
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .is_some();
+                    if failed_again {
+                        self.ctx.logger.warn(crate::ble::STALE_BOND_HINT);
+                        self.ctx.set_lm_status("NOT CONNECTED");
+                    }
+                }
+            }
         }
     }
 
@@ -519,6 +575,14 @@ impl BluetoothManager {
                 continue;
             }
             if self.connect_and_setup(p).await {
+                return Ok(());
+            }
+            if self
+                .discovery_timeout_mac
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
                 return Ok(());
             }
         }
@@ -626,18 +690,38 @@ impl BluetoothManager {
             );
         }
 
-        // The shared connect-and-discover; a failure closes the link.
+        // The shared connect-and-discover; a failure closes the link. Bounded
+        // so a stalled manual connect fails fast instead of hanging silently.
         let opened = tokio::select! {
-            result = open_link_with(&p, &LINK_SPEC, &self.ctx.logger) => result,
+            result = tokio::time::timeout(
+                OPEN_LINK_TIMEOUT,
+                open_link_with(&p, &LINK_SPEC, &self.ctx.logger),
+            ) => match result {
+                Ok(inner) => inner,
+                Err(_) => {
+                    crate::ble::close_link(&p).await;
+                    Err(anyhow::anyhow!(
+                        "BLE connect/discovery timed out after {}s",
+                        OPEN_LINK_TIMEOUT.as_secs()
+                    ))
+                }
+            },
             () = self.until_search_cancelled() => {
                 self.drop_cancelled_link(&p).await;
                 return false;
             }
         };
         if let Err(e) = opened {
+            let e = format!("{e:#}");
             self.ctx
                 .logger
-                .error(format!("Error connecting to device {name}: {e:#}"));
+                .error(format!("Error connecting to device {name}: {e}"));
+            if should_recover_discovery_error(&e) {
+                *self
+                    .discovery_timeout_mac
+                    .lock()
+                    .unwrap_or_else(|x| x.into_inner()) = Some(p.address().to_string());
+            }
             self.ctx.set_lm_status("NOT CONNECTED");
             return false;
         }
@@ -2372,5 +2456,14 @@ mod tests {
         assert_eq!(v["ClubData"]["Speed"], 100.0);
         assert!(v["ClubData"].get("Path").is_none());
         assert!(v["ClubData"].get("AngleOfAttack").is_none());
+    }
+
+    #[test]
+    fn discovery_recovery_matches_timeout_and_failure() {
+        assert!(should_recover_discovery_error("service discovery timed out after 15s"));
+        assert!(should_recover_discovery_error("service discovery failed: not connected"));
+        assert!(should_recover_discovery_error("BLE connect/discovery timed out after 30s"));
+        assert!(!should_recover_discovery_error("the device dropped the link"));
+        assert!(!should_recover_discovery_error("could not connect"));
     }
 }

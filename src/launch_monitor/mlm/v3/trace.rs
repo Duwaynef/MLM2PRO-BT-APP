@@ -1321,7 +1321,8 @@ impl TraceLog {
             }
         }
         let tail = match last_error.as_ref() {
-            Some(err) => format!("last error: {err}"),
+            Some(err) if outcome.is_failure() => format!("last error: {err}"),
+            Some(err) => format!("recovered: {err}"),
             None => "no error".to_string(),
         };
         let block = format!(
@@ -1921,5 +1922,22 @@ mod tests {
         let text = read(&logger, &path);
         assert!(text.contains("summary: ended: disconnected"), "{text}");
         assert!(text.contains("[TRACE] XPRO-LAN [attempt 2"), "{text}");
+    }
+
+    #[test]
+    fn recovered_error_is_not_reported_as_last_error_on_successful_end() {
+        let (logger, path, _guard) = file_logger("summary-recovered");
+        let trace = TraceLog::new(logger.clone(), TAG_LAN, 1, "test");
+        trace.error("authentication", "refused once", Some(4), "retrying");
+        trace.summary(&AttemptOutcome::Ended("disconnected".into()));
+        let text = read(&logger, &path);
+        assert!(text.contains("recovered: authentication: refused once"), "{text}");
+        assert!(!text.contains("last error:"), "{text}");
+
+        let trace2 = TraceLog::new(logger.clone(), TAG_LAN, 2, "test");
+        trace2.error("authentication", "refused", Some(4), "giving up");
+        trace2.summary(&AttemptOutcome::Lost("auth failed".into()));
+        let text = read(&logger, &path);
+        assert!(text.contains("last error: authentication: refused"), "{text}");
     }
 }

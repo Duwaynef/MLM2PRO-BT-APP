@@ -833,10 +833,12 @@ impl Session {
                 protocol::error_text(code)
             )));
         }
-        if pending.command == Command::ApiAuthenticate {
-            out.push(Output::AuthFinished(ok, code, result.message.clone()));
-        }
+        let auth_finished = (pending.command == Command::ApiAuthenticate)
+            .then(|| Output::AuthFinished(ok, code, result.message.clone()));
         if ok {
+            if let Some(finished) = auth_finished {
+                out.push(finished);
+            }
             match protocol::open_data_with(result.data, result.is_scrambled, &self.comm_key) {
                 Ok(data) => self.command_data(pending.command, &data, out),
                 Err(e) => out.push(Output::Log(format!("unreadable answer: {e:#}"))),
@@ -849,6 +851,9 @@ impl Session {
                 result.message.unwrap_or_default()
             );
             out.push(Output::Log(text));
+            if let Some(finished) = auth_finished {
+                out.push(finished);
+            }
             // The LAN task retries authentication with other key material;
             // an activation notice there would be wrong.
             if protocol::needs_activation(code) && pending.command != Command::ApiAuthenticate {
@@ -2956,5 +2961,42 @@ mod tests {
             let next = talk.sent().expect("Disarm 10005 must still be sent");
             assert_eq!(next["CommandID"], 10005);
         }
+    }
+
+    #[test]
+    fn auth_failure_log_precedes_auth_finished_output() {
+        let mut talk = Talk::new(desired());
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        // The session seeds its handshake with the pre-join steps (6000,
+        // 4029, 10026, 10007); the appended auth command goes out after
+        // them. Answer each with success until 10001 itself is pending
+        // (4029 completes on its 9040 event, like `Talk::run`).
+        let seq = loop {
+            let sent = talk.sent().expect("a command to answer");
+            let id = sent["CommandID"].as_u64().expect("command id");
+            if id == 10001 {
+                break sent["CommandNumber"].as_u64().expect("number") as u32;
+            }
+            if id == 4029 {
+                talk.receive(&protocol::fixtures::event(9040, Value::Null));
+            } else {
+                talk.answer(&sent, 0, Value::Null);
+            }
+        };
+        let reply = protocol::fixtures::result(seq, 4, Value::Null);
+        let outputs = talk.session.on_message(&reply, talk.now);
+        let log_idx = outputs
+            .iter()
+            .position(|o| matches!(o, Output::Log(t) if t.contains("APIAuthenticate failed")))
+            .expect("failure log emitted");
+        let finish_idx = outputs
+            .iter()
+            .position(|o| matches!(o, Output::AuthFinished(false, 4, _)))
+            .expect("AuthFinished emitted");
+        assert!(
+            log_idx < finish_idx,
+            "failure log must flush before AuthFinished triggers CoAP re-provision"
+        );
     }
 }

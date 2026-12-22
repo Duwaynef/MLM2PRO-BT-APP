@@ -1144,17 +1144,7 @@ impl LanConnection {
                 }
             }
             if let Some(message) = self.session.next_message(Instant::now()) {
-                let (id, name, seq) = command_of(&message);
-                let decoded = decoded_message(&message);
-                trace.message(&super::trace::Message {
-                    direction: "TX",
-                    id,
-                    name: &name,
-                    seq,
-                    payload: &message,
-                    decoded: decoded.as_ref(),
-                    reply_ms: None,
-                });
+                let seq = trace_outbound(&message, trace);
                 let Some(dealer) = self.dealer.as_mut() else {
                     return RunEnd::Lost("the DEALER could not be reopened".into());
                 };
@@ -1241,50 +1231,7 @@ impl LanConnection {
         trace: &TraceLog,
         sent_at: &mut std::collections::HashMap<u32, Instant>,
     ) {
-        let decoded = serde_json::from_slice::<Value>(frame).ok();
-        let id = decoded
-            .as_ref()
-            .and_then(|v| v.get("EventID"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u16;
-        match id {
-            protocol::event::HEARTBEAT_SIGNAL => {
-                trace.repeat("heartbeat", "");
-                return;
-            }
-            protocol::event::DEVICE_PARAMS => {
-                trace.repeat("device params", "");
-                return;
-            }
-            _ => {}
-        }
-        let name = decoded
-            .as_ref()
-            .and_then(|v| v.get("EventName"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        // The answer to a command we sent: how long it waited.
-        let reply_ms = if id == protocol::event::COMMAND_RESULT {
-            decoded.as_ref().and_then(|v| {
-                v.get("Data")
-                    .and_then(|d| d.get("CommandNumber"))
-                    .and_then(Value::as_u64)
-                    .and_then(|number| sent_at.remove(&(number as u32)))
-            })
-            .map(|sent| sent.elapsed().as_millis())
-        } else {
-            None
-        };
-        trace.message(&super::trace::Message {
-            direction: "RX",
-            id,
-            name: &name,
-            seq: 0,
-            payload: frame,
-            decoded: decoded.as_ref(),
-            reply_ms,
-        });
+        trace_inbound_frame(frame, trace, sent_at);
     }
 
     /// One session output: the auth retry and the provisioning replay live
@@ -1785,11 +1732,28 @@ impl LanConnection {
             step.ok_with("no open DEALER");
             return;
         };
+        let mut sent_at: std::collections::HashMap<u32, Instant> = std::collections::HashMap::new();
         for message in self.session.final_messages() {
+            let seq = trace_outbound(&message, trace);
             if dealer.send(&[message.as_slice()]).await.is_err() {
                 break;
             }
-            tokio::time::sleep(TEARDOWN_SETTLE).await;
+            sent_at.insert(seq, Instant::now());
+            let deadline = tokio::time::sleep(TEARDOWN_SETTLE);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    received = dealer.recv() => match received {
+                        Ok(frames) => {
+                            for frame in frames {
+                                trace_inbound_frame(&frame, trace, &mut sent_at);
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    _ = &mut deadline => break,
+                }
+            }
         }
         match dealer.send(&[SENTINEL_DISCONNECT]).await {
             Ok(()) => step.ok_with("POPOPO sent"),
@@ -1820,6 +1784,77 @@ impl LanConnection {
             }
         }
     }
+}
+
+/// Trace one outbound message in the normal TX format. Returns its sequence number.
+fn trace_outbound(message: &[u8], trace: &TraceLog) -> u32 {
+    let (id, name, seq) = command_of(message);
+    let decoded = decoded_message(message);
+    trace.message(&super::trace::Message {
+        direction: "TX",
+        id,
+        name: &name,
+        seq,
+        payload: message,
+        decoded: decoded.as_ref(),
+        reply_ms: None,
+    });
+    seq
+}
+
+/// Trace one inbound frame in the normal RX format, attaching `reply_ms` when
+/// it answers a command tracked in `sent_at`.
+fn trace_inbound_frame(
+    frame: &[u8],
+    trace: &TraceLog,
+    sent_at: &mut std::collections::HashMap<u32, Instant>,
+) {
+    let decoded = serde_json::from_slice::<Value>(frame).ok();
+    let id = decoded
+        .as_ref()
+        .and_then(|v| v.get("EventID"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u16;
+    match id {
+        protocol::event::HEARTBEAT_SIGNAL => {
+            trace.repeat("heartbeat", "");
+            return;
+        }
+        protocol::event::DEVICE_PARAMS => {
+            trace.repeat("device params", "");
+            return;
+        }
+        _ => {}
+    }
+    let name = decoded
+        .as_ref()
+        .and_then(|v| v.get("EventName"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    // The answer to a command we sent: how long it waited.
+    let reply_ms = if id == protocol::event::COMMAND_RESULT {
+        decoded
+            .as_ref()
+            .and_then(|v| {
+                v.get("Data")
+                    .and_then(|d| d.get("CommandNumber"))
+                    .and_then(Value::as_u64)
+                    .and_then(|number| sent_at.remove(&(number as u32)))
+            })
+            .map(|sent| sent.elapsed().as_millis())
+    } else {
+        None
+    };
+    trace.message(&super::trace::Message {
+        direction: "RX",
+        id,
+        name: &name,
+        seq: 0,
+        payload: frame,
+        decoded: decoded.as_ref(),
+        reply_ms,
+    });
 }
 
 /// The command of an outbound message, for the trace.
@@ -2389,5 +2424,31 @@ mod tests {
             [6000, 4029, 10026, 10007, 10001, 10008, 10002, 10021, 10004],
             "the auth runs after the vendor's handshake, before the setup"
         );
+    }
+
+    #[test]
+    fn teardown_final_message_and_reply_are_traced() {
+        let dir = crate::testdirs::TempDirGuard::new("lan-teardown-trace");
+        let path = dir.path().join("appLog.log");
+        let logger = crate::logger::AppLogger::new_with_rotation(path.clone(), true, false);
+        logger.set_level(LogLevel::Trace);
+        let trace = TraceLog::new(logger.clone(), super::super::trace::TAG_LAN, 1, "test");
+
+        let end_session = protocol::encode(Command::EndSession, 42, &json!({}));
+        let seq = trace_outbound(&end_session, &trace);
+        assert_eq!(seq, 42);
+
+        let mut sent_at = std::collections::HashMap::from([(seq, Instant::now())]);
+        let reply = protocol::fixtures::result(seq, 0, Value::Null);
+        trace_inbound_frame(&reply, &trace, &mut sent_at);
+        assert!(sent_at.is_empty(), "reply consumed the tracked command");
+
+        logger.flush_now();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("TX id 10003"), "{text}");
+        assert!(text.contains("seq 42"), "{text}");
+        assert!(text.contains(&format!("{} bytes", end_session.len())), "{text}");
+        assert!(text.contains(&format!("RX id {}", protocol::event::COMMAND_RESULT)), "{text}");
+        assert!(text.contains("ms to reply"), "{text}");
     }
 }
