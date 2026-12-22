@@ -70,6 +70,9 @@ lz4_flex = "0.11"
 
 # Webcam settings (`src/putting_tracker/controls/linux.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
+# The BlueZ pairing agent (`src/ble/pair_agent.rs`) talks to the system bus.
+# Already in the lock file (ksni, ashpd) with the tokio runtime; no new crate.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 libc = "0.2"
 # Hotkey remote key injection on Linux (src/remote/inject/): X11/XWayland
 # is XTEST straight through x11rb (below), and KDE Wayland goes through

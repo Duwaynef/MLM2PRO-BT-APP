@@ -103,7 +103,9 @@ Headless flags:
   --step-timeout <secs>  Per-step timeout override for --sequence
                          (default: 60 for connect, 20 for arm/disarm/disconnect)
   --ble-bond-policy <p>  TEST OPTION: how the app trusts/bonds a unit over BLE
-                         (current|no-bond|no-trust|undo-after; default: current).
+                         (current|no-bond|no-trust|undo-after; default: no-trust,
+                         which never runs `bluetoothctl trust` but pairs when the
+                         unit needs it).
                          Also settable with MLM2PRO_BLE_BOND_POLICY (for the GUI);
                          the flag wins. Never saved in Settings.json.
   --reprovision <mode>   TEST OPTION: what an authentication refusal on the

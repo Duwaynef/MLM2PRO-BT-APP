@@ -1,4 +1,5 @@
-//! The BLE bond/trust policy: a TEST knob, not a setting.
+//! The BLE bond/trust policy: `NoTrust` by default; the other values are a
+//! TEST knob, not a setting.
 //!
 //! The app trusts a unit in BlueZ on every link open and, on Windows, pairs it
 //! on demand. A trusted, bonded unit is auto-reconnected by the system whenever
@@ -22,12 +23,16 @@ pub const ENV_VAR: &str = "MLM2PRO_BLE_BOND_POLICY";
 /// What the app may do about trusting and bonding a unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BondPolicy {
-    /// Today's behaviour: trust in BlueZ on every link open, pair on demand.
-    #[default]
+    /// The earlier behaviour: trust in BlueZ on every link open, pair on
+    /// demand. A trusted, bonded unit is auto-reconnected by BlueZ, which can
+    /// hide it from the vendor's phone app.
     Current,
     /// Never trust and never start pairing or bonding.
     NoBond,
-    /// Never trust; pairing works as in `Current`.
+    /// Never trust; pairing works as in `Current`. The official behaviour: a
+    /// bond without trust is harmless (the unit's own app still connects,
+    /// and later connects re-encrypt silently from the bond).
+    #[default]
     NoTrust,
     /// As `Current`, but trust and bond are undone on every disconnect and at
     /// app exit.
@@ -85,7 +90,7 @@ pub fn resolve(cli: Option<&str>, env: Option<&str>) -> Result<BondPolicy, Strin
     }
     match env.map(str::trim).filter(|v| !v.is_empty()) {
         Some(value) => BondPolicy::parse(value).map_err(|e| format!("{ENV_VAR}: {e}")),
-        None => Ok(BondPolicy::Current),
+        None => Ok(BondPolicy::default()),
     }
 }
 
@@ -104,8 +109,8 @@ pub fn policy() -> BondPolicy {
 /// Log the active policy once, at startup.
 pub fn log_active(logger: &AppLogger) {
     let policy = policy();
-    if policy == BondPolicy::Current {
-        logger.info("BLE bond policy: Current (default)");
+    if policy == BondPolicy::default() {
+        logger.info(format!("BLE bond policy: {} (default)", policy.name()));
     } else {
         logger.info(format!("BLE bond policy: {} (test option)", policy.name()));
     }
@@ -262,6 +267,18 @@ pub async fn on_connect(mac: String, logger: &AppLogger) {
     .await;
 }
 
+/// Run a link open with the pairing agent the policy allows: on Linux, for an
+/// MLM2 unit, a BlueZ agent answers the unit's pairing request for that one
+/// device (never setting trust) and goes away when the open ends.
+pub async fn guard_link<T>(
+    mac: &str,
+    name: Option<&str>,
+    logger: &AppLogger,
+    work: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    super::pair_agent::guard_link(mac, name, policy(), logger, work).await
+}
+
 /// Called by every disconnect/teardown after the link is closed.
 pub async fn on_disconnect(mac: String, logger: Option<&AppLogger>) {
     if !policy().undoes_after() {
@@ -381,8 +398,8 @@ mod tests {
 
     #[test]
     fn the_flag_wins_over_the_environment() {
-        assert_eq!(resolve(None, None), Ok(BondPolicy::Current));
-        assert_eq!(resolve(None, Some("")), Ok(BondPolicy::Current));
+        assert_eq!(resolve(None, None), Ok(BondPolicy::NoTrust));
+        assert_eq!(resolve(None, Some("")), Ok(BondPolicy::NoTrust));
         assert_eq!(resolve(None, Some("no-bond")), Ok(BondPolicy::NoBond));
         assert_eq!(
             resolve(Some("undo-after"), Some("no-bond")),
@@ -398,9 +415,11 @@ mod tests {
     }
 
     #[test]
-    fn the_unset_policy_is_current() {
+    fn the_unset_policy_is_no_trust() {
         // Other tests never call `set_policy`.
-        assert_eq!(policy(), BondPolicy::Current);
+        assert_eq!(policy(), BondPolicy::NoTrust);
+        assert!(!policy().allows_trust(), "the app never trusts by default");
+        assert!(policy().allows_pairing());
     }
 
     #[test]

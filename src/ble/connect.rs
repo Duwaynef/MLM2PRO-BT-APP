@@ -387,7 +387,16 @@ pub async fn open_link(p: &Peripheral, required: &[Uuid], logger: &AppLogger) ->
 pub async fn open_link_with(p: &Peripheral, spec: &LinkSpec<'_>, logger: &AppLogger) -> Result<()> {
     let result = async {
         super::bond_policy::on_connect(p.address().to_string(), logger).await;
-        open_link_spec_via(&BleLinkPeripheral(p), spec, logger).await
+        // The bond policy decides whether a pairing agent answers for this
+        // link (an MLM2 unit, Linux): see `bond_policy::guard_link`.
+        let name = super::peripheral_local_name(p).await;
+        super::bond_policy::guard_link(
+            &p.address().to_string(),
+            name.as_deref(),
+            logger,
+            open_link_spec_via(&BleLinkPeripheral(p), spec, logger),
+        )
+        .await
     }
     .await;
     if result.is_err() {

@@ -9,6 +9,7 @@ pub mod bond_policy;
 mod connect;
 pub mod filter;
 mod gatt;
+mod pair_agent;
 mod scan;
 
 pub use bond::{pair_ble_device, requires_encryption, PairOutcome, PAIR_HINT};
