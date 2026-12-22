@@ -233,14 +233,18 @@ fn render_body(
     let layout = ui_state.settings.video.last_shot_layout.clone();
     let splits = state.pending_splits.unwrap_or(layout.splits);
     let (main_rect, panel_rect) = if state.customize {
+        // The panel keeps its width, but the areas beside it stay usable: in
+        // a window narrower than the panel plus a workable strip the panel
+        // takes what it can and the areas keep at least a strip, so neither
+        // rect ever turns negative or empty — a degenerate rect here is what
+        // left the window painting nothing at all.
+        let panel_x = (body_rect.max.x - customize::PANEL_W).max(body_rect.min.x + 150.0);
         let panel_rect = egui::Rect::from_min_max(
-            egui::pos2(body_rect.max.x - customize::PANEL_W, body_rect.min.y),
+            egui::pos2(panel_x, body_rect.min.y),
             body_rect.max,
         );
-        let main_rect = egui::Rect::from_min_max(
-            body_rect.min,
-            egui::pos2(panel_rect.min.x - 12.0, body_rect.max.y),
-        );
+        let main_right = (panel_rect.min.x - 12.0).max(body_rect.min.x + 60.0);
+        let main_rect = egui::Rect::from_min_max(body_rect.min, egui::pos2(main_right, body_rect.max.y));
         (main_rect, Some(panel_rect))
     } else {
         (body_rect, None)
@@ -290,7 +294,10 @@ fn render_body(
         }
     }
     for slot in 0..4 {
-        let Some(rect) = resolved.slots[slot] else {
+        // A rect that is not finite and positive is skipped, never drawn:
+        // such a rect fails the paint backend's call and takes the whole
+        // window down with it (a black window, not a broken area).
+        let Some(rect) = resolved.slots[slot].filter(|r| r.is_finite() && r.is_positive()) else {
             continue;
         };
         let area = layout.places[slot];
@@ -355,7 +362,9 @@ fn render_body(
     // --- the dividers between the areas: drag them, the ratio is written on
     // release ---
     for (index, divider) in resolved.dividers.iter().enumerate() {
-        let Some(rect) = *divider else { continue };
+        let Some(rect) = (*divider).filter(|r| r.is_finite() && r.is_positive()) else {
+            continue;
+        };
         // The whole band is the grab zone; what is drawn is a hairline, and
         // only under the pointer or mid-drag does it become the accent bar.
         let response = ui.interact(

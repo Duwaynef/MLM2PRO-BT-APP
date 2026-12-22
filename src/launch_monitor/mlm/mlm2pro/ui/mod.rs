@@ -134,12 +134,56 @@ impl Mlm2ProPanel {
             .on_hover_text(hover)
             .clicked()
         {
-            if shown {
-                self.close_alignment(ctx, false);
-            } else {
-                self.alignment.show_tab(tab);
-                self.open_alignment(ui.ctx());
-            }
+            self.activate_tab(ctx, ui.ctx(), tab, shown);
+        }
+    }
+
+    /// The one action behind both the bar's buttons and the rail's nav
+    /// entries: opening the tab switches the window to it, pressing the open
+    /// one closes it.
+    fn activate_tab(
+        &mut self,
+        shared: &SharedContext,
+        egui_ctx: &egui::Context,
+        tab: VideoTab,
+        shown: bool,
+    ) {
+        if shown {
+            self.close_alignment(shared, false);
+        } else {
+            self.alignment.show_tab(tab);
+            self.open_alignment(egui_ctx);
+        }
+    }
+
+    /// One navigation-rail entry: the shell's nav-item grammar (icon + text,
+    /// one height, the shared selected and hover states) around the tab the
+    /// bar's button opens.
+    fn nav_tab_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        cx: &MonitorUiContext<'_>,
+        tab: VideoTab,
+        label: &str,
+        hover: &str,
+        wide: bool,
+    ) {
+        // Each tab carries its own nav icon, as the shell's pages do.
+        let icon = match tab {
+            VideoTab::Replay => crate::ui::NavIcon::Replay,
+            VideoTab::Alignment => crate::ui::NavIcon::Alignment,
+        };
+        let shown = self.show_alignment && self.alignment.tab == tab;
+        let text = if shown {
+            format!("{label} (open)")
+        } else {
+            label.to_string()
+        };
+        if crate::ui::nav_item(ui, icon, &text, shown, wide)
+            .on_hover_text(hover)
+            .clicked()
+        {
+            self.activate_tab(cx.ctx, ui.ctx(), tab, shown);
         }
     }
 
@@ -215,6 +259,30 @@ impl MonitorUiPanel for Mlm2ProPanel {
             "Opens Alignment in its own OS window:\n\
              line up and level the launch monitor\n\
              and check ball placement",
+        );
+    }
+
+    fn nav_toolbar(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, wide: bool) {
+        // The same two entries the bar carries, in the rail's order (the bar
+        // is right-to-left, the rail reads top-down), in the shell's nav-item
+        // grammar instead of the bar's buttons.
+        self.nav_tab_button(
+            ui,
+            cx,
+            VideoTab::Replay,
+            "Shot Replays",
+            "Watch saved shot videos in their own OS window",
+            wide,
+        );
+        self.nav_tab_button(
+            ui,
+            cx,
+            VideoTab::Alignment,
+            "Alignment",
+            "Opens Alignment in its own OS window:\n\
+             line up and level the launch monitor\n\
+             and check ball placement",
+            wide,
         );
     }
 

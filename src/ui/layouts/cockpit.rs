@@ -43,14 +43,21 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
             );
             ui.add_space(8.0);
             nav_items(app, ctx, ui, state, true);
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                simulator_pill(app, ui, state, false);
-                monitor_pill(app, ctx, ui, state, false);
-                trace_warning(app, ctx, ui, state);
-                super::super::update_button(&app.ctx, ui, state);
-                super::super::welcome_button(app, ctx, ui, state);
-            });
+            // The pills stay pinned at the rail's bottom: a bottom panel
+            // inside the rail takes the strip off the bottom of what the
+            // navigation leaves, and its rows stack downwards in it — a
+            // bottom-up child ui here collapsed to its content and laid the
+            // two pills on top of each other.
+            egui::TopBottomPanel::bottom("cockpit_rail_bottom")
+                .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
+                .show_inside(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    simulator_pill(app, ui, state, false);
+                    monitor_pill(app, ctx, ui, state, false);
+                    trace_warning(app, ctx, ui, state);
+                    super::super::update_button(&app.ctx, ui, state);
+                    super::super::welcome_button(app, ctx, ui, state);
+                });
         });
     central(app, ctx, state, egui::Margin::same(12), home);
 }

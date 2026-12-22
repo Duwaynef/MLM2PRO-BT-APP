@@ -209,15 +209,24 @@ pub fn render(
     let preview = PreviewLayout::from_resolved(selection.resolve(settings, def, slot), def, slot);
 
     let still_open = theme::show_window(egui_ctx, viewport_id(), builder, scale_percent, |vp_ctx, ui| {
+        // The window's own surface comes from theme::show_window; the two
+        // rails take the panel token, as every other rail and tree in the app
+        // does — on the page surface they made the whole window read as one
+        // darker sheet with no surface hierarchy.
+        let rail = egui::Frame::new()
+            .fill(theme::Palette::of(vp_ctx).panel)
+            .inner_margin(egui::Margin::same(10));
         egui::SidePanel::left("remote_editor_left")
             .resizable(false)
             .default_width(LEFT_W)
+            .frame(rail)
             .show_inside(ui, |ui| {
                 left_panel(ctx, vp_ctx, ui, state, settings, &selection);
             });
         egui::SidePanel::right("remote_editor_right")
             .resizable(false)
             .default_width(RIGHT_W)
+            .frame(rail)
             .show_inside(ui, |ui| {
                 inspector::show(vp_ctx, ui, state, settings, &selection, def, &preview, slot);
             });
