@@ -27,6 +27,9 @@ The details are in `.agents/skills/`. **Before reading or changing an area below
 - Adding a monitor: a `LaunchMonitorKind` variant, a driver module with a `DESCRIPTOR`, one line in `MonitorRegistry::with_defaults`, and a `MonitorsSettings` field (with its lines in `merge_draft`, `restored_defaults` and `from_document`).
 
 ## Vocabulary
+- Front LED, from the manuals in `~/Projects/research/`. Common: solid red = on, not connected to an app; flashing blue = trying to connect; solid blue = connected; flashing red = low battery; solid amber = charging (off when full); flashing white = firmware update.
+  - FW 4.x / V2 (`MLM2PRO_…_User_Guide.V2.pdf` p.4): solid blue also = shot processing; solid green = ready for a shot.
+  - FW 6 / V3, MLM2PRO on FW 6 and MLM2XPRO (`Rapsodo_MLM2XPRO_Quick_Start_Guide.pdf` p.7): flashing amber = shot processing; in play mode, amber = waiting for a ball, solid green = ball detected, may hit.
 - Values that must not sit in plain text are "coded" (`enc:<hex>` on disk); `transform.rs` provides `scramble`/`unscramble` with the app-wide `APP_SEED`/`APP_OFFSET` (both must never change).
 
 ## Invariants & Safety
