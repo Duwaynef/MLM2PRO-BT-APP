@@ -92,6 +92,18 @@ pub fn decide(policy: BondPolicy, target_mac: &str, device_path: &str, request: 
     Decision::Accept
 }
 
+/// The log line for an answer, naming the `Agent1` method BlueZ called.
+pub fn decision_line(method: &str, decision: Decision) -> String {
+    match decision {
+        Decision::Accept => format!(
+            "Bluetooth pairing request ({method}) from the launch monitor accepted by the app (no trust set)"
+        ),
+        Decision::Reject => format!(
+            "Bluetooth pairing request ({method}) refused by the app (another device, or the bond policy forbids pairing)"
+        ),
+    }
+}
+
 /// Registers and unregisters the agent with the system's Bluetooth service.
 pub trait Registrar: Send + Sync + 'static {
     /// Make the agent the one BlueZ asks. An error leaves nothing registered.
@@ -266,7 +278,7 @@ pub fn note_encrypted(mac: &str) {
 
 #[cfg(target_os = "linux")]
 mod bluez {
-    use super::{decide, BondPolicy, Decision, Registrar, Request};
+    use super::{decide, decision_line, BondPolicy, Decision, Registrar, Request};
     use crate::logger::AppLogger;
     use std::future::Future;
     use std::pin::Pin;
@@ -293,20 +305,17 @@ mod bluez {
     }
 
     impl Agent {
-        fn answer(&self, device: &ObjectPath<'_>, request: Request) -> Result<(), AgentError> {
-            match decide(self.policy, &self.target_mac, device.as_str(), request) {
-                Decision::Accept => {
-                    self.logger.info(
-                        "Bluetooth pairing request from the launch monitor accepted by the app (no trust set)",
-                    );
-                    Ok(())
-                }
-                Decision::Reject => {
-                    self.logger.info(
-                        "Bluetooth pairing request refused by the app (another device, or the bond policy forbids pairing)",
-                    );
-                    Err(AgentError::Rejected("not accepted by the app".into()))
-                }
+        fn answer(
+            &self,
+            method: &str,
+            device: &ObjectPath<'_>,
+            request: Request,
+        ) -> Result<(), AgentError> {
+            let decision = decide(self.policy, &self.target_mac, device.as_str(), request);
+            self.logger.info(decision_line(method, decision));
+            match decision {
+                Decision::Accept => Ok(()),
+                Decision::Reject => Err(AgentError::Rejected("not accepted by the app".into())),
             }
         }
     }
@@ -316,13 +325,13 @@ mod bluez {
         fn release(&self) {}
 
         fn request_pin_code(&self, device: ObjectPath<'_>) -> Result<String, AgentError> {
-            self.answer(&device, Request::Input).map(|()| String::new())
+            self.answer("RequestPinCode", &device, Request::Input).map(|()| String::new())
         }
 
         fn display_pin_code(&self, _device: ObjectPath<'_>, _pincode: String) {}
 
         fn request_passkey(&self, device: ObjectPath<'_>) -> Result<u32, AgentError> {
-            self.answer(&device, Request::Input).map(|()| 0)
+            self.answer("RequestPasskey", &device, Request::Input).map(|()| 0)
         }
 
         fn display_passkey(&self, _device: ObjectPath<'_>, _passkey: u32, _entered: u16) {}
@@ -332,11 +341,11 @@ mod bluez {
             device: ObjectPath<'_>,
             _passkey: u32,
         ) -> Result<(), AgentError> {
-            self.answer(&device, Request::Confirmation)
+            self.answer("RequestConfirmation", &device, Request::Confirmation)
         }
 
         fn request_authorization(&self, device: ObjectPath<'_>) -> Result<(), AgentError> {
-            self.answer(&device, Request::Authorization)
+            self.answer("RequestAuthorization", &device, Request::Authorization)
         }
 
         fn authorize_service(
@@ -344,7 +353,7 @@ mod bluez {
             device: ObjectPath<'_>,
             _uuid: String,
         ) -> Result<(), AgentError> {
-            self.answer(&device, Request::AuthorizeService)
+            self.answer("AuthorizeService", &device, Request::AuthorizeService)
         }
 
         fn cancel(&self) {}
@@ -484,6 +493,16 @@ mod tests {
     /// The decision has no way to trust a device: it only returns a verdict.
     /// The agent object implements no `Trusted` property call at all (guarded
     /// by the source scan below).
+    #[test]
+    fn the_log_line_names_the_agent_method() {
+        assert_eq!(
+            decision_line("RequestAuthorization", Decision::Accept),
+            "Bluetooth pairing request (RequestAuthorization) from the launch monitor accepted by the app (no trust set)"
+        );
+        let refused = decision_line("AuthorizeService", Decision::Reject);
+        assert!(refused.contains("(AuthorizeService)") && refused.contains("refused"));
+    }
+
     #[test]
     fn the_agent_never_sets_trusted() {
         let source = include_str!("pair_agent.rs");
