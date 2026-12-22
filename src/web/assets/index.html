@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content, user-scalable=no, maximum-scale=1">
+  <meta name="theme-color" content="#151920">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="MLM2PRO">
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="apple-touch-icon" href="/icon.png">
+  <link rel="stylesheet" href="/app.css">
+  <title>MLM2PRO</title>
+</head>
+<body>
+  <!-- Visible without any JavaScript: while the page's own script has not
+       run yet (or never will, because something stopped it) this line says
+       what the page is doing. app.js hides it once the pairing form, the
+       app or the lost banner is up, and its error handlers write a short
+       message into it when a script fails. -->
+  <p id="boot" class="banner boot" role="status">Connecting to MLM2PRO-BT-APP…</p>
+
+  <main id="pair" class="screen pair-screen" hidden>
+    <section class="card pair-card" aria-labelledby="pair-title">
+      <h1 id="pair-title">MLM2PRO</h1>
+      <p class="lead">Enter the pairing code from the desktop app.</p>
+      <label class="field-label" for="pair-code">Pairing code</label>
+      <input id="pair-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="16" placeholder="12345678">
+      <button id="pair-button" class="button primary" type="button">Pair this device</button>
+      <p id="pair-message" class="message" role="status"></p>
+    </section>
+  </main>
+
+  <div id="lost" class="banner lost" role="alert" hidden>
+    <strong>Connection lost.</strong>
+    <span id="lost-detail">Reconnecting…</span>
+    <button id="lost-retry" class="button" type="button">Retry</button>
+  </div>
+
+  <main id="app" class="screen" hidden>
+    <section id="page-home" class="page">
+      <!-- Dots level: one row of three coloured circles — the colour each
+           section's status bar carries — with the section's status in the
+           accessible name, never colour alone. app.js updates both. -->
+      <div id="card-dots" class="card-dots" role="group" aria-label="Home cards">
+        <button id="dot-sim" class="card-dot" type="button" aria-label="Simulator: NOT CONNECTED. Open its controls.">
+          <span class="dot-circle" aria-hidden="true"></span>
+          <span class="dot-label">Sim</span>
+        </button>
+        <button id="dot-monitor" class="card-dot" type="button" aria-label="Launch monitor: NOT CONNECTED. Open its controls.">
+          <span class="dot-circle" aria-hidden="true"></span>
+          <span class="dot-label">Monitor</span>
+        </button>
+        <button id="dot-putting" class="card-dot" type="button" aria-label="Putting: Disabled. Open its controls.">
+          <span class="dot-circle" aria-hidden="true"></span>
+          <span class="dot-label">Putting</span>
+        </button>
+      </div>
+
+      <div class="grid">
+        <article id="sim-card" class="card" aria-labelledby="sim-title">
+          <div class="card-head">
+            <h2 id="sim-title" class="card-title"><span class="card-name-text">Simulator</span><span class="card-arrow" aria-hidden="true">▸</span></h2>
+            <span id="sim-name" class="weak"></span>
+            <div class="pills">
+              <span id="sim-tournament" class="pill" hidden></span>
+              <span id="sim-relay" class="pill warn" hidden>Relay unverified</span>
+              <span class="pill" id="sim-club-pill">Club —</span>
+              <span class="pill" id="sim-hand-pill">Hand —</span>
+            </div>
+          </div>
+          <div id="sim-banner" class="status-banner">NOT CONNECTED</div>
+          <div class="button-row small">
+            <button id="sim-connect" class="button primary" type="button">Connect</button>
+            <button id="sim-cancel" class="button" type="button">Cancel</button>
+            <button id="sim-disconnect" class="button" type="button">Disconnect</button>
+            <button id="sim-start" class="button" type="button">Start Simulator</button>
+            <button id="sim-test" class="button" type="button">Send Test Shot</button>
+          </div>
+          <div id="sim-choices" class="choices" hidden></div>
+        </article>
+
+        <article id="monitor-card" class="card" aria-labelledby="monitor-title">
+          <div class="card-head">
+            <h2 id="monitor-title" class="card-title"><span class="card-name-text">Launch monitor</span><span class="card-arrow" aria-hidden="true">▸</span></h2>
+            <div class="pills">
+              <span id="monitor-armed" class="pill">NOT ARMED</span>
+              <span class="pill" id="monitor-battery-pill">Batt —</span>
+              <span class="pill charge" id="monitor-charge-pill" hidden title=""><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M13 2 4.5 13.5h5L9 22l8.5-11.5h-5L13 2z" fill="currentColor"/></svg></span>
+              <span class="pill" id="monitor-signal-pill">Sig —</span>
+            </div>
+          </div>
+          <div id="monitor-banner" class="status-banner">NOT CONNECTED</div>
+          <div class="button-row small">
+            <button id="monitor-connect" class="button primary" type="button">Connect</button>
+            <button id="monitor-disconnect" class="button" type="button">Disconnect</button>
+            <button id="monitor-arm" class="button ok" type="button">ARM</button>
+            <button id="monitor-disarm" class="button" type="button">DISARM</button>
+          </div>
+        </article>
+
+        <article id="putting-card" class="card" aria-labelledby="putting-title">
+          <div class="card-head">
+            <h2 id="putting-title" class="card-title"><span class="card-name-text">Putting</span><span class="card-arrow" aria-hidden="true">▸</span></h2>
+            <span id="putting-pill" class="pill">Disabled</span>
+          </div>
+          <div id="putting-banner" class="status-banner" hidden></div>
+          <div class="button-row small">
+            <button id="putting-connect" class="button primary" type="button">Connect</button>
+            <button id="putting-disconnect" class="button" type="button">Disconnect</button>
+            <button id="putting-autoclose" class="button" type="button">Auto Close: Off</button>
+          </div>
+        </article>
+      </div>
+
+      <article class="card last-shot" aria-labelledby="last-title">
+        <div class="card-head">
+          <h2 id="last-title">Last Shot</h2>
+          <span id="last-club" class="weak"></span>
+          <div id="last-videos" class="button-row video-row"></div>
+        </div>
+        <div id="last-metrics" class="metrics"></div>
+        <p id="last-empty" class="message" hidden>
+          No shots yet — a shot's numbers and videos land here.
+        </p>
+      </article>
+
+      <article class="card" id="home-recent-card" aria-labelledby="home-recent-title">
+        <h2 id="home-recent-title">Recent shots</h2>
+        <div id="home-shot-list" class="shot-list"></div>
+      </article>
+    </section>
+
+    <section id="page-shots" class="page" hidden>
+      <article class="card" aria-labelledby="shots-title">
+        <h2 id="shots-title">Recent shots</h2>
+        <div id="shot-list" class="shot-list"></div>
+      </article>
+    </section>
+
+    <!-- The hotkey remote: the phone drives the simulator's own shortcuts.
+         The cards fill the screen (the aim pad at the bottom upright, on the
+         right sideways), the top bar picks the layout and opens Edit, and the
+         sheet edits one card. app.js builds every node by hand. -->
+    <section id="page-remote" class="page remote-page" hidden>
+      <div id="remote-top" class="remote-top"></div>
+      <div id="remote-notice" class="remote-notice" role="status" hidden></div>
+      <div id="remote-body" class="remote-body"></div>
+      <div id="remote-sheet" class="remote-sheet" hidden></div>
+    </section>
+
+    <!-- The bottom bar, on every page and every shape: icons with labels,
+         and the Home cards' level as a fourth item (one tap cycles Full /
+         Compact / Dots; the pick lives in this browser alone, like the
+         other device-local rows). app.js keeps label and accessible name
+         in step. -->
+    <nav class="tabbar" aria-label="Pages">
+      <button id="tab-home" class="tab selected" role="tab" aria-selected="true" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 11l8-7 8 7v9H4z"/></svg>
+        <span class="tab-label">Home</span>
+      </button>
+      <button id="tab-shots" class="tab" role="tab" aria-selected="false" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>
+        <span class="tab-label">Shots</span>
+      </button>
+      <button id="tab-remote" class="tab" role="tab" aria-selected="false" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 2h10v20H7z"/><circle cx="12" cy="8" r="3"/><path d="M10 15h.01M14 15h.01M10 18h.01M14 18h.01"/></svg>
+        <span class="tab-label">Remote</span>
+      </button>
+      <button id="tab-settings" class="tab" role="tab" aria-selected="false" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M6 6l2 2M16 16l2 2M6 18l2-2M16 8l2-2"/></svg>
+        <span class="tab-label">Settings</span>
+      </button>
+      <button id="card-level-button" class="tab card-level-button" type="button"
+              aria-label="Home cards: Full. Activate to change the layout (Full, Compact, Dots).">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>
+        <span class="tab-label" id="card-level-label">Full</span>
+      </button>
+    </nav>
+
+    <div id="confirm-dialog" class="modal" hidden>
+      <div class="modal-card confirm-card" role="dialog" aria-modal="true" aria-labelledby="confirm-text">
+        <p id="confirm-text" role="status"></p>
+        <div class="confirm-buttons">
+          <button id="confirm-cancel" type="button">Cancel</button>
+          <button id="confirm-ok" type="button">Confirm</button>
+        </div>
+      </div>
+    </div>
+    <!-- One section's popup (Compact name tap, Dots dot tap): the section's
+         real card moves in here, so the renderers keep updating the very
+         elements on show and no second set of controls exists. Closes by
+         tapping outside, the X, Escape or the browser's Back button; app.js
+         owns the history entry it pushes when it opens. -->
+    <div id="card-popup" class="modal card-popup" hidden>
+      <div class="modal-card card-popup-card" role="dialog" aria-modal="true" aria-labelledby="sim-title">
+        <button id="card-popup-x" class="card-popup-x" type="button" aria-label="Close">✕</button>
+        <div id="card-popup-host" class="card-popup-host"></div>
+      </div>
+    </div>
+    <section id="page-settings" class="page settings-page" hidden>
+      <!-- The settings shell: the main list on the left and the open page on
+           the right from 700 px up; on a phone the list and the page take
+           the whole shell and the browser's Back (and the swipe) walks the
+           history the pages push. -->
+      <div id="settings-shell" class="settings-shell">
+        <div id="settings-list-pane" class="settings-pane">
+          <div class="settings-col">
+            <div class="settings-search-wrap">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+              <input id="settings-search" class="settings-search" type="search"
+                     placeholder="Search settings" aria-label="Search settings"
+                     autocomplete="off" autocorrect="off" spellcheck="false">
+            </div>
+            <div id="settings-list" class="settings-list"></div>
+            <p id="settings-message" class="message" role="status"></p>
+          </div>
+        </div>
+        <div id="settings-detail-pane" class="settings-pane" hidden>
+          <div class="settings-nav">
+            <button id="settings-back" class="settings-back" type="button" hidden>
+              <span class="settings-back-arrow" aria-hidden="true">‹</span>
+              <span id="settings-back-label"></span>
+            </button>
+            <h2 id="settings-title" class="settings-title"></h2>
+          </div>
+          <div class="settings-col">
+            <div id="settings-page" class="settings-page-body"></div>
+          </div>
+        </div>
+      </div>
+      <!-- The rows this browser keeps for itself. They live in the page as
+           static markup (the ids the script reaches for) and the script
+           moves them into the This Phone pages, so their listeners and their
+           place in this browser's memory survive every render. -->
+      <div id="settings-templates" hidden>
+        <div id="device-look-template">
+          <div class="setting-row">
+            <label for="device-theme">Theme</label>
+            <span class="set-value" id="device-theme-value"></span>
+            <span class="set-chev-pick" aria-hidden="true"></span>
+            <select id="device-theme"></select>
+          </div>
+          <div class="setting-row" id="device-dark-row" hidden>
+            <label for="device-dark">Dark or light</label>
+            <span class="set-value" id="device-dark-value"></span>
+            <span class="set-chev-pick" aria-hidden="true"></span>
+            <select id="device-dark">
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="device-style">Style</label>
+            <span class="set-value" id="device-style-value"></span>
+            <span class="set-chev-pick" aria-hidden="true"></span>
+            <select id="device-style"></select>
+          </div>
+          <div class="setting-row">
+            <label for="device-contrast">Contrast</label>
+            <span class="set-value" id="device-contrast-value"></span>
+            <span class="set-chev-pick" aria-hidden="true"></span>
+            <select id="device-contrast"></select>
+          </div>
+        </div>
+        <div id="device-videos-template">
+          <div class="setting-row check">
+            <div class="check-row">
+              <input type="checkbox" id="setting-auto-videos">
+              <label for="setting-auto-videos">Automatic videos</label>
+            </div>
+          </div>
+          <div class="setting-row" id="setting-auto-videos-angle-row" hidden>
+            <div class="segmented" role="group" aria-label="Automatic videos show">
+              <button class="button seg" data-angle="1" type="button">Shot Vision</button>
+              <button class="button seg" data-angle="2" type="button">Impact Vision</button>
+              <button class="button seg" data-angle="0" type="button">Both</button>
+            </div>
+          </div>
+          <div class="setting-row check">
+            <div class="check-row">
+              <input type="checkbox" id="setting-auto-videos-close">
+              <label for="setting-auto-videos-close">Close after playing</label>
+            </div>
+          </div>
+        </div>
+        <div id="device-lastshot-template">
+          <div id="device-display-lastshot"></div>
+          <button id="device-display-lastshot-reset" class="reset-round" type="button"
+                  aria-label="Put back the default Last Shot values" title="Put back the default values">↺</button>
+        </div>
+        <div id="device-table-template">
+          <div id="device-display-table"></div>
+          <button id="device-display-table-reset" class="reset-round" type="button"
+                  aria-label="Put back the default shot rows" title="Put back the default values">↺</button>
+        </div>
+        <article class="card" id="update-card-template" aria-labelledby="update-title">
+          <h2 id="update-title">App update</h2>
+          <div id="update-body"></div>
+          <p id="update-message" class="message" role="status"></p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <div id="update-overlay" class="update-overlay" hidden>
+    <div class="update-overlay-card" role="alertdialog" aria-labelledby="update-overlay-state">
+      <h2>Updating the app</h2>
+      <p id="update-overlay-state" role="status"></p>
+      <div class="update-bar"><div id="update-bar-fill" class="update-bar-fill"></div></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <div id="video-modal" class="modal video-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="video-title">
+      <h2 id="video-title" class="video-title">Shot Vision</h2>
+      <button id="video-close" class="video-x" type="button" aria-label="Close">✕</button>
+      <div id="video-pair" class="video-pair" hidden>
+        <video id="video" playsinline muted preload="metadata"></video>
+        <video id="video-b" playsinline muted preload="metadata" hidden></video>
+      </div>
+      <div id="video-flash" class="video-flash" hidden aria-hidden="true"></div>
+      <div id="video-bottom" class="video-bottom">
+        <div class="video-scrub">
+          <input id="video-frame" type="range" min="0" max="0" step="1" value="0" aria-label="Frame">
+          <span class="frame-num" id="video-frame-number">0</span>
+        </div>
+        <div class="video-controls">
+          <button id="video-play" class="button play-button" type="button" aria-label="Play">
+            <svg class="icon-play" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg>
+            <svg class="icon-pause" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z" fill="currentColor"/></svg>
+          </button>
+          <div class="speeds segmented" role="group" aria-label="Playback speed">
+            <button class="button speed" data-speed="0.25" type="button">0.25×</button>
+            <button class="button speed" data-speed="0.5" type="button">0.5×</button>
+            <button class="button speed selected" data-speed="1" type="button">1×</button>
+          </div>
+          <button id="video-loop" class="button loop-button selected" type="button" aria-label="Loop" aria-pressed="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path d="M12 4V1.8L7.8 6 12 10.2V8c3.3 0 6 2.7 6 6 0 1.1-.3 2.2-.8 3.1l1.5 1.5c.8-1.3 1.3-2.9 1.3-4.6 0-4.4-3.6-8-8-8zm0 12c-3.3 0-6-2.7-6-6 0-1.1.3-2.2.8-3.1L5.3 5.4C4.5 6.7 4 8.3 4 10c0 4.4 3.6 8 8 8v2.2l4.2-4.2L12 11.8V16z" fill="currentColor"/></svg>
+          </button>
+        </div>
+        <div id="video-angles" class="video-angles segmented" role="group" aria-label="Camera angles"></div>
+        <p id="video-message" class="message" role="status" hidden></p>
+      </div>
+    </div>
+  </div>
+
+  <script src="/boot-error.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

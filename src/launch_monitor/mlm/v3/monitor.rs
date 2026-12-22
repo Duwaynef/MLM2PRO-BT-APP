@@ -1,0 +1,2472 @@
+//! The MLM2XPRO driver: connection management behind [`LaunchMonitor`].
+
+use super::filter;
+use super::identity::V3Identity;
+use super::lan::{self, LanPorts};
+use super::link::{characteristic, subscribe, Characteristics, Link, LinkCommand};
+use super::mode::ConnectionMode;
+use super::protocol::{self, ShotParameters};
+use super::session::{Desired, Output, Session, SessionInfo};
+use super::ball::SESSION_TYPE_COURSES;
+use super::shot;
+use super::state::{ConnectedUnit, Mlm2xProState};
+use super::trace::{AttemptOutcome, TraceLog, structural_mask, TAG_BLE, TAG_USB, TAG_WIFI};
+use super::usb;
+use super::wifi;
+use crate::ble::{close_link, open_link, BleCentral, FoundDevice};
+use crate::launch_monitor::mlm::auto;
+use crate::settings::RapsodoModel;
+use crate::launch_monitor::mlm::bootstrap;
+use crate::logger::LogLevel;
+use crate::launch_monitor::{
+    ArmIntent, ChargeState, LaunchMonitor, LaunchMonitorKind, MonitorCapabilities,
+    MonitorEvent, MonitorFuture, MonitorLinkState, MonitorServices,
+    MonitorStatus, TransportKind,
+};
+use crate::launch_monitor::mlm::ids;
+use crate::open_connect::normalize_club_code;
+use crate::launch_monitor::mlm2pro::alignment;
+use crate::launch_monitor::mlm2pro::{Mlm2ProContext, Mlm2ProView, LM_STATUS_ALIGN_UNIT};
+use crate::state::SharedContext;
+use crate::video::{CameraSpec, LiveStreamInfo, LiveVideoSource};
+use anyhow::{anyhow, Context, Result};
+use btleplug::api::{Characteristic, Peripheral as _};
+use btleplug::platform::Peripheral;
+use serde_json::{json, Value};
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
+use tokio::time::{sleep, timeout, Duration};
+
+const SCAN_WINDOW: Duration = Duration::from_secs(12);
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_TIMEOUT: Duration = Duration::from_secs(12);
+const MIN_RECONNECT_INTERVAL_SECS: u64 = 3;
+/// The LAN banner while the unit has not taken the authentication yet.
+pub const LAN_SIGNING_IN: &str = "CONNECTING, SIGNING IN";
+
+/// The saved link profile for the unit's serial, once the serial is known.
+fn cached_profile(
+    link_cache: &BTreeMap<String, crate::launch_monitor::mlm::profile::LinkProfile>,
+    serial: Option<&str>,
+) -> Option<crate::launch_monitor::mlm::profile::LinkProfile> {
+    serial.and_then(|s| link_cache.get(s)).cloned()
+}
+
+/// Bluetooth only: the mode that has been tried, and the default.
+static BLE_CAPS: MonitorCapabilities = MonitorCapabilities {
+    transports: &[TransportKind::Ble],
+    wifi_provisioning: false,
+    live_video: false,
+    shot_video_download: false,
+    shot_video_angles: 0,
+    alignment: false,
+    player_sync: true,
+    remote_arm: true,
+};
+
+/// Wi-Fi (experimental): Bluetooth provisions the join, the LAN carries the
+/// session, and shot videos are expected to download.
+static LAN_CAPS: MonitorCapabilities = MonitorCapabilities {
+    transports: &[TransportKind::Ble, TransportKind::Wifi],
+    wifi_provisioning: true,
+    live_video: false,
+    shot_video_download: true,
+    shot_video_angles: 2,
+    alignment: false,
+    player_sync: true,
+    remote_arm: true,
+};
+
+/// USB (experimental): the cable is the whole link.
+static USB_CAPS: MonitorCapabilities = MonitorCapabilities {
+    transports: &[TransportKind::Usb],
+    wifi_provisioning: false,
+    live_video: false,
+    shot_video_download: true,
+    shot_video_angles: 2,
+    alignment: false,
+    player_sync: true,
+    remote_arm: true,
+};
+
+pub fn mode_capabilities(mode: ConnectionMode) -> &'static MonitorCapabilities {
+    match mode {
+        ConnectionMode::Bluetooth => &BLE_CAPS,
+        ConnectionMode::Wifi => &LAN_CAPS,
+        ConnectionMode::Usb => &USB_CAPS,
+    }
+}
+
+struct Inner {
+    armed: bool,
+    arm_requests: u32,
+    /// As the simulator named it.
+    club: Option<String>,
+    left_handed: bool,
+    /// The user wants to be connected, so a lost link is restored.
+    stay_connected: bool,
+    /// Shut down for good; never connect again.
+    retired: bool,
+    /// The engine waits for its driver: the MLM2PRO driver keeps its V3
+    /// engine in standby until it finds an MLM2PRO on the V3 firmware, so
+    /// the reconnect loop never scans on its own before that.
+    standby: bool,
+    /// Last status handed to the backend.
+    status: MonitorStatus,
+    /// To the connection task, while there is one.
+    commands: Option<UnboundedSender<LinkCommand>>,
+    unit: Option<ConnectedUnit>,
+    /// Interface names and addresses from when the app started. USB mode
+    /// looks for interfaces that appeared or changed since, so the home
+    /// network's own interface is never a candidate.
+    baseline: BTreeMap<String, Vec<(Ipv4Addr, u8)>>,
+    /// Number of the connection attempt now running, or the last one.
+    attempt: u64,
+    /// The LAN address learned in this app run, for Wi-Fi reconnects.
+    remembered_ip: Option<String>,
+    /// Its serial, so a remembered-address reconnect can use the saved link
+    /// profile without asking the unit again.
+    remembered_serial: Option<String>,
+    /// The mode the current or last attempt uses, so a settings change can
+    /// tell a mode switch from anything else.
+    mode: Option<ConnectionMode>,
+    /// The last shot this driver sent. Club data arriving shortly after a
+    /// no-wait shot updates it.
+    last_shot: Option<LastShot>,
+    /// The MLM2PRO's LAN session (Wi-Fi or USB) is published to its UI
+    /// state as camera-capable ([`Mlm2ProContext::set_v3_lan_connected`]).
+    lan_linked: bool,
+    /// The alignment gate was raised for this connection already: once per
+    /// connection, like the FW 4.x session.
+    alignment_prompted: bool,
+}
+
+/// The last shot this driver sent: its number and when, whether split
+/// packets mean the club data still to come follows as a second packet, and
+/// the shot's parameters, to rebuild that club packet from.
+#[derive(Clone)]
+struct LastShot {
+    number: i32,
+    at: Instant,
+    split: bool,
+    metrics: ShotParameters,
+}
+
+/// State shared between the driver and its connection task.
+pub struct Shared {
+    pub ctx: SharedContext,
+    event_tx: UnboundedSender<MonitorEvent>,
+    inner: Mutex<Inner>,
+    /// The trace log of the current attempt, while there is one.
+    trace: Mutex<Option<Arc<TraceLog>>>,
+    /// The LAN address of the connected unit, while it is connected over LAN.
+    lan_ip: Mutex<Option<String>>,
+    /// The unit's serial, once it is known, so the trace can mask it.
+    serial: Mutex<Option<String>>,
+    /// Whose unit this engine runs, and so whose settings it uses.
+    identity: V3Identity,
+}
+
+impl Shared {
+    /// A fresh MLM2XPRO shared state, as the offline tests start from it.
+    #[cfg(test)]
+    pub fn new(ctx: SharedContext, event_tx: UnboundedSender<MonitorEvent>) -> Arc<Self> {
+        Self::with_identity(ctx, event_tx, V3Identity::Mlm2xPro)
+    }
+
+    /// A fresh shared state for the engine of `identity`'s driver.
+    pub fn with_identity(
+        ctx: SharedContext,
+        event_tx: UnboundedSender<MonitorEvent>,
+        identity: V3Identity,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            ctx,
+            event_tx,
+            identity,
+            inner: Mutex::new(Inner {
+                armed: false,
+                arm_requests: 0,
+                club: None,
+                left_handed: false,
+                stay_connected: true,
+                retired: false,
+                standby: identity == V3Identity::Mlm2Pro,
+                status: MonitorStatus {
+                    text: "DISCONNECTED".to_string(),
+                    ..MonitorStatus::default()
+                },
+                commands: None,
+                unit: None,
+                baseline: interface_snapshot(),
+                attempt: 0,
+                remembered_ip: None,
+                remembered_serial: None,
+                mode: None,
+                last_shot: None,
+                lan_linked: false,
+                alignment_prompted: false,
+            }),
+            trace: Mutex::new(None),
+            lan_ip: Mutex::new(None),
+            serial: Mutex::new(None),
+        })
+    }
+
+    /// Whose unit this engine runs.
+    pub fn identity(&self) -> V3Identity {
+        self.identity
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_status(&self, change: impl FnOnce(&mut MonitorStatus)) {
+        let changed = {
+            let mut inner = self.lock();
+            let before = inner.status.clone();
+            change(&mut inner.status);
+            (inner.status != before).then(|| inner.status.clone())
+        };
+        if let Some(status) = changed {
+            let _ = self.event_tx.send(MonitorEvent::StatusChanged(status));
+        }
+    }
+
+    /// Change the connected unit and show it, if there is one.
+    fn change_unit(&self, change: impl FnOnce(&mut ConnectedUnit)) {
+        let unit = {
+            let mut inner = self.lock();
+            let Some(unit) = inner.unit.as_mut() else {
+                return;
+            };
+            let before = unit.clone();
+            change(unit);
+            (*unit != before).then(|| unit.clone())
+        };
+        if unit.is_some() {
+            self.show_unit(unit);
+        }
+    }
+
+    fn set_unit(&self, unit: Option<ConnectedUnit>) {
+        self.lock().unit = unit.clone();
+        self.show_unit(unit);
+    }
+
+    fn show_unit(&self, unit: Option<ConnectedUnit>) {
+        self.ctx
+            .update_ui(|ui| ui.monitor_state.get_or_default::<Mlm2xProState>().unit = unit);
+    }
+
+    pub fn desired(&self) -> Desired {
+        // Split packets send the club data as its own packet, so the shot
+        // never waits for it; the wait setting applies to the one-packet
+        // path. Computed before any lock is taken.
+        let split = self.ctx.sends_split_packets();
+        let settings = self.ctx.get_settings();
+        // Tournament Mode (on or locked): only standard values leave the app,
+        // so the unit is told standard air whatever the settings say — the
+        // same rule the test shots follow.
+        let tournament_air = self.ctx.read_ui(|ui| ui.tournament.active());
+        // Every setting comes through the identity: an MLM2PRO never reads
+        // the MLM2XPRO's hidden copies.
+        let sleep = self.identity.sleep_seconds(&settings);
+        let send_club = self.identity.send_club_selection(&settings);
+        let (barometer, temperature) = if tournament_air {
+            (1013.25, 15.0)
+        } else {
+            self.identity.air(&settings)
+        };
+        let inner = self.lock();
+        Desired {
+            armed: inner.armed,
+            arm_requests: inner.arm_requests,
+            club: inner.club.clone().filter(|_| send_club),
+            info: SessionInfo {
+                ball_type: self.identity.ball_type(&settings).code(),
+                // Always Courses: the setting is gone from the page.
+                session_type: SESSION_TYPE_COURSES,
+                barometer,
+                temperature,
+                handedness: u8::from(!inner.left_handed),
+            },
+            sleep: (sleep.0 > 0 && sleep.1 > 0).then_some(sleep),
+            wait_for_club: settings.open_connect.wait_for_club_data && !split,
+        }
+    }
+
+    /// Pass a change of [`desired`](Self::desired) on to the unit. Without a
+    /// connection it takes effect with the next one.
+    fn update_unit(&self) {
+        if let Some(commands) = &self.lock().commands {
+            let _ = commands.send(LinkCommand::Update);
+        }
+    }
+
+    pub fn session_changed(&self, session: &Session) {
+        // While the MLM2PRO's alignment hold waits, the banner says so (the
+        // FW 4.x session's wording) instead of the plain disarmed line.
+        let aligning = self.identity == V3Identity::Mlm2Pro
+            && !session.is_armed()
+            && !session.is_setting_up()
+            && !session.is_processing_shot()
+            && self.ctx.awaiting_alignment();
+        let text = if aligning {
+            LM_STATUS_ALIGN_UNIT
+        } else {
+            status_text(session)
+        };
+        self.set_status(|status| {
+            status.link = MonitorLinkState::Connected;
+            status.armed = session.is_armed();
+            status.text = text.to_string();
+        });
+    }
+
+    pub fn link_closed(&self) {
+        let was_linked = {
+            let mut inner = self.lock();
+            inner.alignment_prompted = false;
+            std::mem::take(&mut inner.lan_linked)
+        };
+        if was_linked {
+            self.ctx.set_v3_lan_connected(false);
+        }
+        self.lock().commands = None;
+        self.lock().mode = None;
+        self.set_unit(None);
+        self.set_serial(None);
+        self.set_status(|status| {
+            *status = MonitorStatus {
+                text: "DISCONNECTED".to_string(),
+                ..MonitorStatus::default()
+            };
+        });
+    }
+
+    /// The unit cannot be used, so trying again would not help.
+    pub fn give_up(&self, reason: &str) {
+        self.lock().stay_connected = false;
+        self.ctx.show_snackbar(self.identity.brand(reason), 8);
+    }
+
+    pub fn handle(&self, output: Output) {
+        match output {
+            Output::Device(info) => {
+                // Once per attempt: the unit description, with the serial
+                // masked. Without a trace it is the old info line, masked.
+                let serial = self.serial.lock().ok().and_then(|g| g.clone());
+                match self.trace() {
+                    Some(trace) => trace.unit_info(
+                        info.name.as_deref().unwrap_or("?"),
+                        info.product.as_deref().unwrap_or("?"),
+                        info.firmware.as_deref().unwrap_or("?"),
+                        info.api_version.as_deref().unwrap_or("?"),
+                        serial.as_deref().unwrap_or(""),
+                    ),
+                    None => {
+                        self.log_line(LogLevel::Info, &format!("MLM2XPRO: {info:?}"))
+                    }
+                }
+                let firmware = info.firmware.clone().unwrap_or_default();
+                if !firmware.is_empty() {
+                    self.set_status(|status| status.firmware = firmware);
+                }
+                self.change_unit(|unit| {
+                    for (to, from) in [
+                        (&mut unit.name, info.name),
+                        (&mut unit.product, info.product),
+                        (&mut unit.firmware, info.firmware),
+                        (&mut unit.api_version, info.api_version),
+                    ] {
+                        if let Some(from) = from {
+                            *to = from;
+                        }
+                    }
+                });
+            }
+            Output::Params(params) => {
+                let charging = params.charging.map(|flag| {
+                    if flag {
+                        ChargeState::Charging
+                    } else {
+                        ChargeState::NotCharging
+                    }
+                });
+                self.set_status(|status| {
+                    if let Some(battery) = params.battery {
+                        status.battery = format!("{battery}%");
+                    }
+                    if let Some(firmware) = &params.firmware {
+                        status.firmware.clone_from(firmware);
+                    }
+                    if let Some(charging) = charging {
+                        status.charging = charging;
+                    }
+                });
+                self.change_unit(|unit| {
+                    if let Some(charging) = charging {
+                        unit.charging = charging;
+                    }
+                    if let Some(firmware) = params.firmware {
+                        unit.firmware = firmware;
+                    }
+                });
+            }
+            Output::BallPosition(position) => {
+                if self.ctx.verbose_diagnostics() {
+                    self.log_line(LogLevel::Trace, &format!("MLM2XPRO: {position:?}"));
+                }
+                self.change_unit(|unit| unit.tilt = position.tilt);
+            }
+            Output::TiltChanged(tilt) => {
+                let (level, text) = tilt_log(tilt);
+                self.log_line(level, &format!("MLM2XPRO: {text}"));
+            }
+            Output::Alignment(alignment) => {
+                self.change_unit(|unit| unit.ball = Some(alignment));
+            }
+            // The status line follows it in `session_changed`; this is the
+            // one log line per change.
+            Output::BallReady(ready) => self.log_line(
+                LogLevel::Info,
+                if ready {
+                    "MLM2XPRO: ball detected - locked on the ball, ready"
+                } else {
+                    "MLM2XPRO: ball no longer detected"
+                },
+            ),
+            Output::Shot(metrics, club, elapsed) => {
+                self.log_line(LogLevel::Debug, &format!("MLM2XPRO shot: {metrics:?} {club:?}"));
+                self.forward_shot(&metrics, club.as_ref(), elapsed);
+            }
+            Output::LateClub(club) => {
+                // The shot went out at once; this is its club data. Update
+                // the stored shot — the simulator hears nothing more.
+                self.attach_late_club(&club);
+            }
+            Output::Notice(text) => self.ctx.show_snackbar(self.identity.brand(&text), 5),
+            Output::Log(text) => self.log_line(LogLevel::Debug, &format!("MLM2XPRO: {text}")),
+            // Both end the connection, which is the task's job.
+            Output::Unusable(_) | Output::Lost(_) => {}
+            // The authentication verdict. The Bluetooth link sends
+            // APIAuthenticate as a diagnostic: the encrypted form first,
+            // and on a real refusal the session queues its one plaintext
+            // retry itself, so a refusal here is "carrying on", not yet
+            // "to session setup"; the LAN task handles its own verdicts
+            // and never forwards them.
+            Output::AuthFinished(true, _, _) => self.log_line(
+                LogLevel::Info,
+                "MLM2XPRO: APIAuthenticate accepted; continuing to session setup",
+            ),
+            Output::AuthFinished(false, code, message) => {
+                let text = message
+                    .filter(|m| !m.trim().is_empty())
+                    .map_or_else(String::new, |m| format!("; the unit says: {m}"));
+                self.log_line(
+                    LogLevel::Warning,
+                    &format!(
+                        "MLM2XPRO: APIAuthenticate refused (code {code}, {}){text}; \
+                         the session carries on",
+                        protocol::error_text(code)
+                    ),
+                );
+            }
+            Output::AuthTimedOut => self.log_line(
+                LogLevel::Warning,
+                "MLM2XPRO: APIAuthenticate got no answer; the session carries on",
+            ),
+            Output::FileReady(_) => {}
+            Output::CameraStarted(data) => self.camera_started(&data),
+            Output::CameraStopped(camera) => {
+                self.log_line(
+                    LogLevel::Info,
+                    &format!("MLM2XPRO: camera stream stopped (CameraId={camera})"),
+                );
+                if self.identity == V3Identity::Mlm2Pro {
+                    self.ctx.clear_camera_stream(camera);
+                    self.ctx.note_camera_stopped(camera, Instant::now());
+                }
+            }
+            Output::CameraFailed(camera, text) => {
+                self.log_line(
+                    LogLevel::Warning,
+                    &format!("MLM2XPRO: camera stream refused (CameraId={camera}): {text}"),
+                );
+                if self.identity == V3Identity::Mlm2Pro {
+                    self.ctx.set_camera_stream_error(camera, text);
+                }
+            }
+            Output::AlignmentFeed(data) => {
+                // The Alignment window's level readout and overlay; only the
+                // MLM2PRO has that window.
+                if self.identity == V3Identity::Mlm2Pro {
+                    if let Some(reading) = alignment::parse_tilt_reading(&data) {
+                        self.ctx.set_tilt(reading);
+                    }
+                    if let Some(sample) = alignment::parse_ball_position_sample(&data) {
+                        self.ctx.set_ball_position(sample);
+                    }
+                }
+            }
+            // Bluetooth has no re-provisioning: the activation notice.
+            Output::NotSignedIn(_, _) => self
+                .ctx
+                .show_snackbar(self.identity.brand(super::session::ACTIVATION_NOTICE), 5),
+        }
+    }
+
+    /// The trace log of the current attempt, if one is running.
+    pub fn trace(&self) -> Option<Arc<TraceLog>> {
+        self.trace.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn set_trace(&self, trace: Option<Arc<TraceLog>>) {
+        if let Ok(mut guard) = self.trace.lock() {
+            *guard = trace;
+        }
+    }
+
+    /// One driver line, through the attempt's trace when one is running -
+    /// the one scrubbing funnel - and through the structural mask otherwise,
+    /// so no line of this driver bypasses scrubbing.
+    fn log_line(&self, level: LogLevel, text: &str) {
+        let text = self.identity.brand(text);
+        match self.trace() {
+            Some(trace) => trace.log(level, &text),
+            None => self.ctx.logger.log_at(level, structural_mask(&text)),
+        }
+    }
+
+    /// The LAN status line: the session's, but the link only counts as
+    /// connected once the unit took the authentication. Before that the
+    /// banner says so instead of showing a connection that may still be
+    /// refused (the 2026-12-21 log went "connected" on the open socket and
+    /// then never got past the sign-in).
+    pub fn lan_session_changed(&self, session: &Session, signed_in: bool) {
+        if signed_in {
+            self.mlm2pro_lan_ready(session);
+            self.session_changed(session);
+            return;
+        }
+        self.set_status(|status| {
+            status.link = MonitorLinkState::Connecting;
+            status.armed = false;
+            status.text = LAN_SIGNING_IN.to_string();
+        });
+    }
+
+    /// An MLM2PRO signed in over the LAN (Wi-Fi or USB): publish the link to
+    /// its UI state (the Alignment window's camera gate, the unit's address
+    /// for the stream fallback, the arm state), and once the session setup
+    /// is done raise the alignment gate, as the FW 4.x session does: the
+    /// unit stays disarmed and the Alignment window opens, unless an arm
+    /// was already asked for. The MLM2XPRO has no Alignment window.
+    fn mlm2pro_lan_ready(&self, session: &Session) {
+        if self.identity != V3Identity::Mlm2Pro {
+            return;
+        }
+        let first = !std::mem::replace(&mut self.lock().lan_linked, true);
+        if first {
+            if let Some(ip) = self.lan_ip() {
+                self.ctx.set_native_wifi_ip(ip);
+            }
+            self.ctx.set_v3_lan_connected(true);
+        }
+        let armed = session.is_armed();
+        if self.ctx.read_ui(|ui| ui.mlm2pro().native_armed) != armed {
+            self.ctx.set_native_armed(armed);
+        }
+        if session.is_setting_up() {
+            return;
+        }
+        let raise = {
+            let mut inner = self.lock();
+            let raise = !inner.alignment_prompted && !inner.armed && !armed;
+            inner.alignment_prompted = true;
+            raise
+        };
+        if raise && self.ctx.alignment_gate_active() {
+            self.log_line(
+                LogLevel::Info,
+                "MLM2XPRO: session ready - ARM held until the unit is aligned (AlignmentGateEnabled)",
+            );
+            self.ctx.begin_alignment_hold();
+        }
+    }
+
+    /// A `9000` camera stream start: the stream goes to the MLM2PRO's UI
+    /// state with a `0.0.0.0` host rewritten to the unit's address.
+    fn camera_started(&self, data: &Value) {
+        let Some(info) = alignment::parse_camera_started(data) else {
+            self.log_line(LogLevel::Debug, "MLM2XPRO: camera stream start without a usable payload");
+            return;
+        };
+        self.log_line(
+            LogLevel::Info,
+            &format!(
+                "MLM2XPRO: camera stream started (CameraId={}) {}x{} @{}fps",
+                info.camera_id, info.width, info.height, info.fps
+            ),
+        );
+        if self.identity != V3Identity::Mlm2Pro {
+            return;
+        }
+        let ip = self.lan_ip();
+        let url = alignment::rewrite_stream_url(&info.url, ip.as_deref());
+        let camera = info.camera_id;
+        self.ctx
+            .set_camera_stream(camera, alignment::CameraStreamInfo { url, ..info });
+        self.ctx.clear_camera_stream_error(camera);
+    }
+
+    /// The LAN address of the connected unit, if it is connected over LAN.
+    pub fn lan_ip(&self) -> Option<String> {
+        self.lan_ip.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Start or stop one camera stream on a LAN session. Shot Vision needs
+    /// the unit armed and Impact Vision needs it disarmed, so the desired
+    /// arm state follows the request; the session holds the start until the
+    /// unit's state allows it.
+    pub fn request_camera(&self, start: bool, camera_id: u8) {
+        let Some(commands) = self.lock().commands.clone() else {
+            return;
+        };
+        if start {
+            let armed = self.lock().status.armed;
+            if camera_id == super::session::CAMERA_ARMED && !armed {
+                self.ctx.clear_user_disarmed();
+                self.set_armed(true);
+            } else if camera_id == super::session::CAMERA_DISARMED && armed {
+                self.set_armed(false);
+            }
+        }
+        let _ = commands.send(LinkCommand::Camera { start, camera_id });
+    }
+
+    /// The LAN address of the connected unit, when connected over LAN.
+    pub fn set_lan_ip(&self, ip: Option<String>) {
+        if let Ok(mut guard) = self.lan_ip.lock() {
+            *guard = ip;
+        }
+    }
+
+    /// Remember the unit's serial, so the trace can mask it in its lines.
+    pub fn set_serial(&self, serial: Option<String>) {
+        if let Ok(mut guard) = self.serial.lock() {
+            *guard = serial;
+        }
+    }
+
+    /// Hand the connection task's command sender to the shared state, so
+    /// driver updates reach it. The production driver does this when it
+    /// starts the task; the offline tests do it too.
+    pub fn set_commands(&self, commands: Option<UnboundedSender<LinkCommand>>) {
+        self.lock().commands = commands;
+    }
+
+    /// Ask the unit to arm or disarm. Without a connection it takes effect
+    /// with the next one. The user's request count is not touched here.
+    pub fn set_armed(&self, armed: bool) {
+        self.lock().armed = armed;
+        self.update_unit();
+    }
+
+    fn forward_shot(
+        &self,
+        metrics: &ShotParameters,
+        club: Option<&protocol::ClubParameters>,
+        elapsed: std::time::Duration,
+    ) {
+        // Every line here is static text or a number this app computed
+        // (the carry): no unit data, no secrets. The shot itself leaves
+        // through the event channel, not the log.
+        let logger = &self.ctx.logger;
+        let Some(ball) = shot::ball_data(metrics) else {
+            logger.warn(self.identity.brand("MLM2XPRO: shot ignored - no plausible ball speed"));
+            self.ctx
+                .show_snackbar("The launch monitor could not read that shot.", 4);
+            return;
+        };
+        if let Some(carry) = shot::carry_yards(metrics) {
+            logger.info(self.identity.brand(&format!("MLM2XPRO: unit's carry {carry} yd")));
+            self.change_unit(|unit| unit.last_carry_yards = Some(carry));
+        }
+        if self.ctx.current_club() == "PT" && self.ctx.read_ui(|ui| ui.putting_enabled) {
+            // The webcam tracker reports the same putt.
+            logger.info(self.identity.brand("MLM2XPRO: putt left to the putting camera"));
+            return;
+        }
+        let (pretend, ball_type) = {
+            let settings = self.ctx.get_settings();
+            (
+                settings.open_connect.pretend_sgo,
+                self.identity.ball_type(&settings),
+            )
+        };
+        // Split packets: the ball goes now, the club data follows as its
+        // own packet when it arrives.
+        let split = self.ctx.sends_split_packets();
+        let number = self.ctx.next_shot_number();
+        let message = shot::message(number, pretend, ball, metrics, club, ball_type);
+        if self
+            .event_tx
+            .send(MonitorEvent::Shot(Box::new(message)))
+            .is_err()
+        {
+            logger.error(self.identity.brand(
+                "MLM2XPRO: shot dropped - nobody listens for monitor events",
+            ));
+        }
+        // One info line per shot: how long after the unit's shot event the
+        // app handed it to OpenConnect. Users report their delays with it.
+        logger.info(self.identity.brand(&format!(
+            "MLM2XPRO: shot #{number} sent {} ms after the shot",
+            elapsed.as_millis()
+        )));
+        self.lock().last_shot = Some(LastShot {
+            number,
+            at: Instant::now(),
+            split,
+            metrics: metrics.clone(),
+        });
+    }
+
+    /// Club data that arrived for a shot already sent (no club wait). With
+    /// split packets it is the shot's second packet: the simulator gets it
+    /// and stores it with the shot. Without them the stored shot takes it
+    /// and the simulator hears nothing more.
+    fn attach_late_club(&self, club: &protocol::ClubParameters) {
+        // Outside the window this is an old shot's data; it stays out of
+        // both the record and the simulator.
+        let Some(last) = self.lock().last_shot.clone() else {
+            return;
+        };
+        if last.at.elapsed() > std::time::Duration::from_secs(4) {
+            return;
+        }
+        if last.split {
+            let (pretend, ball_type) = {
+                let settings = self.ctx.get_settings();
+                (
+                    settings.open_connect.pretend_sgo,
+                    self.identity.ball_type(&settings),
+                )
+            };
+            let Some(ball) = shot::ball_data(&last.metrics) else {
+                return;
+            };
+            let message =
+                shot::message(last.number, pretend, ball, &last.metrics, Some(club), ball_type)
+                    .club_only();
+            if !message.is_club_only() {
+                // Nothing of this club's was measured; there is no packet.
+                return;
+            }
+            if self
+                .event_tx
+                .send(MonitorEvent::Shot(Box::new(message)))
+                .is_err()
+            {
+                self.ctx
+                    .logger
+                    .error(self.identity.brand(
+                        "MLM2XPRO: club data dropped - nobody listens for monitor events",
+                    ));
+            }
+            return;
+        }
+        let club_data = crate::open_connect::ClubData {
+            angle_of_attack: club.attack_angle.map(crate::measurement::round2),
+            path: club.path.map(crate::measurement::round2),
+            ..crate::open_connect::ClubData::from_speed(0.0)
+        };
+        if self.ctx.attach_club_data(last.number, &club_data).is_some() {
+            self.ctx.logger.info(self.identity.brand(&format!(
+                "MLM2XPRO: club data of shot #{} stored - the shot was sent before it arrived",
+                last.number
+            )));
+        }
+    }
+}
+
+fn status_text(session: &Session) -> &'static str {
+    if session.is_setting_up() {
+        "CONNECTED, SETTING UP"
+    } else if session.is_processing_shot() {
+        "CONNECTED, PROCESSING SHOT"
+    } else if session.is_armed() {
+        // Like the Square Golf's: the unit's ball view (`9045`) says whether
+        // a ball is locked; firmware without one stays plain READY.
+        match session.ball_ready() {
+            None | Some(true) => "CONNECTED, READY",
+            Some(false) if session.active_balls() > 0 => "CONNECTED, BALL FOUND",
+            Some(false) => "CONNECTED, PLACE BALL",
+        }
+    } else {
+        "CONNECTED, DISARMED"
+    }
+}
+
+/// A tilt change's log line: a warning while the unit is not level, Debug
+/// once it is level again.
+fn tilt_log(tilt: protocol::Tilt) -> (LogLevel, &'static str) {
+    match tilt {
+        protocol::Tilt::Level => (LogLevel::Debug, "the unit is level"),
+        protocol::Tilt::TooFarForward => (
+            LogLevel::Warning,
+            "the unit is tilted too far forward - level it for good readings",
+        ),
+        protocol::Tilt::TooFarBack => (
+            LogLevel::Warning,
+            "the unit is tilted too far back - level it for good readings",
+        ),
+    }
+}
+
+#[derive(Clone)]
+pub struct V3Monitor {
+    shared: Arc<Shared>,
+    central: Arc<BleCentral>,
+    /// Held while a connection is set up.
+    connecting: Arc<AsyncMutex<()>>,
+    /// Changes to abort a connection attempt.
+    cancel: Arc<watch::Sender<u64>>,
+}
+
+impl V3Monitor {
+    pub fn new(services: MonitorServices) -> Self {
+        Self::with_identity(services, V3Identity::Mlm2xPro)
+    }
+
+    /// The V3 engine for `identity`'s driver. The MLM2PRO driver makes one
+    /// for an MLM2PRO on the V3 firmware; it starts in standby
+    /// ([`Self::set_standby`]).
+    pub fn with_identity(services: MonitorServices, identity: V3Identity) -> Self {
+        let MonitorServices { ctx, event_tx } = services;
+        Self {
+            shared: Shared::with_identity(ctx, event_tx, identity),
+            // One adapter cache with the MLM2PRO driver's other transports.
+            central: BleCentral::shared(),
+            connecting: Arc::default(),
+            cancel: Arc::new(watch::Sender::new(0)),
+        }
+    }
+
+    /// Hold the reconnect loop (`true`) or let it run (`false`). The MLM2PRO
+    /// driver wakes its V3 engine once it found an MLM2PRO on the V3
+    /// firmware and puts it back when the unit is gone or the mode changes.
+    pub fn set_standby(&self, standby: bool) {
+        self.shared.lock().standby = standby;
+    }
+
+    /// The engine's shared state, for the driver's tests.
+    #[cfg(test)]
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    fn set_text(&self, link: MonitorLinkState, text: impl Into<String>) {
+        self.shared.set_status(|status| {
+            status.link = link;
+            status.text = text.into();
+        });
+    }
+
+    /// Which transport the settings ask for.
+    fn mode(&self) -> ConnectionMode {
+        self.shared.identity.mode(&self.shared.ctx.get_settings())
+    }
+
+    /// Look for a unit and connect to it, unless that is already going on.
+    async fn try_connect(&self) {
+        match self.mode() {
+            ConnectionMode::Bluetooth => self.try_connect_ble().await,
+            ConnectionMode::Wifi => self.try_connect_wifi().await,
+            ConnectionMode::Usb => self.try_connect_usb().await,
+        }
+    }
+
+    /// The attempt number and a fresh trace log for one attempt, with every
+    /// secret of the settings registered for redaction.
+    fn begin_attempt(&self, tag: &'static str, unit_hint: &str) -> Arc<TraceLog> {
+        let link_cache = self.shared.identity.link_cache(&self.shared.ctx.get_settings());
+        let attempt = {
+            let mut inner = self.shared.lock();
+            inner.attempt += 1;
+            inner.mode = Some(self.mode());
+            inner.attempt
+        };
+        let trace = Arc::new(TraceLog::new(
+            self.shared.ctx.logger.clone(),
+            tag,
+            attempt,
+            self.mode().label(),
+        ));
+        let saved_wifi = super::super::wifi_credentials::load(&self.shared.ctx.get_settings());
+        trace.add_link_secrets(&saved_wifi.ssid, &saved_wifi.phrase, None);
+        for (serial, profile) in &link_cache {
+            trace.add_secret(serial, "serial");
+            trace.add_link_secrets("", "", Some(profile));
+        }
+        // The factory null licence's values are key material like any
+        // other: registered so no line of the trace can carry them.
+        if let Ok(licence) = ids::factory_null_licence() {
+            for secret in [
+                licence.partner_id,
+                licence.api_key,
+                licence.secret_key,
+                licence.comm_key,
+                licence.dh_data,
+            ] {
+                if !secret.is_empty() {
+                    trace.add_secret(&secret, "licence key");
+                }
+            }
+        }
+        trace.attempt_header(unit_hint, "");
+        self.shared.set_trace(Some(Arc::clone(&trace)));
+        trace
+    }
+
+    /// Scan for a unit, as all modes that use Bluetooth do. `None` when
+    /// nothing was found or the scan failed; the text is set for the user.
+    ///
+    /// The scan error can carry the unit's name and address, so it goes
+    /// through the trace's scrubber like every other line.
+    async fn scan_unit(&self, start: u64) -> Option<FoundDevice> {
+        self.set_text(MonitorLinkState::Connecting, "LOOKING FOR DEVICE");
+        let cancelled = || *self.cancel.borrow() != start;
+        let settings = self.shared.ctx.get_settings();
+        let identity = self.shared.identity;
+        let name = identity.name_filter(&settings);
+        // MLM Auto scans for both families: the unit in range is screened
+        // by name and, when the name tells nothing, by characteristics read
+        // without writing anything, before this driver opens the link. The
+        // scan's sightings feed the same both-families policy the MLM2PRO
+        // driver applies. The MLM2PRO driver's V3 engine runs a unit that
+        // driver already identified: it looks for MLM2PRO names only and
+        // screens nothing.
+        let auto_scan = identity == V3Identity::Mlm2xPro
+            && settings.monitors.rapsodo_model == RapsodoModel::Auto;
+        let filter = identity.scan_filter(&name, auto_scan);
+        let mut sightings = auto::Sightings::default();
+        let found = self
+            .central
+            .find_device_observing(&filter, SCAN_WINDOW, cancelled, |props| {
+                if auto_scan {
+                    sightings.offer(
+                        props.local_name.as_deref().unwrap_or(""),
+                        props.rssi,
+                    );
+                }
+            })
+            .await;
+        match found {
+            Ok(Some(found)) => {
+                if auto_scan {
+                    self.auto_screen(found, &sightings).await
+                } else {
+                    Some(found)
+                }
+            }
+            Ok(None) => {
+                self.shared
+                    .log_line(LogLevel::Debug, "MLM2XPRO: no unit found");
+                self.set_text(MonitorLinkState::Disconnected, "DISCONNECTED");
+                None
+            }
+            Err(e) => {
+                self.shared
+                    .log_line(LogLevel::Error, &format!("MLM2XPRO: {e:#}"));
+                self.set_text(MonitorLinkState::Disconnected, "DISCONNECTED");
+                None
+            }
+        }
+    }
+
+    /// MLM Auto: the unit found is screened before the link opens, with
+    /// the same policy the MLM2PRO driver applies: both families in range —
+    /// the last-used model stays, else the strongest signal decides; a name
+    /// that tells nothing is confirmed by characteristics read without
+    /// writing anything. The other model is detected and remembered, never
+    /// connected to. `None` when this driver must not open the link — the
+    /// log names the model only, never a serial or an address.
+    async fn auto_screen(
+        &self,
+        found: FoundDevice,
+        sightings: &auto::Sightings,
+    ) -> Option<FoundDevice> {
+        let advertised = found.properties.local_name.as_deref().unwrap_or("");
+        if auto::screen_best(
+            &self.shared.ctx,
+            &found.peripheral,
+            advertised,
+            sightings,
+            RapsodoModel::Mlm2xPro,
+        )
+        .await
+        {
+            // This attempt ends here: the banner must leave LOOKING FOR
+            // DEVICE, or the shell never takes the switch request.
+            self.set_text(MonitorLinkState::Disconnected, "DISCONNECTED");
+            None
+        } else {
+            Some(found)
+        }
+    }
+
+    /// Bluetooth mode: the connection that has been tried, and the default.
+    async fn try_connect_ble(&self) {
+        let Ok(_connecting) = self.connecting.try_lock() else {
+            return;
+        };
+        {
+            let inner = self.shared.lock();
+            if inner.retired || inner.commands.is_some() {
+                return;
+            }
+        }
+        let mut cancel = self.cancel.subscribe();
+        let start = *cancel.borrow_and_update();
+        let trace = self.begin_attempt(TAG_BLE, "name unknown until found");
+        let Some(found) = self.scan_unit(start).await else {
+            trace.summary(&AttemptOutcome::Failed("no unit found".into()));
+            return;
+        };
+        let peripheral = found.peripheral.clone();
+        let result = tokio::select! {
+            result = self.set_up(found, &trace) => result,
+            _ = cancel.changed() => Err(anyhow!("cancelled")),
+        };
+        match result {
+            Ok(()) => trace.summary(&AttemptOutcome::Ended("connected over Bluetooth".into())),
+            Err(e) => {
+                trace.log(LogLevel::Warning, &format!("MLM2XPRO: not connected - {e:#}"));
+                trace.summary(&AttemptOutcome::Failed(format!("{e:#}")));
+                close_link(&peripheral).await;
+                self.set_text(MonitorLinkState::Disconnected, "DISCONNECTED");
+            }
+        }
+    }
+
+    /// Wi-Fi mode (experimental): provision the join over Bluetooth, learn the
+    /// unit's address, then run the LAN data plane. A remembered address from
+    /// an earlier success is tried first, so a reconnect does not provision
+    /// again.
+    async fn try_connect_wifi(&self) {
+        let Ok(_connecting) = self.connecting.try_lock() else {
+            return;
+        };
+        {
+            let inner = self.shared.lock();
+            if inner.retired || inner.commands.is_some() {
+                return;
+            }
+        }
+        let mut cancel = self.cancel.subscribe();
+        let start = *cancel.borrow_and_update();
+        let trace = self.begin_attempt(TAG_WIFI, "over Bluetooth, then Wi-Fi");
+        // A remembered address first.
+        let remembered = self.shared.lock().remembered_ip.clone();
+        let remembered_serial = self.shared.lock().remembered_serial.clone();
+        if let Some(ip) = remembered {
+            trace.note(&format!(
+                "trying the address learned earlier this run: {}",
+                super::trace::loggable_ip(&ip.parse().unwrap_or([0, 0, 0, 0].into()))
+            ));
+            if self
+                .start_lan(
+                    &ip,
+                    remembered_serial.as_deref(),
+                    &trace,
+                    "the address learned earlier this run",
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let Some(found) = self.scan_unit(start).await else {
+            trace.summary(&AttemptOutcome::Failed("no unit found over Bluetooth".into()));
+            return;
+        };
+        let peripheral = found.peripheral.clone();
+        let name = found.properties.local_name.clone().unwrap_or_default();
+        let serial = bootstrap::extract_serial_from_device_name(&name);
+        let result = tokio::select! {
+            result = self.provision_and_connect(found, serial, &trace) => result,
+            _ = cancel.changed() => Err(anyhow!("cancelled")),
+        };
+        // A successful start leaves the summary to the conversation task,
+        // which ends it when the link does.
+        if let Err(e) = result {
+            trace.log(LogLevel::Warning, &format!("MLM2XPRO: not connected - {e:#}"));
+            trace.summary(&AttemptOutcome::Failed(format!("{e:#}")));
+            self.set_text(MonitorLinkState::Disconnected, "DISCONNECTED");
+        }
+        let _ = close_link(&peripheral).await;
+    }
+
+    /// Provision the unit over Bluetooth and start the LAN data plane.
+    async fn provision_and_connect(
+        &self,
+        found: FoundDevice,
+        mut serial: Option<String>,
+        trace: &Arc<TraceLog>,
+    ) -> Result<()> {
+        let saved_wifi = super::super::wifi_credentials::load(&self.shared.ctx.get_settings());
+        if !saved_wifi.is_set() {
+            anyhow::bail!(
+                "no Wi-Fi network is configured: enter the network name and password in Settings first"
+            );
+        }
+        open_link(&found.peripheral, &filter::REQUIRED, &self.shared.ctx.logger).await?;
+        if serial.is_none() {
+            serial = recover_gap_name(&found.peripheral, &self.shared, trace)
+                .await
+                .and_then(|name| bootstrap::extract_serial_from_device_name(&name));
+        }
+        note_v3_marker(found.peripheral.characteristics().iter(), trace);
+        trace_gatt_map(&found.peripheral, trace);
+        self.set_text(MonitorLinkState::Connecting, "PROVISIONING WI-FI");
+        // The vendor runs the same handshake before its ConnectNetwork; the
+        // join path builds it from the session's one builder.
+        let peer_id = protocol::peer_id()
+            .inspect_err(|e| {
+                trace.log(
+                    LogLevel::Error,
+                    &format!("MLM2XPRO: no partner id - {e:#}"),
+                );
+            })
+            .ok();
+        // The cached cloud profile's comm key for this serial: the unit
+        // decrypts under it after a CoAP /dh upload of that profile.
+        let link_cache = self.shared.identity.link_cache(&self.shared.ctx.get_settings());
+        let profile_key = serial
+            .as_deref()
+            .and_then(|s| link_cache.get(s))
+            .and_then(|p| protocol::decode_comm_key(&p.comm_seed).ok());
+        let outcome = wifi::provision(
+            &found.peripheral,
+            &saved_wifi.ssid,
+            &saved_wifi.phrase,
+            peer_id,
+            profile_key,
+            trace,
+            &self.shared.ctx.logger,
+        )
+        .await?;
+        let reply_ip = match outcome {
+            wifi::JoinOutcome::Joined { ip } => Some(ip),
+            wifi::JoinOutcome::JoinedNoIp => None,
+            wifi::JoinOutcome::Refused(code) => {
+                self.shared.lock().stay_connected = false;
+                anyhow::bail!(
+                    "the unit refused the Wi-Fi join (code {code}: {}). {}",
+                    protocol::error_text(code),
+                    wifi::JoinOutcome::advice(code)
+                );
+            }
+        };
+        // The join verification — GetNetworkStatus (1055) — goes out inside
+        // `wifi::provision` itself, over the same Bluetooth link, whenever
+        // the join reply carried no address or the join went unanswered
+        // (`Data` the empty string, `IsEncrypted` false, a 5 s wait). The
+        // check is non-fatal and
+        // only ever adds an address, so it can no longer fail a join that
+        // already worked.
+        // The address: the reply, then mDNS, then the saved one.
+        let saved = serial
+            .as_deref()
+            .and_then(|s| link_cache.get(s))
+            .and_then(|p| (!p.last_known_ip.is_empty()).then_some(p.last_known_ip.as_str()));
+        let ip = wifi::learn_ip(reply_ip.as_deref(), serial.as_deref().unwrap_or(""), saved, trace)
+            .await
+            .ok_or_else(|| {
+                anyhow!(
+                    "the unit joined Wi-Fi but has no address the app could learn; \
+                     check the router's client list"
+                )
+            })?;
+        self.shared.lock().remembered_ip = Some(ip.clone());
+        self.start_lan(&ip, serial.as_deref(), trace, "the provisioned address")
+            .await
+    }
+
+    /// USB mode (experimental): find the link the unit serves over USB-C and
+    /// run the LAN data plane on it.
+    async fn try_connect_usb(&self) {
+        let Ok(_connecting) = self.connecting.try_lock() else {
+            return;
+        };
+        {
+            let inner = self.shared.lock();
+            if inner.retired || inner.commands.is_some() {
+                return;
+            }
+        }
+        let mut cancel = self.cancel.subscribe();
+        let trace = self.begin_attempt(TAG_USB, "over the USB-C cable");
+        self.set_text(MonitorLinkState::Connecting, "LOOKING FOR THE USB LINK");
+        let baseline = self.shared.lock().baseline.clone();
+        let result = tokio::select! {
+            result = async {
+                let link = usb::detect(&baseline, &trace).ok_or_else(|| {
+                    anyhow!(usb::missing_link_advice())
+                })?;
+                let answered = link
+                    .answered
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                trace.note(&format!(
+                    "USB link found: {} on {} via {}; ports {} answered; adapter {}",
+                    super::trace::loggable_ip(&link.peer.into()),
+                    link.iface.as_deref().unwrap_or("?"),
+                    link.how,
+                    answered,
+                    link.usb_ids.as_deref().unwrap_or("unknown (OS does not expose it)")
+                ));
+                let ip = link.peer.to_string();
+                self.shared.lock().remembered_ip = Some(ip.clone());
+                self.start_lan(&ip, None, &trace, "the USB link").await
+            } => result,
+            _ = cancel.changed() => Err(anyhow!("cancelled")),
+        };
+        // A successful start leaves the summary to the conversation task.
+        if let Err(e) = result {
+            trace.log(LogLevel::Warning, &format!("MLM2XPRO: not connected - {e:#}"));
+            trace.summary(&AttemptOutcome::Failed(format!("{e:#}")));
+            self.set_text(MonitorLinkState::Disconnected, "DISCONNECTED");
+        }
+    }
+
+    /// Open the LAN data plane to `ip` and start the conversation task.
+    async fn start_lan(
+        &self,
+        ip: &str,
+        serial: Option<&str>,
+        trace: &Arc<TraceLog>,
+        source: &str,
+    ) -> Result<()> {
+        let identity = self.shared.identity;
+        // Looked up by the serial known after the device identity step: over
+        // USB it only arrives there, and the profile is still this driver's
+        // own (the MLM2PRO's licence for an MLM2PRO).
+        let link_cache = identity.link_cache(&self.shared.ctx.get_settings());
+        self.set_text(MonitorLinkState::Connecting, "CONNECTING TO THE UNIT");
+        let connection = lan::connect(
+            ip,
+            serial,
+            |known| cached_profile(&link_cache, known),
+            LanPorts::default(),
+            self.shared.desired(),
+            trace,
+        )
+        .await?;
+        // Save what the attempt learned: the profile (its CoAP state at
+        // least) and the address, both driver-owned.
+        let learned_serial = connection.serial.clone().or_else(|| serial.map(str::to_string));
+        if let Some(serial) = &learned_serial {
+            trace.add_secret(serial, "serial");
+            self.shared.set_serial(Some(serial.clone()));
+            self.shared.lock().remembered_serial = Some(serial.clone());
+        }
+        if let (Some(serial), Some(profile)) = (learned_serial.clone(), connection.profile.clone()) {
+            let mut profile = profile;
+            profile.last_known_ip = ip.to_string();
+            self.shared
+                .ctx
+                .update_settings(|s| identity.save_profile(s, &serial, profile.clone()));
+        }
+        self.shared.set_lan_ip(Some(ip.to_string()));
+        let (commands_tx, commands) = mpsc::unbounded_channel();
+        self.shared.set_commands(Some(commands_tx));
+        // Before the task starts: its own status (signing in, then the
+        // session's) must never be overwritten by this line.
+        trace.state(
+            "DISCONNECTED",
+            "CONNECTING",
+            &format!("the LAN data plane is open via {source}"),
+        );
+        self.set_text(
+            MonitorLinkState::Connecting,
+            format!("CONNECTED VIA {source}"),
+        );
+        let shared = Arc::clone(&self.shared);
+        let trace_for_task = Arc::clone(trace);
+        tokio::spawn(async move {
+            let end = connection.run(commands, &shared, &trace_for_task).await;
+            let outcome = match end {
+                lan::RunEnd::Stopped => AttemptOutcome::Ended("disconnected".into()),
+                lan::RunEnd::Lost(reason) => AttemptOutcome::Lost(reason),
+                lan::RunEnd::Unusable(reason) => AttemptOutcome::Unusable(reason),
+            };
+            shared.link_closed();
+            shared.set_lan_ip(None);
+            shared.set_trace(None);
+            trace_for_task.summary(&outcome);
+        });
+        Ok(())
+    }
+
+    async fn set_up(&self, found: FoundDevice, trace: &TraceLog) -> Result<()> {
+        let FoundDevice {
+            peripheral,
+            strength,
+            properties,
+        } = found;
+        let shared = &self.shared;
+        let logger = &shared.ctx.logger;
+        let mut name = properties.local_name.clone().unwrap_or_default();
+        // The serial inside the name must never reach a log line.
+        if let Some(serial) = bootstrap::extract_serial_from_device_name(&name) {
+            trace.add_secret(&serial, "serial");
+            shared.set_serial(Some(serial));
+        }
+        trace.log(
+            LogLevel::Info,
+            &format!("MLM2XPRO: connecting to a unit ({strength:?})"),
+        );
+        self.set_text(
+            MonitorLinkState::Connecting,
+            format!("CONNECTING: {name}"),
+        );
+        open_link(&peripheral, &filter::REQUIRED, logger).await?;
+        if name.trim().is_empty() {
+            if let Some(gap) = recover_gap_name(&peripheral, shared, trace).await {
+                name = gap;
+            }
+        }
+        note_v3_marker(peripheral.characteristics().iter(), trace);
+        trace_gatt_map(&peripheral, trace);
+        self.set_text(MonitorLinkState::Connecting, "SETTING UP CONNECTION");
+
+        // What the unit advertises and offers, once per attempt. The full GATT
+        // service discovery is skipped: it can stall, and the characteristics
+        // below are the ones the driver uses.
+        let services: Vec<String> = properties
+            .services
+            .iter()
+            .map(|uuid| uuid.to_string())
+            .collect();
+        let offered: Vec<(String, String)> = peripheral
+            .characteristics()
+            .iter()
+            .map(|c| (c.uuid.to_string(), format!("{:?}", c.properties)))
+            .collect();
+        trace.advertisement(&services, &offered);
+
+        let characteristics = Characteristics {
+            command: characteristic(&peripheral, protocol::COMMAND)?,
+            event: characteristic(&peripheral, protocol::EVENT)?,
+            heartbeat: characteristic(&peripheral, protocol::HEARTBEAT)?,
+        };
+        // Open the stream first so that no early message is missed.
+        let notifications = timeout(READ_TIMEOUT, peripheral.notifications())
+            .await
+            .context("timed out opening the notification stream")??;
+        subscribe(&peripheral, &characteristics).await?;
+
+        let peer_id = protocol::peer_id()
+            .inspect_err(|e| {
+                trace.log(
+                    LogLevel::Error,
+                    &format!("MLM2XPRO: no partner id - {e:#}"),
+                )
+            })
+            .ok();
+        let mut session = Session::new(shared.desired(), peer_id);
+        // The vendor's factory-null licence authentication, as a diagnostic
+        // over pure Bluetooth: does this firmware accept 10001 at all, and
+        // does an authenticated session change the unit's mind? It runs
+        // after the prejoin handshake — the protocol always syncs the clock
+        // (SetDeviceTime 6000) before V3 APIAuthenticate, because the
+        // encrypted payload embeds the UTC TS — and ahead of the session
+        // setup. Two forms: the encrypted V3 one first, and on a real
+        // refusal (a code other than 103/16) the plaintext one once,
+        // queued through the session's fallback. A refusal, a timeout or a
+        // write failure is not fatal - `Shared::handle` logs the unit's
+        // verdict and the session carries on to SetSessionInfo either way.
+        if let Some(data) = ble_auth_data() {
+            session.append_handshake(vec![(protocol::Command::ApiAuthenticate, data)]);
+            if let Some(fallback) = ble_auth_plaintext() {
+                session.set_auth_fallback(fallback);
+            }
+        }
+        shared.set_unit(Some(ConnectedUnit {
+            name,
+            ..ConnectedUnit::default()
+        }));
+        shared.set_status(|status| {
+            status.rssi = properties.rssi.map_or_else(String::new, |r| r.to_string());
+        });
+        let (commands_tx, commands) = mpsc::unbounded_channel();
+        shared.lock().commands = Some(commands_tx);
+        let link = Link {
+            peripheral,
+            characteristics,
+            commands,
+            session,
+            shared: Arc::clone(shared),
+        };
+        tokio::spawn(link.run(notifications));
+        // Whatever was asked for since `desired()` was read.
+        shared.update_unit();
+        Ok(())
+    }
+
+    /// The driver's disconnect with the caller's reason for the log: the
+    /// unit is no longer wanted and the connection (or attempt) ends.
+    pub fn disconnect_because(&self, reason: &'static str) -> MonitorFuture {
+        {
+            let mut inner = self.shared.lock();
+            inner.stay_connected = false;
+            inner.armed = false;
+        }
+        let this = self.clone();
+        Box::pin(async move { this.close(reason).await })
+    }
+
+    /// End the connection, or the attempt to make one, and wait for it.
+    /// `reason` is static text naming who asked, so the log always says why
+    /// a session ended or an attempt was cancelled.
+    async fn close(&self, reason: &'static str) {
+        self.shared.log_line(
+            LogLevel::Info,
+            &format!("MLM2XPRO: closing the connection ({reason})"),
+        );
+        self.cancel.send_modify(|n| *n += 1);
+        let _connecting = self.connecting.lock().await;
+        let (ack_tx, ack) = oneshot::channel();
+        let sent = {
+            let inner = self.shared.lock();
+            let commands = inner.commands.as_ref();
+            commands.is_some_and(|c| c.send(LinkCommand::Stop(ack_tx)).is_ok())
+        };
+        if sent && timeout(STOP_TIMEOUT, ack).await.is_err() {
+            // Static text: the line carries no unit data.
+            self.shared
+                .log_line(LogLevel::Error, "MLM2XPRO: the connection did not close in time");
+        }
+    }
+
+    fn deferred_update(&self) -> MonitorFuture {
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move { shared.update_unit() })
+    }
+}
+
+/// The factory-null licence `ApiAuthenticate` data for the Bluetooth path:
+/// the encrypted V3 form. Over pure Bluetooth it is encrypted under the
+/// static Bluetooth key (`BLUETOOTH_COMMUNICATION_KEY`), not the licence's
+/// comm key (that one is for TCP). `None`
+/// when an embedded value could not be unscrambled — then no
+/// authentication goes out and the session runs without it.
+fn ble_auth_data() -> Option<Value> {
+    let licence = ids::factory_null_licence().ok()?;
+    let key = protocol::comm_seed().ok()?;
+    protocol::auth_body_encrypted(
+        &licence.partner_id,
+        &licence.api_key,
+        &licence.secret_key,
+        &key,
+    )
+    .ok()
+}
+
+/// The factory-null licence's plaintext `ApiAuthenticate` body for the
+/// Bluetooth path: the same three keys as plain JSON (`IsEncrypted:
+/// false`), the form some firmware wants. The one retry the session queues
+/// when the encrypted form is refused with a code other than 103/16; `None`
+/// when an embedded value could not be unscrambled. The values are key
+/// material and never reach a log line.
+fn ble_auth_plaintext() -> Option<Value> {
+    let licence = ids::factory_null_licence().ok()?;
+    Some(json!({
+        "PartnerId": licence.partner_id,
+        "ApiKey": licence.api_key,
+        "SecretKey": licence.secret_key,
+    }))
+}
+
+/// Whether the unit offers the V3 marker characteristic. The tester's real
+/// MLM2XPRO (2026-12-20) never did; [`filter::REQUIRED`] deliberately leaves
+/// it out, so its absence is one INFO line and not a failure.
+fn marker_offered<'a>(characteristics: impl IntoIterator<Item = &'a Characteristic>) -> bool {
+    characteristics
+        .into_iter()
+        .any(|c| c.uuid == protocol::MARKER)
+}
+
+/// The one INFO line for a unit without the marker, at connect.
+/// The unit's name from its GAP Device Name, for an advertisement that came
+/// without one (Windows often delivers the name only in a later scan
+/// response). The serial inside it is masked in the trace and remembered,
+/// exactly as when the advertisement carries it; the name itself is never
+/// logged.
+async fn recover_gap_name(
+    peripheral: &Peripheral,
+    shared: &Shared,
+    trace: &TraceLog,
+) -> Option<String> {
+    let name = crate::ble::read_gap_name(peripheral).await?;
+    if let Some(serial) = bootstrap::extract_serial_from_device_name(&name) {
+        trace.add_secret(&serial, "serial");
+        shared.set_serial(Some(serial));
+    }
+    trace.log(
+        LogLevel::Info,
+        "MLM2XPRO: unit name read from the GAP Device Name (nameless advertisement)",
+    );
+    Some(name)
+}
+
+fn note_v3_marker<'a>(
+    characteristics: impl IntoIterator<Item = &'a Characteristic>,
+    trace: &TraceLog,
+) {
+    if !marker_offered(characteristics) {
+        trace.log(
+            LogLevel::Info,
+            "MLM2XPRO: V3 marker characteristic not offered by this unit; \
+             continuing with command/event/heartbeat",
+        );
+    }
+}
+
+/// What the GATT map looks like after discovery: one line per service, every
+/// characteristic with its properties, so the next log says exactly what the
+/// unit offers. UUIDs and properties are protocol constants, never unit data.
+fn trace_gatt_map(peripheral: &Peripheral, trace: &TraceLog) {
+    for service in peripheral.services() {
+        let characteristics: Vec<String> = service
+            .characteristics
+            .iter()
+            .map(|c| format!("{} [{:?}]", c.uuid, c.properties))
+            .collect();
+        trace.log(
+            LogLevel::Trace,
+            &format!(
+                "MLM2XPRO: service {}: {}",
+                service.uuid,
+                characteristics.join(", ")
+            ),
+        );
+    }
+}
+
+/// The interfaces as they are now: name -> IPv4 addresses with their prefix.
+fn interface_snapshot() -> BTreeMap<String, Vec<(Ipv4Addr, u8)>> {
+    usb::current_interfaces()
+        .into_iter()
+        .map(|i| (i.name, i.addrs))
+        .collect()
+}
+
+impl LaunchMonitor for V3Monitor {
+    fn kind(&self) -> LaunchMonitorKind {
+        self.shared.identity.kind()
+    }
+
+    fn capabilities(&self) -> &'static MonitorCapabilities {
+        mode_capabilities(self.mode())
+    }
+
+    fn status(&self) -> MonitorStatus {
+        self.shared.lock().status.clone()
+    }
+
+    fn start_background_tasks(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let settings = this.shared.ctx.get_settings().launch_monitor;
+                let wanted = {
+                    let inner = this.shared.lock();
+                    if inner.retired {
+                        break;
+                    }
+                    inner.stay_connected && !inner.standby
+                };
+                if settings.auto_start_launch_monitor && wanted {
+                    this.try_connect().await;
+                }
+                let wait = settings.reconnect_interval.max(MIN_RECONNECT_INTERVAL_SECS);
+                sleep(Duration::from_secs(wait)).await;
+            }
+        });
+    }
+
+    fn connect(&self) -> MonitorFuture {
+        self.shared.lock().stay_connected = true;
+        let this = self.clone();
+        Box::pin(async move { this.try_connect().await })
+    }
+
+    fn disconnect(&self) -> MonitorFuture {
+        self.disconnect_because("disconnect requested")
+    }
+
+    fn shutdown(&self) -> MonitorFuture {
+        self.shared.lock().retired = true;
+        self.disconnect()
+    }
+
+    fn arm(&self, intent: ArmIntent) -> MonitorFuture {
+        if intent == ArmIntent::User {
+            let mut inner = self.shared.lock();
+            inner.arm_requests = inner.arm_requests.wrapping_add(1);
+        }
+        self.shared.set_armed(true);
+        self.deferred_update()
+    }
+
+    fn disarm(&self) -> MonitorFuture {
+        self.shared.set_armed(false);
+        self.deferred_update()
+    }
+
+    /// Round end, simulator gone or user Disconnect
+    /// ([`MonitorCommand::CancelPendingArm`]): the desired state stops
+    /// issuing an ARM and a retried one is dropped, so the unit stays
+    /// disarmed until the next arm request.
+    fn cancel_pending_arm(&self) -> MonitorFuture {
+        self.shared.set_armed(false);
+        if let Some(commands) = &self.shared.lock().commands {
+            let _ = commands.send(LinkCommand::CancelPendingArm);
+        }
+        self.deferred_update()
+    }
+
+    fn resubscribe(&self) -> MonitorFuture {
+        let shared = Arc::clone(&self.shared);
+        Box::pin(async move {
+            if let Some(commands) = &shared.lock().commands {
+                let _ = commands.send(LinkCommand::Resubscribe);
+            }
+        })
+    }
+
+    fn settings_changed(&self) -> MonitorFuture {
+        let this = self.clone();
+        Box::pin(async move {
+            let wanted = this.mode();
+            let driven = this.shared.lock().mode;
+            if driven.is_some_and(|driven| driven != wanted) {
+                // The mode switch the user confirmed: disconnect, and let the
+                // reconnect loop pick the new mode up. The user did not ask
+                // to disconnect, so the unit stays wanted. The line carries
+                // only the two mode enums, never unit data.
+                this.shared.log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "MLM2XPRO: connection mode switched from {driven:?} to {wanted:?}; reconnecting"
+                    ),
+                );
+                this.close("connection mode switched").await;
+                this.shared.lock().stay_connected = true;
+            } else {
+                this.deferred_update().await;
+            }
+        })
+    }
+
+    fn sync_player(&self, club: &str, handed: &str) {
+        {
+            let mut inner = self.shared.lock();
+            match handed.trim().chars().next() {
+                Some('L' | 'l') => inner.left_handed = true,
+                Some('R' | 'r') => inner.left_handed = false,
+                _ => {}
+            }
+            // The unit always hears a club: before any simulator said one it
+            // is the driver, and the putter rides as the driver too — the
+            // same rule the MLM2PRO's map follows. Only the code on the wire
+            // changes; the app's own club (current_club) stays what the
+            // simulator said, so shots and the putting camera keep PT.
+            inner.club = Some(wire_club(club));
+        }
+        self.shared.update_unit();
+    }
+
+    /// The MLM2PRO's camera streams over a LAN session (Wi-Fi or USB). The
+    /// MLM2XPRO and Bluetooth mode carry no live video.
+    fn live_video(&self) -> Option<&dyn LiveVideoSource> {
+        (self.shared.identity == V3Identity::Mlm2Pro && self.mode() != ConnectionMode::Bluetooth)
+            .then_some(self)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// The MLM2PRO's two cameras, under the ids the unit uses.
+static CAMERAS: [CameraSpec; 2] = [
+    CameraSpec {
+        id: alignment::CAMERA_RS,
+        label: "Shot Vision",
+    },
+    CameraSpec {
+        id: alignment::CAMERA_GS,
+        label: "Impact Vision",
+    },
+];
+
+impl LiveVideoSource for V3Monitor {
+    fn cameras(&self) -> &'static [CameraSpec] {
+        &CAMERAS
+    }
+
+    fn active_stream(&self, camera_id: u8) -> Option<LiveStreamInfo> {
+        self.shared.ctx.read_ui(|ui| {
+            ui.mlm2pro()
+                .camera_streams
+                .get(usize::from(camera_id))
+                .cloned()
+                .flatten()
+        })
+    }
+
+    /// `10009 StartCameraStream`; a stream already up is left alone.
+    fn start_stream(&self, camera_id: u8) {
+        if usize::from(camera_id) >= CAMERAS.len() {
+            self.shared.log_line(
+                LogLevel::Warning,
+                &format!("MLM2XPRO: ignoring a camera start for unknown CameraId={camera_id}"),
+            );
+            return;
+        }
+        if self.shared.ctx.has_camera_stream(camera_id) {
+            return;
+        }
+        self.shared.ctx.clear_camera_stream_error(camera_id);
+        self.shared.request_camera(true, camera_id);
+    }
+
+    /// `10010 StopCameraStream`.
+    fn stop_stream(&self, camera_id: u8) {
+        self.shared.ctx.clear_camera_stream_error(camera_id);
+        self.shared.request_camera(false, camera_id);
+    }
+
+    fn stop_all_streams(&self) {
+        for camera in &CAMERAS {
+            self.stop_stream(camera.id);
+        }
+    }
+}
+
+/// The club code that goes to the unit: this driver's own driver code,
+/// "DR". The putter never travels as a putter — "PT", and an unknown or
+/// empty club, all ride as the driver, the rule the MLM2PRO's wire map
+/// follows. The app's club is separate and untouched by this.
+fn wire_club(club: &str) -> String {
+    let trimmed = normalize_club_code(club);
+    if trimmed.is_empty() || trimmed == "PT" {
+        "DR".to_string()
+    } else {
+        trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::protocol::fixtures;
+    use super::super::ball::BallType;
+    use super::*;
+    use crate::open_connect::OpenConnectApiMessage;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use uuid::Uuid;
+    use std::time::Instant;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    /// Over USB the serial is unknown until the device identity step: the
+    /// saved profile (the MLM2PRO's `KmsCache` entry) is found by the serial
+    /// learned there, and nothing is guessed without one.
+    #[test]
+    fn the_saved_profile_follows_the_learned_serial() {
+        use crate::launch_monitor::mlm::profile::LinkProfile;
+        let mut cache = BTreeMap::new();
+        let profile = LinkProfile {
+            comm_seed: "c".into(),
+            exchange_blob: "d".into(),
+            session_seed_a: "a".into(),
+            session_seed_b: "b".into(),
+            ..LinkProfile::default()
+        };
+        cache.insert("S1".to_string(), profile.clone());
+        assert_eq!(cached_profile(&cache, Some("S1")), Some(profile));
+        assert_eq!(cached_profile(&cache, Some("S2")), None, "another unit");
+        assert_eq!(cached_profile(&cache, None), None, "no serial, no guess");
+    }
+
+    /// Open an encrypted `10001` body under `key`, if it opens as JSON.
+    fn open_auth(data: &Value, key: &[u8; 32]) -> Option<Value> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.as_str()?)
+            .ok()?;
+        let plain =
+            crate::transform::unscramble_with_offset(&bytes, key, &protocol::COMM_OFFSET).ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    /// Pure-BLE `10001` is encrypted under the static Bluetooth key and
+    /// does not open under the licence's comm key; TCP `10001` is the
+    /// reverse.
+    #[test]
+    fn ble_auth_uses_the_static_key_and_tcp_auth_the_licence_key() {
+        let licence = ids::factory_null_licence().expect("the licence unscrambles");
+        let static_key = protocol::comm_seed().expect("the static key decodes");
+        let licence_key = protocol::decode_comm_key(&licence.comm_key).unwrap();
+        assert_ne!(static_key, licence_key, "the two keys must differ");
+
+        let ble = ble_auth_data().expect("the BLE auth builds");
+        let body = open_auth(&ble, &static_key).expect("BLE 10001 opens under the static key");
+        assert!(body["PartnerId"] == Value::String(licence.partner_id.clone()));
+        assert!(body["TS"].as_str().is_some_and(|ts| !ts.is_empty()));
+        assert!(
+            open_auth(&ble, &licence_key).is_none_or(|b| b["PartnerId"] != body["PartnerId"]),
+            "BLE 10001 must not open under the licence comm key"
+        );
+
+        let tcp = protocol::auth_body_encrypted(
+            &licence.partner_id,
+            &licence.api_key,
+            &licence.secret_key,
+            &licence_key,
+        )
+        .unwrap();
+        let body = open_auth(&tcp, &licence_key).expect("TCP 10001 opens under the licence key");
+        assert!(body["PartnerId"] == Value::String(licence.partner_id.clone()));
+        assert!(
+            open_auth(&tcp, &static_key).is_none_or(|b| b["PartnerId"] != body["PartnerId"]),
+            "TCP 10001 must not open under the static key"
+        );
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        /// Keeps the temp folder alive; its own Drop removes it.
+        #[allow(dead_code)]
+        temp_keep: crate::testdirs::TempDirGuard,
+        ctx: SharedContext,
+        monitor: V3Monitor,
+        events: UnboundedReceiver<MonitorEvent>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp_keep =
+                crate::testdirs::TempDirGuard::new(&format!("xpro-test-{seq}"));
+            let dir = temp_keep.path().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            let (cmd_tx, _) = mpsc::unbounded_channel();
+            let ctx = SharedContext::new_in_dir(dir.clone(), cmd_tx);
+            let (event_tx, events) = mpsc::unbounded_channel();
+            let monitor = V3Monitor::new(MonitorServices {
+                ctx: ctx.clone(),
+                event_tx,
+            });
+            Self {
+                dir,
+                temp_keep,
+                ctx,
+                monitor,
+                events,
+            }
+        }
+
+        fn shot(&mut self) -> Option<OpenConnectApiMessage> {
+            let shared = &self.monitor.shared;
+            let now = Instant::now();
+            let mut session = Session::new(shared.desired(), None);
+            // Both events' outputs are processed: with the club wait off the
+            // shot goes out at the shot event, with it on at the completion.
+            for output in session.on_message(&fixtures::event(2006, fixtures::shot()), now) {
+                shared.handle(output);
+            }
+            for output in session.on_message(&fixtures::event(2039, serde_json::Value::Null), now) {
+                shared.handle(output);
+            }
+            while let Ok(event) = self.events.try_recv() {
+                if let MonitorEvent::Shot(message) = event {
+                    return Some(*message);
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // The logger and the shot-store worker write asynchronously:
+            // flush and drain before the folder goes, or their writes land
+            // in /tmp afterwards.
+            self.ctx.logger.flush_now();
+            self.ctx.drain_shot_store();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn shots_reach_the_backend_and_putts_go_to_the_camera() {
+        let mut f = Fixture::new();
+        let first = f.shot().expect("sent");
+        assert_eq!(first.ball_data.unwrap().speed, 134.2);
+        assert_eq!(f.shot().unwrap().shot_number, first.shot_number + 1);
+
+        let ctx = f.monitor.shared.ctx.clone();
+        ctx.set_gspro_club("PT");
+        assert!(f.shot().is_some());
+        ctx.set_putting_enabled(true);
+        assert!(f.shot().is_none(), "the camera reports it");
+    }
+
+    /// The putter never goes to the unit — the XPRO hears the driver for
+    /// "PT" and for an unknown club — while the app's own club, and with it
+    /// the stored shot and the putting camera, stay the putter.
+    #[tokio::test]
+    async fn the_putter_rides_as_the_driver_and_the_app_still_calls_it_pt() {
+        let mut f = Fixture::new();
+        let (monitor, shared) = (&f.monitor, &f.monitor.shared);
+        let ctx = f.monitor.shared.ctx.clone();
+        ctx.set_gspro_club("PT");
+        monitor.sync_player("PT", "RH");
+        assert_eq!(shared.desired().club.as_deref(), Some("DR"));
+        assert_eq!(f.ctx.current_club(), "PT", "the app still calls it the putter");
+        monitor.sync_player("", "");
+        assert_eq!(shared.desired().club.as_deref(), Some("DR"), "an unknown club goes as the driver");
+        monitor.sync_player("7i", "");
+        assert_eq!(shared.desired().club.as_deref(), Some("7I"));
+        // A PT-selected shot, with the unit told the driver, stores PT.
+        monitor.sync_player("PT", "");
+        let message = f.shot().expect("the shot goes out");
+        let record = crate::open_connect::shot_record_from_msg(&message, &f.ctx, crate::open_connect::RESULT_SUCCESS);
+        assert_eq!(record.club, "PT");
+    }
+
+    /// No club wait (the default) and no split packets: the shot goes out at
+    /// once without club data; the club data that follows updates the stored
+    /// shot and reaches no second packet.
+    #[tokio::test]
+    async fn without_waiting_the_shot_goes_at_once_and_late_club_stays_local() {
+        let mut f = Fixture::new();
+        let ctx = f.monitor.shared.ctx.clone();
+        let shared = &f.monitor.shared;
+        let now = Instant::now();
+        let mut session = Session::new(shared.desired(), None);
+
+        // The shot event alone: out at once, without club data.
+        let outputs = session.on_message(&fixtures::event(2006, fixtures::shot()), now);
+        assert!(matches!(&outputs[..], [Output::Shot(_, None, _)]));
+        for output in outputs {
+            shared.handle(output);
+        }
+        let message = match f.events.try_recv() {
+            Ok(MonitorEvent::Shot(message)) => *message,
+            other => panic!("one shot: {other:?}"),
+        };
+        // The shot's own club speed is in the packet; the attack angle and
+        // path of the separate club event are not.
+        let club = message.club_data.as_ref().expect("the shot carries its club speed");
+        assert!(club.angle_of_attack.is_none() && club.path.is_none());
+        assert_eq!(club.speed, 94.0);
+
+        // The backend stores it; then the club data follows.
+        ctx.record_shot(crate::open_connect::shot_record_from_msg(&message, &ctx, crate::open_connect::RESULT_SUCCESS));
+        let outputs = session.on_message(
+            &fixtures::event(
+                2021,
+                serde_json::json!({"AttackAngle": -2.0, "ClubPath": 1.0}),
+            ),
+            now,
+        );
+        assert!(matches!(&outputs[..], [Output::LateClub(_)]));
+        for output in outputs {
+            shared.handle(output);
+        }
+        assert!(
+            f.events.try_recv().is_err(),
+            "the simulator hears nothing more"
+        );
+        ctx.drain_shot_store();
+        let stored = crate::shot_store::load_shots(&ctx.shots_dir())
+            .into_iter()
+            .find(|s| s.shot.shot_number == message.shot_number)
+            .expect("the shot is stored");
+        assert_eq!(stored.shot.attack_angle, Some(-2.0));
+        assert_eq!(stored.shot.club_path, Some(1.0));
+    }
+
+    /// Split packets: the ball goes at once, and the club data that follows
+    /// is the shot's second packet — the simulator gets it.
+    #[tokio::test]
+    async fn split_packets_send_the_ball_at_once_and_the_club_after() {
+        let mut f = Fixture::new();
+        let ctx = f.monitor.shared.ctx.clone();
+        ctx.update_ui(|ui| {
+            ui.simulator = Some(crate::open_connect::SimulatorTarget {
+                simulator: crate::open_connect::FoundSimulator::GsPro,
+                label: "GSPro".to_string(),
+                addr: "127.0.0.1".to_string(),
+                port: 921,
+                owner_pid: 0,
+            })
+        });
+        let shared = &f.monitor.shared;
+        let now = Instant::now();
+        let mut session = Session::new(shared.desired(), None);
+
+        let outputs = session.on_message(&fixtures::event(2006, fixtures::shot()), now);
+        assert!(matches!(&outputs[..], [Output::Shot(_, None, _)]));
+        for output in outputs {
+            shared.handle(output);
+        }
+        let first = match f.events.try_recv() {
+            Ok(MonitorEvent::Shot(message)) => *message,
+            other => panic!("one shot: {other:?}"),
+        };
+        assert!(first.club_data.unwrap().path.is_none());
+
+        // The club data arrives as a club-only second packet.
+        let outputs = session.on_message(
+            &fixtures::event(
+                2021,
+                serde_json::json!({"AttackAngle": -2.0, "ClubPath": 1.0}),
+            ),
+            now,
+        );
+        assert!(matches!(&outputs[..], [Output::LateClub(_)]));
+        for output in outputs {
+            shared.handle(output);
+        }
+        let second = match f.events.try_recv() {
+            Ok(MonitorEvent::Shot(message)) => *message,
+            other => panic!("the club packet: {other:?}"),
+        };
+        assert!(second.is_club_only());
+        assert_eq!(second.shot_number, first.shot_number);
+        assert_eq!(second.club_data.unwrap().path, Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn settings_and_simulator_shape_what_the_unit_is_asked() {
+        let f = Fixture::new();
+        let (monitor, shared) = (&f.monitor, &f.monitor.shared);
+        assert_eq!(shared.desired().club, None);
+        assert_eq!(shared.desired().info.handedness, 1);
+        monitor.sync_player("_pt", "LH");
+        monitor.sync_player("", "");
+        drop(monitor.arm(ArmIntent::Simulator));
+        shared.ctx.update_settings(|s| {
+            s.monitors.mlm2xpro.ball_type = BallType::CallawayChromeTour;
+            s.monitors.mlm2xpro.sleep_seconds = 600;
+        });
+        let desired = shared.desired();
+        // The putter never goes to the unit: "_pt" rode as the driver.
+        assert_eq!(desired.club.as_deref(), Some("DR"));
+        assert_eq!((desired.info.handedness, desired.info.ball_type), (0, 5));
+        assert_eq!((desired.armed, desired.arm_requests), (true, 0));
+        assert_eq!(desired.sleep, None, "needs both times");
+        drop(monitor.arm(ArmIntent::User));
+        assert_eq!(shared.desired().arm_requests, 1);
+
+        shared.ctx.update_settings(|s| {
+            s.monitors.mlm2xpro.turn_off_seconds = 900;
+            s.monitors.mlm2xpro.send_club_selection = false;
+        });
+        assert_eq!(shared.desired().sleep, Some((600, 900)));
+        assert_eq!(shared.desired().club, None);
+        monitor.disconnect().await;
+        assert!(!shared.desired().armed);
+        assert!(!shared.lock().stay_connected, "until the user connects");
+    }
+
+    /// Tournament Mode (on or locked) sends standard air whatever the
+    /// settings say; outside it the settings go through. The session type is
+    /// Courses in both cases: the setting is gone from the page.
+    #[tokio::test]
+    async fn tournament_mode_sends_standard_air_and_courses() {
+        let f = Fixture::new();
+        let shared = Arc::clone(&f.monitor.shared);
+        shared.ctx.update_settings(|s| {
+            s.monitors.mlm2xpro.barometer = 999.0;
+            s.monitors.mlm2xpro.temperature = 33.0;
+            s.open_connect.tournament_mode = true;
+        });
+        shared.ctx.refresh_tournament();
+        let info = shared.desired().info;
+        assert_eq!(
+            (info.barometer, info.temperature),
+            (1013.25, 15.0),
+            "standard air while Tournament Mode is on"
+        );
+        assert_eq!(info.session_type, 3, "always Courses");
+
+        shared.ctx.update_settings(|s| s.open_connect.tournament_mode = false);
+        shared.ctx.refresh_tournament();
+        let info = shared.desired().info;
+        assert_eq!(
+            (info.barometer, info.temperature),
+            (999.0, 33.0),
+            "the settings outside tournaments"
+        );
+        assert_eq!(info.session_type, 3);
+    }
+
+    #[tokio::test]
+    async fn the_lan_link_is_connecting_until_the_unit_takes_the_sign_in() {
+        let f = Fixture::new();
+        let shared = Arc::clone(&f.monitor.shared);
+        let session = Session::new(shared.desired(), None);
+        // The 2026-12-21 log: the banner went "connected" on the open socket,
+        // then the unit refused the sign-in. Not connected before that.
+        shared.lan_session_changed(&session, false);
+        let status = f.monitor.status();
+        assert_eq!(status.link, MonitorLinkState::Connecting);
+        assert_eq!(status.text, LAN_SIGNING_IN);
+        assert!(!status.armed);
+        shared.lan_session_changed(&session, true);
+        let status = f.monitor.status();
+        assert_eq!(status.link, MonitorLinkState::Connected);
+        assert_eq!(status.text, "CONNECTED, SETTING UP");
+    }
+
+    /// The MLM2PRO driver's V3 engine uses the MLM2PRO's settings: its mode
+    /// (Wi-Fi stays Wi-Fi), its ball, and it waits in standby until the
+    /// MLM2PRO driver wakes it. Its notices name the MLM2PRO.
+    #[tokio::test]
+    async fn the_mlm2pro_engine_uses_the_mlm2pro_settings() {
+        use crate::launch_monitor::mlm2pro::settings::BallType as ProBall;
+        use crate::launch_monitor::mlm2pro::ConnectionMode as Pro;
+        let f = Fixture::new();
+        f.ctx.update_settings(|s| {
+            s.monitors.mlm2pro.connection_mode = Pro::NativeWifi;
+            s.monitors.mlm2pro.ball_type = ProBall::ProV1;
+            s.monitors.mlm2xpro.connection_mode = ConnectionMode::Bluetooth;
+            s.monitors.mlm2xpro.ball_type = BallType::Range;
+        });
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let engine = V3Monitor::with_identity(
+            MonitorServices {
+                ctx: f.ctx.clone(),
+                event_tx,
+            },
+            V3Identity::Mlm2Pro,
+        );
+        assert_eq!(engine.mode(), ConnectionMode::Wifi);
+        assert_eq!(engine.shared.desired().info.ball_type, BallType::TitleistProV1.code());
+        assert!(engine.shared.lock().standby, "standby until the MLM2PRO driver wakes it");
+        engine.set_standby(false);
+        assert!(!engine.shared.lock().standby);
+        // The MLM2XPRO's own engine never waits.
+        assert!(!f.monitor.shared.lock().standby);
+        assert_eq!(f.monitor.mode(), ConnectionMode::Bluetooth);
+    }
+
+    /// The MLM2PRO's V3 LAN session (Wi-Fi or USB) behaves like the FW 4.x
+    /// one for the Alignment window: once signed in the camera gate opens
+    /// and the unit's address is known; once the setup is done the
+    /// alignment gate raises its hold (and opens the window) exactly once
+    /// per connection; `9000`/`9001` keep the camera streams, `9053` the
+    /// level readout; the link's end clears it all.
+    #[tokio::test]
+    async fn the_mlm2pro_lan_session_opens_the_alignment_like_the_fw4_session() {
+        use crate::launch_monitor::mlm2pro::ConnectionMode as Pro;
+        let f = Fixture::new();
+        f.ctx.update_settings(|s| {
+            s.monitors.mlm2pro.connection_mode = Pro::Usb;
+            s.video.alignment_gate_enabled = true;
+        });
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let engine = V3Monitor::with_identity(
+            MonitorServices {
+                ctx: f.ctx.clone(),
+                event_tx,
+            },
+            V3Identity::Mlm2Pro,
+        );
+        assert!(engine.live_video().is_some(), "USB carries the cameras");
+        let shared = Arc::clone(&engine.shared);
+        shared.set_lan_ip(Some("192.168.36.1".into()));
+        let mut session = Session::new(shared.desired(), None);
+
+        // Still setting up: the camera gate opens, no hold yet.
+        shared.lan_session_changed(&session, true);
+        let snap = f.ctx.snapshot();
+        assert!(snap.mlm2pro().camera_link_connected());
+        assert_eq!(snap.mlm2pro().native_wifi_ip, "192.168.36.1");
+        assert_eq!(snap.alignment_prompt_seq, 0, "no prompt before the setup is done");
+
+        // Setup done, nothing asked to arm: the hold, once.
+        let now = Instant::now();
+        while let Some(message) = session.next_message(now) {
+            let value: Value = serde_json::from_slice(&message).unwrap();
+            let number = value["CommandNumber"].as_u64().unwrap() as u32;
+            if value["CommandID"] == 4029 {
+                session.on_message(&fixtures::event(9040, Value::Null), now);
+            } else {
+                session.on_message(&fixtures::result(number, 0, Value::Null), now);
+            }
+        }
+        assert!(!session.is_setting_up());
+        shared.lan_session_changed(&session, true);
+        shared.lan_session_changed(&session, true);
+        let snap = f.ctx.snapshot();
+        assert!(snap.awaiting_alignment());
+        assert_eq!(snap.alignment_prompt_seq, 1, "one prompt per connection");
+        assert_eq!(engine.status().text, LM_STATUS_ALIGN_UNIT);
+
+        // A camera stream and the level feed reach the Alignment window.
+        shared.handle(Output::CameraStarted(json!({
+            "CameraId": 0, "Url": "rtsp://0.0.0.0:554/rapsodo/live",
+            "Width": 768, "Height": 720, "Fps": 20,
+        })));
+        let stream = engine.active_stream(0).expect("the stream is kept");
+        assert_eq!(stream.url, "rtsp://192.168.36.1:554/rapsodo/live");
+        shared.handle(Output::AlignmentFeed(json!({
+            "tiltAngleStatus": "OK", "tiltAngleStatusScore": 0.1,
+        })));
+        assert!(f.ctx.snapshot().mlm2pro().tilt.is_some());
+        shared.handle(Output::CameraStopped(0));
+        assert!(engine.active_stream(0).is_none());
+        shared.handle(Output::CameraFailed(1, "refused".into()));
+        assert!(f.ctx.snapshot().mlm2pro().camera_stream_errors[1].is_some());
+
+        // The link's end clears the camera gate and the hold.
+        shared.link_closed();
+        let snap = f.ctx.snapshot();
+        assert!(!snap.mlm2pro().camera_link_connected());
+        assert!(!snap.awaiting_alignment());
+        assert!(snap.mlm2pro().tilt.is_none());
+
+        // The MLM2XPRO's engine never touches the MLM2PRO's state.
+        let xpro = Arc::clone(&f.monitor.shared);
+        xpro.lan_session_changed(&session, true);
+        assert!(!f.ctx.snapshot().mlm2pro().camera_link_connected());
+        assert!(f.monitor.live_video().is_none());
+    }
+
+    #[tokio::test]
+    async fn status_and_unit_follow_the_events() {
+        let mut f = Fixture::new();
+        let shared = Arc::clone(&f.monitor.shared);
+        shared.set_unit(Some(ConnectedUnit::default()));
+        let session = Session::new(shared.desired(), None);
+        shared.session_changed(&session);
+        assert_eq!(f.monitor.status().text, "CONNECTED, SETTING UP");
+
+        let mut session = session;
+        let params = serde_json::json!({
+            "BatteryStatus": {"Percentage": 55}, "FwVersion": "3.2.0",
+        });
+        for output in session.on_message(&fixtures::event(2001, params), Instant::now()) {
+            shared.handle(output);
+        }
+        let status = f.monitor.status();
+        assert_eq!(
+            (status.battery.as_str(), status.firmware.as_str()),
+            ("55%", "3.2.0")
+        );
+        let unit = |ctx: &SharedContext| {
+            ctx.read_ui(|ui| {
+                ui.monitor_state
+                    .get::<Mlm2xProState>()
+                    .and_then(|s| s.unit.clone())
+            })
+        };
+        assert_eq!(unit(&shared.ctx).unwrap().firmware, "3.2.0");
+
+        // Nothing was said about charging: unknown, not "not charging".
+        assert_eq!(status.charging, ChargeState::Unknown);
+        assert_eq!(unit(&shared.ctx).unwrap().charging, ChargeState::Unknown);
+
+        // The unit starts charging: status and panel both know it.
+        let params = serde_json::json!({
+            "BatteryStatus": {"Percentage": 60, "IsCharging": 1},
+        });
+        for output in session.on_message(&fixtures::event(2001, params), Instant::now()) {
+            shared.handle(output);
+        }
+        assert_eq!(f.monitor.status().charging, ChargeState::Charging);
+        assert_eq!(unit(&shared.ctx).unwrap().charging, ChargeState::Charging);
+
+        // Unplugged: "not charging", a state of its own.
+        let params = serde_json::json!({
+            "BatteryStatus": {"Percentage": 60, "IsCharging": 0},
+        });
+        for output in session.on_message(&fixtures::event(2001, params), Instant::now()) {
+            shared.handle(output);
+        }
+        assert_eq!(f.monitor.status().charging, ChargeState::NotCharging);
+        assert_eq!(unit(&shared.ctx).unwrap().charging, ChargeState::NotCharging);
+
+        shared.link_closed();
+        assert!(unit(&shared.ctx).is_none());
+        assert_eq!(
+            f.monitor.status().charging,
+            ChargeState::Unknown,
+            "the charging state goes with the unit"
+        );
+        let last = std::iter::from_fn(|| f.events.try_recv().ok()).last();
+        assert!(matches!(
+            last,
+            Some(MonitorEvent::StatusChanged(s)) if s == f.monitor.status()
+        ));
+    }
+
+    /// FW 6.0.9's `9045` ball view drives the live Ball Detected / Ready
+    /// status like the Square Golf's: one StatusChanged per change, none for
+    /// the ~1 Hz repeats; firmware that never sends it stays plain READY.
+    #[tokio::test]
+    async fn the_ball_view_drives_the_ready_status_on_changes_only() {
+        let mut f = Fixture::new();
+        let shared = Arc::clone(&f.monitor.shared);
+        shared.set_unit(Some(ConnectedUnit::default()));
+        let now = Instant::now();
+        let mut session = Session::new(shared.desired(), None);
+        // Finish the handshake, then the unit arms.
+        while let Some(message) = session.next_message(now) {
+            let command: serde_json::Value = serde_json::from_slice(&message).unwrap();
+            let reply = if command["CommandID"] == 4029 {
+                fixtures::event(9040, serde_json::Value::Null)
+            } else {
+                let number = command["CommandNumber"].as_u64().unwrap() as u32;
+                fixtures::result(number, 0, serde_json::Value::Null)
+            };
+            session.on_message(&reply, now);
+        }
+        session.on_message(&fixtures::event(2023, serde_json::Value::Null), now);
+        shared.session_changed(&session);
+        assert_eq!(f.monitor.status().text, "CONNECTED, READY", "no ball view yet");
+        while f.events.try_recv().is_ok() {}
+
+        let view = |locked: bool, balls: u32| {
+            fixtures::event(
+                9045,
+                serde_json::json!({
+                    "allBalls": [], "ballOfInterest": [0, 0],
+                    "isLockedOnBallOfInterest": locked, "numActiveBalls": balls,
+                }),
+            )
+        };
+        let feed = |session: &mut Session, message: Vec<u8>| {
+            for output in session.on_message(&message, now) {
+                shared.handle(output);
+            }
+            shared.session_changed(session);
+        };
+        let status_events = |f: &mut Fixture| {
+            std::iter::from_fn(|| f.events.try_recv().ok())
+                .filter(|e| matches!(e, MonitorEvent::StatusChanged(_)))
+                .count()
+        };
+        feed(&mut session, view(false, 0));
+        assert_eq!(f.monitor.status().text, "CONNECTED, PLACE BALL");
+        assert_eq!(status_events(&mut f), 1);
+        for _ in 0..5 {
+            feed(&mut session, view(false, 0));
+        }
+        assert_eq!(status_events(&mut f), 0, "repeats send nothing");
+        feed(&mut session, view(false, 1));
+        assert_eq!(f.monitor.status().text, "CONNECTED, BALL FOUND");
+        feed(&mut session, view(true, 1));
+        assert_eq!(f.monitor.status().text, "CONNECTED, READY");
+        assert_eq!(status_events(&mut f), 2);
+        for _ in 0..5 {
+            feed(&mut session, view(true, 1));
+        }
+        assert_eq!(status_events(&mut f), 0, "a held lock sends nothing");
+        feed(&mut session, view(false, 0));
+        assert_eq!(f.monitor.status().text, "CONNECTED, PLACE BALL");
+        assert_eq!(status_events(&mut f), 1);
+    }
+
+    #[test]
+    fn tilt_changes_warn_only_while_the_unit_is_not_level() {
+        assert_eq!(tilt_log(protocol::Tilt::Level).0, LogLevel::Debug);
+        assert_eq!(tilt_log(protocol::Tilt::TooFarForward).0, LogLevel::Warning);
+        assert_eq!(tilt_log(protocol::Tilt::TooFarBack).0, LogLevel::Warning);
+    }
+
+    #[tokio::test]
+    async fn a_monitor_that_was_shut_down_never_connects_again() {
+        let mut f = Fixture::new();
+        f.monitor.shutdown().await;
+        while f.events.try_recv().is_ok() {}
+        f.monitor.connect().await;
+        assert!(f.events.try_recv().is_err(), "does not even start looking");
+    }
+
+    #[test]
+    fn the_registry_offers_it() {
+        let registry = crate::launch_monitor::MonitorRegistry::with_defaults();
+        let descriptor = registry.descriptor(LaunchMonitorKind::Mlm2xPro).unwrap();
+        assert_eq!(descriptor.display_name, "Rapsodo MLM2XPRO");
+        assert_eq!((descriptor.ui_panel)().kind(), LaunchMonitorKind::Mlm2xPro);
+    }
+
+    #[test]
+    fn settings_survive_a_save_and_load() {
+        let mut settings = crate::settings::AppSettings::default();
+        settings.monitors.active_monitor = LaunchMonitorKind::Mlm2xPro;
+        settings.monitors.mlm2xpro.ball_type = BallType::Range;
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["Monitors"]["ActiveMonitor"], "Mlm2xPro");
+        assert_eq!(json["Monitors"]["Mlm2xPro"]["BallType"], "Range");
+
+        let temp_guard = crate::testdirs::TempDirGuard::new("mlm2xpro-settings");
+        let dir = temp_guard.path().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        SharedContext::new_in_dir(dir.clone(), tx.clone())
+            .update_settings(|s| s.clone_from(&settings));
+        let loaded = SharedContext::new_in_dir(dir.clone(), tx).get_settings();
+        assert_eq!(loaded.monitors, settings.monitors);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_marker_check_only_looks_for_the_marker() {
+        use btleplug::api::CharPropFlags;
+        let char_with = |uuid: Uuid| Characteristic {
+            uuid,
+            service_uuid: Uuid::nil(),
+            properties: CharPropFlags::empty(),
+            descriptors: Default::default(),
+        };
+        // The tester's unit: command, event, heartbeat — no marker.
+        let three = [
+            char_with(protocol::COMMAND),
+            char_with(protocol::EVENT),
+            char_with(protocol::HEARTBEAT),
+        ];
+        assert!(!marker_offered(three.iter()), "no marker among the three");
+        // A unit that does offer it, unpair included, still counts.
+        let with_marker = [
+            char_with(protocol::MARKER),
+            char_with(protocol::COMMAND),
+            char_with(protocol::EVENT),
+            char_with(protocol::HEARTBEAT),
+            char_with(protocol::UNPAIR),
+        ];
+        assert!(marker_offered(with_marker.iter()));
+    }
+}

@@ -1,0 +1,2020 @@
+:root {
+  color-scheme: dark;
+  --accent: #3898ec;
+  --on-accent: #ffffff;
+  --surface: #151920;
+  --panel: #1d222b;
+  --card: #242a35;
+  --stripe: #29303c;
+  --button: #2e3745;
+  --hover: #343e4e;
+  --border: #37404f;
+  --text: #8c8c8c;
+  --strong: #ffffff;
+  --muted: #8a94a3;
+  --ok: #42b871;
+  --warn: #e6a23c;
+  --danger: #e05252;
+  /* The settings list's category squares (the mockup's coloured tiles).
+     Dark-mode hues; the light mode and the high contrast level pick
+     variants below, and the glyph stays the theme's on-accent so it reads
+     on every palette. */
+  --cat-device: #6b7385;
+  --cat-monitor: #2f86d6;
+  --cat-sim: #7a5cd6;
+  --cat-putt: #2e9e5b;
+  --cat-replay: #d8503f;
+  --cat-lastshot: #d98b2b;
+  --cat-home: #1f9e9a;
+  --cat-storage: #4f6bd8;
+  --cat-app: #6b7385;
+  --cat-adv: #545b6b;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  /* The fixed bottom bar's height: the body pads the content clear of it. */
+  --tabbar: 62px;
+  /* Content colours the theme does not own: the video letterbox and the
+     ink drawn over it. Everything else below derives from the palette. */
+  --video-bg: #000000;
+  --video-ink: #ffffff;
+  /* Derived from the palette, never typed: the idle grey of a status bar,
+     and the ink on a state-coloured fill (dark mode: the page colour, light
+     mode: the strong text colour, so it reads on both). */
+  --idle: color-mix(in srgb, var(--muted) 70%, var(--panel));
+  --state-ink: var(--surface);
+  /* Style preset tokens (html[data-style] overrides them below). */
+  --r-card: 12px;
+  --r-ctl: 10px;
+  --hair: 1px;
+  --pad-card: 12px;
+  --gap-card: 12px;
+  --numeral: normal;
+  --card-shadow: none;
+  /* Apple Liquid Glass, derived from the active palette. app.js refreshes
+     the three colours from the palette it paints; these are the same
+     formulas, so the CSS is right before the script runs. */
+  --glass-bg: color-mix(in srgb, var(--card) 62%, transparent);
+  --glass-bg-strong: color-mix(in srgb, var(--panel) 78%, transparent);
+  --glass-edge: color-mix(in srgb, var(--strong) 28%, transparent);
+  --glass-blur: 22px;
+  --glass-saturate: 1.6;
+  --glass-shadow: color-mix(in srgb, var(--video-bg) 28%, transparent);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--surface);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 16px;
+  touch-action: manipulation;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* No sideways scrolling at 320px or with larger text, ever. */
+  overflow-x: hidden;
+  max-width: 100vw;
+}
+
+/* The document never scrolls: every tab scrolls inside its own area below
+   the safe-area padding, so no scrolled content can ever show through the
+   status area, and the fixed bottom bar stays clear of the home bar. The
+   four --safe-* variables (env() by default, overridable by the page for
+   tests) are the only source of the insets. */
+body {
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding-left: max(10px, var(--safe-left));
+  padding-right: max(10px, var(--safe-right));
+  padding-top: max(10px, var(--safe-top));
+  padding-bottom: calc(max(12px, var(--safe-bottom)) + var(--tabbar));
+}
+body > .screen { flex: 1 1 auto; min-height: 0; }
+
+[hidden] { display: none !important; }
+
+/* While a full-viewport layer is open the page hands its scrollbar over:
+   the document's own scrollbar would otherwise draw over the fixed overlay,
+   a stray track at the video window's right edge. app.js keeps the class in
+   step with the layers (video window, card popup, confirm, update overlay).
+   overscroll-behavior stops the page behind from bouncing or starting
+   Safari's pull-to-refresh under a drag on an open layer. */
+html.page-locked { overflow: hidden; overscroll-behavior: none; }
+
+.screen { width: 100%; max-width: 1180px; margin: 0 auto; min-width: 0; }
+/* The app is a column: the tabs fill the room between the safe-area
+   padding and the bottom bar, and each tab scrolls inside itself. */
+#app { display: flex; flex-direction: column; overflow: hidden; }
+.page { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+#page-settings { display: flex; flex-direction: column; overflow: hidden; }
+
+/* dvh/svh track Safari's collapsing address bar; vh does not. */
+.pair-screen {
+  min-height: calc(100vh - 24px);
+  min-height: calc(100dvh - 24px);
+  display: grid;
+  place-items: center;
+}
+.pair-card { width: min(100%, 460px); text-align: center; }
+
+/* The installed home-screen app: iOS launches it one status bar short when
+   the root follows the dynamic unit (viewport-fit=cover + black-translucent
+   reports a dvh that misses the status bar), so standalone and fullscreen
+   size the root with the fixed 100vh — the content then reaches the top
+   border of the bottom bar instead of leaving a strip of page above it.
+   A browser tab keeps the dynamic unit: dvh is what tracks Safari's
+   collapsing address bar, and the tab page must not change. This block sits
+   after the rules it overrides, so the standalone page really gets 100vh. */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  body { height: 100vh; }
+  .pair-screen { min-height: calc(100vh - 24px); }
+}
+
+h1, h2, h3, p, dl, dd { margin: 0; }
+h1 { color: var(--strong); font-size: 24px; line-height: 1.15; }
+h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
+.lead { margin: 8px 0 16px; font-size: 16px; }
+.weak { color: var(--muted); font-size: 13px; }
+
+/* ── The bottom bar, on every page and every shape: icons with labels, and
+   the Home cards' level as a fourth item (Full / Compact / Dots, a
+   device-local pick like the other device rows). Fixed at the bottom with
+   the safe areas on all four sides, so nothing sits under a notch or a home
+   bar; the body pads the content clear of it. */
+/* The bar's own background and top border run to the very bottom edge: the
+   strip under the buttons is the bar, never a strip of the page. The buttons
+   stay inset above the home indicator by the safe area, and the 6px floor
+   never shrinks (no reduced inset, however small the bar looks). */
+.tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px max(10px, var(--safe-right)) max(6px, var(--safe-bottom)) max(10px, var(--safe-left));
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+.tab {
+  flex: 1 1 0;
+  min-width: 44px;
+  min-height: 48px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 16px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.tab svg {
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.tab.selected { color: var(--accent); }
+.tab-label { font-size: 11px; font-weight: 500; }
+/* The level button shows the level in force and cycles on tap. */
+.card-level-button { flex: 1 1 0; }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  margin-bottom: 12px;
+  min-width: 0;
+}
+
+.grid { display: grid; grid-template-columns: 1fr; gap: 12px; margin-bottom: 12px; }
+/* The grid's gap is the space between the cards; the card's own bottom
+   margin would stack on top of it (20-24 px between cards, more than the
+   cards' own padding asks for), so inside a grid the card carries none. */
+.grid > .card { margin-bottom: 0; }
+
+.card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; min-width: 0; }
+.card-head .spacer { flex: 1; }
+/* The head's video buttons share the title line, right-aligned; they wrap
+   under the title when the line is too narrow for them. */
+#last-videos { flex-wrap: wrap; justify-content: flex-end; min-width: 0; margin-left: auto; }
+.card-head h2 { font-size: 17px; margin: 0; }
+/* Unavailable video: name and a small "no video" on one line. */
+.video-btn { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+.video-btn small.no-video { font-size: 11px; font-weight: 650; opacity: 0.75; margin-left: 6px; }
+/* Recent shots below Last Shot only where there is room (tablet-sized); the
+   list scrolls inside its card so the tiles keep the height they grew into. */
+#home-recent-card { display: none; }
+@media (min-width: 700px) and (min-height: 620px) {
+  #home-recent-card { display: block; }
+  /* Whole rows only, no inner scrollbar: app.js hides what does not fit and
+     gives freed space back to the tiles. */
+  #home-recent-card .shot-list { max-height: 18vh; overflow: hidden; }
+  .last-shot .metrics { min-height: 34vh; }
+}
+
+/* Coloured status line. The idle grey is the desktop's own blue-grey
+   constant: the High level paints `--muted` in the theme's foreground
+   colour, so the banner can never take it. */
+.status-banner {
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  color: var(--video-ink);
+  font-size: 17px;
+  font-weight: 750;
+  letter-spacing: 0.02em;
+  background: var(--idle);
+  /* One line always: a status that does not fit truncates with an ellipsis
+     and the title carries the whole text on hover; the card never grows. */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.status-banner.ok { background: var(--ok); color: var(--state-ink); }
+.status-banner.warn { background: var(--warn); color: var(--state-ink); }
+.status-banner.off { background: var(--warn); color: var(--state-ink); }
+.status-banner.danger { background: var(--danger); color: var(--on-accent); }
+/* Connecting keeps the desktop's own blue-grey, not the idle grey. */
+.status-banner.connecting { background: var(--idle); color: var(--video-ink); }
+.status-banner.idle { background: var(--idle); color: var(--video-ink); }
+
+/* The static boot line and the lost banner: full-width rows at the top of
+   the page. The boot line is visible without any JavaScript until the
+   page's own UI takes over; the lost banner replaces it once the server
+   answers with a 401 or drops. */
+.banner {
+  margin: 10px 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--strong);
+  font-size: 14px;
+  line-height: 1.4;
+}
+#boot { color: var(--muted); }
+#lost { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#lost strong { color: var(--warn-text, var(--warn)); }
+#lost .button { flex: 0 0 auto; }
+
+/* The pills sit in the card's head; the head's own bottom margin is the
+   space under them, so the pills add none of their own (the head never
+   grows a second gap of its own). */
+.pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 0; }
+/* Badges share the card's title line, right-aligned; on a narrow line they
+   wrap under the title, still right-aligned, never overflowing. */
+.card-head .pills { margin: 0 0 0 auto; justify-content: flex-end; }
+.pill {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--strong);
+  font-size: 12px;
+  font-weight: 650;
+  padding: 3px 9px;
+  white-space: nowrap;
+}
+.pill.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.pill.armed { background: var(--ok); border-color: var(--ok); color: var(--state-ink); }
+/* The charging bolt beside the battery, like the desktop badge: shown only
+   while the unit charges, its title says the charging state's own words. */
+.pill.charge {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ok-text, var(--ok));
+}
+.pill.charge[hidden] { display: none; }
+.pill.warn { background: var(--warn); border-color: var(--warn); color: var(--state-ink); }
+
+.button-row { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.button-row.small .button { min-height: 44px; font-size: 16px; padding: 6px 12px; }
+
+.button {
+  min-height: 44px;
+  min-width: 44px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--button);
+  color: var(--strong);
+  font: inherit;
+  font-size: 16px;
+  font-weight: 650;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+/* Hover is decoration only; nothing is reachable solely by hover. */
+.button:hover { background: var(--hover); }
+.button:disabled { opacity: 0.45; cursor: default; }
+/* A disabled coloured button greys out exactly like a plain one. */
+.button.primary:disabled, .button.ok:disabled { background: var(--button); border-color: var(--border); color: var(--strong); }
+.button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.button.ok { background: var(--ok); border-color: var(--ok); color: var(--state-ink); }
+.button.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.choices { display: grid; gap: 6px; margin-top: 8px; }
+.choices:empty { display: none; }
+.choice { width: 100%; text-align: left; }
+
+/* ── Last Shot tiles: 2x4 portrait phone, 4x2 landscape phone / tablet.
+   Tiles grow to fill the height; numbers clamp by tile width (container
+   units) and viewport height, and never wrap inside a unit. ── */
+/* The home page fills the viewport so Last Shot can grow into the space the
+   cards and the recent list leave; scrolling pages keep their own flow. */
+/* No min-height here: the body's padding is the safe areas, which move with
+   the device, and `body > .screen` grows into the room left between them —
+   a viewport-sized min-height would outgrow that room and push the cards
+   (the aim pad's last row) under the tab bar. */
+#app { display: flex; flex-direction: column; }
+#page-home { flex: 1 1 auto; display: flex; flex-direction: column; }
+/* Last Shot wins the extra height; the recent list only takes what is left. */
+.last-shot { flex: 2 1 auto; display: flex; flex-direction: column; min-height: 0; }
+#home-recent-card { flex: 0 1 auto; }
+.last-shot .metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  grid-auto-rows: minmax(0, 1fr);
+}
+.metric {
+  background: var(--stripe);
+  border-radius: 10px;
+  padding: 8px 10px;
+  min-width: 0;
+  container-type: inline-size;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.metric-label { color: var(--muted); font-size: 12px; }
+/* The value centres in the space under its label instead of hugging it, and
+   grows with the tile where there is room. */
+.metric-value {
+  color: var(--strong);
+  display: flex;
+  align-items: baseline;
+  gap: 0.08em;
+  white-space: nowrap;
+  align-self: center;
+  font-size: clamp(20px, min(19cqw, 12vh), 96px);
+  font-weight: 800;
+  line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+}
+.metric-unit { color: var(--muted); font-size: 0.55em; white-space: nowrap; }
+/* A degree sign belongs to the number, not a tiny distant dot. */
+.metric-unit.deg { font-size: 1em; }
+/* A tile this device marked Big grows its value where the room allows,
+   like the desktop's Big values. */
+.metric.big .metric-value {
+  font-size: clamp(26px, min(26cqw, 16vh), 120px);
+}
+/* A tile the page left too short for the stacked layout: one line, label
+   left and value right, both vertically centred, so the number can never
+   grow over its label. app.js decides per tile by measuring it — never by
+   the phone model — and shrinks the value's font to the tile's box; here
+   the value keeps its priority (it never shrinks by itself) and the label
+   yields first, ellipsizing only after the value has its full width. */
+.metric.tight {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.metric.tight .metric-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.metric.tight .metric-value {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+/* The device's own value lists: the same rows as the computer's lists,
+   stored in this browser alone. */
+.device-value-list {
+  display: grid;
+  gap: 2px;
+  margin-top: 6px;
+  min-width: 0;
+}
+.device-display-title { margin: 16px 0 2px; }
+
+.shot-list { display: grid; gap: 6px; }
+.shot-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  background: var(--stripe);
+  border-radius: 10px;
+  padding: 8px;
+  min-height: 56px;
+  cursor: pointer;
+}
+/* The row's tap view: everything the unit measured, the same fields and
+   rules as the Last Shot tiles. Spans both grid columns. */
+.shot-details {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 4px 12px;
+  padding: 8px 2px 2px;
+  border-top: 1px solid var(--border);
+}
+.shot-details[hidden] { display: none; }
+.detail-item { display: flex; justify-content: space-between; gap: 6px; font-size: 13px; }
+.detail-label { color: var(--muted); overflow-wrap: anywhere; }
+.detail-value { color: var(--strong); font-weight: 650; white-space: nowrap; }
+.shot-main { min-width: 0; display: flex; align-items: center; gap: 10px; }
+.club-pill {
+  flex: 0 0 auto; min-width: 38px; text-align: center; padding: 4px 8px;
+  border-radius: 999px; border: 1px solid var(--border);
+  color: var(--strong); font-size: 14px; font-weight: 750;
+}
+.shot-stats { display: flex; flex-wrap: wrap; gap: 2px 14px; min-width: 0; }
+.shot-stat { display: flex; flex-direction: column; line-height: 1.2; white-space: nowrap; }
+.shot-stat-label { color: var(--muted); font-size: 11px; }
+.shot-stat-value { color: var(--strong); font-size: 15px; font-weight: 700; }
+.shot-meta { grid-column: 1 / -1; color: var(--muted); font-size: 13px; padding-top: 6px; border-top: 1px solid var(--border); }
+.shot-meta[hidden] { display: none; }
+.shot-videos { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+/* The buttons grow with their content (app.js gives both the widest one's
+   width); wrapping stacks them instead of pushing text out of the card. */
+.video-row .button { flex: 0 0 auto; justify-content: center; }
+
+.field-label { display: block; color: var(--muted); font-size: 13px; margin: 10px 0 5px; }
+
+/* Form controls: >=16px text so Safari does not zoom on focus. */
+input[type="text"], input[type="number"], input[type="password"], select, textarea {
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--strong);
+  font: inherit;
+  font-size: 16px;
+  padding: 6px 10px;
+}
+
+#pair-code { text-align: center; font-size: 26px; letter-spacing: 0.18em; font-weight: 750; margin-bottom: 12px; }
+
+/* The state colours as text follow the contrast level's floor (the
+   desktop's own rule): the read model carries the lifted colour, and the
+   plain one is the fallback where it is missing. */
+.message { min-height: 20px; color: var(--warn-text, var(--warn)); font-size: 14px; margin-top: 8px; overflow-wrap: anywhere; }
+.message:empty { display: none; }
+
+/* A row of the settings pages: name on the left, the control on the right —
+   the same shape as the list rows, so the device's own rows and the
+   computer's rows draw alike inside a group card. */
+.setting-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 8px 14px;
+}
+.setting-row + .setting-row { border-top: 1px solid var(--border); }
+.setting-row label { color: var(--strong); font-size: 16px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.setting-row select { width: auto; max-width: 62%; min-width: 0; }
+.setting-row input { width: 120px; min-width: 0; }
+.check-row { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.check-row input { width: 24px; height: 24px; }
+.check-row label, .check-row span { font-size: 16px; color: var(--strong); }
+.setting-note { grid-column: 1 / -1; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+
+/* The HTTPS handoff: one button on its own line under the row it belongs
+   to (the rows are flex now, so a full flex basis is the full row), with
+   the one-time certificate note under the button. The note must never
+   squeeze the row's name. */
+.https-handoff {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+/* The checkboxes drawn by the palette, like the desktop's toggles: the box
+   the button fill, its edge the theme's border, the tick the theme's own
+   on-accent colour — so every contrast level reaches them, High included.
+   The geometry is the boxes the page already had (24 px rows, 22 px value
+   items), so nothing shifts. */
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--button);
+  cursor: pointer;
+  position: relative;
+}
+input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  border: solid var(--on-accent);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.check-row input[type="checkbox"]:checked::after { left: 8px; top: 3px; width: 7px; height: 12px; }
+.value-item input[type="checkbox"]:checked::after { left: 7px; top: 2px; width: 6px; height: 11px; }
+
+.toast {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(max(16px, var(--safe-bottom)) + var(--tabbar));
+  z-index: 80;
+  max-width: min(92vw, 560px);
+  background: var(--danger);
+  color: var(--video-ink);
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 15px;
+  font-weight: 650;
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--video-bg) 50%, transparent);
+}
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: color-mix(in srgb, var(--video-bg) 78%, transparent);
+  display: grid;
+  place-items: center;
+  padding: max(10px, var(--safe-top)) max(10px, var(--safe-right)) max(10px, var(--safe-bottom)) max(10px, var(--safe-left));
+}
+.modal-card {
+  width: min(100%, 1000px);
+  max-height: calc(100vh - 20px);
+  max-height: calc(100dvh - 20px);
+  overflow: auto;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+}
+
+video {
+  display: block;
+  width: 100%;
+  max-height: 56vh;
+  max-height: 56dvh;
+  background: var(--video-bg);
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+/* ── The video window: the whole viewport, the picture as large as it can
+   be, the scrub bar under it (frame number at its right end) and one slim
+   control row under that. On a short landscape phone the bar overlays the
+   picture, translucent, and hides after 3 s without touch. ── */
+.video-modal { padding: 0; background: var(--video-bg); }
+.video-modal .modal-card {
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--video-bg);
+}
+.video-modal video {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  width: 100%;
+  border-radius: 0;
+  object-fit: contain;
+  background: var(--video-bg);
+}
+.video-title {
+  position: absolute;
+  top: max(8px, var(--safe-top));
+  left: max(8px, var(--safe-left));
+  z-index: 2;
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--video-bg) 55%, transparent);
+  color: var(--video-ink);
+  font-size: 14px;
+}
+.video-x {
+  position: absolute;
+  top: max(8px, var(--safe-top));
+  right: max(8px, var(--safe-right));
+  z-index: 2;
+  min-width: 44px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--video-bg) 55%, transparent);
+  color: var(--video-ink);
+  font-size: 20px;
+  line-height: 1;
+}
+.video-bottom {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 6px max(8px, var(--safe-right)) max(6px, var(--safe-bottom))
+    max(8px, var(--safe-left));
+  background: var(--card);
+}
+.video-bottom > .message { flex: 1 1 100%; }
+.video-scrub { flex: 1 1 100%; display: flex; align-items: center; gap: 10px; }
+/* The scrubber: a slim track with the played part filled, a big easy-to-drag
+   thumb, and a 44 px tall control so the thumb stays easy to hit. The fill is
+   a CSS variable app.js keeps in step with the slider. */
+.video-scrub input[type="range"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 44px;
+  margin: 0;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  --fill: 0%;
+}
+.video-scrub input[type="range"]::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, var(--accent) var(--fill), var(--stripe) var(--fill));
+}
+.video-scrub input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  width: 26px;
+  height: 26px;
+  margin-top: -10px;
+  border-radius: 50%;
+  border: 3px solid var(--on-accent);
+  background: var(--accent);
+  cursor: pointer;
+}
+.video-scrub input[type="range"]::-moz-range-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--stripe);
+}
+.video-scrub input[type="range"]::-moz-range-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+.video-scrub input[type="range"]::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 3px solid var(--on-accent);
+  background: var(--accent);
+  cursor: pointer;
+}
+.frame-num {
+  flex: 0 0 auto;
+  min-width: 4ch;
+  text-align: right;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.video-controls {
+  flex: 0 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+/* The round play/pause button and the loop toggle. The icons are inline SVG
+   in currentColor, so every theme and contrast level paints them, High
+   included; no native controls, no full screen, no AirPlay. */
+.play-button,
+.loop-button {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.play-button {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.play-button:hover { background: var(--accent); }
+.play-button .icon-pause { display: none; }
+.play-button.playing .icon-pause { display: block; }
+.play-button.playing .icon-play { display: none; }
+/* Loop: an icon toggle — the on state fills the button, off leaves it plain. */
+.loop-button.selected {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+/* Segmented pills: the speed pick and the angle pick share one component. */
+.segmented {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px;
+}
+.segmented .button {
+  min-height: 44px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--strong);
+  padding: 4px 14px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.segmented .button:hover { background: var(--hover); }
+.segmented .button.selected { background: var(--accent); color: var(--on-accent); }
+.speeds { flex: 0 0 auto; }
+/* The angles are a second segmented row, filling the room beside the
+   controls; an empty one (no shot) hides itself. */
+.video-angles { flex: 1 1 auto; min-width: 0; }
+.video-angles .button { flex: 1 1 0; min-width: 0; }
+.video-angles:empty { display: none; }
+/* Short landscape (phones): the bar overlays the picture, translucent,
+   hides after 3 s without touch, comes back on tap, stays while paused. */
+@media (max-height: 500px) {
+  .video-modal .modal-card { position: relative; }
+  /* Only the single view fills the window under the overlay bar: the pair
+     keeps its side-by-side flex row there, two pictures at 844x390. */
+  .video-modal:not(.paired) video { position: absolute; inset: 0; height: 100%; }
+  .video-bottom {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: color-mix(in srgb, var(--video-bg) 62%, transparent);
+    transition: opacity 0.25s ease;
+  }
+  .video-bottom.bar-hidden { opacity: 0; pointer-events: none; }
+  .video-bottom .frame-num { color: var(--strong); }
+  /* The bar keeps its two slim rows over the picture — scrub above, controls
+     and the angle row side by side — so the picture keeps its full size. */
+  .video-bottom {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 4px 8px;
+  }
+  .video-scrub { grid-column: 1 / -1; }
+  .video-controls { grid-column: 1; }
+  .video-angles { grid-column: 2; }
+  .video-bottom > .message { grid-column: 1 / -1; }
+}
+
+/* ── The video window's own gestures: a swipe down closes it, a tap toggles
+   play/pause. The picture, its title and the pair around them are the touch
+   surface; the scrub bar, its buttons and pills keep their own touch
+   behaviour (app.js starts no gesture on them, and no touch-action rule
+   touches them, so the scrubber still drags). touch-action none on the
+   picture keeps the browser from scrolling the page or starting Safari's
+   pull-to-refresh under a swipe; the page behind is scroll-locked anyway
+   (html.page-locked) and carries overscroll-behavior none. ── */
+.video-modal .modal-card {
+  position: relative;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.video-modal video,
+.video-pair,
+.video-title {
+  touch-action: none;
+}
+/* The spring home when a swipe is released short: the script turns the
+   transition on for the return and clears it once the picture is home. */
+.video-modal .swipe-spring {
+  transition: transform 0.3s ease-out, opacity 0.3s ease-out;
+}
+/* The brief play/pause flash in the middle of the picture after a tap: one
+   static node, the icon drawn in CSS (a triangle for play, two bars for
+   pause) and the pop a keyframe animation — no markup is ever injected. */
+.video-flash {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 3;
+  width: 88px;
+  height: 88px;
+  margin: -44px 0 0 -44px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--video-bg) 55%, transparent);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.video-flash.show { animation: video-flash-pop 0.62s ease-out both; }
+@keyframes video-flash-pop {
+  0% { opacity: 0; transform: scale(0.8); }
+  16% { opacity: 1; transform: scale(1); }
+  70% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(0.92); }
+}
+.video-flash::before { content: ""; display: block; }
+.video-flash.flash-play::before {
+  width: 0;
+  height: 0;
+  margin-left: 7px;
+  border-top: 17px solid transparent;
+  border-bottom: 17px solid transparent;
+  border-left: 28px solid var(--video-ink);
+}
+.video-flash.flash-pause::before {
+  width: 26px;
+  height: 30px;
+  background: linear-gradient(90deg, var(--video-ink) 0 9px, transparent 9px 17px, var(--video-ink) 17px 26px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .video-modal .swipe-spring { transition: none; }
+  .video-flash.show { animation-name: video-flash-fade; }
+}
+@keyframes video-flash-fade {
+  0% { opacity: 0; }
+  15% { opacity: 1; }
+  70% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+.transport { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.frame-label { display: block; color: var(--muted); font-size: 13px; margin: 10px 0 3px; }
+/* The UA margin on ranges would push a 100%-wide slider past the card. */
+input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: var(--accent); }
+
+/* ── Tablet / desktop: two cards side by side, tiles 4 across, video uses
+   the screen ── */
+@media (min-width: 700px) {
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .last-shot .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  video { max-height: 70vh; max-height: 70dvh; }
+}
+/* Tablet portrait: 2 columns x 4 rows so the tiles fill the height. */
+@media (min-width: 700px) and (orientation: portrait) {
+  .last-shot .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* The four monitor buttons stay on one row at tablet-portrait widths. */
+  .button-row.small .button { flex: 1 1 0; min-width: 0; padding: 6px 4px; font-size: 14px; }
+}
+/* Three cards in two columns: Putting takes the whole second row instead of
+   leaving an empty cell beside it. */
+@media (min-width: 700px) {
+  .grid > #putting-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+/* No shot yet: the Last Shot card is only as tall as its message. */
+.last-shot.empty { flex: 0 0 auto; }
+.last-shot.empty .metrics { min-height: 0; flex: 0 0 auto; }
+/* Large iPads use the width instead of leaving margins. */
+@media (min-width: 1300px) {
+  .screen { max-width: 1320px; }
+}
+
+/* ── Portrait phone: bottom tab bar, compact status, 2x4 tiles ── */
+@media (orientation: portrait) and (max-width: 560px) {
+  body {
+    padding-left: max(8px, var(--safe-left));
+    padding-right: max(8px, var(--safe-right));
+  }
+  .card { padding: 8px; margin-bottom: 8px; }
+  /* Clear separation between the cards, about half what the stacking
+     margins and the grid gap used to add together. */
+  .grid { gap: 10px; margin-bottom: 10px; }
+  /* Compact, coloured status lines. */
+  .status-banner { font-size: 13px; padding: 4px 8px; margin-bottom: 5px; }
+  .pills { gap: 5px; }
+  .button-row.small { gap: 6px; }
+  /* Buttons wrap in one or two rows, never stacked full-width. */
+  .button-row.small .button { flex: 1 1 auto; min-width: 0; padding: 6px 8px; font-size: 15px; }
+  /* Last Shot stays the focus: 2x4 tiles, big numbers, no scroll for the key rows.
+     The row floor keeps a tile a readable one-line tile when the page is short:
+     below it the grid would crush the tiles into slivers no layout can save. */
+  .last-shot .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; grid-auto-rows: minmax(30px, 1fr); }
+  /* The page scrolls for what does not fit instead of crushing: the cards
+     keep their room and the tiles keep the floor, so a squeezed page shows
+     whole tiles it can scroll to — the landscape rule's own trade — while a
+     roomy page still fits without scrolling. */
+  #page-home > .grid, #page-home > .last-shot { flex-shrink: 0; }
+  .metric { padding: 5px 7px; }
+  .metric-label { font-size: 11px; }
+  .tab { flex: 1 1 0; min-height: 46px; padding: 8px 4px; }
+  .card-level-button { font-size: 13px; padding: 6px 8px; }
+  .shot-row { grid-template-columns: minmax(0, 1fr); }
+  .shot-videos { justify-content: flex-start; }
+  .setting-row { grid-template-columns: minmax(0, 1fr); }
+  /* The equal-width video buttons stay on one line at phone widths. */
+  #last-videos .video-btn { font-size: 13px; padding: 6px 8px; }
+  .video-btn small.no-video { font-size: 10px; margin-left: 4px; }
+  /* The key tiles stay clear of the fixed tab bar. */
+  .last-shot .card-head { margin-bottom: 4px; }
+  .last-shot .metrics { gap: 4px; }
+  video { max-height: 46vh; max-height: 46dvh; }
+}
+
+/* ── Landscape phone: one slim row of three cards, whole Last Shot tiles,
+   safe L/R/B ── */
+@media (orientation: landscape) and (max-height: 500px) {
+  :root { --tabbar: 50px; }
+  body {
+    padding-left: max(8px, var(--safe-left));
+    padding-right: max(8px, var(--safe-right));
+    padding-bottom: calc(max(8px, var(--safe-bottom)) + var(--tabbar));
+  }
+  .card { padding: 8px; margin-bottom: 8px; }
+  /* Three cards side by side: one row, so Last Shot keeps the screen. */
+  .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 6px; }
+  .status-banner { font-size: 13px; padding: 3px 8px; margin-bottom: 4px; }
+  .pills { gap: 4px; }
+  .pill { font-size: 11px; padding: 2px 7px; }
+  .button-row.small { gap: 5px; }
+  /* Slim buttons, one row of four where possible, still 44px targets. */
+  .button-row.small .button { min-height: 44px; padding: 4px 6px; font-size: 13px; flex: 1 1 0; min-width: 0; }
+  /* Slimmer chrome so the key tiles stay above the fold. */
+  .card { padding: 6px; margin-bottom: 5px; }
+  .card-head { margin-bottom: 3px; }
+  .card-head h2 { font-size: 14px; }
+  .status-banner { margin-bottom: 3px; }
+  .last-shot .card-head { margin-bottom: 2px; }
+  /* Last Shot wins the space the cards do not use, but never shrinks below
+     whole readable tiles: the page scrolls for what is left instead of
+     squeezing the numbers into slivers. */
+  #app { min-height: 0; }
+  .last-shot { margin-bottom: 0; flex: 0 0 auto; }
+  .last-shot .metrics {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    flex: 0 0 auto;
+    grid-auto-rows: minmax(64px, auto);
+  }
+  .metric { padding: 3px 6px; }
+  .metric-value { line-height: 1; font-size: clamp(18px, min(16cqw, 10vh), 40px); }
+  .metric-label { font-size: 9px; }
+  .metric-unit { font-size: 11px; }
+  /* The bar stays at the bottom, slimmer: icons inline beside the labels. */
+  .tab { min-height: 40px; padding: 4px 8px; flex-direction: row; }
+  .tab svg { width: 20px; height: 20px; }
+  .card-level-button { font-size: 13px; }
+}
+
+/* The video window's own layout lives above (.video-modal): the whole
+   viewport, picture first, scrub bar and one slim control row under it,
+   overlaying the picture on a short landscape phone. */
+
+/* ── Very narrow (320px) and large-text: keep everything on one column ── */
+@media (max-width: 360px) {
+  .grid { grid-template-columns: minmax(0, 1fr); }
+  .last-shot .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* Two buttons per row at most, never stacked full-width. */
+  .button-row.small .button { flex: 1 1 40%; }
+  .speeds { flex-wrap: wrap; }
+  .card { padding: 7px; margin-bottom: 7px; }
+  .metric { padding: 4px 6px; }
+  .metric-value { font-size: clamp(18px, min(24cqw, 9vh), 40px); }
+  .status-banner { font-size: 12px; padding: 3px 7px; }
+}
+
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+
+/* The automatic-video pair: both clips side by side when the window is wide. */
+.video-pair {
+  display: flex;
+  gap: 4px;
+  width: 100%;
+  /* Grow into the space between the title and the controls, and centre the
+     picture in it: on a tall phone the lower half is no longer empty black. */
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: center;
+}
+.video-pair video {
+  flex: 1 1 0;
+  min-width: 0;
+  width: 100%;
+  max-height: 100%;
+}
+
+/* The confirm dialog a settings row marked "confirm" opens before its write. */
+.confirm-card { width: min(100%, 420px); display: grid; gap: 12px; }
+.confirm-buttons { display: flex; gap: 8px; justify-content: flex-end; }
+
+/* The pairing code: big, centred digits on the numeric keypad. */
+#pair-code {
+  font-size: 26px;
+  letter-spacing: 6px;
+  text-align: center;
+}
+
+/* ── Item J: the settings page — search, collapsible sections, two columns,
+   restore buttons and the value lists (the Last Shot window's and the two
+   Home cards', one component for all three). ─────────────────────────────── */
+.settings-search {
+  width: 100%;
+  min-height: 44px;
+  margin: 4px 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 16px;
+}
+.settings-form {
+  display: grid;
+  /* Two columns once there is room for two; one column below that. */
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 0 24px;
+  align-items: start;
+}
+.setting-section {
+  /* The form is a grid, so these margins do not collapse: 5 + 5 is the
+     clear separation between two sections, about half of what they were. */
+  margin: 5px 0;
+  min-width: 0;
+}
+.section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-weight: 700;
+  font-size: 16px;
+  text-align: left;
+  cursor: pointer;
+}
+.section-arrow {
+  width: 14px;
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+.section-count {
+  margin-left: auto;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 13px;
+}
+.section-body { padding: 4px 2px 8px; }
+.setting-row.wide {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+.value-list {
+  display: grid;
+  gap: 2px;
+  margin-top: 6px;
+  min-width: 0;
+}
+.value-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  border-bottom: 1px solid var(--border);
+  padding: 2px 0;
+}
+.value-item:last-child { border-bottom: 0; }
+.value-item input[type="checkbox"] {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+}
+.value-item label {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--strong);
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.value-move, .value-big {
+  min-height: 38px;
+  min-width: 42px;
+  flex: 0 0 auto;
+  font-size: 15px;
+}
+.reset-button {
+  min-height: 38px;
+  margin-top: 6px;
+  justify-self: start;
+  font-size: 14px;
+}
+
+/* ── App update (K5): the card's notes and the full-screen progress ─────── */
+.update-notes {
+  margin: 6px 0 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.update-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--video-bg) 82%, transparent);
+  padding: 24px;
+}
+.update-overlay[hidden] {
+  display: none;
+}
+.update-overlay-card {
+  width: min(420px, 100%);
+  padding: 22px 20px;
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--text);
+  text-align: center;
+}
+.update-overlay-card h2 {
+  margin: 0 0 10px;
+  font-size: 18px;
+}
+.update-overlay-card p {
+  margin: 0 0 14px;
+  font-size: 14px;
+  min-height: 20px;
+}
+.update-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--strong) 14%, transparent);
+  overflow: hidden;
+}
+.update-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 4px;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+.update-bar-fill.indeterminate {
+  width: 40%;
+  animation: update-slide 1.2s ease-in-out infinite;
+}
+@keyframes update-slide {
+  0% {
+    margin-left: -40%;
+  }
+  100% {
+    margin-left: 100%;
+  }
+}
+
+/* Checkbox rows: the label gets the room, the little box stays out of it. */
+.setting-row.check {
+  grid-template-columns: minmax(0, 1fr);
+}
+.setting-row.check .check-row label,
+.setting-row.check .check-row span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* ── The device's own look: focus, disabled text and the "This device"
+   block. The level the page resolved to rides on <html data-level> (the
+   read model's own level names), so Strong and High thicken the focus ring
+   and High draws it in the palette's border colour — the desktop's border
+   stroke, without a single colour decided here. ─────────────────────────── */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+html[data-level="strong"] :focus-visible { outline-width: 3px; }
+html[data-level="high"] :focus-visible { outline-color: var(--border); outline-width: 3px; }
+/* Disabled controls grey out exactly like the disabled buttons, so the
+   level's lifted text reaches them too. */
+input:disabled, select:disabled, textarea:disabled { opacity: 0.45; cursor: default; }
+.device-note {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  margin: 2px 0 10px;
+  overflow-wrap: anywhere;
+}
+
+/* ── Home card levels: Full, Compact, Dots ─────────────────────────────────
+   The level rides on <html data-cards> (app.js applies the device's pick
+   before the first paint). Full is the page as it always was. Compact keeps
+   each card's name, pills and status bar and hides its buttons; the name
+   grows an arrow and becomes the button that opens the section's popup.
+   Dots replaces the cards with one row of three coloured circles — the
+   colour each section's status bar carries — and the popup shows the whole
+   section. The popup hosts the section's real card, so these rules stay
+   scoped to .grid: what moves into the popup shows every control. ──────── */
+
+/* The arrow by the name: only where the name is tappable — on the page, not
+   inside the popup (the card outside .grid keeps the base rule's hidden). */
+.card-arrow { display: none; margin-left: 6px; color: var(--muted); font-size: 13px; }
+html[data-cards="compact"] .grid .card-arrow { display: inline; }
+html[data-cards="compact"] .grid .button-row.small,
+html[data-cards="compact"] .grid .choices { display: none; }
+html[data-cards="compact"] .card-title { cursor: pointer; }
+.card-title { border-radius: 6px; }
+
+/* Dots level: the row replaces the cards. */
+.card-dots { display: none; }
+html[data-cards="dots"] .grid { display: none; }
+html[data-cards="dots"] .card-dots {
+  display: flex;
+  gap: 8px;
+  justify-content: space-around;
+  align-items: stretch;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px;
+  margin-bottom: 12px;
+}
+.card-dot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 64px;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--strong);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+/* Hover is decoration only; nothing is reachable solely by hover. */
+.card-dot:hover { background: var(--hover); }
+.dot-circle {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  /* The idle grey is the status banner's own, as is every other colour. */
+  background: var(--idle);
+  border: 1px solid var(--border);
+}
+.dot-circle.ok { background: var(--ok); border-color: var(--ok); }
+.dot-circle.warn { background: var(--warn); border-color: var(--warn); }
+.dot-circle.danger { background: var(--danger); border-color: var(--danger); }
+.dot-circle.connecting { background: var(--idle); }
+
+/* The popup: one section's card, the viewport's width at most, the page's
+   card chrome kept (the host is bare) and the card's own controls scrolling
+   inside it when it is taller than the screen. */
+.card-popup .modal-card {
+  width: min(100%, 560px);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+.card-popup-host { overflow-y: auto; min-height: 0; }
+.card-popup-host > .card { margin-bottom: 0; }
+/* The X has its own row at the top of the popup, right-aligned: it never
+   sits over the card's own rows — the status bar included — at any size. */
+.card-popup-x {
+  align-self: flex-end;
+  margin: 0 6px 6px 0;
+  min-width: 40px;
+  min-height: 40px;
+  border: 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--video-bg) 35%, transparent);
+  color: var(--video-ink);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+/* A confirm opened from inside the popup (a write it carries) sits above
+   it, like every other confirm. */
+#confirm-dialog { z-index: 58; }
+
+/* ── The redesigned Settings: the main list and the pages ─────────────────
+   The shell is the list pane and the page pane; from 700 px up both show
+   side by side (the selected row highlighted), below that one takes the
+   whole shell and the browser's Back walks the history. Rows are inset
+   grouped cards with a heading and a one-line footnote; every colour comes
+   from the theme's variables, so light mode and every contrast level stay
+   readable. ─────────────────────────────────────────────────────────────── */
+.settings-shell { display: flex; align-items: stretch; min-height: 0; flex: 1 1 auto; }
+/* Each pane scrolls inside the shell, like the mockup: the document (and
+   with it the status area and the bottom bar) stays put. */
+.settings-pane { min-width: 0; overflow-y: auto; min-height: 0; }
+.settings-col { max-width: 640px; margin: 0 auto; min-width: 0; padding-bottom: 24px; }
+#settings-list-pane { flex: 1 1 auto; }
+#settings-detail-pane { flex: 1 1 auto; }
+/* The Back bar sticks to the top of the detail pane: the pane starts below
+   the safe-area padding, so the sticky bar never sits under a notch. */
+.settings-nav {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--surface);
+}
+
+@media (min-width: 700px) {
+  #settings-list-pane {
+    flex: 0 0 320px;
+    max-width: 320px;
+    border-right: 1px solid var(--border);
+    padding-right: 12px;
+  }
+  #settings-detail-pane { flex: 1 1 auto; padding-left: 16px; }
+  .settings-shell.split .settings-col { margin: 0; }
+  .settings-shell.split .settings-title { text-align: left; }
+}
+
+/* The search box: one rounded field with the magnifier in front. */
+.settings-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--card);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 10px 0 4px;
+}
+.settings-search-wrap svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.settings-search-wrap .settings-search {
+  flex: 1;
+  min-width: 0;
+  min-height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+}
+.settings-search-wrap .settings-search:focus { outline: none; }
+
+/* The list and the page rows. */
+.set-gap { height: 10px; }
+.set-head {
+  font-size: 13px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 18px 16px 6px;
+}
+.set-group { background: var(--card); border-radius: 12px; overflow: hidden; }
+.set-foot { font-size: 13px; color: var(--muted); padding: 7px 16px 0; overflow-wrap: anywhere; }
+.set-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 14px 8px 16px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  text-align: left;
+  cursor: pointer;
+}
+.set-group .set-row + .set-row,
+.set-group .setting-row + .setting-row { border-top: 1px solid var(--border); }
+.set-row.sel { background: var(--accent); }
+.set-row.sel .set-name, .set-row.sel .set-row-name { color: var(--on-accent); }
+.set-row.sel .set-sub, .set-row.sel .set-chev { color: var(--on-accent); opacity: 0.85; }
+.set-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  background: var(--button);
+}
+.set-icon svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: var(--strong);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.set-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.set-name { color: var(--strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.set-sub {
+  display: block;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.set-chev { color: var(--muted); font-size: 22px; line-height: 1; margin-left: auto; }
+.set-row-name { flex: 1; min-width: 0; color: var(--strong); overflow-wrap: break-word; }
+.set-note { flex-basis: 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+/* The compact locked / HTTPS-only row: the short reason on the right. */
+.set-locked { margin-left: auto; color: var(--muted); font-size: 14px; }
+.set-plain {
+  color: var(--muted);
+  font-size: 15px;
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.set-plain-wrap { margin-left: auto; min-width: 0; max-width: 55%; }
+.set-value-link {
+  background: transparent;
+  border: 0;
+  color: var(--accent);
+  font: inherit;
+  font-size: 15px;
+  min-height: 44px;
+  min-width: 44px;
+  cursor: pointer;
+}
+/* The category squares: coloured rounded tiles with the glyph in the
+   theme's on-accent colour, as the mockup. */
+.set-icon svg { stroke: var(--on-accent); }
+.cat-phone { background: var(--cat-device); }
+.cat-radar { background: var(--cat-monitor); }
+.cat-sim { background: var(--cat-sim); }
+.cat-putt { background: var(--cat-putt); }
+.cat-play { background: var(--cat-replay); }
+.cat-chart { background: var(--cat-lastshot); }
+.cat-home { background: var(--cat-home); }
+.cat-folder { background: var(--cat-storage); }
+.cat-gear { background: var(--cat-app); }
+.cat-tool { background: var(--cat-adv); }
+/* Light mode: deeper hues so the white glyph and the tile keep their
+   contrast on a light page; the high contrast level outlines the tile. */
+html[data-dark="0"] {
+  --state-ink: var(--strong);
+  --cat-device: #59606f;
+  --cat-monitor: #2273c0;
+  --cat-sim: #6a4bc4;
+  --cat-putt: #23854b;
+  --cat-replay: #c04334;
+  --cat-lastshot: #bf7820;
+  --cat-home: #178783;
+  --cat-storage: #3d57c4;
+  --cat-app: #59606f;
+  --cat-adv: #474d59;
+}
+html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
+
+/* A choice row: the value as plain dim text with the small up/down
+   chevron; the native select is transparent over the whole row, so the
+   row is the tap target and the picker is still the native one. */
+.set-row, .setting-row { position: relative; }
+.set-row select, .setting-row select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+.set-row .reset-round, .setting-row .reset-round { position: relative; z-index: 2; }
+.set-row:has(select:focus-visible), .setting-row:has(select:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.set-value {
+  margin-left: auto;
+  max-width: 55%;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The unit beside a number ("10 s", "98 %", "1080 px"): dim like the
+   value, always shown, the mockup's way. */
+.set-unit {
+  flex: none;
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 15px;
+  white-space: nowrap;
+}
+.set-chev-pick {
+  flex: none;
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.set-chev-pick::before { content: "▴"; }
+.set-chev-pick::after { content: "▾"; }
+/* Number and text rows: a plain right-aligned value until focused. */
+.set-row input[type="number"], .set-row input[type="text"] {
+  margin-left: auto;
+  width: 120px;
+  max-width: 48%;
+  min-width: 60px;
+  text-align: right;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--muted);
+  padding: 6px 8px;
+  /* A long value ends in an ellipsis, never mid-word, until it is focused. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.set-row input[type="number"]:focus, .set-row input[type="text"]:focus {
+  background: var(--panel);
+  border-color: var(--border);
+  color: var(--text);
+}
+.set-row input:disabled, .set-row select:disabled { opacity: 0.55; }
+
+/* The switch: a bool row's control, the theme's accent when on. */
+.set-switch {
+  width: 51px;
+  height: 31px;
+  border-radius: 16px;
+  background: var(--border);
+  position: relative;
+  flex: none;
+  border: 0;
+  cursor: pointer;
+  margin-left: auto;
+  padding: 0;
+}
+.set-switch:after {
+  content: "";
+  position: absolute;
+  width: 27px;
+  height: 27px;
+  border-radius: 50%;
+  background: var(--on-accent);
+  top: 2px;
+  left: 2px;
+  box-shadow: 0 2px 4px color-mix(in srgb, var(--video-bg) 40%, transparent);
+  transition: left 0.15s;
+}
+.set-switch.on { background: var(--accent); }
+.set-switch.on:after { left: 22px; }
+.set-switch:disabled { opacity: 0.55; }
+
+/* The ↺ that puts a changed row back: at least a 44 px touch target. */
+.reset-round {
+  min-width: 44px;
+  min-height: 44px;
+  background: transparent;
+  border: 0;
+  color: var(--accent);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  flex: none;
+}
+
+/* The three-way segmented control. */
+.set-segment-wrap { margin: 4px 0 12px; }
+.segmented { display: flex; background: var(--card); border-radius: 10px; padding: 3px; }
+.segmented .seg {
+  flex: 1;
+  text-align: center;
+  padding: 8px 6px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  min-height: 40px;
+}
+.segmented .seg.selected { background: var(--hover); color: var(--strong); font-weight: 600; }
+.segmented .seg:disabled { opacity: 0.55; }
+
+/* The value lists: Shown in order with a drag handle, Hidden below. */
+.value-editor { margin: 0; }
+.value-list { display: block; margin: 0; }
+.vl-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 6px 14px;
+}
+.value-list .vl-row + .vl-row { border-top: 1px solid var(--border); }
+.vl-dot {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 0;
+  color: var(--on-accent);
+  font-size: 17px;
+  line-height: 1;
+  font-weight: 700;
+  flex: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.vl-dot.minus { background: var(--danger); }
+.vl-dot.plus { background: var(--ok); }
+.vl-name { flex: 1; min-width: 0; color: var(--strong); overflow-wrap: anywhere; }
+.vl-big {
+  border: 1px solid var(--border);
+  background: var(--button);
+  color: var(--text);
+  border-radius: 8px;
+  min-height: 32px;
+  min-width: 44px;
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  flex: none;
+}
+.vl-big.selected { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.vl-drag {
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  min-width: 44px;
+  min-height: 44px;
+  cursor: grab;
+  touch-action: none;
+  flex: none;
+}
+.vl-row.dragging { background: var(--hover); }
+.vl-row.flash, .set-row.flash { background: var(--accent); }
+.vl-row.flash .vl-name, .set-row.flash .set-row-name { color: var(--on-accent); }
+
+/* The page's nav: the Back named after the parent, the title beside it. */
+.settings-nav { display: flex; align-items: center; gap: 10px; min-height: 56px; }
+.settings-back {
+  background: transparent;
+  border: 0;
+  color: var(--accent);
+  font: inherit;
+  font-size: 17px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  min-width: 44px;
+  cursor: pointer;
+  flex: none;
+}
+.settings-back-arrow { font-size: 28px; font-weight: 300; margin-top: -4px; }
+.settings-title { flex: 1; text-align: center; color: var(--strong); font-size: 22px; }
+
+/* Short landscape: compact rows, the summaries hidden. */
+@media (orientation: landscape) and (max-height: 500px) {
+  .set-head { padding-top: 12px; }
+  .set-gap { height: 6px; }
+  .set-row { min-height: 40px; }
+  #settings-list .set-sub { display: none; }
+  .set-icon { width: 26px; height: 26px; }
+  .settings-nav { min-height: 44px; }
+  .settings-title { font-size: 19px; }
+}
+
+/* ── The Remote tab ──────────────────────────────────────────────────────
+   The mockup's rules: the cards fill their area (the aim pad a strip at
+   the bottom upright, the right half sideways), theme colours only, the
+   safe areas on all four sides, and the sheet edits one card. */
+#page-remote { overflow: hidden; display: flex; flex-direction: column; padding: 0; }
+.remote-top {
+  /* The body already carries the safe areas and the tab bar: adding them
+     here again doubled the insets and pushed the cards off the screen. */
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 14px;
+  flex: none;
+}
+.remote-sel {
+  background: var(--card); border: 0; border-radius: 10px; padding: 8px 12px;
+  font: inherit; font-weight: 600; color: var(--strong); cursor: pointer;
+  max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.remote-sel small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.remote-btn {
+  margin-left: auto; color: var(--accent); font: inherit; font-weight: 600;
+  background: none; border: 0; padding: 8px 6px; cursor: pointer;
+}
+.remote-btn.fill { background: var(--accent); color: var(--on-accent); border-radius: 10px; padding: 8px 16px; }
+.remote-notice {
+  margin: 0 calc(14px + var(--safe-right)) 8px calc(14px + var(--safe-left));
+  font-size: 12px; border: 1px solid var(--warn); color: var(--warn);
+  border-radius: 10px; padding: 7px 10px; flex: none;
+}
+.remote-body {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+  padding: 0 14px 8px 14px;
+  overflow: hidden; position: relative;
+}
+.remote-off { margin: auto; text-align: center; color: var(--muted); font-size: 14px; padding: 20px; }
+/* Upright: the groups fill the column; the aim pad sits last and taller. */
+.remote-fit { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.remote-g { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.remote-g.aim { flex: 3.1; }
+.remote-head {
+  font-size: 12px; color: var(--muted); text-transform: uppercase;
+  letter-spacing: .5px; margin: 6px 2px 4px; flex: none;
+}
+.remote-grid {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+  grid-auto-rows: minmax(0, 1fr); flex: 1; min-height: 0;
+}
+.remote-dpad {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+  grid-auto-rows: minmax(0, 1fr); flex: 1; min-height: 0;
+}
+.remote-dpad .rcard:nth-child(1) { grid-column: 2; }
+.remote-dpad .rcard:nth-child(2) { grid-column: 1; grid-row: 2; }
+.remote-dpad .rcard:nth-child(3) { grid-column: 2; grid-row: 2; }
+.remote-dpad .rcard:nth-child(4) { grid-column: 3; grid-row: 2; }
+.remote-dpad .rcard:nth-child(5) { grid-column: 2; grid-row: 3; }
+.rcard {
+  background: var(--card); border: 0; border-radius: 14px; padding: 0;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 4px; font: inherit; font-size: 12px; color: var(--strong);
+  position: relative; text-align: center; min-width: 0; cursor: pointer;
+  touch-action: none; overflow: hidden;
+}
+.rcard.w { grid-column: span 2; }
+.rcard svg {
+  width: 26px; height: 26px; fill: none; stroke: currentColor;
+  stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex: none;
+}
+.rcard .rc-lbl { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; }
+.rcard.acc svg { color: var(--accent); }
+.rcard.ok svg { color: var(--ok); }
+.rcard.warn svg { color: var(--warn); }
+.rcard .rc-tag {
+  position: absolute; top: 5px; right: 7px; font-size: 9px;
+  color: var(--muted); text-transform: uppercase;
+}
+.rcard.changed:before {
+  content: ""; position: absolute; left: 8px; top: 8px; width: 9px; height: 9px;
+  border-radius: 50%; background: var(--warn);
+}
+/* Sideways: the flow fills the left half, the aim pad the right. */
+.remote-land {
+  flex: 1; min-height: 0; display: grid;
+  grid-template-columns: 1fr 1fr; grid-template-rows: minmax(0, 1fr); gap: 16px;
+}
+/* Edit mode: dashed outlines and the corner the resize drag starts from. */
+.remote-edit .rcard { outline: 1.5px dashed var(--muted); outline-offset: -1px; }
+.remote-edit .rcard:after {
+  content: ""; position: absolute; right: 5px; bottom: 5px; width: 10px; height: 10px;
+  border-right: 3px solid var(--muted); border-bottom: 3px solid var(--muted);
+  border-radius: 0 0 5px 0;
+}
+/* The landscape phone keeps the rows compact, like the mockup's .short:
+   at 390 px of height the rows are a few pixels deep, so the icons and the
+   labels shrink to what fits without clipping. */
+@media (max-height: 500px) {
+  .remote-grid, .remote-dpad { gap: 4px; }
+  /* Compact cards sit side by side — icon left of the label, centred with
+     padding — never a column crammed at the card bottom. */
+  .rcard {
+    flex-direction: row; align-items: center; justify-content: center;
+    gap: 4px; padding: 4px 6px; font-size: 9px; line-height: 1.2;
+  }
+  .rcard svg { width: 14px; height: 14px; }
+  .rcard .rc-lbl { padding: 0; }
+  .rcard .rc-lbl { padding: 0 2px; }
+  .rcard .rc-tag { font-size: 8px; top: 3px; right: 4px; }
+  .remote-head { margin: 2px 2px 1px; font-size: 9px; line-height: 1.2; }
+}
+/* The sheet: a full-screen editor over the page. */
+.remote-sheet {
+  position: absolute; inset: 0; background: var(--surface); z-index: 30;
+  padding: 0 14px 14px calc(14px + var(--safe-left)); overflow-y: auto;
+}
+.remote-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 0; font-weight: 600; color: var(--strong); gap: 8px;
+}
+.remote-bar button { color: var(--accent); background: none; border: 0; font: inherit; font-weight: 500; cursor: pointer; padding: 4px 2px; }
+.remote-bar b { color: var(--strong); }
+.remote-group { background: var(--card); border-radius: 12px; margin-bottom: 10px; overflow: hidden; }
+.remote-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  min-height: 44px; margin-left: 14px; padding-right: 12px;
+}
+.remote-row + .remote-row { border-top: 1px solid var(--border); }
+.remote-row .rc-name { color: var(--text); }
+.remote-row .rc-val { color: var(--muted); display: flex; align-items: center; gap: 8px; }
+.remote-row .rc-val button { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 4px 2px; }
+.remote-row .rc-val .rc-dim { color: var(--muted); }
+.remote-seg { display: flex; background: var(--button); border-radius: 10px; padding: 3px; font-size: 13px; }
+.remote-seg button { border: 0; background: transparent; color: var(--text); font: inherit; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+.remote-seg button.on { background: var(--card); font-weight: 600; color: var(--strong); }
+.remote-dots { display: flex; gap: 8px; align-items: center; }
+.remote-dot { width: 20px; height: 20px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; }
+.remote-dot.sel { outline: 2px solid var(--strong); outline-offset: 2px; }
+.remote-note { font-size: 12px; color: var(--muted); padding: 0 6px 10px; }
+.remote-icons { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+.remote-icons .rcard { height: 62px; font-size: 10px; }
+/* The layout picker: one row per layout, the mark at the right. */
+.remote-li {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 12px; border-radius: 10px; cursor: pointer; border: 0;
+  background: transparent; color: var(--strong); font: inherit; width: 100%;
+}
+.remote-li.on { background: var(--accent); color: var(--on-accent); }
+.remote-li small { opacity: .7; }
+.remote-li .rc-tools { display: flex; gap: 4px; }
+.remote-li .rc-tools button { background: none; border: 0; color: inherit; opacity: .8; font: inherit; cursor: pointer; padding: 4px; }
+
+/* Changed rows (the reset redesign): the accent bar at the left edge,
+   painted so nothing shifts, and the line the name tap opens under the
+   row with the default and the Reset. The bar continues through the line
+   because the line wraps inside the row. */
+.set-row.changed { position: relative; }
+.set-row.changed:before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0;
+  width: 3px; background: var(--accent);
+}
+.set-name-btn {
+  background: none; border: 0; font: inherit; color: inherit;
+  text-align: left; cursor: pointer; padding: 0; margin: 0;
+  min-height: 44px; display: flex; align-items: center;
+}
+.set-name-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.set-reset-line {
+  flex-basis: 100%; display: flex; align-items: center;
+  justify-content: space-between; gap: 10px;
+  padding: 6px 2px 8px 0; border-top: 1px solid var(--border);
+}
+.set-reset-default { color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+.set-reset-btn {
+  background: none; border: 0; color: var(--accent); font: inherit;
+  cursor: pointer; min-height: 44px; padding: 4px 10px; flex: none;
+}
+
+/* ── Design style presets (html[data-style], the PC's or this phone's own) ──
+   Each style moves only tokens: radii, hairline width, card padding and
+   gap, numeral style and the card's lift. Liquid Slate is the default. */
+html[data-style="nordic-precision"] {
+  --r-card: 6px; --r-ctl: 6px; --hair: 1px; --pad-card: 12px; --gap-card: 10px;
+  --numeral: tabular-nums;
+}
+html[data-style="tour-broadcast"] {
+  --r-card: 4px; --r-ctl: 4px; --hair: 2px; --pad-card: 14px; --gap-card: 10px;
+  --numeral: tabular-nums;
+}
+html[data-style="obsidian-glass"] {
+  --r-card: 18px; --r-ctl: 14px; --hair: 1px; --pad-card: 14px; --gap-card: 14px;
+  --numeral: proportional-nums;
+  --card-shadow: 0 8px 28px var(--glass-shadow);
+}
+html[data-style="soft-studio"] {
+  --r-card: 22px; --r-ctl: 16px; --hair: 0px; --pad-card: 16px; --gap-card: 16px;
+  --numeral: proportional-nums;
+  --card-shadow: 0 6px 20px var(--glass-shadow);
+}
+html[data-style="tactical-pro"] {
+  --r-card: 2px; --r-ctl: 2px; --hair: 1px; --pad-card: 8px; --gap-card: 8px;
+  --numeral: tabular-nums slashed-zero;
+}
+html[data-style] .card {
+  border-width: var(--hair);
+  border-radius: var(--r-card);
+  padding: var(--pad-card);
+  box-shadow: var(--card-shadow);
+}
+html[data-style] .grid { gap: var(--gap-card); }
+html[data-style] .button, html[data-style] .tab { border-radius: var(--r-ctl); }
+html[data-style] .metric-value, html[data-style] .status-banner, html[data-style] .pill {
+  font-variant-numeric: var(--numeral);
+}
+html[data-style] .status-banner { border-radius: var(--r-ctl); }
+
+/* ── Apple Liquid Glass: frosted cards, a floating pill tab bar and a
+   specular hairline along the top edge. On for the glass styles
+   (html[data-glass="1"], set by app.js). Every colour is a palette token. */
+html[data-glass="1"] { --tabbar: 78px; }
+html[data-glass="1"] .card {
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border-color: var(--glass-edge);
+  box-shadow: inset 0 1px 0 var(--glass-edge), var(--card-shadow);
+}
+html[data-glass="1"] .tabbar {
+  left: max(12px, var(--safe-left));
+  right: max(12px, var(--safe-right));
+  bottom: max(8px, var(--safe-bottom));
+  padding: 5px 8px;
+  border: 1px solid var(--glass-edge);
+  border-radius: 999px;
+  background: var(--glass-bg-strong);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: inset 0 1px 0 var(--glass-edge), 0 10px 30px var(--glass-shadow);
+}
+html[data-glass="1"] .tab { border-radius: 999px; }
+html[data-glass="1"] .tab.selected { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+@media (max-height: 500px) {
+  html[data-glass="1"] { --tabbar: 62px; }
+}
+/* The clean opaque fallback: a device that asks for less transparency, or a
+   browser without backdrop-filter, gets solid palette surfaces. */
+@media (prefers-reduced-transparency: reduce) {
+  html[data-glass="1"] {
+    --glass-bg: var(--card);
+    --glass-bg-strong: var(--panel);
+    --glass-edge: var(--border);
+  }
+  html[data-glass="1"] .card, html[data-glass="1"] .tabbar {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  html[data-glass="1"] {
+    --glass-bg: var(--card);
+    --glass-bg-strong: var(--panel);
+    --glass-edge: var(--border);
+  }
+}

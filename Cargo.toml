@@ -1,0 +1,169 @@
+[package]
+name = "mlm2pro-bt-app"
+version = "2.0.0"
+edition = "2021"
+description = "Cross-platform Bluetooth connector for Rapsodo MLM2PRO to GSPro / OpenConnect API"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "web_screen_reader", "x11", "wayland"] }
+egui = "0.31"
+egui_extras = "0.31"
+btleplug = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "fs"] }
+# Local tablet web server (`src/web/`). HTTP/1 and the server only: no TLS,
+# no OpenSSL, and the HTTP/2 stack stays out of the binary.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "tokio"] }
+http-body-util = "0.1"
+# Pairing QR in the desktop Settings page. The encoder alone is used; no image
+# backend, because the matrix is drawn into an egui texture directly.
+qrcode = { version = "0.15", default-features = false }
+# Constant-time session-token comparison.
+subtle = "2"
+# TLS for the phone page on the same port as HTTP (ITEM I): rustls on ring
+# (the provider reqwest already uses; no OpenSSL, no aws-lc, no cmake) and
+# rcgen on ring for the self-made certificate.
+# The crate's default provider is aws-lc; this app pins ring on both crates.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# default-features off: the crate's default is the aws-lc provider, and this
+# app pins ring (no aws-lc, no cmake, no OpenSSL).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# Certificate validity windows (`src/web/cert.rs`), same major as rcgen uses.
+time = "0.3"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+crypto_box = { version = "0.9", default-features = false, features = ["std", "salsa20", "rand_core"] }
+uuid = "1"
+hex = "0.4"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["clock"] }
+rand = "0.8"
+dirs = "6"
+open = "5"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+# Raw-deflate inflate for the `9002 MLMRiffReady` Impact Vision zip
+# (`src/launch_monitor/mlm2pro/riff.rs`) and gzip for the self-updater
+# (`src/updates.rs`). Both are part of flate2's default features.
+flate2 = "1"
+# Checksums of the self-updater (`src/updates.rs`).
+sha2 = "0.10"
+anyhow = "1"
+log = { version = "0.4", features = ["std"] }
+nokhwa = { version = "0.10", features = ["input-native"] }
+# Already used by nokhwa; directly for decoding camera frames in a reduced size.
+mozjpeg = "0.10"
+socket2 = "0.6"
+# Network interface enumeration for the MLM2PRO USB (RNDIS) link detection
+# (`src/launch_monitor/mlm/mlm2pro/usb.rs`).
+if-addrs = "0.7"
+# Log export (`src/log_export.rs`) and, on Windows, release archives.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+# Lossless compression of the video scrubbing store (`src/video/clip.rs`).
+lz4_flex = "0.11"
+
+# Webcam settings (`src/putting_tracker/controls/linux.rs`).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# Hotkey remote key injection on Linux (src/remote/inject/): X11/XWayland
+# is XTEST straight through x11rb (below), and KDE Wayland goes through
+# enigo's libei_tokio backend (the xdg-desktop-portal RemoteDesktop/EIS
+# session — KDE Plasma 6's path; zwp_virtual_keyboard is not supported by
+# KWin, so enigo's `wayland` feature is not used). enigo's own `x11rb`
+# backend is deliberately off: its constructor builds every backend it was
+# compiled with, and the libei one can hang where no portal answers.
+# MIT license, rust-version 1.85.
+enigo = { version = "0.6", default-features = false, features = ["libei_tokio"] }
+# System tray (`src/tray.rs`): the StatusNotifierItem over D-Bus, pure Rust
+# (zbus), so no libappindicator/GTK dev package is needed on the CI runner.
+ksni = "0.3"
+
+# The MLM2PRO USB bridge helper (`src/bin/mlm2pro_usb_bridge`): a user-space
+# RNDIS driver for macOS, where the OS ships no RNDIS driver. nusb is pure
+# Rust (IOKit on macOS, no libusb); libc drives the feth/BPF ioctls.
+[target.'cfg(target_os = "macos")'.dependencies]
+nusb = "0.2"
+libc = "0.2"
+# Hotkey remote key injection on macOS (CGEvent through enigo) and the bring
+# to front (NSRunningApplication activation and the frontmost check); the
+# same major enigo already links. MIT/Apache-2.0.
+enigo = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication", "libc"] }
+
+# Window placement (`src/ui/window_place.rs`).
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+display-info = "0.5"
+# System tray (`src/tray.rs`) on Windows and macOS (the native shell icon /
+# NSStatusItem); Linux uses ksni above.
+tray-icon = { version = "0.21", default-features = false }
+
+# Listener search (`src/open_connect/discovery.rs`): the TCP listener table
+# with owner pids and the image name of a pid, on Windows. The startup system
+# line (`src/sysinfo.rs`) reads the registry for the OS, CPU and GPU names and
+# `GlobalMemoryStatusEx`/`GetLogicalProcessorInformation` for RAM and cores.
+# Version already in the lock file through other dependencies.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+# Hotkey remote key injection on Windows: SendInput scan codes
+# (KEYEVENTF_SCANCODE, the extended-key flag for the arrow keys, KEYUP ored
+# with SCANCODE), the window bring-to-front (EnumWindows/SetForegroundWindow)
+# and the administrator check (token elevation). enigo already links
+# windows-0.61 on this target, so the features unify into one crate.
+windows = { version = "0.61", features = [
+    # Pairing a unit on demand (`src/ble/bond.rs`): BluetoothLEDevice,
+    # DeviceInformationPairing and the pairing-requested event handler.
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
+    "Foundation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The WinRT async operation types the pairing request returns; btleplug
+# already links this version on Windows.
+windows-future = { version = "0.2", default-features = false }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# randr: the listener search; xtest: the hotkey remote's X11 key injection.
+x11rb = { version = "0.13", features = ["randr", "xtest"] }
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+
+# Release archives (`src/updates.rs`).
+[target.'cfg(not(windows))'.dependencies]
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Paused-time tests for the search (`tokio::time::pause`).
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+strip = true
+# Panics must unwind: `src/crash.rs` catches those of libraries, and ends the app
+# for all others.
+
+# The MLM2PRO USB bridge helper: a user-space RNDIS driver for macOS (the
+# `mlm2pro-usb` research skill and `Settings -> USB Bridge Setup` describe it).
+# macOS-only at runtime; on other systems the binary exits with a hint.
+[[bin]]
+name = "mlm2pro-usb-bridge"
+path = "src/bin/mlm2pro_usb_bridge/main.rs"

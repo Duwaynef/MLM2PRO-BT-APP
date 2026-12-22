@@ -1,0 +1,264 @@
+//! Whose unit the V3 engine runs.
+//!
+//! The V3 transports (Bluetooth, the Wi-Fi join plus the LAN data plane, and
+//! USB) are the same for every unit that speaks V3. Two drivers run them:
+//!
+//! * the MLM2XPRO driver for an MLM2XPRO (`MLM2-M2X...`);
+//! * the MLM2PRO driver for an MLM2PRO on the V3 firmware (`MLM2-M2P...`, FW
+//!   6.0.9 and later). That unit IS an MLM2PRO: the app keeps calling it one,
+//!   keeps its Alignment and Shot Replays buttons, its connection mode, its
+//!   Wi-Fi and — above all — its link cache, whose licence the unit already
+//!   holds from the MLM2PRO's earlier CoAP exchange (the 2026-12-21 log: the
+//!   MLM2XPRO cache's freshly minted profile drew `10001` code 4 "license not
+//!   recovered", while the MLM2PRO cache for the same serial had
+//!   `CoapSent: true`).
+//!
+//! [`V3Identity`] is the one place that tells the engine which driver's
+//! settings it reads and writes.
+
+use super::mode::ConnectionMode;
+use super::ball::BallType;
+use crate::launch_monitor::mlm::auto;
+use crate::launch_monitor::mlm::profile::LinkProfile;
+use crate::launch_monitor::mlm2pro::settings::BallType as ProBallType;
+use crate::settings::AppSettings;
+use std::collections::BTreeMap;
+
+/// Whose unit the V3 engine runs (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum V3Identity {
+    /// An MLM2XPRO, run by its own driver with its own settings.
+    #[default]
+    Mlm2xPro,
+    /// An MLM2PRO on the V3 firmware, run inside the MLM2PRO driver with the
+    /// MLM2PRO's settings.
+    Mlm2Pro,
+}
+
+impl V3Identity {
+    /// The driver this engine runs for.
+    pub fn kind(self) -> crate::launch_monitor::LaunchMonitorKind {
+        use crate::launch_monitor::LaunchMonitorKind;
+        match self {
+            Self::Mlm2xPro => LaunchMonitorKind::Mlm2xPro,
+            Self::Mlm2Pro => LaunchMonitorKind::Mlm2Pro,
+        }
+    }
+
+    /// The engine's lines and notices are written for the MLM2XPRO; for an
+    /// MLM2PRO the model name in them is the MLM2PRO's.
+    pub fn brand(self, text: &str) -> String {
+        match self {
+            Self::Mlm2xPro => text.to_string(),
+            Self::Mlm2Pro => text.replace("MLM2XPRO", "MLM2PRO"),
+        }
+    }
+
+    /// The V3 transport: the MLM2XPRO's own setting, or the one the user
+    /// chose for the MLM2PRO (Wi-Fi stays Wi-Fi).
+    pub fn mode(self, settings: &AppSettings) -> ConnectionMode {
+        match self {
+            Self::Mlm2xPro => settings.monitors.mlm2xpro.connection_mode,
+            Self::Mlm2Pro => auto::v3_mode_for(settings.monitors.mlm2pro.connection_mode),
+        }
+    }
+
+    /// The ball the unit is told, in the V3 codes.
+    pub fn ball_type(self, settings: &AppSettings) -> BallType {
+        match self {
+            Self::Mlm2xPro => settings.monitors.mlm2xpro.ball_type,
+            Self::Mlm2Pro => v3_ball(settings.monitors.mlm2pro.ball_type),
+        }
+    }
+
+    /// The per-serial link profiles this driver keeps.
+    pub fn link_cache(self, settings: &AppSettings) -> BTreeMap<String, LinkProfile> {
+        match self {
+            Self::Mlm2xPro => settings.monitors.mlm2xpro.link_cache.clone(),
+            Self::Mlm2Pro => settings.monitors.mlm2pro.native_wifi.link_cache.clone(),
+        }
+    }
+
+    /// Save what an attempt learned about a unit's link. The MLM2PRO's
+    /// cache keeps its CoAP state: a profile the unit already took stays
+    /// marked as sent.
+    pub fn save_profile(self, settings: &mut AppSettings, serial: &str, profile: LinkProfile) {
+        let cache = match self {
+            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.link_cache,
+            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.native_wifi.link_cache,
+        };
+        let mut profile = profile;
+        if let Some(old) = cache.get(serial) {
+            if old.same_keys(&profile) {
+                profile.coap_sent |= old.coap_sent;
+            }
+        }
+        cache.insert(serial.to_string(), profile);
+    }
+
+    /// The Bluetooth scan filter: each device's own name prefixes with the
+    /// V3 characteristics every unit must offer.
+    pub fn scan_filter(self, name: &str, auto_scan: bool) -> crate::ble::DeviceFilter {
+        use crate::launch_monitor::mlm::{mlm2pro, mlm2xpro};
+        match self {
+            Self::Mlm2Pro => mlm2pro::filter::mlm2pro_v3_filter(),
+            Self::Mlm2xPro if auto_scan => mlm2xpro::filter::auto_filter(name),
+            Self::Mlm2xPro => mlm2xpro::filter::filter(name),
+        }
+    }
+
+    /// Seconds until the unit sleeps and switches off; zero for either
+    /// leaves the unit's own times. The MLM2PRO has no such setting (its
+    /// MLM2XPRO copies are hidden for it), so it keeps the unit's times.
+    pub fn sleep_seconds(self, settings: &AppSettings) -> (u32, u32) {
+        match self {
+            Self::Mlm2xPro => (
+                settings.monitors.mlm2xpro.sleep_seconds,
+                settings.monitors.mlm2xpro.turn_off_seconds,
+            ),
+            Self::Mlm2Pro => (0, 0),
+        }
+    }
+
+    /// Whether the unit hears the simulator's club. The MLM2PRO driver
+    /// always tells it, on every firmware.
+    pub fn send_club_selection(self, settings: &AppSettings) -> bool {
+        match self {
+            Self::Mlm2xPro => settings.monitors.mlm2xpro.send_club_selection,
+            Self::Mlm2Pro => true,
+        }
+    }
+
+    /// Air pressure (hPa) and temperature (°C) for the session info. The
+    /// MLM2PRO has no air settings: it sends the same defaults its V2
+    /// driver does.
+    pub fn air(self, settings: &AppSettings) -> (f64, f64) {
+        use crate::launch_monitor::mlm::ids::{DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C};
+        match self {
+            Self::Mlm2xPro => (
+                settings.monitors.mlm2xpro.barometer,
+                settings.monitors.mlm2xpro.temperature,
+            ),
+            Self::Mlm2Pro => (DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C),
+        }
+    }
+
+    /// The file name prefix of a downloaded shot clip.
+    pub fn clip_prefix(self) -> &'static str {
+        match self {
+            Self::Mlm2xPro => "mlm2xpro-shot-",
+            Self::Mlm2Pro => "mlm2pro-shot-",
+        }
+    }
+
+    /// The user's extra name filter for the Bluetooth scan.
+    pub fn name_filter(self, settings: &AppSettings) -> String {
+        match self {
+            Self::Mlm2xPro => settings.monitors.mlm2xpro.device_name_filter.clone(),
+            // The MLM2PRO's own "MLM2-" default would match an MLM2XPRO too;
+            // the MLM2PRO filter's name prefixes pick the unit instead.
+            Self::Mlm2Pro => String::new(),
+        }
+    }
+}
+
+/// The MLM2PRO's ball in the V3 codes.
+pub fn v3_ball(ball: ProBallType) -> BallType {
+    match ball {
+        ProBallType::Premium => BallType::Premium,
+        ProBallType::Range => BallType::Range,
+        ProBallType::ChromeSoftX => BallType::CallawayChromeSoftX,
+        ProBallType::ProV1 => BallType::TitleistProV1,
+        ProBallType::ProV1x => BallType::TitleistProV1X,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch_monitor::mlm2pro::ConnectionMode as Pro;
+
+    #[test]
+    fn the_mlm2pro_identity_reads_the_mlm2pro_settings() {
+        let mut s = AppSettings::default();
+        s.monitors.mlm2pro.connection_mode = Pro::NativeWifi;
+        s.monitors.mlm2xpro.connection_mode = ConnectionMode::Bluetooth;
+        s.monitors.mlm2pro.ball_type = ProBallType::ProV1x;
+        let profile = LinkProfile {
+            comm_seed: "pro".into(),
+            coap_sent: true,
+            ..LinkProfile::default()
+        };
+        s.monitors.mlm2pro.native_wifi.link_cache.insert("S1".into(), profile.clone());
+        s.monitors.mlm2xpro.link_cache.insert(
+            "S1".into(),
+            LinkProfile {
+                comm_seed: "xpro".into(),
+                ..LinkProfile::default()
+            },
+        );
+
+        let pro = V3Identity::Mlm2Pro;
+        assert_eq!(pro.mode(&s), ConnectionMode::Wifi, "Wi-Fi stays Wi-Fi");
+        assert_eq!(pro.ball_type(&s), BallType::TitleistProV1X);
+        assert_eq!(pro.link_cache(&s).get("S1"), Some(&profile), "the licence the unit holds");
+        assert_eq!(pro.brand("The MLM2XPRO answered nothing"), "The MLM2PRO answered nothing");
+        assert!(pro.name_filter(&s).is_empty());
+
+        // The hidden MLM2XPRO-only settings never reach an MLM2PRO.
+        s.monitors.mlm2xpro.sleep_seconds = 600;
+        s.monitors.mlm2xpro.turn_off_seconds = 900;
+        s.monitors.mlm2xpro.send_club_selection = false;
+        s.monitors.mlm2xpro.barometer = 990.0;
+        s.monitors.mlm2xpro.temperature = 5.0;
+        assert_eq!(pro.sleep_seconds(&s), (0, 0), "the unit's own times");
+        assert!(pro.send_club_selection(&s));
+        assert_eq!(pro.air(&s), (1013.25, 21.0), "the V2 driver's defaults");
+        assert_eq!(pro.clip_prefix(), "mlm2pro-shot-");
+
+        let xpro = V3Identity::Mlm2xPro;
+        assert_eq!(xpro.sleep_seconds(&s), (600, 900));
+        assert!(!xpro.send_club_selection(&s));
+        assert_eq!(xpro.air(&s), (990.0, 5.0));
+        assert_eq!(xpro.clip_prefix(), "mlm2xpro-shot-");
+        assert_eq!(xpro.mode(&s), ConnectionMode::Bluetooth);
+        assert_eq!(xpro.link_cache(&s).get("S1").map(|p| p.comm_seed.as_str()), Some("xpro"));
+        assert_eq!(xpro.brand("MLM2XPRO: x"), "MLM2XPRO: x");
+    }
+
+    #[test]
+    fn saving_keeps_the_coap_state_of_the_same_keys() {
+        let mut s = AppSettings::default();
+        let held = LinkProfile {
+            comm_seed: "k".into(),
+            session_seed_a: "a".into(),
+            coap_sent: true,
+            ..LinkProfile::default()
+        };
+        s.monitors.mlm2pro.native_wifi.link_cache.insert("S1".into(), held.clone());
+        let again = LinkProfile {
+            coap_sent: false,
+            last_known_ip: "10.0.0.2".into(),
+            ..held.clone()
+        };
+        V3Identity::Mlm2Pro.save_profile(&mut s, "S1", again);
+        let saved = &s.monitors.mlm2pro.native_wifi.link_cache["S1"];
+        assert!(saved.coap_sent, "the same keys stay marked as sent");
+        assert_eq!(saved.last_known_ip, "10.0.0.2");
+        // New keys are a new licence: not sent until the exchange runs.
+        let fresh = LinkProfile {
+            comm_seed: "other".into(),
+            ..LinkProfile::default()
+        };
+        V3Identity::Mlm2Pro.save_profile(&mut s, "S1", fresh);
+        assert!(!s.monitors.mlm2pro.native_wifi.link_cache["S1"].coap_sent);
+        assert!(s.monitors.mlm2xpro.link_cache.is_empty(), "the MLM2XPRO cache is untouched");
+    }
+
+    #[test]
+    fn every_mlm2pro_ball_has_its_v3_code() {
+        for ball in ProBallType::ALL {
+            assert_eq!(v3_ball(ball).is_rpt(), ball.is_rpt(), "{ball:?}");
+        }
+    }
+}

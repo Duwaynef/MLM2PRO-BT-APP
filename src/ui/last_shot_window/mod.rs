@@ -1,0 +1,776 @@
+//! The **Last Shot** window: the newest shot's numbers big enough to read
+//! from the hitting position, own vector drawings of what the launch
+//! monitor measured, and the shot's videos looping as the Settings ask.
+//!
+//! It is a window of its own (not part of the Home page): opened by the
+//! "Open at Start" setting or from the Home Last Shot panel. A new shot
+//! replaces what it shows at once; the videos follow when they are ready.
+//! Only measured values are shown or drawn — nothing is estimated, and a
+//! value the unit did not measure gets no tile, no line and no label. The
+//! one exception is opt-in: `Video.LastShotFlightLine` (the Customize
+//! checkbox and the phone page's row, default off) draws the ball flight line
+//! in the drawings — the unit's measured path when the shot carries one, its
+//! estimate otherwise; the setting's text is where the estimate is said,
+//! never the drawing.
+//!
+//! What it shows and how is the user's: the Customize panel picks the
+//! values, their order and size, the arrangement of the three areas and the
+//! divider ratios ([`crate::settings::LastShotLayout`]); the panel is the
+//! preview, so every change shows at once.
+pub(crate) mod cards;
+mod customize;
+pub(crate) mod drawings;
+mod layout;
+pub(crate) mod optimizer;
+
+use crate::settings::{LastShotArea, ReplayLayout, VideoSettings};
+use crate::shot_store::StoredShot;
+use crate::state::{SharedContext, UiState};
+use crate::ui::replay_player::ReplayPlayer;
+use crate::ui::theme;
+use crate::ui::window_place::WindowMemory;
+use eframe::egui;
+use std::time::Instant;
+
+/// Everything the Last Shot window owns. Held by `AppShell`, never cloned.
+pub struct LastShotWindowState {
+    player: ReplayPlayer,
+    /// Id of the shot the player is set up for; the newest shot replaces it.
+    shown: Option<String>,
+    /// Plays left after the one running; `None` is endless. Reset for every
+    /// new shot (the first play is one of the setting's plays).
+    plays_left: Option<u8>,
+    /// When the videos the setting wants are still on their way: nothing moves
+    /// until they are there or the wait runs out, then what there is plays.
+    wait_since: Option<Instant>,
+    /// Whether the window asked for full screen (the button toggles it).
+    fullscreen: bool,
+    /// Whether the Customize panel is open. Not saved: it is a tool, not a
+    /// preference.
+    pub customize: bool,
+    /// The value row a reorder drag holds, across frames.
+    reorder: Option<usize>,
+    /// The divider ratios a drag holds, across frames; written on release.
+    pending_splits: Option<[f32; 2]>,
+    /// Which numbers the optimizer area compares: this shot, or the average
+    /// of the session's last shots with the same club. Not saved.
+    optimizer_mode: optimizer::Mode,
+    /// Cached viewport title so we don't format every frame.
+    title: String,
+}
+
+/// The window title before the first shot arrives.
+const DEFAULT_TITLE: &str = "MLM2PRO — Last Shot";
+
+impl LastShotWindowState {
+    pub fn new() -> Self {
+        Self {
+            player: ReplayPlayer::default(),
+            shown: None,
+            plays_left: None,
+            wait_since: None,
+            fullscreen: false,
+            customize: false,
+            reorder: None,
+            pending_splits: None,
+            optimizer_mode: optimizer::Mode::default(),
+            // Until the first shot names itself (see `show_shot`).
+            title: DEFAULT_TITLE.to_string(),
+        }
+    }
+}
+
+impl LastShotWindowState {
+    /// Stop the videos when the window goes away: the decoders close and the
+    /// log says so.
+    pub fn stop(&mut self, ctx: &SharedContext) {
+        let had = self.shown.take();
+        self.player.close();
+        if let Some(id) = had {
+            ctx.logger
+                .info(format!("Last Shot: closed (decoders stopped, {id})"));
+        }
+    }
+}
+
+impl Default for LastShotWindowState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The viewport id of the Last Shot window, so the app raises the one it has.
+pub fn last_shot_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("mlm2pro-last-shot")
+}
+
+pub fn render(
+    ctx: &SharedContext,
+    state: &mut LastShotWindowState,
+    memory: &mut Option<WindowMemory>,
+    ui_state: &UiState,
+    egui_ctx: &egui::Context,
+) -> bool {
+    const MIN_SIZE: [f32; 2] = [640.0, 480.0];
+    let scale_percent = ui_state
+        .settings
+        .application_settings
+        .clamped_ui_scale_percent();
+    let title = state.title.clone();
+    let window = memory.get_or_insert_with(|| {
+        let saved = ui_state.settings.video.last_shot_window.clone();
+        WindowMemory::open(Some(egui_ctx), saved, [1000.0, 700.0], MIN_SIZE)
+    });
+    let save = |changed: Option<_>| {
+        if let Some(geometry) = changed {
+            ctx.update_settings(|s| s.video.last_shot_window = geometry);
+        }
+    };
+    let builder = window
+        .configure(theme::viewport_builder(), egui_ctx.zoom_factor())
+        .with_title(title)
+        .with_min_inner_size(MIN_SIZE);
+    let id = last_shot_viewport_id();
+    let still_open = theme::show_window(egui_ctx, id, builder, scale_percent, |vp_ctx, ui| {
+        save(window.track(vp_ctx));
+        render_body(ctx, state, ui_state, vp_ctx, ui);
+    });
+    if !still_open {
+        save(window.close());
+        *memory = None;
+    }
+    still_open
+}
+
+fn render_body(
+    ctx: &SharedContext,
+    state: &mut LastShotWindowState,
+    ui_state: &UiState,
+    vp_ctx: &egui::Context,
+    ui: &mut egui::Ui,
+) {
+    // --- the newest shot, whether it is from this session or an earlier one --
+    let Some(shot) = ui_state.shot_store.first() else {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Last Shot").strong().size(16.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+        ui.add_space(16.0);
+        ui.weak("No shots yet -- connect and swing!");
+        return;
+    };
+    let s = &shot.shot;
+    // A new shot replaces what the window shows at once.
+    setup_for_new_shot(state, shot, &ui_state.settings.video, &ctx.shots_dir());
+    release_wait(state, shot, &ui_state.settings.video, &ctx.shots_dir());
+
+    // --- one slim header line: club chip, shot number, result, the buttons --
+    let palette = theme::Palette::of(ui.ctx());
+    ui.horizontal(|ui| {
+        theme::pill(ui, &s.club, palette.accent);
+        ui.label(egui::RichText::new(format!("Shot {}", s.shot_number)).strong());
+        ui.weak(&s.result);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Close").clicked() {
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            let (label, hover) = if state.fullscreen {
+                ("Windowed", "Leave full screen")
+            } else {
+                ("Full Screen", "Show full screen")
+            };
+            if ui
+                .button(label)
+                .on_hover_text(hover)
+                .clicked()
+            {
+                state.fullscreen = !state.fullscreen;
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                    state.fullscreen,
+                ));
+            }
+            if ui
+                .button("Customize")
+                .on_hover_text("Choose the values and the layout")
+                .clicked()
+            {
+                state.customize = !state.customize;
+            }
+        });
+    });
+    ui.separator();
+    // Esc closes the Customize panel first, then leaves full screen, and
+    // only then closes the window.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if state.customize {
+            state.customize = false;
+        } else if state.fullscreen {
+            state.fullscreen = false;
+            vp_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        } else {
+            vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    let tiles = crate::ui::shot_metrics::tiles(s);
+    let ffmpeg_missing =
+        ui_state.settings.video.last_shot_show_videos && state.player.ffmpeg_missing();
+    // An area with nothing to show gives its space to the others. The video
+    // area holds its space whenever the videos are on — even when this shot
+    // has no video, whose frame then reads "No video" — so the layout never
+    // shifts when a clip arrives or a video-less shot is shown.
+    let video_present = video_area_present(ui_state.settings.video.last_shot_show_videos);
+    let drawings_present = s.ball_speed > 0.0
+        || s.club_path.is_some()
+        || s.face_angle.is_some()
+        || s.spin_rate > 0.0;
+
+    let body_rect = ui.available_rect_before_wrap();
+    let layout = ui_state.settings.video.last_shot_layout.clone();
+    let splits = state.pending_splits.unwrap_or(layout.splits);
+    let (main_rect, panel_rect) = if state.customize {
+        let panel_rect = egui::Rect::from_min_max(
+            egui::pos2(body_rect.max.x - customize::PANEL_W, body_rect.min.y),
+            body_rect.max,
+        );
+        let main_rect = egui::Rect::from_min_max(
+            body_rect.min,
+            egui::pos2(panel_rect.min.x - 12.0, body_rect.max.y),
+        );
+        (main_rect, Some(panel_rect))
+    } else {
+        (body_rect, None)
+    };
+
+    // --- the three areas, in their slots ---
+    // The optimizer area holds its space whenever the Shot Optimizer is on;
+    // off (the default) it shows nothing and its place gives its space to
+    // the others, so the default view is exactly as before.
+    let optimizer_present = ui_state.settings.video.optimizer_enabled;
+    let mut resolved = layout::resolve(
+        main_rect,
+        &layout,
+        video_present,
+        drawings_present,
+        optimizer_present,
+        splits,
+    );
+    // On but no room for it in this window: say so in one small line at the
+    // bottom instead of showing nothing, and give the areas the room above.
+    let mut no_room = false;
+    if optimizer_present {
+        let placed = layout
+            .places
+            .iter()
+            .position(|p| *p == LastShotArea::Optimizer)
+            .is_some_and(|slot| resolved.slots[slot].is_some());
+        if !placed {
+            no_room = true;
+            let shrunk = egui::Rect::from_min_max(
+                main_rect.min,
+                egui::pos2(main_rect.max.x, main_rect.max.y - 22.0),
+            );
+            // Give the areas the room above: resolve again with the optimizer
+            // dropped, so the three areas divide the window (and the one-line
+            // notice below takes the strip) instead of the whole thing collapsing
+            // to the values alone. Keeping the optimizer here made this retry a
+            // no-op — it failed to place it exactly the first time.
+            resolved = layout::resolve(
+                shrunk,
+                &layout,
+                video_present,
+                drawings_present,
+                false,
+                splits,
+            );
+        }
+    }
+    for slot in 0..4 {
+        let Some(rect) = resolved.slots[slot] else {
+            continue;
+        };
+        let area = layout.places[slot];
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        match area {
+            LastShotArea::Values => {
+                if tiles.is_empty() {
+                    child.add_space(8.0);
+                    child.weak("No measured values for this shot.");
+                    if ffmpeg_missing {
+                        child.add_space(6.0);
+                        crate::ui::ffmpeg_notice::show(&mut child);
+                    }
+                } else {
+                    cards::render(&mut child, &layout, &tiles);
+                }
+            }
+            LastShotArea::Drawings => {
+                if drawings_present {
+                    drawings::render_area(
+                        &mut child,
+                        s,
+                        rect,
+                        ui_state.settings.video.last_shot_flight_line,
+                    );
+                }
+            }
+            LastShotArea::Optimizer => {
+                optimizer::render_area(&mut child, ui_state, shot, &mut state.optimizer_mode);
+            }
+            LastShotArea::Video => {
+                if video_present && !ffmpeg_missing {
+                    // Automatic, as everywhere else: the packer picks the
+                    // orientation by the real clip aspects and the area's
+                    // shape, so two 16:9 clips in a tall slot come out larger
+                    // stacked than the old width-vs-height guess made them.
+                    state.player.preload = ui_state.settings.video.preload_mode;
+                    state.player.lossless = ui_state.settings.video.lossless_compression;
+                    show_videos_here(ctx, state, &mut child, &rect, shot, ReplayLayout::Automatic);
+                } else if ffmpeg_missing && video_present {
+                    crate::ui::ffmpeg_notice::show(&mut child);
+                }
+            }
+        }
+    }
+    // The one-line notice when the optimizer is on but this window has no
+    // room for it: the strip the areas above gave back.
+    if no_room {
+        let strip = egui::Rect::from_min_max(
+            egui::pos2(main_rect.min.x, main_rect.max.y - 20.0),
+            egui::pos2(main_rect.max.x, main_rect.max.y),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(strip));
+        child.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.weak(egui::RichText::new(
+                "Make the Last Shot window larger to show the Shot Optimizer.",
+            )
+            .size(12.0));
+        });
+    }
+    // --- the dividers between the areas: drag them, the ratio is written on
+    // release ---
+    for (index, divider) in resolved.dividers.iter().enumerate() {
+        let Some(rect) = *divider else { continue };
+        // The whole band is the grab zone; what is drawn is a hairline, and
+        // only under the pointer or mid-drag does it become the accent bar.
+        let response = ui.interact(
+            rect,
+            egui::Id::new(("ls_divider", resolved.arrangement, index)),
+            egui::Sense::drag(),
+        );
+        let vertical = rect.height() > rect.width();
+        let live = response.hovered() || response.dragged();
+        let thickness = if live { 3.0 } else { 1.0 };
+        let color = if live {
+            palette.accent
+        } else {
+            palette.muted.linear_multiply(if theme::is_dark(ui.ctx()) { 0.45 } else { 0.30 })
+        };
+        let line = if vertical {
+            egui::Rect::from_center_size(rect.center(), egui::vec2(thickness, rect.height()))
+        } else {
+            egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), thickness))
+        };
+        ui.painter().rect_filled(line, egui::CornerRadius::same(1), color);
+        if response.dragged() {
+            let pointer = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(rect.center());
+            let mut held = state.pending_splits.unwrap_or(splits);
+            let ratio = if vertical {
+                (pointer.x - main_rect.min.x) / main_rect.width()
+            } else {
+                (pointer.y - main_rect.min.y) / main_rect.height()
+            };
+            held[index] = crate::settings::LastShotLayout::clamp_split(ratio);
+            state.pending_splits = Some(held);
+        }
+        if response.drag_stopped() {
+            if let Some(held) = state.pending_splits.take() {
+                ctx.update_settings(|s| s.video.last_shot_layout.splits = held);
+            }
+        }
+    }
+    // --- the Customize panel, beside the areas, its own preview ---
+    if let Some(panel_rect) = panel_rect {
+        // An opaque fill: the panel sits beside the areas, and nothing
+        // behind it may show through — the areas are the preview, never a
+        // layer on top of it.
+        let frame = egui::Frame::new()
+            .fill(ui.style().visuals.panel_fill)
+            .inner_margin(egui::Margin::same(6));
+        let mut panel_child = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect));
+        let mut close = false;
+        frame.show(&mut panel_child, |ui| {
+            close = customize::panel(ui, ctx, &layout, &mut state.reorder);
+        });
+        if close {
+            state.customize = false;
+        }
+    }
+}
+
+/// Whether the Last Shot window holds the video area's space: whenever the
+/// videos are on — the shot may have no video at all, or one that will never
+/// come, and the area is held either way, its frame reading "No video" — so
+/// the layout never reflows when a clip arrives or a video-less shot is
+/// shown. With the videos off the area gives its space to the others, as it
+/// always has.
+fn video_area_present(show_videos: bool) -> bool {
+    show_videos
+}
+
+/// The shot's videos in `rect`, looping as the settings ask.
+fn show_videos_here(
+    ctx: &SharedContext,
+    state: &mut LastShotWindowState,
+    ui: &mut egui::Ui,
+    rect: &egui::Rect,
+    shot: &StoredShot,
+    layout: ReplayLayout,
+) {
+    if rect.height() < 60.0 {
+        return;
+    }
+    let shots_dir = ctx.shots_dir();
+    state.player.set_overlays(ctx.get_settings().video.overlay_toggles());
+    state.player.show_bare(
+        ui,
+        *rect,
+        shot,
+        &shots_dir,
+        layout,
+        // The held space reads as video space: a soft frame while a pane
+        // has no picture, and "No video" in every pane when the shot has
+        // none at all — the same rectangles loading and loaded lay. No
+        // label above any pane: the picture gets the whole space.
+        true,
+    );
+    // Loop: the setting's plays, endless when it says 0.
+    if state.player.has_ended() && loop_again(&mut state.plays_left) {
+        state.player.restart_from_zero(shot, &shots_dir);
+    }
+}
+
+/// Set the player up for `shot` when it is a new one: the angle follows the
+/// setting also while the window stays on one shot, the new shot starts its
+/// videos by itself — once the videos the setting wants are there, or the
+/// wait runs out — and its plays start over.
+fn setup_for_new_shot(
+    state: &mut LastShotWindowState,
+    shot: &StoredShot,
+    settings: &VideoSettings,
+    shots_dir: &std::path::Path,
+) {
+    state.player.prefer(settings.last_shot_video, shot);
+    if state.shown.as_deref() == Some(shot.id.as_str()) {
+        return;
+    }
+    // The window opens on its first shot and follows the newest one while
+    // it stays open: both endings are logged, with the shot's id.
+    match state.shown.as_deref() {
+        Some(was) => crate::crash::log_info(&format!(
+            "Last Shot: switched to {} (was {})",
+            shot.id, was
+        )),
+        None => crate::crash::log_info(&format!("Last Shot: opening {}", shot.id)),
+    }
+    state.shown = Some(shot.id.clone());
+    state.title = format!("MLM2PRO — Last Shot · {}", shot.id);
+    state.player.configure_for_shot(shot);
+    // 0 plays means endless; otherwise the first play is one of them.
+    state.plays_left = if settings.last_shot_loops == 0 {
+        None
+    } else {
+        Some(settings.last_shot_loops - 1)
+    };
+    // Wait for Both Videos counts here too: nothing moves until the wanted
+    // videos are there, and the wait is the prompt path's, to the letter.
+    if settings.last_shot_show_videos
+        && !crate::ui::has_wanted_videos(
+            shot,
+            settings.last_shot_video,
+            settings.replay_wait_for_both,
+            Some(shots_dir),
+        )
+    {
+        state.wait_since = Some(Instant::now());
+        return;
+    }
+    state.wait_since = None;
+    if settings.last_shot_show_videos {
+        state.player.autoplay();
+    }
+}
+
+/// The waited-for videos are here, or the wait is over: start the shot, with
+/// what there is once the wait ran out.
+fn release_wait(
+    state: &mut LastShotWindowState,
+    shot: &StoredShot,
+    settings: &VideoSettings,
+    shots_dir: &std::path::Path,
+) {
+    let Some(since) = state.wait_since else {
+        return;
+    };
+    let ready = crate::ui::has_wanted_videos(
+        shot,
+        settings.last_shot_video,
+        settings.replay_wait_for_both,
+        Some(shots_dir),
+    );
+    if ready || since.elapsed() >= crate::ui::video_wait() {
+        state.wait_since = None;
+        state.player.autoplay();
+    }
+}
+
+/// Whether the videos play again after one ended: endless while `plays_left`
+/// is `None`, otherwise it counts the plays left after the running one.
+fn loop_again(plays_left: &mut Option<u8>) -> bool {
+    match plays_left {
+        None => true,
+        Some(0) => false,
+        Some(left) => {
+            *left -= 1;
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Before the first shot the window still carries a name, never an
+    /// empty title.
+    #[test]
+    fn the_last_shot_window_has_a_title_before_the_first_shot() {
+        let state = LastShotWindowState::new();
+        assert_eq!(state.title, DEFAULT_TITLE);
+        assert!(!state.title.is_empty());
+    }
+
+    /// A shot whose wanted second clip is still on its way: nothing moves in
+    /// the window until it is there, and then the shot starts with both —
+    /// Wait for Both Videos counts here too, to the letter.
+    #[test]
+    fn the_last_shot_window_waits_for_both_before_moving() {
+        let guard = crate::testdirs::TempDirGuard::new("last-shot-wait");
+        let dir = guard.path().to_path_buf();
+        let shot_dir = dir.join("shot-1");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
+        let mut shot = StoredShot::new(
+            "shot-1".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        shot.angle1 = Some("angle_1.mp4".into());
+        let settings = VideoSettings {
+            replay_wait_for_both: true,
+            ..VideoSettings::default()
+        };
+        let mut state = LastShotWindowState::new();
+        setup_for_new_shot(&mut state, &shot, &settings, &dir);
+        assert!(
+            state.wait_since.is_some(),
+            "the second clip is still on its way"
+        );
+        assert!(!state.player.needs_repaint(), "nothing moves yet");
+        std::fs::write(shot_dir.join("angle_2.mp4"), b"clip").unwrap();
+        shot.angle2 = Some("angle_2.mp4".into());
+        release_wait(&mut state, &shot, &settings, &dir);
+        assert!(state.wait_since.is_none());
+        assert!(state.player.needs_repaint(), "both start together");
+    }
+
+    /// A single video choice waits for that video even with Wait for Both off:
+    /// the window shows its no-video state, never the other clip, until the
+    /// picked one is there or the wait runs out.
+    /// The Last Shot window logs what it does with a shot, with the shot's
+    /// id: opening on its first shot, switching when a newer one arrives,
+    /// and closing when the window goes away.
+    #[test]
+    fn the_last_shot_window_logs_opening_switching_and_closing() {
+        let _capture = crate::crash::capture_logs_for_tests();
+        let mut state = LastShotWindowState::new();
+        // No videos to show: the setup only lays the shot out, so the test
+        // starts no decoder.
+        let settings = VideoSettings {
+            last_shot_show_videos: false,
+            ..VideoSettings::default()
+        };
+        let dir = std::path::Path::new("/tmp");
+        let first = StoredShot::new(
+            "last-shot-log-one".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        let second = StoredShot::new(
+            "last-shot-log-two".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        setup_for_new_shot(&mut state, &first, &settings, dir);
+        setup_for_new_shot(&mut state, &second, &settings, dir);
+        // The same shot again changes nothing.
+        setup_for_new_shot(&mut state, &second, &settings, dir);
+        let lines = crate::crash::captured_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Last Shot: opening last-shot-log-one"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(
+                |line| line == "Last Shot: switched to last-shot-log-two (was last-shot-log-one)"
+            ),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("last-shot-log-two"))
+                .count(),
+            1,
+            "a repeated shot is not logged again: {lines:?}"
+        );
+
+        // Closing goes through the app logger, with the shot's id.
+        let temp_guard = crate::testdirs::TempDirGuard::new("last-shot-log");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = crate::state::SharedContext::new_in_dir(temp_guard.path().to_path_buf(), tx);
+        state.stop(&ctx);
+        let logged = ctx.logger.snapshot_arc().to_string();
+        assert!(
+            logged.contains("Last Shot: closed (decoders stopped, last-shot-log-two)"),
+            "{logged}"
+        );
+    }
+
+    #[test]
+    fn the_last_shot_single_choice_waits_for_its_own_video() {
+        let guard = crate::testdirs::TempDirGuard::new("last-shot-single");
+        let dir = guard.path().to_path_buf();
+        let shot_dir = dir.join("shot-1");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
+        let mut shot = StoredShot::new(
+            "shot-1".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        shot.angle1 = Some("angle_1.mp4".into());
+        let settings = VideoSettings {
+            last_shot_video: crate::ui::replay_player::ReplayAngle::Angle2,
+            replay_wait_for_both: false,
+            ..VideoSettings::default()
+        };
+        let mut state = LastShotWindowState::new();
+        setup_for_new_shot(&mut state, &shot, &settings, &dir);
+        assert!(state.wait_since.is_some(), "its video is not there yet");
+        assert!(!state.player.needs_repaint(), "nothing moves, no stand-in");
+    }
+
+    /// The wait is the prompt path's: once it runs out the shot plays with
+    /// what there is, and never waits for a clip that will not come.
+    #[test]
+    fn the_last_shot_wait_gives_up_and_plays_what_there_is() {
+        let _wait =
+            crate::ui::shorten_video_wait_for_tests(std::time::Duration::from_millis(10));
+        let guard = crate::testdirs::TempDirGuard::new("last-shot-give-up");
+        let dir = guard.path().to_path_buf();
+        let shot_dir = dir.join("shot-1");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
+        let mut shot = StoredShot::new(
+            "shot-1".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        shot.angle1 = Some("angle_1.mp4".into());
+        let settings = VideoSettings {
+            replay_wait_for_both: true,
+            ..VideoSettings::default()
+        };
+        let mut state = LastShotWindowState::new();
+        setup_for_new_shot(&mut state, &shot, &settings, &dir);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        release_wait(&mut state, &shot, &settings, &dir);
+        assert!(state.wait_since.is_none(), "the wait ran out");
+        assert!(state.player.needs_repaint(), "what there is plays");
+    }
+
+    /// 0 is endless; N plays leave N-1 after the running one; the default is
+    /// one play, which leaves none.
+    #[test]
+    fn the_first_play_is_one_of_the_setting_s_plays() {
+        let mut endless = None;
+        assert!(loop_again(&mut endless), "endless loops");
+        assert!(loop_again(&mut endless), "and keeps going");
+        let next = StoredShot::new(
+            "shot-10".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        let mut saved_endless = LastShotWindowState::new();
+        setup_for_new_shot(
+            &mut saved_endless,
+            &next,
+            &VideoSettings {
+                last_shot_loops: 0,
+                ..VideoSettings::default()
+            },
+            std::path::Path::new("/no-shots-here"),
+        );
+        assert_eq!(saved_endless.plays_left, None, "a saved 0 stays endless");
+        let mut state = LastShotWindowState::new();
+        setup_for_new_shot(&mut state, &next, &VideoSettings::default(), std::path::Path::new("/no-shots-here"));
+        assert_eq!(state.plays_left, Some(0), "the default is one play");
+        assert_eq!(state.shown.as_deref(), Some("shot-10"));
+    }
+
+    /// A new shot is the one the player has not shown yet.
+    #[test]
+    fn a_new_shot_is_the_one_the_player_has_not_shown() {
+        let mut state = LastShotWindowState::new();
+        let first = StoredShot::new(
+            "shot-1".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        setup_for_new_shot(&mut state, &first, &VideoSettings::default(), std::path::Path::new("/no-shots-here"));
+        assert_eq!(state.shown.as_deref(), Some("shot-1"));
+        // The same shot again changes nothing.
+        let before = state.shown.clone();
+        setup_for_new_shot(&mut state, &first, &VideoSettings::default(), std::path::Path::new("/no-shots-here"));
+        assert_eq!(state.shown, before);
+        let second = StoredShot::new(
+            "shot-2".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        setup_for_new_shot(&mut state, &second, &VideoSettings::default(), std::path::Path::new("/no-shots-here"));
+        assert_eq!(state.shown.as_deref(), Some("shot-2"));
+    }
+
+    /// The video area is held from the first frame whenever the videos are
+    /// on — a shot with no video at all keeps its space, the frame reading
+    /// "No video" — so the layout never reflows when a clip arrives; with
+    /// the setting off the space is given back to the others.
+    #[test]
+    fn the_video_area_is_reserved_from_the_start() {
+        // On: always held, whatever the shot's video state is.
+        assert!(video_area_present(true));
+        // The setting off: the space goes to the other areas.
+        assert!(!video_area_present(false));
+    }
+}

@@ -1,0 +1,508 @@
+//! Application entry point, CLI flag parser, and headless/GUI runtime bootstrap.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod backend;
+mod ball_flight;
+mod ble;
+mod crash;
+mod external;
+mod flight_path;
+mod impact_overlay;
+mod launch_monitor;
+mod log_export;
+mod logger;
+mod measurement;
+#[cfg(test)]
+mod offline_integration_tests;
+#[cfg(test)]
+mod testdirs;
+mod open_connect;
+mod putting;
+mod putting_tracker;
+mod pureplay;
+// The hotkey remote core: part 2 (the web Remote tab) and part 3 (the PC
+// editor) wire it into the backend and the UI; until they do, part of its
+// API is unused inside this crate. The allow is scoped to the module and
+// comes off when part 2/3 land.
+#[allow(dead_code)]
+mod remote;
+mod transform;
+mod tray;
+mod settings;
+mod settings_upgrade;
+mod shot_store;
+mod state;
+mod status;
+mod sysinfo;
+mod ui;
+mod shot_optimizer;
+mod single_instance;
+mod update_marker;
+mod updates;
+mod web;
+mod video;
+
+use std::time::Duration;
+
+use backend::BackendOptions;
+use launch_monitor::{ArmIntent, MonitorCommand, MonitorLinkState};
+use state::{BackendCommand, SharedContext};
+use tokio::sync::mpsc;
+
+/// Maximum time to await the backend task's ordered shutdown before giving up
+/// on joining it: everything the backend allows itself, plus slack for a
+/// command it was still handling. Normal exits take a second or two.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(backend::SHUTDOWN_BUDGET.as_secs() + 5);
+const DEFAULT_HEADLESS_TIMEOUT_SECS: u64 = 35;
+const HEADLESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const HEADLESS_POST_CONNECT_SETTLE: Duration = Duration::from_secs(3);
+const HEADLESS_DISARM_DELAY: Duration = Duration::from_secs(10);
+const HEADLESS_POST_DISARM_SETTLE: Duration = Duration::from_secs(5);
+
+/// Parsed command line options (no external crate: `std::env::args` only).
+#[derive(Debug, PartialEq, Eq)]
+struct CliOptions {
+    headless: bool,
+    disconnect_only: bool,
+    arm: bool,
+    disarm: bool,
+    timeout_secs: u64,
+    /// The explicit hotkey-remote test command (`--remote-test`).
+    remote_test: Option<remote::RemoteTestOpts>,
+    /// `--list-remote-keys`: print the allow-listed key specs and exit.
+    list_remote_keys: bool,
+}
+
+const USAGE: &str = "\
+MLM2PRO Bluetooth Connector
+
+Usage:
+  mlm2pro-bt-app                     Launch the GUI (default)
+  mlm2pro-bt-app --headless [flags]  Run the full connection flow without a GUI
+
+Headless flags:
+  --timeout <secs>   Maximum run duration before a clean disconnect (default: 35)
+  --arm              Send the same ARM command as the GUI button once connected
+  --disarm           Send the same DISARM command 10s after ARM (implies --arm)
+  --disconnect-only  Just disconnect cleanly and exit (resets stale sessions)
+  -h, --help         Print this help and exit
+
+Headless runs skip the alignment window. On FW 4.x Native Wi-Fi the device is
+armed as soon as the session is ready, with or without --arm.
+
+Example:
+  ./mlm2pro-bt-app --headless --timeout 35 --arm --disarm
+
+Hotkey remote test command (sends real keys — run it on purpose):
+  mlm2pro-bt-app --remote-test <key> [key ...] [flags]
+  mlm2pro-bt-app --list-remote-keys
+
+  Keys are allow-listed specs: a, f5, up, space, ctrl+m, ...
+  --hold-ms <ms>     Hold each key that long before releasing (hold test)
+  --repeat <n>       Send the whole sequence n times (rate-limit test)
+  --gap-ms <ms>      Pause between keys
+  --front-pid <pid>  Bring that process's window to the front first
+  --max-hold-ms <ms> Shorten the max-hold limit (auto-release test)
+
+Windows example, with Notepad open and focused:
+  mlm2pro-bt-app --remote-test a b c ctrl+m f5 up down space --gap-ms 300
+";
+
+fn parse_cli_args_from<I, S>(args: I) -> Result<Option<CliOptions>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut opts = CliOptions {
+        headless: false,
+        disconnect_only: false,
+        arm: false,
+        disarm: false,
+        timeout_secs: DEFAULT_HEADLESS_TIMEOUT_SECS,
+        remote_test: None,
+        list_remote_keys: false,
+    };
+    let mut timeout_specified = false;
+    // After `--remote-test`, every argument that is not another flag is a
+    // key spec.
+    let mut collecting_keys = false;
+
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let a = arg.as_ref();
+        if collecting_keys && !a.starts_with("--") {
+            opts.remote_test
+                .get_or_insert_with(remote::RemoteTestOpts::default)
+                .keys
+                .push(a.to_string());
+            continue;
+        }
+        collecting_keys = false;
+        match a {
+            "-h" | "--help" => return Ok(None),
+            "--headless" => opts.headless = true,
+            "--arm" => opts.arm = true,
+            "--disarm" => {
+                opts.arm = true;
+                opts.disarm = true;
+            }
+            "--disconnect-only" => {
+                opts.headless = true;
+                opts.disconnect_only = true;
+            }
+            "--timeout" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--timeout requires a value in seconds".to_string())?;
+                let parsed = value
+                    .as_ref()
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --timeout value: {}", value.as_ref()))?;
+                if parsed == 0 {
+                    return Err("--timeout must be at least 1 second".to_string());
+                }
+                opts.timeout_secs = parsed;
+                timeout_specified = true;
+            }
+            "--list-remote-keys" => opts.list_remote_keys = true,
+            "--remote-test" => {
+                collecting_keys = true;
+                opts.remote_test.get_or_insert_with(remote::RemoteTestOpts::default);
+            }
+            "--hold-ms" | "--repeat" | "--gap-ms" | "--front-pid" | "--max-hold-ms" => {
+                let rt = opts
+                    .remote_test
+                    .as_mut()
+                    .ok_or_else(|| format!("{a} requires --remote-test"))?;
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("{a} requires a value"))?;
+                let value = value.as_ref();
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid {a} value: {value}"))?;
+                match a {
+                    "--hold-ms" => rt.hold_ms = Some(parsed),
+                    "--repeat" => rt.repeat = parsed.max(1),
+                    "--gap-ms" => rt.gap_ms = parsed,
+                    "--front-pid" => {
+                        rt.front_pid = Some(u32::try_from(parsed).map_err(|_| format!("invalid {a} value: {value}"))?)
+                    }
+                    "--max-hold-ms" => rt.max_hold_ms = Some(parsed),
+                    _ => {}
+                }
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    if !opts.headless && (opts.arm || opts.disarm || timeout_specified) {
+        return Err("headless flags (--arm, --disarm, --timeout) require --headless".to_string());
+    }
+    if let Some(rt) = &opts.remote_test {
+        if rt.keys.is_empty() {
+            return Err("--remote-test needs at least one key".to_string());
+        }
+        if opts.headless || opts.arm || opts.disarm || timeout_specified {
+            return Err("--remote-test is a standalone command; it does not combine with the headless flags".to_string());
+        }
+    }
+    if opts.list_remote_keys && (opts.headless || opts.remote_test.is_some()) {
+        return Err("--list-remote-keys stands alone".to_string());
+    }
+
+    Ok(Some(opts))
+}
+
+fn parse_cli_args() -> Result<Option<CliOptions>, String> {
+    parse_cli_args_from(std::env::args().skip(1))
+}
+
+/// Headless driver: connect, (optionally) arm/disarm, then always disconnect
+/// cleanly and await the backend's ordered BLE/Wi-Fi teardown.
+fn run_headless(
+    ctx: SharedContext,
+    cmd_rx: mpsc::UnboundedReceiver<BackendCommand>,
+    opts: CliOptions,
+) -> u8 {
+    ctx.logger.enable_stdout_mirror();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: failed to start Tokio runtime: {e}");
+            return 1;
+        }
+    };
+
+    let backend_ctx = ctx.clone();
+    let backend_opts = BackendOptions {
+        headless: true,
+        disconnect_only: opts.disconnect_only,
+    };
+    let backend_handle = runtime.spawn(backend::run(backend_ctx, cmd_rx, backend_opts));
+
+    let ok = runtime.block_on(async move {
+        if opts.disconnect_only {
+            ctx.logger
+                .info("HEADLESS: --disconnect-only, sending clean disconnect");
+            ctx.send(BackendCommand::Shutdown);
+            let clean = join_backend_shutdown(&ctx, backend_handle, "HEADLESS").await;
+            println!("HEADLESS: disconnect-only complete");
+            return clean;
+        }
+
+        ctx.send(MonitorCommand::Connect);
+
+        let driver_ctx = ctx.clone();
+        let driver = tokio::spawn(async move {
+            while driver_ctx
+                .monitor_status()
+                .is_none_or(|status| status.link != MonitorLinkState::Connected)
+            {
+                tokio::time::sleep(HEADLESS_POLL_INTERVAL).await;
+            }
+            driver_ctx.logger.info("HEADLESS: link up");
+            tokio::time::sleep(HEADLESS_POST_CONNECT_SETTLE).await;
+
+            if opts.arm {
+                driver_ctx.send(MonitorCommand::Arm(ArmIntent::User));
+                driver_ctx.logger.info("HEADLESS: ARM sent");
+                if opts.disarm {
+                    tokio::time::sleep(HEADLESS_DISARM_DELAY).await;
+                    driver_ctx.send(MonitorCommand::Disarm);
+                    driver_ctx.logger.info("HEADLESS: DISARM sent");
+                    tokio::time::sleep(HEADLESS_POST_DISARM_SETTLE).await;
+                    driver_ctx.logger.debug("HEADLESS: post-DISARM settle done");
+                }
+            } else {
+                driver_ctx
+                    .logger
+                    .info("HEADLESS: no --arm given, idling until timeout");
+                tokio::time::sleep(Duration::from_secs(opts.timeout_secs)).await;
+            }
+        });
+        let driver_abort = driver.abort_handle();
+
+        let driver_ok =
+            match tokio::time::timeout(Duration::from_secs(opts.timeout_secs), driver).await {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    ctx.logger
+                        .error(format!("HEADLESS: driver task failed: {e}"));
+                    false
+                }
+                Err(_) => {
+                    // Abort the driver so it cannot send Arm/Disarm after Shutdown.
+                    driver_abort.abort();
+                    ctx.logger
+                        .info(format!("HEADLESS: {}s timeout reached", opts.timeout_secs));
+                    // Timeout is expected when idling without --arm.
+                    !opts.arm
+                }
+            };
+
+        ctx.send(BackendCommand::Shutdown);
+        let shutdown_ok = join_backend_shutdown(&ctx, backend_handle, "HEADLESS").await;
+        driver_ok && shutdown_ok
+    });
+
+    println!("HEADLESS: clean disconnect complete, exiting");
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+/// Await the backend task's ordered shutdown within `SHUTDOWN_JOIN_TIMEOUT`,
+/// logging rather than hanging if the join overruns.
+async fn join_backend_shutdown(
+    ctx: &SharedContext,
+    mut handle: tokio::task::JoinHandle<()>,
+    prefix: &str,
+) -> bool {
+    match tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut handle).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            ctx.logger
+                .error(format!("{prefix}: backend task failed: {e}"));
+            false
+        }
+        Err(_) => {
+            // Stop the task: left running it would go on driving the device
+            // while the process exits.
+            handle.abort();
+            ctx.logger
+                .error(format!("{prefix}: backend shutdown join timed out - backend aborted"));
+            false
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let opts = match parse_cli_args() {
+        Ok(None) => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        Ok(Some(opts)) => opts,
+        Err(msg) => {
+            eprintln!("error: {msg}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+
+    // The hotkey remote's explicit test commands run before anything else:
+    // no settings, no backend, no GUI — just the injection engine.
+    if opts.list_remote_keys {
+        for spec in remote::list_key_specs() {
+            println!("{spec}");
+        }
+        return Ok(());
+    }
+    if let Some(rt) = &opts.remote_test {
+        std::process::exit(remote::run_cli_test(rt));
+    }
+
+    // One GUI per data folder, checked before the log and the settings are
+    // opened: a second instance would clobber both and fight over Bluetooth.
+    // Unit tests never reach `main`; the cfg keeps the guard out of them.
+    #[cfg(not(test))]
+    let instance_lock = if opts.headless {
+        None
+    } else {
+        match single_instance::acquire_in(
+            &settings::resolve_data_dir(),
+            single_instance::STARTUP_WAIT,
+        ) {
+            single_instance::Acquire::Acquired(lock) => Some(lock),
+            single_instance::Acquire::Busy(path) => {
+                eprintln!(
+                    "MLM2PRO Bluetooth Connector is already running for this folder \
+                     (lock held: {}). Exiting.",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+            single_instance::Acquire::Unavailable(e) => {
+                eprintln!("warning: single-instance lock unavailable ({e}); continuing without it");
+                None
+            }
+        }
+    };
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+    let ctx = SharedContext::new(cmd_tx).with_headless(opts.headless);
+    crash::install(&ctx.logger);
+
+    if opts.headless {
+        let code = run_headless(ctx, cmd_rx, opts);
+        std::process::exit(i32::from(code));
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: failed to start Tokio runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let backend_handle =
+        runtime.spawn(backend::run(ctx.clone(), cmd_rx, BackendOptions::default()));
+
+    // The main window's chrome follows the "Hide the title bar" setting as
+    // it was saved: the window is opened with it, and a change applies after
+    // restarting the app.
+    let hide_title_bar = ctx.get_settings().application_settings.hide_title_bar;
+    let viewport = ui::main_window_memory(&ctx)
+        .configure(
+            ui::window_chrome::main_viewport(ui::theme::viewport_builder(), hide_title_bar),
+            1.0,
+        )
+        .with_min_inner_size(ui::MIN_MAIN_SIZE);
+
+    #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
+    let mut options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if ui::window_place::prefer_x11() {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_x11();
+        }));
+    }
+
+    let gui_ctx = ctx.clone();
+    let gui_result = eframe::run_native(
+        "MLM2PRO Bluetooth Connector",
+        options,
+        Box::new(move |cc| Ok(Box::new(ui::AppShell::new(cc, gui_ctx)))),
+    );
+
+    // Ensure backend ordered teardown completes before dropping the Tokio runtime.
+    ctx.send(BackendCommand::Shutdown);
+    runtime.block_on(async {
+        let _ = join_backend_shutdown(&ctx, backend_handle, "GUI").await;
+    });
+
+    // Only now: the new version wants the launch monitor, ports and files —
+    // and the instance lock, which goes first.
+    #[cfg(not(test))]
+    drop(instance_lock);
+    updates::start_installed_update(&ctx.logger);
+    // The log thread's last wait: nothing queued leaves unwritten.
+    ctx.logger.flush_now();
+
+    gui_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn backend_shutdown_join_completes_within_timeout() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackendCommand>();
+        let backend_handle = tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if matches!(cmd, BackendCommand::Shutdown) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        tx.send(BackendCommand::Shutdown).expect("channel open");
+        let joined = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, backend_handle).await;
+        assert!(
+            joined.is_ok(),
+            "backend task did not finish within SHUTDOWN_JOIN_TIMEOUT"
+        );
+        joined.unwrap().expect("backend task did not panic");
+    }
+
+    #[test]
+    fn cli_arg_parsing_validates_flags_and_timeout() {
+        assert_eq!(parse_cli_args_from(["--help"]).unwrap(), None);
+        assert!(parse_cli_args_from(["--arm"]).is_err());
+        assert!(parse_cli_args_from(["--headless", "--timeout", "0"]).is_err());
+        let opts = parse_cli_args_from(["--headless", "--disarm", "--timeout", "20"])
+            .unwrap()
+            .unwrap();
+        assert!(opts.headless && opts.arm && opts.disarm);
+        assert_eq!(opts.timeout_secs, 20);
+        let disc = parse_cli_args_from(["--disconnect-only"]).unwrap().unwrap();
+        assert!(disc.headless && disc.disconnect_only);
+    }
+}

@@ -1,95 +1,101 @@
 # MLM2PRO-BT-APP
-Connector for the MLM2PRO to connect to OpenAPI via direct bluetooth connection.
-This is in beta to say the least.. there will be bugs and crashes.
 
-please open an issue if crash
+Connect your **Rapsodo MLM2PRO** launch monitor to **GSPro**, **Infinite Tees**, **Muni Golf**, or any other OpenConnect-compatible golf simulator on **Windows, macOS, and Linux**. Along the way you also get an optional **alignment camera**, **shot video replays**, **webcam putting**, and a saved **shot history** you can export to a spreadsheet.
 
-## Support my work
-If you like my work and want to support me, you can donate to me via ko-fi. I would be very grateful for your support.
+The app is free. You do not need to edit any config files or enter an API key.
 
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)
-](https://ko-fi.com/D1D8VL7RV)
+[![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/D1D8VL7RV)
 
-## HOW TO USE APP
-The main requirement is that you have a Rapsodo subscription for third party apps, **no other subscriptions are necessary**.
+Run into a bug? Please [open an issue on GitHub](https://github.com/Duwaynef/MLM2PRO-BT-APP/issues) so it can be looked into.
 
-Open Rapsodo MLM2PRO app, go to play, select third party, and authorize Awesome golf. **This does not require a Awesome Golf subscription**.
+## What It Does
 
-Pair your device with windows: **MLM2-SerialNumber OR BlueZ not MLM2_BT_**, you may need to turn on advanced bluetooth discovery to see the device on the list.
+- **Sends every shot to your simulator.** Ball speed, launch angles, spin, and club speed go straight to GSPro, Infinite Tees, Muni Golf, MaxBogey, Pureplay, or a custom OpenConnect simulator.
+- **Finds your simulator by itself.** With **Auto**, the app looks for a running simulator on this computer and connects when it finds one; if more than one is found, you pick from a list. **Tournament Mode** turns test shots off.
+- **Two ways to connect your MLM2PRO.** Use simple **Bluetooth Only (3rd-Party)** mode, or **Wi-Fi + Bluetooth (Full Features)** mode for the alignment camera and shot videos.
+- **Square Golf support (experimental).** Square Golf **Home** and **Omni** units can be used instead of an MLM2PRO. See [Connecting Your Launch Monitor](docs/launch-monitor.md).
+- **Rapsodo MLM2XPRO support (experimental).** Bluetooth only, and not yet tried with a unit. See [Connecting Your Launch Monitor](docs/launch-monitor.md).
+- **Webcam putting.** A built-in putting tracker turns any webcam into a putting sensor. No extra program needed.
+- **Logs for support.** *Export Logs for Support* in the Debug settings saves the log files (and, if you choose, your settings) as one zip file.
+- **Shot history.** Every shot is saved, can be replayed with video, and can be exported to a CSV file.
+- **Connector Relay.** Lets other connector apps reach your simulator through this app.
+- **Tablet page (optional).** Turn on a simple home-network web page to watch status, shots and videos and run a session from a tablet or phone. Off by default. See [Phone & Tablet Page](docs/tablet-page.md).
+- **Search Network (optional).** When a simulator is not found on this computer, *Search Network* looks for simulators on the networks you are connected to. You start it, you pick the result. See [Simulator Setup](docs/simulator-setup.md).
+- **Automatic update notifications.** When a newer version is out, an **Update Available** button appears in the top bar.
 
-**Pairing is only required the first time.**
+## Quick Start
 
-The app should handle everything, it should connect,and the main window should show "CONNECTED" as the launch monitor status
+1. **Download** the right file for your computer from the [Releases page](https://github.com/Duwaynef/MLM2PRO-BT-APP/releases). See the install guide for your system below.
+2. **Open the app.** Your settings file is created for you automatically.
+3. **Pick how to connect your MLM2PRO** in **Settings** -> **Launch Monitor** -> **Connection Mode** — it saves as soon as you pick it. Not sure which one? Read [Connecting Your Launch Monitor](docs/launch-monitor.md).
+4. **Pick your simulator.** In **Settings** -> **Simulator**, pick **GSPro**, **Infinite Tees**, **Muni Golf** or **MaxBogey** in the **Simulator** menu; it saves at once.
+5. **Start your simulator**, then click **Connect** on the **Simulator Software** card on the **Home** page.
+6. **Hit a shot!** Your numbers show up under **Last Shot** and in the **Shot Data** table, and they are sent to your simulator.
 
-Once you load into a round, the device should turn green automatically and be ready to read hits.
+> **Tip:** The **Help** page inside the app contains this whole guide, so you can read it without leaving the app.
 
-When you leave a round it will turn blue again until you start a new round.
+## Help & Documentation
 
-Selected club in the simulator software does nothing for the app outside of labeling the club in the Shot Data section, and discovering when you are putting to enable the putting cam ( if enabled ).
+**Installation**
 
-## CONFIGURATION
-On first load of the application a settings.json file is created in the same directory as the executable, it will prompt for the Web Api secret if it is not set.
+- [Installing on Windows](docs/install-windows.md)
+- [Installing on macOS](docs/install-macos.md)
+- [Installing on Linux](docs/install-linux.md)
 
-The only setting that is required to communicate with the device is the web api secret.
+**Core Setup**
 
-Config file was overhauled after a few updates. if you have been keeping a config file. i suggest you open the app and let it build a new
-config file. then compare your old settings ( or go to settings in the app and set your desired settings ).
+- [Connecting Your Launch Monitor](docs/launch-monitor.md) (Bluetooth Only vs. Wi-Fi + Bluetooth)
+- [Simulator Setup](docs/simulator-setup.md) (GSPro, Infinite Tees, Muni Golf, custom)
+- [Webcam Putting](docs/putting-setup.md)
+- [Connector Relay (API Relay)](docs/api-relay.md)
 
-## MAIN WINDOW INFO
-It should be self explanatory however each text box below their respective labels are for status updates of that item.
+**Features**
 
-next to simulator software after a communication has gone back and forth it will show the selected club, this is purely for knowing when to enable or disable putting. or if you want to track stats on a particular club batch, however the simulator software may show the data better.
+- [Video Replays & Alignment](docs/video-and-alignment.md)
+- [Shot History, CSV Export & Your Files](docs/shot-history.md)
+- [Phone & Tablet Page](docs/tablet-page.md) (optional home-network control page)
+- [Update from the Phone](docs/update-from-phone.md) (ask the computer to update itself)
+- [Shot Optimizer](docs/shot-optimizer.md) (where your numbers sit against the references)
 
-Next to launch monitor you will see a number when connected. This is the device battery life.
+**Reference**
 
-Shot Data shows the list of shots and the "Result" shows if the simulator software successfully accept the data transmission.
+- [Tournament Play & Fair Play](docs/fair-play.md)
+- [Troubleshooting & FAQ](docs/troubleshooting.md)
 
-## How to use Relay with other connectors
-- Open this connector
-- Go to Settings and Enabled API Relay under simulator settings
-- Close and reopen this connector
-- Open the other connector
-- Go to settings and set the simulator port to **951** or the port you set in the settings of this connector if you changed it
-- hit connect on other connector. *some connectors require the Open API window to be open. so make sure its open when testing.*
+## Which Download Do I Need?
 
-## Troubleshooting
-- **Unpairing with windows is not necessary for troubleshooting.**
-- **The Warning for the third party token expiring is based on what is stored on the device**
+| Your computer | File to download |
+| --- | --- |
+| Windows 10 / 11 (64-bit) | `mlm2pro-bt-app-windows-x86_64.zip` |
+| Mac with Apple Silicon (M1, M2, M3, M4...) | `mlm2pro-bt-app-macos-arm64.tar.gz` |
+| Mac with an Intel processor | `mlm2pro-bt-app-macos-x86_64.tar.gz` |
+| Linux (64-bit PC) | `mlm2pro-bt-app-linux-x86_64.tar.gz` |
 
-When you authorize awesome golf in the mlm2pro app
-- It does not necessarily write a new token to the device. it only does that if its close to or expired.
+## Thank You
 
-**Getting a connection can sometimes be unstable, easiest method is to turn device on, wait for it to be solid red. then open the app.**
+Thank you to the many projects that came before this one and provided inspiration, code, or design ideas:
 
-If the third party app token expires ( The Authorization for awesome golf in the mlm2pro app )
-- The device may just stay red and reject any connections
-- you will need to reauthorize awesome golf in the mlm2pro app
+- [cam-putting-py by alleexx](https://github.com/alleexx/cam-putting-py)
+- [gsp-r10-adapter by mholow](https://github.com/mholow/gsp-r10-adapter)
+- [MLM2PRO-GSPro-Connector by springbok](https://github.com/springbok/MLM2PRO-GSPro-Connector)
 
-Common ways to get the **first** connection working:
-- close app
-- unpair
-- toggle off and back on Bluetooth
-- pair the device and make sure to choose mlm2-serialnumber ( not MLM2_BT_ , however BlueZ is okay )
-- windows shows connected. just wait for it to flip to not connected
-- Open app and let it attempt to connect
+## Disclaimer & Legal Notice
 
-Putting cam location
-- if you need the putting cam to open and close in the same position each time
-- get on a green so the putting cam is triggered
-- place the cam window where you want it to be
-- hit Q in the putting cam window so it closes
-- it should auto re-open and remember the position for the future
+**Unofficial Project / Trademarks:**  
+This project is an independent, community-developed interoperability tool. It is **not** affiliated with, endorsed by, certified by, sponsored by, or supported by Rapsodo Inc., Invant Inc. (Square Golf), GSPro, Infinite Tees, Muni Golf, MaxBogey, Callaway, Titleist, or Pureplay Golf. All product names, logos, and trademarks are the property of their respective owners and are used solely to identify compatible hardware and software.
 
-if you get it all connected and all seems well, and you have a green light, but you do not get shot data.
-press the **Resub** button. when the light is green avoid the other buttons as it may break the connection with the device.
-and if that happens you need to close the app, power cycle the device, and reopen the app when the device is solid red again.
+**App Icon Credit:**  
+App icon by Icons8 (https://icons8.com), used under the Icons8 free licence, which requires this credit.
 
-## Thank you
-I just want to say thank you to the many projects that came before mine where i am using, have used as inspiration, used code, or even just design ideas.
+**Interoperability Purpose (17 U.S.C. § 1201(f)):**  
+This software is created solely to enable interoperability between lawfully owned golf launch monitors and third-party golf simulation software (including on operating systems not officially supported by the hardware vendors).
 
-[cam-putting-py by alleexx](https://github.com/alleexx/cam-putting-py)
+**No Vendor Code & No Subscription Bypass:**  
+- This repository contains no vendor source code, binaries, firmware, or copyrighted assets.  
+- This software is **not** intended to—and must not be used to—bypass vendor subscriptions, licensing requirements, or paid features. Users are responsible for complying with all applicable terms and maintaining any subscriptions required by their launch monitor or simulator vendor.
 
-[gsp-r10-adapter by mholow](https://github.com/mholow/gsp-r10-adapter)
+**No Warranty:**  
+This software is provided "as is", without warranty of any kind. Use at your own risk.
 
-[MLM2PRO-GSPro-Connector by springbok](https://github.com/springbok/MLM2PRO-GSPro-Connector)
-
+**Rightsholder Contact:**  
+If you represent a hardware or software vendor and have a concern regarding any content in this repository, please contact the maintainer directly via [GitHub (@Duwaynef)](https://github.com/Duwaynef) or `duwaynef-oss.reliably264@8shield.net` before submitting a formal takedown notice so the issue can be addressed promptly.

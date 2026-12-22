@@ -1,0 +1,60 @@
+# MLM2PRO-BT-APP (Rust Rewrite)
+
+Cross-platform Rust connector bridging a Rapsodo MLM2PRO (3rd-party BLE or Native Wi-Fi / CurveZMQ) or a Square Golf Home/Omni (BLE, experimental) to GSPro / Infinite Tees (OpenConnect TCP) and optional webcam putting (`cam-putting-py`).
+
+## Load the skill first
+The details are in `.agents/skills/`. **Before reading or changing an area below, load its skill.**
+
+| Area | Skill |
+|---|---|
+| **Any color, theme token, card, toolbar, popup, menu, banner, badge, focus ring, window chrome, breakpoint, safe-area, type size or spacing on desktop or web; UI modernization / Liquid Glass** | **`ui-design-rules`** — `~/Projects/research/.agents/skills/ui-design-rules/SKILL.md` |
+| `settings.rs`, `settings_upgrade.rs`, Settings page, `form.rs` | `app-settings` |
+| `src/ui/`, windows, Home page, `src/video/` | `app-ui-shell` |
+| `src/web/` (phone and tablet page) | `tablet-web-page` |
+| `src/open_connect/`, `src/pureplay/` | `simulator-connections` |
+| `src/putting.rs`, `src/putting_tracker/` | `putting-camera` |
+| `src/launch_monitor/mlm/`, `src/bin/mlm2pro_usb_bridge/` | `rapsodo-drivers` |
+| `src/launch_monitor/sgo/` | `square-golf-driver` |
+| Rapsodo wire protocol (UUIDs, schemas, BLE/Wi-Fi join, CurveZMQ, sessions, files, alignment video) | `mlm2pro-protocol` |
+| Square Golf wire protocol (GATT service `86601001`) | `ble-launch-monitor-8660` |
+| iOS `.pklg` / `tshark` capture analysis | `mlm2pro-ble-log-analysis` |
+
+## Branches & Layout
+- Branches: `mlm2pro-linux` (Rust: `btleplug` + `egui`/`eframe` + `tokio` + `crypto_box`); `master` / `mlm2pro-windows-backup` (legacy C# WPF `.NET 9`).
+- Core/UI: `src/main.rs` (`1280x720`), `backend.rs`, `state.rs`, `logger.rs`, `crash.rs`, `updates.rs`, `settings.rs` (`Settings.json` next to exe or `~/.config/MLM2PRO-BT-APP`), `shot_store.rs` (sessions: `shots/<session>/` with CSV, or one folder per shot), `ball_flight.rs` (carry estimate), `shot_optimizer.rs` (the optimizer's reference tables and pure evaluation; the sources and the two flagged anomalies are in `docs/shot-optimizer.md`), `update_marker.rs` (the one-time marker a phone-triggered update leaves for the next run, which then serves the tablet page on the port and connection it ran on even when `Web.Enabled` is off), `src/ui/` (`theme.rs`, `last_shot_window/` (the Last Shot window: the newest shot's numbers, vector drawings, looping videos, the Customize panel)), `.github/workflows/release.yml`.
+- Shared (under `src/`): `ble/` (generic `DeviceFilter`, plus `connect.rs`: `BleCentral::find_device`/`open_link` for new drivers; the MLM2PRO managers still have their own connect code), `transform.rs` (app-wide byte transform behind the `enc:<hex>` coded values), `measurement.rs`.
+- Monitor abstraction: `src/launch_monitor/` (`LaunchMonitor` trait, registry, events); `backend.rs` drives the active monitor only through it (`BackendCommand::Monitor(MonitorCommand)`, `MonitorEvent`). Device-only commands go through `MonitorCommand::Extension`, device-only UI state through `UiState::monitor_state`.
+- Adding a monitor: a `LaunchMonitorKind` variant, a driver module with a `DESCRIPTOR`, one line in `MonitorRegistry::with_defaults`, and a `MonitorsSettings` field (with its lines in `merge_draft`, `restored_defaults` and `from_document`).
+
+## Vocabulary
+- Values that must not sit in plain text are "coded" (`enc:<hex>` on disk); `transform.rs` provides `scramble`/`unscramble` with the app-wide `APP_SEED`/`APP_OFFSET` (both must never change).
+
+## Invariants & Safety
+- Keep exact PascalCase `Settings.json` keys (incl. `KnownBluetoothIDs`); keep `WifiPassword`/`KmsCache`/`WebApiToken` values `enc:<hex>` on disk.
+- Keep `reqwest` on `rustls-tls` (no OpenSSL), `mlm/curvezmq/` pure-Rust (no `libzmq`), and `NSBluetoothAlwaysUsageDescription` + `NSCameraUsageDescription` in macOS `Info.plist`.
+- Never commit `target/`, `Settings.json`, `appLog.log`, `mlm2bt/`, LAN IPs, MACs, serials, Wi-Fi phrases, or account codes/values.
+- Panics go to the app log and end the app, except inside `crash::guard`; open windows only through `theme::show_window`, which needs it, and raise them with `theme::focus_window`, never with `send_viewport_cmd_to`.
+- The phone/tablet page is off by default and never sends a serial, token, Wi-Fi value, path or foreign LAN address.
+- While a Pureplay simulator is active (`UiState::pureplay_simulator_active()`), test shots, relay shots and external putting stay refused and only measured values are sent.
+- Never send the Kiyo Pro Ultra `exposure_time_absolute` or guessed commands.
+- Write the Square Golf driver from the protocol specification; never copy code from other connectors or vendor software (nor from the Pureplay repository). Square alignment is corrected in software, never stored in the unit.
+- **Theme ownership (see `ui-design-rules`):** app themes control 100% of GUI colors on desktop AND the phone/tablet page; desktop and mobile have separate theme settings except when the device is set to "Follow PC"; no hardcoded RGB/hex colors in UI views — every color comes from a semantic theme token.
+
+## GUI rules
+- The Home cards (Simulator, launch monitor, Putting) have **never more than 2 rows of controls** under the status banner, in every state and at every window size. A new control takes a free cell; it never adds a row or a column.
+- Fixed control grids (rows x columns), in every state and for every launch monitor: **Simulator 2x2, launch monitor 2x3, Putting 2x2**. A cell with nothing to show stays empty. Status text never takes a cell of its own (the connected simulator's name is shown in the simulator menu).
+- Advanced Test Shot has no button of its own: it opens by holding the test shot button for 5 seconds.
+- The three Home cards (Simulator, launch monitor, Putting) are **always in line with each other and the same size**: same top and bottom edge and the same height, in every state and at every window size. None is ever bigger than another.
+
+## Headless Live Testing Rule
+- For live hardware testing (MLM2PRO / MLM2XPRO / Square Golf BLE, Wi-Fi, LAN, arm/disarm), ALWAYS run the app with `--headless` in a throwaway directory (e.g. `./mlm2pro-bt-app --headless --timeout 40 --arm --disarm`), never the GUI in `kwin-mcp`. Reserve `kwin-mcp` strictly for visual/GUI layout verification.
+
+## Build & Verify
+```bash
+cargo test && cargo clippy --all-targets -- -D warnings && cargo build --release
+```
+- **Testing is local.** GitHub Actions is only the last step before a release, on a temporary test branch, with the user's approval. Every Windows or macOS build failure gets a local check that would have caught it, added with the fix and run before the next Actions build: a unit test for behaviour (keep platform logic testable on Linux), a cross-target compile check for compile errors; if it cannot be reproduced locally, record why. Note that pushing `mlm2pro-linux` to GitHub publishes a preview release (see the `resolve-tag` job in `.github/workflows/release.yml`) — never push unless asked.
+- **The Windows compile check runs on the garage PC.** This PC's toolchain (system rustc, host target only, no rustup) cannot compile for Windows: a cross-target `cargo check --target x86_64-pc-windows-msvc` needs the Windows `rust-std`, which would mean installing a new toolchain — not allowed here, recorded as the reason it cannot run locally. The check that would have caught the ungated Unix-only test code (`cargo test` on Windows does not compile when `cargo build --release` does, because only the test profile builds `#[cfg(test)]` code) is the garage PC's native one: sync the source there and run `cargo check --all-targets` in that folder — `--all-targets` includes the test targets, so it catches exactly what broke. Run it before the next Windows release build; connection, the sync command and the rules are in the `garage-pc` skill.
+- **Temp files:** never directly in `/tmp`. Agents put everything under `/tmp/mlm2pro-bt-app/<task>/` and run tests with `TMPDIR` set to a folder there (create it first). Tests remove the temp folders they make. Delete your task folder's leftovers when done. Builds are not temp files: they stay in the project's `target/` (no `CARGO_TARGET_DIR` in `/tmp`, never delete `target/` as cleanup).
+- After UI changes also resize every window in the real app, see `TC-GUI11` in `docs/TEST_PLAN.md`. New windows go into `WindowTest::open_all` (`src/ui/mod.rs`), whose tests draw all windows at many sizes. Never let content set its own width: one row that is too wide makes everything below it too wide as well.
+- **External opens (never the user's browser):** every link, the Ko-fi/support buttons, the update and release pages and the shot folder go through `crate::external` (`open_url`/`open_path`) — the only place that may spawn `xdg-open`/the default browser. With `MLM2PRO_NO_EXTERNAL_OPEN` set — or always under `cfg(test)` — the helper only logs `external open suppressed: <kind>` (never the URL or path). A scan test (`every_external_open_goes_through_the_helper`) fails the build on a direct `open::that` or opener command anywhere outside `src/external.rs`. **Test copies and GUI/kwin sessions run with `MLM2PRO_NO_EXTERNAL_OPEN=1`, `BROWSER=/bin/false`, `HOME`/`XDG_*` under `/tmp`, and a fake-bin folder first in `PATH`** (`xdg-open`, `gio`, `kde-open`, `kde-open5`, `sensible-browser`, `x-www-browser`, `brave`, `brave-browser` that only log their arguments and exit) — otherwise a click on such a button reaches the user's real browser profile. Check the fake-bin log after every GUI run: any line means something tried to open externally.

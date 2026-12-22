@@ -1,0 +1,20 @@
+---
+name: app-settings
+description: "Code notes for settings and the Settings page. Load before adding, changing or debugging: Settings.json, a setting or settings key, settings.rs, settings_upgrade.rs, CURRENT_VERSION, upgrade step, export/import, Restore Defaults, restore button, Undo bar, settings draft, live save, TextEdits, typed box, form.rs, settings rows, switching the launch monitor."
+---
+
+# Settings
+
+`settings.rs` holds the common sections and `monitors` (`ActiveMonitor` + one section per monitor, each type in its driver's `settings.rs`). `MonitorsSettings::merge_draft`/`restored_defaults` are the only places that list all of them.
+
+The Settings page saves live: `AppShell.settings_draft` commits through `settings::commit_draft` once no pointer button is held (a drag or typed number saves one time, on release); `merge_settings_draft` is the whitelist a new page-edited field must join (the `merge_settings_draft_matches_documented_contract` test guards it). Typed boxes go through `form::TextEdits` (text never reaches the draft until Save/Enter; groups save together and an ungrouped box saves alone; the row is box, then Save, Cancel, Browse and the trailing control, with the reason or "Saved" on its own weak line below; a box whose row is gone or disabled drops its text; `settings::write_path` writes one value by JSON pointer, read back through `parse`).
+
+Restore buttons (`form::restore`) reset their paths to the defaults and hide when equal, their hover showing the label the control shows, and a setting with a side effect (the alignment gate) gets it through `MonitorUiPanel::settings_side_effect`; the Undo bar (`settings::undo_diff`) restores exactly the changed paths, ignoring window places, link caches and driver-written data, and says "N settings" above three; restore, undo and the confirmed switches write through `write_path` inside `update_settings`, so a driver write in between stays. A field with no restore button on purpose: typed boxes, the monitor/connection/Wi-Fi choices, USB bridge, device name, Tracking Mode, camera number, ball color, preview width, putting port and paths, export folder.
+
+The file holds exactly the settings this version uses plus `SettingsVersion`; unknown keys are dropped, and a null or unusable value gets its default without affecting the others. Files of older layouts (version 0: the C# app and the first Rust versions) are backed up as `Settings.json.before-upgrade-*` and rewritten while loading, see `settings_upgrade.rs`. New keys only need a default and removed ones nothing; renaming, moving or reinterpreting a key needs a higher `CURRENT_VERSION` and a step in `upgrade`. Files need not be readable by older versions.
+
+Saving another `ActiveMonitor` switches without a restart: the backend shuts the old driver down for good (`LaunchMonitor::shutdown`), clears its state (`reset_monitor_state`) and creates the new one; the shell swaps the UI panel when `UiState::active_monitor` changes.
+
+## Settings rows
+
+One system in `form.rs`: label left, control right-aligned, a 26px restore slot reserved on every row so buttons appear without moving anything (`form::setting_row`/`check_row` with `restore_in`), 32px rows, 240px menus (180px in narrow columns) whose closed text is truncated (full text on hover and in the list), 96px number boxes, notes weak and left-aligned under their row; `two_columns` stacks when a column would be under 280px and the page content never grows past 1200px. `ui.columns` is not used for them: it grows the card to the columns' smallest widths.
