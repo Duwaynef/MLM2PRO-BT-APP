@@ -267,7 +267,7 @@ async fn a_transfer_that_keeps_failing_is_given_up_without_leftovers() {
         .expect_err("never in step");
     let error = error.to_string();
     assert!(error.contains("expected 1, received 0"), "{error}");
-    assert_eq!(unit.requests(), [SWING, SWING], "two attempts");
+    assert_eq!(unit.requests(), [SWING, SWING, SWING, SWING], "four attempts");
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     // The logger and the shot-store worker write asynchronously: flush and
     // drain before the folder goes.
