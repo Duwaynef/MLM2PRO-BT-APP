@@ -228,6 +228,8 @@ pub fn trust_before_connect(policy: BondPolicy, ctl: &dyn Ctl, mac: &str, logger
 }
 
 /// After a disconnect: undo trust and bond, when `policy` says so.
+/// BlueZ only; elsewhere just the tests call it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn undo_after_disconnect(
     policy: BondPolicy,
     ctl: &dyn Ctl,
