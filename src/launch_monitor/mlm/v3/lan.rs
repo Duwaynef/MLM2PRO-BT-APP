@@ -250,15 +250,17 @@ impl AuthVariant {
 }
 
 /// One prepared authentication command: the wire data and what it means.
+/// Shared by the LAN walk and the Bluetooth walk (`monitor.rs` builds the
+/// Bluetooth one from [`auth_commands`], the same list).
 #[derive(Clone)]
-struct AuthCommand {
-    variant: AuthVariant,
-    data: Value,
+pub(crate) struct AuthCommand {
+    pub(crate) variant: AuthVariant,
+    pub(crate) data: Value,
     /// The partner id this form authenticates as (the servicing-only guard
     /// reads it; it is an id, not key material).
-    partner_id: String,
+    pub(crate) partner_id: String,
     /// The comm key the session talks under once this form is accepted.
-    key: [u8; 32],
+    pub(crate) key: [u8; 32],
 }
 
 /// The unit's own `Message` text for a refusal line, or nothing when empty.
@@ -714,7 +716,10 @@ pub async fn connect(
 /// the factory null licence — encrypted under its own comm key with the
 /// vendor's UTC timestamp, then the same keys in the plaintext form some
 /// firmware expects.
-fn auth_commands(profile: Option<&LinkProfile>) -> Vec<AuthCommand> {
+///
+/// One list for both transports: the LAN walk and the Bluetooth walk
+/// (`monitor.rs`) build theirs from it, so the two cannot drift apart.
+pub(crate) fn auth_commands(profile: Option<&LinkProfile>) -> Vec<AuthCommand> {
     let mut commands = Vec::new();
     if let Some(profile) = profile.filter(|p| p.is_complete()) {
         // The cloud mints SessionKey/SessionSecret for `peer_id()`, so `10001`
@@ -1186,7 +1191,10 @@ impl LanConnection {
 
     /// The session setup is done only when the unit is armed. When the
     /// attempt ends before that, the step fails with the last refused
-    /// command and code, so the summary says what stopped it.
+    /// command and code, so the summary says what stopped it. With no ARM
+    /// ever requested there was nothing to stop: the step ends as a plain
+    /// note, not an error (the 2026-12-22 log called a clean idle
+    /// connection a failure).
     fn end_session_step(&mut self) {
         if let Some(guard) = self.session_step.take() {
             match self.session.last_failed() {
@@ -1195,7 +1203,9 @@ impl LanConnection {
                     command.name(),
                     protocol::error_text(code)
                 )),
-                None => guard.fail("the unit never became armed"),
+                // An ARM was asked for and never confirmed: still an error.
+                None if self.session.wants_arm() => guard.fail("the unit never became armed"),
+                None => guard.note("not armed: no ARM requested"),
             }
         }
     }

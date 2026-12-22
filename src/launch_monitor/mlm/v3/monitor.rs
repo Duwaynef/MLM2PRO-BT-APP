@@ -32,7 +32,7 @@ use crate::video::{CameraSpec, LiveStreamInfo, LiveVideoSource};
 use anyhow::{anyhow, Context, Result};
 use btleplug::api::{Characteristic, Peripheral as _};
 use btleplug::platform::Peripheral;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -55,6 +55,62 @@ fn cached_profile(
     serial: Option<&str>,
 ) -> Option<crate::launch_monitor::mlm::profile::LinkProfile> {
     serial.and_then(|s| link_cache.get(s)).cloned()
+}
+
+/// The Bluetooth walk's forms: the LAN's one list (`lan::auth_commands`),
+/// built from the unit's saved profile — the cloud profile's keys first,
+/// the factory null licence's after. Empty when there is no complete saved
+/// profile: Bluetooth has no CoAP re-provisioning, and the session stops
+/// its auth with the notice ([`super::session::BLE_AUTH_NOTICE`]) instead
+/// of walking forms the unit would only refuse.
+fn ble_auth_forms(
+    link_cache: &BTreeMap<String, crate::launch_monitor::mlm::profile::LinkProfile>,
+    serial: Option<&str>,
+) -> Vec<super::session::AuthForm> {
+    match cached_profile(link_cache, serial).filter(|p| p.is_complete()) {
+        Some(profile) => lan::auth_commands(Some(&profile))
+            .into_iter()
+            .map(|command| super::session::AuthForm {
+                data: command.data,
+                key: command.key,
+                label: command.variant.label(),
+                key_label: command.variant.key_label(),
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Store an address the run learned, with the transport it came from, so a
+/// later attempt only reuses it on that transport.
+fn remember_address(inner: &mut Inner, ip: &str, transport: ConnectionMode) {
+    inner.remembered_ip = Some(ip.to_string());
+    inner.remembered_transport = Some(transport);
+}
+
+/// The remembered address a Wi-Fi attempt may reuse — only one that came
+/// over Wi-Fi itself. The address the USB link serves is the cable's peer
+/// (192.168.36.1), never the unit on the home network: the 2026-12-22 log
+/// connected "over Wi-Fi" on the cable because this gate did not exist.
+fn wifi_reusable_remembered(inner: &Inner) -> Option<String> {
+    (inner.remembered_transport == Some(ConnectionMode::Wifi))
+        .then(|| inner.remembered_ip.clone())
+        .flatten()
+}
+
+/// The profile to save after a LAN start: only the Wi-Fi transport's
+/// address joins it. The USB link's peer must never become the saved
+/// `last_known_ip` — a Wi-Fi join that learned no address must not fall
+/// back to it (the 2026-12-22 log's cable address).
+fn profile_to_save(
+    mut profile: crate::launch_monitor::mlm::profile::LinkProfile,
+    ip: &str,
+    transport: ConnectionMode,
+) -> crate::launch_monitor::mlm::profile::LinkProfile {
+    if transport == ConnectionMode::Wifi {
+        profile.last_known_ip = ip.to_string();
+    }
+    profile
 }
 
 /// Bluetooth only: the mode that has been tried, and the default.
@@ -129,6 +185,11 @@ struct Inner {
     attempt: u64,
     /// The LAN address learned in this app run, for Wi-Fi reconnects.
     remembered_ip: Option<String>,
+    /// Which transport that address came from. Only a Wi-Fi-learned address
+    /// may be reused by Wi-Fi mode: the address the USB link serves is the
+    /// cable's peer (192.168.36.1), never the unit on the home network (the
+    /// 2026-12-22 log connected "over Wi-Fi" on the cable).
+    remembered_transport: Option<ConnectionMode>,
     /// Its serial, so a remembered-address reconnect can use the saved link
     /// profile without asking the unit again.
     remembered_serial: Option<String>,
@@ -206,6 +267,7 @@ impl Shared {
                 baseline: interface_snapshot(),
                 attempt: 0,
                 remembered_ip: None,
+                remembered_transport: None,
                 remembered_serial: None,
                 mode: None,
                 last_shot: None,
@@ -456,12 +518,11 @@ impl Shared {
             Output::Log(text) => self.log_line(LogLevel::Debug, &format!("MLM2XPRO: {text}")),
             // Both end the connection, which is the task's job.
             Output::Unusable(_) | Output::Lost(_) => {}
-            // The authentication verdict. The Bluetooth link sends
-            // APIAuthenticate as a diagnostic: the encrypted form first,
-            // and on a real refusal the session queues its one plaintext
-            // retry itself, so a refusal here is "carrying on", not yet
-            // "to session setup"; the LAN task handles its own verdicts
-            // and never forwards them.
+            // The authentication verdict. The Bluetooth link runs the same
+            // form walk as the LAN: the session itself puts the next form
+            // at the front on a refusal or a no-answer, and ends with the
+            // notice when the unit took no form, so these lines only report
+            // the verdict — the walk's own lines say what follows.
             Output::AuthFinished(true, _, _) => self.log_line(
                 LogLevel::Info,
                 "MLM2XPRO: APIAuthenticate accepted; continuing to session setup",
@@ -473,15 +534,14 @@ impl Shared {
                 self.log_line(
                     LogLevel::Warning,
                     &format!(
-                        "MLM2XPRO: APIAuthenticate refused (code {code}, {}){text}; \
-                         the session carries on",
+                        "MLM2XPRO: APIAuthenticate refused (code {code}, {}){text}",
                         protocol::error_text(code)
                     ),
                 );
             }
             Output::AuthTimedOut => self.log_line(
                 LogLevel::Warning,
-                "MLM2XPRO: APIAuthenticate got no answer; the session carries on",
+                "MLM2XPRO: APIAuthenticate got no answer",
             ),
             Output::FileReady(_) => {}
             Output::CameraStarted(data) => self.camera_started(&data),
@@ -1075,12 +1135,20 @@ impl V3Monitor {
         let mut cancel = self.cancel.subscribe();
         let start = *cancel.borrow_and_update();
         let trace = self.begin_attempt(TAG_WIFI, "over Bluetooth, then Wi-Fi");
-        // A remembered address first.
-        let remembered = self.shared.lock().remembered_ip.clone();
+        // A remembered Wi-Fi address first. An address learned over USB
+        // never counts here — Wi-Fi mode joins over Bluetooth instead (see
+        // `wifi_reusable_remembered`).
+        let remembered = wifi_reusable_remembered(&self.shared.lock());
+        if remembered.is_none() && self.shared.lock().remembered_ip.is_some() {
+            trace.note(
+                "the address learned earlier this run came from the USB link; \
+                 Wi-Fi mode joins over Bluetooth instead",
+            );
+        }
         let remembered_serial = self.shared.lock().remembered_serial.clone();
         if let Some(ip) = remembered {
             trace.note(&format!(
-                "trying the address learned earlier this run: {}",
+                "trying the Wi-Fi address learned earlier this run: {}",
                 super::trace::loggable_ip(&ip.parse().unwrap_or([0, 0, 0, 0].into()))
             ));
             if self
@@ -1088,7 +1156,8 @@ impl V3Monitor {
                     &ip,
                     remembered_serial.as_deref(),
                     &trace,
-                    "the address learned earlier this run",
+                    "the Wi-Fi address learned earlier this run",
+                    ConnectionMode::Wifi,
                 )
                 .await
                 .is_ok()
@@ -1198,9 +1267,15 @@ impl V3Monitor {
                      check the router's client list"
                 )
             })?;
-        self.shared.lock().remembered_ip = Some(ip.clone());
-        self.start_lan(&ip, serial.as_deref(), trace, "the provisioned address")
-            .await
+        remember_address(&mut self.shared.lock(), &ip, ConnectionMode::Wifi);
+        self.start_lan(
+            &ip,
+            serial.as_deref(),
+            trace,
+            "the Wi-Fi address the join provisioned",
+            ConnectionMode::Wifi,
+        )
+        .await
     }
 
     /// USB mode (experimental): find the link the unit serves over USB-C and
@@ -1239,8 +1314,9 @@ impl V3Monitor {
                     link.usb_ids.as_deref().unwrap_or("unknown (OS does not expose it)")
                 ));
                 let ip = link.peer.to_string();
-                self.shared.lock().remembered_ip = Some(ip.clone());
-                self.start_lan(&ip, None, &trace, "the USB link").await
+                remember_address(&mut self.shared.lock(), &ip, ConnectionMode::Usb);
+                self.start_lan(&ip, None, &trace, "the USB link", ConnectionMode::Usb)
+                    .await
             } => result,
             _ = cancel.changed() => Err(anyhow!("cancelled")),
         };
@@ -1253,12 +1329,16 @@ impl V3Monitor {
     }
 
     /// Open the LAN data plane to `ip` and start the conversation task.
+    /// `transport` is the link the address runs on — Wi-Fi or the USB cable
+    /// — and it says so in the log and in the saved profile: only a
+    /// Wi-Fi address belongs in `last_known_ip`.
     async fn start_lan(
         &self,
         ip: &str,
         serial: Option<&str>,
         trace: &Arc<TraceLog>,
         source: &str,
+        transport: ConnectionMode,
     ) -> Result<()> {
         let identity = self.shared.identity;
         // Looked up by the serial known after the device identity step: over
@@ -1284,8 +1364,7 @@ impl V3Monitor {
             self.shared.lock().remembered_serial = Some(serial.clone());
         }
         if let (Some(serial), Some(profile)) = (learned_serial.clone(), connection.profile.clone()) {
-            let mut profile = profile;
-            profile.last_known_ip = ip.to_string();
+            let profile = profile_to_save(profile, ip, transport);
             self.shared
                 .ctx
                 .update_settings(|s| identity.save_profile(s, &serial, profile.clone()));
@@ -1293,6 +1372,16 @@ impl V3Monitor {
         self.shared.set_lan_ip(Some(ip.to_string()));
         let (commands_tx, commands) = mpsc::unbounded_channel();
         self.shared.set_commands(Some(commands_tx));
+        // Which transport the link runs on, in its own line: the 2026-12-22
+        // log's "Wi-Fi mode" was really the USB cable, and nothing said so.
+        trace.note(&format!(
+            "the connected link runs over {}",
+            match transport {
+                ConnectionMode::Wifi => "Wi-Fi",
+                ConnectionMode::Usb => "the USB cable",
+                ConnectionMode::Bluetooth => "Bluetooth",
+            }
+        ));
         // Before the task starts: its own status (signing in, then the
         // session's) must never be overwritten by this line.
         trace.state(
@@ -1331,9 +1420,10 @@ impl V3Monitor {
         let logger = &shared.ctx.logger;
         let mut name = properties.local_name.clone().unwrap_or_default();
         // The serial inside the name must never reach a log line.
-        if let Some(serial) = bootstrap::extract_serial_from_device_name(&name) {
-            trace.add_secret(&serial, "serial");
-            shared.set_serial(Some(serial));
+        let mut serial = bootstrap::extract_serial_from_device_name(&name);
+        if let Some(known) = &serial {
+            trace.add_secret(known, "serial");
+            shared.set_serial(Some(known.clone()));
         }
         trace.log(
             LogLevel::Info,
@@ -1347,6 +1437,9 @@ impl V3Monitor {
         if name.trim().is_empty() {
             if let Some(gap) = recover_gap_name(&peripheral, shared, trace).await {
                 name = gap;
+                // The recovered name may carry the serial too;
+                // `recover_gap_name` has already masked and remembered it.
+                serial = serial.or_else(|| bootstrap::extract_serial_from_device_name(&name));
             }
         }
         note_v3_marker(peripheral.characteristics().iter(), trace);
@@ -1388,23 +1481,24 @@ impl V3Monitor {
             })
             .ok();
         let mut session = Session::new(shared.desired(), peer_id);
-        // The vendor's factory-null licence authentication, as a diagnostic
-        // over pure Bluetooth: does this firmware accept 10001 at all, and
-        // does an authenticated session change the unit's mind? It runs
-        // after the prejoin handshake — the protocol always syncs the clock
-        // (SetDeviceTime 6000) before V3 APIAuthenticate, because the
-        // encrypted payload embeds the UTC TS — and ahead of the session
-        // setup. Two forms: the encrypted V3 one first, and on a real
-        // refusal (a code other than 103/16) the plaintext one once,
-        // queued through the session's fallback. A refusal, a timeout or a
-        // write failure is not fatal - `Shared::handle` logs the unit's
-        // verdict and the session carries on to SetSessionInfo either way.
-        if let Some(data) = ble_auth_data() {
-            session.append_handshake(vec![(protocol::Command::ApiAuthenticate, data)]);
-            if let Some(fallback) = ble_auth_plaintext() {
-                session.set_auth_fallback(fallback);
-            }
+        // The authentication walk: the same forms as the LAN, the cloud
+        // profile's keys first (the 2026-12-22 log: the unit takes the
+        // profile's keys under the static key and refuses the factory
+        // null's with code 4 and 14). A refusal or a no-answer puts the
+        // next form at the front. Bluetooth has no CoAP re-provisioning:
+        // with no saved profile there is nothing to walk, and the session
+        // stops with the notice instead of an arm command the unit would
+        // only refuse with code 2.
+        let link_cache = shared.identity.link_cache(&shared.ctx.get_settings());
+        let forms = ble_auth_forms(&link_cache, serial.as_deref());
+        if forms.is_empty() {
+            shared.log_line(
+                LogLevel::Info,
+                "MLM2XPRO: no saved link profile for this unit; the Bluetooth \
+                 authentication stops here and the notice says why",
+            );
         }
+        session.set_auth_walk(forms);
         shared.set_unit(Some(ConnectedUnit {
             name,
             ..ConnectedUnit::default()
@@ -1466,39 +1560,6 @@ impl V3Monitor {
         let shared = Arc::clone(&self.shared);
         Box::pin(async move { shared.update_unit() })
     }
-}
-
-/// The factory-null licence `ApiAuthenticate` data for the Bluetooth path:
-/// the encrypted V3 form. Over pure Bluetooth it is encrypted under the
-/// static Bluetooth key (`BLUETOOTH_COMMUNICATION_KEY`), not the licence's
-/// comm key (that one is for TCP). `None`
-/// when an embedded value could not be unscrambled — then no
-/// authentication goes out and the session runs without it.
-fn ble_auth_data() -> Option<Value> {
-    let licence = ids::factory_null_licence().ok()?;
-    let key = protocol::comm_seed().ok()?;
-    protocol::auth_body_encrypted(
-        &licence.partner_id,
-        &licence.api_key,
-        &licence.secret_key,
-        &key,
-    )
-    .ok()
-}
-
-/// The factory-null licence's plaintext `ApiAuthenticate` body for the
-/// Bluetooth path: the same three keys as plain JSON (`IsEncrypted:
-/// false`), the form some firmware wants. The one retry the session queues
-/// when the encrypted form is refused with a code other than 103/16; `None`
-/// when an embedded value could not be unscrambled. The values are key
-/// material and never reach a log line.
-fn ble_auth_plaintext() -> Option<Value> {
-    let licence = ids::factory_null_licence().ok()?;
-    Some(json!({
-        "PartnerId": licence.partner_id,
-        "ApiKey": licence.api_key,
-        "SecretKey": licence.secret_key,
-    }))
 }
 
 /// Whether the unit offers the V3 marker characteristic. The tester's real
@@ -1787,6 +1848,7 @@ mod tests {
     use super::super::protocol::fixtures;
     use super::super::ball::BallType;
     use super::*;
+    use serde_json::json;
     use crate::open_connect::OpenConnectApiMessage;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1814,6 +1876,73 @@ mod tests {
         assert_eq!(cached_profile(&cache, None), None, "no serial, no guess");
     }
 
+    /// A remembered address is only reusable by the transport it came from:
+    /// the address the USB link serves is the cable's peer, never a Wi-Fi
+    /// address (the 2026-12-22 log connected "over Wi-Fi" on the cable).
+    #[test]
+    fn only_a_wifi_learned_address_is_reused_by_wifi_mode() {
+        let f = Fixture::new();
+        {
+            let mut inner = f.monitor.shared.lock();
+            inner.remembered_ip = Some("192.0.2.1".into());
+            inner.remembered_transport = Some(ConnectionMode::Wifi);
+            assert_eq!(
+                wifi_reusable_remembered(&inner),
+                Some("192.0.2.1".to_string())
+            );
+            inner.remembered_transport = Some(ConnectionMode::Usb);
+            assert_eq!(
+                wifi_reusable_remembered(&inner),
+                None,
+                "the cable's peer is not a Wi-Fi address"
+            );
+            inner.remembered_transport = None;
+            assert_eq!(
+                wifi_reusable_remembered(&inner),
+                None,
+                "no transport recorded, no reuse"
+            );
+        }
+    }
+
+    /// The remembered address carries its transport, so a later attempt
+    /// knows what it may reuse.
+    #[test]
+    fn the_remembered_address_carries_its_transport() {
+        let f = Fixture::new();
+        {
+            let mut inner = f.monitor.shared.lock();
+            remember_address(&mut inner, "192.168.36.1", ConnectionMode::Usb);
+            assert_eq!(inner.remembered_ip.as_deref(), Some("192.168.36.1"));
+            assert_eq!(inner.remembered_transport, Some(ConnectionMode::Usb));
+            remember_address(&mut inner, "192.0.2.9", ConnectionMode::Wifi);
+            assert_eq!(inner.remembered_ip.as_deref(), Some("192.0.2.9"));
+            assert_eq!(inner.remembered_transport, Some(ConnectionMode::Wifi));
+        }
+        assert_eq!(
+            wifi_reusable_remembered(&f.monitor.shared.lock()),
+            Some("192.0.2.9".to_string())
+        );
+    }
+
+    /// Only the Wi-Fi transport's address joins the saved profile: the USB
+    /// link's peer must never become `last_known_ip`, or a Wi-Fi join that
+    /// learned no address falls back to the cable.
+    #[test]
+    fn the_usb_link_never_joins_the_saved_profile_address() {
+        let profile = crate::launch_monitor::mlm::profile::LinkProfile {
+            last_known_ip: "192.0.2.50".into(),
+            ..crate::launch_monitor::mlm::profile::LinkProfile::default()
+        };
+        let saved = profile_to_save(profile.clone(), "192.168.36.1", ConnectionMode::Usb);
+        assert_eq!(
+            saved.last_known_ip, "192.0.2.50",
+            "the USB peer does not replace a Wi-Fi address"
+        );
+        let saved = profile_to_save(profile, "192.0.2.77", ConnectionMode::Wifi);
+        assert_eq!(saved.last_known_ip, "192.0.2.77");
+    }
+
     /// Open an encrypted `10001` body under `key`, if it opens as JSON.
     fn open_auth(data: &Value, key: &[u8; 32]) -> Option<Value> {
         use base64::Engine as _;
@@ -1825,38 +1954,67 @@ mod tests {
         serde_json::from_slice(&plain).ok()
     }
 
-    /// Pure-BLE `10001` is encrypted under the static Bluetooth key and
-    /// does not open under the licence's comm key; TCP `10001` is the
-    /// reverse.
+    /// Bluetooth and the LAN share the one form list: with a complete
+    /// saved profile the cloud profile's forms come first — the static-key
+    /// form at the front, the one the 2026-12-22 log shows the unit taking
+    /// — and the factory null licence's after. With no complete saved
+    /// profile there is nothing to walk, and the session stops with the
+    /// notice instead.
     #[test]
-    fn ble_auth_uses_the_static_key_and_tcp_auth_the_licence_key() {
-        let licence = ids::factory_null_licence().expect("the licence unscrambles");
+    fn the_ble_walk_uses_the_lans_form_list() {
+        use crate::launch_monitor::mlm::profile::LinkProfile;
+        use base64::Engine as _;
+        let mut cache = BTreeMap::new();
+        cache.insert(
+            "S1".to_string(),
+            LinkProfile {
+                comm_seed: base64::engine::general_purpose::STANDARD.encode([9u8; 32]),
+                exchange_blob: "ble-walk-dh".into(),
+                session_seed_a: "ble-walk-a".into(),
+                session_seed_b: "ble-walk-b".into(),
+                ..LinkProfile::default()
+            },
+        );
+        // An incomplete profile is no profile: nothing decodes from it.
+        cache.insert(
+            "S2".to_string(),
+            LinkProfile {
+                comm_seed: "c".into(),
+                ..LinkProfile::default()
+            },
+        );
+        let forms = ble_auth_forms(&cache, Some("S1"));
+        assert_eq!(forms.len(), 5, "three profile forms, two factory null");
+        assert_eq!(
+            forms[0].label,
+            lan::AuthVariant::ProfileKeysStatic.label(),
+            "the cloud profile's keys under the static key go first"
+        );
+        assert_eq!(
+            forms[0].key_label,
+            lan::AuthVariant::ProfileKeysStatic.key_label()
+        );
+        // The first form's body opens under the static comm key and really
+        // carries the saved profile's session keys.
         let static_key = protocol::comm_seed().expect("the static key decodes");
+        let body = open_auth(&forms[0].data, &static_key)
+            .expect("the first form opens under the static key");
+        assert_eq!(body["ApiKey"], "ble-walk-a");
+        assert_eq!(body["SecretKey"], "ble-walk-b");
+        assert_eq!(
+            forms[4].label,
+            lan::AuthVariant::NullKeysPlaintext.label(),
+            "the factory null licence's forms come after"
+        );
+        // The factory null forms carry the licence's own key material —
+        // never the static Bluetooth key the old diagnostic used.
+        let licence = ids::factory_null_licence().expect("the licence unscrambles");
         let licence_key = protocol::decode_comm_key(&licence.comm_key).unwrap();
-        assert_ne!(static_key, licence_key, "the two keys must differ");
-
-        let ble = ble_auth_data().expect("the BLE auth builds");
-        let body = open_auth(&ble, &static_key).expect("BLE 10001 opens under the static key");
-        assert!(body["PartnerId"] == Value::String(licence.partner_id.clone()));
-        assert!(body["TS"].as_str().is_some_and(|ts| !ts.is_empty()));
-        assert!(
-            open_auth(&ble, &licence_key).is_none_or(|b| b["PartnerId"] != body["PartnerId"]),
-            "BLE 10001 must not open under the licence comm key"
-        );
-
-        let tcp = protocol::auth_body_encrypted(
-            &licence.partner_id,
-            &licence.api_key,
-            &licence.secret_key,
-            &licence_key,
-        )
-        .unwrap();
-        let body = open_auth(&tcp, &licence_key).expect("TCP 10001 opens under the licence key");
-        assert!(body["PartnerId"] == Value::String(licence.partner_id.clone()));
-        assert!(
-            open_auth(&tcp, &static_key).is_none_or(|b| b["PartnerId"] != body["PartnerId"]),
-            "TCP 10001 must not open under the static key"
-        );
+        assert_eq!(forms[3].key, licence_key, "the encrypted null form's key");
+        // No saved profile, another unit's, or an incomplete one: no forms.
+        assert!(ble_auth_forms(&cache, Some("S2")).is_empty(), "incomplete");
+        assert!(ble_auth_forms(&cache, Some("S3")).is_empty(), "unknown unit");
+        assert!(ble_auth_forms(&cache, None).is_empty(), "no serial, no guess");
     }
 
     struct Fixture {

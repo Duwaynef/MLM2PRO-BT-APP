@@ -1022,6 +1022,44 @@ async fn a_full_session_runs_over_the_loopback_unit() {
     }
 }
 
+/// No ARM was requested and the unit stayed idle: the session-setup step
+/// ends as an Info note, not an ERROR, and the summary carries no last
+/// error. The 2026-12-22 log called that clean idle connection a failure
+/// ("step 9/10: FAILED: the unit never became armed") although no ARM had
+/// been requested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_arm_requested_ends_the_session_setup_step_as_a_note() {
+    let mut h = Harness::start(
+        "no-arm",
+        XproOpts {
+            auth: AuthScript::Accept,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    // `test_desired()` never arms: the session runs to the authentication
+    // and no further, and the unit stays idle.
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_command(&h, 10001, 15).await;
+    let end = h.stop().await;
+    assert!(matches!(end, RunEnd::Stopped), "{end:?}");
+    let text = h.log_text();
+    assert!(
+        text.contains("not armed: no ARM requested"),
+        "the step ends as a note: {text}"
+    );
+    assert!(
+        !text.contains("the unit never became armed"),
+        "no failure line for an idle unit: {text}"
+    );
+    assert!(
+        text.contains("no error"),
+        "the summary carries no last error: {text}"
+    );
+}
+
 /// The unit refuses the first authentication (the profile's keys under the
 /// static key): the client tries the same keys under the profile's comm key
 /// next (before any CoAP reset), and that works.

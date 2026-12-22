@@ -637,6 +637,9 @@ fn describe_hidden(value: &Value) -> Value {
 pub enum StepState {
     Ok,
     Failed,
+    /// The step ended without anything going wrong, with a plain note at
+    /// Info: never FAILED, and never the summary's last error.
+    Note,
     /// The step did not run, on purpose: it says SKIPPED, never OK.
     Skipped,
     NotReached,
@@ -959,6 +962,24 @@ impl TraceLog {
                 self.write(
                     LogLevel::Error,
                     &format!("{} {}: FAILED: {detail}", self.prefix(), label),
+                );
+            }
+            StepState::Note => {
+                // A note is not an error: the step simply had nothing to
+                // do, and the line says so at Info.
+                let detail = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                };
+                self.write(
+                    LogLevel::Info,
+                    &format!(
+                        "{} {}{detail} (+{} ms)",
+                        self.prefix(),
+                        label,
+                        self.step_ms(number)
+                    ),
                 );
             }
             StepState::Skipped => {
@@ -1325,6 +1346,7 @@ impl TraceLog {
         let mark = match state {
             StepState::Ok => "OK",
             StepState::Failed => "FAILED",
+            StepState::Note => "NOTE",
             StepState::Skipped => "SKIPPED",
             StepState::NotReached => "NOT REACHED",
         };
@@ -1366,6 +1388,15 @@ impl StepGuard {
         let number = self.number;
         let detail = self.trace.scrub(&detail.into());
         self.trace.finish_step(number, StepState::Failed, detail);
+    }
+
+    /// End the step with a plain note at Info: nothing went wrong, the step
+    /// simply had nothing to do. Never the summary's last error.
+    pub fn note(mut self, detail: impl Into<String>) {
+        self.done = true;
+        let number = self.number;
+        let detail = self.trace.scrub(&detail.into());
+        self.trace.finish_step(number, StepState::Note, detail);
     }
 
     /// End the step as skipped: it did not run, on purpose. The trace says
@@ -1733,6 +1764,37 @@ mod tests {
             .find(|l| l.contains("summary:"))
             .expect("a summary");
         assert!(summary_line.contains("[INFO]"), "{summary_line}");
+    }
+
+    /// A step that ends with a note is no failure: the line is an Info note,
+    /// the summary carries no last error and stays at Trace.
+    #[test]
+    fn a_noted_step_is_an_info_note_and_never_an_error() {
+        let (logger, path, _guard) = file_logger("note");
+        let trace = TraceLog::new(logger.clone(), TAG_LAN, 1, "test");
+        trace.plan_steps(&["port probe", "session setup", "teardown"]);
+        trace.step("port probe").ok_with("answered");
+        trace.step("session setup").note("not armed: no ARM requested");
+        trace.step("teardown").ok_with("POPOPO sent");
+        trace.summary(&AttemptOutcome::Ended("disconnected".into()));
+        let text = read(&logger, &path);
+        // The note is an Info line, never an ERROR FAILED line.
+        let note_line = text
+            .lines()
+            .find(|l| l.contains("not armed: no ARM requested"))
+            .expect("the note line");
+        assert!(note_line.contains("[INFO]"), "{note_line}");
+        assert!(note_line.contains("step 2/3"), "{note_line}");
+        assert!(!text.contains("FAILED"), "{text}");
+        assert!(!text.contains("[ERROR]"), "{text}");
+        // The summary carries no last error and stays at Trace.
+        assert!(text.contains("no error"), "{text}");
+        assert!(text.contains("NOTE"), "{text}");
+        let summary_line = text
+            .lines()
+            .find(|l| l.contains("summary:"))
+            .expect("a summary");
+        assert!(summary_line.contains("[TRACE]"), "{summary_line}");
     }
 
     #[test]

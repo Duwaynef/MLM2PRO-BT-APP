@@ -82,8 +82,9 @@ pub enum Output {
     /// The answer to `ApiAuthenticate`: whether it worked, the unit's code
     /// and the unit's message. Both the LAN modes and the Bluetooth link
     /// send that command; the LAN task may retry with other key material,
-    /// and the Bluetooth link queues its one plaintext retry itself (see
-    /// [`Session::set_auth_fallback`]), then carries on either way.
+    /// and the Bluetooth link walks its own form list ([`Session::set_auth_walk`]):
+    /// a refusal or a no-answer puts the next form at the front, and the
+    /// last form's ends the walk with [`BLE_AUTH_NOTICE`].
     AuthFinished(bool, i32, Option<String>),
     /// `APIAuthenticate` got no answer within its wait.
     AuthTimedOut,
@@ -130,6 +131,11 @@ const CODE_KEY_REJECTED: i32 = 14;
 pub const ACTIVATION_NOTICE: &str =
     "This MLM2XPRO must be activated by Rapsodo first, which this app cannot do yet.";
 
+/// What the user reads when the Bluetooth authentication walk ends without
+/// the unit taking any form: Bluetooth has no CoAP re-provisioning, so the
+/// keys can only be refreshed over a LAN connection.
+pub const BLE_AUTH_NOTICE: &str = "This launch monitor only signs in over Bluetooth with keys a Wi-Fi or USB connection saved. Connect once over USB or Wi-Fi so the unit's keys can be refreshed, then try Bluetooth again.";
+
 struct Pending {
     command: Command,
     number: u32,
@@ -143,6 +149,34 @@ struct Retry {
     data: Value,
     at: Instant,
     attempts: u32,
+}
+
+/// One prepared `ApiAuthenticate` form of the Bluetooth walk: the wire data
+/// and what it means. The LAN and the Bluetooth walk build their forms from
+/// the one list (`lan::auth_commands`), so the two cannot drift apart.
+#[derive(Clone)]
+pub struct AuthForm {
+    /// The `10001` body: encrypted under a comm key or plain JSON.
+    pub data: Value,
+    /// The comm key the session talks under once this form is accepted.
+    pub key: [u8; 32],
+    /// The form's label for the log (never the key itself).
+    pub label: &'static str,
+    /// The comm-key source the label names (`static`, `profile`,
+    /// `factory-null`), for the log.
+    pub key_label: &'static str,
+}
+
+/// The Bluetooth authentication walk's state: every prepared form, in
+/// order, and how many went out. The walk replaces the one plaintext
+/// fallback the Bluetooth diagnostic used to queue: a refusal or a
+/// no-answer puts the next form at the front, and the last form's ends the
+/// walk — with no CoAP re-provisioning over Bluetooth, there is nothing
+/// else to try.
+struct AuthWalk {
+    forms: Vec<AuthForm>,
+    /// The form in flight: `forms[tried]`.
+    tried: usize,
 }
 
 #[derive(Default)]
@@ -179,11 +213,20 @@ pub struct Session {
     /// arriving within [`CLUB_DATA_AGE`] belongs to it.
     last_sent_at: Option<Instant>,
     heartbeat: Heartbeat,
-    /// The Bluetooth diagnostic's plaintext fallback for `ApiAuthenticate`
-    /// ([`Session::set_auth_fallback`]): once the encrypted form is refused
-    /// with a code other than 103/16, it goes back at the front of the
-    /// handshake. The LAN task walks its own key forms and never sets it.
-    auth_fallback: Option<Value>,
+    /// The Bluetooth authentication walk ([`Session::set_auth_walk`]): the
+    /// prepared forms, the one in flight, and whether it is still running.
+    /// `None` when the session has no walk — the LAN task walks its own key
+    /// forms, and a session without forms carries on as before.
+    auth_walk: Option<AuthWalk>,
+    /// The Bluetooth authentication ended without the unit taking any form
+    /// (every form refused or unanswered, or none prepared): the session
+    /// setup and the arm commands would only be refused with code 2, so
+    /// nothing more goes out and [`BLE_AUTH_NOTICE`] tells the user why.
+    auth_failed: bool,
+    /// [`BLE_AUTH_NOTICE`] waits for the first tick: [`Session::set_auth_walk`]
+    /// can stop the auth before the link task runs, and the notice goes out
+    /// through the output stream like every other.
+    auth_notice_pending: bool,
     /// The last command the unit refused, with its code; the trace's
     /// session-setup failure line names it. The authentication refusal is
     /// the trace's own step, so it is not recorded here.
@@ -278,7 +321,9 @@ impl Session {
             shot: None,
             last_sent_at: None,
             heartbeat: Heartbeat::default(),
-            auth_fallback: None,
+            auth_walk: None,
+            auth_failed: false,
+            auth_notice_pending: false,
             last_failed: None,
             comm_key: protocol::comm_seed().unwrap_or([0u8; 32]),
             comm_key_label: "static",
@@ -388,6 +433,13 @@ impl Session {
         self.armed
     }
 
+    /// Whether an ARM is wanted: the driver's arm state as the session last
+    /// saw it ([`Session::set_desired`]). The LAN's session-setup step ends
+    /// differently for a unit that was never asked to arm.
+    pub fn wants_arm(&self) -> bool {
+        self.desired.armed
+    }
+
     /// The last command the unit refused, with its code, for the trace's
     /// session-setup line. `None` while nothing was refused.
     pub fn last_failed(&self) -> Option<(Command, i32)> {
@@ -483,16 +535,68 @@ impl Session {
         self.handshake.push_front((command, data));
     }
 
-    /// Queue the `ApiAuthenticate` plaintext fallback for the Bluetooth
-    /// diagnostic, once. When the encrypted form is refused with a code
-    /// other than 103 ("unknown command") and 16 ("not supported"), the
-    /// session puts this form back at the front of the handshake — the
-    /// clock is already synced by then — and the session setup follows
-    /// whatever the unit's verdict is. A refusal with those two codes, or
-    /// no answer at all, gets no retry: the session carries straight on.
-    /// The LAN task walks its own key forms and never calls this.
-    pub fn set_auth_fallback(&mut self, data: Value) {
-        self.auth_fallback = Some(data);
+    /// Start the Bluetooth authentication walk: every prepared form,
+    /// likeliest first (the cloud profile's keys, then the factory null
+    /// licence's — [`lan::auth_commands`]' one list). The first goes out
+    /// through the handshake like any command; a refusal or a no-answer
+    /// puts the next one at the front, and the last form's ends the walk.
+    /// With no forms there is nothing to authenticate with — Bluetooth has
+    /// no CoAP re-provisioning — so the session stops its auth at once with
+    /// [`BLE_AUTH_NOTICE`] instead of sending an arm command the unit would
+    /// only refuse with code 2.
+    pub fn set_auth_walk(&mut self, forms: Vec<AuthForm>) {
+        if forms.is_empty() {
+            self.stop_auth();
+            self.auth_notice_pending = true;
+            return;
+        }
+        self.auth_failed = false;
+        let first = forms[0].clone();
+        self.auth_walk = Some(AuthWalk { forms, tried: 0 });
+        self.append_handshake(vec![(Command::ApiAuthenticate, first.data)]);
+    }
+
+    /// Authentication is over for good without the unit taking a form: the
+    /// session setup and the arm commands would only be refused (code 2),
+    /// so nothing more goes out. [`BLE_AUTH_NOTICE`] goes out with the next
+    /// tick ([`auth_notice_pending`](Self::auth_notice_pending)) or with the
+    /// caller's own outputs.
+    fn stop_auth(&mut self) {
+        self.auth_walk = None;
+        self.auth_failed = true;
+    }
+
+    /// One form of the Bluetooth walk was refused — or went unanswered: the
+    /// next one goes to the front of the handshake; the last form's ends the
+    /// walk, and the session with it. `refusal` is the unit's code, or
+    /// `None` for a no-answer.
+    fn advance_auth_walk(&mut self, refusal: Option<i32>, out: &mut Vec<Output>) {
+        let Some(walk) = self.auth_walk.as_mut() else {
+            return;
+        };
+        let why = match refusal {
+            Some(code) => format!(
+                "the unit refused it (code {code}, {})",
+                protocol::error_text(code)
+            ),
+            None => "the unit did not answer it".to_string(),
+        };
+        if walk.tried + 1 < walk.forms.len() {
+            walk.tried += 1;
+            let next = walk.forms[walk.tried].clone();
+            out.push(Output::Log(format!(
+                "the Bluetooth authentication walk: {why}; trying {}",
+                next.label
+            )));
+            self.push_handshake_front(Command::ApiAuthenticate, next.data);
+        } else {
+            self.stop_auth();
+            out.push(Output::Log(format!(
+                "the Bluetooth authentication walk: {why}, and the unit took no \
+                 other form; the session stops here"
+            )));
+            out.push(notice(BLE_AUTH_NOTICE));
+        }
     }
 
     /// Continue the command numbering after commands the transport already
@@ -535,8 +639,31 @@ impl Session {
         Some(message)
     }
 
+    /// The message went out whole — every Bluetooth packet of it was
+    /// written. The unit can only answer once it holds the whole message,
+    /// so the wait starts now, not when the first packet left: a 1414-byte
+    /// `10001` is 57 packets, and over Bluetooth the write itself takes
+    /// seconds (the 2026-12-22 log gave it its whole 15 s before the first
+    /// packet had landed).
+    pub fn note_message_written(&mut self, now: Instant) {
+        let command = match &self.pending {
+            Some(pending) => pending.command,
+            None => return,
+        };
+        let deadline = now + self.wait_for(command);
+        if let Some(pending) = self.pending.as_mut() {
+            pending.deadline = deadline;
+        }
+    }
+
     /// The command that brings the unit closer to [`Desired`].
     fn wanted(&self, now: Instant) -> Option<(Command, Value)> {
+        // The Bluetooth authentication ended without the unit taking a
+        // form: the session setup and the arm commands would only be
+        // refused with code 2, so nothing more goes out.
+        if self.auth_failed {
+            return None;
+        }
         let desired = &self.desired;
         if let Some((sleep, off)) = desired.sleep {
             let data = json!({ "SleepSec": sleep, "TurnOffSec": off });
@@ -637,15 +764,20 @@ impl Session {
         }
         if code == CODE_KEY_REJECTED {
             let previous = self.comm_key_label;
-            if let Some(retry) = self.key_fallback(&pending, now) {
-                out.push(Output::Log(format!(
-                    "{} was refused with code 14 under the {previous} key - retrying once \
-                     with the {} comm key",
-                    pending.command.name(),
-                    self.comm_key_label
-                )));
-                self.retry = Some(retry);
-                return;
+            // The walk replaces the one-shot key fallback: it would switch
+            // the comm key mid-walk, and the form list already carries the
+            // factory-null forms under their own keys.
+            if self.auth_walk.is_none() {
+                if let Some(retry) = self.key_fallback(&pending, now) {
+                    out.push(Output::Log(format!(
+                        "{} was refused with code 14 under the {previous} key - retrying once \
+                         with the {} comm key",
+                        pending.command.name(),
+                        self.comm_key_label
+                    )));
+                    self.retry = Some(retry);
+                    return;
+                }
             }
         }
         // Without its result event the partner id is not accepted yet.
@@ -691,21 +823,34 @@ impl Session {
             }
         }
         self.finish(&pending, (!ok).then_some(code), now);
-        // The Bluetooth diagnostic's plaintext fallback: a real refusal of
-        // the encrypted form — the unit knows the command but not these
-        // keys — puts the plain JSON form back at the front, once. The
-        // session setup follows whatever the unit's verdict is, so this is
-        // never fatal. (After `finish`: it pops the handshake's front when
-        // it is the answered command.)
-        if pending.command == Command::ApiAuthenticate
-            && !ok
-            && protocol::auth_refusal_wants_plaintext(code)
-        {
-            if let Some(data) = self.auth_fallback.take() {
+        // The Bluetooth walk: a real refusal of the form — the unit knows
+        // the command but not these keys — puts the next form at the front;
+        // the last form's refusal ends the walk, and the session with it.
+        // 103/16 mean the unit does not use the command at all: the walk
+        // ends and the session carries on. Accepted: the session talks
+        // under that form's comm key, as on the LAN. (After `finish`: it
+        // pops the handshake's front when it is the answered command.)
+        if pending.command == Command::ApiAuthenticate && self.auth_walk.is_some() {
+            if ok {
+                if let Some(walk) = self.auth_walk.take() {
+                    if let Some(accepted) = walk.forms.get(walk.tried) {
+                        self.comm_key = accepted.key;
+                        self.comm_key_label = accepted.key_label;
+                        out.push(Output::Log(format!(
+                            "the Bluetooth authentication walk accepted {}",
+                            accepted.label
+                        )));
+                    }
+                }
+            } else if !protocol::auth_refusal_wants_plaintext(code) {
+                self.auth_walk = None;
                 out.push(Output::Log(format!(
-                    "the authentication refusal (code {code}) queues one plaintext retry"
+                    "the unit refused the authentication with code {code} ({}): it does not \
+                     use the command, so the walk ends",
+                    protocol::error_text(code)
                 )));
-                self.push_handshake_front(Command::ApiAuthenticate, data);
+            } else {
+                self.advance_auth_walk(Some(code), out);
             }
         }
     }
@@ -935,6 +1080,11 @@ impl Session {
 
     pub fn tick(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
+        // The Bluetooth auth stopped before the link task ran (no forms
+        // prepared): the notice goes out through the stream like every other.
+        if std::mem::take(&mut self.auth_notice_pending) {
+            out.push(notice(BLE_AUTH_NOTICE));
+        }
         if self
             .shot
             .as_ref()
@@ -959,6 +1109,12 @@ impl Session {
             // session with no registered partner id gets no answer at all.
             if pending.command == Command::ApiAuthenticate {
                 out.push(Output::AuthTimedOut);
+                // The walk treats a no-answer like a refusal: the next form
+                // goes out, and the last form's timeout ends the walk. (After
+                // `finish`: it pops the handshake's front.)
+                if self.auth_walk.is_some() {
+                    self.advance_auth_walk(None, &mut out);
+                }
             }
         }
         out
@@ -1619,6 +1775,61 @@ mod tests {
         assert_eq!(next["CommandID"], 10008, "SetSessionInfo follows the auth");
     }
 
+    /// The answer wait starts after the message is fully written: a slow
+    /// multi-packet Bluetooth write does not eat into the unit's 15 s. The
+    /// 2026-12-22 log gave a 57-packet `10001` its whole 15 s before the
+    /// first packet had even landed.
+    #[test]
+    fn the_auth_wait_starts_when_the_message_is_fully_written() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        for id in [6000, 4029, 10026, 10007] {
+            let command = talk.sent().expect("the handshake runs first");
+            assert_eq!(command["CommandID"], id);
+            talk.answer(&command, 0, Value::Null);
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            }
+        }
+        let command = talk.sent().expect("the auth goes out");
+        assert_eq!(command["CommandID"], 10001);
+        // The write takes five seconds (57 packets over Bluetooth) — and the
+        // wait runs from its end, not its start.
+        talk.now += Duration::from_secs(5);
+        talk.session.note_message_written(talk.now);
+        // Ten seconds after the write started (five after it ended): the
+        // unit is still within its 15 s.
+        talk.now += Duration::from_secs(10);
+        assert!(
+            talk.session.tick(talk.now).is_empty(),
+            "the wait runs from the last packet, not the first"
+        );
+        // Five seconds after the write ended: the timeout, with the verdict.
+        talk.now += Duration::from_secs(5);
+        let outputs = talk.session.tick(talk.now);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::AuthTimedOut)),
+            "the wait ends 15 s after the last packet: {outputs:?}"
+        );
+    }
+
+    /// The session-setup step of a LAN attempt ends differently for a unit
+    /// that was never asked to arm: `wants_arm` tells the two apart.
+    #[test]
+    fn wants_arm_follows_the_desired_arm_state() {
+        let mut wanted = desired();
+        let mut session = Session::new(wanted.clone(), None);
+        assert!(!session.wants_arm(), "nothing asked for an ARM");
+        wanted.armed = true;
+        session.set_desired(wanted);
+        assert!(session.wants_arm(), "an ARM is wanted now");
+    }
+
     /// The handshake order, end to end: `SetDeviceTime`
     /// (6000) first — the encrypted auth payload embeds the UTC `TS`, so the
     /// unit's clock must already be set — then the partner id, the device
@@ -1652,28 +1863,35 @@ mod tests {
         talk.sent().expect("the next command follows")
     }
 
-    /// The Bluetooth diagnostic's two-form walk: the encrypted form is
-    /// refused with a real code, the session queues the plaintext fallback
-    /// at the front of the handshake — one retry only — and the session
-    /// setup follows whatever the verdict is, with the numbering carrying
-    /// on across both attempts.
+    /// The Bluetooth walk's two forms: the first is refused with a real
+    /// code, the session puts the second at the front of the handshake —
+    /// and the session setup follows the acceptance, with the numbering
+    /// carrying on across both attempts.
     #[test]
-    fn the_refused_encrypted_auth_retries_once_in_plaintext() {
+    fn a_refused_form_is_followed_by_the_next_form_of_the_walk() {
         let mut wanted = desired();
         wanted.armed = true;
         let mut talk = Talk::new(wanted);
-        talk.session
-            .append_handshake(vec![(Command::ApiAuthenticate, json!("<encrypted>"))]);
-        talk.session.set_auth_fallback(json!({
-            "PartnerId": "p", "ApiKey": "a", "SecretKey": "s",
-        }));
+        talk.session.set_auth_walk(vec![
+            AuthForm {
+                data: json!("<encrypted>"),
+                key: [1u8; 32],
+                label: "the first form",
+                key_label: "static",
+            },
+            AuthForm {
+                data: json!({"PartnerId": "p", "ApiKey": "a", "SecretKey": "s"}),
+                key: [2u8; 32],
+                label: "the second form",
+                key_label: "profile",
+            },
+        ]);
         let first = run_handshake(&mut talk);
-        // The encrypted form goes out after the vendor's three...
+        // The first form goes out after the vendor's three...
         assert_eq!(first["CommandID"], 10001);
         assert_eq!(first["CommandNumber"], 5);
-        assert_eq!(first["IsEncrypted"], true, "the encrypted form");
         // ...and is refused with a real code: the verdict rides the output,
-        // and the refusal queues the plaintext retry.
+        // and the walk puts the next form at the front.
         let outputs = talk.answer(&first, 4, Value::Null);
         assert!(
             outputs
@@ -1682,37 +1900,44 @@ mod tests {
             "the refusal reports its verdict: {outputs:?}"
         );
         assert!(
-            outputs
-                .iter()
-                .any(|o| matches!(o, Output::Log(t) if t.contains("plaintext retry"))),
-            "the refusal queues the plaintext retry: {outputs:?}"
+            outputs.iter().any(
+                |o| matches!(o, Output::Log(t) if t.contains("trying the second form"))
+            ),
+            "the refusal moves the walk on: {outputs:?}"
         );
-        // The plaintext retry goes out next — before any session setup.
-        let second = talk.sent().expect("the plaintext retry follows");
+        // The second form goes out next — before any session setup.
+        let second = talk.sent().expect("the next form follows");
         assert_eq!(second["CommandID"], 10001);
         assert_eq!(second["CommandNumber"], 6, "the numbering carries on");
-        assert_eq!(second["IsEncrypted"], false, "the plaintext form");
-        assert_eq!(
-            second["Data"],
-            json!({"PartnerId": "p", "ApiKey": "a", "SecretKey": "s"})
-        );
+        assert_eq!(second["Data"], json!({"PartnerId": "p", "ApiKey": "a", "SecretKey": "s"}));
         // Accepted: the session setup follows, and no third auth goes out.
         talk.answer(&second, 0, Value::Null);
         assert_eq!(talk.run(), [10008, 10002, 10021, 10004]);
     }
 
     /// A refusal the unit gives for a command it does not use (103 "unknown
-    /// command", 16 "not supported") gets no plaintext retry: the session
-    /// carries straight on to the setup.
+    /// command", 16 "not supported") ends the walk: no second form goes
+    /// out, and the session carries straight on to the setup.
     #[test]
-    fn an_unsupported_auth_gets_no_plaintext_retry() {
+    fn an_unsupported_auth_ends_the_walk_and_the_session_carries_on() {
         for code in [103, 16] {
             let mut wanted = desired();
             wanted.armed = true;
             let mut talk = Talk::new(wanted);
-            talk.session
-                .append_handshake(vec![(Command::ApiAuthenticate, json!("<encrypted>"))]);
-            talk.session.set_auth_fallback(json!({"PartnerId": "p"}));
+            talk.session.set_auth_walk(vec![
+                AuthForm {
+                    data: json!("<encrypted>"),
+                    key: [1u8; 32],
+                    label: "the first form",
+                    key_label: "static",
+                },
+                AuthForm {
+                    data: json!({"PartnerId": "p"}),
+                    key: [2u8; 32],
+                    label: "the second form",
+                    key_label: "profile",
+                },
+            ]);
             let command = run_handshake(&mut talk);
             assert_eq!(command["CommandID"], 10001);
             let outputs = talk.answer(&command, code, Value::Null);
@@ -1723,47 +1948,222 @@ mod tests {
                 "code {code} reports its verdict: {outputs:?}"
             );
             assert!(
-                !outputs
-                    .iter()
-                    .any(|o| matches!(o, Output::Log(t) if t.contains("plaintext retry"))),
-                "code {code} queues no retry: {outputs:?}"
+                !outputs.iter().any(
+                    |o| matches!(o, Output::Log(t) if t.contains("trying the second form"))
+                ),
+                "code {code} ends the walk: {outputs:?}"
             );
             let next = talk.sent().expect("the handshake moved on");
             assert_eq!(next["CommandID"], 10008, "code {code}: the setup follows");
         }
     }
 
-    /// The plaintext retry happens once: when it is refused too, no third
-    /// attempt goes out — the session setup follows.
+    /// Every form refused: no further attempt goes out, the user is told
+    /// why, and the session setup — the arm commands that would only be
+    /// refused with code 2 — never starts.
     #[test]
-    fn the_plaintext_retry_happens_only_once() {
+    fn a_walk_whose_last_form_is_refused_stops_the_session_with_the_notice() {
         let mut wanted = desired();
         wanted.armed = true;
         let mut talk = Talk::new(wanted);
-        talk.session
-            .append_handshake(vec![(Command::ApiAuthenticate, json!("<encrypted>"))]);
-        talk.session.set_auth_fallback(json!({"PartnerId": "p"}));
+        talk.session.set_auth_walk(vec![
+            AuthForm {
+                data: json!("<first>"),
+                key: [1u8; 32],
+                label: "the first form",
+                key_label: "static",
+            },
+            AuthForm {
+                data: json!("<second>"),
+                key: [2u8; 32],
+                label: "the second form",
+                key_label: "factory-null",
+            },
+        ]);
         let first = run_handshake(&mut talk);
         assert_eq!(first["CommandID"], 10001);
         talk.answer(&first, 4, Value::Null);
-        let second = talk.sent().expect("the plaintext retry follows");
+        let second = talk.sent().expect("the second form follows");
         assert_eq!(second["CommandID"], 10001);
-        // The plaintext form is refused too — and there the walk stops.
-        let outputs = talk.answer(&second, 5, Value::Null);
+        // The last form is refused too — and there the walk stops.
+        let outputs = talk.answer(&second, 14, Value::Null);
         assert!(
             outputs
                 .iter()
-                .any(|o| matches!(o, Output::AuthFinished(false, 5, _))),
-            "the second refusal reports its verdict: {outputs:?}"
+                .any(|o| matches!(o, Output::AuthFinished(false, 14, _))),
+            "the last refusal reports its verdict: {outputs:?}"
         );
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Notice(t) if t == BLE_AUTH_NOTICE)),
+            "the user is told why: {outputs:?}"
+        );
+        // No third attempt, and no session setup: the arm commands would
+        // only be refused with code 2.
+        assert!(talk.sent().is_none(), "the session stops here");
+    }
+
+    /// A no-answer moves the walk on like a refusal: the next form goes
+    /// out, and the last form's timeout stops the session with the notice.
+    #[test]
+    fn the_walk_also_cycles_on_a_no_answer() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session.set_auth_walk(vec![
+            AuthForm {
+                data: json!("<first>"),
+                key: [1u8; 32],
+                label: "the first form",
+                key_label: "static",
+            },
+            AuthForm {
+                data: json!("<second>"),
+                key: [2u8; 32],
+                label: "the second form",
+                key_label: "profile",
+            },
+        ]);
+        let first = run_handshake(&mut talk);
+        assert_eq!(first["CommandID"], 10001);
+        // The unit does not answer the first form: its 15 s run out.
+        let outputs = talk.wait(15_000);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::AuthTimedOut)),
+            "the no-answer reports itself: {outputs:?}"
+        );
+        assert!(
+            outputs.iter().any(
+                |o| matches!(o, Output::Log(t) if t.contains("trying the second form"))
+            ),
+            "the no-answer moves the walk on: {outputs:?}"
+        );
+        let second = talk.sent().expect("the second form follows");
+        assert_eq!(second["CommandID"], 10001);
+        // The second form is answered: the setup follows.
+        talk.answer(&second, 0, Value::Null);
+        assert_eq!(talk.run(), [10008, 10002, 10021, 10004]);
+    }
+
+    /// With no forms prepared there is nothing to authenticate with —
+    /// Bluetooth has no CoAP re-provisioning — so no `10001` goes out at
+    /// all, the notice says why, and the session setup never starts.
+    #[test]
+    fn a_walk_with_no_forms_stops_at_once_with_the_notice() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session.set_auth_walk(Vec::new());
+        // The prejoin handshake runs, and then nothing: no 10001, no setup.
+        for id in [6000, 4029, 10026, 10007] {
+            let command = talk.sent().expect("the handshake runs first");
+            assert_eq!(command["CommandID"], id);
+            talk.answer(&command, 0, Value::Null);
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            }
+        }
+        assert!(talk.sent().is_none(), "no authentication, no setup");
+        let outputs = talk.wait(50);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Notice(t) if t == BLE_AUTH_NOTICE)),
+            "the notice goes out through the stream: {outputs:?}"
+        );
+    }
+
+    /// An accepted form switches the session to that form's comm key, as
+    /// on the LAN: the session setup goes out encrypted under it.
+    #[test]
+    fn an_accepted_form_switches_the_session_to_its_key() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        let accepted_key = [7u8; 32];
+        talk.session.set_auth_walk(vec![AuthForm {
+            data: json!("<form>"),
+            key: accepted_key,
+            label: "the form",
+            key_label: "profile",
+        }]);
+        let first = run_handshake(&mut talk);
+        assert_eq!(first["CommandID"], 10001);
+        talk.answer(&first, 0, Value::Null);
+        // The session setup (10008) is encoded under the accepted key now:
+        // parse the outbound CommandID and unseal its Data, the way the
+        // LAN's auth walk verifies a form's body.
+        let setup = talk.sent().expect("the setup follows");
+        assert_eq!(setup["CommandID"], 10008);
+        assert_eq!(setup["IsEncrypted"], true);
+        let data = setup["Data"].clone();
+        let body = protocol::open_data_with(data.clone(), true, &accepted_key)
+            .expect("the setup opens under the accepted key");
+        assert_eq!(body["BallType"], 1);
+        // ...and not under the static key it started with. The unseal is
+        // manual: open_data_with falls back to the static key, so it alone
+        // could not tell the two apart.
+        let static_key = protocol::comm_seed().unwrap();
+        assert!(
+            crate::transform::unscramble_with_offset(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    data.as_str().expect("sealed data is base64")
+                )
+                .unwrap(),
+                &static_key,
+                &protocol::COMM_OFFSET
+            )
+            .ok()
+            .and_then(|p| serde_json::from_slice::<Value>(&p).ok())
+            .is_none(),
+            "the setup does not open under the old static key"
+        );
+    }
+
+    /// The one-shot code-14 key fallback stays out of the walk's way: it
+    /// would switch the comm key mid-walk, and the form list already
+    /// carries the factory-null forms under their own keys.
+    #[test]
+    fn the_walk_suppresses_the_code_14_key_fallback() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session.set_auth_walk(vec![
+            AuthForm {
+                data: json!("<first>"),
+                key: protocol::comm_seed().unwrap(),
+                label: "the first form",
+                key_label: "static",
+            },
+            AuthForm {
+                data: json!("<second>"),
+                key: [2u8; 32],
+                label: "the second form",
+                key_label: "factory-null",
+            },
+        ]);
+        let first = run_handshake(&mut talk);
+        assert_eq!(first["CommandID"], 10001);
+        // Code 14 under the static key: the fallback would retry this same
+        // form under the factory-null comm key. The walk moves on instead.
+        let outputs = talk.answer(&first, 14, Value::Null);
         assert!(
             !outputs
                 .iter()
-                .any(|o| matches!(o, Output::Log(t) if t.contains("plaintext retry"))),
-            "no third attempt goes out: {outputs:?}"
+                .any(|o| matches!(o, Output::Log(t) if t.contains("retrying once"))),
+            "the one-shot key fallback stays out of the walk: {outputs:?}"
         );
-        let next = talk.sent().expect("the handshake moved on");
-        assert_eq!(next["CommandID"], 10008, "the setup follows the walk");
+        let second = talk.sent().expect("the walk moves on");
+        assert_eq!(second["CommandID"], 10001);
+        assert_eq!(
+            second["Data"],
+            json!("<second>"),
+            "the walk's own next form goes out, not a rebuilt one"
+        );
     }
 
     #[test]
