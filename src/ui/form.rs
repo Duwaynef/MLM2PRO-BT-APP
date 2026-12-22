@@ -875,7 +875,7 @@ pub fn restore(
         .filter_map(|path| {
             let (live, default) = (
                 crate::settings::read_path(live, path)?,
-                crate::settings::read_path(defaults, path)?,
+                default_of(defaults, path)?,
             );
             (live != default).then_some((*path, live, default))
         })
@@ -909,7 +909,7 @@ pub fn restore_in(
         .filter_map(|path| {
             let (live, default) = (
                 crate::settings::read_path(live, path)?,
-                crate::settings::read_path(defaults, path)?,
+                default_of(defaults, path)?,
             );
             (live != default).then_some((*path, live, default))
         })
@@ -1011,8 +1011,23 @@ pub fn changed_count(
 
 /// The default value as the restore hover shows it: the text the control
 /// shows for it, not the stored name.
+/// The default a restore puts back. A key the default file does not carry
+/// (the update channel: unset follows the build) restores to `null`, which
+/// writes it back out of the file.
+fn default_of<'a>(defaults: &'a Value, path: &str) -> Option<&'a Value> {
+    static UNSET: Value = Value::Null;
+    match crate::settings::read_path(defaults, path) {
+        Some(value) => Some(value),
+        None if path == "/ApplicationSettings/UpdateChannel" => Some(&UNSET),
+        None => None,
+    }
+}
+
 fn readable_value(path: &str, value: &Value, unit: &str) -> String {
     match value {
+        Value::Null if path == "/ApplicationSettings/UpdateChannel" => {
+            "this build's own channel".to_string()
+        }
         Value::Bool(on) if path == "/Video/ReplayAsPopup" => {
             if *on {
                 "Video Popup".to_string()
@@ -1405,6 +1420,36 @@ mod tests {
             .is_none());
         // The Undo bar remembers the restore.
         assert!(h.undo.is_some());
+    }
+
+    /// The update channel has no default value in the file: unset follows the
+    /// build. The row shows no restore button while unset, shows one once a
+    /// channel is picked, and the click un-picks it.
+    #[test]
+    fn restore_un_picks_the_update_channel() {
+        const PATH: &[&str] = &["/ApplicationSettings/UpdateChannel"];
+        let mut h = Harness::new("channel-restore");
+        assert!(h.restore_button(PATH).is_none(), "unset: nothing to restore");
+        h.ctx.update_settings(|s| {
+            s.application_settings.update_channel = Some(crate::settings::UpdateChannel::Stable)
+        });
+        h.draft = h.ctx.get_settings();
+        let pos = h.restore_button(PATH).expect("drawn once picked").center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        h.restore_frame(vec![egui::Event::PointerMoved(pos)], PATH);
+        h.restore_frame(vec![button(true)], PATH);
+        h.restore_frame(vec![button(false)], PATH);
+        assert_eq!(h.ctx.get_settings().application_settings.update_channel, None);
+        assert!(h.restore_button(PATH).is_none());
+        assert_eq!(
+            readable_value(PATH[0], &Value::Null, ""),
+            "this build's own channel"
+        );
     }
 
     /// The "N changed" count counts exactly the paths that differ.

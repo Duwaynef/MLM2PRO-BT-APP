@@ -1177,35 +1177,13 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
          an Update Available button also appears in the top bar.",
     );
     ui.add_space(6.0);
-    // The channel dropdown: the pick, or the build's own channel while there
-    // is none. A pick is stored and the check runs again at once; the file
-    // never carries a default.
+    // The channel is picked in Settings -> Application; the check there and
+    // here both read the value in force.
     let effective = state.settings.application_settings.effective_update_channel();
-    let mut picked = None;
-    ui.add_enabled_ui(!busy, |ui| {
-        ui.horizontal(|ui| {
-            ui.label("Update channel");
-            ui.add_space(6.0);
-            egui::ComboBox::from_id_salt("update_channel")
-                .selected_text(effective.name())
-                .show_ui(ui, |ui| {
-                    for channel in UpdateChannel::ALL {
-                        if ui
-                            .selectable_label(effective == channel, channel.name())
-                            .clicked()
-                            && channel != effective
-                        {
-                            picked = Some(channel);
-                        }
-                    }
-                });
-        });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Update channel: {}", effective.name()));
+        ui.weak("Change it in Settings \u{2192} Application.");
     });
-    if let Some(channel) = picked {
-        app.ctx
-            .update_settings(|s| s.application_settings.update_channel = Some(channel));
-        app.ctx.send(BackendCommand::CheckForUpdates);
-    }
     ui.small(match effective {
         UpdateChannel::Preview => "Previews are for testing new features and may have bugs.",
         UpdateChannel::Stable => "Only full releases are offered; previews are never offered.",

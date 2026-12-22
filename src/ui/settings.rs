@@ -816,6 +816,37 @@ fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 &["/ApplicationSettings/UiLayout"],
                 "",
             );
+            // The update channel: the pick, or the build's own channel while
+            // there is none. A pick saves at once and the check runs again;
+            // the restore button un-picks it.
+            let effective = live_app.effective_update_channel();
+            let mut channel = effective;
+            let (_, slot) = setting_row(right, "Update channel:", |ui| {
+                combo(ui, "update_channel", channel.name(), form::MENU_WIDTH, |ui| {
+                    for option in crate::settings::UpdateChannel::ALL {
+                        ui.selectable_value(&mut channel, option, option.name());
+                    }
+                })
+                .on_hover_text(
+                    "Preview offers preview builds, which may have bugs. Stable only \
+                     offers full releases.",
+                );
+            });
+            if channel != effective {
+                change_with_undo(app, |s| s.application_settings.update_channel = Some(channel));
+                app.ctx.send(crate::BackendCommand::CheckForUpdates);
+            }
+            restore_in(
+                right,
+                slot,
+                &app.ctx,
+                &state.settings,
+                &mut app.settings_json,
+                &mut app.settings_draft,
+                &mut app.undo,
+                &["/ApplicationSettings/UpdateChannel"],
+                "",
+            );
             render_zoom_row(app, right, state);
             // The system tray: both apply at once.
             let (_, slot) = check_row(right, |ui| {
@@ -4260,8 +4291,8 @@ mod tests {
         "Monitors.SquareGolf.TargetAngle",
         "OpenConnect.SimulatorWindow",
         // Application: theme/scale/console persist immediately on toggle;
-        // the update channel is picked in About and on the phone, and a
-        // fresh file carries no channel at all.
+        // the update channel is picked live on the Settings page and on the
+        // phone, and a fresh file carries no channel at all.
         "ApplicationSettings.UpdateChannel",
         "ApplicationSettings.DarkTheme",
         "ApplicationSettings.Theme",
