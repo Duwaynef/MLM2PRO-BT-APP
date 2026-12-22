@@ -62,6 +62,18 @@ fn strip(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                         open_replays(app, ctx, state);
                     }
                     toggle(app, ui, "History", Drawer::History);
+                    // Help, as the other layouts carry it: the bar's own pill
+                    // button, selected while the Help page is open.
+                    if theme::pill_tab_button(
+                        ui,
+                        "Help",
+                        app.page == ActivePage::Help,
+                        theme::TOOLBAR_HEIGHT,
+                    )
+                    .clicked()
+                    {
+                        app.goto_page(ActivePage::Help, state);
+                    }
                     if app.page != ActivePage::Home
                         && theme::pill_tab_button(ui, "HUD", false, theme::TOOLBAR_HEIGHT).clicked()
                     {

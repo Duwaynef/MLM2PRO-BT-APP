@@ -50,15 +50,17 @@ pub(super) fn update(app: &mut AppShell, egui_ctx: &egui::Context, scale_percent
         egui_ctx,
         viewport_id(),
         "Export Logs for Support",
-        [420.0, 220.0],
-        [320.0, 180.0],
+        [480.0, 250.0],
+        [360.0, 200.0],
         scale_percent,
         |_vp_ctx, ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.label("Saves appLog.log and the logs folder as a zip file.");
                 ui.add_space(8.0);
                 ui.checkbox(include_settings, "Include settings");
-                ui.small(
+                // The same weak, muted line the other dialogs' notes are
+                // written in, at the theme's body size.
+                ui.weak(
                     "Settings hold your Wi-Fi password and account keys, and their \
                      encryption does not protect them from someone who has the file.",
                 );

@@ -6,6 +6,8 @@ use super::*;
 /// Room the dock takes at the bottom of the page.
 const DOCK_ROOM: i8 = 72;
 const GAP: f32 = 12.0;
+/// Room kept clear at the grid's right edge for the scroll area's bar.
+const SCROLL_RESERVE: f32 = 12.0;
 
 pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
     if app.hide_title_bar {
@@ -65,15 +67,23 @@ fn home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let shot = selected.map(|i| list[i].shot);
     let palette = theme::Palette::of(ui.ctx());
     let avail = ui.available_size();
-    let top_h = (avail.y * 0.5).clamp(230.0, 400.0);
+    let outer_w = avail.x;
+    // The top tile holds the hero and two rows of stat tiles: its minimum
+    // leaves room for both, or the second row is cut by the card at the
+    // smaller window sizes. Below that the page scrolls instead.
+    let top_h = (avail.y * 0.5).clamp(340.0, 400.0);
     let bottom_h = (avail.y - top_h - GAP).clamp(220.0, 400.0);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Measured inside the scroll area: its scroll bar takes room
-            // from the right edge, and tiles sized from the outer width
-            // would run past it.
-            let inner_w = ui.available_width();
+            // The grid's width, measured outside the scroll area and given to
+            // its content: measured inside, the content's own minimums grew
+            // the inner width past the window and the tiles ran off the right
+            // edge. The reserve keeps the tiles clear of the scroll bar when
+            // one shows.
+            let inner_w = ui.available_width().min(outer_w) - SCROLL_RESERVE;
+            let inner_w = inner_w.max(120.0);
+            ui.set_width(inner_w);
             let wide = ((inner_w - GAP) * 0.58).floor();
             let narrow = (inner_w - GAP - wide).floor();
             ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);

@@ -1830,6 +1830,127 @@ impl eframe::App for AppShell {
 const TRACE_WARNING_HOVER: &str = "Trace logging is on. It writes very verbose logs, which can \
 slow the app down and fill the disk. Click to open Settings at the Log Level.";
 
+/// The icons of the navigation, drawn as lines so they take the text colour.
+/// The shell's own items and a driver's own nav entries (its `nav_toolbar`)
+/// draw from this one set, so every rail and dock reads with the same
+/// grammar: an icon, then the label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NavIcon {
+    Home,
+    Putting,
+    Settings,
+    Help,
+    /// The driver's Shot Replays entry: a play mark in a circle.
+    Replay,
+    /// The driver's Alignment entry: a crosshair over a circle.
+    Alignment,
+}
+
+pub(crate) fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color: egui::Color32) {
+    let c = rect.center();
+    let r = rect.height().min(rect.width()) * 0.42;
+    let stroke = egui::Stroke::new(1.6_f32, color);
+    match icon {
+        NavIcon::Home => {
+            let pts = vec![
+                c + egui::vec2(-r, 0.0),
+                c + egui::vec2(0.0, -r),
+                c + egui::vec2(r, 0.0),
+                c + egui::vec2(r * 0.7, 0.0),
+                c + egui::vec2(r * 0.7, r),
+                c + egui::vec2(-r * 0.7, r),
+                c + egui::vec2(-r * 0.7, 0.0),
+                c + egui::vec2(-r, 0.0),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        NavIcon::Putting => {
+            painter.circle_stroke(c, r, stroke);
+            painter.circle_filled(c, r * 0.3, color);
+        }
+        NavIcon::Settings => {
+            painter.circle_stroke(c, r * 0.55, stroke);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let d = egui::vec2(a.cos(), a.sin());
+                painter.line_segment([c + d * r * 0.8, c + d * r], stroke);
+            }
+        }
+        NavIcon::Help => {
+            painter.circle_stroke(c, r, stroke);
+            painter.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "?",
+                egui::FontId::proportional(r * 1.4),
+                color,
+            );
+        }
+        NavIcon::Replay => {
+            painter.circle_stroke(c, r, stroke);
+            let tri = vec![
+                c + egui::vec2(-r * 0.3, -r * 0.45),
+                c + egui::vec2(-r * 0.3, r * 0.45),
+                c + egui::vec2(r * 0.5, 0.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(tri, color, stroke));
+        }
+        NavIcon::Alignment => {
+            painter.circle_stroke(c, r * 0.6, stroke);
+            for k in 0..4 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_2;
+                let d = egui::vec2(a.cos(), a.sin());
+                painter.line_segment([c + d * r * 0.75, c + d * r], stroke);
+            }
+            painter.circle_filled(c, r * 0.15, color);
+        }
+    }
+}
+
+/// One navigation item: icon and label, filled with the accent while it is
+/// the open page. `wide` stretches it over the row (the rail). Every nav
+/// item in every layout and driver draws from here, so they share one height,
+/// one hover and one selected state and the theme's colours only.
+pub(crate) fn nav_item(
+    ui: &mut egui::Ui,
+    icon: NavIcon,
+    label: &str,
+    selected: bool,
+    wide: bool,
+) -> egui::Response {
+    let palette = theme::Palette::of(ui.ctx());
+    let tokens = theme::StyleTokens::of(ui.ctx());
+    let font = egui::FontId::proportional(15.0);
+    let (fg, fill) = if selected {
+        (palette.on_accent, palette.accent)
+    } else {
+        (palette.text, egui::Color32::TRANSPARENT)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    let width = if wide {
+        ui.available_width()
+    } else {
+        galley.size().x + 52.0
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
+    let fill = if !selected && resp.hovered() {
+        palette.hover
+    } else {
+        fill
+    };
+    ui.painter()
+        .rect_filled(rect, tokens.button_corner(), fill);
+    let icon_rect =
+        egui::Rect::from_center_size(rect.left_center() + egui::vec2(20.0, 0.0), egui::vec2(18.0, 18.0));
+    draw_nav_icon(ui.painter(), icon_rect, icon, fg);
+    ui.painter().galley(
+        egui::pos2(rect.min.x + 38.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Whether the active log level is Trace, which the top bar warns about.
 fn trace_logging_active(ctx: &SharedContext) -> bool {
     ctx.logger.level() == crate::logger::LogLevel::Trace
@@ -5036,6 +5157,302 @@ mod tests {
         }
     }
 
+    /// The Cockpit rail's bottom pills stack one above the other, pinned at
+    /// the rail's bottom: a collapsed bottom block laid the two pills on top
+    /// of each other instead.
+    #[test]
+    fn the_cockpit_rail_pills_stack_at_the_rail_bottom() {
+        let mut test = WindowTest::with_shots("rail-pills");
+        test.ctx.update_settings(|s| s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit);
+        test.resize(1280.0, 720.0);
+        let (_, drawn) = test.window(MAIN);
+        let sim = drawn
+            .iter()
+            .find(|d| d.text == "Simulator")
+            .expect("the simulator pill");
+        let mon = drawn
+            .iter()
+            .find(|d| d.text == "MLM2PRO" && d.rect.min.y > 300.0)
+            .expect("the monitor pill");
+        assert!(
+            sim.rect.max.y < mon.rect.min.y,
+            "the rail's pills overlap: {:?} and {:?}",
+            sim.rect,
+            mon.rect
+        );
+        assert!(
+            mon.rect.max.y > 600.0,
+            "the rail's pills are not at its bottom: {:?}",
+            mon.rect
+        );
+        let frames = test.screen.borrow().windows.get(MAIN).unwrap().2.clone();
+        let pill_rect = |label: &Drawn| {
+            frames
+                .iter()
+                .filter(|f| f.rect.contains(label.rect.center()))
+                .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                .unwrap_or_else(|| panic!("no pill frame around {:?}", label.text))
+                .rect
+        };
+        let sim_pill = pill_rect(sim);
+        let mon_pill = pill_rect(mon);
+        assert!(
+            (sim_pill.width() - mon_pill.width()).abs() < 0.5,
+            "the rail's pills have different widths: {sim_pill:?} and {mon_pill:?}"
+        );
+    }
+
+    /// The stat tiles of one row are a grid: every tile of a row shares its
+    /// top edge and its height, at every window size and in every layout that
+    /// draws them (Cockpit, Canvas, Range HUD). A frame drawn around content
+    /// sized minimums steps each tile to its own top and height instead.
+    #[test]
+    fn the_stat_tiles_of_a_row_share_their_top_and_height() {
+        let labels = [
+            "Smash",
+            "Spin Rate",
+            "Spin Axis",
+            "Launch H",
+            "Launch V",
+            "Back Spin",
+            "Side Spin",
+        ];
+        for layout in [
+            crate::settings::UiLayout::Cockpit,
+            crate::settings::UiLayout::Canvas,
+            crate::settings::UiLayout::RangeHud,
+        ] {
+            for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (960.0, 560.0)] {
+                let mut test = WindowTest::with_shots("tiles-grid");
+                test.ctx.update_settings(|s| s.application_settings.ui_layout = layout);
+                test.resize(w, h);
+                let (_, drawn) = test.window(MAIN);
+                // Group the tiles by the row they sit in: same line of text.
+                let mut rows: Vec<(f32, Vec<f32>)> = Vec::new();
+                for label in labels {
+                    if let Some(d) = drawn.iter().find(|d| d.text == label) {
+                        match rows.iter_mut().find(|(y, _)| (y - d.rect.min.y).abs() < 6.0) {
+                            Some((_, tops)) => tops.push(d.rect.min.y),
+                            None => rows.push((d.rect.min.y, vec![d.rect.min.y])),
+                        }
+                    }
+                }
+                assert!(
+                    rows.iter().any(|(_, tops)| tops.len() >= 2),
+                    "{layout:?} at {w}x{h}: no row holds two tiles"
+                );
+                for (y, tops) in &rows {
+                    let spread = tops.iter().fold(0.0_f32, |m, t| m.max((t - y).abs()));
+                    assert!(
+                        spread < 0.5,
+                        "{layout:?} at {w}x{h}: a tile row steps by {spread:.1} px"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The Canvas grid stays inside the window at every size, and its Shot
+    /// Data tile lists every shot stacked one under another (a horizontal
+    /// layout inside a tile laid the rows side by side, which hid all but
+    /// the first).
+    #[test]
+    fn the_canvas_grid_stays_inside_the_window_and_lists_every_shot() {
+        for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (960.0, 560.0)] {
+            let mut test = WindowTest::new("canvas-fit");
+            test.store_shots(&[
+                ("c1", "7I", "Good", 1),
+                ("c2", "7I", "Good", 2),
+                ("c3", "PT", "Bad", 1),
+            ]);
+            test.ctx.update_settings(|s| s.application_settings.ui_layout = crate::settings::UiLayout::Canvas);
+            test.resize(w, h);
+            let (size, drawn) = test.window(MAIN);
+            let frames = test.screen.borrow().windows.get(MAIN).unwrap().2.clone();
+            let widest = frames
+                .iter()
+                .map(|f| f.rect.max.x)
+                .fold(0.0, f32::max);
+            assert!(
+                widest <= size.x + 0.5,
+                "{w}x{h}: the grid runs to {widest:.1} in a {size:?} window"
+            );
+            let rows: Vec<_> = drawn
+                .iter()
+                .filter(|d| d.text.starts_with('#'))
+                .collect();
+            assert_eq!(rows.len(), 3, "{w}x{h}: the feed lists {} shots", rows.len());
+            let same_x = rows[0].rect.min.x;
+            assert!(
+                rows.iter().all(|d| (d.rect.min.x - same_x).abs() < 0.5),
+                "{w}x{h}: the feed's rows are laid out side by side, not stacked"
+            );
+            let ys: Vec<f32> = rows.iter().map(|d| d.rect.min.y).collect();
+            assert!(
+                ys.windows(2).all(|pair| pair[1] > pair[0]),
+                "{w}x{h}: the feed's rows are not in order"
+            );
+        }
+    }
+
+    /// One label per shot in every list: the Shot Data table's Shot column
+    /// and the layouts' tickers label their rows from one function, and two
+    /// shots sharing a unit number are told apart by their created time, so
+    /// no two rows of a list look identical.
+    #[test]
+    fn the_shot_labels_are_unique_and_shared_between_table_and_ticker() {
+        let mut test = WindowTest::new("shot-labels");
+        // Two shots of the same number, from two created times, and one of
+        // its own: the store's order is newest first.
+        let shots = [
+            ("lab-a", 1, 1_700_000_010i64),
+            ("lab-b", 1, 1_700_000_020),
+            ("lab-c", 2, 1_700_000_030),
+        ];
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        for (id, number, at) in shots {
+            let shot = crate::measurement::ShotRecord {
+                shot_number: number,
+                result: "Good".into(),
+                club: "7I".into(),
+                ball_speed: 148.0,
+                ..Default::default()
+            };
+            let stored = crate::shot_store::StoredShot::new(
+                id.into(),
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(at as u64),
+                shot,
+            );
+            crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        }
+        test.ctx.load_shot_store();
+        let direct = crate::ui::shot_metrics::list_labels(&[
+            (1, Some(1_700_000_010)),
+            (1, Some(1_700_000_020)),
+            (2, Some(1_700_000_030)),
+        ]);
+        assert!(
+            direct.iter().collect::<std::collections::HashSet<_>>().len() == 3,
+            "the labels collide: {direct:?}"
+        );
+        assert!(
+            direct[0].starts_with("#1 · ")
+                && direct[1].starts_with("#1 · ")
+                && direct[2].starts_with("#2 · "),
+            "{direct:?}"
+        );
+        let unique = crate::ui::shot_metrics::list_labels(&[
+            (1, Some(1_700_000_010)),
+            (2, Some(1_700_000_020)),
+            (3, Some(1_700_000_030)),
+        ]);
+        assert_eq!(unique, vec!["#1", "#2", "#3"]);
+
+        // The table (Classic) and the ticker (Cockpit) show the same set.
+        test.ctx.update_settings(|s| s.application_settings.ui_layout = crate::settings::UiLayout::Classic);
+        test.resize(1280.0, 900.0);
+        test.scroll_to_shot_table();
+        let (_, drawn) = test.window(MAIN);
+        let table: Vec<String> = drawn
+            .iter()
+            .filter(|d| d.text.starts_with('#'))
+            .map(|d| d.text.clone())
+            .collect();
+        assert_eq!(table.len(), 3, "the table shows {table:?}");
+        assert!(
+            table.iter().collect::<std::collections::HashSet<_>>().len() == 3,
+            "the table's rows look identical: {table:?}"
+        );
+
+        test.ctx.update_settings(|s| s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit);
+        test.resize(1280.0, 900.0);
+        let (_, drawn) = test.window(MAIN);
+        let ticker: Vec<String> = drawn
+            .iter()
+            .filter(|d| d.text.starts_with('#'))
+            .map(|d| d.text.split("   ").next().unwrap_or(&d.text).to_string())
+            .collect();
+        assert_eq!(ticker.len(), 3, "the ticker shows {ticker:?}");
+        assert_eq!(
+            ticker.iter().collect::<std::collections::HashSet<_>>().len(),
+            3,
+            "the ticker's rows look identical: {ticker:?}"
+        );
+        let table_set: std::collections::HashSet<_> = table.iter().collect();
+        for label in &ticker {
+            assert!(table_set.contains(label), "{label} is not the table's label");
+        }
+    }
+
+    /// The Export Logs window draws at the theme's normal type sizes: its
+    /// body line and its checkbox label carry the same bounding height as
+    /// another dialog's body line in the same frame, not a size of their own.
+    #[test]
+    fn the_export_logs_window_draws_at_the_dialogs_type_size() {
+        let mut test = WindowTest::with_shots("export-type");
+        test.app.open_sessions(&test.egui_ctx);
+        test.resize(1280.0, 720.0);
+        let (_, export) = test.window("Export Logs");
+        let (_, sessions) = test.window("Sessions");
+        let export_body = export
+            .iter()
+            .find(|d| d.text.starts_with("Saves appLog.log"))
+            .expect("the export body line");
+        let export_check = export
+            .iter()
+            .find(|d| d.text == "Include settings")
+            .expect("the export checkbox");
+        let dialog_body = sessions
+            .iter()
+            .find(|d| d.text.starts_with("Distances are estimated"))
+            .expect("the sessions note");
+        assert!(
+            (export_body.rect.height() - dialog_body.rect.height()).abs() < 0.5,
+            "the export body is {:.1} px against the dialogs' {:.1} px",
+            export_body.rect.height(),
+            dialog_body.rect.height()
+        );
+        assert!(
+            (export_check.rect.height() - dialog_body.rect.height()).abs() < 0.5,
+            "the export checkbox label is {:.1} px against the dialogs' {:.1} px",
+            export_check.rect.height(),
+            dialog_body.rect.height()
+        );
+    }
+
+    /// The Last Shot window with its Customize panel open stays drawable in
+    /// a narrow window: the areas and the panel keep positive, finite rects
+    /// and the window paints its content instead of going black.
+    #[test]
+    fn the_last_shot_window_survives_the_narrow_customize_panel() {
+        for (w, h) in [(420.0, 320.0), (700.0, 500.0), (1280.0, 720.0)] {
+            let mut test = WindowTest::with_shots("last-shot-narrow");
+            test.app.open_last_shot_window(&test.egui_ctx);
+            if let Some(state) = test.app.last_shot_state.as_mut() {
+                state.customize = true;
+            }
+            test.resize(w, h);
+            let windows = test.screen.borrow().windows.clone();
+            let (drawn, frames) = windows
+                .iter()
+                .filter(|(name, _)| name.contains("Last Shot"))
+                .find(|(_, (_, drawn, _))| drawn.iter().any(|d| d.text == "Customize"))
+                .map(|(_, (_, drawn, frames))| (drawn.clone(), frames.clone()))
+                .unwrap_or_else(|| panic!("{w}x{h}: no Last Shot window with the panel"));
+            assert!(
+                !drawn.is_empty(),
+                "{w}x{h}: the window paints nothing"
+            );
+            for d in drawn.iter().map(|d| &d.rect).chain(frames.iter().map(|f| &f.rect)) {
+                assert!(
+                    d.is_finite() && d.is_positive(),
+                    "{w}x{h}: a rect of the window is degenerate: {d:?}"
+                );
+            }
+        }
+    }
+
     /// A test shell for the welcome guide: `seen` is the saved flag it starts from.
     fn onboarding_test(tag: &str, seen: bool) -> WindowTest {
         let mut test = WindowTest::new(tag);
@@ -7004,7 +7421,9 @@ mod tests {
                 .x
         };
         for (header, cell) in [
-            ("Shot", "7"),
+            // The Shot column carries the shared shot labels ("#7"), as the
+            // layouts' tickers do.
+            ("Shot", "#7"),
             ("Result", "Success"),
             ("Club", "7I"),
             ("Ball Speed", "148.00 mph"),

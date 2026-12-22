@@ -6,7 +6,7 @@
 //! shape from [`theme::StyleTokens`], so all six design styles and every
 //! theme apply to them as they do to Classic.
 
-use super::{theme, window_chrome, ActivePage, AppShell};
+use super::{nav_item, theme, window_chrome, ActivePage, AppShell, NavIcon};
 use crate::launch_monitor::{MonitorCommand, MonitorUiContext};
 use crate::measurement::ShotRecord;
 use crate::settings::UiLayout;
@@ -110,19 +110,28 @@ pub(super) fn selected_index(entries: &[Entry<'_>], picked: &Option<String>) -> 
 // ── Frames and chrome ───────────────────────────────────────────────────
 
 /// A fixed-size card: the active style's card frame around `add`, never
-/// bigger or smaller than `size` whatever the content wants.
+/// bigger or smaller than `size` whatever the content wants. The content is
+/// laid out top-down on its own: a child ui without a layout of its own
+/// inherits the caller's, and a caller laying cards side by side would then
+/// lay the card's own content beside its heading — whose minimum width then
+/// grows the surrounding scroll area past the window.
 pub(super) fn tile(ui: &mut egui::Ui, size: egui::Vec2, add: impl FnOnce(&mut egui::Ui)) {
     let tokens = theme::StyleTokens::of(ui.ctx());
     let palette = theme::Palette::of(ui.ctx());
     let pad = theme::card_chrome(ui.ctx());
     let inner = (size - egui::vec2(pad, pad)).max(egui::vec2(40.0, 40.0));
-    ui.allocate_ui(size, |ui| {
-        tokens.card_frame(&palette).show(ui, |ui| {
-            ui.set_min_size(inner);
-            ui.set_max_size(inner);
-            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-            add(ui);
-        });
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let mut outer = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    outer.set_clip_rect(rect);
+    tokens.card_frame(&palette).show(&mut outer, |ui| {
+        ui.set_min_size(inner);
+        ui.set_max_size(inner);
+        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+        add(ui);
     });
 }
 
@@ -224,100 +233,6 @@ pub(super) fn open_replays(app: &mut AppShell, ctx: &egui::Context, state: &UiSt
 
 // ── Navigation ──────────────────────────────────────────────────────────
 
-/// The icons of the navigation, drawn as lines so they take the text colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NavIcon {
-    Home,
-    Putting,
-    Settings,
-    Help,
-}
-
-fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color: egui::Color32) {
-    let c = rect.center();
-    let r = rect.height().min(rect.width()) * 0.42;
-    let stroke = egui::Stroke::new(1.6_f32, color);
-    match icon {
-        NavIcon::Home => {
-            let pts = vec![
-                c + egui::vec2(-r, 0.0),
-                c + egui::vec2(0.0, -r),
-                c + egui::vec2(r, 0.0),
-                c + egui::vec2(r * 0.7, 0.0),
-                c + egui::vec2(r * 0.7, r),
-                c + egui::vec2(-r * 0.7, r),
-                c + egui::vec2(-r * 0.7, 0.0),
-                c + egui::vec2(-r, 0.0),
-            ];
-            painter.add(egui::Shape::line(pts, stroke));
-        }
-        NavIcon::Putting => {
-            painter.circle_stroke(c, r, stroke);
-            painter.circle_filled(c, r * 0.3, color);
-        }
-        NavIcon::Settings => {
-            painter.circle_stroke(c, r * 0.55, stroke);
-            for k in 0..8 {
-                let a = k as f32 * std::f32::consts::TAU / 8.0;
-                let d = egui::vec2(a.cos(), a.sin());
-                painter.line_segment([c + d * r * 0.8, c + d * r], stroke);
-            }
-        }
-        NavIcon::Help => {
-            painter.circle_stroke(c, r, stroke);
-            painter.text(
-                c,
-                egui::Align2::CENTER_CENTER,
-                "?",
-                egui::FontId::proportional(r * 1.4),
-                color,
-            );
-        }
-    }
-}
-
-/// One navigation item: icon and label, filled with the accent while it is
-/// the open page. `wide` stretches it over the row (the rail).
-pub(super) fn nav_item(
-    ui: &mut egui::Ui,
-    icon: NavIcon,
-    label: &str,
-    selected: bool,
-    wide: bool,
-) -> egui::Response {
-    let palette = theme::Palette::of(ui.ctx());
-    let tokens = theme::StyleTokens::of(ui.ctx());
-    let font = egui::FontId::proportional(15.0);
-    let (fg, fill) = if selected {
-        (palette.on_accent, palette.accent)
-    } else {
-        (palette.text, egui::Color32::TRANSPARENT)
-    };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
-    let width = if wide {
-        ui.available_width()
-    } else {
-        galley.size().x + 52.0
-    };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
-    let fill = if !selected && resp.hovered() {
-        palette.hover
-    } else {
-        fill
-    };
-    ui.painter()
-        .rect_filled(rect, tokens.button_corner(), fill);
-    let icon_rect =
-        egui::Rect::from_center_size(rect.left_center() + egui::vec2(20.0, 0.0), egui::vec2(18.0, 18.0));
-    draw_nav_icon(ui.painter(), icon_rect, icon, fg);
-    ui.painter().galley(
-        egui::pos2(rect.min.x + 38.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        fg,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 /// Home, Putting Cam, Settings and Help as the shell's pages and windows;
 /// `driver` draws the launch monitor's own Shot Replays and Alignment
 /// buttons between Home and Putting Cam. Returns nothing: every click acts
@@ -336,7 +251,7 @@ pub(super) fn nav_items(
         ctx: &app.ctx,
         state,
     };
-    app.monitor_panel.toolbar(ui, &cx);
+    app.monitor_panel.nav_toolbar(ui, &cx, wide);
     let putting = if app.show_putting_window {
         "Putting Cam (open)"
     } else {
@@ -396,41 +311,47 @@ fn status_pill(
         .corner_radius(tokens.pill_radius)
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(dot.center(), 4.5, tone.color(ui.ctx()));
-                ui.label(egui::RichText::new(name).strong().size(13.0))
-                    .on_hover_text(if hover.is_empty() { phrase } else { hover });
-                if !compact {
-                    // Room for the button that follows, so a narrow rail
-                    // truncates the phrase instead of pushing the button
-                    // out past the pill.
-                    let button_room = action.map_or(0.0, |label| {
-                        let font = egui::TextStyle::Small.resolve(ui.style());
-                        let text = ui
-                            .painter()
-                            .layout_no_wrap(label.to_string(), font, palette.muted);
-                        text.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
-                    });
-                    let room = (ui.available_width() - button_room).max(0.0);
-                    if room >= 24.0 {
-                        ui.scope(|ui| {
-                            ui.set_max_width(room);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(phrase).color(palette.muted).size(12.0),
-                                )
-                                .truncate(),
+            if compact {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot.center(), 4.5, tone.color(ui.ctx()));
+                    ui.label(egui::RichText::new(name).strong().size(13.0))
+                        .on_hover_text(if hover.is_empty() { phrase } else { hover });
+                });
+            } else {
+                // The phrase on a line of its own inside the pill: beside the
+                // name it truncates to "MLM2PRO CONNECT…" in a narrow rail,
+                // and no width is set from the content — the pill takes the
+                // space it is given and the phrase wraps inside it.
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 4.5, tone.color(ui.ctx()));
+                        ui.label(egui::RichText::new(name).strong().size(13.0))
+                            .on_hover_text(if hover.is_empty() { phrase } else { hover });
+                        if let Some(label) = action {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    pressed = ui.small_button(label).clicked();
+                                },
                             );
-                        });
-                    }
-                }
-                if let Some(label) = action {
-                    pressed = ui.small_button(label).clicked();
-                }
-            });
+                        }
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(phrase).color(palette.muted).size(12.0),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
         });
     pressed
 }
@@ -620,51 +541,53 @@ pub(super) fn kpi_grid(
         .take(max)
         .collect();
     let palette = theme::Palette::of(ui.ctx());
-    let tokens = theme::StyleTokens::of(ui.ctx());
     let gap = 8.0;
     let cols = cols.max(1);
     let width = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
+    // One fixed rect per tile, and the card painted on that exact rect: a
+    // frame drawn around content-sized minimums steps every tile of a row to
+    // its own top and height (the content decides them), while these two make
+    // a row a grid — same top, same height, at every window size. The height
+    // leaves room for the label and the number's full galley, descenders
+    // included, inside the card's margin.
+    let height = value_size + 40.0;
+    let frame = theme::card(ui).inner_margin(egui::Margin::symmetric(8, 5));
     for row in metrics.chunks(cols) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for metric in row {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, value_size + 30.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        egui::Frame::new()
-                            .fill(tokens.card_fill(&palette))
-                            .stroke(tokens.card_stroke)
-                            .corner_radius(tokens.card_radius)
-                            .inner_margin(egui::Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.set_width(width - 18.0);
-                                ui.set_height(value_size + 14.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(metric.label)
-                                            .color(palette.muted)
-                                            .size(12.0),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    ui.label(
-                                        egui::RichText::new(&metric.value)
-                                            .strong()
-                                            .size(value_size)
-                                            .color(palette.strong),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(metric.unit)
-                                            .color(palette.muted)
-                                            .size(12.0),
-                                    );
-                                });
-                            });
-                    },
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+                let inner = rect.shrink2(egui::vec2(8.0, 5.0));
+                ui.painter().add(frame.paint(inner));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                child.set_clip_rect(inner);
+                child.add(
+                    egui::Label::new(
+                        egui::RichText::new(metric.label)
+                            .color(palette.muted)
+                            .size(12.0),
+                    )
+                    .truncate(),
+                );
+                child.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.label(
+                        egui::RichText::new(&metric.value)
+                            .strong()
+                            .size(value_size)
+                            .color(palette.strong),
+                    );
+                    ui.label(
+                        egui::RichText::new(metric.unit)
+                            .color(palette.muted)
+                            .size(12.0),
+                    );
+                });
             }
         });
         ui.add_space(gap);
@@ -673,9 +596,11 @@ pub(super) fn kpi_grid(
 
 // ── Shot ticker ─────────────────────────────────────────────────────────
 
-/// The one-line summary of a shot in the lists.
-fn ticker_text(shot: &ShotRecord) -> String {
-    let mut parts = vec![format!("#{}", shot.shot_number)];
+/// The one-line summary of a shot in the lists: the shot's label from
+/// [`crate::ui::shot_metrics::list_labels`] — the same label the Shot Data
+/// table's Shot column shows — then what tells the shots apart.
+fn ticker_text(label: &str, shot: &ShotRecord) -> String {
+    let mut parts = vec![label.to_string()];
     if !shot.club.is_empty() {
         parts.push(shot.club.clone());
     }
@@ -703,6 +628,15 @@ pub(super) fn shot_ticker(
         ui.label(egui::RichText::new("No shots yet").color(palette.muted));
         return;
     }
+    // The labels of the whole list, not only of the shown rows: two shots
+    // sharing a number are told apart by their created time wherever they
+    // sit in the list, as in the Shot Data table.
+    let labels = crate::ui::shot_metrics::list_labels(
+        &entries
+            .iter()
+            .map(|e| (e.shot.shot_number, e.stored.map(|s| s.created_at)))
+            .collect::<Vec<_>>(),
+    );
     for (i, entry) in entries.iter().take(limit).enumerate() {
         let is_selected = selected == Some(i);
         let (rect, resp) =
@@ -721,7 +655,7 @@ pub(super) fn shot_ticker(
         clipped.text(
             rect.left_center() + egui::vec2(8.0, 0.0),
             egui::Align2::LEFT_CENTER,
-            ticker_text(entry.shot),
+            ticker_text(&labels[i], entry.shot),
             egui::FontId::proportional(14.0),
             fg,
         );

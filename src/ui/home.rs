@@ -2338,9 +2338,9 @@ fn sample_for(id: crate::ui::shot_metrics::MetricId) -> &'static str {
 }
 
 /// Width each column needs to show its texts on one line, at the density.
-fn smallest_for(
+fn smallest_for<'a>(
     ui: &egui::Ui,
-    cols: &[(&'static str, &'static str, TableCol)],
+    cols: &[(&'a str, &'a str, TableCol)],
     scale: f32,
 ) -> Vec<f32> {
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -2359,6 +2359,18 @@ fn smallest_for(
 /// scaled with the density, plus padding so neighbours never touch.
 fn column_floor(title_w: f32, text_w: f32, scale: f32) -> f32 {
     (title_w.max(text_w).max(36.0).ceil() + 1.0) * scale + 8.0
+}
+
+/// The Shot column's widest text: the real labels (a shot number plus, when
+/// two shots of the list share it, their created time), so the column fits
+/// them instead of spilling into its neighbour.
+fn shot_column_widest(labels: &[String]) -> String {
+    labels
+        .iter()
+        .map(|l| l.as_str())
+        .max_by_key(|l| l.chars().count())
+        .unwrap_or("000")
+        .to_string()
 }
 
 /// Centre one cell's content in its column. The table's own cell layout
@@ -2387,10 +2399,22 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
     let header_text = palette.button_text;
     let base = egui::TextStyle::Body.resolve(ui.style()).size;
 
+    // The Shot column carries the same labels the layouts' shot tickers show
+    // (`shot_metrics::list_labels`), computed over the full store so a filter
+    // never changes a shot's label.
+    let all_labels = crate::ui::shot_metrics::list_labels(
+        &state
+            .shot_store
+            .iter()
+            .map(|stored| (stored.shot.shot_number, Some(stored.created_at)))
+            .collect::<Vec<_>>(),
+    );
+    let labels: Vec<String> = shown.iter().map(|&idx| all_labels[idx].clone()).collect();
+    let widest_shot = shot_column_widest(&labels);
     // The fixed id columns stay; the picked metrics follow in their order;
     // the replay action closes the row.
-    let mut cols: Vec<(&'static str, &'static str, TableCol)> = vec![
-        ("Shot", "000", TableCol::Shot),
+    let mut cols: Vec<(&str, &str, TableCol)> = vec![
+        ("Shot", &widest_shot, TableCol::Shot),
         ("Result", "Invalid", TableCol::Result),
         ("Club", "PT", TableCol::Club),
     ];
@@ -2465,10 +2489,11 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
                     let strong = matches!(kind, TableCol::Metric(crate::ui::shot_metrics::MetricId::BallSpeed));
                     match kind {
                         TableCol::Shot => {
+                            let label = labels[row.index()].clone();
                             row.col(|ui| {
                                 cell_centered(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new(s.shot_number.to_string()).size(base * scale),
+                                        egui::RichText::new(label.as_str()).size(base * scale),
                                     );
                                 });
                             });

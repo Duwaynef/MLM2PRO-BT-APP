@@ -90,6 +90,16 @@ pub trait MonitorUiPanel {
     /// Buttons for the app's top bar, laid out right to left.
     fn toolbar(&mut self, _ui: &mut egui::Ui, _cx: &MonitorUiContext<'_>) {}
 
+    /// The driver's entries in a navigation rail or dock (Cockpit, Canvas):
+    /// the same icon + text grammar as the shell's nav items, one height and
+    /// the same selected and hover states. `wide` stretches them over the
+    /// row, as a rail does. The default draws the top bar's buttons, as the
+    /// Classic top bar shows them.
+    fn nav_toolbar(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, wide: bool) {
+        let _ = wide;
+        self.toolbar(ui, cx);
+    }
+
     /// Status pills for the header of the Home page's device card, next to the
     /// battery and signal, laid out right to left.
     fn home_pills(&self, _ui: &mut egui::Ui, _cx: &MonitorUiContext<'_>) {}
