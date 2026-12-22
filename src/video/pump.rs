@@ -640,7 +640,7 @@ impl FramePump {
     }
 
     /// Test hook: run this `ffmpeg` instead of the one on the host.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_ffmpeg_for_tests(&mut self, exe: std::path::PathBuf) {
         self.test_ffmpeg = Some(exe);
     }

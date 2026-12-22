@@ -14,17 +14,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -327,7 +324,7 @@ pub fn mark_hwaccel_failed() {
 }
 
 /// Test hook: forget a hardware-decode failure, so another test can try it.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn reset_hwaccel_failed_for_tests() {
     HWACCEL_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
 }

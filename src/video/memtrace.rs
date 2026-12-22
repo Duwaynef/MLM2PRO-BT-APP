@@ -107,7 +107,7 @@ pub fn peak_memory(pid: u32) -> Option<u64> {
                 std::mem::size_of::<ProcessMemoryCounters>() as u32,
             );
             CloseHandle(handle);
-            (ok != 0).then(|| counters.peak_working_set as u64)
+            (ok != 0).then_some(counters.peak_working_set as u64)
         }
     }
     #[cfg(target_os = "macos")]
@@ -525,7 +525,7 @@ mod tests {
         // The ninth SIZE_T: eight sit before it after the two DWORDs.
         assert_eq!(
             offset_of!(ProcessMemoryCounters, private_usage),
-            8 + 8 * size_of::<usize>()
+            8 + usize::BITS as usize
         );
     }
 

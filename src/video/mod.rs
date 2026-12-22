@@ -78,17 +78,17 @@ pub(crate) fn start_timeout() -> Duration {
 }
 
 /// Test hook: shortens both bounds for as long as the guard lives.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn shorten_timeouts_for_tests(stall: Duration, start: Duration) -> TimeoutsGuard {
     *TIMEOUT_OVERRIDE.lock().unwrap() = Some((stall, start));
     TimeoutsGuard
 }
 
 /// Restores [`STALL_TIMEOUT`] and [`START_TIMEOUT`] on drop.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct TimeoutsGuard;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for TimeoutsGuard {
     fn drop(&mut self) {
         *TIMEOUT_OVERRIDE.lock().unwrap() = None;

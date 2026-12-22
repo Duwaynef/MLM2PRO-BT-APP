@@ -806,6 +806,7 @@ mod tests {
         /// Succeeds after a pause - slower than the watcher's 1 s poll.
         SlowOk(Duration),
         /// Never answers: the BlueZ hang the Linux watcher exists for.
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         Hangs,
     }
 

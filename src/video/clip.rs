@@ -566,7 +566,7 @@ impl ClipFrames {
     /// Test hook: read the clip with this `ffmpeg` instead of the host's.
     /// The reading is this hook's alone — never the registry's, so tests with
     /// the same stand-in path stay apart.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn open_with_ffmpeg(
         path: &Path,
         mode: PreloadMode,
@@ -579,7 +579,7 @@ impl ClipFrames {
 
     /// Test hook: a registered reading — shared with every other handle of
     /// the same file — that reads with this `ffmpeg` instead of the host's.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn open_shared_with_ffmpeg(
         path: &Path,
         mode: PreloadMode,
@@ -636,7 +636,7 @@ impl ClipFrames {
 
     /// The unregistered reading the test hook's stubs get: this handle
     /// alone, so tests on the same stand-in path stay apart.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn open_with(
         path: &Path,
         mode: PreloadMode,
