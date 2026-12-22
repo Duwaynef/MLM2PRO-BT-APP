@@ -1038,6 +1038,8 @@ function renderSimulator() {
   }
 }
 
+let dismissedLinkWarning = "";
+
 function renderMonitor() {
   const mon = state.monitor;
   // The name lives in a span inside the heading: the heading also carries
@@ -1060,6 +1062,35 @@ function renderMonitor() {
     charge.title = mon.charging && mon.charging !== "unknown" ? mon.charging : "";
   }
   $("monitor-signal-pill").textContent = mon.signal ? `Sig ${mon.signal}` : "Sig —";
+  const lw = $("link-warning");
+  const lwText = $("link-warning-text");
+  const lwBtn = $("link-warning-dismiss");
+  if (lw && lwText && lwBtn) {
+    if (!lwBtn.dataset.bound) {
+      lwBtn.dataset.bound = "1";
+      lwBtn.addEventListener("click", () => {
+        if (state && state.monitor && state.monitor.link_warning) {
+          const w = state.monitor.link_warning;
+          dismissedLinkWarning = `${w.mode}:${w.message}`;
+        }
+        lw.hidden = true;
+      });
+    }
+    const w = mon.link_warning;
+    if (!w || !w.message) {
+      dismissedLinkWarning = "";
+      lw.hidden = true;
+    } else {
+      const key = `${w.mode}:${w.message}`;
+      if (key === dismissedLinkWarning) {
+        lw.hidden = true;
+      } else {
+        lwText.textContent = w.message;
+        lw.className = `banner link-warning ${toneClass(w.tone)}`;
+        lw.hidden = false;
+      }
+    }
+  }
 }
 
 function renderLastShot() {

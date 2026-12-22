@@ -252,6 +252,10 @@ impl Link {
             if let Some(message) = self.session.next_message(Instant::now()) {
                 if self.write(&message).await {
                     failed_writes = 0;
+                    // The unit answers only once it holds the whole
+                    // message: the wait starts after the last packet of a
+                    // multi-packet write, not when it began.
+                    self.session.note_message_written(Instant::now());
                 } else {
                     failed_writes += 1;
                     if failed_writes >= MAX_FAILED_WRITES {

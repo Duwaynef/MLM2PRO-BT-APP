@@ -42,6 +42,14 @@ pub struct SimulatorDto {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LinkWarningDto {
+    pub mode: String,
+    pub message: String,
+    /// Fixed tone key ("warning").
+    pub tone: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MonitorDto {
     pub model: String,
     pub status: String,
@@ -57,6 +65,8 @@ pub struct MonitorDto {
     pub armed: bool,
     pub connected: bool,
     pub shot_video: bool,
+    /// Dismissible warning when USB or Wi-Fi is unstable.
+    pub link_warning: Option<LinkWarningDto>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -676,6 +686,11 @@ pub fn snapshot(ctx: &SharedContext) -> PageDto {
         armed,
         connected,
         shot_video,
+        link_warning: state.link_warning.as_ref().map(|w| LinkWarningDto {
+            mode: safe_text(&w.mode, 16),
+            message: safe_text(&w.message, 240),
+            tone: w.tone.key(),
+        }),
     };
     let shots: Vec<_> = state
         .shot_store
@@ -1237,5 +1252,28 @@ mod tests {
         assert_eq!(statuses[0].status, VideoStatus::Ready);
         assert_eq!(statuses[1].status, VideoStatus::Unavailable);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_warning_is_exposed_in_monitor_dto_with_safe_text() {
+        let guard = crate::testdirs::TempDirGuard::new("dto-link-warn");
+        let dir = guard.path().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir, tx);
+        assert!(snapshot(&ctx).monitor.link_warning.is_none());
+
+        let msg = "USB connection unstable: 3 drops in 10 minutes. Try a different USB port or cable, and avoid hubs or extension cables.";
+        ctx.set_link_warning("usb", msg);
+        let w = snapshot(&ctx)
+            .monitor
+            .link_warning
+            .expect("link_warning exposed");
+        assert_eq!(w.mode, "usb");
+        assert_eq!(w.tone, "warning");
+        assert_eq!(w.message, msg);
+
+        ctx.clear_link_warning();
+        assert!(snapshot(&ctx).monitor.link_warning.is_none());
     }
 }

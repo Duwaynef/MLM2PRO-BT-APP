@@ -37,6 +37,18 @@ pub const RELAYED_RESULT: &str = "Relayed";
 /// Cap the in-memory shot tables; disk (`shots/`) remains the source of truth.
 const MAX_IN_MEMORY_SHOTS: usize = 500;
 
+/// A dismissible warning notice about an unstable USB or Wi-Fi launch
+/// monitor connection. Cleared if the connection mode changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkWarning {
+    /// "usb" or "wifi" (never an IP, serial or path).
+    pub mode: String,
+    /// Plain-English message shown on desktop and phone/tablet.
+    pub message: String,
+    /// Fixed banner tone (always `Tone::Warning`).
+    pub tone: crate::status::Tone,
+}
+
 /// Live state of the connector relay listener, shown in Settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RelayStatus {
@@ -354,6 +366,8 @@ pub struct UiState {
     /// The active monitor is not ready to be armed by the simulator. Set and
     /// cleared by its driver.
     pub remote_arm_held: bool,
+    /// Dismissible unstable-connection notice for USB or Wi-Fi.
+    pub link_warning: Option<LinkWarning>,
     /// An ARM the unit never confirmed: the driver asked for it, its ack
     /// window expired without the unit answering, and nothing since then
     /// confirmed the ARM. The shared status table shows this as a restart
@@ -477,6 +491,7 @@ impl UiState {
             monitor_link: None,
             monitor_capabilities: MonitorCapabilities::NONE,
             remote_arm_held: false,
+            link_warning: None,
             arm_unconfirmed: false,
             alignment_prompt_seq: 0,
             replay_prompt_seq: 0,
@@ -920,6 +935,7 @@ impl SharedContext {
             ui.lm_charging = ChargeState::default();
             ui.lm_rssi.clear();
             ui.remote_arm_held = false;
+            ui.link_warning = None;
             ui.arm_unconfirmed = false;
             ui.alignment_prompt_seq = 0;
             ui.monitor_state = MonitorStateSlot::default();
@@ -937,6 +953,28 @@ impl SharedContext {
 
     pub fn set_monitor_capabilities(&self, capabilities: MonitorCapabilities) {
         self.update_ui(|ui| ui.monitor_capabilities = capabilities);
+    }
+
+    /// Show a dismissible unstable-connection warning for `"usb"` or `"wifi"`.
+    pub fn set_link_warning(&self, mode: &str, message: impl Into<String>) {
+        self.update_ui(|ui| {
+            ui.link_warning = Some(LinkWarning {
+                mode: mode.to_string(),
+                message: message.into(),
+                tone: crate::status::Tone::Warning,
+            });
+        });
+    }
+
+    /// Clear any active unstable-connection warning (user dismiss or mode switch).
+    pub fn clear_link_warning(&self) {
+        let cleared = {
+            let mut guard = self.lock_ui();
+            guard.link_warning.take().is_some()
+        };
+        if cleared {
+            self.request_repaint();
+        }
     }
 
     /// Whether the active monitor must not be armed by the simulator for now.

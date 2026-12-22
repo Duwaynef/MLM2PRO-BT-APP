@@ -131,6 +131,8 @@ struct DownloadJob {
     number: u64,
     /// Whose unit announced it: names the temporary clip.
     identity: V3Identity,
+    /// Optional hook called on each chunk receive timeout.
+    on_chunk_timeout: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Numbers the announced files of a run, one each, so the trace can tell
@@ -192,6 +194,7 @@ pub fn handle_file_ready(
     ip: &str,
     data: &Value,
     ports: TransferPorts,
+    on_chunk_timeout: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) {
     let trace = trace.with_tag(TAG_FILE);
     let Some(file) = parse_file_ready(data) else {
@@ -230,9 +233,10 @@ pub fn handle_file_ready(
         "{about}; {} fps, shot frame {}, shot number {:?}",
         file.fps, file.shot_frame, file.shot_number
     ));
-    download(ctx, identity, &trace, ip, &file, ports, number);
+    download(ctx, identity, &trace, ip, &file, ports, number, on_chunk_timeout);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download(
     ctx: &SharedContext,
     identity: V3Identity,
@@ -241,6 +245,7 @@ fn download(
     file: &AnnouncedFile,
     ports: TransferPorts,
     number: u64,
+    on_chunk_timeout: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) {
     // The download runs through the shared MLM2PRO chunk code. Its own lines
     // go to the sink in `run_download`: the attempt's trace, so the unit's
@@ -256,6 +261,7 @@ fn download(
         ports,
         number,
         identity,
+        on_chunk_timeout,
     };
     if queue().send(job).is_err() {
         trace.note("the file queue is closed; the download was dropped");
@@ -264,15 +270,24 @@ fn download(
 
 /// The attempt's trace as the chunk code's line sink: every line the shared
 /// code writes is scrubbed, tagged and numbered like the rest of the attempt.
-struct TraceSink(TraceLog);
+struct TraceSink {
+    trace: TraceLog,
+    on_chunk_timeout: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl file_transfer::ChunkLog for TraceSink {
     fn log(&self, level: crate::logger::LogLevel, text: &str) {
-        self.0.log(level, text);
+        self.trace.log(level, text);
     }
 
     fn level(&self) -> crate::logger::LogLevel {
-        self.0.level()
+        self.trace.level()
+    }
+
+    fn on_chunk_timeout(&self) {
+        if let Some(cb) = &self.on_chunk_timeout {
+            cb();
+        }
     }
 }
 
@@ -285,6 +300,7 @@ async fn run_download(job: DownloadJob) {
         ports,
         number,
         identity,
+        on_chunk_timeout,
     } = job;
     let step = trace.step(&format!("file {number} download"));
     let started = Instant::now();
@@ -298,7 +314,10 @@ async fn run_download(job: DownloadJob) {
     // note in `download`): scrubbed, tagged and numbered like the rest.
     let source = file_transfer::ZmqClipSource::new(ctx.clone(), ip.clone())
         .with_ports(ports)
-        .with_log(std::sync::Arc::new(TraceSink(trace.clone())));
+        .with_log(std::sync::Arc::new(TraceSink {
+            trace: trace.clone(),
+            on_chunk_timeout,
+        }));
     let fetched = source.fetch_clip(announcement, dest).await;
     let elapsed = started.elapsed().as_millis();
     match fetched {

@@ -250,15 +250,17 @@ impl AuthVariant {
 }
 
 /// One prepared authentication command: the wire data and what it means.
+/// Shared by the LAN walk and the Bluetooth walk (`monitor.rs` builds the
+/// Bluetooth one from [`auth_commands`], the same list).
 #[derive(Clone)]
-struct AuthCommand {
-    variant: AuthVariant,
-    data: Value,
+pub(crate) struct AuthCommand {
+    pub(crate) variant: AuthVariant,
+    pub(crate) data: Value,
     /// The partner id this form authenticates as (the servicing-only guard
     /// reads it; it is an id, not key material).
-    partner_id: String,
+    pub(crate) partner_id: String,
     /// The comm key the session talks under once this form is accepted.
-    key: [u8; 32],
+    pub(crate) key: [u8; 32],
 }
 
 /// The unit's own `Message` text for a refusal line, or nothing when empty.
@@ -406,6 +408,9 @@ pub struct LanConnection {
     coap_exchanged: bool,
     /// The one-shot provisioning replay already ran.
     provision_replayed: bool,
+    /// Suppress CoAP re-provisioning for this connection (e.g. right after an
+    /// unexpected link loss, so a drop never resets the unit's RDC server).
+    suppress_reprovision: bool,
     /// The one-shot `{2, 3}` recovery for post-login commands already ran
     /// in this session.
     post_login_recovered: bool,
@@ -691,6 +696,7 @@ pub async fn connect(
         auth_tried: 0,
         coap_exchanged,
         provision_replayed: false,
+        suppress_reprovision: false,
         post_login_recovered: false,
         last_auth_partner_id,
         auth_step,
@@ -714,7 +720,10 @@ pub async fn connect(
 /// the factory null licence — encrypted under its own comm key with the
 /// vendor's UTC timestamp, then the same keys in the plaintext form some
 /// firmware expects.
-fn auth_commands(profile: Option<&LinkProfile>) -> Vec<AuthCommand> {
+///
+/// One list for both transports: the LAN walk and the Bluetooth walk
+/// (`monitor.rs`) build theirs from it, so the two cannot drift apart.
+pub(crate) fn auth_commands(profile: Option<&LinkProfile>) -> Vec<AuthCommand> {
     let mut commands = Vec::new();
     if let Some(profile) = profile.filter(|p| p.is_complete()) {
         // The cloud mints SessionKey/SessionSecret for `peer_id()`, so `10001`
@@ -857,7 +866,14 @@ fn provisioned_profile(
     }
     let mut profile = profile.filter(|p| p.is_complete())?.clone();
     profile.coap_sent = true;
-    profile.last_known_ip = ip.to_string();
+    // The saved address is the Wi-Fi fallback for the next join: never the
+    // cable's peer (192.168.36.0/24), however this link got here — a USB
+    // run's replay must not overwrite the fallback with the cable address.
+    if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {
+        if !ids::on_usb_subnet(addr) {
+            profile.last_known_ip = ip.to_string();
+        }
+    }
     Some(profile)
 }
 
@@ -975,6 +991,17 @@ enum Event {
 }
 
 impl LanConnection {
+    /// Apply reconnect-hardening context to this connection before running it.
+    ///
+    /// - `suppress_reprovision`: skip CoAP `/cert` + `/dh` replay after a
+    ///   recent link loss and end the attempt so back-off can retry.
+    /// - `end_stale_session`: send `EndSession` (10003) once after auth and
+    ///   before `10008` when the previous connection was lost in session.
+    pub fn set_reconnect_context(&mut self, suppress_reprovision: bool, end_stale_session: bool) {
+        self.suppress_reprovision = suppress_reprovision;
+        self.session.set_end_stale_session(end_stale_session);
+    }
+
     /// Run the conversation until the link is lost or a `Stop` command
     /// arrives. Outputs go to the driver's [`Shared`], exactly as over
     /// Bluetooth.
@@ -1186,7 +1213,10 @@ impl LanConnection {
 
     /// The session setup is done only when the unit is armed. When the
     /// attempt ends before that, the step fails with the last refused
-    /// command and code, so the summary says what stopped it.
+    /// command and code, so the summary says what stopped it. With no ARM
+    /// ever requested there was nothing to stop: the step ends as a plain
+    /// note, not an error (the 2026-12-22 log called a clean idle
+    /// connection a failure).
     fn end_session_step(&mut self) {
         if let Some(guard) = self.session_step.take() {
             match self.session.last_failed() {
@@ -1195,7 +1225,9 @@ impl LanConnection {
                     command.name(),
                     protocol::error_text(code)
                 )),
-                None => guard.fail("the unit never became armed"),
+                // An ARM was asked for and never confirmed: still an error.
+                None if self.session.wants_arm() => guard.fail("the unit never became armed"),
+                None => guard.note("not armed: no ARM requested"),
             }
         }
     }
@@ -1334,6 +1366,26 @@ impl LanConnection {
                 if !more_profile_forms
                     && replay_owed(code, self.ports.provision, self.provision_replayed)
                 {
+                    if self.suppress_reprovision {
+                        let reason = format!(
+                            "skipping CoAP re-provision right after a link loss (authentication code {code}, {}); ending this attempt to let reconnect back-off retry",
+                            protocol::error_text(code)
+                        );
+                        if let Some(mut guard) = self.auth_step.take() {
+                            guard.fail_if_open(reason.clone());
+                        }
+                        trace.error(
+                            "authentication",
+                            &format!(
+                                "the unit refused {} with code {code} ({}); CoAP re-provision is suppressed right after a link loss",
+                                variant.map(|v| v.label()).unwrap_or("?"),
+                                protocol::error_text(code)
+                            ),
+                            Some(code),
+                            "ending this attempt so reconnect back-off can retry",
+                        );
+                        return Flow::Stop(self.lost_after_teardown(reason, trace).await);
+                    }
                     self.provision_replayed = true;
                     self.coap_exchanged = true;
                     return self.replay_provisioning(code, variant, shared, trace).await;
@@ -1377,6 +1429,7 @@ impl LanConnection {
                 }
             }
             Output::FileReady(data) => {
+                let shared_for_timeout = Arc::clone(shared);
                 files::handle_file_ready(
                     &shared.ctx,
                     shared.identity(),
@@ -1384,6 +1437,7 @@ impl LanConnection {
                     &self.ip,
                     &data,
                     self.ports.transfer(),
+                    Some(Arc::new(move || shared_for_timeout.note_chunk_timeout())),
                 );
                 Flow::Continue
             }
@@ -1549,6 +1603,24 @@ impl LanConnection {
                 notice();
             }
             PostLoginRecovery::Reactivate => {
+                if self.suppress_reprovision {
+                    let reason = format!(
+                        "skipping CoAP re-provision right after a link loss ({} refused with code {code}, {}); ending this attempt to let reconnect back-off retry",
+                        command.name(),
+                        protocol::error_text(code)
+                    );
+                    trace.error(
+                        "session",
+                        &format!(
+                            "the unit refused {} with code {code} ({}); CoAP re-provision is suppressed right after a link loss",
+                            command.name(),
+                            protocol::error_text(code)
+                        ),
+                        Some(code),
+                        "ending this attempt so reconnect back-off can retry",
+                    );
+                    return Flow::Stop(self.lost_after_teardown(reason, trace).await);
+                }
                 self.post_login_recovered = true;
                 trace.error(
                     "session",
@@ -1824,6 +1896,17 @@ mod tests {
         assert!(provisioned_profile(None, true, true, "10.0.0.9").is_none());
         let incomplete = LinkProfile::default();
         assert!(provisioned_profile(Some(&incomplete), true, true, "10.0.0.9").is_none());
+        // A USB run's replay must not save the cable's peer as the address:
+        // the Wi-Fi join's fallback must never fall back to it.
+        let saved = provisioned_profile(Some(&fresh), true, true, "192.168.36.1")
+            .expect("the provisioned profile is saved");
+        assert!(saved.coap_sent);
+        assert!(
+            saved.last_known_ip.is_empty(),
+            "the cable address is not saved: {}",
+            saved.last_known_ip
+        );
+        assert!(saved.same_keys(&fresh));
     }
 
     #[test]

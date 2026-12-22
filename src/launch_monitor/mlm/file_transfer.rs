@@ -78,10 +78,27 @@ pub const MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_CHUNKS: u64 = 8_192;
 
 /// Attempts per file. Each one starts over with a new socket, as the unit keeps
-/// its position in the file per connection.
-const MAX_DOWNLOAD_ATTEMPTS: u32 = 2;
-/// Gives the unit time to let go of the last connection: it accepts only one.
+/// its position in the file per connection. Four: the 2026-12-22 log shows a
+/// stalling unit getting further on later attempts of the same file (the first
+/// stopped at 2.1 MB, the retry at 3.3 MB), so more attempts finish what two
+/// left unfinished.
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 4;
+/// The base wait between attempts. Gives the unit time to let go of the last
+/// connection: it accepts only one.
 pub const RETRY_BACKOFF: Duration = Duration::from_secs(1);
+/// The longest wait between attempts.
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(8);
+
+/// The wait after the `attempt`th failed one: [`RETRY_BACKOFF`] doubled with
+/// every attempt, capped at [`RETRY_BACKOFF_MAX`] — a unit that stalls gets
+/// longer to recover, and one that is simply busy gets the time to let go.
+fn retry_wait(attempt: u32) -> Duration {
+    let mut wait = RETRY_BACKOFF;
+    for _ in 1..attempt {
+        wait = (wait * 2).min(RETRY_BACKOFF_MAX);
+    }
+    wait
+}
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -464,6 +481,19 @@ impl std::error::Error for TransferError {}
 pub trait ChunkLog: Send + Sync {
     fn log(&self, level: LogLevel, text: &str);
     fn level(&self) -> LogLevel;
+    /// Called once each time a file-transfer chunk receive times out.
+    fn on_chunk_timeout(&self) {}
+}
+
+/// Format measured transfer throughput in KB/s and duration for logging.
+pub fn format_throughput(bytes: u64, elapsed: Duration) -> String {
+    let ms = elapsed.as_millis();
+    let secs = elapsed.as_secs_f64();
+    if secs <= 0.0 {
+        return format!("{bytes} bytes in {ms} ms (n/a KB/s)");
+    }
+    let kbps = (bytes as f64 / 1024.0) / secs;
+    format!("{kbps:.1} KB/s in {ms} ms")
 }
 
 /// The plain app logger as a [`ChunkLog`]: the MLM2PRO lines, unchanged.
@@ -517,7 +547,8 @@ fn trace_chunk_reply(log: &dyn ChunkLog, index: u64, parts: &[Vec<u8>]) {
 ///
 /// Writes into a sibling `.part.<pid>.<seq>` temporary file guarded by an RAII
 /// cleanup guard and atomically renames to `dest` only after `last_chunk` is
-/// verified and flushed. A transfer that breaks off is started over once. Runs entirely on the calling Tokio task — callers
+/// verified and flushed. A transfer that breaks off is started over, waiting
+/// longer between attempts. Runs entirely on the calling Tokio task — callers
 /// spawn it so the shot / GSPro loop is never blocked.
 pub async fn download_file(
     ctx: &SharedContext,
@@ -551,14 +582,15 @@ async fn download_file_inner(
         // Drops its socket before it returns.
         match run_download(log, ip, device_path, dest, ports).await {
             Err(e) if e.is_transient() && attempt < MAX_DOWNLOAD_ATTEMPTS => {
+                let wait = retry_wait(attempt);
                 log.log(
                     LogLevel::Warning,
                     &format!(
-                        "FileTransfer: {device_path} attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS} failed: {e} - starting over in {RETRY_BACKOFF:?}"
+                        "FileTransfer: {device_path} attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS} failed: {e} - starting over in {wait:?}"
                     ),
                 );
                 attempt += 1;
-                tokio::time::sleep(RETRY_BACKOFF).await;
+                tokio::time::sleep(wait).await;
             }
             result => break result,
         }
@@ -722,7 +754,13 @@ async fn run_download(
                 )));
             }
             Err(_) => {
+                log.on_chunk_timeout();
                 best_effort_stop(log, &mut dealer, index).await;
+                let throughput = format_throughput(written, transfer_started.elapsed());
+                log.log(
+                    LogLevel::Warning,
+                    &format!("FileTransfer: {device_path} chunk {index} timed out after {throughput}"),
+                );
                 return Err(TransferError::Interrupted(format!("chunk {index} timed out")));
             }
         };
@@ -805,14 +843,16 @@ async fn run_download(
     if written == 0 {
         log.log(LogLevel::Warning, &format!("FileTransfer: {device_path} is empty (0 bytes)"));
     }
+    let transfer_elapsed = transfer_started.elapsed();
+    let throughput = format_throughput(written, transfer_elapsed);
     log.log(LogLevel::Debug, &format!(
         "FileTransfer: {} chunks, transfer {} ms, total {} ms",
         index + 1,
-        transfer_started.elapsed().as_millis(),
+        transfer_elapsed.as_millis(),
         started.elapsed().as_millis()
     ));
     log.log(LogLevel::Info, &format!(
-        "FileTransfer: completed {device_path} -> {} ({written} bytes)",
+        "FileTransfer: completed {device_path} -> {} ({written} bytes, {throughput})",
         dest.display()
     ));
     Ok(written)
@@ -822,6 +862,19 @@ async fn run_download(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The wait between attempts doubles and is capped, and the file gets
+    /// four attempts: the 2026-12-22 log shows a stalling unit getting
+    /// further on later attempts of the same file, which two did not finish.
+    #[test]
+    fn the_retry_wait_doubles_and_caps() {
+        assert_eq!(retry_wait(1), Duration::from_secs(1));
+        assert_eq!(retry_wait(2), Duration::from_secs(2));
+        assert_eq!(retry_wait(3), Duration::from_secs(4));
+        assert_eq!(retry_wait(4), Duration::from_secs(8));
+        assert_eq!(retry_wait(9), RETRY_BACKOFF_MAX, "capped");
+        assert_eq!(MAX_DOWNLOAD_ATTEMPTS, 4, "four attempts per file");
+    }
 
     /// The plain sink writes exactly what the logger writes: the MLM2PRO
     /// lines stay byte for byte what they were.
@@ -1114,5 +1167,18 @@ mod tests {
         assert_eq!(UPLOAD_CHUNK_SIZE, 1_048_576);
         assert_eq!(MAX_TRANSFER_BYTES, 256 * 1024 * 1024);
         assert_eq!(MAX_CHUNKS, 8_192);
+    }
+
+    #[test]
+    fn throughput_formats_kbps_and_duration() {
+        // 1024 KiB in 2 s = 512.0 KB/s in 2000 ms
+        assert_eq!(
+            format_throughput(1024 * 1024, Duration::from_secs(2)),
+            "512.0 KB/s in 2000 ms"
+        );
+        assert_eq!(
+            format_throughput(512, Duration::ZERO),
+            "512 bytes in 0 ms (n/a KB/s)"
+        );
     }
 }

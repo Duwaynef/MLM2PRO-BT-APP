@@ -98,6 +98,11 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let card_width = (total_width - spacing * 2.0) / 3.0;
     let ctx = ui.ctx().clone();
 
+    if let Some(warning) = &state.link_warning {
+        render_link_warning(ui, &app.ctx, warning);
+        ui.add_space(6.0);
+    }
+
     // The three status cards' state is a saved setting: drawn, collapsed to
     // their headers, or replaced by chips in the toolbar.
     let cards_state = state.settings.home_panels.cards_state;
@@ -136,6 +141,49 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     side.show(ui, |ui| render_hero_metrics(app, ui, state));
     ui.add_space(12.0);
     side.show(ui, |ui| render_shot_card(app, ui, state));
+}
+
+/// Dismissible warning banner for an unstable USB or Wi-Fi connection.
+/// Drawn above the 3-card row so all three cards keep identical heights and
+/// the launch monitor's 2x3 button grid is unchanged.
+pub(crate) fn render_link_warning(
+    ui: &mut egui::Ui,
+    ctx: &crate::state::SharedContext,
+    warning: &crate::state::LinkWarning,
+) {
+    let bg = warning.tone.color(ui.ctx());
+    let fg = theme::on_status(ui.ctx(), bg);
+    let mut dismiss = false;
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(theme::StyleTokens::of(ui.ctx()).card_radius)
+        .inner_margin(egui::Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::status_dot(ui, fg);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&warning.message)
+                            .color(fg)
+                            .size(14.0)
+                            .strong(),
+                    )
+                    .wrap(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(egui::RichText::new("Dismiss").strong())
+                        .clicked()
+                    {
+                        dismiss = true;
+                    }
+                });
+            });
+        });
+    if dismiss {
+        ctx.clear_link_warning();
+    }
 }
 
 /// Horizontal outer margin (px) on each side of the Last Shot and Shot Data
@@ -2866,5 +2914,29 @@ mod tests {
         let tight = 2.0 * s;
         assert!(columns.fit(tight, 1.5, smallest(HomeDensity::Spacious)));
         assert!(columns.widths.iter().all(|w| *w >= s - 0.01));
+    }
+
+    #[test]
+    fn link_warning_renders_text_and_clears_on_dismiss() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("home-link-warn");
+        let dir = temp_guard.path().join("ctx");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cx = crate::state::SharedContext::new_in_dir(dir, tx);
+        let msg = "USB connection unstable: 3 drops in 10 minutes. Try a different USB port or cable, and avoid hubs or extension cables.";
+        cx.set_link_warning("usb", msg);
+        let warning = cx.snapshot().link_warning.expect("warning stored");
+        assert_eq!(warning.mode, "usb");
+        assert_eq!(warning.tone, crate::status::Tone::Warning);
+        assert_eq!(warning.message, msg);
+
+        let egui_ctx = egui::Context::default();
+        let _ = egui_ctx.run(egui::RawInput::default(), |egui_ctx| {
+            egui::CentralPanel::default().show(egui_ctx, |ui| {
+                render_link_warning(ui, &cx, &warning);
+            });
+        });
+        cx.clear_link_warning();
+        assert!(cx.snapshot().link_warning.is_none(), "dismiss clears warning");
     }
 }

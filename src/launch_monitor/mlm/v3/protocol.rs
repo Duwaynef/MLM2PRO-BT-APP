@@ -548,8 +548,8 @@ pub fn needs_activation(code: i32) -> bool {
 /// plaintext retry: 103 ("unknown command") and 16 ("not supported") mean
 /// the unit does not use 10001 at all, in either form; every other refusal
 /// is the unit's verdict on the key material, and the unencrypted form is
-/// worth one try. The LAN key walk and the join path's authentication both
-/// follow this rule.
+/// worth one try. The LAN key walk, the Bluetooth walk and the join
+/// path's authentication all follow this rule.
 pub fn auth_refusal_wants_plaintext(code: i32) -> bool {
     !matches!(code, 103 | 16)
 }
@@ -775,12 +775,17 @@ impl DeviceInfo {
     }
 }
 
+/// DeviceParams.State values that mean the unit is already armed.
+pub const DEVICE_STATE_ARMED: u8 = 4;
+pub const DEVICE_STATE_TRIGGERED: u8 = 5;
+
 /// The unit's regular status report, also the answer to `CheckBattery`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceParams {
     pub battery: Option<u8>,
     pub charging: Option<bool>,
     pub firmware: Option<String>,
+    pub state: Option<u8>,
 }
 
 impl DeviceParams {
@@ -790,7 +795,18 @@ impl DeviceParams {
             battery: number(battery, "Percentage").map(|p| p.clamp(0.0, 100.0) as u8),
             charging: flag(battery, "IsCharging"),
             firmware: text(data, "FwVersion"),
+            state: number(data, "State")
+                .filter(|s| *s >= 0.0 && *s <= f64::from(u8::MAX))
+                .map(|s| s as u8),
         }
+    }
+
+    /// Whether `State` reports Armed (4) or triggered (5).
+    pub fn is_armed_state(&self) -> bool {
+        matches!(
+            self.state,
+            Some(DEVICE_STATE_ARMED | DEVICE_STATE_TRIGGERED)
+        )
     }
 }
 
@@ -1137,6 +1153,12 @@ mod tests {
         }));
         assert_eq!((params.battery, params.charging), (Some(80), Some(true)));
         assert_eq!(params.firmware.as_deref(), Some("3.1.0"));
+        assert_eq!(params.state, Some(1));
+        assert!(!params.is_armed_state());
+        assert!(DeviceParams::parse(&json!({"State": 4})).is_armed_state());
+        assert!(DeviceParams::parse(&json!({"State": 5})).is_armed_state());
+        assert!(!DeviceParams::parse(&json!({"State": 0})).is_armed_state());
+        assert!(!DeviceParams::parse(&json!({})).is_armed_state());
         let alignment = BallAlignment::parse(&json!({
             "numActiveBalls": 2, "isLockedOnBallOfInterest": true,
         }));

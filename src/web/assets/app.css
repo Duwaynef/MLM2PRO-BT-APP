@@ -276,6 +276,15 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 #lost { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 #lost strong { color: var(--warn-text, var(--warn)); }
 #lost .button { flex: 0 0 auto; }
+.link-warning {
+  margin: 0 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.link-warning.warn { background: var(--warn); color: var(--state-ink); }
+.link-warning .button { flex: 0 0 auto; margin-left: auto; }
 
 /* The pills sit in the card's head; the head's own bottom margin is the
    space under them, so the pills add none of their own (the head never
