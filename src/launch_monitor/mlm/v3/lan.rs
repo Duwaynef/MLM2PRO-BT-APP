@@ -90,6 +90,9 @@ const EXCHANGE_TIMEOUT: Duration =
     Duration::from_secs(bootstrap::XPRO_COAP_LADDER_MAX.as_secs() + 5);
 /// Between a teardown command and the next.
 const TEARDOWN_SETTLE: Duration = Duration::from_millis(300);
+/// The longest the teardown waits for the answer to `1003 DisconnectDevice`
+/// (the protocol also wants about a second between `10003` and `POPOPO`).
+const DISCONNECT_DEVICE_WAIT: Duration = Duration::from_millis(1000);
 /// The first-answer gate: when not one frame of any kind has arrived from the
 /// unit this long after the conversation started, the attempt ends with a
 /// conclusive reason instead of running on. A unit that is answering at all
@@ -1932,6 +1935,37 @@ impl LanConnection {
                     },
                     _ = &mut deadline => break,
                 }
+            }
+        }
+        // The documented order: ... EndSession (10003) -> DisconnectDevice
+        // (1003) -> POPOPO. Without 1003 the unit's LED stays blue. No answer
+        // is fine; the wait is bounded.
+        let message = self.session.disconnect_device_message();
+        let seq = trace_outbound(&message, trace);
+        if dealer.send(&[message.as_slice()]).await.is_ok() {
+            sent_at.insert(seq, Instant::now());
+            let deadline = tokio::time::sleep(DISCONNECT_DEVICE_WAIT);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    received = dealer.recv() => match received {
+                        Ok(frames) => {
+                            for frame in frames {
+                                trace_inbound_frame(&frame, trace, &mut sent_at);
+                            }
+                            if !sent_at.contains_key(&seq) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    _ = &mut deadline => break,
+                }
+            }
+            if sent_at.contains_key(&seq) {
+                trace.note("teardown: no answer to DisconnectDevice (1003) within 1 s");
+            } else {
+                trace.note("teardown: DisconnectDevice (1003) answered");
             }
         }
         match dealer.send(&[SENTINEL_DISCONNECT]).await {

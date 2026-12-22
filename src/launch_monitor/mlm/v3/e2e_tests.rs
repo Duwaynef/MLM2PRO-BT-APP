@@ -141,6 +141,8 @@ struct XproOpts {
     /// events - while the ZMTP handshake still runs. The 2026-12-20 tester's
     /// unit did exactly this.
     silent: bool,
+    /// Never answer `1003 DisconnectDevice` (the unit usually does not).
+    no_disconnect_answer: bool,
     /// Serve a loopback CoAP `/cert` + `/dh` mock and let the client
     /// re-provision; the unit then accepts a new DEALER after `POPOPO`.
     coap: bool,
@@ -408,6 +410,11 @@ async fn run_xpro_device(
                                 )),
                                 10002 | 10003 => {
                                     out_events.push(result(number, 0, Value::Null));
+                                }
+                                1003 => {
+                                    if !opts.no_disconnect_answer {
+                                        out_events.push(result(number, 0, Value::Null));
+                                    }
                                 }
                                 10004 => {
                                     out_events.push(result(number, 0, Value::Null));
@@ -2953,6 +2960,78 @@ async fn the_export_holds_no_secret() {
         assert!(saved.same_keys(&fresh), "the new keys are saved");
         assert!(saved.coap_sent, "marked as sent");
         assert!(matches!(h.stop().await, RunEnd::Stopped));
+    }
+
+    /// The teardown order the protocol documents: Disarm (10005) ->
+    /// EndSession (10003) -> DisconnectDevice (1003) -> POPOPO.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_teardown_sends_disconnect_device_between_end_session_and_popopo() {
+        let mut h = Harness::start(
+            "teardown-1003",
+            XproOpts {
+                announce: true,
+                serial: Some(SERIAL.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        h.connect(Some(SERIAL), Some(test_profile())).await;
+        wait_until_text(&h, "worked with", 30).await;
+        arm_and_disarm(&mut h).await;
+        assert!(matches!(h.stop().await, RunEnd::Stopped));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.log().popopo == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let order = h.log().order;
+        let at = |what: &str| {
+            order
+                .iter()
+                .rposition(|o| o == what)
+                .unwrap_or_else(|| panic!("{what:?} never happened: {order:?}"))
+        };
+        let first_disarm = order.iter().position(|o| o == "10005").expect("a disarm");
+        assert!(
+            first_disarm < at("10003") && at("10003") < at("1003") && at("1003") < at("POPOPO"),
+            "{order:?}"
+        );
+        let text = h.log_text();
+        assert!(text.contains("DisconnectDevice"), "TX 1003 is traced: {text}");
+        assert!(text.contains("teardown: DisconnectDevice (1003) answered"), "{text}");
+        h.cleanup();
+    }
+
+    /// A unit that never answers 1003 does not hold the teardown up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_answer_to_disconnect_device_is_bounded() {
+        let mut h = Harness::start(
+            "teardown-1003-silent",
+            XproOpts {
+                announce: true,
+                serial: Some(SERIAL.into()),
+                no_disconnect_answer: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        h.connect(Some(SERIAL), Some(test_profile())).await;
+        wait_until_text(&h, "worked with", 30).await;
+        let started = Instant::now();
+        assert!(matches!(h.stop().await, RunEnd::Stopped));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.log().popopo == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let order = h.log().order;
+        let at = |what: &str| order.iter().rposition(|o| o == what).unwrap_or(usize::MAX);
+        assert!(at("1003") < at("POPOPO") && at("POPOPO") != usize::MAX, "{order:?}");
+        assert!(
+            h.log_text().contains("no answer to DisconnectDevice (1003) within 1 s"),
+            "{}",
+            h.log_text()
+        );
+        h.cleanup();
     }
 
     /// Reconnect hardening: after a connection lost in session, the next

@@ -50,6 +50,10 @@ pub enum Command {
     /// Stop one camera's RTSP stream (`{"CameraId": n}`), answered by
     /// event 9001. Wire id 10010.
     StopCameraStream,
+    /// Let go of the unit before the socket closes (`{"DeviceId": 0}`), the
+    /// step between `EndSession` and `POPOPO` that returns the LED to red.
+    /// LAN only. Wire id 1003.
+    DisconnectDevice,
 }
 
 impl Command {
@@ -75,6 +79,7 @@ impl Command {
             // status (1055), sent raw outside the `APICommand` set.
             Self::ConnectNetwork => 1008,
             Self::GetNetworkStatus => 1055,
+            Self::DisconnectDevice => 1003,
         }
     }
 
@@ -101,6 +106,7 @@ impl Command {
             // are the plain names they are sent with.
             Self::ConnectNetwork => "ConnectNetwork",
             Self::GetNetworkStatus => "GetNetworkStatus",
+            Self::DisconnectDevice => "APICommand::DisconnectDevice",
         }
     }
 
@@ -159,6 +165,7 @@ mod documented_wire_ids {
             (Command::Resume, 10033),
             (Command::ConnectNetwork, 1008),
             (Command::GetNetworkStatus, 1055),
+            (Command::DisconnectDevice, 1003),
         ];
         for (command, id) in expected {
             assert_eq!(command.id(), id, "{}", command.name());

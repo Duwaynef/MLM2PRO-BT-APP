@@ -1202,6 +1202,17 @@ impl Session {
         self.heartbeat.answered && self.heartbeat.missed > MAX_MISSED_HEARTBEATS
     }
 
+    /// `1003 DisconnectDevice` (`{"DeviceId": 0}`, as the FW 4.x handover
+    /// teardown builds it), sent after the final commands and before `POPOPO`.
+    pub fn disconnect_device_message(&mut self) -> Vec<u8> {
+        self.number += 1;
+        protocol::encode(
+            Command::DisconnectDevice,
+            self.number,
+            &serde_json::json!({ "DeviceId": 0 }),
+        )
+    }
+
     /// Commands that leave the unit idle, sent without waiting for answers.
     pub fn final_messages(&mut self) -> Vec<Vec<u8>> {
         let mut commands = Vec::new();
