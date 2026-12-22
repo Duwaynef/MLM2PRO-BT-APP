@@ -43,17 +43,35 @@ pub enum PairOutcome {
 /// most significant byte first). Gives up after [`PAIR_TIMEOUT`].
 #[cfg(target_os = "windows")]
 pub async fn pair_ble_device(mac: [u8; 6]) -> Result<PairOutcome, String> {
+    // The bond policy decides: NoBond never starts a pairing.
+    if let Some(line) = super::bond_policy::pairing_refusal(super::bond_policy::policy(), "pairing")
+    {
+        return Err(line);
+    }
     let task = tokio::task::spawn_blocking(move || windows_pair::pair_blocking(mac, PAIR_TIMEOUT));
     // The blocking side keeps its own deadline and cancels the request; this
     // outer limit only guards against a stuck thread.
     match tokio::time::timeout(PAIR_TIMEOUT + Duration::from_secs(3), task).await {
-        Ok(Ok(result)) => result,
+        Ok(Ok(result)) => {
+            // Only a pairing the app made is the app's to undo.
+            if matches!(result, Ok(PairOutcome::Paired)) {
+                super::bond_policy::record_paired(mac);
+            }
+            result
+        }
         Ok(Err(e)) => Err(format!("the pairing task ended unexpectedly: {e}")),
         Err(_) => Err(format!(
             "pairing timed out after {}s",
             PAIR_TIMEOUT.as_secs()
         )),
     }
+}
+
+/// Unpair the device at `mac` (WinRT `DeviceInformationPairing.UnpairAsync`),
+/// for the `UndoAfter` bond policy. `Ok(false)` when it was not paired.
+#[cfg(target_os = "windows")]
+pub fn unpair_ble_device_blocking(mac: [u8; 6]) -> Result<bool, String> {
+    windows_pair::unpair_blocking(mac, PAIR_TIMEOUT)
 }
 
 /// Pairing on demand is only needed (and only implemented) on Windows.
@@ -76,6 +94,7 @@ mod windows_pair {
     use windows::Devices::Enumeration::{
         DeviceInformationCustomPairing, DevicePairingKinds, DevicePairingProtectionLevel,
         DevicePairingRequestedEventArgs, DevicePairingResult, DevicePairingResultStatus,
+        DeviceUnpairingResultStatus,
     };
     use windows::Foundation::TypedEventHandler;
     use windows_future::{AsyncStatus, IAsyncOperation};
@@ -161,6 +180,30 @@ mod windows_pair {
             .and_then(|op| wait(op, deadline, "pairing"));
         let _ = custom.RemovePairingRequested(token);
         outcome(&result?)
+    }
+
+    pub fn unpair_blocking(mac: [u8; 6], limit: Duration) -> Result<bool, String> {
+        let deadline = Instant::now() + limit;
+        let device = BluetoothLEDevice::FromBluetoothAddressAsync(address_u64(mac))
+            .map_err(|e| format!("device lookup: {e}"))
+            .and_then(|op| wait(op, deadline, "device lookup"))?;
+        let pairing = device
+            .DeviceInformation()
+            .and_then(|info| info.Pairing())
+            .map_err(|e| format!("pairing information: {e}"))?;
+        if !pairing.IsPaired().unwrap_or(false) {
+            return Ok(false);
+        }
+        let result = pairing
+            .UnpairAsync()
+            .map_err(|e| format!("unpair request: {e}"))
+            .and_then(|op| wait(op, deadline, "unpairing"))?;
+        match result.Status().map_err(|e| format!("unpair status: {e}"))? {
+            DeviceUnpairingResultStatus::Unpaired | DeviceUnpairingResultStatus::AlreadyUnpaired => {
+                Ok(true)
+            }
+            other => Err(format!("unpairing failed (status {})", other.0)),
+        }
     }
 
     pub fn pair_blocking(mac: [u8; 6], limit: Duration) -> Result<PairOutcome, String> {

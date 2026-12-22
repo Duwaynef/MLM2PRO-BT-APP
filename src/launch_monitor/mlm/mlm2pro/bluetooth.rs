@@ -665,7 +665,7 @@ impl BluetoothManager {
         *self.chars.lock().await = None;
         self.is_armed.store(false, Ordering::SeqCst);
         if let Some(old_p) = prev_p {
-            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, old_p.disconnect()).await;
+            crate::ble::close_link_within(&old_p, BLE_GATT_TIMEOUT).await;
         }
 
         let name = peripheral_name(&p).await;
@@ -745,13 +745,13 @@ impl BluetoothManager {
             // driver runs its V3 engine for it.
             let discovered: Vec<_> = p.characteristics().into_iter().map(|c| c.uuid).collect();
             if crate::launch_monitor::mlm::v3::adopt_v3_unit(&self.ctx, &discovered, &self.v3_takeover) {
-                let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+                crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
                 return true;
             }
             self.ctx
                 .logger
                 .error("Required MLM2PRO GATT characteristics not found on device.");
-            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+            crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
             self.ctx.set_lm_status("NOT CONNECTED");
             return false;
         }
@@ -764,7 +764,7 @@ impl BluetoothManager {
             self.ctx
                 .logger
                 .error("Failed to setup device subscriptions.");
-            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+            crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
             *self.peripheral.lock().await = None;
             *self.chars.lock().await = None;
             return false;
@@ -799,7 +799,7 @@ impl BluetoothManager {
             self.abort_connection_tasks();
             *self.peripheral.lock().await = None;
             *self.chars.lock().await = None;
-            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+            crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
             self.ctx.set_lm_status("NOT CONNECTED");
             return false;
         }
@@ -814,7 +814,7 @@ impl BluetoothManager {
         self.ctx
             .logger
             .info("Bluetooth: connection attempt cancelled by a disconnect");
-        let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+        crate::ble::close_link_within(p, BLE_GATT_TIMEOUT).await;
     }
 
     async fn subscribe_all(&self, p: &Peripheral, chars: &DeviceChars) -> bool {
@@ -1465,7 +1465,7 @@ impl BluetoothManager {
                 }
             }
             self.unsubscribe_all(&p, &chars).await;
-            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+            crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
         }
 
         self.ctx.set_lm_status("DISCONNECTED");
@@ -1557,7 +1557,7 @@ impl BluetoothManager {
             .warn("Bluetooth: connection to the device lost; cleaning up");
         self.ctx.set_lm_status("DISCONNECTED");
         if let Some(p) = peripheral {
-            let _ = tokio::time::timeout(BLE_GATT_TIMEOUT, p.disconnect()).await;
+            crate::ble::close_link_within(&p, BLE_GATT_TIMEOUT).await;
         }
     }
 

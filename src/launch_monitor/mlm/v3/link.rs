@@ -5,7 +5,7 @@ use super::monitor::Shared;
 use super::protocol;
 use super::session::{Output, Session};
 use crate::ble::{
-    close_link, is_connected, is_link_closed, pair_ble_device, requires_encryption,
+    bond_policy, close_link, is_connected, is_link_closed, pair_ble_device, requires_encryption,
     write_characteristic_with_fallback, PairOutcome, WriteOutcome, PAIR_HINT,
 };
 use crate::logger::{AppLogger, LogLevel};
@@ -531,7 +531,7 @@ pub async fn write_heartbeat_ping(
     let mac = peripheral.address().into_inner();
     try_heartbeat_writes_with_pairing(
         order,
-        pairing_allowed && PAIRING_SUPPORTED,
+        pairing_allowed && PAIRING_SUPPORTED && bond_policy::policy().allows_pairing(),
         |kind| async move {
             match timeout(
                 limit,
@@ -562,6 +562,20 @@ pub const PAIRING_SUPPORTED: bool = cfg!(target_os = "windows");
 /// is a warning: the pairing request's outcome, or the hint to pair by hand
 /// when no request was made. `None` when encryption played no part.
 pub fn encryption_log_line(result: &HeartbeatWrite) -> Option<(bool, String)> {
+    encryption_log_line_under(bond_policy::policy(), result)
+}
+
+/// [`encryption_log_line`] under an explicit bond policy: `NoBond` gives its
+/// one clear line instead of the hint to pair by hand.
+pub fn encryption_log_line_under(
+    policy: bond_policy::BondPolicy,
+    result: &HeartbeatWrite,
+) -> Option<(bool, String)> {
+    if result.encryption_required && result.pairing.is_none() {
+        if let Some(line) = bond_policy::pairing_refusal(policy, "the heartbeat write") {
+            return Some((true, line));
+        }
+    }
     let Some(pairing) = result.pairing.as_ref() else {
         return result.encryption_required.then(|| {
             (
@@ -825,6 +839,30 @@ mod tests {
             ..base
         };
         assert!(!should_pair(&other, true));
+    }
+
+    #[test]
+    fn no_bond_gives_its_one_line_for_an_encryption_refusal() {
+        let (result, tried, pairs) = run_paired(
+            // The call site passes `pairing_allowed` false under NoBond.
+            false,
+            &[(WITH, Err((ENCRYPTION, false)))],
+            Ok(PairOutcome::Paired),
+        );
+        assert_eq!(pairs, 0, "no pairing is started");
+        assert_eq!(tried, [WITH], "no unencrypted stand-in, no hang");
+        assert!(!result.ok() && result.encryption_required);
+        let (warn, line) =
+            encryption_log_line_under(bond_policy::BondPolicy::NoBond, &result).expect("a line");
+        assert!(warn);
+        assert_eq!(
+            line,
+            "the unit requires pairing for the heartbeat write; bond policy NoBond forbids it"
+        );
+        // Any other policy keeps the hint to pair by hand.
+        let (_, hint) =
+            encryption_log_line_under(bond_policy::BondPolicy::Current, &result).expect("a line");
+        assert!(hint.contains("paired (encrypted)"), "{hint}");
     }
 
     #[test]

@@ -711,7 +711,18 @@ impl Harness {
     }
     /// Connect the real LAN client and start the conversation task.
     async fn connect(&mut self, serial: Option<&str>, cached: Option<LinkProfile>) {
-        let connection = lan::connect(
+        self.connect_with(serial, cached, |_| {}).await;
+    }
+
+    /// [`Harness::connect`], with `tweak` applied to the connection before it
+    /// runs (the re-provision mode and the fake cloud).
+    async fn connect_with(
+        &mut self,
+        serial: Option<&str>,
+        cached: Option<LinkProfile>,
+        tweak: impl FnOnce(&mut lan::LanConnection),
+    ) {
+        let mut connection = lan::connect(
             "127.0.0.1",
             serial,
             move |_| cached,
@@ -721,6 +732,7 @@ impl Harness {
         )
         .await
         .expect("the loopback unit must accept the connection");
+        tweak(&mut connection);
         if let Some(serial) = serial {
             self.shared.set_serial(Some(serial.to_string()));
         }
@@ -891,7 +903,7 @@ async fn wait_until_text(h: &Harness, needle: &str, secs: u64) {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("{needle:?} never reached the log");
+    panic!("{needle:?} never reached the log: {}", h.log_text());
 }
 
 // ---------------------------------------------------------------------------
@@ -1040,7 +1052,6 @@ async fn a_full_session_runs_over_the_loopback_unit() {
         .expect("a summary");
     assert!(summary_line.contains("[TRACE]"), "{summary_line}");
     if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-        eprintln!("{text}");
     }
 }
 
@@ -1167,7 +1178,6 @@ async fn a_refused_authentication_ends_the_attempt() {
         "the session setup was never started: {text}"
     );
     if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-        eprintln!("{text}");
     }
 }
 
@@ -1293,7 +1303,6 @@ async fn a_refused_session_start_ends_the_session_setup_as_failed() {
         .expect("a summary");
     assert!(summary_line.contains("[INFO]"), "{summary_line}");
     if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-        eprintln!("{text}");
     }
 }
 
@@ -1567,7 +1576,6 @@ async fn a_failed_attempt_leaks_nothing() {
     // The steps are all listed, failed ones included.
     assert!(text.contains("FAILED"), "{text}");
     if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-        eprintln!("{text}");
     }
 }
 
@@ -1733,7 +1741,6 @@ async fn the_download_log_holds_no_secret() {
     }
     assert_no_secrets(&logs);
     if std::env::var("XPRO_E2E_DUMP_LOG").is_ok() {
-        eprintln!("{text}");
     }
 }
 
@@ -2726,6 +2733,138 @@ async fn the_export_holds_no_secret() {
             ),
             other => panic!("expected RunEnd::Lost, got {other:?}"),
         }
+        h.cleanup();
+    }
+
+    /// A fake cloud: counts its calls and answers with `profile`.
+    fn fake_cloud(
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+        profile: Option<LinkProfile>,
+    ) -> lan::FetchOverride {
+        let calls = Arc::clone(calls);
+        Arc::new(move |_| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            profile.clone().ok_or_else(|| "no cloud in this test".to_string())
+        })
+    }
+
+    async fn refused_unit(tag: &str, auth: AuthScript) -> Harness {
+        Harness::start(
+            tag,
+            XproOpts {
+                auth,
+                announce: true,
+                serial: Some(SERIAL.into()),
+                coap: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Wait for the run to end by itself and return how.
+    async fn run_end(h: &mut Harness) -> RunEnd {
+        h.run.take().expect("a run").await.expect("the run task")
+    }
+
+    /// `--reprovision never`: a code 14 refusal makes no cloud fetch and no
+    /// CoAP, and ends the attempt cleanly, even with no link loss.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reprovision_never_makes_no_fetch_and_no_coap() {
+        use super::reprovision::ReprovisionMode;
+        let mut h = refused_unit("reprovision-never", AuthScript::Refuse(14)).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cloud = fake_cloud(&calls, Some(test_profile()));
+        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+            c.set_reprovision_for_test(ReprovisionMode::Never, Some(cloud))
+        })
+        .await;
+        match run_end(&mut h).await {
+            RunEnd::Lost(reason) => assert!(
+                reason.contains("re-provision skipped (never)"),
+                "unexpected reason: {reason}"
+            ),
+            other => panic!("expected RunEnd::Lost, got {other:?}"),
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no cloud fetch");
+        assert!(!h.log().order.iter().any(|s| s.starts_with("coap ")), "no CoAP");
+        assert!(h.log_text().contains("re-provision skipped (never)"));
+        h.cleanup();
+    }
+
+    /// `--reprovision fetch-only`, the cloud's keys accepted: one fetch, no
+    /// CoAP, the same/different line per field, and the login line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reprovision_fetch_only_logs_in_with_the_cloud_keys() {
+        use super::reprovision::ReprovisionMode;
+        // Every cached form is refused (the static-key form twice, once more
+        // under the factory-null key), then the cloud's keys are accepted.
+        let mut h = refused_unit("reprovision-fetch-ok", AuthScript::RefuseFirst(6, 14)).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fresh = LinkProfile {
+            session_seed_a: "rotated-session-key".into(),
+            ..test_profile()
+        };
+        let cloud = fake_cloud(&calls, Some(fresh));
+        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+            c.set_reprovision_for_test(ReprovisionMode::FetchOnly, Some(cloud))
+        })
+        .await;
+        wait_until_text(&h, "the unit was not re-keyed", 30).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "one cloud fetch");
+        assert!(!h.log().order.iter().any(|s| s.starts_with("coap ")), "never CoAP");
+        let text = h.log_text();
+        assert!(
+            text.contains("commKey same, dhData same, session key different, session secret same"),
+            "{text}"
+        );
+        assert!(
+            text.contains("logged in with the cloud's current keys; the unit was not re-keyed"),
+            "{text}"
+        );
+        assert!(!text.contains("rotated-session-key"), "no value in the log");
+        assert!(matches!(h.stop().await, RunEnd::Stopped));
+    }
+
+    /// `--reprovision fetch-only`, the cloud's keys refused: the fetch runs,
+    /// CoAP never does, and the attempt ends cleanly with the named line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reprovision_fetch_only_ends_cleanly_when_the_cloud_keys_are_refused() {
+        use super::reprovision::ReprovisionMode;
+        let mut h = refused_unit("reprovision-fetch-refused", AuthScript::Refuse(14)).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cloud = fake_cloud(&calls, Some(test_profile()));
+        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+            c.set_reprovision_for_test(ReprovisionMode::FetchOnly, Some(cloud))
+        })
+        .await;
+        assert!(matches!(run_end(&mut h).await, RunEnd::Lost(_)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!h.log().order.iter().any(|s| s.starts_with("coap ")), "never CoAP");
+        let text = h.log_text();
+        assert!(text.contains("commKey same, dhData same, session key same, session secret same"), "{text}");
+        assert!(
+            text.contains("the cloud's keys were refused; /dh skipped (fetch-only)"),
+            "{text}"
+        );
+        h.cleanup();
+    }
+
+    /// `--reprovision full` is today's behaviour: the CoAP exchange runs and
+    /// the cloud is not asked (the cached profile is not stale-coded).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reprovision_full_still_runs_coap() {
+        use super::reprovision::ReprovisionMode;
+        let mut h = refused_unit("reprovision-full", AuthScript::Refuse(14)).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cloud = fake_cloud(&calls, Some(test_profile()));
+        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+            c.set_reprovision_for_test(ReprovisionMode::Full, Some(cloud))
+        })
+        .await;
+        let _ = run_end(&mut h).await;
+        assert!(h.log().order.iter().any(|s| s.starts_with("coap ")), "CoAP ran");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         h.cleanup();
     }
 

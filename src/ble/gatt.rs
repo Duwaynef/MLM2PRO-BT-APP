@@ -84,6 +84,7 @@ pub async fn write_characteristic_with_fallback(
     };
 
     let Some(fallback) = fallback else {
+        super::bond_policy::note_encryption_refusal(&primary_err, label, logger);
         logger.error(format!(
             "{label}: failed to write {} ({}B, {:?}, props={:?}): {primary_err}",
             ch.uuid,
@@ -98,6 +99,7 @@ pub async fn write_characteristic_with_fallback(
         Ok(Ok(())) => WriteOutcome::Written,
         Ok(Err(e)) if is_link_closed(&e) => link_closed(e),
         Ok(Err(e)) => {
+            super::bond_policy::note_encryption_refusal(&e.to_string(), label, logger);
             logger.error(format!(
                 "{label}: failed to write {} ({}B, props={:?}): primary {:?} -> {primary_err}; fallback {:?} -> {e}",
                 ch.uuid,

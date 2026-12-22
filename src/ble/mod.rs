@@ -5,6 +5,7 @@
 //! connecting ([`connect`]) and GATT write helpers ([`gatt`]) in return.
 
 mod bond;
+pub mod bond_policy;
 mod connect;
 pub mod filter;
 mod gatt;
@@ -13,7 +14,7 @@ mod scan;
 pub use bond::{pair_ble_device, requires_encryption, PairOutcome, PAIR_HINT};
 #[allow(unused_imports)]
 pub use connect::{
-    clear_bluez_cache, close_link, is_connected, is_service_discovery_timeout, open_link,
+    clear_bluez_cache, close_link, close_link_within, is_connected, is_service_discovery_timeout, open_link,
     open_link_with, BleCentral, FoundDevice, FreshNameWait, LinkSpec, Needed, ScanOptions,
     StaleBondRetry, STALE_BOND_HINT,
 };

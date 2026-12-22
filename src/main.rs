@@ -77,6 +77,10 @@ struct CliOptions {
     remote_test: Option<remote::RemoteTestOpts>,
     /// `--list-remote-keys`: print the allow-listed key specs and exit.
     list_remote_keys: bool,
+    /// `--ble-bond-policy` (test option): the value as typed.
+    ble_bond_policy: Option<String>,
+    /// `--reprovision` (test option): the value as typed.
+    reprovision: Option<String>,
 }
 
 const USAGE: &str = "\
@@ -98,6 +102,16 @@ Headless flags:
                          Steps: connect, arm, disarm, disconnect, wait<N>
   --step-timeout <secs>  Per-step timeout override for --sequence
                          (default: 60 for connect, 20 for arm/disarm/disconnect)
+  --ble-bond-policy <p>  TEST OPTION: how the app trusts/bonds a unit over BLE
+                         (current|no-bond|no-trust|undo-after; default: current).
+                         Also settable with MLM2PRO_BLE_BOND_POLICY (for the GUI);
+                         the flag wins. Never saved in Settings.json.
+  --reprovision <mode>   TEST OPTION: what an authentication refusal on the
+                         MLM2PRO/XPRO Wi-Fi/USB link may re-provision
+                         (never|fetch-only|full; default: full). never: no cloud
+                         fetch and no CoAP; fetch-only: the cloud fetch and a
+                         retry with its keys, never CoAP /cert /dh. Also settable
+                         with MLM2PRO_REPROVISION; the flag wins.
   -h, --help             Print this help and exit
 
 Headless runs skip the alignment window. On FW 4.x Native Wi-Fi the device is
@@ -129,6 +143,8 @@ where
 {
     let mut opts = CliOptions {
         headless: false,
+        ble_bond_policy: None,
+        reprovision: None,
         disconnect_only: false,
         arm: false,
         disarm: false,
@@ -158,6 +174,22 @@ where
             "-h" | "--help" => return Ok(None),
             "--headless" => opts.headless = true,
             "--arm" => opts.arm = true,
+            "--reprovision" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--reprovision requires a value".to_string())?;
+                launch_monitor::mlm::v3::reprovision::ReprovisionMode::parse(value.as_ref())
+                    .map_err(|e| format!("--reprovision: {e}"))?;
+                opts.reprovision = Some(value.as_ref().to_string());
+            }
+            "--ble-bond-policy" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--ble-bond-policy requires a value".to_string())?;
+                ble::bond_policy::BondPolicy::parse(value.as_ref())
+                    .map_err(|e| format!("--ble-bond-policy: {e}"))?;
+                opts.ble_bond_policy = Some(value.as_ref().to_string());
+            }
             "--disarm" => {
                 opts.arm = true;
                 opts.disarm = true;
@@ -486,8 +518,45 @@ fn main() -> eframe::Result<()> {
     let ctx = SharedContext::new(cmd_tx).with_headless(opts.headless);
     crash::install(&ctx.logger);
 
+    // The test options: chosen once, here, never stored in the settings.
+    let bond_policy = match ble::bond_policy::resolve(
+        opts.ble_bond_policy.as_deref(),
+        std::env::var(ble::bond_policy::ENV_VAR).ok().as_deref(),
+    ) {
+        Ok(policy) => policy,
+        Err(msg) => {
+            eprintln!("error: {msg}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    ble::bond_policy::set_policy(bond_policy);
+    ble::bond_policy::log_active(&ctx.logger);
+    let reprovision = match launch_monitor::mlm::v3::reprovision::resolve(
+        opts.reprovision.as_deref(),
+        std::env::var(launch_monitor::mlm::v3::reprovision::ENV_VAR)
+            .ok()
+            .as_deref(),
+    ) {
+        Ok(mode) => mode,
+        Err(msg) => {
+            eprintln!("error: {msg}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    launch_monitor::mlm::v3::reprovision::set_mode(reprovision);
+    if reprovision == launch_monitor::mlm::v3::reprovision::ReprovisionMode::Full {
+        ctx.logger.info("re-provision mode: full (default)");
+    } else {
+        ctx.logger.info(format!(
+            "re-provision mode: {} (test option)",
+            reprovision.name()
+        ));
+    }
+    let exit_logger = ctx.logger.clone();
+
     if opts.headless {
         let code = run_headless(ctx, cmd_rx, opts);
+        ble::bond_policy::undo_all_at_exit(&exit_logger);
         std::process::exit(i32::from(code));
     }
 
@@ -542,6 +611,8 @@ fn main() -> eframe::Result<()> {
         let _ = join_backend_shutdown(&ctx, backend_handle, "GUI").await;
     });
 
+    ble::bond_policy::undo_all_at_exit(&exit_logger);
+
     // Only now: the new version wants the launch monitor, ports and files —
     // and the instance lock, which goes first.
     #[cfg(not(test))]
@@ -556,6 +627,30 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_test_options_parse_and_bad_values_are_refused() {
+        let opts = parse_cli_args_from(["--ble-bond-policy", "no-bond", "--reprovision", "never"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.ble_bond_policy.as_deref(), Some("no-bond"));
+        assert_eq!(opts.reprovision.as_deref(), Some("never"));
+        let plain = parse_cli_args_from(["--headless"]).unwrap().unwrap();
+        assert_eq!(plain.ble_bond_policy, None);
+        assert_eq!(plain.reprovision, None);
+        assert!(parse_cli_args_from(["--reprovision"]).is_err());
+        assert!(parse_cli_args_from(["--reprovision", "always"]).is_err());
+        assert!(parse_cli_args_from(["--ble-bond-policy"]).is_err());
+        assert!(parse_cli_args_from(["--ble-bond-policy", "bond"]).is_err());
+        assert!(USAGE.contains("--ble-bond-policy") && USAGE.contains("--reprovision"));
+    }
+
+    #[test]
+    fn the_bond_policy_flag_beats_the_environment() {
+        use ble::bond_policy::{resolve, BondPolicy};
+        assert_eq!(resolve(Some("no-trust"), Some("no-bond")), Ok(BondPolicy::NoTrust));
+        assert_eq!(resolve(None, Some("undo-after")), Ok(BondPolicy::UndoAfter));
+    }
 
     #[tokio::test]
     async fn backend_shutdown_join_completes_within_timeout() {

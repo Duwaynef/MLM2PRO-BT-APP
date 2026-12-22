@@ -50,6 +50,7 @@ pub mod link;
 pub mod mode;
 pub mod monitor;
 pub mod protocol;
+pub mod reprovision;
 pub mod session;
 pub mod shot;
 pub mod state;

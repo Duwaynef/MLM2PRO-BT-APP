@@ -411,6 +411,15 @@ pub struct LanConnection {
     /// Suppress CoAP re-provisioning for this connection (e.g. right after an
     /// unexpected link loss, so a drop never resets the unit's RDC server).
     suppress_reprovision: bool,
+    /// `--reprovision`, read once when the connection opened.
+    reprovision_mode: super::reprovision::ReprovisionMode,
+    /// A fetch-only retry with the cloud's fresh profile is in flight: its
+    /// outcome decides the line the trace gets and whether the profile is
+    /// saved.
+    fetch_only_pending: bool,
+    /// The cloud, faked (tests only).
+    #[cfg(test)]
+    fetch_override: Option<FetchOverride>,
     /// The one-shot `{2, 3}` recovery for post-login commands already ran
     /// in this session.
     post_login_recovered: bool,
@@ -697,6 +706,10 @@ pub async fn connect(
         coap_exchanged,
         provision_replayed: false,
         suppress_reprovision: false,
+        reprovision_mode: super::reprovision::mode(),
+        fetch_only_pending: false,
+        #[cfg(test)]
+        fetch_override: None,
         post_login_recovered: false,
         last_auth_partner_id,
         auth_step,
@@ -839,6 +852,68 @@ struct ExchangeMaterial {
     peer_id: String,
     /// `profile` or `factory-null`: the log label, never a value.
     source: &'static str,
+}
+
+/// Whether the one-shot provisioning (CoAP exchange + reopened DEALER +
+/// `6000 → 4029 → 10001`) is owed after an authentication failure. The
+/// first `10001` goes out on the first live connection without any CoAP (a
+/// unit that already holds its licence answers at once, and the exchange
+/// resets its RDC server); a refusal with code 2, 3, 4 or 14, or no answer,
+/// then runs the provisioning once before the key forms are walked.
+/// A fake cloud for the offline tests: the serial in, a profile or an error
+/// out.
+#[cfg(test)]
+pub type FetchOverride = Arc<dyn Fn(&str) -> Result<LinkProfile, String> + Send + Sync>;
+
+/// Why a re-provision is not run, when it is not.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReprovisionBlock {
+    /// Right after a link loss (reconnect hardening).
+    AfterLinkLoss,
+    /// `--reprovision never`.
+    Never,
+    /// `--reprovision fetch-only`, on a path that has no fetch-only form
+    /// (the recovery after a refused command, which could only run CoAP).
+    FetchOnlyHasNoRetryHere,
+}
+
+impl ReprovisionBlock {
+    /// What the trace says the refusal led to.
+    fn explain(self) -> &'static str {
+        match self {
+            Self::AfterLinkLoss => "CoAP re-provision is suppressed right after a link loss",
+            Self::Never => "re-provision skipped (never)",
+            Self::FetchOnlyHasNoRetryHere => {
+                "re-provision skipped (fetch-only: no CoAP, and no cloud retry for a refused command)"
+            }
+        }
+    }
+
+    /// The reason the attempt ends with.
+    fn reason(self, refusal: &str) -> String {
+        match self {
+            Self::AfterLinkLoss => format!(
+                "skipping CoAP re-provision right after a link loss ({refusal}); ending this attempt to let reconnect back-off retry"
+            ),
+            other => format!("{} ({refusal})", other.explain()),
+        }
+    }
+}
+
+/// What each field of a fetched profile did against the cached one, as
+/// `same` or `different` per field, never a value.
+fn compare_profiles(cached: Option<&LinkProfile>, fetched: &LinkProfile) -> String {
+    let Some(cached) = cached else {
+        return "no cached profile to compare with".to_string();
+    };
+    let word = |same: bool| if same { "same" } else { "different" };
+    format!(
+        "cloud keys against the cached ones: commKey {}, dhData {}, session key {}, session secret {}",
+        word(cached.comm_seed == fetched.comm_seed),
+        word(cached.exchange_blob == fetched.exchange_blob),
+        word(cached.session_seed_a == fetched.session_seed_a),
+        word(cached.session_seed_b == fetched.session_seed_b),
+    )
 }
 
 /// Whether the one-shot provisioning (CoAP exchange + reopened DEALER +
@@ -991,6 +1066,87 @@ enum Event {
 }
 
 impl LanConnection {
+    /// Why the re-provisioning must not run now, if so.
+    fn reprovision_block(&self) -> Option<ReprovisionBlock> {
+        use super::reprovision::ReprovisionMode;
+        if self.reprovision_mode == ReprovisionMode::Never {
+            Some(ReprovisionBlock::Never)
+        } else if self.suppress_reprovision {
+            Some(ReprovisionBlock::AfterLinkLoss)
+        } else {
+            None
+        }
+    }
+
+    /// The mode on this connection only (the global is process-wide), and
+    /// the fake cloud.
+    #[cfg(test)]
+    pub fn set_reprovision_for_test(
+        &mut self,
+        mode: super::reprovision::ReprovisionMode,
+        cloud: Option<FetchOverride>,
+    ) {
+        self.reprovision_mode = mode;
+        self.fetch_override = cloud;
+    }
+
+    /// The cloud profile of `serial`, bounded; the fake one under test.
+    async fn fetch_profile(&self, serial: &str) -> Result<LinkProfile, String> {
+        #[cfg(test)]
+        if let Some(cloud) = &self.fetch_override {
+            return cloud(serial);
+        }
+        match tokio::time::timeout(PROFILE_TIMEOUT, bootstrap::fetch_link_profile(serial)).await {
+            Ok(Ok(p)) => Ok(p),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("the partner service timed out".to_string()),
+        }
+    }
+
+    /// `--reprovision fetch-only`, after every cached form was refused: fetch
+    /// the cloud's current profile, say per field whether it differs from the
+    /// cached one, and authenticate again with it. Never CoAP `/cert`, `/dh`;
+    /// the open DEALER stays. `None` when it cannot even try: the attempt then
+    /// ends cleanly.
+    async fn fetch_only_retry(
+        &mut self,
+        code: i32,
+        variant: Option<AuthVariant>,
+        trace: &TraceLog,
+    ) -> Option<()> {
+        trace.error(
+            "authentication",
+            &format!(
+                "the unit refused {} with code {code} ({}); fetch-only: asking the cloud for the current keys, no CoAP",
+                variant.map(|v| v.label()).unwrap_or("?"),
+                protocol::error_text(code)
+            ),
+            Some(code),
+            "fetching the cloud's keys and authenticating again",
+        );
+        let serial = self.serial.clone()?;
+        match self.fetch_profile(&serial).await {
+            Ok(fresh) if fresh.is_complete() => {
+                trace.note(&format!(
+                    "fetch-only: {}",
+                    compare_profiles(self.profile.as_ref(), &fresh)
+                ));
+                self.profile = Some(fresh);
+                self.profile_cached = false;
+                self.fetch_only_pending = true;
+                self.queue_reauthentication(trace);
+                Some(())
+            }
+            Ok(_) => {
+                trace.note("fetch-only: the cloud returned an incomplete profile");
+                None
+            }
+            Err(e) => {
+                trace.note(&format!("fetch-only: the cloud fetch failed ({e})"));
+                None
+            }
+        }
+    }
     /// Apply reconnect-hardening context to this connection before running it.
     ///
     /// - `suppress_reprovision`: skip CoAP `/cert` + `/dh` replay after a
@@ -1260,6 +1416,12 @@ impl LanConnection {
                         &format!("comm key: {} (authentication accepted)", accepted.variant.key_label()),
                     );
                 }
+                if std::mem::take(&mut self.fetch_only_pending) {
+                    trace.note(
+                        "logged in with the cloud's current keys; the unit was not re-keyed",
+                    );
+                    self.persist_provisioned(shared, true, true, trace);
+                }
                 // The session setup runs on.
                 self.open_session_step(trace);
                 Flow::Continue
@@ -1313,27 +1475,40 @@ impl LanConnection {
                 if !more_profile_forms
                     && replay_owed(code, self.ports.provision, self.provision_replayed)
                 {
-                    if self.suppress_reprovision {
-                        let reason = format!(
-                            "skipping CoAP re-provision right after a link loss (authentication code {code}, {}); ending this attempt to let reconnect back-off retry",
+                    if let Some(block) = self.reprovision_block() {
+                        let reason = block.reason(&format!(
+                            "authentication code {code}, {}",
                             protocol::error_text(code)
-                        );
+                        ));
                         if let Some(mut guard) = self.auth_step.take() {
                             guard.fail_if_open(reason.clone());
                         }
                         trace.error(
                             "authentication",
                             &format!(
-                                "the unit refused {} with code {code} ({}); CoAP re-provision is suppressed right after a link loss",
+                                "the unit refused {} with code {code} ({}); {}",
                                 variant.map(|v| v.label()).unwrap_or("?"),
-                                protocol::error_text(code)
+                                protocol::error_text(code),
+                                block.explain()
                             ),
                             Some(code),
-                            "ending this attempt so reconnect back-off can retry",
+                            "ending this attempt cleanly",
                         );
                         return Flow::Stop(self.lost_after_teardown(reason, trace).await);
                     }
                     self.provision_replayed = true;
+                    if self.reprovision_mode == super::reprovision::ReprovisionMode::FetchOnly {
+                        if self.fetch_only_retry(code, variant, trace).await.is_some() {
+                            return Flow::Continue;
+                        }
+                        let reason = "the cloud's keys could not be fetched; /dh skipped (fetch-only)"
+                            .to_string();
+                        if let Some(mut guard) = self.auth_step.take() {
+                            guard.fail_if_open(reason.clone());
+                        }
+                        trace.error("authentication", &reason, Some(code), "ending this attempt cleanly");
+                        return Flow::Stop(self.lost_after_teardown(reason, trace).await);
+                    }
                     self.coap_exchanged = true;
                     return self.replay_provisioning(code, variant, shared, trace).await;
                 }
@@ -1360,6 +1535,14 @@ impl LanConnection {
                         Flow::Continue
                     }
                     None => {
+                        if std::mem::take(&mut self.fetch_only_pending) {
+                            trace.error(
+                                "authentication",
+                                "the cloud's keys were refused; /dh skipped (fetch-only)",
+                                Some(code),
+                                "ending this attempt cleanly",
+                            );
+                        }
                         if let Some(mut guard) = self.auth_step.take() {
                             guard.fail_if_open(format!(
                                 "the unit refused authentication [{form}] (code {code}, {}) after {} attempt(s){unit_text}",
@@ -1550,21 +1733,42 @@ impl LanConnection {
                 notice();
             }
             PostLoginRecovery::Reactivate => {
-                if self.suppress_reprovision {
-                    let reason = format!(
-                        "skipping CoAP re-provision right after a link loss ({} refused with code {code}, {}); ending this attempt to let reconnect back-off retry",
+                if let Some(block) = self.reprovision_block() {
+                    let reason = block.reason(&format!(
+                        "{} refused with code {code}, {}",
                         command.name(),
                         protocol::error_text(code)
-                    );
+                    ));
                     trace.error(
                         "session",
                         &format!(
-                            "the unit refused {} with code {code} ({}); CoAP re-provision is suppressed right after a link loss",
+                            "the unit refused {} with code {code} ({}); {}",
                             command.name(),
-                            protocol::error_text(code)
+                            protocol::error_text(code),
+                            block.explain()
                         ),
                         Some(code),
-                        "ending this attempt so reconnect back-off can retry",
+                        "ending this attempt cleanly",
+                    );
+                    return Flow::Stop(self.lost_after_teardown(reason, trace).await);
+                }
+                if self.reprovision_mode == super::reprovision::ReprovisionMode::FetchOnly {
+                    let block = ReprovisionBlock::FetchOnlyHasNoRetryHere;
+                    let reason = block.reason(&format!(
+                        "{} refused with code {code}, {}",
+                        command.name(),
+                        protocol::error_text(code)
+                    ));
+                    trace.error(
+                        "session",
+                        &format!(
+                            "the unit refused {} with code {code} ({}); {}",
+                            command.name(),
+                            protocol::error_text(code),
+                            block.explain()
+                        ),
+                        Some(code),
+                        "ending this attempt cleanly",
                     );
                     return Flow::Stop(self.lost_after_teardown(reason, trace).await);
                 }

@@ -184,14 +184,17 @@ pub(super) async fn gatt_unsubscribe(p: &Peripheral, ch: &Characteristic) -> Res
 }
 
 pub(super) async fn gatt_disconnect(p: &Peripheral) -> Result<(), String> {
-    match tokio::time::timeout(GATT_DISCONNECT_TIMEOUT, p.disconnect()).await {
+    let result = match tokio::time::timeout(GATT_DISCONNECT_TIMEOUT, p.disconnect()).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!(
             "disconnect timed out after {}s",
             GATT_DISCONNECT_TIMEOUT.as_secs()
         )),
-    }
+    };
+    // The bond policy may undo trust and bond once the link is down.
+    crate::ble::bond_policy::on_disconnect(p.address().to_string(), None).await;
+    result
 }
 
 pub(super) async fn gatt_is_connected(p: &Peripheral) -> bool {

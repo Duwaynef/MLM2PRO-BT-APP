@@ -255,7 +255,14 @@ pub async fn is_connected(p: &Peripheral) -> bool {
 /// Drop the link, waiting only briefly: there is nothing left to do about an
 /// error.
 pub async fn close_link(p: &Peripheral) {
-    let _ = timeout(CALL_TIMEOUT, p.disconnect()).await;
+    close_link_within(p, CALL_TIMEOUT).await;
+}
+
+/// [`close_link`] with the caller's wait. Every disconnect of a driver goes
+/// through here, so the bond policy can undo trust and bond after it.
+pub async fn close_link_within(p: &Peripheral, limit: Duration) {
+    let _ = timeout(limit, p.disconnect()).await;
+    super::bond_policy::on_disconnect(p.address().to_string(), None).await;
 }
 
 /// The link operations [`open_link_via`] needs. Kept small on purpose, so the
@@ -379,7 +386,7 @@ pub async fn open_link(p: &Peripheral, required: &[Uuid], logger: &AppLogger) ->
 /// [`StaleBondRetry`] recovery looks for.
 pub async fn open_link_with(p: &Peripheral, spec: &LinkSpec<'_>, logger: &AppLogger) -> Result<()> {
     let result = async {
-        trust_on_bluez(p, logger).await;
+        super::bond_policy::on_connect(p.address().to_string(), logger).await;
         open_link_spec_via(&BleLinkPeripheral(p), spec, logger).await
     }
     .await;
@@ -672,28 +679,6 @@ async fn discover<L: BleLink>(
     }
 }
 
-/// BlueZ treats a device that is neither paired nor trusted as temporary and
-/// may drop it before its services are resolved. Trusting it is a local flag,
-/// not pairing. `btleplug` has no call for it. Best effort: without
-/// `bluetoothctl` the connection is tried anyway.
-#[cfg(target_os = "linux")]
-async fn trust_on_bluez(p: &Peripheral, logger: &AppLogger) {
-    let trusted = tokio::process::Command::new("bluetoothctl")
-        .args(["trust", &p.address().to_string()])
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match timeout(Duration::from_secs(3), trusted).await {
-        Ok(Ok(output)) if output.status.success() => {}
-        Ok(Ok(output)) => logger.debug(format!("bluetoothctl trust: {}", output.status)),
-        Ok(Err(e)) => logger.debug(format!("bluetoothctl is not available: {e}")),
-        Err(_) => logger.debug("bluetoothctl trust timed out"),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn trust_on_bluez(_p: &Peripheral, _logger: &AppLogger) {}
-
 /// Whether a connect error says that GATT service discovery timed out. Both
 /// the wording of this module's discovery and the driver's
 /// `discover_services timed out after Ns` count.
@@ -736,27 +721,16 @@ pub const STALE_BOND_HINT: &str = "Service discovery timed out \u{2014} try powe
 /// Forget a device in BlueZ (`bluetoothctl remove`), so its cached GATT
 /// database - stale after a firmware update - is rebuilt on the next connect.
 /// Best effort: a missing `bluetoothctl` or an error is only logged.
-#[cfg(target_os = "linux")]
 pub async fn clear_bluez_cache(mac: &str, logger: &AppLogger) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     logger.info(format!(
         "BLE: clearing stale BlueZ cache for {mac} and retrying (helps after firmware updates when BlueZ's cached GATT database hangs)"
     ));
-    let removed = tokio::process::Command::new("bluetoothctl")
-        .args(["remove", mac])
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match timeout(Duration::from_secs(5), removed).await {
-        Ok(Ok(output)) if output.status.success() => {}
-        Ok(Ok(output)) => logger.debug(format!("bluetoothctl remove: {}", output.status)),
-        Ok(Err(e)) => logger.debug(format!("bluetoothctl is not available: {e}")),
-        Err(_) => logger.debug("bluetoothctl remove timed out"),
-    }
+    super::bond_policy::on_stale_bond(mac.to_string(), logger).await;
     sleep(Duration::from_secs(1)).await;
 }
-
-#[cfg(not(target_os = "linux"))]
-pub async fn clear_bluez_cache(_mac: &str, _logger: &AppLogger) {}
 
 #[cfg(test)]
 mod tests {
