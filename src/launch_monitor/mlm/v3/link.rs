@@ -529,7 +529,8 @@ pub async fn write_heartbeat_ping(
 ) -> HeartbeatWrite {
     let order = heartbeat_write_order(heartbeat.properties, last_ok);
     let mac = peripheral.address().into_inner();
-    try_heartbeat_writes_with_pairing(
+    let address = peripheral.address().to_string();
+    let result = try_heartbeat_writes_with_pairing(
         order,
         pairing_allowed && PAIRING_SUPPORTED && bond_policy::policy().allows_pairing(),
         |kind| async move {
@@ -552,7 +553,13 @@ pub async fn write_heartbeat_ping(
             outcome
         },
     )
-    .await
+    .await;
+    // An acknowledged write that went through: the link is encrypted, and the
+    // pairing agent of this link session may go after its margin.
+    if result.written == Some(WriteType::WithResponse) {
+        bond_policy::note_link_encrypted(&address);
+    }
+    result
 }
 
 /// Whether this system pairs a unit on request ([`pair_ble_device`]).

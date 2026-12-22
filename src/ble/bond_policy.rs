@@ -279,8 +279,16 @@ pub async fn guard_link<T>(
     super::pair_agent::guard_link(mac, name, policy(), logger, work).await
 }
 
+/// A write with response went through: the link is encrypted, and its
+/// pairing agent may go after a margin.
+pub fn note_link_encrypted(mac: &str) {
+    super::pair_agent::note_encrypted(mac);
+}
+
 /// Called by every disconnect/teardown after the link is closed.
 pub async fn on_disconnect(mac: String, logger: Option<&AppLogger>) {
+    // The link is gone: so is its pairing agent.
+    super::pair_agent::end_session(&mac).await;
     if !policy().undoes_after() {
         return;
     }

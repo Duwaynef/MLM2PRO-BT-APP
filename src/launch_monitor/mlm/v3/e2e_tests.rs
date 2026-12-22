@@ -3006,3 +3006,116 @@ async fn the_export_holds_no_secret() {
         let _ = h.stop().await;
         h.cleanup();
     }
+
+// ---------------------------------------------------------------------------
+// The V3 Bluetooth pre-join before encryption: the join never goes out without
+// the unit's communication key (4029 -> 9040), and the pre-join is retried once.
+// ---------------------------------------------------------------------------
+
+mod prejoin_retry {
+    use super::super::wifi::{prejoin_until_key, PrejoinReport};
+    use super::test_trace;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    const NOTHING: PrejoinReport = PrejoinReport {
+        any_reply: false,
+        comm_key: false,
+    };
+    const KEY: PrejoinReport = PrejoinReport {
+        any_reply: true,
+        comm_key: true,
+    };
+
+    /// The normal path: one pass, the key arrives, no heartbeat retry.
+    #[tokio::test]
+    async fn a_pass_that_gets_the_key_is_the_only_pass() {
+        let (trace, _guard) = test_trace();
+        let passes = AtomicU32::new(0);
+        let beats = AtomicU32::new(0);
+        let end = prejoin_until_key(
+            || async {
+                beats.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            |_| async {
+                passes.fetch_add(1, Ordering::SeqCst);
+                KEY
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+            &trace,
+        )
+        .await;
+        assert!(end.key && end.passes == 1);
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        assert_eq!(beats.load(Ordering::SeqCst), 0);
+    }
+
+    /// Unanswered before the link was encrypted, answered after: the second
+    /// pass (once a heartbeat write goes through) gets the key.
+    #[tokio::test]
+    async fn an_unanswered_pass_is_retried_once_the_link_works() {
+        let (trace, _guard) = test_trace();
+        let beats = AtomicU32::new(0);
+        let end = prejoin_until_key(
+            || async {
+                // The write fails twice (pairing pending), then goes through.
+                beats.fetch_add(1, Ordering::SeqCst) >= 2
+            },
+            |round| async move {
+                if round == 0 {
+                    NOTHING
+                } else {
+                    KEY
+                }
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            &trace,
+        )
+        .await;
+        assert!(end.key && end.passes == 2 && end.any_reply);
+        assert_eq!(beats.load(Ordering::SeqCst), 3);
+    }
+
+    /// 4029 never answered: exactly two passes, then no key - the caller
+    /// sends no 1008 and fails with the clear line.
+    #[tokio::test]
+    async fn a_key_that_never_comes_is_tried_twice_and_reported() {
+        let (trace, _guard) = test_trace();
+        let passes = AtomicU32::new(0);
+        let end = prejoin_until_key(
+            || async { true },
+            |_| async {
+                passes.fetch_add(1, Ordering::SeqCst);
+                // The link talks (6000 is answered), but 4029 never is.
+                PrejoinReport {
+                    any_reply: true,
+                    comm_key: false,
+                }
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+            &trace,
+        )
+        .await;
+        assert!(!end.key && end.passes == 2);
+        assert_eq!(passes.load(Ordering::SeqCst), 2, "never a third pass");
+    }
+
+    /// The wait for a usable link is bounded, and the retry runs anyway.
+    #[tokio::test]
+    async fn the_wait_for_a_working_heartbeat_is_bounded() {
+        let (trace, _guard) = test_trace();
+        let end = prejoin_until_key(
+            || async { false },
+            |_| async { NOTHING },
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            &trace,
+        )
+        .await;
+        assert!(!end.key && !end.any_reply && end.passes == 2);
+    }
+}

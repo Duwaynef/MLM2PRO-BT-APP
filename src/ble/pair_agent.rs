@@ -11,21 +11,34 @@
 //! Layers, each testable without a bus:
 //! - [`decide`]: the pure accept/reject rule (target device only, never under
 //!   `NoBond`);
-//! - [`with_agent`]: the lifetime (registered before the work, unregistered on
-//!   success, failure, timeout and cancellation) over a [`Registrar`] trait;
+//! - [`Sessions`]: the lifetime over a [`Registrar`] trait. The agent stays
+//!   registered for the whole link session (the unit's security request only
+//!   comes at the first encrypted write, long after discovery) and is
+//!   unregistered when the link closes, when its guard is dropped, after the
+//!   link is confirmed encrypted plus a margin, or at the safety cap;
 //! - `bluez` (Linux only): the real `org.bluez.Agent1` object over the system
 //!   D-Bus (`zbus`) and its registration with `org.bluez.AgentManager1`.
 
+// Only Linux has a BlueZ agent; elsewhere the pure parts are still compiled
+// (and tested) but nothing calls them.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use super::bond_policy::BondPolicy;
 use crate::logger::AppLogger;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// The longest the agent may stay registered: the connect and discovery
-/// bounds twice over, plus slack. Past it the work is abandoned.
+/// The longest the connect and discovery may take under the agent.
 pub const MAX_REGISTERED: Duration = Duration::from_secs(90);
+/// The safety cap on one registration, whatever happens to the link.
+pub const SESSION_CAP: Duration = Duration::from_secs(180);
+/// How long the agent stays after the link was seen working encrypted: a
+/// late authorization request (the unit's follow-ups) still finds it.
+pub const ENCRYPTED_MARGIN: Duration = Duration::from_secs(20);
 
 /// What BlueZ asks the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,62 +100,133 @@ pub trait Registrar: Send + Sync + 'static {
     fn unregister(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-/// Unregisters when dropped while still registered (the work was cancelled by
-/// a dropped future), so the agent is never left behind.
-struct Lease<R: Registrar> {
-    registrar: Arc<R>,
-    registered: bool,
+/// One registration, alive for one link session. Ending it (or dropping it)
+/// unregisters the agent, once.
+pub struct AgentSession {
+    registrar: Arc<dyn Registrar>,
+    logger: AppLogger,
+    active: AtomicBool,
 }
 
-impl<R: Registrar> Drop for Lease<R> {
+impl AgentSession {
+    /// Unregister now, once; `why` goes into the log.
+    pub async fn end(&self, why: &str) {
+        if self.active.swap(false, Ordering::SeqCst) {
+            self.registrar.unregister().await;
+            self.logger
+                .info(format!("Bluetooth pairing agent unregistered ({why})"));
+        }
+    }
+}
+
+impl Drop for AgentSession {
     fn drop(&mut self) {
-        if !self.registered {
+        if !self.active.swap(false, Ordering::SeqCst) {
             return;
         }
         let registrar = Arc::clone(&self.registrar);
+        let logger = self.logger.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move { registrar.unregister().await });
+            handle.spawn(async move {
+                registrar.unregister().await;
+                logger.info("Bluetooth pairing agent unregistered (the link was dropped)");
+            });
         }
     }
 }
 
-/// The work did not finish within [`MAX_REGISTERED`].
-#[derive(Debug, PartialEq, Eq)]
-pub struct TimedOut;
+/// The agent sessions of the open links, by device address.
+#[derive(Default)]
+pub struct Sessions {
+    map: Mutex<HashMap<String, Arc<AgentSession>>>,
+}
 
-/// Run `work` with the agent registered: register first, unregister as soon
-/// as `work` ends — however it ends — and give up on `work` after `limit`.
-/// A registration that fails is one INFO line; `work` then runs anyway and
-/// the desktop's own prompt appears as it would without the app.
-pub async fn with_agent<R: Registrar, T>(
-    registrar: Arc<R>,
-    logger: &AppLogger,
-    limit: Duration,
-    work: impl Future<Output = T>,
-) -> Result<T, TimedOut> {
-    let registered = match registrar.register().await {
-        Ok(()) => true,
-        Err(e) => {
+impl Sessions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AgentSession>>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Register the agent for the link to `key` and keep it until the session
+    /// ends: [`Self::end`], the guard's drop, [`Self::encrypted`] plus its
+    /// margin, or `cap`. A registration that fails is one INFO line and the
+    /// connect goes on (the desktop's own prompt appears as it would
+    /// without the app). Returns whether an agent is registered now.
+    pub async fn open(
+        &self,
+        key: &str,
+        registrar: Arc<dyn Registrar>,
+        logger: &AppLogger,
+        cap: Duration,
+    ) -> bool {
+        self.end(key, "a new link to the same device").await;
+        if let Err(e) = registrar.register().await {
             logger.info(format!(
                 "Bluetooth pairing agent not registered ({e}); the desktop may ask about pairing itself"
             ));
-            false
+            return false;
         }
-    };
-    let mut lease = Lease {
-        registrar: Arc::clone(&registrar),
-        registered,
-    };
-    let result = tokio::time::timeout(limit, work).await.map_err(|_| TimedOut);
-    if lease.registered {
-        lease.registered = false;
-        registrar.unregister().await;
+        logger.info("Bluetooth pairing agent registered (default)");
+        let session = Arc::new(AgentSession {
+            registrar,
+            logger: logger.clone(),
+            active: AtomicBool::new(true),
+        });
+        let watchdog = Arc::downgrade(&session);
+        self.lock().insert(key.to_string(), session);
+        tokio::spawn(async move {
+            tokio::time::sleep(cap).await;
+            if let Some(session) = watchdog.upgrade() {
+                session.end("safety cap reached").await;
+            }
+        });
+        true
     }
-    result
+
+    /// The link to `key` closed (or the connect failed): unregister.
+    pub async fn end(&self, key: &str, why: &str) {
+        let session = self.lock().remove(key);
+        if let Some(session) = session {
+            session.end(why).await;
+        }
+    }
+
+    /// The link to `key` was seen working encrypted: unregister after
+    /// `margin` unless the session ended or was replaced by then.
+    pub fn encrypted(self: &Arc<Self>, key: &str, margin: Duration) {
+        let Some(session) = self.lock().get(key).cloned() else {
+            return;
+        };
+        let weak = Arc::downgrade(&session);
+        let sessions = Arc::downgrade(self);
+        let key = key.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(margin).await;
+            let (Some(session), Some(sessions)) = (weak.upgrade(), sessions.upgrade()) else {
+                return;
+            };
+            // Only the session that was seen encrypted, not a newer one.
+            let same = sessions
+                .lock()
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &session));
+            if same {
+                sessions.lock().remove(&key);
+                session.end("the link is encrypted").await;
+            }
+        });
+    }
 }
 
-/// Run `work` under the real BlueZ agent when this is Linux, the device is an
-/// MLM2 unit, and the policy allows it; otherwise just run it.
+/// The process-wide sessions: one per open link.
+pub fn sessions() -> &'static Arc<Sessions> {
+    static SESSIONS: OnceLock<Arc<Sessions>> = OnceLock::new();
+    SESSIONS.get_or_init(Default::default)
+}
+
+/// Open a link under the real BlueZ agent when this is Linux and the device
+/// is an MLM2 unit: the agent is registered for the whole link session
+/// ([`Sessions`]), not just this open. A failed or timed-out open ends it at
+/// once; otherwise it stays until the link closes ([`end_session`]).
 pub async fn guard_link<T>(
     mac: &str,
     name: Option<&str>,
@@ -153,13 +237,31 @@ pub async fn guard_link<T>(
     #[cfg(target_os = "linux")]
     if name.is_some_and(is_mlm2_name) {
         let registrar = Arc::new(bluez::BluezAgent::new(mac, policy, logger.clone()));
-        return match with_agent(registrar, logger, MAX_REGISTERED, work).await {
-            Ok(result) => result,
-            Err(TimedOut) => anyhow::bail!("timed out connecting (the pairing agent was removed)"),
+        sessions().open(mac, registrar, logger, SESSION_CAP).await;
+        return match tokio::time::timeout(MAX_REGISTERED, work).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => {
+                sessions().end(mac, "the connect failed").await;
+                Err(e)
+            }
+            Err(_) => {
+                sessions().end(mac, "the connect timed out").await;
+                anyhow::bail!("timed out connecting")
+            }
         };
     }
     let _ = (mac, name, policy, logger);
     work.await
+}
+
+/// The link to `mac` closed: take its agent away.
+pub async fn end_session(mac: &str) {
+    sessions().end(mac, "the link closed").await;
+}
+
+/// The link to `mac` works encrypted: the agent may go after a margin.
+pub fn note_encrypted(mac: &str) {
+    sessions().encrypted(mac, ENCRYPTED_MARGIN);
 }
 
 #[cfg(target_os = "linux")]
@@ -426,70 +528,95 @@ mod tests {
         (guard, logger)
     }
 
-    #[tokio::test]
-    async fn it_is_unregistered_after_success_and_after_failure() {
-        let (_g, log) = logger();
-        let fake = Arc::new(Fake::default());
-        let ok = with_agent(Arc::clone(&fake), &log, Duration::from_secs(5), async { Ok::<_, ()>(1) })
-            .await;
-        assert_eq!(ok, Ok(Ok(1)));
-        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
-
-        let failed = with_agent(Arc::clone(&fake), &log, Duration::from_secs(5), async {
-            Err::<(), _>("the connect failed")
-        })
-        .await;
-        assert_eq!(failed, Ok(Err("the connect failed")));
-        assert_eq!(fake.registers.load(Ordering::SeqCst), 2);
-        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 2);
+    fn session_parts() -> (TempDirGuard, AppLogger, Arc<Fake>, Arc<Sessions>) {
+        let (g, log) = logger();
+        (g, log, Arc::new(Fake::default()), Arc::new(Sessions::default()))
     }
 
-    #[tokio::test]
-    async fn it_is_unregistered_when_the_work_times_out() {
-        let (_g, log) = logger();
-        let fake = Arc::new(Fake::default());
-        let result = with_agent(Arc::clone(&fake), &log, Duration::from_millis(30), async {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        })
-        .await;
-        assert_eq!(result, Err(TimedOut));
-        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn it_is_unregistered_when_the_connect_is_cancelled() {
-        let (_g, log) = logger();
-        let fake = Arc::new(Fake::default());
-        // A caller that drops the future (a cancelled connect).
-        let outer = tokio::time::timeout(
-            Duration::from_millis(30),
-            with_agent(Arc::clone(&fake), &log, Duration::from_secs(60), async {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }),
-        )
-        .await;
-        assert!(outer.is_err());
-        // The lease's drop unregisters on its own task.
-        for _ in 0..50 {
-            if fake.unregisters.load(Ordering::SeqCst) == 1 {
+    async fn settle(fake: &Fake, want: usize) {
+        for _ in 0..100 {
+            if fake.unregisters.load(Ordering::SeqCst) == want {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// The agent is still registered after the open returned (the writes come
+    /// later) and goes when the link closes - once.
+    #[tokio::test]
+    async fn the_agent_lives_through_the_session_and_ends_on_close() {
+        let (_g, log, fake, sessions) = session_parts();
+        let registrar: Arc<dyn Registrar> = fake.clone();
+        assert!(sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await);
+        assert_eq!(fake.registers.load(Ordering::SeqCst), 1);
+        // The discovery is over and the writes happen: still registered.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 0);
+        sessions.end(MAC, "the link closed").await;
+        sessions.end(MAC, "the link closed").await;
+        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1, "once");
+    }
+
+    /// A dropped link guard (the sessions map dropped) unregisters too.
+    #[tokio::test]
+    async fn the_agent_ends_when_its_guard_is_dropped() {
+        let (_g, log, fake, sessions) = session_parts();
+        let registrar: Arc<dyn Registrar> = fake.clone();
+        sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await;
+        drop(sessions);
+        settle(&fake, 1).await;
         assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
     }
 
+    /// The safety cap ends a session nothing else ended.
     #[tokio::test]
-    async fn a_failed_registration_runs_the_work_and_never_unregisters() {
+    async fn the_safety_cap_ends_the_session() {
+        let (_g, log, fake, sessions) = session_parts();
+        let registrar: Arc<dyn Registrar> = fake.clone();
+        sessions.open(MAC, registrar, &log, Duration::from_millis(30)).await;
+        settle(&fake, 1).await;
+        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
+    }
+
+    /// Encryption confirmed: the agent goes after the margin, not before.
+    #[tokio::test]
+    async fn encryption_ends_the_session_after_the_margin() {
+        let (_g, log, fake, sessions) = session_parts();
+        let registrar: Arc<dyn Registrar> = fake.clone();
+        sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await;
+        sessions.encrypted(MAC, Duration::from_millis(80));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 0, "not before the margin");
+        settle(&fake, 1).await;
+        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
+    }
+
+    /// A new link to the same device replaces the old session cleanly.
+    #[tokio::test]
+    async fn a_second_open_replaces_the_first() {
+        let (_g, log, fake, sessions) = session_parts();
+        for _ in 0..2 {
+            let registrar: Arc<dyn Registrar> = fake.clone();
+            sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await;
+        }
+        assert_eq!(fake.registers.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
+        sessions.end(MAC, "the link closed").await;
+        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_registration_stores_no_session() {
         let (_g, log) = logger();
         let fake = Arc::new(Fake {
             fail_register: true,
             ..Default::default()
         });
-        let result =
-            with_agent(Arc::clone(&fake), &log, Duration::from_secs(5), async { 7 }).await;
-        assert_eq!(result, Ok(7), "the connect goes on");
-        assert_eq!(fake.registers.load(Ordering::SeqCst), 1);
+        let sessions = Arc::new(Sessions::default());
+        let registrar: Arc<dyn Registrar> = fake.clone();
+        assert!(!sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await);
+        sessions.end(MAC, "the link closed").await;
         assert_eq!(fake.unregisters.load(Ordering::SeqCst), 0, "nothing was registered");
     }
 }

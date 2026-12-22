@@ -30,7 +30,7 @@ use super::wifi_dns;
 use crate::ble::{write_characteristic_with_fallback, WriteOutcome};
 use crate::launch_monitor::mlm::ids;
 use crate::logger::{AppLogger, LogLevel};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use btleplug::api::Peripheral as _;
 use btleplug::platform::Peripheral;
 use futures::StreamExt;
@@ -293,22 +293,68 @@ pub async fn provision(
     // Everything after the pre-join takes the numbers that follow its
     // steps: the authentication attempts, the join, the verification — so
     // no answer can be mistaken for another command's.
-    let mut numbering = JoinNumbering::after_prejoin(steps.len());
+    let step_count = steps.len();
     let mut deframer = super::framing::Deframer::default();
-    let prejoin_answered = run_prejoin(
-        peripheral,
-        &mut notifications,
-        &mut deframer,
-        &command,
-        steps,
+    let notifications_cell = tokio::sync::Mutex::new(&mut notifications);
+    let deframer_cell = tokio::sync::Mutex::new(&mut deframer);
+    let outcome = prejoin_until_key(
+        || async {
+            let Some(hb) = &heartbeat else { return true };
+            let wrote = super::link::write_heartbeat_ping(
+                peripheral,
+                hb,
+                None,
+                Duration::from_secs(4),
+                true,
+            )
+            .await;
+            trace.log(
+                LogLevel::Info,
+                &format!("pre-join retry: heartbeat 0x01 written {}", wrote.ok()),
+            );
+            wrote.ok()
+        },
+        |round| {
+            let steps = steps.clone();
+            let notifications_cell = &notifications_cell;
+            let deframer_cell = &deframer_cell;
+            let command = &command;
+            async move {
+                run_prejoin(
+                    peripheral,
+                    &mut **notifications_cell.lock().await,
+                    &mut **deframer_cell.lock().await,
+                    command,
+                    steps,
+                    1 + round * step_count as u32,
+                    trace,
+                    logger,
+                )
+                .await
+            }
+        },
+        RETRY_WINDOW,
+        RETRY_SPACING,
         trace,
-        logger,
     )
     .await;
+    let prejoin_answered = outcome.any_reply;
     if heartbeat_write_failed {
         let (level, line) = heartbeat_failure_log(prejoin_answered);
         trace.log(level, line);
     }
+    if !outcome.key {
+        let line = if step_count < 3 {
+            "no partner id (4029) was available, so the unit's communication key was not requested; the Wi-Fi join needs it"
+        } else {
+            "the unit did not hand over its communication key (4029); the Wi-Fi join needs it"
+        };
+        trace.log(LogLevel::Error, line);
+        step.fail(line.to_string());
+        bail!("{line}");
+    }
+    // The second pass, when there was one, took the numbers after the first.
+    let mut numbering = JoinNumbering::after_prejoin(step_count * outcome.passes as usize);
 
     // The client-mode switch never sends 10001 before 1008: 6000 -> 4029 (9040) -> 10026 -> 1008.
     let password = encrypt_wifi_password(phrase, &random_salt())?;
@@ -473,18 +519,20 @@ fn heartbeat_failure_log(any_reply: bool) -> (LogLevel, &'static str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_prejoin(
     peripheral: &Peripheral,
     notifications: &mut super::link::Notifications,
     deframer: &mut super::framing::Deframer,
     command: &btleplug::api::Characteristic,
     steps: Vec<(Command, Value)>,
+    first_number: u32,
     trace: &TraceLog,
     logger: &AppLogger,
-) -> bool {
-    let mut any_reply = false;
+) -> PrejoinReport {
+    let mut report = PrejoinReport::default();
     for (index, (cmd, data)) in steps.into_iter().enumerate() {
-        let number = index as u32 + 1;
+        let number = first_number + index as u32;
         let wait = match cmd {
             Command::SetDeviceTime => Duration::from_secs(3),
             other => other.timeout(),
@@ -553,7 +601,8 @@ async fn run_prejoin(
                 // SetPartnerId completes on event 9040 (the vendor's
                 // expectedEvents=[9040]), not on a command result.
                 if envelope.event_id == event::SET_PARTNER_ID_RESULT {
-                    any_reply = true;
+                    report.any_reply = true;
+                    report.comm_key = true;
                     trace.log(
                         LogLevel::Info,
                         "pre-join SetPartnerId: completed (event 9040)",
@@ -573,7 +622,7 @@ async fn run_prejoin(
             if !protocol::result_matches(&result, number, cmd) {
                 continue;
             }
-            any_reply = true;
+            report.any_reply = true;
             trace.log(
                 LogLevel::Info,
                 &result_line(&format!("pre-join {}", cmd.name()), number, &result),
@@ -581,7 +630,82 @@ async fn run_prejoin(
             break;
         }
     }
-    any_reply
+    report
+}
+
+/// What one pass of the pre-join got from the unit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrejoinReport {
+    /// Any step was answered: the link is talking.
+    pub any_reply: bool,
+    /// `4029` completed on event `9040`: the unit handed over its
+    /// communication key. `1008` cannot be decrypted without it.
+    pub comm_key: bool,
+}
+
+/// How the pre-join ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrejoinEnd {
+    /// The unit handed over its communication key.
+    pub key: bool,
+    /// Any step of any pass was answered.
+    pub any_reply: bool,
+    /// How many passes ran (1 or 2).
+    pub passes: u32,
+}
+
+/// How long the retry waits for the link to become usable (the user may
+/// still be answering the pairing request), and how often it tries.
+const RETRY_WINDOW: Duration = Duration::from_secs(30);
+const RETRY_SPACING: Duration = Duration::from_secs(5);
+
+/// Run the pre-join until the unit has handed over its communication key,
+/// at most twice: a pass, and - when the key did not come - one more after a
+/// heartbeat write goes through (the link was not encrypted yet; the unit
+/// answers nothing before). Never more: the join must not be sent without
+/// the key. `heartbeat` tries one `0x01` write (`true` = it went through),
+/// `pass` runs one pre-join pass (its argument is the pass number, 0 or 1).
+pub(crate) async fn prejoin_until_key<H, HF, P, PF>(
+    mut heartbeat: H,
+    mut pass: P,
+    window: Duration,
+    spacing: Duration,
+    trace: &TraceLog,
+) -> PrejoinEnd
+where
+    H: FnMut() -> HF,
+    HF: std::future::Future<Output = bool>,
+    P: FnMut(u32) -> PF,
+    PF: std::future::Future<Output = PrejoinReport>,
+{
+    let first = pass(0).await;
+    if first.comm_key {
+        return PrejoinEnd {
+            key: true,
+            any_reply: true,
+            passes: 1,
+        };
+    }
+    trace.log(
+        LogLevel::Warning,
+        "pre-join: the unit did not hand over its communication key; waiting for a usable link and trying once more",
+    );
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        if heartbeat().await {
+            break;
+        }
+        if tokio::time::Instant::now() + spacing >= deadline {
+            break;
+        }
+        tokio::time::sleep(spacing).await;
+    }
+    let second = pass(1).await;
+    PrejoinEnd {
+        key: second.comm_key,
+        any_reply: first.any_reply || second.any_reply,
+        passes: 2,
+    }
 }
 
 /// The unit's command result as one log line: its own code and message
