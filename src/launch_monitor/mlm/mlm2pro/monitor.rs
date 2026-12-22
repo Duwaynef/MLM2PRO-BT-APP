@@ -430,8 +430,24 @@ impl LaunchMonitor for Mlm2ProMonitor {
         }
         let mode = self.mode();
         let state = self.ctx.snapshot();
+        let link = link_state(mode, &state);
+        let (ready, arm_unconfirmed) = match mode {
+            // The driver knows when its handshake and CONFIG were accepted,
+            // and when the unit answered the last ARM/DISARM.
+            ConnectionMode::ThirdPartyBle => (
+                link == MonitorLinkState::Connected && self.bluetooth.session_ready(),
+                self.bluetooth.arm_unconfirmed(),
+            ),
+            // The native driver's setup shows in its status lines.
+            ConnectionMode::NativeWifi | ConnectionMode::Usb => (
+                crate::launch_monitor::text_session_ready(link, &state.lm_status),
+                false,
+            ),
+        };
         MonitorStatus {
-            link: link_state(mode, &state),
+            ready,
+            arm_unconfirmed,
+            link,
             armed: match mode {
                 ConnectionMode::ThirdPartyBle => self.bluetooth.is_armed(),
                 ConnectionMode::NativeWifi | ConnectionMode::Usb => {

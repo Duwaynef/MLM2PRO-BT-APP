@@ -102,6 +102,23 @@ pub struct MonitorStatus {
     pub charging: ChargeState,
     pub rssi: String,
     pub firmware: String,
+    /// The session is usable: signed in, handshake and setup done. A bare
+    /// link is not ready; the driver that knows its own handshake sets this
+    /// (`sequence` confirms a connect on it, never on the status text).
+    pub ready: bool,
+    /// `armed` is what the app asked for, and the unit has not confirmed it
+    /// yet (the 3rd-party BLE path waits for the unit's own ARM/DISARM event).
+    pub arm_unconfirmed: bool,
+}
+
+/// `ready` for a driver whose only sign of a finished setup is its status
+/// line: connected, and not in a sign-in, set-up or resubscribe phase.
+pub fn text_session_ready(link: MonitorLinkState, text: &str) -> bool {
+    link == MonitorLinkState::Connected
+        && text != "CONNECTED"
+        && !text.contains("SIGNING IN")
+        && !text.contains("SETTING UP")
+        && !text.contains("NOT READY")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

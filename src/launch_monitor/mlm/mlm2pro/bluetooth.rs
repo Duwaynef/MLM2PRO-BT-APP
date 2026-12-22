@@ -203,6 +203,15 @@ pub struct BluetoothManager {
     retired: Arc<AtomicBool>,
     setting_up: Arc<AtomicBool>,
     is_armed: Arc<AtomicBool>,
+    /// The handshake and CONFIG were accepted on this link: the session is
+    /// usable. The bare "CONNECTED" status also shows before that, so the
+    /// status text cannot tell.
+    session_ready: Arc<AtomicBool>,
+    /// An ARM/DISARM was written and the unit has not answered it yet. The
+    /// unit also sends EVENT 5/0 on its own about every 10 s (a periodic
+    /// state report seen with no ARM sent), so only an event that arrives
+    /// while this is set counts as the unit's confirmation.
+    arm_ack_pending: Arc<AtomicBool>,
     connection_attempts: Arc<AtomicU8>,
     epoch: Instant,
     last_heartbeat_ms: Arc<AtomicU64>,
@@ -239,6 +248,8 @@ impl BluetoothManager {
             retired: Arc::new(AtomicBool::new(false)),
             setting_up: Arc::new(AtomicBool::new(false)),
             is_armed: Arc::new(AtomicBool::new(false)),
+            session_ready: Arc::new(AtomicBool::new(false)),
+            arm_ack_pending: Arc::new(AtomicBool::new(false)),
             connection_attempts: Arc::new(AtomicU8::new(0)),
             epoch: Instant::now(),
             last_heartbeat_ms: Arc::new(AtomicU64::new(0)),
@@ -664,6 +675,7 @@ impl BluetoothManager {
         let prev_p = self.peripheral.lock().await.take();
         *self.chars.lock().await = None;
         self.is_armed.store(false, Ordering::SeqCst);
+        self.clear_session_flags();
         if let Some(old_p) = prev_p {
             crate::ble::close_link_within(&old_p, BLE_GATT_TIMEOUT).await;
         }
@@ -862,9 +874,11 @@ impl BluetoothManager {
         let (Some(p), Some(chars)) = (p_opt, c_opt) else {
             return;
         };
+        let was_ready = self.session_ready.swap(false, Ordering::SeqCst);
         self.ctx.set_lm_status("CONNECTED, NOT READY");
         self.unsubscribe_all(&p, &chars).await;
         if self.subscribe_all(&p, &chars).await {
+            self.session_ready.store(was_ready, Ordering::SeqCst);
             self.ctx.set_lm_status("CONNECTED");
         }
     }
@@ -986,6 +1000,7 @@ impl BluetoothManager {
                     *mgr.peripheral.lock().await = None;
                     *mgr.chars.lock().await = None;
                     mgr.is_armed.store(false, Ordering::SeqCst);
+                    mgr.clear_session_flags();
                 }
             }
         });
@@ -1059,6 +1074,7 @@ impl BluetoothManager {
             }
         }
 
+        self.session_ready.store(true, Ordering::SeqCst);
         self.ctx.set_lm_status("CONNECTED");
         self.ctx
             .logger
@@ -1291,12 +1307,25 @@ impl BluetoothManager {
             5 if unscrambled.len() > 1 && unscrambled[1] == 1 => {
                 self.ctx.set_lm_status("CONNECTED, DISARMED");
                 self.ctx.logger.info("BluetoothManager: device disarmed");
+                if self.confirm_arm_state(false) {
+                    self.ctx
+                        .logger
+                        .debug("BluetoothManager: the unit confirmed DISARM");
+                }
             }
             // Answer to ARM. `2` (ready) follows and sets the status.
             5 if unscrambled.len() > 1 && unscrambled[1] == 0 => {
-                self.ctx
-                    .logger
-                    .debug("BluetoothManager: device armed (no longer disarmed)");
+                // The unit also sends this on its own about every 10 s, so it
+                // confirms an ARM only while one is awaited.
+                if self.confirm_arm_state(true) {
+                    self.ctx
+                        .logger
+                        .debug("BluetoothManager: the unit confirmed ARM (event 5/0)");
+                } else {
+                    self.ctx.logger.debug(
+                        "BluetoothManager: device armed (no longer disarmed); no ARM awaited, not a confirmation",
+                    );
+                }
             }
             code => {
                 self.ctx.logger.warn(format!(
@@ -1415,19 +1444,45 @@ impl BluetoothManager {
             .unwrap_or_else(|e| e.into_inner()) = Some(handle.abort_handle());
     }
 
+    /// The session is over or starting again: nothing is ready or awaited.
+    fn clear_session_flags(&self) {
+        self.session_ready.store(false, Ordering::SeqCst);
+        self.arm_ack_pending.store(false, Ordering::SeqCst);
+    }
+
+    /// The handshake and CONFIG were accepted on the current link.
+    pub fn session_ready(&self) -> bool {
+        self.session_ready.load(Ordering::SeqCst)
+    }
+
+    /// The last ARM/DISARM was written, and the unit has not confirmed it.
+    pub fn arm_unconfirmed(&self) -> bool {
+        self.arm_ack_pending.load(Ordering::SeqCst)
+    }
+
+    /// An ARM/DISARM event from the unit: it confirms the command only while
+    /// one is awaited. Returns whether it did.
+    fn confirm_arm_state(&self, armed: bool) -> bool {
+        self.is_armed.load(Ordering::SeqCst) == armed
+            && self.arm_ack_pending.swap(false, Ordering::SeqCst)
+    }
+
     pub fn is_armed(&self) -> bool {
         self.is_armed.load(Ordering::SeqCst)
     }
 
     pub async fn arm_device(&self) {
         if self.write_command(&CMD_ARM).await {
-            self.is_armed.store(true, Ordering::SeqCst);
+            // Only a change is awaited: arming an armed unit stays confirmed.
+            if !self.is_armed.swap(true, Ordering::SeqCst) {
+                self.arm_ack_pending.store(true, Ordering::SeqCst);
+            }
         }
     }
 
     pub async fn disarm_device(&self) {
-        if self.write_command(&CMD_DISARM).await {
-            self.is_armed.store(false, Ordering::SeqCst);
+        if self.write_command(&CMD_DISARM).await && self.is_armed.swap(false, Ordering::SeqCst) {
+            self.arm_ack_pending.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1456,6 +1511,7 @@ impl BluetoothManager {
         let p_opt = self.peripheral.lock().await.take();
         let c_opt = self.chars.lock().await.take();
         self.is_armed.store(false, Ordering::SeqCst);
+        self.clear_session_flags();
 
         if let (Some(p), Some(chars)) = (p_opt, c_opt) {
             let data = [0u8; 7];
@@ -1552,6 +1608,7 @@ impl BluetoothManager {
         self.connection_gen.fetch_add(1, Ordering::SeqCst);
         self.abort_connection_tasks();
         self.is_armed.store(false, Ordering::SeqCst);
+        self.clear_session_flags();
         self.ctx
             .logger
             .warn("Bluetooth: connection to the device lost; cleaning up");
@@ -1822,6 +1879,56 @@ mod tests {
         mgr.drop_lost_link(mgr.connection_gen.load(Ordering::SeqCst)).await;
         assert_eq!(mgr.ctx.snapshot().lm_status, "as it was");
         assert!(!mgr.may_auto_connect(true));
+    }
+
+    /// The unit's periodic `5, 0` (seen about every 10 s with no ARM sent)
+    /// never confirms an ARM; the answer to a written ARM does. A DISARM is
+    /// confirmed by `5, 1` the same way.
+    #[tokio::test]
+    async fn only_the_answer_to_a_written_arm_or_disarm_confirms_it() {
+        let (_guard, mgr, _dir) = test_manager("arm-confirm");
+        let event = |code: u8, value: u8| {
+            let mut plain = [0u8; 20];
+            (plain[0], plain[1]) = (code, value);
+            scramble(&plain, &APP_SEED).unwrap()
+        };
+        // Periodic 5/0 with nothing awaited: not armed, nothing awaited.
+        mgr.handle_event_notification(&event(5, 0)).await;
+        assert!(!mgr.arm_unconfirmed() && !mgr.is_armed());
+
+        // An ARM was written (the write itself is what sets these two).
+        mgr.is_armed.store(true, Ordering::SeqCst);
+        mgr.arm_ack_pending.store(true, Ordering::SeqCst);
+        assert!(mgr.arm_unconfirmed(), "written, not yet confirmed");
+        mgr.handle_event_notification(&event(5, 0)).await;
+        assert!(!mgr.arm_unconfirmed(), "the unit's answer confirms it");
+
+        // A later periodic 5/0 changes nothing; a DISARM awaits 5/1.
+        mgr.handle_event_notification(&event(5, 0)).await;
+        assert!(!mgr.arm_unconfirmed());
+        mgr.is_armed.store(false, Ordering::SeqCst);
+        mgr.arm_ack_pending.store(true, Ordering::SeqCst);
+        mgr.handle_event_notification(&event(5, 0)).await;
+        assert!(mgr.arm_unconfirmed(), "5/0 is not the answer to a DISARM");
+        mgr.handle_event_notification(&event(5, 1)).await;
+        assert!(!mgr.arm_unconfirmed());
+    }
+
+    /// Ready only after the handshake and CONFIG were accepted, and not any
+    /// more once the session is over.
+    #[tokio::test]
+    async fn the_session_is_ready_only_after_the_config_was_accepted() {
+        let (_guard, mgr, _dir) = test_manager("ready");
+        // The GATT link is up and "CONNECTED" is shown, but no handshake yet.
+        mgr.ctx.set_lm_status("CONNECTED");
+        assert!(!mgr.session_ready());
+        // The CONFIG answer `[0, 0, ..]`: accepted.
+        mgr.handle_write_response(&[0, 0, 0], mgr.connection_gen.load(Ordering::SeqCst))
+            .await;
+        assert!(mgr.session_ready());
+        assert_eq!(mgr.ctx.snapshot().lm_status, "CONNECTED");
+        mgr.clear_session_flags();
+        assert!(!mgr.session_ready());
     }
 
     /// `5, 0` answers ARM and is followed by `2`.

@@ -1478,6 +1478,7 @@ mod tests {
                 charging: ChargeState::Unknown,
                 rssi: String::new(),
                 firmware: String::new(),
+                ..MonitorStatus::default()
             }),
         )
         .await;

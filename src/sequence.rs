@@ -330,15 +330,16 @@ pub fn all_passed(records: &[StepRecord]) -> bool {
 /// resubscribe in flight, not a session.
 pub fn step_confirmed(step: SequenceStep, status: &MonitorStatus) -> bool {
     match step {
-        SequenceStep::Connect => {
-            status.link == MonitorLinkState::Connected
-                && status.text != "CONNECTED"
-                && !status.text.contains("SIGNING IN")
-                && !status.text.contains("SETTING UP")
-                && !status.text.contains("NOT READY")
+        // `ready` is the driver's own "signed in and set up" signal.
+        SequenceStep::Connect => status.link == MonitorLinkState::Connected && status.ready,
+        // Only the unit's own ARM/DISARM answer counts, never the command
+        // the app sent.
+        SequenceStep::Arm => {
+            status.link == MonitorLinkState::Connected && status.armed && !status.arm_unconfirmed
         }
-        SequenceStep::Arm => status.link == MonitorLinkState::Connected && status.armed,
-        SequenceStep::Disarm => status.link == MonitorLinkState::Connected && !status.armed,
+        SequenceStep::Disarm => {
+            status.link == MonitorLinkState::Connected && !status.armed && !status.arm_unconfirmed
+        }
         SequenceStep::Disconnect => status.link == MonitorLinkState::Disconnected,
         SequenceStep::Wait(_) => true,
     }
@@ -936,6 +937,7 @@ mod tests {
             link: MonitorLinkState::Connected,
             armed: false,
             text: "CONNECTED, DISARMED".to_string(),
+            ready: true,
             ..MonitorStatus::default()
         };
         assert!(step_confirmed(SequenceStep::Connect, &disarmed));
@@ -946,10 +948,33 @@ mod tests {
             link: MonitorLinkState::Connected,
             armed: true,
             text: "CONNECTED, READY".to_string(),
+            ready: true,
             ..MonitorStatus::default()
         };
         assert!(step_confirmed(SequenceStep::Arm, &armed));
         assert!(!step_confirmed(SequenceStep::Disarm, &armed));
+
+        // The 3rd-party BLE driver says "ready" itself: its bare "CONNECTED"
+        // confirms once the handshake and CONFIG were accepted, and never
+        // before, whatever the text says.
+        let bare_ready = MonitorStatus {
+            ready: true,
+            ..bare.clone()
+        };
+        assert!(step_confirmed(SequenceStep::Connect, &bare_ready));
+        assert!(!step_confirmed(SequenceStep::Connect, &bare));
+
+        // ARM/DISARM count only once the unit itself answered.
+        let unconfirmed_arm = MonitorStatus {
+            arm_unconfirmed: true,
+            ..armed.clone()
+        };
+        assert!(!step_confirmed(SequenceStep::Arm, &unconfirmed_arm));
+        let unconfirmed_disarm = MonitorStatus {
+            arm_unconfirmed: true,
+            ..disarmed.clone()
+        };
+        assert!(!step_confirmed(SequenceStep::Disarm, &unconfirmed_disarm));
 
         let down = MonitorStatus {
             link: MonitorLinkState::Disconnected,

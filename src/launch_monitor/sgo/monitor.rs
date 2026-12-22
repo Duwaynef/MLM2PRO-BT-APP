@@ -589,7 +589,11 @@ impl LaunchMonitor for SgoMonitor {
     }
 
     fn status(&self) -> MonitorStatus {
-        self.shared.lock().status.clone()
+        let mut status = self.shared.lock().status.clone();
+        // Signed in and set up: the sign-in and setup phases have their own
+        // status lines in this driver.
+        status.ready = crate::launch_monitor::text_session_ready(status.link, &status.text);
+        status
     }
 
     fn start_background_tasks(&self) {

@@ -125,6 +125,7 @@ impl LaunchMonitor for MockMonitor {
 
     fn status(&self) -> MonitorStatus {
         MonitorStatus {
+            ready: self.is_connected(),
             link: if self.is_connected() {
                 MonitorLinkState::Connected
             } else {
