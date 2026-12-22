@@ -18,7 +18,7 @@ use crate::open_connect::{
     unit_angle_provenance, unit_spin_provenance, BallData, ClubData, LmShotExtras,
     OpenConnectApiMessage, Provenance, ShotProvenance,
 };
-use crate::state::BackendCommand;
+use crate::state::{BackendCommand, SharedContext};
 use crate::video::{ShotClipDownload, ShotClipSource};
 
 use super::chain::{cancel_arm_retry, RdcChain};
@@ -1122,7 +1122,8 @@ impl RdcZmqClient {
             })
             .await;
 
-            let _ = std::fs::remove_file(&zip_path);
+            let resolved_shot_id = shot_id.await;
+            finish_riff_zip(&ctx, resolved_shot_id.clone(), &zip_path);
             let _ = std::fs::remove_dir_all(&work_dir);
 
             match generated {
@@ -1138,7 +1139,7 @@ impl RdcZmqClient {
                         bytes,
                         fps: riff::IMPACT_VIDEO_FPS,
                         angle: Some(IMPACT_ANGLE),
-                        shot_id: shot_id.await,
+                        shot_id: resolved_shot_id,
                         // Generated locally from the zip's frames: the
                         // announced frame is the swing video's, not this.
                         impact_frame: None,
@@ -1154,6 +1155,24 @@ impl RdcZmqClient {
                 )),
             }
         });
+    }
+}
+
+/// Either hand the downloaded RIFF zip to the backend to save beside the
+/// shot's clips (when `Video.SaveImpactZip` is on), or delete the temp file
+/// immediately (when off).
+pub(super) fn finish_riff_zip(
+    ctx: &SharedContext,
+    shot_id: Option<String>,
+    zip_path: &std::path::Path,
+) {
+    if ctx.get_settings().video.save_impact_zip {
+        ctx.send(BackendCommand::ShotImpactZipReady {
+            shot_id,
+            path: zip_path.to_path_buf(),
+        });
+    } else {
+        let _ = std::fs::remove_file(zip_path);
     }
 }
 
@@ -1190,4 +1209,47 @@ fn temp_riff_paths(file_name: &str) -> (PathBuf, PathBuf) {
     let zip = std::env::temp_dir().join(format!("mlm2pro-riff-{pid}-{seq}-{safe}"));
     let work = std::env::temp_dir().join(format!("mlm2pro-riff-{pid}-{seq}.d"));
     (zip, work)
+}
+
+#[cfg(test)]
+mod finish_riff_zip_tests {
+    use super::*;
+    use crate::state::SharedContext;
+
+    #[test]
+    fn finish_riff_zip_keeps_when_on_and_deletes_when_off() {
+        let guard = crate::testdirs::TempDirGuard::new("finish-riff-zip");
+        let dir = guard.path().to_path_buf();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        // Every settings change mirrors itself to the backend; those commands
+        // are not what this test is about.
+        let drain = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<BackendCommand>| {
+            while rx.try_recv().is_ok() {}
+        };
+
+        // Off (the default): deletes the temp file, sends nothing.
+        let zip_off = dir.join("RIFF_off.zip");
+        std::fs::write(&zip_off, b"zip-off").unwrap();
+        ctx.update_settings(|s| s.video.save_impact_zip = false);
+        drain(&mut rx);
+        finish_riff_zip(&ctx, Some("shot-1".into()), &zip_off);
+        assert!(!zip_off.exists(), "temp zip must be deleted when off");
+        assert!(rx.try_recv().is_err(), "no command when off");
+
+        // On: leaves the temp file for the backend and emits ShotImpactZipReady.
+        let zip_on = dir.join("RIFF_on.zip");
+        std::fs::write(&zip_on, b"zip-on").unwrap();
+        ctx.update_settings(|s| s.video.save_impact_zip = true);
+        drain(&mut rx);
+        finish_riff_zip(&ctx, Some("shot-2".into()), &zip_on);
+        assert!(zip_on.exists(), "temp zip must stay until backend copies it");
+        match rx.try_recv().expect("expected ShotImpactZipReady") {
+            BackendCommand::ShotImpactZipReady { shot_id, path } => {
+                assert_eq!(shot_id.as_deref(), Some("shot-2"));
+                assert_eq!(path, zip_on);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

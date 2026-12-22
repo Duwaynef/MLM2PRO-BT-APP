@@ -2361,6 +2361,17 @@ fn build() -> Vec<Spec> {
             "Saves each shot's clip from the launch monitor.",
         ),
         spec(
+            "saveImpactZip",
+            "/Video/SaveImpactZip",
+            "Save impact zip",
+            Kind::Bool,
+            "video",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "Keeps the unit's impact data zip next to the shot's videos. Off saves space; on, each shot downloads one more file after its videos.",
+        ),
+        spec(
             "autoOpenReplay",
             "/Video/AutoOpenShotReplay",
             "Open after each shot",
@@ -3249,6 +3260,7 @@ pub static LAYOUT: [PageDef; 27] = [
             "",
             &[
                 "autoDownloadVideos",
+                "saveImpactZip",
                 "groupShotsBySession",
                 "dontKeepVideos",
                 "pruneVideosOnly",

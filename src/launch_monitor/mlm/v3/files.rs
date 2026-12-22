@@ -118,6 +118,83 @@ pub fn file_type_name(file_type: i32) -> &'static str {
     }
 }
 
+/// The moment the announced file's shot name marks, `None` when the path
+/// carries no unit shot name or the name's time cannot be read.
+///
+/// The V3 unit names a shot's files `<model>_<yymmdd>_<hhmmss>` — the RIF
+/// zip of shot `M2X_261222_161526` and the videos of the same stem — so the
+/// name ties every file of one shot together, whatever order the downloads
+/// land in. The two six-digit groups are the unit's local shot date and
+/// time; the app sets the unit's clock on connect, so they sit within a
+/// couple of seconds of the stored shot's record time.
+fn announced_shot_at(device_path: &str) -> Option<std::time::SystemTime> {
+    let name = announced_shot_name(device_path)?;
+    let parts: Vec<&str> = name.split('_').collect();
+    let date = *parts.get(1)?;
+    let time = *parts.get(2)?;
+    let num = |s: &str| s.parse::<u32>().ok();
+    let year = (2000 + num(&date[..2])?) as i32;
+    let month = num(&date[2..4])?;
+    let day = num(&date[4..6])?;
+    let hour = num(&time[..2])?;
+    let minute = num(&time[2..4])?;
+    let second = num(&time[4..6])?;
+    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, minute, second)?;
+    let local = naive.and_local_timezone(chrono::Local).single()?;
+    Some(std::time::SystemTime::from(local))
+}
+
+/// The unit's shot name in an announced device path, if it carries one: the
+/// first `<word>_<yymmdd>_<hhmmss>` token of the file name, then of its
+/// folder — e.g. `M2X_261222_161526` in `/userdata/riff/M2X_261222_161526.zip`.
+/// A file-kind suffix after the time (`_swing`, `_impact`) still matches.
+fn announced_shot_name(device_path: &str) -> Option<String> {
+    let mut segments = device_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty());
+    // The file name first (its extension simply ends the token), then the
+    // folder the file sits in.
+    if let Some(name) = segments.next_back().and_then(shot_name_token) {
+        return Some(name);
+    }
+    segments.next_back().and_then(shot_name_token)
+}
+
+/// The first `<word>_<six digits>_<six digits>[_<word>...]` token of a path
+/// segment. V2's `RIFF_<dd>_<mm>_<yyyy>...` stems and unit names without a
+/// shot time carry no such token, so they answer `None`.
+fn shot_name_token(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let token = &segment[start..i];
+        if is_unit_shot_name(token) {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+/// Whether a path token is a unit shot name: a word, the shot date, the shot
+/// time, and any number of further non-empty suffix words.
+fn is_unit_shot_name(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('_').collect();
+    let six_digits = |s: &str| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit());
+    parts.len() >= 3
+        && !parts[0].is_empty()
+        && six_digits(parts[1])
+        && six_digits(parts[2])
+        && parts[3..].iter().all(|p| !p.is_empty())
+}
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One announced download, as the queue worker takes it.
@@ -129,6 +206,11 @@ struct DownloadJob {
     ports: TransferPorts,
     /// This file's number in the run, for the trace ("file 3", ...).
     number: u64,
+    /// The moment the announced file's shot name marks (`M2X_261222_161526`
+    /// style names carry the unit's shot time). Resolved to the stored shot
+    /// when the download lands, so a zip that arrives after a later shot
+    /// still attaches to the shot its own name marks — never the newest one.
+    shot_at: Option<std::time::SystemTime>,
     /// Whose unit announced it: names the temporary clip.
     identity: V3Identity,
     /// Optional hook called on each chunk receive timeout.
@@ -140,11 +222,108 @@ struct DownloadJob {
 /// step numbers. Process-wide, like the download queue itself.
 static FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The download queue. One worker runs it, one download at a time and in the
-/// order they were announced: the unit serves a single client on the file
-/// channel, and a second connection restarts the first transfer.
-static QUEUE: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<DownloadJob>> =
-    std::sync::OnceLock::new();
+/// How many video jobs a pending zip may wait through before it runs anyway:
+/// videos always win the lane, but a zip must not starve while shots keep
+/// coming. Two videos per shot, so the wait spans at most four shots.
+const ZIP_AGE_LIMIT: usize = 8;
+
+/// Two-lane download queue: videos run before RIF impact zips, so a pending
+/// zip never delays the current shot's or the next shot's videos. FIFO order
+/// is preserved within each lane. A zip's wait is counted from its arrival
+/// and capped at [`ZIP_AGE_LIMIT`] video jobs, so it cannot starve while
+/// shots keep coming.
+struct QueueState<T> {
+    videos: std::collections::VecDeque<T>,
+    zips: std::collections::VecDeque<T>,
+    /// Video jobs served since the newest pending zip arrived.
+    videos_since_zip: usize,
+}
+
+impl<T> Default for QueueState<T> {
+    fn default() -> Self {
+        Self {
+            videos: std::collections::VecDeque::new(),
+            zips: std::collections::VecDeque::new(),
+            videos_since_zip: 0,
+        }
+    }
+}
+
+impl<T> QueueState<T> {
+    fn push(&mut self, item: T, is_zip: bool) {
+        if is_zip {
+            self.zips.push_back(item);
+            // The zip's wait runs from its arrival: a zip never overtakes a
+            // video that was queued before it.
+            self.videos_since_zip = 0;
+        } else {
+            self.videos.push_back(item);
+        }
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        if !self.videos.is_empty() {
+            if !self.zips.is_empty() && self.videos_since_zip >= ZIP_AGE_LIMIT {
+                // The zip has waited long enough: it runs between the videos
+                // it waited through and the ones still to come.
+                self.videos_since_zip = 0;
+                return self.zips.pop_front();
+            }
+            self.videos_since_zip = self.videos_since_zip.saturating_add(1);
+            return self.videos.pop_front();
+        }
+        // No video waiting: a zip runs at once.
+        if let Some(item) = self.zips.pop_front() {
+            self.videos_since_zip = 0;
+            return Some(item);
+        }
+        None
+    }
+}
+
+struct PriorityQueue {
+    inner: std::sync::Mutex<QueueState<DownloadJob>>,
+    notify: tokio::sync::Notify,
+}
+
+impl PriorityQueue {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(QueueState::default()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn push(&self, job: DownloadJob) {
+        let is_zip = job.file.file_type == FILE_TYPE_RIF;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(job, is_zip);
+        self.notify.notify_one();
+    }
+
+    fn take_next(&self) -> Option<DownloadJob> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    }
+
+    async fn pop(&self) -> DownloadJob {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(job) = self.take_next() {
+                return job;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The download queue. One worker runs it, one download at a time: the unit
+/// serves a single client on the file channel, and a second connection
+/// restarts the first transfer.
+static QUEUE: std::sync::OnceLock<std::sync::Arc<PriorityQueue>> = std::sync::OnceLock::new();
 
 /// The queue's worker runs on its own runtime, for the whole process. The
 /// offline tests each have a short-lived runtime, and a worker spawned on
@@ -152,9 +331,10 @@ static QUEUE: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<DownloadJob
 /// app this is one extra thread that only downloads ever wake.
 static WORKER_RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
 
-fn queue() -> &'static tokio::sync::mpsc::UnboundedSender<DownloadJob> {
+fn queue() -> &'static std::sync::Arc<PriorityQueue> {
     QUEUE.get_or_init(|| {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let q = std::sync::Arc::new(PriorityQueue::new());
+        let worker_q = std::sync::Arc::clone(&q);
         let rt = WORKER_RT.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -163,11 +343,12 @@ fn queue() -> &'static tokio::sync::mpsc::UnboundedSender<DownloadJob> {
                 .expect("the download worker runtime")
         });
         rt.spawn(async move {
-            while let Some(job) = rx.recv().await {
+            loop {
+                let job = worker_q.pop().await;
                 run_download(job).await;
             }
         });
-        tx
+        q
     })
 }
 
@@ -206,13 +387,22 @@ pub fn handle_file_ready(
     let number = FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let about = format!("{} ({})", file.device_path, file_type_name(file.file_type));
     let step = trace.step(&format!("file {number}"));
+    let settings = ctx.get_settings();
+    let is_rif = file.file_type == FILE_TYPE_RIF;
     match file.file_type {
-        FILE_TYPE_SWING_VIDEO | FILE_TYPE_IMPACT_VIDEO => {}
+        FILE_TYPE_SWING_VIDEO | FILE_TYPE_IMPACT_VIDEO => {
+            if !settings.video.auto_download_shot_videos {
+                step.skip_with(format!("{about}; automatic shot video downloads are disabled"));
+                return;
+            }
+        }
         FILE_TYPE_RIF => {
-            step.ok_with(format!(
-                "{about}; RIF files are not downloaded by this app yet"
-            ));
-            return;
+            if !settings.video.save_impact_zip {
+                step.ok_with(format!(
+                    "{about}; RIF files are not downloaded by this app yet"
+                ));
+                return;
+            }
         }
         other => {
             step.ok_with(format!(
@@ -221,19 +411,37 @@ pub fn handle_file_ready(
             return;
         }
     }
-    if !ctx.get_settings().video.auto_download_shot_videos {
-        step.skip_with(format!("{about}; automatic shot video downloads are disabled"));
-        return;
-    }
     if ip.trim().is_empty() {
         step.fail(format!("{about}; no unit address is known"));
         return;
     }
-    step.ok_with(format!(
-        "{about}; {} fps, shot frame {}, shot number {:?}",
-        file.fps, file.shot_frame, file.shot_number
-    ));
-    download(ctx, identity, &trace, ip, &file, ports, number, on_chunk_timeout);
+    if is_rif {
+        step.ok_with(format!(
+            "{about}; queued after shot videos, shot number {:?}",
+            file.shot_number
+        ));
+    } else {
+        step.ok_with(format!(
+            "{about}; {} fps, shot frame {}, shot number {:?}",
+            file.fps, file.shot_frame, file.shot_number
+        ));
+    }
+    // The shot identity of this very announcement: the moment its shot name
+    // marks. Resolved to the stored shot when the download lands — a zip or
+    // video announced for an earlier shot must not attach to a shot that was
+    // hit in the meantime, so nothing here guesses the newest one.
+    let shot_at = announced_shot_at(&file.device_path);
+    download(
+        ctx,
+        identity,
+        &trace,
+        ip,
+        &file,
+        ports,
+        number,
+        shot_at,
+        on_chunk_timeout,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -245,6 +453,7 @@ fn download(
     file: &AnnouncedFile,
     ports: TransferPorts,
     number: u64,
+    shot_at: Option<std::time::SystemTime>,
     on_chunk_timeout: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) {
     // The download runs through the shared MLM2PRO chunk code. Its own lines
@@ -260,12 +469,11 @@ fn download(
         file: file.clone(),
         ports,
         number,
+        shot_at,
         identity,
         on_chunk_timeout,
     };
-    if queue().send(job).is_err() {
-        trace.note("the file queue is closed; the download was dropped");
-    }
+    queue().push(job);
 }
 
 /// The attempt's trace as the chunk code's line sink: every line the shared
@@ -299,9 +507,11 @@ async fn run_download(job: DownloadJob) {
         file,
         ports,
         number,
+        shot_at,
         identity,
         on_chunk_timeout,
     } = job;
+    let is_rif = file.file_type == FILE_TYPE_RIF;
     let step = trace.step(&format!("file {number} download"));
     let started = Instant::now();
     let dest = temp_clip_path(identity, &file.device_path);
@@ -322,26 +532,49 @@ async fn run_download(job: DownloadJob) {
     let elapsed = started.elapsed().as_millis();
     match fetched {
         Ok(download) => {
+            let kbps = if elapsed > 0 {
+                (download.bytes as f64 / 1024.0) / (elapsed as f64 / 1000.0)
+            } else {
+                0.0
+            };
             step.ok_with(format!(
-                "{} bytes in {elapsed} ms, checksum verified",
+                "{} bytes in {elapsed} ms ({kbps:.1} KB/s), checksum verified",
                 download.bytes
             ));
-            ctx.send(BackendCommand::ShotClipReady(ShotClipDownload {
-                // Shot Vision is the swing video, Impact Vision the impact
-                // video; the shot store attaches them to the newest shot.
-                angle: Some(match file.file_type {
-                    FILE_TYPE_SWING_VIDEO => SWING_ANGLE,
-                    _ => IMPACT_ANGLE,
-                }),
-                shot_id: None,
-                ..download
-            }));
+            // The identity of this very announcement — its shot name's moment
+            // — resolved to the stored shot now, not guessed from whichever
+            // shot is newest when the download lands.
+            let shot_id = shot_at.and_then(|at| ctx.find_shot_near(at));
+            if is_rif {
+                // A zip with no shot to attach to is never attached to the
+                // newest one: the backend logs it and deletes the temp file.
+                ctx.send(BackendCommand::ShotImpactZipReady {
+                    shot_id,
+                    path: download.path,
+                });
+            } else {
+                ctx.send(BackendCommand::ShotClipReady(ShotClipDownload {
+                    // Shot Vision is the swing video, Impact Vision the impact
+                    // video. `None` (no shot name to resolve) keeps the old
+                    // behaviour: the store attaches them to the newest shot.
+                    angle: Some(match file.file_type {
+                        FILE_TYPE_SWING_VIDEO => SWING_ANGLE,
+                        _ => IMPACT_ANGLE,
+                    }),
+                    shot_id,
+                    ..download
+                }));
+            }
         }
         Err(e) => {
             step.fail(format!("after {elapsed} ms: {e:#}"));
-            // The clip will not arrive after all: the shot reads as not
-            // received instead of waiting for ever.
-            ctx.mark_shot_video_failed_by_number(number);
+            // A failed RIF zip must never mark the shot's videos failed or
+            // touch its clips.
+            if !is_rif {
+                // The clip will not arrive after all: the shot reads as not
+                // received instead of waiting for ever.
+                ctx.mark_shot_video_failed_by_number(number);
+            }
         }
     }
 }
@@ -429,5 +662,111 @@ mod tests {
         let xpro = name(V3Identity::Mlm2xPro);
         assert!(pro.starts_with("mlm2pro-shot-"), "{pro}");
         assert!(xpro.starts_with("mlm2xpro-shot-"), "{xpro}");
+    }
+
+    #[test]
+    fn priority_queue_serves_videos_before_pending_zips() {
+        let mut q = QueueState::default();
+        // Shot 1 zip queued before shot 2's videos arrive.
+        q.push("shot1-zip", true);
+        q.push("shot2-swing", false);
+        q.push("shot2-impact", false);
+        q.push("shot2-zip", true);
+        q.push("shot3-swing", false);
+
+        let mut order = Vec::new();
+        while let Some(item) = q.pop() {
+            order.push(item);
+        }
+        assert_eq!(
+            order,
+            vec![
+                "shot2-swing",
+                "shot2-impact",
+                "shot3-swing",
+                "shot1-zip",
+                "shot2-zip",
+            ]
+        );
+    }
+
+    /// A pending zip never overtakes a video that is already queued — but it
+    /// also cannot starve while shots keep coming: after [`ZIP_AGE_LIMIT`]
+    /// video jobs since its arrival it runs anyway.
+    #[test]
+    fn a_pending_zip_waits_for_videos_but_cannot_starve() {
+        let mut q = QueueState::default();
+        // Videos already queued keep their place ahead of the zip.
+        q.push(String::from("v1"), false);
+        q.push(String::from("v2"), false);
+        q.push(String::from("the-zip"), true);
+        // Twelve more videos keep coming while the zip waits.
+        for i in 0..12 {
+            q.push(format!("w{i}"), false);
+        }
+        let mut order = Vec::new();
+        while let Some(item) = q.pop() {
+            order.push(item);
+        }
+        assert_eq!(order[0], "v1", "queued videos keep their place: {order:?}");
+        assert_eq!(order[1], "v2", "queued videos keep their place: {order:?}");
+        let zip_at = order
+            .iter()
+            .position(|item| *item == "the-zip")
+            .expect("the zip runs");
+        assert_eq!(
+            zip_at, ZIP_AGE_LIMIT,
+            "the zip runs after {ZIP_AGE_LIMIT} videos of its own wait: {order:?}"
+        );
+        assert_eq!(
+            order.iter().filter(|item| item.starts_with('w')).count(),
+            12,
+            "every video still runs: {order:?}"
+        );
+    }
+
+    /// The unit's shot name in an announced path, and the moment it marks.
+    #[test]
+    fn the_announced_shot_name_maps_to_its_moment() {
+        let moment = |y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32| {
+            let naive = chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, s)
+                .unwrap();
+            std::time::SystemTime::from(
+                naive
+                    .and_local_timezone(chrono::Local)
+                    .single()
+                    .unwrap(),
+            )
+        };
+        // The RIF zip of a shot: the name is the file stem.
+        assert_eq!(
+            announced_shot_at("/userdata/riff/M2X_261222_161526.zip"),
+            Some(moment(2026, 12, 22, 16, 15, 26))
+        );
+        // The same shot's video carries the name as a prefix.
+        assert_eq!(
+            announced_shot_at("/userdata/riff/M2P_261222_161526_swing.mp4"),
+            Some(moment(2026, 12, 22, 16, 15, 26))
+        );
+        // A shot folder names its files too.
+        assert_eq!(
+            announced_shot_at("/userdata/shots/M2X_261222_161526/impact.mp4"),
+            Some(moment(2026, 12, 22, 16, 15, 26))
+        );
+        // V2's RIFF stems and plain unit names carry no shot time.
+        assert_eq!(
+            announced_shot_at("/userdata/riff/RIFF_18_12_2026_23_10_31.zip"),
+            None
+        );
+        assert_eq!(
+            announced_shot_at("/userdata/videos/MLM2-M2X00E2ETEST01_swing.mp4"),
+            None
+        );
+        assert_eq!(announced_shot_at("/userdata/riff/riff.zip"), None);
+        // A name whose time cannot be read marks nothing: month 13, hour 25.
+        assert_eq!(announced_shot_at("/userdata/riff/M2X_261322_161526.zip"), None);
+        assert_eq!(announced_shot_at("/userdata/riff/M2X_261222_251526.zip"), None);
     }
 }

@@ -100,6 +100,11 @@ pub struct StoredShot {
     /// sources — and those keep the middle-frame estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swing_impact_frame: Option<u32>,
+    /// Impact data zip (`<shot-id>_impact.zip` grouped, `impact.zip` ungrouped),
+    /// saved when `Video.SaveImpactZip` is on. Older files carry no such key
+    /// and read as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_zip: Option<String>,
     /// The shot lies in the folder of its session. Follows from where it was
     /// found, so it is not stored.
     #[serde(skip)]
@@ -124,6 +129,7 @@ impl StoredShot {
             grouped: false,
             video: VideoFlag::None,
             swing_impact_frame: None,
+            impact_zip: None,
         }
     }
 
@@ -386,12 +392,17 @@ pub fn delete_shots(shots: &Path, victims: &[StoredShot]) -> usize {
         // The metadata last, so that a shot stays listed until its clips are gone.
         let gone = if shot.grouped {
             let dir = shot.dir(shots);
-            let clips = [&shot.angle1, &shot.angle2].into_iter().flatten();
-            clips
+            let files = [&shot.angle1, &shot.angle2, &shot.impact_zip]
+                .into_iter()
+                .flatten()
                 .filter(|name| is_safe_clip_name(name))
                 .map(|name| dir.join(name))
-                .filter(|clip| clip.exists())
-                .all(|clip| std::fs::remove_file(clip).is_ok())
+                .chain(std::iter::once(crate::impact_overlay::side_car_path(
+                    shots, shot,
+                )));
+            files
+                .filter(|path| path.exists())
+                .all(|path| std::fs::remove_file(path).is_ok())
                 && std::fs::remove_file(shot.meta_path(shots)).is_ok()
         } else {
             std::fs::remove_dir_all(shot.dir(shots)).is_ok()
@@ -437,7 +448,9 @@ impl RetentionReport {
 pub fn remove_all_videos(shots: &Path, keep_session: Option<&str>) -> usize {
     let mut removed = 0;
     for mut shot in load_shots(shots) {
-        if shot.video_count() == 0 || keep_session.is_some_and(|k| shot.session == k) {
+        if (shot.video_count() == 0 && shot.impact_zip.is_none())
+            || keep_session.is_some_and(|k| shot.session == k)
+        {
             continue;
         }
         removed += usize::from(strip_videos(shots, &mut shot));
@@ -445,12 +458,15 @@ pub fn remove_all_videos(shots: &Path, keep_session: Option<&str>) -> usize {
     removed
 }
 
-/// Delete one shot's clip files and forget their names. Returns whether
-/// the shot ended without clips.
+/// Delete one shot's clip files and impact zip, and forget their names.
+/// Returns whether the shot ended without clips.
 fn strip_videos(shots: &Path, shot: &mut StoredShot) -> bool {
     let dir = shot.dir(shots);
     let mut all_gone = true;
-    for name in [&shot.angle1, &shot.angle2].into_iter().flatten() {
+    for name in [&shot.angle1, &shot.angle2, &shot.impact_zip]
+        .into_iter()
+        .flatten()
+    {
         if !is_safe_clip_name(name) {
             continue;
         }
@@ -466,6 +482,7 @@ fn strip_videos(shots: &Path, shot: &mut StoredShot) -> bool {
     }
     shot.angle1 = None;
     shot.angle2 = None;
+    shot.impact_zip = None;
     shot.swing_impact_frame = None;
     shot.angle2_clip_fps = None;
     if shot.video == VideoFlag::Expected {
@@ -561,7 +578,7 @@ pub fn apply_retention(
     for (_, mut list) in doomed {
         if videos_only {
             for shot in list.iter_mut() {
-                if shot.video_count() > 0 {
+                if shot.video_count() > 0 || shot.impact_zip.is_some() {
                     report.videos_removed += usize::from(strip_videos(shots, shot));
                 }
             }
@@ -576,10 +593,15 @@ pub fn apply_retention(
     report
 }
 
-/// Bytes of the clip files alone of these shots.
+/// Bytes of the clip files (and impact zip) alone of these shots.
 fn video_bytes(shots: &Path, list: &[StoredShot]) -> u64 {
     list.iter()
-        .flat_map(|s| [1, 2].into_iter().filter_map(|slot| shot_video_path(shots, s, slot)))
+        .flat_map(|s| {
+            [1, 2]
+                .into_iter()
+                .filter_map(|slot| shot_video_path(shots, s, slot))
+                .chain(shot_impact_zip_path(shots, s))
+        })
         .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
         .sum()
 }
@@ -590,12 +612,14 @@ fn round_bytes(shots: &Path, list: &[StoredShot]) -> u64 {
     let mut total = 0;
     for s in list {
         if s.grouped {
-            // Clips and metadata inside the session folder.
+            // Clips, impact zip, overlay sidecar and metadata inside the session folder.
             total += [1, 2]
                 .into_iter()
                 .filter_map(|slot| shot_video_path(shots, s, slot))
+                .chain(shot_impact_zip_path(shots, s))
                 .map(size)
                 .sum::<u64>()
+                + size(crate::impact_overlay::side_car_path(shots, s))
                 + size(s.meta_path(shots));
         } else {
             total += tree_size(&s.dir(shots));
@@ -668,7 +692,12 @@ fn summarize(shots: &Path, id: String, stored: &[StoredShot]) -> (i64, SessionSu
     let files = stored.iter().flat_map(|s| {
         let clips = [1, 2].into_iter();
         let clips = clips.filter_map(|slot| shot_video_path(shots, s, slot));
-        clips.chain([s.meta_path(shots)])
+        clips
+            .chain(shot_impact_zip_path(shots, s))
+            .chain([
+                crate::impact_overlay::side_car_path(shots, s),
+                s.meta_path(shots),
+            ])
     });
     let summary = SessionSummary {
         label: if first.session.is_empty() {
@@ -795,6 +824,51 @@ fn is_safe_clip_name(name: &str) -> bool {
     )
 }
 
+/// Copy a shot's impact data zip into the shot's folder as `impact.zip`
+/// (or `<shot-id>_impact.zip` in a session folder), atomically via `.part`.
+/// Returns the stored file name, or `Ok(None)` if one is already attached.
+/// The `.part` file is removed on every failure path: nothing of a failed
+/// attach is left in `shots/`.
+pub fn attach_shot_impact_zip(
+    shots: &Path,
+    stored: &mut StoredShot,
+    cache_zip: &Path,
+) -> Result<Option<String>, String> {
+    if stored.impact_zip.is_some() {
+        return Ok(None);
+    }
+    if !cache_zip.is_file() {
+        return Err(format!("{} is not a file", cache_zip.display()));
+    }
+    let dir = stored.dir(shots);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let file_name = if stored.grouped {
+        format!("{}_impact.zip", stored.id)
+    } else {
+        "impact.zip".to_string()
+    };
+    let dest_path = dir.join(&file_name);
+    let temp_path = dir.join(format!("{file_name}.part"));
+    let copied = std::fs::copy(cache_zip, &temp_path);
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("copy into {} failed: {e}", dir.display()));
+    }
+    if let Err(e) = std::fs::rename(&temp_path, &dest_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("rename into {} failed: {e}", dir.display()));
+    }
+    let mut updated = stored.clone();
+    updated.impact_zip = Some(file_name.clone());
+    if let Err(e) = save_shot(shots, &updated) {
+        let _ = std::fs::remove_file(&dest_path);
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    *stored = updated;
+    Ok(Some(file_name))
+}
+
 /// Resolve the local path of one attached angle clip.
 pub fn shot_video_path(shots: &Path, stored: &StoredShot, slot: u8) -> Option<PathBuf> {
     let name = match slot {
@@ -802,6 +876,16 @@ pub fn shot_video_path(shots: &Path, stored: &StoredShot, slot: u8) -> Option<Pa
         2 => stored.angle2.as_deref()?,
         _ => return None,
     };
+    if !is_safe_clip_name(name) {
+        return None;
+    }
+    let path = stored.dir(shots).join(name);
+    path.is_file().then_some(path)
+}
+
+/// Resolve the local path of the shot's saved impact zip, if present.
+pub fn shot_impact_zip_path(shots: &Path, stored: &StoredShot) -> Option<PathBuf> {
+    let name = stored.impact_zip.as_deref()?;
     if !is_safe_clip_name(name) {
         return None;
     }
@@ -1515,5 +1599,75 @@ mod tests {
         assert!(!id_carries_number(&id, 8));
         // A collision suffix does not change the number the id carries.
         assert!(id_carries_number(&format!("{id}-1"), 7));
+    }
+
+    #[test]
+    fn impact_zip_and_overlay_delete_strip_and_bytes_grouped_and_ungrouped() {
+        for grouped in [true, false] {
+            let (_keep, dir) = temp_shots_dir(if grouped { "zip-grouped" } else { "zip-ungrouped" });
+            let shots = shots_dir(&dir);
+            let mut stored = sample_shot(1, 0).in_session("session-20261222-120000", grouped);
+            save_shot(&shots, &stored).expect("save");
+
+            let clip_src = dir.join("src.mp4");
+            std::fs::write(&clip_src, vec![1u8; 100]).unwrap();
+            let zip_src = dir.join("src.zip");
+            std::fs::write(&zip_src, vec![2u8; 250]).unwrap();
+
+            attach_shot_video(&shots, &mut stored, 30, &clip_src, Some(1), None)
+                .unwrap()
+                .expect("clip attached");
+            let zip_name = attach_shot_impact_zip(&shots, &mut stored, &zip_src)
+                .unwrap()
+                .expect("zip attached");
+            if grouped {
+                assert_eq!(zip_name, format!("{}_impact.zip", stored.id));
+            } else {
+                assert_eq!(zip_name, "impact.zip");
+            }
+            let zip_path = shot_impact_zip_path(&shots, &stored).expect("zip path exists");
+            assert!(zip_path.is_file());
+
+            // Saving again does not overwrite.
+            assert_eq!(attach_shot_impact_zip(&shots, &mut stored, &zip_src).unwrap(), None);
+
+            // Overlay sidecar (impact.json / <id>_impact.json).
+            let overlay = crate::impact_overlay::ImpactOverlay::default();
+            crate::impact_overlay::save(&shots, &stored, &overlay).expect("overlay save");
+            let overlay_path = crate::impact_overlay::side_car_path(&shots, &stored);
+            assert!(overlay_path.is_file());
+            let overlay_len = std::fs::metadata(&overlay_path).unwrap().len();
+
+            // Accounting includes clip + zip (+ overlay for round_bytes and session summary).
+            assert_eq!(video_bytes(&shots, std::slice::from_ref(&stored)), 100 + 250);
+            let meta_len = std::fs::metadata(stored.meta_path(&shots)).unwrap().len();
+            let rb = round_bytes(&shots, std::slice::from_ref(&stored));
+            assert_eq!(rb, 100 + 250 + overlay_len + meta_len);
+
+            let sessions = list_sessions(&shots);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].bytes, 100 + 250 + overlay_len + meta_len);
+
+            // Strip videos removes both clip and impact.zip, keeps metadata.
+            assert_eq!(remove_all_videos(&shots, None), 1);
+            let reloaded = load_shots(&shots).into_iter().next().unwrap();
+            assert!(reloaded.angle1.is_none());
+            assert!(reloaded.impact_zip.is_none());
+            assert!(!zip_path.exists());
+
+            // Full delete removes overlay sidecar and zip too.
+            let mut stored2 = sample_shot(2, 10).in_session("session-20261222-120000", grouped);
+            save_shot(&shots, &stored2).expect("save2");
+            let zip2 = attach_shot_impact_zip(&shots, &mut stored2, &zip_src)
+                .unwrap()
+                .expect("zip2");
+            let zip2_path = stored2.dir(&shots).join(&zip2);
+            crate::impact_overlay::save(&shots, &stored2, &overlay).expect("overlay2");
+            let overlay2_path = crate::impact_overlay::side_car_path(&shots, &stored2);
+            assert!(zip2_path.is_file() && overlay2_path.is_file());
+            assert_eq!(delete_shots(&shots, &[stored2]), 1);
+            assert!(!zip2_path.exists());
+            assert!(!overlay2_path.exists());
+        }
     }
 }

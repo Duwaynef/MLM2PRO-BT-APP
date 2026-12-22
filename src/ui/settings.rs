@@ -4133,6 +4133,7 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     // Video (preserve alignment_overlay_enabled; alignment_gate_enabled is
     // applied by the Alignment section as soon as it is toggled)
     target.video.auto_download_shot_videos = draft.video.auto_download_shot_videos;
+    target.video.save_impact_zip = draft.video.save_impact_zip;
     target.video.auto_open_shot_replay = draft.video.auto_open_shot_replay;
     target.video.auto_load_shot_history = draft.video.auto_load_shot_history;
     target.video.group_shots_by_session = draft.video.group_shots_by_session;
@@ -4818,6 +4819,7 @@ mod tests {
             &["Save Each Session in Its Own Folder", "Load Previous Shots on Startup"],
             &[
                 "Automatically Download Shot Videos",
+                "Save the Impact Zip with Each Shot",
                 "Require Alignment Before Session",
                 "Keep Alignment Level Sensor Active",
                 "Reduce Live Video Quality (Slow Computers)",
@@ -5087,8 +5089,9 @@ mod tests {
     /// on the Video page, next to the replay options.
     #[test]
     fn the_rapsodo_video_rows_live_in_the_shot_videos_section() {
-        const MOVED: [&str; 3] = [
+        const MOVED: [&str; 4] = [
             "Automatically Download Shot Videos",
+            "Save the Impact Zip with Each Shot",
             "Reduce Live Video Quality (Slow Computers)",
             "Require Alignment Before Session",
         ];

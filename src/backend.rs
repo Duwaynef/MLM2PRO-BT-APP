@@ -765,6 +765,12 @@ async fn run_with_registry(
             // Drivers normally deliver clips as `MonitorEvent::ShotClipReady`;
             // this keeps a direct send working the same way.
             BackendCommand::ShotClipReady(clip) => handle_shot_clip_ready(&ctx, clip),
+            BackendCommand::ShotImpactZipReady { shot_id, path } => {
+                let ctx = ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    ctx.attach_shot_impact_zip(shot_id.as_deref(), &path);
+                });
+            }
             BackendCommand::RefreshSessions => {
                 let ctx = ctx.clone();
                 tokio::task::spawn_blocking(move || ctx.refresh_sessions());

@@ -37,6 +37,13 @@ pub const RELAYED_RESULT: &str = "Relayed";
 /// Cap the in-memory shot tables; disk (`shots/`) remains the source of truth.
 const MAX_IN_MEMORY_SHOTS: usize = 500;
 
+/// How far an announced file's shot-name moment may sit from a stored shot's
+/// record time for [`SharedContext::find_shot_near`] to call them the same
+/// shot: the unit's clock is set from this computer on connect and a shot is
+/// recorded seconds after it was hit, so a minute and a half is generous —
+/// and the closest shot within it still wins.
+const ANNOUNCED_SHOT_WINDOW: i64 = 90;
+
 /// A dismissible warning notice about an unstable USB or Wi-Fi launch
 /// monitor connection. Cleared if the connection mode changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +306,14 @@ pub enum BackendCommand {
     /// [`VideoSettings::auto_open_shot_replay`](crate::settings::VideoSettings::auto_open_shot_replay)
     /// is on. Drivers emit this through their monitor event channel.
     ShotClipReady(ShotClipDownload),
+    /// A shot's impact data zip was downloaded to `path` (a temporary file).
+    /// The backend copies it into the shot store beside the shot's clips and
+    /// deletes the temporary file either way. Never affects video flags or
+    /// opens replay.
+    ShotImpactZipReady {
+        shot_id: Option<String>,
+        path: std::path::PathBuf,
+    },
     /// List the stored sessions in [`UiState::sessions`].
     RefreshSessions,
     /// Show a stored session in the shot list, or the live list for `None`.
@@ -1903,6 +1918,28 @@ impl SharedContext {
         })
     }
 
+    /// Id of this session's stored shot whose record time sits closest to
+    /// `at`, within [`ANNOUNCED_SHOT_WINDOW`] — the shot an announced file's
+    /// name marks (the unit names a shot's files with its own shot time).
+    /// `None` when no shot of this session is close enough: the caller then
+    /// has no identity to attach to — a clip falls back to the newest shot,
+    /// an impact zip is dropped, never attached to a guessed one.
+    pub fn find_shot_near(&self, at: std::time::SystemTime) -> Option<String> {
+        let at = at
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(i64::MIN);
+        self.read_ui(|ui| {
+            let live = ui.live_store.as_ref().unwrap_or(&ui.shot_store);
+            live.iter()
+                .filter(|s| s.session == *self.session_id)
+                .filter(|s| s.shot.result != RELAYED_RESULT)
+                .filter(|s| (s.created_at - at).unsigned_abs() <= ANNOUNCED_SHOT_WINDOW.unsigned_abs())
+                .min_by_key(|s| (s.created_at - at).unsigned_abs())
+                .map(|s| s.id.clone())
+        })
+    }
+
     /// Attach a freshly downloaded shot clip to the shot `shot_id` of this
     /// session, or its newest one (the slot `angle` names, or the first free one), serialized via
     /// `shot_store_io` so concurrent dual-angle downloads never overwrite each
@@ -1977,6 +2014,61 @@ impl SharedContext {
         };
         self.show_updated_shot(stored);
         self.discard_temp_clip(clip);
+        if attached.is_some() {
+            self.apply_retention_locked(false, false);
+        }
+        attached
+    }
+
+    /// Attach a shot's impact data zip to the shot identified by `shot_id`
+    /// in this session. Never guesses the newest shot when `shot_id` is
+    /// `None`, and never touches video flags or clips. Always deletes the
+    /// temporary file `zip`.
+    pub fn attach_shot_impact_zip(&self, shot_id: Option<&str>, zip: &Path) -> Option<String> {
+        let Some(shot_id) = shot_id else {
+            self.logger.warn(
+                "ShotStore: impact zip arrived with no shot to attach to (its name \
+                 resolved to nothing - ignored)",
+            );
+            self.discard_temp_clip(zip);
+            return None;
+        };
+        // Pending shot writes land first: the lists and the disk must not
+        // be worked on while a queued write is still coming.
+        self.drain_shot_store();
+        let _io = self.shot_store_io.lock().unwrap_or_else(|e| e.into_inner());
+        let shots_dir = self.shots_dir();
+        let mut shots = shot_store::load_shots(&shots_dir);
+        let Some(stored) = shots
+            .iter_mut()
+            .find(|s| s.session == *self.session_id && s.id == shot_id)
+        else {
+            self.logger.warn(format!(
+                "ShotStore: impact zip arrived for unknown shot {shot_id} (ignored)"
+            ));
+            self.discard_temp_clip(zip);
+            return None;
+        };
+        let attached = match shot_store::attach_shot_impact_zip(&shots_dir, stored, zip) {
+            Ok(Some(name)) => {
+                self.logger
+                    .info(format!("ShotStore: attached {name} to shot {}", stored.id));
+                Some(stored.id.clone())
+            }
+            Ok(None) => {
+                self.logger.info(format!(
+                    "ShotStore: shot {} already has an impact zip (ignored)",
+                    stored.id
+                ));
+                None
+            }
+            Err(e) => {
+                self.logger.error(format!("ShotStore: {e}"));
+                None
+            }
+        };
+        self.show_updated_shot(stored);
+        self.discard_temp_clip(zip);
         if attached.is_some() {
             self.apply_retention_locked(false, false);
         }
@@ -2778,6 +2870,68 @@ mod tests {
         assert_eq!(ctx.attach_shot_video(Some("gone"), 40, &clip, Some(1), None, None), None);
         assert!(!clip.exists());
         assert_eq!(videos(&ctx.latest_shot_id().unwrap()), 0);
+    }
+
+    /// An impact zip goes to the shot its name marks, not to the newest one:
+    /// a later shot recorded before the zip lands must not steal it, and a
+    /// zip with no shot to attach to is deleted, never attached anywhere.
+    #[test]
+    fn an_impact_zip_goes_to_the_shot_its_name_marks() {
+        let (_guard, ctx, dir) = test_ctx("zip-name");
+        // Shot A is recorded; its announced name marks this moment...
+        ctx.record_shot(sample_record(1));
+        ctx.drain_shot_store();
+        let first = ctx.latest_shot_id().expect("recorded");
+        let created = ctx
+            .read_ui(|ui| ui.shot_store.iter().find(|s| s.id == first).map(|s| s.created_at))
+            .expect("A stored");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(created as u64);
+        // ...and then shot B: B is the newest shot when the zip lands.
+        std::thread::sleep(Duration::from_millis(1100));
+        ctx.record_shot(sample_record(2));
+        ctx.drain_shot_store();
+        let newest = ctx.latest_shot_id().expect("recorded");
+        assert_ne!(newest, first, "B is the newest shot");
+
+        // The name marks A, not the newest one.
+        assert_eq!(
+            ctx.find_shot_near(at).as_deref(),
+            Some(first.as_str()),
+            "the closest shot within the window wins"
+        );
+        let zip = dir.join("impact-src.zip");
+        std::fs::write(&zip, b"zip-bytes").unwrap();
+        let attached = ctx.attach_shot_impact_zip(ctx.find_shot_near(at).as_deref(), &zip);
+        assert_eq!(attached.as_deref(), Some(first.as_str()));
+        ctx.drain_shot_store();
+
+        let stored = shot_store::load_shots(&ctx.shots_dir());
+        let a = stored.iter().find(|s| s.id == first).expect("A stored");
+        let b = stored.iter().find(|s| s.id == newest).expect("B stored");
+        let zip_name = format!("{first}_impact.zip");
+        assert_eq!(a.impact_zip.as_deref(), Some(zip_name.as_str()));
+        assert!(ctx.shots_dir().join(&*ctx.session_id).join(&zip_name).is_file());
+        assert!(b.impact_zip.is_none(), "the newest shot keeps no zip");
+        assert!(!zip.exists(), "the temporary zip is deleted");
+
+        // A moment no shot of the session is close to marks nothing...
+        let far = at + Duration::from_secs((ANNOUNCED_SHOT_WINDOW + 10) as u64);
+        assert_eq!(ctx.find_shot_near(far), None);
+        // ...and a zip with no shot to attach to is deleted, not attached.
+        let orphan = dir.join("orphan.zip");
+        std::fs::write(&orphan, b"x").unwrap();
+        assert_eq!(ctx.attach_shot_impact_zip(None, &orphan), None);
+        assert!(!orphan.exists());
+        // An older session's shot at the same moment is never picked, even
+        // when it is the first one in the list.
+        let old = StoredShot::new("shot-old".into(), at, sample_record(9))
+            .in_session("older-session", true);
+        shot_store::save_shot(&ctx.shots_dir(), &old).unwrap();
+        ctx.update_ui(|ui| {
+            let list = Arc::make_mut(&mut ui.shot_store);
+            list.insert(0, old);
+        });
+        assert_eq!(ctx.find_shot_near(at).as_deref(), Some(first.as_str()));
     }
 
     fn sample_putt(num: i32) -> ShotRecord {

@@ -1451,6 +1451,10 @@ pub struct VideoSettings {
     /// Fetch each shot's video over `ZMQFileTransfer` as soon as `9012`
     /// `MLMFileReady` arrives.
     pub auto_download_shot_videos: bool,
+    /// Keep the unit's impact data zip (`RIF`) next to each shot's videos.
+    /// Off by default to save disk space; when on, each shot downloads one
+    /// more file after its videos.
+    pub save_impact_zip: bool,
     /// Decode the live camera pictures smaller and less often, for slow
     /// computers. Shot replays are not affected.
     pub reduce_live_video: bool,
@@ -1886,6 +1890,7 @@ impl Default for VideoSettings {
             show_clubhead_overlay: false,
             alignment_gate_enabled: true,
             auto_download_shot_videos: true,
+            save_impact_zip: false,
             reduce_live_video: false,
             auto_load_shot_history: false,
             group_shots_by_session: true,
@@ -2722,6 +2727,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/Video/AlignmentGateEnabled" => "Require Alignment Before Session",
         "/Video/AutoResumeTiltStream" => "Keep Alignment Level Sensor Active",
         "/Video/AutoDownloadShotVideos" => "Automatically Download Shot Videos",
+        "/Video/SaveImpactZip" => "Save the Impact Zip with Each Shot",
         "/Video/AutoOpenShotReplay" => "After Each Shot",
         "/Video/AutoLoadShotHistory" => "Load Previous Shots on Startup",
         "/Video/GroupShotsBySession" => "Save Each Session in Its Own Folder",
@@ -3283,6 +3289,7 @@ pub(crate) mod distinctive {
         s.video.alignment_gate_enabled = false;
         s.video.optimizer_enabled = true;
         s.video.auto_download_shot_videos = false;
+        s.video.save_impact_zip = true;
         s.video.reduce_live_video = true;
         s.video.auto_open_shot_replay = false;
         s.video.auto_load_shot_history = true;
@@ -4969,6 +4976,21 @@ mod tests {
         // An old file without the keys keeps everything.
         let old: VideoSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(old, VideoSettings::default());
+        assert!(!old.save_impact_zip);
+    }
+
+    #[test]
+    fn save_impact_zip_defaults_false_and_round_trips() {
+        let d = VideoSettings::default();
+        assert!(!d.save_impact_zip);
+        let mut custom = AppSettings::default();
+        custom.video.save_impact_zip = true;
+        let json = serde_json::to_value(&custom).unwrap();
+        assert_eq!(json["Video"]["SaveImpactZip"], true);
+        let back: VideoSettings = serde_json::from_value(json["Video"].clone()).unwrap();
+        assert!(back.save_impact_zip);
+        let old: VideoSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.save_impact_zip);
     }
 
     #[test]
@@ -5002,6 +5024,7 @@ mod tests {
             "/Video/MaxSavedRounds",
             "/Video/MaxStorageMb",
             "/Video/PruneVideosOnly",
+            "/Video/SaveImpactZip",
             // The scrub preload mode arrived later; the old file keeps the
             // default, which is today's behaviour.
             "/Video/PreloadMode",

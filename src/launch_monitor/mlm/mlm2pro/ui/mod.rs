@@ -50,6 +50,7 @@ const SECTIONS: [MonitorSettingsSection; 3] = [
         placement: SectionPlacement::AfterVideo,
         restore: &[
             "/Video/AutoDownloadShotVideos",
+            "/Video/SaveImpactZip",
             "/Video/ReduceLiveVideo",
             "/Video/AlignmentGateEnabled",
             "/Video/AutoResumeTiltStream",

@@ -61,6 +61,17 @@ fn swing_path() -> String {
     format!("/userdata/videos/{UNIT_NAME}_swing.mp4")
 }
 
+/// The download queue is one process-wide worker: two tests announcing files
+/// at once would have their downloads wait behind each other's retries (a
+/// missing file alone takes four attempts with backoff). The tests that
+/// announce files take this lock for their whole run, so their downloads
+/// never contend.
+static DOWNLOAD_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn lock_downloads() -> tokio::sync::MutexGuard<'static, ()> {
+    DOWNLOAD_TESTS.lock().await
+}
+
 fn impact_path() -> String {
     format!("/userdata/videos/{UNIT_NAME}_impact.mp4")
 }
@@ -777,6 +788,17 @@ impl Harness {
             let command = wait_for(self.cmd_rx.recv(), Duration::from_secs(30)).await;
             if let Some(BackendCommand::ShotClipReady(clip)) = command {
                 return clip;
+            }
+        }
+    }
+
+    /// Wait for the next `BackendCommand::ShotImpactZipReady`: the shot id
+    /// the driver resolved and the temporary zip's path.
+    async fn next_zip(&mut self) -> (Option<String>, std::path::PathBuf) {
+        loop {
+            let command = wait_for(self.cmd_rx.recv(), Duration::from_secs(30)).await;
+            if let Some(BackendCommand::ShotImpactZipReady { shot_id, path }) = command {
+                return (shot_id, path);
             }
         }
     }
@@ -1557,6 +1579,7 @@ async fn a_failed_attempt_leaks_nothing() {
 /// with the trace carrying name and checksum - and the files complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_ready_downloads_both_shot_videos() {
+    let _downloads = lock_downloads().await;
     let swing: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
     let impact: Vec<u8> = (0..80_000u32).map(|i| (i % 199) as u8).collect();
     let mut h = Harness::start(
@@ -1641,6 +1664,7 @@ async fn file_ready_downloads_both_shot_videos() {
 /// file and the export are checked, not only the driver's own lines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_download_log_holds_no_secret() {
+    let _downloads = lock_downloads().await;
     let swing: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
     let mut h = Harness::start(
         "dl-leak",
@@ -1713,11 +1737,12 @@ async fn the_download_log_holds_no_secret() {
     }
 }
 
-/// A RIF file is announced but left alone, and the trace says why.
+/// With `SaveImpactZip` off (the default), a RIF file is announced and left
+/// alone, and the trace says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rif_file_is_left_alone() {
+async fn a_rif_file_is_left_alone_when_save_impact_zip_is_off() {
     let mut h = Harness::start(
-        "rif",
+        "rif-off",
         XproOpts {
             auth: AuthScript::Accept,
             announce: true,
@@ -1731,9 +1756,210 @@ async fn a_rif_file_is_left_alone() {
     h.push_event(event(
         2038,
         "APIEvent::FileReady",
-        json!({"FileType": 1, "DeviceFilePath": "/userdata/riff/RIFF_1.rif", "Data": {}}),
+        json!({"FileType": 1, "DeviceFilePath": "/userdata/riff/RIFF_1.zip", "Data": {}}),
     ));
     wait_until_text(&h, "RIF files are not downloaded", 10).await;
+    h.stop().await;
+}
+
+/// With `SaveImpactZip` on, a RIF file is downloaded through the same
+/// machinery and handed to the backend via `ShotImpactZipReady` — after the
+/// videos queued with it. (The queue law itself — videos ahead of a pending
+/// zip, and the zip's bounded wait — is pinned by the `QueueState` unit
+/// tests; here an idle worker may start a zip announced on its own before
+/// any video job exists, which is why the zip is announced while the swing
+/// video is already in flight.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rif_file_is_downloaded_after_both_videos_when_on() {
+    let _downloads = lock_downloads().await;
+    let swing: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    let impact: Vec<u8> = (0..8_000u32).map(|i| ((i * 3) % 251) as u8).collect();
+    let rif: Vec<u8> = (0..6_000u32).map(|i| ((i * 7) % 251) as u8).collect();
+    let rif_path = format!("/userdata/riff/{UNIT_NAME}_RIFF_1.zip");
+    let mut h = Harness::start(
+        "rif-on",
+        XproOpts {
+            auth: AuthScript::Accept,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            files: vec![
+                (swing_path(), swing.clone()),
+                (impact_path(), impact.clone()),
+                (rif_path.clone(), rif.clone()),
+            ],
+            ..Default::default()
+        },
+    )
+    .await;
+    h.ctx.update_settings(|s| s.video.save_impact_zip = true);
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_command(&h, 10007, 15).await;
+
+    // The swing video goes first; its clip proves the worker ran it.
+    h.push_event(event(
+        2038,
+        "APIEvent::FileReady",
+        json!({"FileType": 2, "DeviceFilePath": swing_path(), "ShotNumber": 1, "Data": {"Fps": 30, "ShotFrame": 12}}),
+    ));
+    let first = h.next_clip().await;
+    std::fs::remove_file(&first.path).ok();
+
+    // The impact video and the zip are announced together: the zip waits
+    // behind the impact video no matter which lane it lands in first.
+    h.push_event(event(
+        2038,
+        "APIEvent::FileReady",
+        json!({"FileType": 3, "DeviceFilePath": impact_path(), "ShotNumber": 1, "Data": {"Fps": 30, "ShotFrame": 0}}),
+    ));
+    h.push_event(event(
+        2038,
+        "APIEvent::FileReady",
+        json!({"FileType": 1, "DeviceFilePath": rif_path, "ShotNumber": 1, "Data": {}}),
+    ));
+
+    let second = h.next_clip().await;
+    assert_eq!(second.angle, Some(2), "Impact Vision second");
+    std::fs::remove_file(&second.path).ok();
+    let (_shot_id, zip_path) = h.next_zip().await;
+    assert!(zip_path.is_file(), "the zip was downloaded");
+    assert_eq!(std::fs::read(&zip_path).unwrap(), rif, "the zip's bytes");
+    std::fs::remove_file(&zip_path).ok();
+    wait_until_text(&h, "KB/s), checksum verified", 20).await;
+    h.stop().await;
+}
+
+/// With `SaveImpactZip` on, a failing RIF zip download logs failure without
+/// marking the shot's videos failed or losing its clips.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_rif_file_leaves_shot_videos_intact() {
+    let _downloads = lock_downloads().await;
+    let swing: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    let mut h = Harness::start(
+        "rif-fail",
+        XproOpts {
+            auth: AuthScript::Accept,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            files: vec![(swing_path(), swing.clone())],
+            ..Default::default()
+        },
+    )
+    .await;
+    h.ctx.update_settings(|s| s.video.save_impact_zip = true);
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_command(&h, 10007, 15).await;
+
+    h.push_event(event(
+        2038,
+        "APIEvent::FileReady",
+        json!({"FileType": 2, "DeviceFilePath": swing_path(), "ShotNumber": 1, "Data": {"Fps": 30, "ShotFrame": 12}}),
+    ));
+    h.push_event(event(
+        2038,
+        "APIEvent::FileReady",
+        json!({"FileType": 1, "DeviceFilePath": format!("/userdata/riff/{UNIT_NAME}_missing.zip"), "ShotNumber": 1, "Data": {}}),
+    ));
+
+    let clip = h.next_clip().await;
+    assert_eq!(clip.angle, Some(1));
+    std::fs::remove_file(&clip.path).ok();
+    wait_until_text(&h, "FAILED", 40).await;
+    h.stop().await;
+}
+
+/// A minimal recorded shot, for the zip attachment test.
+fn zip_shot_record(number: i32) -> crate::measurement::ShotRecord {
+    crate::measurement::ShotRecord {
+        shot_number: number,
+        result: "Good".into(),
+        club: "7I".into(),
+        ball_speed: 117.3,
+        ..Default::default()
+    }
+}
+
+/// A shot's zip lands on the shot its own name marks, even when a later shot
+/// is recorded before the zip downloads: the name ties the file to the shot,
+/// never the newest one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rif_zip_lands_on_the_shot_its_name_marks() {
+    let _downloads = lock_downloads().await;
+    let rif: Vec<u8> = (0..6_000u32).map(|i| ((i * 7) % 251) as u8).collect();
+    // The unit names a shot's files `<model>_<yymmdd>_<hhmmss>`; the file is
+    // served under that name, as the real unit serves it.
+    let at = std::time::SystemTime::now();
+    let name = format!(
+        "M2X_{}",
+        chrono::DateTime::<chrono::Local>::from(at).format("%y%m%d_%H%M%S")
+    );
+    let rif_path = format!("/userdata/riff/{name}.zip");
+    let mut h = Harness::start(
+        "rif-name",
+        XproOpts {
+            auth: AuthScript::Accept,
+            announce: true,
+            serial: Some(SERIAL.into()),
+            files: vec![(rif_path.clone(), rif)],
+            ..Default::default()
+        },
+    )
+    .await;
+    h.ctx.update_settings(|s| s.video.save_impact_zip = true);
+    h.connect(Some(SERIAL), Some(test_profile())).await;
+    wait_until_command(&h, 10007, 15).await;
+
+    // Shot A is recorded, then shot B: B is the newest shot when the zip
+    // downloads, so a newest-shot guess would attach A's zip to B.
+    h.ctx.record_shot(zip_shot_record(1));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    h.ctx.record_shot(zip_shot_record(2));
+    let recorded = h.ctx.read_ui(|ui| {
+        ui.shot_store
+            .iter()
+            .map(|s| (s.shot.shot_number, s.id.clone()))
+            .collect::<Vec<_>>()
+    });
+    let id_of = |number: i32| {
+        recorded
+            .iter()
+            .find(|(n, _)| *n == number)
+            .map(|(_, id)| id.clone())
+            .unwrap_or_else(|| panic!("shot {number} was recorded"))
+    };
+    let (id_a, id_b) = (id_of(1), id_of(2));
+    assert_ne!(id_a, id_b);
+
+    // The zip of shot A is announced — after B was recorded.
+    h.push_event(event(
+        2038,
+        "APIEvent::FileReady",
+        json!({"FileType": 1, "DeviceFilePath": rif_path, "ShotNumber": 1, "Data": {}}),
+    ));
+    let (shot_id, zip_path) = h.next_zip().await;
+    assert_eq!(
+        shot_id.as_deref(),
+        Some(id_a.as_str()),
+        "the zip resolves to the shot its name marks, not the newest one"
+    );
+
+    // The backend attaches it: A carries the zip beside its clips, B does
+    // not, and the temporary file is deleted either way.
+    h.ctx
+        .attach_shot_impact_zip(shot_id.as_deref(), &zip_path)
+        .expect("the zip attached");
+    h.ctx.drain_shot_store();
+    let stored = crate::shot_store::load_shots(&h.ctx.shots_dir());
+    let a = stored.iter().find(|s| s.id == id_a).expect("shot A stored");
+    let b = stored.iter().find(|s| s.id == id_b).expect("shot B stored");
+    let zip_name = format!("{id_a}_impact.zip");
+    assert_eq!(
+        a.impact_zip.as_deref(),
+        Some(zip_name.as_str()),
+        "the zip is named after the shot it belongs to"
+    );
+    assert!(a.dir(&h.ctx.shots_dir()).join(&zip_name).is_file());
+    assert!(b.impact_zip.is_none(), "B keeps no zip");
+    assert!(!zip_path.exists(), "the temporary zip is deleted");
     h.stop().await;
 }
 
