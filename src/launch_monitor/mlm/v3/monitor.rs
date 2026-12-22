@@ -189,21 +189,6 @@ fn wifi_reusable_remembered(inner: &Inner) -> Option<String> {
         .flatten()
 }
 
-/// The profile to save after a LAN start: only the Wi-Fi transport's
-/// address joins it. The USB link's peer must never become the saved
-/// `last_known_ip` — a Wi-Fi join that learned no address must not fall
-/// back to it (the 2026-12-22 log's cable address).
-fn profile_to_save(
-    mut profile: crate::launch_monitor::mlm::profile::LinkProfile,
-    ip: &str,
-    transport: ConnectionMode,
-) -> crate::launch_monitor::mlm::profile::LinkProfile {
-    if transport == ConnectionMode::Wifi {
-        profile.last_known_ip = ip.to_string();
-    }
-    profile
-}
-
 /// Bluetooth only: the mode that has been tried, and the default.
 static BLE_CAPS: MonitorCapabilities = MonitorCapabilities {
     transports: &[TransportKind::Ble],
@@ -1576,19 +1561,21 @@ impl V3Monitor {
         };
         connection.set_reconnect_context(suppress_reprovision, end_stale_session);
         self.shared.lock().reconnect.take_stale_session_end();
-        // Save what the attempt learned: the profile (its CoAP state at
-        // least) and the address, both driver-owned.
+        // Save what the attempt learned that is safe before any login: the
+        // serial, and the address of an already cached unit (its keys stay
+        // as they are). The link profile itself is saved only once a login
+        // with it was accepted (`lan.rs`), never from an unproven attempt.
         let learned_serial = connection.serial.clone().or_else(|| serial.map(str::to_string));
         if let Some(serial) = &learned_serial {
             trace.add_secret(serial, "serial");
             self.shared.set_serial(Some(serial.clone()));
             self.shared.lock().remembered_serial = Some(serial.clone());
         }
-        if let (Some(serial), Some(profile)) = (learned_serial.clone(), connection.profile.clone()) {
-            let profile = profile_to_save(profile, ip, transport);
+        if let (Some(serial), ConnectionMode::Wifi) = (learned_serial.clone(), transport) {
+            let ip = ip.to_string();
             self.shared
                 .ctx
-                .update_settings(|s| identity.save_profile(s, &serial, profile.clone()));
+                .update_settings(|s| identity.save_address(s, &serial, &ip));
         }
         self.shared.set_lan_ip(Some(ip.to_string()));
         let (commands_tx, commands) = mpsc::unbounded_channel();
@@ -2245,22 +2232,27 @@ mod tests {
         );
     }
 
-    /// Only the Wi-Fi transport's address joins the saved profile: the USB
-    /// link's peer must never become `last_known_ip`, or a Wi-Fi join that
-    /// learned no address falls back to the cable.
+    /// Only the Wi-Fi transport's address is saved, and only into an entry
+    /// that already exists: the keys are never touched, and no profile is
+    /// created from an unproven attempt.
     #[test]
-    fn the_usb_link_never_joins_the_saved_profile_address() {
+    fn an_address_is_saved_only_into_an_existing_entry_with_its_keys_untouched() {
+        use super::super::identity::V3Identity;
+        let mut settings = crate::settings::AppSettings::default();
+        V3Identity::Mlm2xPro.save_address(&mut settings, "S1", "192.0.2.77");
+        assert!(V3Identity::Mlm2xPro.link_cache(&settings).is_empty());
         let profile = crate::launch_monitor::mlm::profile::LinkProfile {
-            last_known_ip: "192.0.2.50".into(),
-            ..crate::launch_monitor::mlm::profile::LinkProfile::default()
+            comm_seed: "c".into(),
+            exchange_blob: "d".into(),
+            session_seed_a: "a".into(),
+            session_seed_b: "b".into(),
+            ..Default::default()
         };
-        let saved = profile_to_save(profile.clone(), "192.168.36.1", ConnectionMode::Usb);
-        assert_eq!(
-            saved.last_known_ip, "192.0.2.50",
-            "the USB peer does not replace a Wi-Fi address"
-        );
-        let saved = profile_to_save(profile, "192.0.2.77", ConnectionMode::Wifi);
+        V3Identity::Mlm2xPro.save_profile(&mut settings, "S1", profile.clone());
+        V3Identity::Mlm2xPro.save_address(&mut settings, "S1", "192.0.2.77");
+        let saved = V3Identity::Mlm2xPro.link_cache(&settings)["S1"].clone();
         assert_eq!(saved.last_known_ip, "192.0.2.77");
+        assert!(saved.same_keys(&profile));
     }
 
     /// Open an encrypted `10001` body under `key`, if it opens as JSON.

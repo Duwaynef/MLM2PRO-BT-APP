@@ -411,6 +411,8 @@ pub struct LanConnection {
     /// Suppress CoAP re-provisioning for this connection (e.g. right after an
     /// unexpected link loss, so a drop never resets the unit's RDC server).
     suppress_reprovision: bool,
+    /// The CoAP exchange took the current profile's keys in this attempt.
+    exchange_uploaded: bool,
     /// `--reprovision`, read once when the connection opened.
     reprovision_mode: super::reprovision::ReprovisionMode,
     /// A fetch-only retry with the cloud's fresh profile is in flight: its
@@ -706,6 +708,7 @@ pub async fn connect(
         coap_exchanged,
         provision_replayed: false,
         suppress_reprovision: false,
+        exchange_uploaded: false,
         reprovision_mode: super::reprovision::mode(),
         fetch_only_pending: false,
         #[cfg(test)]
@@ -926,24 +929,15 @@ fn replay_owed(code: i32, can_provision: bool, provision_replayed: bool) -> bool
     matches!(code, 2 | 3 | 4 | 14 | AUTH_TIMED_OUT) && can_provision && !provision_replayed
 }
 
-/// The profile to save after the provisioning replay: only a profile freshly
-/// fetched from the partner service (the cached one was stale) whose keys the
-/// unit took over CoAP `:5683`. It is marked as sent and carries the address
-/// it was provisioned on.
-fn provisioned_profile(
-    profile: Option<&LinkProfile>,
-    refreshed: bool,
-    coap_ok: bool,
-    ip: &str,
-) -> Option<LinkProfile> {
-    if !(refreshed && coap_ok) {
-        return None;
-    }
+/// The profile to save once the unit accepted a login made with it: the
+/// keys that logged in (never an unproven set), marked as sent when the CoAP
+/// exchange took them in this attempt, and carrying the address it logged in
+/// on.
+fn proven_profile(profile: Option<&LinkProfile>, uploaded: bool, ip: &str) -> Option<LinkProfile> {
     let mut profile = profile.filter(|p| p.is_complete())?.clone();
-    profile.coap_sent = true;
+    profile.coap_sent |= uploaded;
     // The saved address is the Wi-Fi fallback for the next join: never the
-    // cable's peer (192.168.36.0/24), however this link got here — a USB
-    // run's replay must not overwrite the fallback with the cable address.
+    // cable's peer (192.168.36.0/24), however this link got here.
     if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {
         if !ids::on_usb_subnet(addr) {
             profile.last_known_ip = ip.to_string();
@@ -1420,8 +1414,8 @@ impl LanConnection {
                     trace.note(
                         "logged in with the cloud's current keys; the unit was not re-keyed",
                     );
-                    self.persist_provisioned(shared, true, true, trace);
                 }
+                self.save_proven_profile(shared, trace);
                 // The session setup runs on.
                 self.open_session_step(trace);
                 Flow::Continue
@@ -1510,7 +1504,7 @@ impl LanConnection {
                         return Flow::Stop(self.lost_after_teardown(reason, trace).await);
                     }
                     self.coap_exchanged = true;
-                    return self.replay_provisioning(code, variant, shared, trace).await;
+                    return self.replay_provisioning(code, variant, trace).await;
                 }
                 self.auth_tried += 1;
                 let next = self.auth.get(self.auth_tried).cloned();
@@ -1609,7 +1603,6 @@ impl LanConnection {
         &mut self,
         code: i32,
         variant: Option<AuthVariant>,
-        shared: &Arc<Shared>,
         trace: &TraceLog,
     ) -> Flow {
         trace.error(
@@ -1626,56 +1619,43 @@ impl LanConnection {
         // stale, so fetch a fresh one from the partner service once. On any
         // failure keep the cached profile; the factory-null forms follow as
         // before.
-        let mut refreshed = false;
         if code == 4 && self.profile_cached {
             self.profile_cached = false;
             if let Some(serial) = self.serial.clone() {
-                match tokio::time::timeout(PROFILE_TIMEOUT, bootstrap::fetch_link_profile(&serial))
-                    .await
-                {
-                    Ok(Ok(p)) if p.is_complete() => {
+                match self.fetch_profile(&serial).await {
+                    Ok(p) if p.is_complete() => {
                         self.profile = Some(p);
-                        refreshed = true;
                         trace.note("the cached link profile was stale; a fresh one came from the partner service");
                     }
-                    Ok(Ok(_)) => trace.note(
+                    Ok(_) => trace.note(
                         "the partner service returned an incomplete profile; keeping the cached one",
                     ),
-                    Ok(Err(e)) => trace.note(&format!(
+                    Err(e) => trace.note(&format!(
                         "the partner service failed ({e}); keeping the cached profile"
                     )),
-                    Err(_) => trace
-                        .note("the partner service timed out; keeping the cached profile"),
                 }
             }
         }
-        // The fresh profile is saved right after the upload, before the
-        // fresh DEALER opens (see `reprovision`).
-        self.reprovision(trace, Some((shared, refreshed))).await;
+        self.reprovision(trace).await;
         self.queue_reauthentication(trace);
         Flow::Continue
     }
 
-    /// The unit now holds the fresh keys: save them (marked as sent), so the
-    /// next connection does not reload the stale cached profile. Only a
-    /// freshly fetched profile the unit took is saved
-    /// ([`provisioned_profile`]).
-    fn persist_provisioned(
-        &self,
-        shared: &Arc<Shared>,
-        refreshed: bool,
-        uploaded: bool,
-        trace: &TraceLog,
-    ) {
+    /// The unit accepted a login: only now are the keys proven, so only now
+    /// are they saved (marked as sent when the CoAP exchange took them). A
+    /// refused or failed attempt never reaches this, so an unproven profile
+    /// (fresh from the cloud, or just uploaded and refused) never replaces a
+    /// working cached one.
+    fn save_proven_profile(&self, shared: &Arc<Shared>, trace: &TraceLog) {
         if let (Some(serial), Some(profile)) = (
             self.serial.clone(),
-            provisioned_profile(self.profile.as_ref(), refreshed, uploaded, &self.ip),
+            proven_profile(self.profile.as_ref(), self.exchange_uploaded, &self.ip),
         ) {
             let identity = shared.identity();
             shared
                 .ctx
                 .update_settings(|s| identity.save_profile(s, &serial, profile.clone()));
-            trace.note("the fresh link profile was saved for the next connection");
+            trace.note("the link profile that logged in was saved for the next connection");
         }
     }
 
@@ -1783,7 +1763,7 @@ impl LanConnection {
                     Some(code),
                     "re-provisioning and re-authenticating once",
                 );
-                self.reprovision(trace, None).await;
+                self.reprovision(trace).await;
                 self.session.redo_setup();
                 self.queue_reauthentication(trace);
             }
@@ -1797,11 +1777,7 @@ impl LanConnection {
     /// driver and whether the profile was freshly fetched), a fresh profile
     /// the unit took is saved right after the upload. Returns whether the
     /// unit took the CoAP upload.
-    async fn reprovision(
-        &mut self,
-        trace: &TraceLog,
-        persist: Option<(&Arc<Shared>, bool)>,
-    ) -> bool {
+    async fn reprovision(&mut self, trace: &TraceLog) -> bool {
         if !self.ports.provision {
             return false;
         }
@@ -1814,9 +1790,8 @@ impl LanConnection {
                 ReprovisionStep::ReleaseOldSession => self.release_old_session(trace).await,
                 ReprovisionStep::UploadExchange => {
                     uploaded = self.upload_exchange(&material, trace).await;
-                    if let Some((shared, refreshed)) = persist {
-                        self.persist_provisioned(shared, refreshed, uploaded, trace);
-                    }
+                    // Saved only when a login with these keys is accepted.
+                    self.exchange_uploaded |= uploaded;
                 }
                 ReprovisionStep::Settle => tokio::time::sleep(self.ports.reopen_settle).await,
                 ReprovisionStep::OpenFreshDealer => {
@@ -2119,37 +2094,23 @@ mod tests {
     }
 
     #[test]
-    fn a_refreshed_profile_is_saved_only_after_the_unit_took_it() {
+    fn a_proven_profile_keeps_its_keys_and_marks_what_the_unit_took() {
         let fresh = fresh_profile();
-        // Refreshed and uploaded: saved, marked as sent, with the address.
-        let saved = provisioned_profile(Some(&fresh), true, true, "10.0.0.9")
-            .expect("the provisioned profile is saved");
-        assert!(saved.coap_sent);
+        let saved = proven_profile(Some(&fresh), true, "10.0.0.9").expect("saved");
+        assert!(saved.coap_sent && saved.same_keys(&fresh));
         assert_eq!(saved.last_known_ip, "10.0.0.9");
-        assert!(saved.same_keys(&fresh));
-        // The upload failed: the unit does not hold the keys.
-        assert!(provisioned_profile(Some(&fresh), true, false, "10.0.0.9").is_none());
-        // Not refreshed: nothing new to save.
-        assert!(provisioned_profile(Some(&fresh), false, true, "10.0.0.9").is_none());
+        // No upload this attempt: the CoAP state is whatever it was.
+        assert!(!proven_profile(Some(&fresh), false, "10.0.0.9").unwrap().coap_sent);
         // No (or an incomplete) profile: nothing to save.
-        assert!(provisioned_profile(None, true, true, "10.0.0.9").is_none());
-        let incomplete = LinkProfile::default();
-        assert!(provisioned_profile(Some(&incomplete), true, true, "10.0.0.9").is_none());
-        // A USB run's replay must not save the cable's peer as the address:
-        // the Wi-Fi join's fallback must never fall back to it.
-        let saved = provisioned_profile(Some(&fresh), true, true, "192.168.36.1")
-            .expect("the provisioned profile is saved");
-        assert!(saved.coap_sent);
-        assert!(
-            saved.last_known_ip.is_empty(),
-            "the cable address is not saved: {}",
-            saved.last_known_ip
-        );
-        assert!(saved.same_keys(&fresh));
+        assert!(proven_profile(None, true, "10.0.0.9").is_none());
+        assert!(proven_profile(Some(&LinkProfile::default()), true, "10.0.0.9").is_none());
+        // The cable's peer is never saved as the Wi-Fi fallback address.
+        let usb = proven_profile(Some(&fresh), true, "192.168.36.1").unwrap();
+        assert!(usb.last_known_ip.is_empty(), "{}", usb.last_known_ip);
     }
 
     #[test]
-    fn the_provisioned_profile_replaces_the_stale_cache_entry() {
+    fn a_proven_profile_replaces_the_stale_cache_entry() {
         use super::super::identity::V3Identity;
         let mut settings = crate::settings::AppSettings::default();
         let stale = LinkProfile {
@@ -2163,11 +2124,11 @@ mod tests {
         let fresh = fresh_profile();
         for identity in [V3Identity::Mlm2Pro, V3Identity::Mlm2xPro] {
             identity.save_profile(&mut settings, "S1", stale.clone());
-            let saved = provisioned_profile(Some(&fresh), true, true, "10.0.0.9").unwrap();
+            let saved = proven_profile(Some(&fresh), true, "10.0.0.9").unwrap();
             identity.save_profile(&mut settings, "S1", saved);
             let cached = identity.link_cache(&settings)["S1"].clone();
-            assert!(cached.same_keys(&fresh), "{identity:?}: the fresh keys replace the stale ones");
-            assert!(cached.coap_sent, "{identity:?}: marked as sent");
+            assert!(cached.same_keys(&fresh), "{identity:?}");
+            assert!(cached.coap_sent, "{identity:?}");
         }
     }
 

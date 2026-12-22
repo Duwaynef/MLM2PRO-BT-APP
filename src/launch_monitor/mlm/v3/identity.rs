@@ -96,6 +96,19 @@ impl V3Identity {
         cache.insert(serial.to_string(), profile);
     }
 
+    /// Remember where an already cached unit was found, keys untouched. A
+    /// unit with no cache entry has nothing to keep it in: an unproven
+    /// profile is never created for the sake of an address.
+    pub fn save_address(self, settings: &mut AppSettings, serial: &str, ip: &str) {
+        let cache = match self {
+            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.link_cache,
+            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.native_wifi.link_cache,
+        };
+        if let Some(entry) = cache.get_mut(serial) {
+            entry.last_known_ip = ip.to_string();
+        }
+    }
+
     /// The Bluetooth scan filter: each device's own name prefixes with the
     /// V3 characteristics every unit must offer.
     pub fn scan_filter(self, name: &str, auto_scan: bool) -> crate::ble::DeviceFilter {

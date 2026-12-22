@@ -903,7 +903,7 @@ async fn wait_until_text(h: &Harness, needle: &str, secs: u64) {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("{needle:?} never reached the log: {}", h.log_text());
+    panic!("{needle:?} never reached the log");
 }
 
 // ---------------------------------------------------------------------------
@@ -2866,6 +2866,93 @@ async fn the_export_holds_no_secret() {
         assert!(h.log().order.iter().any(|s| s.starts_with("coap ")), "CoAP ran");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         h.cleanup();
+    }
+
+    /// The cached link profile of `SERIAL`, as the settings hold it.
+    fn cached_profile_json(h: &Harness) -> String {
+        let cache = h.shared.identity().link_cache(&h.ctx.get_settings());
+        serde_json::to_string(&cache.get(SERIAL)).unwrap()
+    }
+
+    fn seed_cache(h: &Harness, profile: LinkProfile) {
+        let identity = h.shared.identity();
+        h.ctx
+            .update_settings(|s| identity.save_profile(s, SERIAL, profile.clone()));
+    }
+
+    /// A refused attempt leaves the saved profile byte for byte as it was,
+    /// whatever the attempt fetched or uploaded on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_attempt_leaves_the_saved_profile_untouched() {
+        let mut h = refused_unit("save-refused", AuthScript::Refuse(14)).await;
+        seed_cache(&h, test_profile());
+        let before = cached_profile_json(&h);
+        h.connect(Some(SERIAL), Some(test_profile())).await;
+        assert!(matches!(run_end(&mut h).await, RunEnd::Lost(_)));
+        assert_eq!(cached_profile_json(&h), before);
+        h.cleanup();
+    }
+
+    /// `--reprovision fetch-only`, the cloud's keys refused: they never
+    /// overwrite the working cached ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetch_only_refusal_does_not_overwrite_the_saved_profile() {
+        use super::reprovision::ReprovisionMode;
+        let mut h = refused_unit("save-fetch-refused", AuthScript::Refuse(14)).await;
+        seed_cache(&h, test_profile());
+        let before = cached_profile_json(&h);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rotated = LinkProfile {
+            session_seed_a: "rotated-session-key".into(),
+            ..test_profile()
+        };
+        let cloud = fake_cloud(&calls, Some(rotated));
+        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+            c.set_reprovision_for_test(ReprovisionMode::FetchOnly, Some(cloud))
+        })
+        .await;
+        assert!(matches!(run_end(&mut h).await, RunEnd::Lost(_)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the cloud was asked");
+        assert_eq!(cached_profile_json(&h), before);
+        h.cleanup();
+    }
+
+    /// An accepted login saves the profile that logged in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_accepted_login_saves_the_profile() {
+        let mut h = refused_unit("save-accepted", AuthScript::Accept).await;
+        assert_eq!(cached_profile_json(&h), "null");
+        h.connect(Some(SERIAL), Some(test_profile())).await;
+        wait_until_text(&h, "profile that logged in was saved", 30).await;
+        let cache = h.shared.identity().link_cache(&h.ctx.get_settings());
+        assert!(cache.get(SERIAL).expect("saved").same_keys(&test_profile()));
+        assert!(matches!(h.stop().await, RunEnd::Stopped));
+    }
+
+    /// A successful CoAP re-provision followed by an accepted login saves
+    /// the new profile, marked as sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reprovision_then_an_accepted_login_saves_the_new_profile() {
+        use super::reprovision::ReprovisionMode;
+        let mut h = refused_unit("save-reprovisioned", AuthScript::RefuseFirst(3, 4)).await;
+        seed_cache(&h, test_profile());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fresh = LinkProfile {
+            session_seed_a: "fresh-session-key".into(),
+            ..test_profile()
+        };
+        let cloud = fake_cloud(&calls, Some(fresh.clone()));
+        h.connect_with(Some(SERIAL), Some(test_profile()), |c| {
+            c.set_reprovision_for_test(ReprovisionMode::Full, Some(cloud))
+        })
+        .await;
+        wait_until_text(&h, "profile that logged in was saved", 30).await;
+        assert!(h.log().order.iter().any(|s| s.starts_with("coap ")), "CoAP ran");
+        let cache = h.shared.identity().link_cache(&h.ctx.get_settings());
+        let saved = cache.get(SERIAL).expect("saved");
+        assert!(saved.same_keys(&fresh), "the new keys are saved");
+        assert!(saved.coap_sent, "marked as sent");
+        assert!(matches!(h.stop().await, RunEnd::Stopped));
     }
 
     /// Reconnect hardening: after a connection lost in session, the next
