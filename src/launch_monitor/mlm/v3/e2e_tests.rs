@@ -2450,3 +2450,107 @@ async fn the_export_holds_no_secret() {
         assert_eq!(message.ball_data.as_ref().unwrap().speed, 134.2);
         tournament_gate(&ctx, &message);
     }
+
+    /// Reconnect hardening: when CoAP re-provisioning is suppressed right
+    /// after a link loss, a code 14 auth refusal ends the attempt without
+    /// touching CoAP `/cert` or `/dh`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn suppressed_reprovision_skips_coap_on_code_14() {
+        let h = Harness::start(
+            "suppress-coap",
+            XproOpts {
+                auth: AuthScript::Refuse(14),
+                announce: true,
+                serial: Some(SERIAL.into()),
+                coap: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let profile = test_profile();
+        let desired = Desired {
+            armed: true,
+            ..test_desired()
+        };
+        let mut connection = lan::connect(
+            "127.0.0.1",
+            Some(SERIAL),
+            move |_| Some(profile),
+            h.ports,
+            desired,
+            &Arc::new(h.trace.clone()),
+        )
+        .await
+        .expect("the loopback unit must accept the connection");
+        connection.set_reconnect_context(true, false);
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let end = connection
+            .run(rx, &h.shared, &Arc::new(h.trace.clone()))
+            .await;
+        let log = h.log();
+        assert!(
+            !log.order.iter().any(|s| s.starts_with("coap ")),
+            "CoAP must not run when suppressed: {:?}",
+            log.order
+        );
+        match end {
+            RunEnd::Lost(reason) => assert!(
+                reason.contains("skipping CoAP re-provision"),
+                "unexpected reason: {reason}"
+            ),
+            other => panic!("expected RunEnd::Lost, got {other:?}"),
+        }
+        h.cleanup();
+    }
+
+    /// Reconnect hardening: after a connection lost in session, the next
+    /// connection sends `EndSession` (10003) once after auth and before 10008.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_session_sends_end_session_after_auth_before_10008() {
+        let mut h = Harness::start(
+            "stale-end-session",
+            XproOpts {
+                auth: AuthScript::Accept,
+                announce: true,
+                serial: Some(SERIAL.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let profile = test_profile();
+        let desired = Desired {
+            armed: true,
+            ..test_desired()
+        };
+        let mut connection = lan::connect(
+            "127.0.0.1",
+            Some(SERIAL),
+            move |_| Some(profile),
+            h.ports,
+            desired,
+            &Arc::new(h.trace.clone()),
+        )
+        .await
+        .expect("the loopback unit must accept the connection");
+        connection.set_reconnect_context(false, true);
+        let (tx, rx) = mpsc::unbounded_channel();
+        h.commands = Some(tx.clone());
+        h.shared.set_commands(Some(tx));
+        let shared = Arc::clone(&h.shared);
+        let trace_for_task = Arc::new(h.trace.clone());
+        h.run = Some(tokio::spawn(async move {
+            connection.run(rx, &shared, &trace_for_task).await
+        }));
+        wait_until_command(&h, 10004, 15).await;
+        let ids = h.log().ids();
+        let pos_10001 = ids.iter().position(|&id| id == 10001).expect("10001 sent");
+        let pos_10003 = ids.iter().position(|&id| id == 10003).expect("10003 sent");
+        let pos_10008 = ids.iter().position(|&id| id == 10008).expect("10008 sent");
+        assert!(
+            pos_10001 < pos_10003 && pos_10003 < pos_10008,
+            "expected 10001 < 10003 < 10008, got {ids:?}"
+        );
+        assert_eq!(ids.iter().filter(|&&id| id == 10003).count(), 1);
+        let _ = h.stop().await;
+        h.cleanup();
+    }

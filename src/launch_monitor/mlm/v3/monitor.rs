@@ -46,6 +46,96 @@ const SCAN_WINDOW: Duration = Duration::from_secs(12);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(12);
 const MIN_RECONNECT_INTERVAL_SECS: u64 = 3;
+const RECONNECT_BACKOFF_BASE: Duration = Duration::from_secs(3);
+const RECONNECT_BACKOFF_CAP: Duration = Duration::from_secs(30);
+/// A connection that stays healthy this long clears the reconnect streak.
+const HEALTHY_RESET_AFTER: Duration = Duration::from_secs(60);
+/// After an unexpected drop, skip CoAP re-provisioning for this long so a
+/// transient drop never resets the unit's RDC server.
+const REPROVISION_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Tracks unexpected link losses for reconnect back-off, CoAP suppression,
+/// and stale-session cleanup on the next connection.
+#[derive(Debug, Default, Clone)]
+struct ReconnectState {
+    streak: u32,
+    last_lost_at: Option<Instant>,
+    last_lost_in_session: bool,
+    connected_since: Option<Instant>,
+}
+
+impl ReconnectState {
+    fn backoff_delay(&self) -> Duration {
+        if self.streak == 0 {
+            return Duration::ZERO;
+        }
+        let shift = self.streak.saturating_sub(1).min(10);
+        let secs = RECONNECT_BACKOFF_BASE.as_secs().saturating_mul(1u64 << shift);
+        Duration::from_secs(secs.min(RECONNECT_BACKOFF_CAP.as_secs()))
+    }
+
+    /// Whether a CoAP re-provision right now would run too soon after a
+    /// drop: within [`REPROVISION_COOLDOWN`] of the last one. The window
+    /// alone — not the streak — is the rule: a unit that genuinely needs
+    /// re-provisioning must get it once the drop is old enough, however
+    /// many attempts followed it.
+    fn suppress_reprovision(&self, now: Instant) -> bool {
+        self.last_lost_at
+            .is_some_and(|at| now.saturating_duration_since(at) < REPROVISION_COOLDOWN)
+    }
+
+    fn note_connected(&mut self, now: Instant) {
+        if self.connected_since.is_none() {
+            self.connected_since = Some(now);
+        }
+    }
+
+    fn note_healthy_tick(&mut self, now: Instant) {
+        if self
+            .connected_since
+            .is_some_and(|at| now.saturating_duration_since(at) >= HEALTHY_RESET_AFTER)
+        {
+            self.streak = 0;
+        }
+    }
+
+    fn note_link_lost(&mut self, now: Instant, was_in_session: bool) {
+        if self
+            .connected_since
+            .is_some_and(|at| now.saturating_duration_since(at) >= HEALTHY_RESET_AFTER)
+        {
+            self.streak = 0;
+        }
+        self.connected_since = None;
+        self.streak = self.streak.saturating_add(1);
+        self.last_lost_at = Some(now);
+        self.last_lost_in_session = was_in_session;
+    }
+
+    fn note_reconnect_failure(&mut self) {
+        if self.streak > 0 {
+            self.streak = self.streak.saturating_add(1);
+        }
+    }
+
+    fn note_link_stopped(&mut self) {
+        self.streak = 0;
+        self.last_lost_at = None;
+        self.last_lost_in_session = false;
+        self.connected_since = None;
+    }
+
+    fn note_user_connect(&mut self) {
+        self.streak = 0;
+        self.last_lost_at = None;
+        self.connected_since = None;
+    }
+
+    fn take_stale_session_end(&mut self) -> bool {
+        std::mem::take(&mut self.last_lost_in_session)
+    }
+}
+
 /// The LAN banner while the unit has not taken the authentication yet.
 pub const LAN_SIGNING_IN: &str = "CONNECTING, SIGNING IN";
 
@@ -59,26 +149,25 @@ fn cached_profile(
 
 /// The Bluetooth walk's forms: the LAN's one list (`lan::auth_commands`),
 /// built from the unit's saved profile — the cloud profile's keys first,
-/// the factory null licence's after. Empty when there is no complete saved
-/// profile: Bluetooth has no CoAP re-provisioning, and the session stops
-/// its auth with the notice ([`super::session::BLE_AUTH_NOTICE`]) instead
-/// of walking forms the unit would only refuse.
+/// the factory null licence's after. Without a complete saved profile the
+/// factory null licence's forms stand in for them: a unit still on its
+/// factory keys signs in with those, and the session stops only when every
+/// form has been refused (or, if the factory licence itself cannot be
+/// decoded, at once with [`super::session::BLE_AUTH_NOTICE`]).
 fn ble_auth_forms(
     link_cache: &BTreeMap<String, crate::launch_monitor::mlm::profile::LinkProfile>,
     serial: Option<&str>,
 ) -> Vec<super::session::AuthForm> {
-    match cached_profile(link_cache, serial).filter(|p| p.is_complete()) {
-        Some(profile) => lan::auth_commands(Some(&profile))
-            .into_iter()
-            .map(|command| super::session::AuthForm {
-                data: command.data,
-                key: command.key,
-                label: command.variant.label(),
-                key_label: command.variant.key_label(),
-            })
-            .collect(),
-        None => Vec::new(),
-    }
+    let profile = cached_profile(link_cache, serial).filter(|p| p.is_complete());
+    lan::auth_commands(profile.as_ref())
+        .into_iter()
+        .map(|command| super::session::AuthForm {
+            data: command.data,
+            key: command.key,
+            label: command.variant.label(),
+            key_label: command.variant.key_label(),
+        })
+        .collect()
 }
 
 /// Store an address the run learned, with the transport it came from, so a
@@ -205,6 +294,10 @@ struct Inner {
     /// The alignment gate was raised for this connection already: once per
     /// connection, like the FW 4.x session.
     alignment_prompted: bool,
+    /// Whether the active LAN session is currently inside `StartSession`.
+    in_session: bool,
+    /// Back-off, CoAP cooldown, and stale-session cleanup state across drops.
+    reconnect: ReconnectState,
 }
 
 /// The last shot this driver sent: its number and when, whether split
@@ -273,6 +366,8 @@ impl Shared {
                 last_shot: None,
                 lan_linked: false,
                 alignment_prompted: false,
+                in_session: false,
+                reconnect: ReconnectState::default(),
             }),
             trace: Mutex::new(None),
             lan_ip: Mutex::new(None),
@@ -611,6 +706,13 @@ impl Shared {
     /// refused (the 2026-12-21 log went "connected" on the open socket and
     /// then never got past the sign-in).
     pub fn lan_session_changed(&self, session: &Session, signed_in: bool) {
+        {
+            let mut inner = self.lock();
+            inner.in_session = session.is_in_session();
+            if signed_in {
+                inner.reconnect.note_connected(Instant::now());
+            }
+        }
         if signed_in {
             self.mlm2pro_lan_ready(session);
             self.session_changed(session);
@@ -1254,11 +1356,18 @@ impl V3Monitor {
         // check is non-fatal and
         // only ever adds an address, so it can no longer fail a join that
         // already worked.
-        // The address: the reply, then mDNS, then the saved one.
+        // The address: the reply, then mDNS, then the saved one. A saved
+        // address on the unit's USB subnet is the cable's peer, not the
+        // unit on the network — older USB runs saved it as `last_known_ip`
+        // — so it never stands in for a Wi-Fi address.
         let saved = serial
             .as_deref()
             .and_then(|s| link_cache.get(s))
-            .and_then(|p| (!p.last_known_ip.is_empty()).then_some(p.last_known_ip.as_str()));
+            .and_then(|p| {
+                let saved = p.last_known_ip.as_str();
+                (!saved.is_empty() && !saved.parse::<Ipv4Addr>().is_ok_and(ids::on_usb_subnet))
+                    .then_some(saved)
+            });
         let ip = wifi::learn_ip(reply_ip.as_deref(), serial.as_deref().unwrap_or(""), saved, trace)
             .await
             .ok_or_else(|| {
@@ -1346,7 +1455,14 @@ impl V3Monitor {
         // own (the MLM2PRO's licence for an MLM2PRO).
         let link_cache = identity.link_cache(&self.shared.ctx.get_settings());
         self.set_text(MonitorLinkState::Connecting, "CONNECTING TO THE UNIT");
-        let connection = lan::connect(
+        let (suppress_reprovision, end_stale_session) = {
+            let inner = self.shared.lock();
+            (
+                inner.reconnect.suppress_reprovision(Instant::now()),
+                inner.reconnect.last_lost_in_session,
+            )
+        };
+        let connection_result = lan::connect(
             ip,
             serial,
             |known| cached_profile(&link_cache, known),
@@ -1354,7 +1470,16 @@ impl V3Monitor {
             self.shared.desired(),
             trace,
         )
-        .await?;
+        .await;
+        let mut connection = match connection_result {
+            Ok(connection) => connection,
+            Err(e) => {
+                self.shared.lock().reconnect.note_reconnect_failure();
+                return Err(e);
+            }
+        };
+        connection.set_reconnect_context(suppress_reprovision, end_stale_session);
+        self.shared.lock().reconnect.take_stale_session_end();
         // Save what the attempt learned: the profile (its CoAP state at
         // least) and the address, both driver-owned.
         let learned_serial = connection.serial.clone().or_else(|| serial.map(str::to_string));
@@ -1398,9 +1523,26 @@ impl V3Monitor {
         tokio::spawn(async move {
             let end = connection.run(commands, &shared, &trace_for_task).await;
             let outcome = match end {
-                lan::RunEnd::Stopped => AttemptOutcome::Ended("disconnected".into()),
-                lan::RunEnd::Lost(reason) => AttemptOutcome::Lost(reason),
-                lan::RunEnd::Unusable(reason) => AttemptOutcome::Unusable(reason),
+                lan::RunEnd::Stopped => {
+                    let mut inner = shared.lock();
+                    inner.in_session = false;
+                    inner.reconnect.note_link_stopped();
+                    AttemptOutcome::Ended("disconnected".into())
+                }
+                lan::RunEnd::Lost(reason) => {
+                    let mut inner = shared.lock();
+                    let was_in_session = std::mem::take(&mut inner.in_session);
+                    inner
+                        .reconnect
+                        .note_link_lost(Instant::now(), was_in_session);
+                    AttemptOutcome::Lost(reason)
+                }
+                lan::RunEnd::Unusable(reason) => {
+                    let mut inner = shared.lock();
+                    inner.in_session = false;
+                    inner.reconnect.note_link_stopped();
+                    AttemptOutcome::Unusable(reason)
+                }
             };
             shared.link_closed();
             shared.set_lan_ip(None);
@@ -1485,16 +1627,17 @@ impl V3Monitor {
         // profile's keys first (the 2026-12-22 log: the unit takes the
         // profile's keys under the static key and refuses the factory
         // null's with code 4 and 14). A refusal or a no-answer puts the
-        // next form at the front. Bluetooth has no CoAP re-provisioning:
-        // with no saved profile there is nothing to walk, and the session
-        // stops with the notice instead of an arm command the unit would
-        // only refuse with code 2.
+        // next form at the front. Without a complete profile the factory
+        // null licence's forms stand in for them; the session stops only
+        // when every form has been refused - Bluetooth has no CoAP
+        // re-provisioning to fall back on.
         let link_cache = shared.identity.link_cache(&shared.ctx.get_settings());
         let forms = ble_auth_forms(&link_cache, serial.as_deref());
         if forms.is_empty() {
             shared.log_line(
                 LogLevel::Info,
-                "MLM2XPRO: no saved link profile for this unit; the Bluetooth \
+                "MLM2XPRO: no Bluetooth authentication form is available - neither a \
+                 complete saved profile nor a readable factory licence; the \
                  authentication stops here and the notice says why",
             );
         }
@@ -1654,24 +1797,60 @@ impl LaunchMonitor for V3Monitor {
         tokio::spawn(async move {
             loop {
                 let settings = this.shared.ctx.get_settings().launch_monitor;
-                let wanted = {
-                    let inner = this.shared.lock();
+                let (wanted, is_connected) = {
+                    let mut inner = this.shared.lock();
                     if inner.retired {
                         break;
                     }
-                    inner.stay_connected && !inner.standby
+                    inner.reconnect.note_healthy_tick(Instant::now());
+                    (
+                        inner.stay_connected && !inner.standby,
+                        inner.commands.is_some(),
+                    )
                 };
-                if settings.auto_start_launch_monitor && wanted {
+                if settings.auto_start_launch_monitor && wanted && !is_connected {
                     this.try_connect().await;
                 }
-                let wait = settings.reconnect_interval.max(MIN_RECONNECT_INTERVAL_SECS);
-                sleep(Duration::from_secs(wait)).await;
+                let base = Duration::from_secs(
+                    settings.reconnect_interval.max(MIN_RECONNECT_INTERVAL_SECS),
+                );
+                let (wait, log_backoff) = {
+                    let inner = this.shared.lock();
+                    // Only while an auto-reconnect would actually follow:
+                    // with `auto_start` off nothing reconnects, however long
+                    // the wait, and the line would say otherwise.
+                    if settings.auto_start_launch_monitor
+                        && !inner.retired
+                        && inner.commands.is_none()
+                        && inner.stay_connected
+                        && !inner.standby
+                        && inner.reconnect.streak > 0
+                    {
+                        (inner.reconnect.backoff_delay().max(base), true)
+                    } else {
+                        (base, false)
+                    }
+                };
+                if log_backoff {
+                    this.shared.log_line(
+                        LogLevel::Info,
+                        &format!(
+                            "MLM2XPRO: waiting {} s before reconnecting after the lost connection",
+                            wait.as_secs()
+                        ),
+                    );
+                }
+                sleep(wait).await;
             }
         });
     }
 
     fn connect(&self) -> MonitorFuture {
-        self.shared.lock().stay_connected = true;
+        {
+            let mut inner = self.shared.lock();
+            inner.stay_connected = true;
+            inner.reconnect.note_user_connect();
+        }
         let this = self.clone();
         Box::pin(async move { this.try_connect().await })
     }
@@ -1957,9 +2136,9 @@ mod tests {
     /// Bluetooth and the LAN share the one form list: with a complete
     /// saved profile the cloud profile's forms come first — the static-key
     /// form at the front, the one the 2026-12-22 log shows the unit taking
-    /// — and the factory null licence's after. With no complete saved
-    /// profile there is nothing to walk, and the session stops with the
-    /// notice instead.
+    /// — and the factory null licence's after. Without a complete saved
+    /// profile the factory null licence's forms stand in for them, and the
+    /// session stops only when every form has been refused.
     #[test]
     fn the_ble_walk_uses_the_lans_form_list() {
         use crate::launch_monitor::mlm::profile::LinkProfile;
@@ -2011,10 +2190,25 @@ mod tests {
         let licence = ids::factory_null_licence().expect("the licence unscrambles");
         let licence_key = protocol::decode_comm_key(&licence.comm_key).unwrap();
         assert_eq!(forms[3].key, licence_key, "the encrypted null form's key");
-        // No saved profile, another unit's, or an incomplete one: no forms.
-        assert!(ble_auth_forms(&cache, Some("S2")).is_empty(), "incomplete");
-        assert!(ble_auth_forms(&cache, Some("S3")).is_empty(), "unknown unit");
-        assert!(ble_auth_forms(&cache, None).is_empty(), "no serial, no guess");
+        // Without a complete saved profile — an incomplete one, another
+        // unit's, none at all — the factory null licence's forms stand in
+        // for them: a unit on its factory keys still signs in, and the
+        // session stops only when every form has been refused.
+        let expected = lan::auth_commands(None);
+        assert!(!expected.is_empty(), "the factory null licence's forms exist");
+        let empty: BTreeMap<String, LinkProfile> = BTreeMap::new();
+        for (cache, serial) in [
+            (&cache, Some("S2")),
+            (&cache, Some("S3")),
+            (&cache, None),
+            (&empty, Some("S1")),
+        ] {
+            let forms = ble_auth_forms(cache, serial);
+            assert_eq!(forms.len(), expected.len(), "{serial:?}");
+            for (form, command) in forms.iter().zip(&expected) {
+                assert_eq!(form.label, command.variant.label());
+            }
+        }
     }
 
     struct Fixture {
@@ -2626,5 +2820,42 @@ mod tests {
             char_with(protocol::UNPAIR),
         ];
         assert!(marker_offered(with_marker.iter()));
+    }
+
+    #[test]
+    fn reconnect_backoff_grows_caps_and_resets() {
+        let t0 = Instant::now();
+        let mut state = ReconnectState::default();
+        assert_eq!(state.backoff_delay(), Duration::ZERO);
+        assert!(!state.suppress_reprovision(t0));
+
+        // Consecutive drops grow: 3 s, 6 s, 12 s, 24 s, cap 30 s.
+        let expected = [3u64, 6, 12, 24, 30, 30];
+        for (i, secs) in expected.iter().enumerate() {
+            state.note_link_lost(t0 + Duration::from_secs(i as u64 * 5), false);
+            assert_eq!(state.backoff_delay(), Duration::from_secs(*secs));
+        }
+
+        // Healthy for 60 s resets the streak on the next drop, while still
+        // suppressing CoAP right after the new drop.
+        let connected_at = t0 + Duration::from_secs(100);
+        state.note_connected(connected_at);
+        let healthy_drop = connected_at + HEALTHY_RESET_AFTER;
+        state.note_link_lost(healthy_drop, true);
+        assert_eq!(state.streak, 1);
+        assert_eq!(state.backoff_delay(), Duration::from_secs(3));
+        assert!(state.suppress_reprovision(healthy_drop + Duration::from_secs(19)));
+        // The 60 s window is the rule, not the streak: the suppression ends
+        // with the drop's age even while the streak is alive.
+        assert!(state.suppress_reprovision(healthy_drop + Duration::from_secs(59)));
+        assert!(!state.suppress_reprovision(healthy_drop + Duration::from_secs(61)));
+        assert!(state.take_stale_session_end());
+        assert!(!state.take_stale_session_end());
+
+        // User-initiated connect resets streak and CoAP suppression.
+        state.note_user_connect();
+        assert_eq!(state.streak, 0);
+        assert_eq!(state.backoff_delay(), Duration::ZERO);
+        assert!(!state.suppress_reprovision(healthy_drop + Duration::from_secs(20)));
     }
 }

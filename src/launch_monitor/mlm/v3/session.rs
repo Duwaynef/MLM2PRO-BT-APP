@@ -136,6 +136,12 @@ pub const ACTIVATION_NOTICE: &str =
 /// keys can only be refreshed over a LAN connection.
 pub const BLE_AUTH_NOTICE: &str = "This launch monitor only signs in over Bluetooth with keys a Wi-Fi or USB connection saved. Connect once over USB or Wi-Fi so the unit's keys can be refreshed, then try Bluetooth again.";
 
+/// Why the Bluetooth attempt ends with [`BLE_AUTH_NOTICE`]: the link task
+/// closes the connection and the driver's reconnect takes over, the way the
+/// LAN ends an attempt whose last auth form was refused (`Flow::Stop`).
+pub const BLE_AUTH_ENDED: &str =
+    "the Bluetooth sign-in ended without the unit taking a form";
+
 struct Pending {
     command: Command,
     number: u32,
@@ -195,6 +201,9 @@ pub struct Session {
     number: u32,
     armed: bool,
     in_session: bool,
+    /// When the previous connection was lost while `in_session`, send one
+    /// `EndSession` (10003) after auth and before `10008` on this connection.
+    end_stale_session: bool,
     /// Data of the last `SetSessionInfo` and `ConfigureSleep`.
     info_sent: Option<Value>,
     club_sent: Option<String>,
@@ -310,6 +319,7 @@ impl Session {
             number: 0,
             armed: false,
             in_session: false,
+            end_stale_session: false,
             info_sent: None,
             club_sent: None,
             sleep_sent: None,
@@ -431,6 +441,16 @@ impl Session {
 
     pub fn is_armed(&self) -> bool {
         self.armed
+    }
+
+    pub fn is_in_session(&self) -> bool {
+        self.in_session
+    }
+
+    /// Ask the session to send one `EndSession` (10003) after auth and before
+    /// `10008` to clear a stale session left by an unexpected link loss.
+    pub fn set_end_stale_session(&mut self, end_stale: bool) {
+        self.end_stale_session = end_stale;
     }
 
     /// Whether an ARM is wanted: the driver's arm state as the session last
@@ -596,6 +616,9 @@ impl Session {
                  other form; the session stops here"
             )));
             out.push(notice(BLE_AUTH_NOTICE));
+            // The attempt ends with the notice, as on the LAN: the link
+            // task closes it and the driver's reconnect takes over.
+            out.push(Output::Lost(BLE_AUTH_ENDED));
         }
     }
 
@@ -664,6 +687,9 @@ impl Session {
         if self.auth_failed {
             return None;
         }
+        if self.end_stale_session {
+            return Some((Command::EndSession, Value::Null));
+        }
         let desired = &self.desired;
         if let Some((sleep, off)) = desired.sleep {
             let data = json!({ "SleepSec": sleep, "TurnOffSec": off });
@@ -705,10 +731,20 @@ impl Session {
     /// command's own data: [`Desired`] may have changed since.
     fn finish(&mut self, pending: &Pending, error: Option<i32>, now: Instant) {
         let ok = error.is_none();
-        if let Some(code) = error.filter(|_| pending.command != Command::ApiAuthenticate) {
+        if let Some(code) = error.filter(|_| {
+            !matches!(pending.command, Command::ApiAuthenticate | Command::EndSession)
+        }) {
             self.last_failed = Some((pending.command, code));
         }
         match pending.command {
+            Command::EndSession => {
+                self.end_stale_session = false;
+                // The unit's session is over, whatever it answered: a
+                // `2006 State` that still said armed — the CheckBattery
+                // answer of this very handshake can carry the stale
+                // report — must not skip the arm the new session needs.
+                self.armed = false;
+            }
             Command::SetSessionInfo => self.info_sent = Some(pending.data.clone()),
             Command::SetClub => {
                 self.club_sent = pending.data["ClubType"].as_str().map(str::to_string);
@@ -753,7 +789,10 @@ impl Session {
             return;
         }
         let code = result.error_code;
-        if code == protocol::BUSY && pending.attempts < BUSY_ATTEMPTS {
+        if code == protocol::BUSY
+            && pending.command != Command::EndSession
+            && pending.attempts < BUSY_ATTEMPTS
+        {
             self.retry = Some(Retry {
                 command: pending.command,
                 data: pending.data,
@@ -786,7 +825,14 @@ impl Session {
             return;
         }
         let ok = code == protocol::SUCCESS
+            || pending.command == Command::EndSession
             || (pending.command == Command::StartSession && code == protocol::IN_SESSION);
+        if pending.command == Command::EndSession && code != protocol::SUCCESS {
+            out.push(Output::Log(format!(
+                "stale EndSession answered with code {code} ({}); continuing",
+                protocol::error_text(code)
+            )));
+        }
         if pending.command == Command::ApiAuthenticate {
             out.push(Output::AuthFinished(ok, code, result.message.clone()));
         }
@@ -948,7 +994,13 @@ impl Session {
             }
             event::HEARTBEAT_SIGNAL => self.on_heartbeat(),
             event::DEVICE_INFO => self.device_info(&data, &mut out),
-            event::DEVICE_PARAMS => out.push(Output::Params(DeviceParams::parse(&data))),
+            event::DEVICE_PARAMS => {
+                let params = DeviceParams::parse(&data);
+                if params.is_armed_state() && self.desired.armed && !self.armed {
+                    self.mark_armed();
+                }
+                out.push(Output::Params(params));
+            }
             event::DEVICE_DISCONNECTED => out.push(Output::Lost("the unit hung up")),
             // The arm confirmation. It never starts shot processing.
             event::DEVICE_ARMED | event::DEVICE_ARMED_ALT => {
@@ -1081,9 +1133,11 @@ impl Session {
     pub fn tick(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         // The Bluetooth auth stopped before the link task ran (no forms
-        // prepared): the notice goes out through the stream like every other.
+        // prepared): the notice goes out through the stream like every other,
+        // and the attempt ends with it.
         if std::mem::take(&mut self.auth_notice_pending) {
             out.push(notice(BLE_AUTH_NOTICE));
+            out.push(Output::Lost(BLE_AUTH_ENDED));
         }
         if self
             .shot
@@ -1999,6 +2053,13 @@ mod tests {
                 .any(|o| matches!(o, Output::Notice(t) if t == BLE_AUTH_NOTICE)),
             "the user is told why: {outputs:?}"
         );
+        // The attempt ends with the notice, as on the LAN.
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Lost(t) if *t == BLE_AUTH_ENDED)),
+            "the attempt ends with the notice: {outputs:?}"
+        );
         // No third attempt, and no session setup: the arm commands would
         // only be refused with code 2.
         assert!(talk.sent().is_none(), "the session stops here");
@@ -2074,6 +2135,72 @@ mod tests {
                 .any(|o| matches!(o, Output::Notice(t) if t == BLE_AUTH_NOTICE)),
             "the notice goes out through the stream: {outputs:?}"
         );
+        // The attempt ends with the notice, as on the LAN.
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Lost(t) if *t == BLE_AUTH_ENDED)),
+            "the attempt ends with the notice: {outputs:?}"
+        );
+    }
+
+    /// A late answer to a form that already timed out: the walk moved on to
+    /// the next form, and the late refusal of the previous one must not
+    /// count against it — it is logged as an answer to another command and
+    /// ignored while the next form is pending.
+    #[test]
+    fn a_late_answer_to_an_earlier_form_is_ignored_while_the_next_is_pending() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session.set_auth_walk(vec![
+            AuthForm {
+                data: json!("<first>"),
+                key: protocol::comm_seed().unwrap(),
+                label: "the first form",
+                key_label: "static",
+            },
+            AuthForm {
+                data: json!("<second>"),
+                key: [2u8; 32],
+                label: "the second form",
+                key_label: "factory-null",
+            },
+        ]);
+        let first = run_handshake(&mut talk);
+        assert_eq!(first["CommandID"], 10001);
+        let first_number = first["CommandNumber"].as_u64().unwrap();
+        // The first form goes unanswered: the wait runs out and the walk
+        // puts the second form out.
+        let timed_out = talk.wait(15_000);
+        assert!(
+            timed_out.iter().any(|o| matches!(o, Output::AuthTimedOut)),
+            "{timed_out:?}"
+        );
+        let second = talk.sent().expect("the walk moves on");
+        assert_eq!(second["CommandID"], 10001);
+        assert_eq!(second["Data"], json!("<second>"));
+        let second_number = second["CommandNumber"].as_u64().unwrap();
+        assert_ne!(first_number, second_number, "the numbering carries on");
+        // The unit's late answer to the FIRST form arrives while the second
+        // is pending: ignored — the second stays pending, the walk does not
+        // move on and no notice goes out.
+        let late = talk.receive(&fixtures::result(first_number as u32, 4, Value::Null));
+        assert!(
+            late
+                .iter()
+                .any(|o| matches!(o, Output::Log(t) if t.contains("answer to another command"))),
+            "the late answer is logged and ignored: {late:?}"
+        );
+        assert!(
+            !late.iter().any(|o| matches!(o, Output::Notice(_))),
+            "the late answer does not end the walk: {late:?}"
+        );
+        assert!(talk.sent().is_none(), "the second form is still pending");
+        // Answering the second form properly runs the session on.
+        talk.answer(&second, 0, Value::Null);
+        let setup = talk.sent().expect("the session setup follows");
+        assert_eq!(setup["CommandID"], 10008);
     }
 
     /// An accepted form switches the session to that form's comm key, as
@@ -2665,5 +2792,169 @@ mod tests {
         assert_eq!(start["Data"]["CameraId"], 1);
         let refused = talk.answer(&start, 16, Value::Null);
         assert!(refused.iter().any(|o| matches!(o, Output::CameraFailed(1, _))), "{refused:?}");
+    }
+
+    #[test]
+    fn end_stale_session_sends_10003_once_after_auth_before_10008() {
+        for code in [0, protocol::IN_SESSION, protocol::BUSY, 2] {
+            let mut wanted = desired();
+            wanted.armed = true;
+            let mut talk = Talk::new(wanted);
+            talk.session
+                .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+            talk.session.set_end_stale_session(true);
+            let mut ids = Vec::new();
+            while let Some(command) = talk.sent() {
+                let id = command["CommandID"].as_u64().unwrap();
+                ids.push(id);
+                match id {
+                    4029 => {
+                        talk.receive(&fixtures::event(9040, Value::Null));
+                    }
+                    10003 => {
+                        let outputs = talk.answer(&command, code, Value::Null);
+                        assert!(
+                            !outputs.iter().any(|o| matches!(o, Output::NotSignedIn(..))),
+                            "stale 10003 error must not trigger NotSignedIn (code {code})"
+                        );
+                        assert!(
+                            !outputs.iter().any(|o| matches!(o, Output::Notice(_))),
+                            "stale 10003 error must not show a notice (code {code})"
+                        );
+                        assert_eq!(talk.session.last_failed(), None);
+                    }
+                    _ => {
+                        talk.answer(&command, 0, Value::Null);
+                    }
+                }
+            }
+            assert_eq!(
+                ids,
+                [6000, 4029, 10026, 10007, 10001, 10003, 10008, 10002, 10021, 10004],
+                "code {code}"
+            );
+            assert_eq!(ids.iter().filter(|&&id| id == 10003).count(), 1);
+        }
+
+        // Timeout on stale 10003 also clears and continues normally.
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        talk.session.set_end_stale_session(true);
+        let mut ids = Vec::new();
+        while let Some(command) = talk.sent() {
+            let id = command["CommandID"].as_u64().unwrap();
+            ids.push(id);
+            match id {
+                4029 => {
+                    talk.receive(&fixtures::event(9040, Value::Null));
+                }
+                10003 => {
+                    talk.wait(Command::EndSession.timeout().as_millis() as u64);
+                    assert_eq!(talk.session.last_failed(), None);
+                }
+                _ => {
+                    talk.answer(&command, 0, Value::Null);
+                }
+            }
+        }
+        assert_eq!(
+            ids,
+            [6000, 4029, 10026, 10007, 10001, 10003, 10008, 10002, 10021, 10004]
+        );
+    }
+
+    /// The stale `2006 State` report — what the CheckBattery answer carries
+    /// — arms the session before the stale `EndSession` runs. 10003 must
+    /// clear that flag, or the new session's arm would be skipped and the
+    /// unit left idle.
+    #[test]
+    fn end_stale_session_clears_the_armed_flag_so_the_arm_is_not_skipped() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.session
+            .append_handshake(vec![(Command::ApiAuthenticate, json!("<auth>"))]);
+        talk.session.set_end_stale_session(true);
+        // The unit's stale report, as the CheckBattery answer carries it:
+        // armed before the session even started.
+        let params_2006 = serde_json::to_vec(&json!({
+            "EventID": 2006,
+            "EventName": "APIEvent::DeviceParams",
+            "EventNumber": 1,
+            "DeviceID": 0,
+            "IsEncrypted": false,
+            "Data": { "State": protocol::DEVICE_STATE_ARMED },
+        }))
+        .unwrap();
+        talk.receive(&params_2006);
+        assert!(talk.session.is_armed(), "the stale report arms the session");
+        let mut ids = Vec::new();
+        while let Some(command) = talk.sent() {
+            let id = command["CommandID"].as_u64().unwrap();
+            ids.push(id);
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            } else {
+                talk.answer(&command, 0, Value::Null);
+            }
+        }
+        // 10003 ran, the stale arm is forgotten, and the new session's
+        // setup and arm follow — 10004 is not skipped.
+        assert_eq!(
+            ids,
+            [6000, 4029, 10026, 10007, 10001, 10003, 10008, 10002, 10021, 10004],
+            "the arm must not be skipped after the stale EndSession"
+        );
+    }
+
+    #[test]
+    fn device_params_2006_state_skips_redundant_arm_but_never_skips_disarm() {
+        for state in [protocol::DEVICE_STATE_ARMED, protocol::DEVICE_STATE_TRIGGERED] {
+            let mut wanted = desired();
+            wanted.armed = true;
+            let mut talk = Talk::new(wanted);
+            let params_2006 = serde_json::to_vec(&json!({
+                "EventID": 2006,
+                "EventName": "APIEvent::DeviceParams",
+                "EventNumber": 1,
+                "DeviceID": 0,
+                "IsEncrypted": false,
+                "Data": { "State": state },
+            }))
+            .unwrap();
+            talk.receive(&params_2006);
+            assert!(talk.session.is_armed(), "state {state} marks armed when wanting arm");
+            let ids = talk.run();
+            assert!(
+                !ids.contains(&10004),
+                "redundant 10004 should be skipped for state {state}: {ids:?}"
+            );
+        }
+
+        // Disarming is never skipped even when DeviceParams reports Armed/triggered or idle.
+        for state in [0u8, protocol::DEVICE_STATE_ARMED, protocol::DEVICE_STATE_TRIGGERED] {
+            let (mut talk, mut wanted) = armed_talk();
+            wanted.armed = false;
+            talk.session.set_desired(wanted);
+            let params_2006 = serde_json::to_vec(&json!({
+                "EventID": 2006,
+                "EventName": "APIEvent::DeviceParams",
+                "EventNumber": 1,
+                "DeviceID": 0,
+                "IsEncrypted": false,
+                "Data": { "State": state },
+            }))
+            .unwrap();
+            talk.receive(&params_2006);
+            assert!(
+                talk.session.is_armed(),
+                "DeviceParams state {state} must not clear armed before Disarm is sent"
+            );
+            let next = talk.sent().expect("Disarm 10005 must still be sent");
+            assert_eq!(next["CommandID"], 10005);
+        }
     }
 }
