@@ -10,7 +10,7 @@ eframe = { version = "0.31", default-features = false, features = ["accesskit", 
 egui = "0.31"
 egui_extras = "0.31"
 btleplug = "0.11"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "fs", "signal"] }
 # Local tablet web server (`src/web/`). HTTP/1 and the server only: no TLS,
 # no OpenSSL, and the HTTP/2 stack stays out of the binary.
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }

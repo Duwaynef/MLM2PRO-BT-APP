@@ -27,6 +27,7 @@ mod pureplay;
 // comes off when part 2/3 land.
 #[allow(dead_code)]
 mod remote;
+mod sequence;
 mod transform;
 mod tray;
 mod settings;
@@ -68,6 +69,10 @@ struct CliOptions {
     arm: bool,
     disarm: bool,
     timeout_secs: u64,
+    /// Scripted live-test sequence (`--sequence`).
+    sequence: Option<sequence::SequencePlan>,
+    /// Optional per-step timeout override for `--sequence`.
+    step_timeout_secs: Option<u64>,
     /// The explicit hotkey-remote test command (`--remote-test`).
     remote_test: Option<remote::RemoteTestOpts>,
     /// `--list-remote-keys`: print the allow-listed key specs and exit.
@@ -82,17 +87,25 @@ Usage:
   mlm2pro-bt-app --headless [flags]  Run the full connection flow without a GUI
 
 Headless flags:
-  --timeout <secs>   Maximum run duration before a clean disconnect (default: 35)
-  --arm              Send the same ARM command as the GUI button once connected
-  --disarm           Send the same DISARM command 10s after ARM (implies --arm)
-  --disconnect-only  Just disconnect cleanly and exit (resets stale sessions)
-  -h, --help         Print this help and exit
+  --timeout <secs>       Maximum run duration before a clean disconnect
+                         (default: 35, or 1200 with --sequence)
+  --arm                  Send the same ARM command as the GUI button once connected
+  --disarm               Send the same DISARM command 10s after ARM (implies --arm)
+  --disconnect-only      Just disconnect cleanly and exit (resets stale sessions)
+  --sequence <plan>      Run scripted mode/step live tests in one process
+                         Plan: \"mode:step,step,...;mode:...\"
+                         Modes: ble, wifi, usb
+                         Steps: connect, arm, disarm, disconnect, wait<N>
+  --step-timeout <secs>  Per-step timeout override for --sequence
+                         (default: 60 for connect, 20 for arm/disarm/disconnect)
+  -h, --help             Print this help and exit
 
 Headless runs skip the alignment window. On FW 4.x Native Wi-Fi the device is
 armed as soon as the session is ready, with or without --arm.
 
-Example:
+Examples:
   ./mlm2pro-bt-app --headless --timeout 35 --arm --disarm
+  ./mlm2pro-bt-app --sequence \"ble:connect,arm,disarm,disconnect;wifi:connect,arm,disarm,disconnect;usb:connect,arm,disarm,disconnect\"
 
 Hotkey remote test command (sends real keys — run it on purpose):
   mlm2pro-bt-app --remote-test <key> [key ...] [flags]
@@ -120,6 +133,8 @@ where
         arm: false,
         disarm: false,
         timeout_secs: DEFAULT_HEADLESS_TIMEOUT_SECS,
+        sequence: None,
+        step_timeout_secs: None,
         remote_test: None,
         list_remote_keys: false,
     };
@@ -150,6 +165,26 @@ where
             "--disconnect-only" => {
                 opts.headless = true;
                 opts.disconnect_only = true;
+            }
+            "--sequence" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--sequence requires a plan string".to_string())?;
+                opts.headless = true;
+                opts.sequence = Some(sequence::parse_plan(value.as_ref())?);
+            }
+            "--step-timeout" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--step-timeout requires a value in seconds".to_string())?;
+                let parsed = value
+                    .as_ref()
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --step-timeout value: {}", value.as_ref()))?;
+                if parsed == 0 {
+                    return Err("--step-timeout must be at least 1 second".to_string());
+                }
+                opts.step_timeout_secs = Some(parsed);
             }
             "--timeout" => {
                 let value = iter
@@ -200,11 +235,20 @@ where
     if !opts.headless && (opts.arm || opts.disarm || timeout_specified) {
         return Err("headless flags (--arm, --disarm, --timeout) require --headless".to_string());
     }
+    if opts.step_timeout_secs.is_some() && opts.sequence.is_none() {
+        return Err("--step-timeout requires --sequence".to_string());
+    }
+    if opts.sequence.is_some() && (opts.disconnect_only || opts.arm || opts.disarm) {
+        return Err("--sequence cannot be combined with --disconnect-only, --arm, or --disarm".to_string());
+    }
+    if opts.sequence.is_some() && !timeout_specified {
+        opts.timeout_secs = sequence::DEFAULT_SEQUENCE_TIMEOUT_SECS;
+    }
     if let Some(rt) = &opts.remote_test {
         if rt.keys.is_empty() {
             return Err("--remote-test needs at least one key".to_string());
         }
-        if opts.headless || opts.arm || opts.disarm || timeout_specified {
+        if opts.headless || opts.arm || opts.disarm || timeout_specified || opts.sequence.is_some() || opts.step_timeout_secs.is_some() {
             return Err("--remote-test is a standalone command; it does not combine with the headless flags".to_string());
         }
     }
@@ -254,6 +298,48 @@ fn run_headless(
             let clean = join_backend_shutdown(&ctx, backend_handle, "HEADLESS").await;
             println!("HEADLESS: disconnect-only complete");
             return clean;
+        }
+
+        if let Some(plan) = opts.sequence {
+            let (cancel_tx, mut cancel_rx) =
+                tokio::sync::watch::channel::<Option<&'static str>>(None);
+            let overall = Duration::from_secs(opts.timeout_secs);
+            let watcher_tx = cancel_tx.clone();
+            let watcher_logger = ctx.logger.clone();
+            let watcher = tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(overall) => {
+                        watcher_logger.warn(format!(
+                            "SEQ: overall timeout ({}s) reached",
+                            overall.as_secs()
+                        ));
+                        let _ = watcher_tx.send(Some("overall timeout"));
+                    }
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_ok() {
+                            watcher_logger.warn("SEQ: Ctrl-C received, stopping cleanly");
+                            let _ = watcher_tx.send(Some("interrupted (Ctrl-C)"));
+                        }
+                    }
+                }
+            });
+
+            let config = sequence::SequenceConfig::for_cli(opts.step_timeout_secs);
+            let mut driver = sequence::SharedContextDriver::new(ctx.clone(), &config);
+            let records =
+                sequence::run_sequence(&mut driver, &plan, config, &mut cancel_rx).await;
+            watcher.abort();
+
+            let cancelled = cancel_rx.borrow().is_some();
+            let summary = sequence::format_summary_table(&records);
+            ctx.logger.info(summary);
+
+            // Always end with a clean disarm + disconnect before shutdown.
+            ctx.send(MonitorCommand::Disarm);
+            ctx.send(MonitorCommand::Disconnect);
+            ctx.send(BackendCommand::Shutdown);
+            let shutdown_ok = join_backend_shutdown(&ctx, backend_handle, "HEADLESS").await;
+            return !cancelled && sequence::all_passed(&records) && shutdown_ok;
         }
 
         ctx.send(MonitorCommand::Connect);
@@ -504,5 +590,31 @@ mod tests {
         assert_eq!(opts.timeout_secs, 20);
         let disc = parse_cli_args_from(["--disconnect-only"]).unwrap().unwrap();
         assert!(disc.headless && disc.disconnect_only);
+
+        let seq = parse_cli_args_from(["--sequence", "ble:connect,arm,disarm,disconnect"])
+            .unwrap()
+            .unwrap();
+        assert!(seq.headless);
+        assert!(seq.sequence.is_some());
+        assert_eq!(seq.timeout_secs, sequence::DEFAULT_SEQUENCE_TIMEOUT_SECS);
+        assert_eq!(seq.step_timeout_secs, None);
+
+        let seq_custom = parse_cli_args_from([
+            "--sequence",
+            "wifi:connect,disconnect",
+            "--step-timeout",
+            "15",
+            "--timeout",
+            "180",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(seq_custom.step_timeout_secs, Some(15));
+        assert_eq!(seq_custom.timeout_secs, 180);
+
+        assert!(parse_cli_args_from(["--step-timeout", "10"]).is_err());
+        assert!(parse_cli_args_from(["--sequence", "ble:connect", "--step-timeout", "0"]).is_err());
+        assert!(parse_cli_args_from(["--sequence", "ble:connect", "--arm"]).is_err());
+        assert!(parse_cli_args_from(["--sequence", "ble:connect", "--disconnect-only"]).is_err());
     }
 }
