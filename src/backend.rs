@@ -390,6 +390,32 @@ async fn run_with_registry(
         ctx.update_ui(|ui| ui.mlm2pro_mut().wifi_scan_results = scan);
     }
 
+    // Demo knob for screenshots: MLM2PRO_LINK_WARNING_DEMO ("usb" / "wifi")
+    // presets the unstable-connection warning so the Home banner can be seen
+    // without a real link drop. The texts match link_quality's notices;
+    // never set in normal use.
+    if let Ok(demo) = std::env::var("MLM2PRO_LINK_WARNING_DEMO") {
+        let (mode, message) = match demo.as_str() {
+            "usb" => (
+                "usb",
+                "USB connection unstable: 3 drops in 10 minutes. Try a different USB port or cable, and avoid hubs or extension cables.",
+            ),
+            "wifi" => (
+                "wifi",
+                "Wi-Fi connection unstable: 3 drops in 10 minutes. Move the unit closer to the router or check the Wi-Fi signal.",
+            ),
+            other => {
+                ctx.logger.warn(format!(
+                    "MLM2PRO_LINK_WARNING_DEMO={other} is not usb or wifi; ignored"
+                ));
+                ("", "")
+            }
+        };
+        if !mode.is_empty() {
+            ctx.set_link_warning(mode, message);
+        }
+    }
+
     let kind = settings.monitors.active_monitor;
     let Some((mut monitor, mut event_rx)) = create_monitor(&ctx, registry, kind) else {
         return;

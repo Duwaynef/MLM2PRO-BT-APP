@@ -58,6 +58,12 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
 /// The two columns. Each scrolls on its own, so the ticker never pushes the
 /// stage out of the window.
 fn home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    // The unstable-link warning leads the page here too, as on Classic's
+    // cards: full width above the two columns, dismissed like there.
+    if let Some(warning) = &state.link_warning {
+        super::super::home::render_link_warning(ui, &app.ctx, warning);
+        ui.add_space(6.0);
+    }
     let list = entries(state);
     let selected = selected_index(&list, &app.layout.selected);
     let shot = selected.map(|i| list[i].shot);

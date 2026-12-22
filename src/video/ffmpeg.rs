@@ -14,17 +14,16 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
+    // One expression per platform: an `if` guard followed by a trailing bool
+    // literal is `clippy::needless_bool` on the platform whose tail is one.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -328,6 +327,7 @@ pub fn mark_hwaccel_failed() {
 
 /// Test hook: forget a hardware-decode failure, so another test can try it.
 #[cfg(test)]
+#[allow(dead_code)]
 pub fn reset_hwaccel_failed_for_tests() {
     HWACCEL_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
 }

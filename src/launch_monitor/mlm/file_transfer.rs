@@ -464,6 +464,19 @@ impl std::error::Error for TransferError {}
 pub trait ChunkLog: Send + Sync {
     fn log(&self, level: LogLevel, text: &str);
     fn level(&self) -> LogLevel;
+    /// Called once each time a file-transfer chunk receive times out.
+    fn on_chunk_timeout(&self) {}
+}
+
+/// Format measured transfer throughput in KB/s and duration for logging.
+pub fn format_throughput(bytes: u64, elapsed: Duration) -> String {
+    let ms = elapsed.as_millis();
+    let secs = elapsed.as_secs_f64();
+    if secs <= 0.0 {
+        return format!("{bytes} bytes in {ms} ms (n/a KB/s)");
+    }
+    let kbps = (bytes as f64 / 1024.0) / secs;
+    format!("{kbps:.1} KB/s in {ms} ms")
 }
 
 /// The plain app logger as a [`ChunkLog`]: the MLM2PRO lines, unchanged.
@@ -722,7 +735,13 @@ async fn run_download(
                 )));
             }
             Err(_) => {
+                log.on_chunk_timeout();
                 best_effort_stop(log, &mut dealer, index).await;
+                let throughput = format_throughput(written, transfer_started.elapsed());
+                log.log(
+                    LogLevel::Warning,
+                    &format!("FileTransfer: {device_path} chunk {index} timed out after {throughput}"),
+                );
                 return Err(TransferError::Interrupted(format!("chunk {index} timed out")));
             }
         };
@@ -805,14 +824,16 @@ async fn run_download(
     if written == 0 {
         log.log(LogLevel::Warning, &format!("FileTransfer: {device_path} is empty (0 bytes)"));
     }
+    let transfer_elapsed = transfer_started.elapsed();
+    let throughput = format_throughput(written, transfer_elapsed);
     log.log(LogLevel::Debug, &format!(
         "FileTransfer: {} chunks, transfer {} ms, total {} ms",
         index + 1,
-        transfer_started.elapsed().as_millis(),
+        transfer_elapsed.as_millis(),
         started.elapsed().as_millis()
     ));
     log.log(LogLevel::Info, &format!(
-        "FileTransfer: completed {device_path} -> {} ({written} bytes)",
+        "FileTransfer: completed {device_path} -> {} ({written} bytes, {throughput})",
         dest.display()
     ));
     Ok(written)
@@ -1114,5 +1135,18 @@ mod tests {
         assert_eq!(UPLOAD_CHUNK_SIZE, 1_048_576);
         assert_eq!(MAX_TRANSFER_BYTES, 256 * 1024 * 1024);
         assert_eq!(MAX_CHUNKS, 8_192);
+    }
+
+    #[test]
+    fn throughput_formats_kbps_and_duration() {
+        // 1024 KiB in 2 s = 512.0 KB/s in 2000 ms
+        assert_eq!(
+            format_throughput(1024 * 1024, Duration::from_secs(2)),
+            "512.0 KB/s in 2000 ms"
+        );
+        assert_eq!(
+            format_throughput(512, Duration::ZERO),
+            "512 bytes in 0 ms (n/a KB/s)"
+        );
     }
 }

@@ -24,6 +24,8 @@ use crate::launch_monitor::{
     MonitorStatus, TransportKind,
 };
 use crate::launch_monitor::mlm::ids;
+use crate::launch_monitor::mlm::link_quality::{LinkQualityMonitor, LinkTransport, UnstableVerdict};
+use crate::launch_monitor::mlm::usb_link_info;
 use crate::open_connect::normalize_club_code;
 use crate::launch_monitor::mlm2pro::alignment;
 use crate::launch_monitor::mlm2pro::{Mlm2ProContext, Mlm2ProView, LM_STATUS_ALIGN_UNIT};
@@ -298,6 +300,12 @@ struct Inner {
     in_session: bool,
     /// Back-off, CoAP cooldown, and stale-session cleanup state across drops.
     reconnect: ReconnectState,
+    /// Link-quality monitor for USB and Wi-Fi (Bluetooth has none).
+    link_quality: LinkQualityMonitor,
+    /// Last USB adapter interface/address seen when the USB link came up, to
+    /// detect adapter re-enumeration between attempts.
+    last_usb_iface: Option<String>,
+    last_usb_local: Option<Ipv4Addr>,
 }
 
 /// The last shot this driver sent: its number and when, whether split
@@ -368,6 +376,9 @@ impl Shared {
                 alignment_prompted: false,
                 in_session: false,
                 reconnect: ReconnectState::default(),
+                link_quality: LinkQualityMonitor::default(),
+                last_usb_iface: None,
+                last_usb_local: None,
             }),
             trace: Mutex::new(None),
             lan_ip: Mutex::new(None),
@@ -681,6 +692,85 @@ impl Shared {
     /// The trace log of the current attempt, if one is running.
     pub fn trace(&self) -> Option<Arc<TraceLog>> {
         self.trace.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn notify_unstable_link(&self, verdict: UnstableVerdict) {
+        let log_line = verdict.log_line();
+        self.log_line(LogLevel::Warning, &log_line);
+        let show = self
+            .lock()
+            .link_quality
+            .take_session_warning_slot(verdict.transport);
+        if show {
+            self.ctx
+                .set_link_warning(verdict.transport.key(), verdict.notice_text());
+        }
+    }
+
+    pub fn note_chunk_timeout(&self) {
+        let mode = self.lock().mode;
+        let Some(transport) = mode.and_then(LinkTransport::from_mode) else {
+            return;
+        };
+        let verdict = self
+            .lock()
+            .link_quality
+            .record_chunk_timeout(transport, Instant::now());
+        if let Some(v) = verdict {
+            self.notify_unstable_link(v);
+        }
+    }
+
+    fn note_link_drop(&self, transport: ConnectionMode) {
+        let Some(transport) = LinkTransport::from_mode(transport) else {
+            return;
+        };
+        let verdict = self
+            .lock()
+            .link_quality
+            .record_drop(transport, Instant::now());
+        if let Some(v) = verdict {
+            self.notify_unstable_link(v);
+        }
+    }
+
+    fn note_usb_probe_missing(&self) {
+        self.lock().link_quality.record_usb_probe_missing();
+    }
+
+    fn note_usb_probe_found(&self, iface: Option<&str>, local: Option<Ipv4Addr>) {
+        let verdict = {
+            let mut inner = self.lock();
+            let adapter_changed = (inner.last_usb_iface.is_some()
+                && iface.is_some()
+                && inner.last_usb_iface.as_deref() != iface)
+                || (inner.last_usb_local.is_some()
+                    && local.is_some()
+                    && inner.last_usb_local != local);
+            if let Some(name) = iface {
+                inner.last_usb_iface = Some(name.to_string());
+            }
+            if local.is_some() {
+                inner.last_usb_local = local;
+            }
+            inner
+                .link_quality
+                .record_usb_probe_found(adapter_changed, Instant::now())
+        };
+        if let Some(v) = verdict {
+            self.notify_unstable_link(v);
+        }
+    }
+
+    fn note_usb_speed(&self, info: &usb_link_info::UsbLinkInfo) {
+        let verdict = self.lock().link_quality.record_usb_speed(
+            info.speed,
+            info.speed_mbps.as_deref(),
+            Instant::now(),
+        );
+        if let Some(v) = verdict {
+            self.notify_unstable_link(v);
+        }
     }
 
     pub fn set_trace(&self, trace: Option<Arc<TraceLog>>) {
@@ -1405,9 +1495,15 @@ impl V3Monitor {
         let baseline = self.shared.lock().baseline.clone();
         let result = tokio::select! {
             result = async {
-                let link = usb::detect(&baseline, &trace).ok_or_else(|| {
-                    anyhow!(usb::missing_link_advice())
-                })?;
+                let link = match usb::detect(&baseline, &trace) {
+                    Some(link) => link,
+                    None => {
+                        self.shared.note_usb_probe_missing();
+                        return Err(anyhow!(usb::missing_link_advice()));
+                    }
+                };
+                self.shared
+                    .note_usb_probe_found(link.iface.as_deref(), link.local);
                 let answered = link
                     .answered
                     .iter()
@@ -1518,6 +1614,43 @@ impl V3Monitor {
             MonitorLinkState::Connecting,
             format!("CONNECTED VIA {source}"),
         );
+        // Log USB link speed once when a USB link comes up, off the async
+        // path with a short timeout so probing never blocks or panics.
+        if transport == ConnectionMode::Usb {
+            let shared_probe = Arc::clone(&self.shared);
+            let iface = self.shared.lock().last_usb_iface.clone();
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::task::spawn_blocking(move || {
+                        usb_link_info::probe_usb_link(iface.as_deref())
+                    }),
+                )
+                .await;
+                match result {
+                    Ok(Ok(info_result)) => {
+                        let line = usb_link_info::format_probe_result(&info_result);
+                        if let Ok(info) = &info_result {
+                            shared_probe.log_line(LogLevel::Info, &line);
+                            if let Some(counters) = info.nonzero_counter_summary() {
+                                shared_probe.log_line(LogLevel::Warning, &counters);
+                            }
+                            shared_probe.note_usb_speed(info);
+                        } else {
+                            shared_probe.log_line(LogLevel::Info, &line);
+                        }
+                    }
+                    Ok(Err(_)) => shared_probe.log_line(
+                        LogLevel::Info,
+                        "USB speed: unknown (probe task aborted)",
+                    ),
+                    Err(_) => shared_probe.log_line(
+                        LogLevel::Info,
+                        "USB speed: unknown (probe timed out)",
+                    ),
+                }
+            });
+        }
         let shared = Arc::clone(&self.shared);
         let trace_for_task = Arc::clone(trace);
         tokio::spawn(async move {
@@ -1530,11 +1663,14 @@ impl V3Monitor {
                     AttemptOutcome::Ended("disconnected".into())
                 }
                 lan::RunEnd::Lost(reason) => {
-                    let mut inner = shared.lock();
-                    let was_in_session = std::mem::take(&mut inner.in_session);
-                    inner
-                        .reconnect
-                        .note_link_lost(Instant::now(), was_in_session);
+                    {
+                        let mut inner = shared.lock();
+                        let was_in_session = std::mem::take(&mut inner.in_session);
+                        inner
+                            .reconnect
+                            .note_link_lost(Instant::now(), was_in_session);
+                    }
+                    shared.note_link_drop(transport);
                     AttemptOutcome::Lost(reason)
                 }
                 lan::RunEnd::Unusable(reason) => {
@@ -1915,6 +2051,7 @@ impl LaunchMonitor for V3Monitor {
                         "MLM2XPRO: connection mode switched from {driven:?} to {wanted:?}; reconnecting"
                     ),
                 );
+                this.shared.ctx.clear_link_warning();
                 this.close("connection mode switched").await;
                 this.shared.lock().stay_connected = true;
             } else {

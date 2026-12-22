@@ -153,6 +153,7 @@ pub fn debug_enabled() -> bool {
 /// Test hook: [`debug_enabled`] on for exactly the tests that ask, so the
 /// measuring paths (the video memory accounting) run under a test too.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_debug_for_tests(on: bool) {
     DEBUG_FOR_TESTS.store(on, std::sync::atomic::Ordering::SeqCst);
 }

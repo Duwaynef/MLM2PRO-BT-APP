@@ -1429,6 +1429,7 @@ impl LanConnection {
                 }
             }
             Output::FileReady(data) => {
+                let shared_for_timeout = Arc::clone(shared);
                 files::handle_file_ready(
                     &shared.ctx,
                     shared.identity(),
@@ -1436,6 +1437,7 @@ impl LanConnection {
                     &self.ip,
                     &data,
                     self.ports.transfer(),
+                    Some(Arc::new(move || shared_for_timeout.note_chunk_timeout())),
                 );
                 Flow::Continue
             }
