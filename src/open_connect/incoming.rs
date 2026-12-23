@@ -135,7 +135,16 @@ impl Incoming<'_> {
             // the unit is disarmed after the grace period — unless a manual
             // ARM takes over first.
             self.ctx.set_simulator_armed(true);
+            self.ctx.logger.info(
+                "Simulator ready (201): ARM requested for the launch monitor",
+            );
             self.ctx.send(MonitorCommand::Arm(ArmIntent::Simulator));
+        } else {
+            // A doubled 201 (Infinite Tees sends everything twice) or a
+            // ready after the unit re-armed itself: nothing new is asked.
+            self.ctx.logger.debug(
+                "Simulator ready (201): already armed, no new ARM requested",
+            );
         }
     }
 
@@ -165,9 +174,14 @@ impl Incoming<'_> {
         // it was armed — the disarm goes out.
         let unit_armed = self.ctx.monitor_status().is_some_and(|s| s.armed);
         if !round_end_disarms(sim_armed, unit_armed) {
+            self.ctx.logger.debug(
+                "Round ended (203): no disarm requested - the unit is already disarmed",
+            );
             return;
         }
-        self.ctx.logger.info("Round ended: disarming the launch monitor.");
+        self.ctx
+            .logger
+            .info("Round ended (203): disarming the launch monitor.");
         self.ctx.send(MonitorCommand::Disarm);
     }
 }

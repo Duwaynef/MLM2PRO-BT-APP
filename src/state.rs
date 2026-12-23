@@ -418,6 +418,9 @@ pub struct UiState {
     pub ball_wait_settled: Option<crate::launch_monitor::BallWait>,
     /// Where the last shot stands, for the status messages' gap rule.
     pub shot_gate: crate::open_connect::status::ShotGate,
+    /// When the last OpenAPI status message went out, for the reply log: a
+    /// 200 with no shot awaiting answers it, and the delay is logged.
+    pub status_sent_at: Option<Instant>,
     /// The listed shots, newest first (`Arc` for O(1) snapshot): the live list,
     /// or a stored session while [`Self::live_store`] is set.
     pub shot_store: Arc<Vec<StoredShot>>,
@@ -532,6 +535,7 @@ impl UiState {
             lm_armed: None,
             ball_wait_settled: None,
             shot_gate: Default::default(),
+            status_sent_at: None,
             shot_store: Arc::new(Vec::new()),
             live_store: None,
             shown_session: None,
@@ -1140,13 +1144,16 @@ impl SharedContext {
     #[track_caller]
     pub fn send(&self, cmd: impl Into<BackendCommand>) {
         let cmd = cmd.into();
-        if matches!(cmd, BackendCommand::Monitor(MonitorCommand::Disconnect)) {
+        // Disconnect and Disarm are logged with where they were requested
+        // from: the reason is the caller (a round end, a gone simulator, a
+        // disconnect, the user's button).
+        let disconnect = matches!(cmd, BackendCommand::Monitor(MonitorCommand::Disconnect));
+        let disarm = matches!(cmd, BackendCommand::Monitor(MonitorCommand::Disarm));
+        if disconnect || disarm {
             let at = std::panic::Location::caller();
-            self.logger.info(format!(
-                "Disconnect requested from {}:{}",
-                at.file(),
-                at.line()
-            ));
+            let what = if disconnect { "Disconnect" } else { "Disarm" };
+            self.logger
+                .info(format!("{what} requested from {}:{}", at.file(), at.line()));
         }
         let _ = self.cmd_tx.send(cmd);
     }

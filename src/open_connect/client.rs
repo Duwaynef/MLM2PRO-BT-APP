@@ -678,18 +678,41 @@ fn handle_incoming_gspro_message(
         ));
     }
     match response.code {
-        200 if awaiting_shot => incoming.shot_ack(now),
+        200 if awaiting_shot => {
+            let since = ctx.read_ui(|ui| ui.shot_gate.since_shot(now));
+            ctx.logger.debug(format!(
+                "OpenConnectTCPClient: 200 \"{}\" acks the shot sent {}",
+                response.message.as_deref().unwrap_or(""),
+                since.map_or("(time unknown)".to_string(), |d| format!(
+                    "{} ms ago",
+                    d.as_millis()
+                )),
+            ));
+            incoming.shot_ack(now);
+        }
         200 => {
             // The answer to a status message (or to nothing we sent): the
             // shot bookkeeping stays untouched.
+            let since = ctx.read_ui(|ui| ui.status_sent_at.map(|at| now.saturating_duration_since(at)));
             ctx.logger.debug(format!(
-                "OpenConnectTCPClient: 200 \"{}\" with no shot awaiting - not a shot ack",
+                "OpenConnectTCPClient: 200 \"{}\" with no shot awaiting - not a shot ack{}",
                 response.message.as_deref().unwrap_or(""),
+                since.map_or(String::new(), |d| format!(
+                    " (the status message went out {} ms ago)",
+                    d.as_millis()
+                )),
             ));
         }
         201 if response.player.as_ref().and_then(|p| p.distance_to_target) != Some(0.0) => {
             incoming.player_info(response.player.as_ref());
             incoming.arm(now);
+        }
+        201 => {
+            // GSPro sends a 201 with a zero distance while it has no target:
+            // the unit must not arm on it. Logged: it looks like a ready.
+            ctx.logger.info(
+                "OpenConnectTCPClient: 201 with DistanceToTarget 0.0 - no ARM requested (zero distance)",
+            );
         }
         203 => incoming.round_ended(),
         _ => {}
@@ -968,21 +991,33 @@ fn spawn_simulator_gone_disarm(
 ) {
     tokio::spawn(async move {
         tokio::time::sleep(SIMULATOR_GONE_GRACE).await;
-        if disarm_seq.load(Ordering::SeqCst) == my_seq
-            && ctx.read_ui(|ui| ui.simulator_armed)
-        {
-            // The simulator's arm ends with the session: any pending post-shot
-            // re-arm is withdrawn too, or the unit would come back armed with
-            // the simulator gone — even while it reports disarmed mid-shot.
-            ctx.send(BackendCommand::Monitor(MonitorCommand::CancelPendingArm));
-            if gone_disarms(
-                ctx.read_ui(|ui| ui.simulator_armed),
-                ctx.monitor_status().is_some_and(|s| s.armed),
-            ) {
-                ctx.logger
-                    .info("Simulator gone: disarming the launch monitor.");
-                ctx.send(BackendCommand::Monitor(MonitorCommand::Disarm));
-            }
+        if disarm_seq.load(Ordering::SeqCst) != my_seq {
+            ctx.logger.debug(
+                "Simulator-gone grace: a newer session took over, no disarm requested",
+            );
+            return;
+        }
+        if !ctx.read_ui(|ui| ui.simulator_armed) {
+            ctx.logger.debug(
+                "Simulator-gone grace: the simulator's arm ended (manual ARM or a disarm), no disarm requested",
+            );
+            return;
+        }
+        // The simulator's arm ends with the session: any pending post-shot
+        // re-arm is withdrawn too, or the unit would come back armed with
+        // the simulator gone — even while it reports disarmed mid-shot.
+        ctx.send(BackendCommand::Monitor(MonitorCommand::CancelPendingArm));
+        if gone_disarms(
+            ctx.read_ui(|ui| ui.simulator_armed),
+            ctx.monitor_status().is_some_and(|s| s.armed),
+        ) {
+            ctx.logger
+                .info("Simulator gone: disarming the launch monitor.");
+            ctx.send(BackendCommand::Monitor(MonitorCommand::Disarm));
+        } else {
+            ctx.logger.debug(
+                "Simulator-gone grace: the unit is already disarmed, no disarm requested",
+            );
         }
     });
 }
@@ -1685,6 +1720,7 @@ impl OpenConnectManager {
             self.is_device_armed.store(false, Ordering::SeqCst);
             self.is_putting.store(false, Ordering::SeqCst);
             self.ctx.take_simulator_ready_dropped();
+            self.ctx.update_ui(|ui| ui.status_sent_at = None);
             // The choice ends with the connection: a fresh search starts
             // clean instead of waiting for the old target.
             if let Ok(mut chosen) = self.chosen.lock() {
@@ -1741,6 +1777,10 @@ impl OpenConnectManager {
     pub fn status_tick(&mut self) {
         if !self.is_connected() || self.wire_protocol() != Wire::OpenConnect {
             self.status.reset();
+            // Only when set: this runs four times a second while disconnected.
+            if self.ctx.read_ui(|ui| ui.status_sent_at).is_some() {
+                self.ctx.update_ui(|ui| ui.status_sent_at = None);
+            }
             return;
         }
         let settings = self.ctx.get_settings();
@@ -1768,6 +1808,8 @@ impl OpenConnectManager {
         }
         if self.send_raw_json(&message.json) {
             self.status.sent(generation, message.fields, now);
+            self.ctx
+                .update_ui(|ui| ui.status_sent_at = Some(now));
             self.ctx.logger.debug(format!(
                 "OpenConnectTCPClient: status sent (ready={}, ball={})",
                 message.fields.0,
@@ -1791,7 +1833,14 @@ impl OpenConnectManager {
                 Err(_) => return,
             }
         };
-        self.send_raw_json(&json);
+        if self.send_raw_json(&json) {
+            self.ctx
+                .update_ui(|ui| ui.status_sent_at = Some(Instant::now()));
+            self.ctx.logger.debug(format!(
+                "OpenConnectTCPClient: status sent now (ready={ready}, ball={})",
+                ball_detected.map_or("omitted".to_string(), |b| b.to_string())
+            ));
+        }
     }
 
     /// The unit's link went down: its armed bookkeeping and any remembered
@@ -4771,6 +4820,49 @@ mod tests {
         assert!(
             *stamp.lock().unwrap() > armed_stamp,
             "the shot's 200 stamps the shot time"
+        );
+    }
+
+    /// A 201 with `DistanceToTarget` 0.0 must not arm — GSPro sends it while
+    /// it has no target (the one real capture shows it at connect) — and the
+    /// reason is logged: it looks like a ready.
+    #[test]
+    fn a_zero_distance_201_does_not_arm_and_says_why() {
+        let (guard, ctx, mut cmd_rx) = test_ctx();
+        let relay = OpenConnectRelay::new(ctx.clone());
+        let is_putting = Arc::new(AtomicBool::new(false));
+        let is_device_armed = Arc::new(AtomicBool::new(false));
+        let stamp = Arc::new(Mutex::new(Instant::now()));
+        handle_incoming_gspro_message(
+            r#"{"Code": 201, "Player": {"DistanceToTarget": 0.0, "Club": "DR"}}"#,
+            &ctx,
+            &relay,
+            &is_putting,
+            &is_device_armed,
+            &stamp,
+            &stamp,
+        );
+        assert!(
+            !is_device_armed.load(Ordering::SeqCst),
+            "a zero distance must not arm"
+        );
+        assert!(
+            std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .all(|c| !matches!(c, BackendCommand::Monitor(MonitorCommand::Arm(_)))),
+            "no ARM command goes out"
+        );
+        let log_path = guard.path().join("appLog.log");
+        let mut logged = String::new();
+        for _ in 0..500 {
+            logged = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if logged.contains("no ARM requested (zero distance)") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            logged.contains("DistanceToTarget 0.0"),
+            "the reason is logged: {logged}"
         );
     }
 
