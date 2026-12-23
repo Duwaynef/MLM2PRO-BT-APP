@@ -9226,6 +9226,73 @@ fn the_shot_table_customize_popup_hides_and_shows_its_columns() {
         );
     }
 
+    /// OpenAPI status on the Simulator settings: the "Include ball detected"
+    /// checkbox sits under it, greys out while the status is off, and its
+    /// click decides whether the sent JSON carries the ball key.
+    #[test]
+    fn include_ball_detected_click_decides_the_ball_key() {
+        use crate::launch_monitor::{BallState, BallWait};
+        use crate::open_connect::status::{plan, StatusInputs};
+        let mut test = WindowTest::new("include-ball-click");
+        test.app.page = ActivePage::Settings;
+        test.resize(1400.0, 3600.0);
+        let find = |test: &WindowTest, label: &str| {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts
+                .iter()
+                .find(|d| d.text == label)
+                .map(|d| d.rect.center())
+        };
+        let click = |test: &mut WindowTest, pos: egui::Pos2| {
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                test.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                }]);
+            }
+            test.frame(Vec::new());
+            test.frame(Vec::new());
+        };
+        let wait = BallWait {
+            armed: true,
+            processing: false,
+            ball: BallState::Locked,
+            spot: None,
+        };
+        let has_ball_key = |test: &WindowTest| {
+            let oc = test.ctx.get_settings().open_connect.clone();
+            let message = plan(&StatusInputs {
+                open_api_status: oc.open_api_status,
+                include_ball_detected: oc.open_api_include_ball_detected,
+                pretend_sgo: false,
+                tournament: false,
+                pureplay: false,
+                wait: &wait,
+            })
+            .expect("status is on");
+            message.json.contains("LaunchMonitorBallDetected")
+        };
+        assert!(test.ctx.get_settings().open_connect.open_api_status, "on by default");
+        assert!(has_ball_key(&test), "the ball key is on by default");
+        let pos = find(&test, "Include ball detected").expect("the checkbox is on the page");
+        let status = find(&test, "OpenAPI Status").expect("OpenAPI Status is on the page");
+        assert!(pos.y > status.y, "under OpenAPI Status");
+        click(&mut test, pos);
+        assert!(!test.ctx.get_settings().open_connect.open_api_include_ball_detected);
+        assert!(!has_ball_key(&test), "off: ready only, never the ball key");
+        click(&mut test, pos);
+        assert!(has_ball_key(&test), "on again");
+        // OpenAPI Status off greys the checkbox: its click changes nothing.
+        click(&mut test, status);
+        assert!(!test.ctx.get_settings().open_connect.open_api_status);
+        click(&mut test, pos);
+        assert!(test.ctx.get_settings().open_connect.open_api_include_ball_detected);
+    }
+
     /// The Auto Close toggle is a plain button like its neighbours: the
     /// state lives in its text, and its footprint — the cell it fills, the
     /// button's own rect — is the same in both states, at every contrast

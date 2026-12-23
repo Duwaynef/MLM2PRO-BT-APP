@@ -12,10 +12,11 @@ use super::discovery::{
 };
 use super::incoming::Incoming;
 use super::protocol::{
-    build_sgo_keepalive_message, shot_record_from_msg, JsonObjectFramer, OpenConnectApiMessage,
+    build_sgo_keepalive_message, build_sgo_keepalive_status, build_status_message, shot_record_from_msg, JsonObjectFramer, OpenConnectApiMessage,
     OpenConnectApiResponse, MAX_JSON_FRAME_BYTES, RESULT_FAIL, RESULT_SUCCESS,
 };
 use super::relay::OpenConnectRelay;
+use super::status;
 use crate::launch_monitor::{ArmIntent, MonitorCommand};
 use crate::pureplay::session::{self as pp_session, End as PureplayEnd, ShotIds};
 use crate::settings::Simulator;
@@ -461,7 +462,27 @@ fn spawn_spoof_keepalive(
                 continue;
             }
             paused_logged = false;
-            let keepalive = build_sgo_keepalive_message();
+            // OpenAPI status: the keepalive carries the unit's real readiness
+            // (the same fields as every other message), or the fixed one.
+            let keepalive: String = {
+                let settings = ctx_spoof.get_settings();
+                let plan = status::plan(&status::StatusInputs {
+                    open_api_status: settings.open_connect.open_api_status,
+                    include_ball_detected: settings.open_connect.open_api_include_ball_detected,
+                    pretend_sgo: true,
+                    tournament: false,
+                    pureplay: ctx_spoof.pureplay_simulator_active(),
+                    wait: &ctx_spoof.simulator_readiness(),
+                });
+                match plan {
+                    // Not between a shot and its answer.
+                    Some(_) if !ctx_spoof.read_ui(|ui| ui.shot_gate.open(Instant::now())) => {
+                        continue;
+                    }
+                    Some(p) => p.json,
+                    None => build_sgo_keepalive_message().to_string(),
+                }
+            };
             let sent = match tx_spoof.try_send(keepalive.as_bytes().to_vec()) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -476,7 +497,7 @@ fn spawn_spoof_keepalive(
                 ctx_spoof
                     .logger
                     .trace("OpenConnectTCPClient: SGO keepalive sent.");
-                ctx_spoof.logger.trace(keepalive);
+                ctx_spoof.logger.trace(keepalive.as_str());
             } else {
                 ctx_spoof
                     .logger
@@ -636,6 +657,19 @@ fn handle_incoming_gspro_message(
     };
     let now = Instant::now();
 
+    if response.code == 200 || response.code >= 500 {
+        ctx.update_ui(|ui| ui.shot_gate.answered(now));
+    }
+    if response.code == 202 {
+        // GSPro says it is ready a few seconds after a shot's ack; it drives
+        // part of its own ready display. Logged for the GSPro test.
+        let since = ctx.read_ui(|ui| ui.shot_gate.since_shot(now));
+        ctx.logger.debug(format!(
+            "OpenConnectTCPClient: 202 \"{}\" {} after the last shot was sent",
+            response.message.as_deref().unwrap_or(""),
+            since.map_or("(no shot yet)".to_string(), |d| format!("{} ms", d.as_millis())),
+        ));
+    }
     match response.code {
         200 => incoming.shot_ack(now),
         201 if response.player.as_ref().and_then(|p| p.distance_to_target) != Some(0.0) => {
@@ -1307,6 +1341,8 @@ pub struct OpenConnectManager {
     /// Number of the last shot the simulator got, and the connection generation
     /// it went out on.
     last_sent_shot: Option<(i32, u64)>,
+    /// What the last OpenAPI status message said, see [`status`].
+    status: status::StatusState,
     /// The search's worker. Tests inject their own; the real one reads the
     /// OS listener table.
     pub(crate) scanner: Scanner,
@@ -1380,6 +1416,7 @@ impl OpenConnectManager {
             relay,
             relay_applied: None,
             last_sent_shot: None,
+            status: status::StatusState::default(),
             scanner: Arc::new(crate::open_connect::discovery::scan),
             stopped: false,
             last_target: Arc::new(Mutex::new(None)),
@@ -1680,6 +1717,63 @@ impl OpenConnectManager {
         if self.is_device_armed.swap(false, Ordering::SeqCst) {
             self.ctx.send(MonitorCommand::Arm(ArmIntent::Simulator));
         }
+    }
+
+    /// OpenAPI status: send the unit's readiness when it changed (called by
+    /// the backend a few times a second). Nothing goes to Pureplay, to a
+    /// simulator that is not connected over OpenConnect, or with the setting
+    /// off; a throttled change goes out on a later call.
+    pub fn status_tick(&mut self) {
+        if !self.is_connected() || self.wire_protocol() != Wire::OpenConnect {
+            self.status.reset();
+            return;
+        }
+        let settings = self.ctx.get_settings();
+        let wait = self.ctx.simulator_readiness();
+        let Some(message) = status::plan(&status::StatusInputs {
+            open_api_status: settings.open_connect.open_api_status,
+            include_ball_detected: settings.open_connect.open_api_include_ball_detected,
+            pretend_sgo: settings.open_connect.pretend_sgo,
+            tournament: self.ctx.tournament_active(),
+            pureplay: self.ctx.pureplay_simulator_active(),
+            wait: &wait,
+        }) else {
+            self.status.reset();
+            return;
+        };
+        let generation = self.conn_gen.load(Ordering::SeqCst);
+        let now = Instant::now();
+        if !self.status.due(generation, message.fields, now)
+            || !self.ctx.read_ui(|ui| ui.shot_gate.open(now))
+        {
+            return;
+        }
+        if self.send_raw_json(&message.json) {
+            self.status.sent(generation, message.fields, now);
+            self.ctx.logger.debug(format!(
+                "OpenConnectTCPClient: status sent (ready={}, ball={})",
+                message.fields.0,
+                message.fields.1.map_or("omitted".to_string(), |b| b.to_string())
+            ));
+        }
+    }
+
+    /// The mock tester's helper: send one status message with exactly these
+    /// values, at once. Still never to Pureplay.
+    pub fn send_status_now(&mut self, ready: bool, ball_detected: Option<bool>) {
+        if self.ctx.pureplay_simulator_active() || !self.is_connected() {
+            return;
+        }
+        let pretend = self.ctx.get_settings().open_connect.pretend_sgo;
+        let json = if pretend {
+            build_sgo_keepalive_status(ready, ball_detected)
+        } else {
+            match build_status_message(0, ready, ball_detected) {
+                Ok(json) => json,
+                Err(_) => return,
+            }
+        };
+        self.send_raw_json(&json);
     }
 
     /// The unit's link went down: its armed bookkeeping and any remembered
@@ -2027,6 +2121,17 @@ impl OpenConnectManager {
         }
 
         let settings = self.ctx.get_settings();
+        // OpenAPI status: the shot carries the ball state (never held back).
+        let mut msg = msg;
+        if !self.is_putting.load(Ordering::SeqCst) {
+            status::apply_to_shot(
+                &mut msg,
+                settings.open_connect.open_api_status,
+                settings.open_connect.open_api_include_ball_detected,
+                self.ctx.pureplay_simulator_active(),
+                &self.ctx.simulator_readiness(),
+            );
+        }
         // PretendSquareGolf invents values: while Tournament Mode is active
         // the normal format goes out instead, and the keepalive stays paused.
         let pretend_sgo = settings.open_connect.pretend_sgo && !self.ctx.tournament_active();
@@ -2061,6 +2166,8 @@ impl OpenConnectManager {
 
         if self.send_raw_json(&payload) {
             self.ctx.logger.info("message successfully sent!");
+            self.ctx
+                .update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
             self.remember_sent(&msg);
             self.ctx
                 .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_SUCCESS));

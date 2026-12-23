@@ -280,6 +280,9 @@ pub enum BackendCommand {
         label: String,
     },
     SendShot(Box<OpenConnectApiMessage>),
+    /// The mock tester's helper: one status message with exactly these
+    /// values (ready, ball detected), at once.
+    SendSimulatorStatus(bool, Option<bool>),
     SendRawOpenConnectJson(String),
     SendTestShot,
     StartGsPro,
@@ -404,6 +407,11 @@ pub struct UiState {
     pub monitor_state: MonitorStateSlot,
     /// The unit's readiness and ball state, from whichever driver is active.
     pub ball_wait: crate::launch_monitor::BallWait,
+    /// The active monitor's status says it is connected and armed, whichever
+    /// driver it is (written by the backend from every status change).
+    pub lm_armed: bool,
+    /// Where the last shot stands, for the status messages' gap rule.
+    pub shot_gate: crate::open_connect::status::ShotGate,
     /// The listed shots, newest first (`Arc` for O(1) snapshot): the live list,
     /// or a stored session while [`Self::live_store`] is set.
     pub shot_store: Arc<Vec<StoredShot>>,
@@ -515,6 +523,8 @@ impl UiState {
             replay_prompt_shot: None,
             monitor_state: MonitorStateSlot::default(),
             ball_wait: crate::launch_monitor::BallWait::default(),
+            lm_armed: false,
+            shot_gate: Default::default(),
             shot_store: Arc::new(Vec::new()),
             live_store: None,
             shown_session: None,
@@ -988,6 +998,7 @@ impl SharedContext {
             ui.alignment_prompt_seq = 0;
             ui.monitor_state = MonitorStateSlot::default();
             ui.ball_wait = crate::launch_monitor::BallWait::default();
+            ui.lm_armed = false;
         });
     }
 
@@ -1269,6 +1280,17 @@ impl SharedContext {
             self.request_repaint();
         }
         changed
+    }
+
+    /// The unit's readiness for the simulator, from whichever driver is
+    /// active: armed from its status, the shot busy flag and ball state from
+    /// the drivers that have them (the others leave the ball unknown).
+    pub fn simulator_readiness(&self) -> crate::launch_monitor::BallWait {
+        let guard = self.lock_ui();
+        crate::launch_monitor::BallWait {
+            armed: guard.lm_armed,
+            ..guard.ball_wait
+        }
     }
 
     /// Where the unit sees the ball, without any other repaint trigger.

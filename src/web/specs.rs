@@ -3474,8 +3474,8 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/Putting/NativePutting/my_balls", R_PC),
     ("/Putting/NativePutting/camera_profiles", R_PC),
     ("/Monitors/SquareGolf/BallWindow/Screen", R_PC),
-    // The experimental ball position video settings are PC settings; the
-    // phone page does not list them.
+    // The experimental ball position video and the OpenAPI status settings
+    // are PC settings; the phone page does not list them.
     ("/Monitors/Mlm2Pro/ShowBallPositionVideo", R_PC),
     ("/Monitors/Mlm2Pro/BallVideoWindow/Position", R_DRIVER),
     ("/Monitors/Mlm2Pro/BallVideoWindow/Size", R_DRIVER),
@@ -3484,6 +3484,8 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/Monitors/Mlm2Pro/BallVideoWindow/Screen", R_PC),
     ("/Monitors/Mlm2Pro/BallVideoCloseDelay", R_PC),
     ("/Monitors/Mlm2Pro/BallVideoStayOpen", R_PC),
+    ("/OpenConnect/OpenApiStatus", R_PC),
+    ("/OpenConnect/OpenApiIncludeBallDetected", R_PC),
     ("/Monitors/SquareGolf/AlignmentWindow/Screen", R_PC),
     // Reason 4 has no exclusion entries: the secret rows are the write-only
     // HTTPS rows of the table (the two Wi-Fi passwords), and the read side

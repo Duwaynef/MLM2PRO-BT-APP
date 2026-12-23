@@ -702,6 +702,15 @@ pub struct OpenConnectSettings {
     /// only. On: the shot waits up to `CLUB_MERGE_WAIT` for them. New key,
     /// no version bump: older files get the default.
     pub wait_for_club_data: bool,
+    /// OpenAPI status: tell the connected simulator when the launch monitor
+    /// is ready and whether it sees a ball (`LaunchMonitorIsReady`,
+    /// `LaunchMonitorBallDetected`), with a status message on every change.
+    /// On by default; never sent to Pureplay. New key, no version bump: a
+    /// file without it takes the default, on.
+    pub open_api_status: bool,
+    /// With OpenAPI status on: also send `LaunchMonitorBallDetected`. Off
+    /// sends only `LaunchMonitorIsReady` (see `StatusFields`). On by default.
+    pub open_api_include_ball_detected: bool,
     /// Where the simulator chooser window is, while the user places it. The
     /// window owns it, like the replay windows'.
     pub simulator_window: WindowGeometry,
@@ -983,6 +992,8 @@ impl Default for OpenConnectSettings {
             split_packets: true,
             split_packets_by_simulator: SplitPacketsBySimulator::default(),
             wait_for_club_data: false,
+            open_api_status: true,
+            open_api_include_ball_detected: true,
             simulator_window: WindowGeometry::default(),
         }
     }
@@ -3191,6 +3202,8 @@ pub(crate) mod distinctive {
         s.open_connect.split_packets_by_simulator.max_bogey = true;
         s.open_connect.split_packets_by_simulator.pureplay_open_connect = true;
         s.open_connect.wait_for_club_data = true;
+        s.open_connect.open_api_status = false;
+        s.open_connect.open_api_include_ball_detected = false;
         s.open_connect.simulator_window.maximized = true;
 
         s.monitors.mlm2pro.web_api.web_api_url = "https://webapi.distinctive.invalid/".to_string();
@@ -5096,6 +5109,9 @@ mod tests {
             "/Monitors/Mlm2Pro/BallVideoWindow",
             "/Monitors/Mlm2Pro/BallVideoCloseDelay",
             "/Monitors/Mlm2Pro/BallVideoStayOpen",
+            // Added later: OpenAPI status, on by default.
+            "/OpenConnect/OpenApiStatus",
+            "/OpenConnect/OpenApiIncludeBallDetected",
             // Added after version 0: the USB bridge choice defaults to TetherKit.
             "/Monitors/Mlm2Pro/UsbBridge",
             "/OpenConnect/SplitPackets",
@@ -5248,6 +5264,9 @@ mod tests {
                 // The old file has no such keys: they get the defaults, off.
                 split_packets_by_simulator: Default::default(),
                 wait_for_club_data: false,
+                // The old file has no such key: the default, on.
+                open_api_status: true,
+                open_api_include_ball_detected: true,
                 simulator_window: WindowGeometry::default(),
             }
         );

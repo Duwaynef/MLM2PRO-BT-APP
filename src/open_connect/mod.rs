@@ -20,6 +20,7 @@ pub(crate) mod incoming;
 pub mod network_search;
 pub(crate) mod protocol;
 pub(crate) mod relay;
+pub(crate) mod status;
 pub mod tester;
 
 pub use client::*;

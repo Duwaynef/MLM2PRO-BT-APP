@@ -703,6 +703,7 @@ fn dispatch_putt_shot(
                         contains_ball_data: true,
                         contains_club_data: false,
                         launch_monitor_is_ready: true,
+                        launch_monitor_ball_detected: None,
                         is_heart_beat: false,
                     }),
                     ..msg
