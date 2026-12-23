@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const MAX_LOG_ENTRIES: usize = 2000;
+const MAX_TIMELINE_ENTRIES: usize = 5000;
+const MAX_LIGHT_HISTORY: usize = 1000;
 const MAX_SHOTS: usize = 1000;
 pub const MIN_DISTANCE: f32 = 0.1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -25,13 +27,19 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// window's club list uses for it (`ui::tester_window::CLUBS`).
 pub const DEFAULT_CLUB: &str = "DR";
 
-/// Data flags win over `IsHeartBeat`: the "pretend SGO" payload sends
-/// real shots with `IsHeartBeat: true`.
-fn is_shot(message: &OpenConnectApiMessage) -> bool {
-    match &message.shot_data_options {
-        Some(o) => o.contains_ball_data || o.contains_club_data,
-        None => message.ball_data.is_some() || message.club_data.is_some(),
-    }
+/// The light's words for the timeline: ready and ball in one line.
+fn light_label(ready: Option<bool>, ball: Option<bool>) -> String {
+    let ready = match ready {
+        Some(true) => "ready",
+        Some(false) => "not ready",
+        None => "unknown",
+    };
+    let ball = match ball {
+        Some(true) => "ball yes",
+        Some(false) => "ball no",
+        None => "ball unknown",
+    };
+    format!("light: {ready}, {ball}")
 }
 
 #[derive(Serialize)]
@@ -80,6 +88,16 @@ impl AckMode {
     }
 }
 
+/// The 200 the tester answers a status message with, when
+/// [`State::reply_200_to_status`] is on. What GSPro really answers a status
+/// message with is unknown; both settings are testable.
+const STATUS_ACK: &str = r#"{"Code":200,"Message":"Message received"}"#;
+/// The 202 GSPro sends a few seconds after a shot's 200 (the real capture:
+/// 4-11 s), followed by a fresh 201.
+const GSPRO_READY: &str = r#"{"Code":202,"Message":"GSPro ready"}"#;
+/// The default delay of that 202 after the shot's 200.
+pub const DEFAULT_READY_DELAY: Duration = Duration::from_secs(6);
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Status {
     #[default]
@@ -89,11 +107,63 @@ pub enum Status {
     Error(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Direction {
     Rx,
     Tx,
     Info,
+}
+
+/// What a timeline entry is: a received message's kind, a sent reply's code,
+/// or a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MsgKind {
+    /// A received status/keepalive message.
+    Status,
+    /// A received shot (ball data).
+    Shot,
+    /// A received club-only packet.
+    Club,
+    /// A sent 201 player info.
+    PlayerInfo,
+    /// A sent 200 ack.
+    Ack,
+    /// A sent 202 "GSPro ready".
+    Ready,
+    /// A sent 5xx error.
+    Error,
+    /// A note: a light change, a drop, a status line.
+    Info,
+}
+
+/// One line of the timeline: every received message and every reply the
+/// tester sent, with the readiness they carried, and the light changes.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TimelineEntry {
+    pub id: u64,
+    /// Milliseconds since the tester started, for ordering and delays.
+    pub ms: u128,
+    /// HH:MM:SS.mmm, like the wire log.
+    pub time: String,
+    pub direction: Direction,
+    pub kind: MsgKind,
+    /// What the message said about readiness, once it said anything.
+    pub ready: Option<bool>,
+    pub ball: Option<bool>,
+    pub shot_number: Option<i32>,
+    /// The raw JSON for a received/sent message; the note for Info.
+    pub text: String,
+}
+
+/// A reply to send for a received message.
+#[derive(Debug, PartialEq)]
+pub struct Reply {
+    pub json: String,
+    /// A shot the tester acknowledged: GSPro answers it with a 202 and a
+    /// fresh 201 after [`State::gspro_ready_delay`].
+    pub shot: bool,
 }
 
 pub struct LogEntry {
@@ -125,9 +195,22 @@ pub struct State {
     pub distance: f32,
     pub auto_send_player: bool,
     pub ack_mode: AckMode,
+    /// GSPro behaviour, each a toggle, all on by default: answer a status
+    /// message with a 200, and after a shot's 200 send a 202 "GSPro ready"
+    /// [`Self::gspro_ready_delay`] later followed by a fresh 201.
+    pub reply_200_to_status: bool,
+    /// `None`: the tester never sends the 202 (the no-202 scenario).
+    pub gspro_ready_delay: Option<Duration>,
     // Received traffic.
     pub shots: Vec<Shot>,
     pub log: Vec<LogEntry>,
+    /// Every received message and every reply sent, with the readiness they
+    /// carried: the timeline the window shows and the scenarios write out.
+    pub timeline: Vec<TimelineEntry>,
+    /// The light's `(ready, ball)` every time a received message changed it,
+    /// with the millisecond it changed: `(None, None)` until a message says
+    /// anything.
+    pub light_history: Vec<(u128, Option<bool>, Option<bool>)>,
     pub shot_count: u64,
     pub heartbeat_count: u64,
     /// The readiness the last message carried (OpenAPI status): ready, and
@@ -136,6 +219,8 @@ pub struct State {
     pub last_ball_detected: Option<bool>,
     pub message_count: u64,
     pub next_id: u64,
+    /// When the tester started: the timeline's millisecond clock.
+    pub started: std::time::Instant,
 }
 
 impl Default for State {
@@ -146,17 +231,23 @@ impl Default for State {
             // Starts on the driver, so a session that never touches the club
             // list is not a putting one.
             club: DEFAULT_CLUB,
-            distance: 15.0,
+            // GSPro-like: a 201 on connect carries a real hole distance.
+            distance: 250.0,
             auto_send_player: true,
             ack_mode: AckMode::Ok,
+            reply_200_to_status: true,
+            gspro_ready_delay: Some(DEFAULT_READY_DELAY),
             shots: Vec::new(),
             log: Vec::new(),
+            timeline: Vec::new(),
+            light_history: vec![(0, None, None)],
             shot_count: 0,
             heartbeat_count: 0,
             last_ready: None,
             last_ball_detected: None,
             message_count: 0,
             next_id: 0,
+            started: std::time::Instant::now(),
         }
     }
 }
@@ -171,6 +262,10 @@ impl State {
         self.next_id
     }
 
+    fn elapsed_ms(&self) -> u128 {
+        self.started.elapsed().as_millis()
+    }
+
     fn add_log(&mut self, direction: Direction, text: impl Into<String>, heartbeat: bool) {
         let entry = LogEntry {
             id: self.id(),
@@ -183,6 +278,69 @@ impl State {
         if self.log.len() > MAX_LOG_ENTRIES {
             self.log.remove(0);
         }
+    }
+
+    fn add_timeline(
+        &mut self,
+        direction: Direction,
+        kind: MsgKind,
+        ready: Option<bool>,
+        ball: Option<bool>,
+        shot_number: Option<i32>,
+        text: impl Into<String>,
+    ) {
+        let entry = TimelineEntry {
+            id: self.id(),
+            ms: self.elapsed_ms(),
+            time: now(),
+            direction,
+            kind,
+            ready,
+            ball,
+            shot_number,
+            text: text.into(),
+        };
+        self.timeline.push(entry);
+        if self.timeline.len() > MAX_TIMELINE_ENTRIES {
+            self.timeline.remove(0);
+        }
+    }
+
+    /// The kind a sent reply is, from its code.
+    fn reply_kind(json: &str) -> MsgKind {
+        let code = serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|v| v.get("Code").and_then(serde_json::Value::as_i64));
+        match code {
+            Some(201) => MsgKind::PlayerInfo,
+            Some(200) => MsgKind::Ack,
+            Some(202) => MsgKind::Ready,
+            Some(c) if c >= 500 => MsgKind::Error,
+            _ => MsgKind::Info,
+        }
+    }
+
+    /// Records a reply the tester is about to send on the timeline.
+    fn add_timeline_tx(&mut self, json: &str) {
+        self.add_timeline(Direction::Tx, Self::reply_kind(json), None, None, None, json);
+    }
+
+    /// Records the light change a received message caused, once it has one.
+    fn record_light_change(&mut self) {
+        let light = (self.last_ready, self.last_ball_detected);
+        if self
+            .light_history
+            .last()
+            .is_some_and(|(_, r, b)| (*r, *b) == light)
+        {
+            return;
+        }
+        let ms = self.elapsed_ms();
+        self.light_history.push((ms, light.0, light.1));
+        if self.light_history.len() > MAX_LIGHT_HISTORY {
+            self.light_history.remove(0);
+        }
+        self.add_timeline(Direction::Info, MsgKind::Info, light.0, light.1, None, light_label(light.0, light.1));
     }
 
     fn info(&mut self, text: impl Into<String>) {
@@ -204,7 +362,7 @@ impl State {
     }
 
     /// Records one received object and returns the reply to send, if any.
-    fn receive(&mut self, raw: String) -> Option<String> {
+    fn receive(&mut self, raw: String) -> Option<Reply> {
         self.message_count += 1;
         let message: OpenConnectApiMessage = match serde_json::from_str(&raw) {
             Ok(m) => m,
@@ -214,18 +372,39 @@ impl State {
                 return None;
             }
         };
+        let kind = if !message.has_shot_data() {
+            MsgKind::Status
+        } else if message.is_club_only() {
+            MsgKind::Club
+        } else {
+            MsgKind::Shot
+        };
         if let Some(options) = &message.shot_data_options {
             self.last_ready = Some(options.launch_monitor_is_ready);
             self.last_ball_detected = options.launch_monitor_ball_detected;
         }
-        if !is_shot(&message) {
+        self.add_timeline(
+            Direction::Rx,
+            kind,
+            self.last_ready,
+            self.last_ball_detected,
+            Some(message.shot_number),
+            raw.clone(),
+        );
+        self.record_light_change();
+        if !message.has_shot_data() {
             self.heartbeat_count += 1;
             self.add_log(Direction::Rx, raw, true);
-            return None;
+            // GSPro-like: answer a status message with a 200 when the toggle
+            // is on (what GSPro really does is unknown; test both).
+            return self
+                .reply_200_to_status
+                .then(|| Reply { json: STATUS_ACK.to_string(), shot: false });
         }
         self.add_log(Direction::Rx, raw.clone(), false);
         if message.is_club_only() && self.merge_club_data(&message, &raw) {
-            return self.ack_mode.response();
+            // The ball packet of this shot already scheduled the 202 pair.
+            return self.ack_mode.response().map(|json| Reply { json, shot: false });
         }
         self.shot_count += 1;
         let shot = Shot {
@@ -242,7 +421,9 @@ impl State {
         if self.shots.len() > MAX_SHOTS {
             self.shots.remove(0);
         }
-        self.ack_mode.response()
+        self.ack_mode
+            .response()
+            .map(|json| Reply { json, shot: true })
     }
 
     /// Adds the second packet of a split shot to the last shot. Returns `false`
@@ -300,7 +481,9 @@ impl Drop for Client {
 async fn send(stream: &mut TcpStream, shared: &Shared, json: String) -> Result<(), String> {
     match tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(json.as_bytes())).await {
         Ok(Ok(())) => {
-            lock(shared).add_log(Direction::Tx, json, false);
+            let mut state = lock(shared);
+            state.add_log(Direction::Tx, json.clone(), false);
+            state.add_timeline_tx(&json);
             Ok(())
         }
         Ok(Err(e)) => Err(format!("Write error: {e}")),
@@ -308,10 +491,34 @@ async fn send(stream: &mut TcpStream, shared: &Shared, json: String) -> Result<(
     }
 }
 
+/// GSPro, a few seconds after a shot's 200: a 202 "GSPro ready", then a
+/// fresh 201 (the real capture waits 4-11 s). The pair goes through the
+/// connection's outbound queue like every other message; when the client is
+/// gone the queue is dropped and the pair never goes.
+fn schedule_gspro_ready(
+    outbound: mpsc::UnboundedSender<String>,
+    shared: Shared,
+    delay: Duration,
+    repaint: Repaint,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if outbound.send(GSPRO_READY.to_string()).is_err() {
+            return;
+        }
+        let player = lock(&shared).player_info();
+        if outbound.send(player).is_err() {
+            return;
+        }
+        repaint();
+    });
+}
+
 async fn serve_client(
     stream: &mut TcpStream,
     shared: &Shared,
     outbound: &mut mpsc::UnboundedReceiver<String>,
+    outbound_tx: &mpsc::UnboundedSender<String>,
     repaint: &Repaint,
 ) -> Result<(), String> {
     let greeting = {
@@ -337,8 +544,18 @@ async fn serve_client(
                 }
                 for raw in framer.push(&buf[..n]) {
                     let reply = lock(shared).receive(raw);
-                    if let Some(json) = reply {
-                        send(stream, shared, json).await?;
+                    if let Some(reply) = reply {
+                        if reply.shot {
+                            if let Some(delay) = lock(shared).gspro_ready_delay {
+                                schedule_gspro_ready(
+                                    outbound_tx.clone(),
+                                    shared.clone(),
+                                    delay,
+                                    repaint.clone(),
+                                );
+                            }
+                        }
+                        send(stream, shared, reply.json).await?;
                     }
                 }
                 let dropped = framer.take_overflow_count();
@@ -439,9 +656,12 @@ async fn run_server(
                         }
                     }
                     let (outbound, mut outbound_rx) = mpsc::unbounded_channel();
+                    let outbound_tx = outbound.clone();
                     let (shared, repaint, closed) = (shared.clone(), repaint.clone(), closed_tx.clone());
                     let task = tokio::spawn(async move {
-                        let result = serve_client(&mut stream, &shared, &mut outbound_rx, &repaint).await;
+                        let result =
+                            serve_client(&mut stream, &shared, &mut outbound_rx, &outbound_tx, &repaint)
+                                .await;
                         let _ = closed.send((id, result));
                     });
                     // A newer connection replaces the previous one.
@@ -556,9 +776,12 @@ mod tests {
 
     #[test]
     fn shots_and_heartbeats_are_told_apart() {
-        let mut state = State::default();
+        let mut state = State {
+            reply_200_to_status: false,
+            ..State::default()
+        };
         assert_eq!(state.receive(HEARTBEAT.to_string()), None);
-        assert!(state.receive(SHOT.to_string()).unwrap().contains("200"));
+        assert!(state.receive(SHOT.to_string()).unwrap().json.contains("200"));
         // "Pretend SGO" shots carry IsHeartBeat: true and HLA/VLA keys.
         let square = SHOT
             .replace(r#""IsHeartBeat":false"#, r#""IsHeartBeat":true"#)
@@ -570,6 +793,86 @@ mod tests {
         assert_eq!(shot.ball_data.as_ref().unwrap().hla, -1.2);
     }
 
+    /// GSPro-like defaults: a 201 on connect carries a real hole distance,
+    /// status messages get a 200, and a shot's 200 is followed by the 202
+    /// pair after [`DEFAULT_READY_DELAY`].
+    #[test]
+    fn the_gspro_like_defaults() {
+        let state = State::default();
+        assert_eq!(state.distance, 250.0);
+        assert!(state.auto_send_player);
+        assert!(state.reply_200_to_status);
+        assert_eq!(state.gspro_ready_delay, Some(DEFAULT_READY_DELAY));
+        assert_eq!(
+            state.light_history,
+            vec![(0, None, None)],
+            "the light starts unknown"
+        );
+
+        // A status message gets the 200 when the toggle is on, nothing when
+        // it is off; a shot always gets its ack.
+        let mut on = State::default();
+        let reply = on.receive(HEARTBEAT.to_string()).expect("a 200 goes back");
+        assert!(!reply.shot);
+        assert!(reply.json.contains(r#""Code":200"#));
+        let mut off = State {
+            reply_200_to_status: false,
+            ..State::default()
+        };
+        assert_eq!(off.receive(HEARTBEAT.to_string()), None);
+        assert!(on.receive(SHOT.to_string()).unwrap().shot, "the shot is a shot");
+    }
+
+    /// The timeline records every received message with what it said and
+    /// every reply sent, and the light history every change.
+    #[test]
+    fn the_timeline_holds_messages_replies_and_light_changes() {
+        let mut state = State {
+            gspro_ready_delay: None,
+            ..State::default()
+        };
+        // Not ready, no ball.
+        let not_ready = HEARTBEAT.replace(
+            r#""IsHeartBeat":true"#,
+            r#""LaunchMonitorIsReady":false,"LaunchMonitorBallDetected":false,"IsHeartBeat":true"#,
+        );
+        state.receive(not_ready);
+        // A shot: ready, ball.
+        let ready_shot = SHOT.replace(
+            r#""LaunchMonitorIsReady":true"#,
+            r#""LaunchMonitorIsReady":true,"LaunchMonitorBallDetected":true"#,
+        );
+        state.receive(ready_shot.clone());
+        let kinds: Vec<MsgKind> = state
+            .timeline
+            .iter()
+            .filter(|e| e.direction == Direction::Rx)
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, vec![MsgKind::Status, MsgKind::Shot]);
+        // The reply the tester would send goes on the timeline as a Tx.
+        let reply = state.receive(ready_shot.clone()).unwrap();
+        assert!(reply.shot);
+        state.add_timeline_tx(&reply.json);
+        let tx = state
+            .timeline
+            .iter()
+            .find(|e| e.direction == Direction::Tx)
+            .unwrap();
+        assert_eq!(tx.kind, MsgKind::Ack);
+        assert_eq!(tx.ready, None, "the reply says nothing about readiness");
+        assert_eq!(state.light_history.len(), 3, "unknown, grey, green");
+        assert_eq!(state.light_history[0], (0, None, None));
+        assert_eq!(
+            (state.light_history[1].1, state.light_history[1].2),
+            (Some(false), Some(false))
+        );
+        assert_eq!(
+            (state.light_history[2].1, state.light_history[2].2),
+            (Some(true), Some(true))
+        );
+    }
+
     const CLUB: &str = r#"{"DeviceID":"GSPRO-MLM2PRO","Units":"Yards","ShotNumber":1,"APIversion":"1","ClubData":{"Speed":90.5},"ShotDataOptions":{"ContainsBallData":false,"ContainsClubData":true,"LaunchMonitorIsReady":true,"IsHeartBeat":false}}"#;
 
     fn ball_packet() -> String {
@@ -578,9 +881,12 @@ mod tests {
 
     #[test]
     fn split_packets_make_one_shot() {
-        let mut state = State::default();
+        let mut state = State {
+            reply_200_to_status: false,
+            ..State::default()
+        };
         for raw in [ball_packet(), CLUB.to_string()] {
-            assert!(state.receive(raw).unwrap().contains(r#""Code":200"#));
+            assert!(state.receive(raw).unwrap().json.contains(r#""Code":200"#));
         }
         assert_eq!((state.shot_count, state.shots.len()), (1, 1));
         assert_eq!(state.message_count, 2);
@@ -603,10 +909,13 @@ mod tests {
 
     #[test]
     fn unmatched_club_packet_is_its_own_shot() {
-        let mut state = State::default();
+        let mut state = State {
+            reply_200_to_status: false,
+            ..State::default()
+        };
         state.receive(ball_packet());
         let other = CLUB.replace(r#""ShotNumber":1"#, r#""ShotNumber":2"#);
-        assert!(state.receive(other).unwrap().contains(r#""Code":200"#));
+        assert!(state.receive(other).unwrap().json.contains(r#""Code":200"#));
         assert_eq!((state.shot_count, state.shots.len()), (2, 2));
         assert!(state.shots[0].message.club_data.is_none());
         assert!(state.shots[1].message.ball_data.is_none());
@@ -645,7 +954,8 @@ mod tests {
         assert_eq!(read_objects(&mut stream, 1).await[0]["Code"], 201);
         let both = format!("{HEARTBEAT}{SHOT}");
         stream.write_all(both.as_bytes()).await.unwrap();
-        assert_eq!(read_objects(&mut stream, 1).await[0]["Code"], 200);
+        // The status message gets its own 200 first, then the shot's.
+        assert_eq!(read_objects(&mut stream, 2).await[0]["Code"], 200);
 
         tester.command(Command::Disconnect);
         let mut buf = [0u8; 8];
@@ -661,5 +971,58 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("still listening");
+    }
+
+    /// GSPro, after a shot's 200: a 202 "GSPro ready" `gspro_ready_delay`
+    /// later, then a fresh 201.
+    #[tokio::test]
+    async fn a_shot_is_followed_by_the_gspro_ready_pair() {
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let tester = Tester::spawn(|| {});
+        lock(&tester.shared).gspro_ready_delay = Some(Duration::from_millis(150));
+        let ip = "127.0.0.1".to_string();
+        tester.command(Command::Start { ip, port });
+        while lock(&tester.shared).status != Status::Listening {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        assert_eq!(read_objects(&mut stream, 1).await[0]["Code"], 201);
+        stream.write_all(SHOT.as_bytes()).await.unwrap();
+        assert_eq!(read_objects(&mut stream, 1).await[0]["Code"], 200);
+        let objects = read_objects(&mut stream, 2).await;
+        assert_eq!(objects[0]["Code"], 202);
+        assert_eq!(objects[0]["Message"], "GSPro ready");
+        assert_eq!(objects[1]["Code"], 201);
+        assert_eq!(
+            objects[1]["Player"]["DistanceToTarget"].as_f64().unwrap(),
+            250.0,
+            "the fresh 201 carries the hole distance"
+        );
+        drop(tester);
+    }
+
+    /// With the delay off, a shot's 200 is the last word: no 202, no 201.
+    #[tokio::test]
+    async fn without_the_delay_the_shot_ack_is_the_last_word() {
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let tester = Tester::spawn(|| {});
+        lock(&tester.shared).gspro_ready_delay = None;
+        let ip = "127.0.0.1".to_string();
+        tester.command(Command::Start { ip, port });
+        while lock(&tester.shared).status != Status::Listening {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        assert_eq!(read_objects(&mut stream, 1).await[0]["Code"], 201);
+        stream.write_all(SHOT.as_bytes()).await.unwrap();
+        assert_eq!(read_objects(&mut stream, 1).await[0]["Code"], 200);
+        let mut buf = [0u8; 8];
+        let nothing = tokio::time::timeout(Duration::from_millis(600), stream.read(&mut buf)).await;
+        assert!(nothing.is_err(), "no 202 or 201 follows: {nothing:?}");
+        drop(tester);
     }
 }

@@ -2,8 +2,8 @@
 //! shows what the app sends and lets the user pick the club.
 
 use crate::open_connect::tester::{
-    lock, AckMode, Command, Direction, LogEntry, Shot, State, Status, Tester,
-    DEFAULT_CLUB, MIN_DISTANCE,
+    lock, AckMode, Command, Direction, LogEntry, MsgKind, Shot, State, Status, Tester,
+    DEFAULT_CLUB, DEFAULT_READY_DELAY, MIN_DISTANCE,
 };
 use crate::open_connect::{BallData, OpenConnectApiMessage};
 use crate::settings::{OpenConnectSettings, SIMULATOR_PORTS};
@@ -11,6 +11,7 @@ use crate::state::{BackendCommand, SharedContext};
 use crate::ui::theme;
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
+use std::time::Duration;
 
 /// The simulator port the app looks for by itself that needs no privileges.
 const UNPRIVILEGED_PORT: u16 = 9210;
@@ -93,6 +94,7 @@ fn pretty_json(raw: &str) -> String {
 enum Tab {
     Shots,
     Log,
+    Timeline,
 }
 
 /// An open tester. Dropping it stops the server.
@@ -169,11 +171,13 @@ impl TesterWindow {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, Tab::Shots, "Shots Table");
                     ui.selectable_value(&mut self.tab, Tab::Log, "Raw Wire Log");
+                    ui.selectable_value(&mut self.tab, Tab::Timeline, "Timeline");
                 });
                 ui.separator();
                 match self.tab {
                     Tab::Shots => self.shots_tab(ui, &mut state),
                     Tab::Log => self.log_tab(ui, &mut state),
+                    Tab::Timeline => self.timeline_tab(ui, &mut state),
                 }
             });
         egui::SidePanel::left("tester_club")
@@ -254,11 +258,7 @@ impl TesterWindow {
             ui.label(format!("Heartbeats: {}", state.heartbeat_count));
             ui.label(format!("Messages: {}", state.message_count));
             ui.separator();
-            ui.label(format!(
-                "Ready: {}   Ball: {}",
-                tri(state.last_ready),
-                tri(state.last_ball_detected)
-            ));
+            self.status_light(ui, state);
         });
         // The GSPro check: send each readiness combination on demand.
         ui.horizontal_wrapped(|ui| {
@@ -278,6 +278,94 @@ impl TesterWindow {
             let color = palette.readable(palette.error);
             ui.colored_label(color, e);
         }
+    }
+
+    /// The GSPro-like status light: big and green when the last message said
+    /// ready, grey when it said not ready, and a ball indicator beside it
+    /// (unknown/no/yes). It reflects the last message received, status or
+    /// shot.
+    fn status_light(&mut self, ui: &mut egui::Ui, state: &State) {
+        let palette = theme::Palette::of(ui.ctx());
+        let (light, text) = match state.last_ready {
+            Some(true) => (palette.good, "READY"),
+            Some(false) => (palette.muted, "NOT READY"),
+            None => (palette.muted, "NO MESSAGE"),
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 13.0, light);
+        ui.label(
+            RichText::new(text)
+                .strong()
+                .color(palette.readable(light)),
+        );
+        ui.add_space(8.0);
+        let (ball_color, ball_text) = match state.last_ball_detected {
+            Some(true) => (palette.good, "BALL: YES"),
+            Some(false) => (palette.muted, "BALL: NO"),
+            None => (palette.accent, "BALL: UNKNOWN"),
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 7.0, ball_color);
+        ui.label(
+            RichText::new(ball_text)
+                .color(palette.readable(ball_color)),
+        );
+        ui.add_space(4.0);
+    }
+
+    /// Every message the tester received and every reply it sent, with the
+    /// readiness they carried, and the light changes between them.
+    fn timeline_tab(&mut self, ui: &mut egui::Ui, state: &mut State) {
+        ui.horizontal(|ui| {
+            if ui.button("Clear").clicked() {
+                state.timeline.clear();
+            }
+            ui.weak(format!("{} entries", state.timeline.len()));
+        });
+        let palette = theme::Palette::of(ui.ctx());
+        let height = ui.text_style_height(&egui::TextStyle::Monospace);
+        let entries = &state.timeline;
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .show_rows(ui, height + 4.0, entries.len(), |ui, range| {
+                for entry in &entries[range] {
+                    let (arrow, color) = match entry.direction {
+                        Direction::Rx => ("RX <--", palette.accent),
+                        Direction::Tx => ("TX -->", palette.good),
+                        Direction::Info => ("  --  ", palette.muted),
+                    };
+                    let kind = match entry.kind {
+                        MsgKind::Status => "status",
+                        MsgKind::Shot => "shot",
+                        MsgKind::Club => "club",
+                        MsgKind::PlayerInfo => "201",
+                        MsgKind::Ack => "200",
+                        MsgKind::Ready => "202",
+                        MsgKind::Error => "5xx",
+                        MsgKind::Info => "note",
+                    };
+                    let mut line = format!(
+                        "{} {arrow} {kind:<8} ready:{} ball:{} shot:{}",
+                        entry.time,
+                        tri(entry.ready),
+                        tri(entry.ball),
+                        entry
+                            .shot_number
+                            .map_or_else(|| "--".to_string(), |n| n.to_string()),
+                    );
+                    if entry.direction != Direction::Info {
+                        line.push_str(&format!("  {}", entry.text.replace(['\r', '\n'], " ")));
+                    } else {
+                        line.push_str(&format!("  {}", entry.text));
+                    }
+                    ui.label(
+                        RichText::new(line)
+                            .monospace()
+                            .color(palette.readable(color)),
+                    );
+                }
+            });
     }
 
     fn club_panel(&mut self, ui: &mut egui::Ui, state: &mut State) {
@@ -340,6 +428,35 @@ impl TesterWindow {
             ui.radio_value(&mut state.ack_mode, AckMode::Error, "501 Error");
             ui.radio_value(&mut state.ack_mode, AckMode::None, "No ACK");
         });
+        ui.add_space(8.0);
+        ui.strong("GSPro behaviour");
+        ui.checkbox(
+            &mut state.reply_200_to_status,
+            "Reply 200 to status messages",
+        )
+        .on_hover_text("What GSPro really answers a status message with is unknown; test both");
+        let mut ready_pair = state.gspro_ready_delay.is_some();
+        if ui
+            .checkbox(
+                &mut ready_pair,
+                "Send 202 \"GSPro ready\" + fresh 201 after a shot",
+            )
+            .on_hover_text("GSPro waits a few seconds after a shot's 200, then says it is ready and sends the next hole's 201")
+            .changed()
+        {
+            state.gspro_ready_delay =
+                if ready_pair { Some(DEFAULT_READY_DELAY) } else { None };
+        }
+        if let Some(delay) = &mut state.gspro_ready_delay {
+            ui.indent("gspro_ready_delay", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("after");
+                    let mut secs = delay.as_secs().max(1);
+                    ui.add(egui::DragValue::new(&mut secs).range(1..=120).suffix(" s"));
+                    *delay = Duration::from_secs(secs);
+                });
+            });
+        }
     }
 
     fn shots_tab(&mut self, ui: &mut egui::Ui, state: &mut State) {
