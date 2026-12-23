@@ -2581,9 +2581,9 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
                                         .min_size(egui::vec2(34.0 * scale, 24.0 * scale)),
                                     );
                                     let hover = if videos > 0 {
-                                        format!("Replay this shot in its own window ({videos} clip(s))")
+                                        format!("Replay this shot in the Shot Replays window ({videos} clip(s))")
                                     } else {
-                                        "Replay this shot in its own window (no video clips stored)"
+                                        "Replay this shot in the Shot Replays window (no video clips stored)"
                                             .to_string()
                                     };
                                     if btn.on_hover_text(hover).clicked() {

@@ -16,6 +16,7 @@ use crate::launch_monitor::{
 use crate::settings::AppSettings;
 use crate::state::{SharedContext, UiState};
 use crate::ui::shot_videos;
+pub use alignment_window::ReplaysWindow;
 use alignment_window::{set_alignment_gate, AlignmentWindowState, VideoTab, WindowOutcome};
 use debug_tool::DebugTool;
 use eframe::egui;
@@ -240,6 +241,26 @@ impl MonitorUiPanel for Mlm2ProPanel {
         if closed {
             self.close_alignment(ctx, false);
         }
+    }
+
+    fn open_replays(
+        &mut self,
+        egui_ctx: &egui::Context,
+        shot: Option<&str>,
+        autoplay: bool,
+    ) -> bool {
+        self.alignment.select_replay(shot, autoplay);
+        self.open_alignment(egui_ctx);
+        true
+    }
+
+    fn replays_open(&self) -> bool {
+        self.show_alignment && self.alignment.tab == VideoTab::Replay
+    }
+
+    fn replays_shot(&self) -> Option<&str> {
+        let shown = self.show_alignment && self.alignment.tab == VideoTab::Replay;
+        shown.then(|| self.alignment.selected_replay()).flatten()
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>) {

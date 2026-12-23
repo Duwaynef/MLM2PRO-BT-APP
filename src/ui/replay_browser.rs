@@ -24,6 +24,24 @@ pub struct ReplayBrowser {
 }
 
 impl ReplayBrowser {
+    /// Show shot `id` (the next [`ReplayBrowser::ui`] points the player at it
+    /// and plays it from the start); `None`, or an id with no clips, shows
+    /// the newest shot with clips.
+    pub fn select(&mut self, id: Option<&str>) {
+        self.shot = id.map(str::to_string);
+        self.switch_pending = true;
+    }
+
+    /// Id of the shot the page shows (or will show on the next frame).
+    pub fn selected(&self) -> Option<&str> {
+        self.shot.as_deref()
+    }
+
+    /// Play the shown shot as soon as it is on the screen.
+    pub fn autoplay(&mut self) {
+        self.player.autoplay();
+    }
+
     /// See [`ReplayPlayer::take_picked`].
     pub fn take_picked(&mut self) -> Option<ReplayAngle> {
         self.player.take_picked()

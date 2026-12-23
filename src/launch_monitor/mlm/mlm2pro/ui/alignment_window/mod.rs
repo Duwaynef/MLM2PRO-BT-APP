@@ -33,6 +33,7 @@ use crate::launch_monitor::{ArmIntent, MonitorCommand};
 use crate::state::{BackendCommand, SharedContext, SimulatorPhase, UiState};
 use crate::ui::replay_browser::ReplayBrowser;
 use crate::ui::theme;
+use crate::ui::window_place::WindowMemory;
 use crate::video::FramePump;
 use eframe::egui;
 use pumps::CameraStartGate;
@@ -131,6 +132,11 @@ pub struct AlignmentWindowState {
 
     /// Content of the Shot Replays tab.
     replay: ReplayBrowser,
+    /// The unit has no Alignment screen (MLM2XPRO): the window is the same
+    /// one, with the Shot Replays page only.
+    replays_only: bool,
+    /// Where the window sits and how big it is, while it is open.
+    memory: Option<WindowMemory>,
 }
 
 impl Default for AlignmentWindowState {
@@ -168,6 +174,59 @@ impl Default for AlignmentWindowState {
             rs_started: (0, 0, 0),
             gs_started: (0, 0, 0),
             replay: ReplayBrowser::default(),
+            replays_only: false,
+            memory: None,
+        }
+    }
+}
+
+/// The window of a unit without an Alignment screen: the same viewport and
+/// the same Shot Replays page, shown on its own.
+pub struct ReplaysWindow {
+    state: AlignmentWindowState,
+    open: bool,
+}
+
+impl Default for ReplaysWindow {
+    fn default() -> Self {
+        let mut state = AlignmentWindowState {
+            replays_only: true,
+            ..Default::default()
+        };
+        state.tab = VideoTab::Replay;
+        Self { state, open: false }
+    }
+}
+
+impl ReplaysWindow {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Show shot `shot` (the newest with clips for `None`) and raise the window.
+    pub fn open(&mut self, egui_ctx: &egui::Context, shot: Option<&str>, autoplay: bool) {
+        self.state.select_replay(shot, autoplay);
+        self.open = true;
+        theme::focus_window(egui_ctx, viewport_id());
+    }
+
+    /// The shot the open window shows.
+    pub fn selected(&self) -> Option<&str> {
+        self.open.then(|| self.state.selected_replay()).flatten()
+    }
+
+    /// Stop the decoders and close.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.state.stop_all();
+    }
+
+    pub fn render(&mut self, ctx: &SharedContext, ui_state: &UiState, egui_ctx: &egui::Context) {
+        if !self.open {
+            return;
+        }
+        if render(ctx, &mut self.state, ui_state, egui_ctx) != WindowOutcome::Open {
+            self.close();
         }
     }
 }
@@ -205,8 +264,24 @@ impl AlignmentWindowState {
         self.close_requested = false;
     }
 
+    /// Point the Shot Replays page at shot `shot` (the newest with clips for
+    /// `None`), play it when `autoplay`, and switch to that page.
+    pub fn select_replay(&mut self, shot: Option<&str>, autoplay: bool) {
+        self.show_tab(VideoTab::Replay);
+        self.replay.select(shot);
+        if autoplay {
+            self.replay.autoplay();
+        }
+    }
+
+    /// The shot the Shot Replays page shows.
+    pub fn selected_replay(&self) -> Option<&str> {
+        self.replay.selected()
+    }
+
     /// Switch tabs. A replay does not keep playing out of sight.
     pub fn show_tab(&mut self, tab: VideoTab) {
+        let tab = if self.replays_only { VideoTab::Replay } else { tab };
         if tab != VideoTab::Replay {
             self.replay.pause();
         }
@@ -423,17 +498,46 @@ pub fn render(
         .application_settings
         .clamped_ui_scale_percent();
 
-    let still_open = theme::show_secondary_window(
+    // The window remembers where the user left it (the setting the per-shot
+    // replay window used, now this one's).
+    const MIN_SIZE: [f32; 2] = [640.0, 560.0];
+    let title = if state.replays_only {
+        "Shot Replays"
+    } else {
+        "MLM2PRO — Alignment & Shot Replays"
+    };
+    let memory = state.memory.get_or_insert_with(|| {
+        let saved = ui_state.settings.video.replay_window.clone();
+        WindowMemory::open(Some(egui_ctx), saved, [1080.0, 760.0], MIN_SIZE)
+    });
+    let save = |changed: Option<_>| {
+        if let Some(geometry) = changed {
+            ctx.update_settings(|s| s.video.replay_window = geometry);
+        }
+    };
+    let builder = memory
+        .configure(theme::viewport_builder(), egui_ctx.zoom_factor())
+        .with_title(title)
+        .with_min_inner_size(MIN_SIZE);
+    let body_state = &mut *state;
+    let still_open = theme::show_window(
         egui_ctx,
         viewport_id(),
-        "MLM2PRO — Alignment & Shot Replays",
-        [1080.0, 760.0],
-        [640.0, 560.0],
+        builder,
         scale_percent,
         |vp_ctx, ui| {
-            render_inner(ctx, state, ui_state, vp_ctx, ui);
+            if let Some(memory) = body_state.memory.as_mut() {
+                save(memory.track(vp_ctx));
+            }
+            render_inner(ctx, body_state, ui_state, vp_ctx, ui);
         },
     );
+    if !still_open {
+        if let Some(memory) = state.memory.as_mut() {
+            save(memory.close());
+        }
+        state.memory = None;
+    }
     if still_open {
         // The Customize popup is its own opaque window over this one.
         if let Some(stats) = crate::ui::replay_stats::show_customize_window(
@@ -477,7 +581,7 @@ fn render_inner(
         TILT_STALE_AFTER,
         Instant::now(),
     );
-    if state.wants_tilt_resume(ui_state, freshness) {
+    if !state.replays_only && state.wants_tilt_resume(ui_state, freshness) {
         state.last_auto_arm = Some(Instant::now());
         ctx.logger
             .info("Video: 9053 tilt stream stale (device disarmed) - re-arming to resume it");
@@ -522,6 +626,9 @@ fn render_inner(
                     (VideoTab::Alignment, "Alignment"),
                 ];
                 for (tab, label) in tabs {
+                    if state.replays_only && tab == VideoTab::Alignment {
+                        continue;
+                    }
                     let active = state.tab == tab;
                     let hover = match tab {
                         VideoTab::Alignment => "Line up and level your launch monitor before hitting",

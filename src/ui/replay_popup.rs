@@ -177,6 +177,12 @@ impl ReplayPopup {
         self.player.close();
     }
 
+    /// The place the user has dragged the window to, as a test sets it.
+    #[cfg(test)]
+    pub fn set_chosen_for_test(&mut self, place: SavedPlace) {
+        self.chosen = Some(place);
+    }
+
     /// Draw the window. Returns `false` once it is done with.
     pub fn render(
         &mut self,
@@ -257,7 +263,11 @@ impl ReplayPopup {
                     .show_bare(&mut ui, area, shot, &dir, settings.popup_layout, false);
             }
             done = if adjusting {
-                self.adjust_controls(&mut ui, area, ctx, &mut window)
+                let done = self.adjust_controls(&mut ui, area, ctx, &mut window);
+                // The borderless window resizes from every edge and corner,
+                // as the main window without its title bar does.
+                crate::ui::window_chrome::edge_resize_zones(vp_ctx);
+                done
             } else {
                 self.play_controls(&mut ui, area, shot.as_ref(), ctx)
             };
@@ -381,7 +391,7 @@ impl ReplayPopup {
         close.clicked()
     }
 
-    /// Drag to move, drag the corner to resize, then save. Returns whether the
+    /// Drag to move, drag an edge or corner to resize, then save. Returns whether the
     /// user is done.
     fn adjust_controls(
         &mut self,
@@ -390,6 +400,10 @@ impl ReplayPopup {
         ctx: &SharedContext,
         window: &mut PlacedWindow,
     ) -> bool {
+        let panel = egui::Rect::from_center_size(
+            area.center(),
+            egui::vec2((area.width() - 16.0).min(300.0), 64.0),
+        );
         let body = ui.interact(area, ui.id().with("move"), egui::Sense::drag());
         if body.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
@@ -405,7 +419,13 @@ impl ReplayPopup {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         } else if body.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            // The system takes the mouse from the press on: a press that
+            // starts the window's move over the buttons would swallow the
+            // release, and the click on Save or Cancel would never happen.
+            let origin = ui.input(|i| i.pointer.press_origin());
+            if origin.is_some_and(|at| press_moves_window(at, area, panel)) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
         }
 
         let stroke = egui::Stroke::new(2.0_f32, egui::Color32::WHITE);
@@ -417,10 +437,6 @@ impl ReplayPopup {
         }
 
         let mut done = false;
-        let panel = egui::Rect::from_center_size(
-            area.center(),
-            egui::vec2((area.width() - 16.0).min(300.0), 64.0),
-        );
         let mut ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(panel)
@@ -431,7 +447,7 @@ impl ReplayPopup {
         ui.add_space(6.0);
         ui.add(
             egui::Label::new(
-                egui::RichText::new("Drag to move, drag the corner to resize")
+                egui::RichText::new("Drag to move, drag an edge or corner to resize")
                     .color(egui::Color32::WHITE)
                     .size(13.0),
             )
@@ -453,6 +469,17 @@ impl ReplayPopup {
     }
 }
 
+
+/// Whether a press at `at` starts moving the window: anywhere in the window
+/// but on the Save/Cancel panel (the buttons need their release), the corner
+/// grip and the edge strips (which resize).
+fn press_moves_window(at: egui::Pos2, area: egui::Rect, panel: egui::Rect) -> bool {
+    let grip = egui::Rect::from_min_max(area.max - egui::Vec2::splat(GRIP), area.max);
+    let on_edge = crate::ui::window_chrome::Edge::ALL
+        .iter()
+        .any(|edge| edge.rect(area).contains(at));
+    area.contains(at) && !panel.contains(at) && !grip.contains(at) && !on_edge
+}
 
 /// Whether a clip the record still expects but the disk does not have is
 /// waited for: the wait starts once the last video ended with it missing and
@@ -492,6 +519,34 @@ fn waiting_for_expected(
 
 #[cfg(test)]
 mod tests {
+    /// While placing by hand a press moves the window everywhere except on
+    /// the Save/Cancel panel (its release must reach the buttons), the corner
+    /// grip and the edge strips — and every one of the four sides and the
+    /// four corners has a resize strip.
+    #[test]
+    fn a_press_on_the_buttons_never_starts_the_window_move() {
+        use crate::ui::window_chrome::Edge;
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 360.0));
+        let panel = egui::Rect::from_center_size(area.center(), egui::vec2(300.0, 64.0));
+        assert!(!press_moves_window(panel.center(), area, panel), "Save / Cancel");
+        assert!(press_moves_window(egui::pos2(100.0, 100.0), area, panel), "the video");
+        assert!(!press_moves_window(area.max - egui::vec2(3.0, 3.0), area, panel), "grip");
+        for edge in Edge::ALL {
+            let at = edge.rect(area).center();
+            assert!(!press_moves_window(at, area, panel), "{edge:?} resizes");
+        }
+        // Each of the four sides has a zone that reaches its whole length.
+        let sides = [
+            (Edge::North, egui::pos2(320.0, 1.0)),
+            (Edge::South, egui::pos2(320.0, 359.0)),
+            (Edge::West, egui::pos2(1.0, 180.0)),
+            (Edge::East, egui::pos2(639.0, 180.0)),
+        ];
+        for (edge, at) in sides {
+            assert!(edge.rect(area).contains(at), "{edge:?}");
+        }
+    }
+
     use super::*;
     use crate::measurement::ShotRecord;
     use std::time::SystemTime;

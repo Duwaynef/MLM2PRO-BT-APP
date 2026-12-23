@@ -34,7 +34,6 @@ mod quality_badge;
 pub mod replay_player;
 mod replay_popup;
 pub(crate) mod replay_stats;
-mod replay_window;
 mod remote_editor;
 mod sessions;
 pub(crate) mod shot_filters;
@@ -219,8 +218,6 @@ pub struct AppShell {
     /// The one the backend is driving, see [`Self::sync_monitor`].
     monitor: MonitorDescriptor,
     monitor_panel: Box<dyn MonitorUiPanel>,
-    /// Per-shot replay viewport (opened from a Recent Shots row).
-    show_shot_replay: bool,
     /// The built-in OpenConnect tester, while its window is open.
     tester: Option<tester_window::TesterWindow>,
     sessions_window: Option<sessions::SessionsWindow>,
@@ -237,9 +234,6 @@ pub struct AppShell {
     shot_filters: shot_filters::ShotFilters,
     /// The advanced rules window, while it is open.
     show_shot_filters: bool,
-    shot_replay_state: Option<replay_window::ShotReplayWindowState>,
-    /// Where its window is, while it is open.
-    shot_replay_window: Option<WindowMemory>,
     /// The Last Shot window (big values, drawings, looping videos), while
     /// it is open. Opened by the "Open at Start" setting or from Home.
     last_shot_state: Option<last_shot_window::LastShotWindowState>,
@@ -361,7 +355,6 @@ impl AppShell {
             monitors,
             monitor,
             monitor_panel: (monitor.ui_panel)(),
-            show_shot_replay: false,
             tester: None,
             sessions_window: None,
             show_remote_editor: false,
@@ -370,8 +363,6 @@ impl AppShell {
             confirm_clear_shots: None,
             shot_filters: Default::default(),
             show_shot_filters: false,
-            shot_replay_state: None,
-            shot_replay_window: None,
             // The Last Shot window at start, if the setting says so.
             last_shot_state: if open_last_shot_at_start {
                 Some(last_shot_window::LastShotWindowState::new())
@@ -557,37 +548,38 @@ impl AppShell {
         }
     }
 
-    /// Open the dedicated per-shot replay viewport (Recent Shots replay button).
+    /// Open the app's one replay window (the monitor's "Shot Replays"
+    /// window) on `shot`, or switch the open one to it. Every opener of
+    /// replays goes through here: the Shot Data row, a layout's Replays
+    /// button, the after-shot choice and the toolbar.
     pub fn open_shot_replay(&mut self, shot: &StoredShot, egui_ctx: &egui::Context) {
-        let view = self.ctx.read_ui(|ui| ui.settings.video.replay_view);
-        // A new shot while the window is open switches what it plays: the
-        // change is logged, with the shot's id, before the old one stops.
-        if let Some(previous) = &self.shot_replay_state {
-            if previous.shot_id != shot.id {
-                self.ctx.logger.info(format!(
-                    "Shot Replay: switched from {} to {} (the window stays open)",
-                    previous.shot_id, shot.id
-                ));
-            }
-        }
-        let next = replay_window::ShotReplayWindowState::open(shot, view);
-        if let Some(mut previous) = self.shot_replay_state.replace(next) {
-            previous.stop_all(&self.ctx);
-        }
-        self.show_shot_replay = true;
-        // Raise the new window: on Wayland it would otherwise map behind the
-        // main window.
-        theme::focus_window(egui_ctx, replay_window::replay_viewport_id());
+        self.open_replays_on(Some(shot.id.as_str()), false, egui_ctx);
     }
 
-    /// Open the Shot Replay window on the newest shot (the top bar no longer
-    /// has a button for it). Without any shot there is nothing to replay and
-    /// nothing opens.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Open the replay window on the newest shot (the window shows the newest
+    /// one with clips when that has none). Without any shot it shows its
+    /// "No shot replays yet." page.
     pub fn open_last_shot_replay(&mut self, egui_ctx: &egui::Context) {
-        let newest = self.ctx.read_ui(|ui| ui.shot_store.first().cloned());
-        if let Some(shot) = newest {
-            self.open_shot_replay(&shot, egui_ctx);
+        let newest = self
+            .ctx
+            .read_ui(|ui| ui.shot_store.first().map(|s| s.id.clone()));
+        self.open_replays_on(newest.as_deref(), false, egui_ctx);
+    }
+
+    fn open_replays_on(&mut self, shot: Option<&str>, autoplay: bool, egui_ctx: &egui::Context) {
+        let previous = self.monitor_panel.replays_shot().map(str::to_string);
+        if !self.monitor_panel.open_replays(egui_ctx, shot, autoplay) {
+            self.ctx
+                .logger
+                .info("Shot Replays: the active launch monitor has no replay window");
+            return;
+        }
+        if let (Some(previous), Some(shot)) = (previous, shot) {
+            if previous != shot {
+                self.ctx.logger.info(format!(
+                    "Shot Replay: switched from {previous} to {shot} (the window stays open)"
+                ));
+            }
         }
     }
 
@@ -682,10 +674,7 @@ impl AppShell {
             self.open_replay_popup(&shot, ui_state);
             return;
         }
-        self.open_shot_replay(&shot, egui_ctx);
-        if let Some(state) = self.shot_replay_state.as_mut() {
-            state.autoplay();
-        }
+        self.open_replays_on(Some(shot.id.as_str()), true, egui_ctx);
     }
 
     /// Play `shot` in the popup, unless the user is just choosing its place.
@@ -1686,21 +1675,6 @@ impl eframe::App for AppShell {
         };
         self.monitor_panel.windows(egui_ctx, &cx);
 
-        if self.show_shot_replay {
-            let still_open = if let Some(state) = self.shot_replay_state.as_mut() {
-                let window = &mut self.shot_replay_window;
-                replay_window::render(&self.ctx, state, window, &ui_state, egui_ctx)
-            } else {
-                false
-            };
-            if !still_open {
-                self.show_shot_replay = false;
-                if let Some(mut state) = self.shot_replay_state.take() {
-                    state.stop_all(&self.ctx);
-                }
-            }
-        }
-
         // The Last Shot window: open when the "Open at Start" setting says so
         // or Home asked for it; it follows the newest shot while it stays open.
         if let Some(state) = self.last_shot_state.as_mut() {
@@ -1816,9 +1790,6 @@ impl eframe::App for AppShell {
         self.putting_tracker
             .stop_with_timeout(Duration::from_millis(1000));
         self.monitor_panel.on_exit();
-        if let Some(mut state) = self.shot_replay_state.take() {
-            state.stop_all(&self.ctx);
-        }
         if let Some(mut state) = self.last_shot_state.take() {
             state.stop(&self.ctx);
         }
@@ -2792,7 +2763,7 @@ mod tests {
 
         // No prompt yet: nothing opens.
         app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
-        assert!(!app.show_shot_replay);
+        assert!(!app.monitor_panel.replays_open());
 
         // The backend attached a clip: the window opens for that shot.
         ctx.update_ui(|ui| {
@@ -2800,9 +2771,9 @@ mod tests {
             ui.replay_prompt_shot = Some(shot_id.clone());
         });
         app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
-        assert!(app.show_shot_replay);
+        assert!(app.monitor_panel.replays_open());
         assert_eq!(
-            app.shot_replay_state.as_ref().map(|s| s.shot_id.as_str()),
+            app.monitor_panel.replays_shot(),
             Some(shot_id.as_str())
         );
 
@@ -2813,7 +2784,7 @@ mod tests {
             ui.replay_prompt_shot = Some(shot_id.clone());
         });
         app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
-        assert!(app.show_shot_replay);
+        assert!(app.monitor_panel.replays_open());
 
         // The shot-store worker finishes before the guard deletes the folder.
         ctx.drain_shot_store();
@@ -2833,7 +2804,8 @@ mod tests {
         let mut app = AppShell::new(&cc, ctx.clone());
 
         app.open_last_shot_replay(&egui_ctx);
-        assert!(!app.show_shot_replay && app.last_shot_state.is_none());
+        assert!(app.last_shot_state.is_none());
+        assert_eq!(app.monitor_panel.replays_shot(), None, "no shot to show");
 
         for n in 1..=2 {
             ctx.record_shot(crate::measurement::ShotRecord {
@@ -2845,10 +2817,10 @@ mod tests {
         }
         let newest = ctx.snapshot().shot_store[0].id.clone();
         app.open_last_shot_replay(&egui_ctx);
-        assert!(app.show_shot_replay);
+        assert!(app.monitor_panel.replays_open());
         assert!(app.last_shot_state.is_none(), "no standalone Last Shot window");
         assert_eq!(
-            app.shot_replay_state.as_ref().map(|s| s.shot_id.as_str()),
+            app.monitor_panel.replays_shot(),
             Some(newest.as_str())
         );
         ctx.drain_shot_store();
@@ -2929,7 +2901,7 @@ mod tests {
             "{logged}"
         );
 
-        // The replay window logs the switch and the close, with the ids.
+        // The replay window logs the switch, with the ids.
         let store = ctx.snapshot();
         let shot_a = store.shot_store.iter().find(|s| s.id == first).cloned().unwrap();
         let shot_b = store.shot_store.iter().find(|s| s.id == second).cloned().unwrap();
@@ -2942,16 +2914,6 @@ mod tests {
             )),
             "{logged}"
         );
-        app.shot_replay_state
-            .as_mut()
-            .expect("the window is open")
-            .stop_all(&ctx);
-        let logged = ctx.logger.snapshot_arc().to_string();
-        assert!(
-            logged.contains(&format!("Shot Replay: closed {second} (decoders stopped")),
-            "{logged}"
-        );
-
         // The shot goes away: the popup closes, and the close is logged.
         ctx.update_ui(|ui| ui.shot_store = std::sync::Arc::new(Vec::new()));
         app.render_replay_popup(&ctx.snapshot(), &egui_ctx);
@@ -3062,14 +3024,14 @@ mod tests {
             app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
         };
         prompt(&mut app);
-        assert!(!app.show_shot_replay, "the window waits for the impact clip");
+        assert!(!app.monitor_panel.replays_open(), "the window waits for the impact clip");
 
         // The wait is over and the clip never came: still closed — no
         // substitute, no empty window, and the reason is logged.
         std::thread::sleep(Duration::from_millis(40));
         prompt(&mut app);
         assert!(
-            !app.show_shot_replay,
+            !app.monitor_panel.replays_open(),
             "a missing pick never opens with the other video"
         );
 
@@ -3083,9 +3045,9 @@ mod tests {
         };
         ctx.attach_shot_video(Some(&shot_id), 3, &impact, Some(2), None, None);
         prompt(&mut app);
-        assert!(app.show_shot_replay, "the clip that came opens the window");
+        assert!(app.monitor_panel.replays_open(), "the clip that came opens the window");
         assert_eq!(
-            app.shot_replay_state.as_ref().map(|s| s.shot_id.as_str()),
+            app.monitor_panel.replays_shot(),
             Some(shot_id.as_str())
         );
 
@@ -5260,6 +5222,153 @@ mod tests {
             let found = windows.find(|(name, _)| name.contains(title));
             let (size, texts, _) = found.unwrap_or_else(|| panic!("no {title}")).1;
             (*size, texts.clone())
+        }
+    }
+
+    /// ONE replay window: Shot Data's ">" on a shot and the toolbar's Shot
+    /// Replays button open the same "Alignment & Shot Replays" window (never
+    /// a second one), the row's shot selected; a ">" on another shot while it
+    /// is open switches the selection in that window.
+    #[test]
+    fn the_shot_data_arrow_and_the_replays_button_open_one_window() {
+        let mut test = WindowTest::new("one-replay-window");
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        for (id, number) in [("one-a", 1), ("one-b", 2)] {
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + number);
+            let record = crate::measurement::ShotRecord {
+                shot_number: number as i32,
+                result: "Good".into(),
+                club: "7I".into(),
+                ball_speed: 148.0,
+                ..Default::default()
+            };
+            let mut stored = StoredShot::new(id.into(), at, record);
+            stored.angle1 = Some("angle_1.mp4".into());
+            crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        }
+        test.ctx.load_shot_store();
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic
+        });
+        test.resize(1280.0, 900.0);
+        test.scroll_to_shot_table();
+        let replay_titles = |titles: Vec<Option<String>>| -> Vec<String> {
+            titles
+                .into_iter()
+                .flatten()
+                .filter(|t| t.contains("Replays"))
+                .collect()
+        };
+        assert!(!test.app.monitor_panel.replays_open());
+
+        // The ">" of the second row (the older shot) opens the window on it.
+        let arrows = |test: &WindowTest| -> Vec<egui::Rect> {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            let mut found: Vec<egui::Rect> = texts
+                .iter()
+                .filter(|d| d.text == ">")
+                .map(|d| d.rect)
+                .collect();
+            found.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+            found
+        };
+        let rows = arrows(&test);
+        assert_eq!(rows.len(), 2, "one \">\" per shot");
+        click_at(&mut test, rows[1].center());
+        let titles = replay_titles(test.draw());
+        assert_eq!(titles.len(), 1, "{titles:?}");
+        assert!(test.app.monitor_panel.replays_open());
+        test.draw();
+        assert_eq!(test.app.monitor_panel.replays_shot(), Some("one-a"));
+
+        // The other row's ">" switches the same window.
+        let rows = arrows(&test);
+        click_at(&mut test, rows[0].center());
+        test.draw();
+        let titles2 = replay_titles(test.draw());
+        assert_eq!(titles2, titles, "still the one window");
+        assert_eq!(test.app.monitor_panel.replays_shot(), Some("one-b"));
+
+        // Closed, the toolbar's Shot Replays button opens that same window.
+        test.app.monitor_panel.on_exit();
+        test.app.monitor_panel = (test.app.monitor.ui_panel)();
+        assert!(!test.app.monitor_panel.replays_open());
+        test.draw();
+        test.draw();
+        let button = main_exact_rect(&test, "Shot Replays").expect("the toolbar button");
+        click_at(&mut test, button.center());
+        let titles3 = replay_titles(test.draw());
+        assert_eq!(titles3, titles, "the button opens the same window");
+        assert!(test.app.monitor_panel.replays_open());
+    }
+
+    /// A full click at `pos` in the child windows (events reach them through
+    /// `draw_with`).
+    fn click_in_windows(test: &mut WindowTest, pos: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        test.draw_with(vec![egui::Event::PointerMoved(pos)]);
+        test.draw_with(vec![button(true)]);
+        test.draw_with(vec![button(false)]);
+        test.draw();
+    }
+
+    fn window_text_rect(test: &WindowTest, window: &str, text: &str) -> Option<egui::Rect> {
+        let screen = test.screen.borrow();
+        let (_, texts, _) = screen
+            .windows
+            .iter()
+            .find(|(name, _)| name.contains(window))?
+            .1;
+        texts.iter().find(|d| d.text == text).map(|d| d.rect)
+    }
+
+    /// Placing the popup video by hand: Save stores the place and ends the
+    /// placement; Cancel leaves the old place and ends it too.
+    #[test]
+    fn the_placement_buttons_save_and_cancel() {
+        for save in [true, false] {
+            let mut test = WindowTest::new("popup-placement");
+            test.resize(1280.0, 900.0);
+            let old = test.ctx.snapshot().settings.video.popup_window.clone();
+            let state = test.ctx.snapshot();
+            test.app.adjust_replay_popup(&state);
+            for _ in 0..3 {
+                test.draw();
+            }
+            assert!(test.app.replay_popup.as_ref().is_some_and(|p| p.is_adjusting()));
+            let label = if save { "Save" } else { "Cancel" };
+            let at = window_text_rect(&test, "Shot Video", label)
+                .unwrap_or_else(|| panic!("no {label} button"))
+                .center();
+            if save {
+                // The user dragged the window: a new place is waiting.
+                let new = crate::ui::window_place::SavedPlace {
+                    position: Some([321.0, 123.0]),
+                    size: Some([400.0, 300.0]),
+                    ..old.clone()
+                };
+                test.app
+                    .replay_popup
+                    .as_mut()
+                    .unwrap()
+                    .set_chosen_for_test(new);
+            }
+            click_in_windows(&mut test, at);
+            assert!(test.app.replay_popup.is_none(), "{label} ends the placement");
+            let saved = test.ctx.get_settings().video.popup_window;
+            if save {
+                assert_eq!(saved.position, Some([321.0, 123.0]), "Save stores it");
+                assert_eq!(saved.size, Some([400.0, 300.0]));
+            } else {
+                assert_eq!(saved, old, "Cancel keeps the old place");
+            }
         }
     }
 
@@ -8750,7 +8859,7 @@ mod tests {
         test.failures.set(u32::MAX);
         test.draw();
         let app = &test.app;
-        assert!(app.tester.is_none() && !app.show_putting_window && !app.show_shot_replay);
+        assert!(app.tester.is_none() && !app.show_putting_window && !app.monitor_panel.replays_open());
         assert!(app.sessions_window.is_none() && !app.show_debug_console);
         assert!(!app.putting_tracker.is_running(), "camera released");
     }

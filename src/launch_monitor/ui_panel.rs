@@ -205,6 +205,32 @@ pub trait MonitorUiPanel {
     /// it is open.
     fn debug_window(&mut self, _egui_ctx: &egui::Context, _cx: &MonitorUiContext<'_>) {}
 
+    /// Open (or switch, or raise) the app's one Shot Replays window on shot
+    /// `shot` (`None`: the newest shot with clips), playing it from the start
+    /// when `autoplay`. Every opener of replays — the Shot Data row, a
+    /// layout's Replays button, the after-shot choice — goes through here.
+    /// Returns `false` when the driver has no replay window.
+    fn open_replays(
+        &mut self,
+        _egui_ctx: &egui::Context,
+        _shot: Option<&str>,
+        _autoplay: bool,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the Shot Replays window is open (the shell's tests read it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn replays_open(&self) -> bool {
+        false
+    }
+
+    /// The shot the open Shot Replays window shows (`None`: closed, or on no
+    /// shot yet).
+    fn replays_shot(&self) -> Option<&str> {
+        None
+    }
+
     /// Render the driver's other OS windows, if any are open.
     fn windows(&mut self, _egui_ctx: &egui::Context, _cx: &MonitorUiContext<'_>) {}
 

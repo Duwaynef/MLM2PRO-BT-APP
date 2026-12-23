@@ -9,6 +9,7 @@
 use super::mode::ConnectionMode;
 use super::settings::BallType;
 use crate::launch_monitor::mlm::connected_unit;
+use crate::launch_monitor::mlm::mlm2pro::ui::ReplaysWindow;
 use crate::launch_monitor::mlm::wifi_fields::{WifiFields, WifiFieldsSpec};
 use crate::launch_monitor::{
     unit_is_up, ConnectionSlot, LaunchMonitorKind, MonitorSettingsSection,
@@ -32,6 +33,9 @@ pub struct Mlm2xProPanel {
     wifi_prompt: Option<WifiPrompt>,
     /// The shared Wi-Fi network fields of the Settings page.
     wifi_fields: WifiFields,
+    /// The one Shot Replays window (the MLM2PRO's Alignment window without its
+    /// Alignment screen).
+    replays: ReplaysWindow,
 }
 
 /// The rows the generic Video page used to draw, under the same keys and
@@ -52,6 +56,18 @@ const SECTIONS_WITH_SHOT_VIDEOS: &[MonitorSettingsSection] = &[SHOT_VIDEOS_SECTI
 /// air (1013.25 hPa, 15 °C) whatever the settings say, so the rows grey out.
 const TOURNAMENT_AIR_HINT: &str = "Off in Tournament Mode. The unit gets standard \
      air (1013.25 hPa, 15 °C) while Tournament Mode is on.";
+
+impl Mlm2xProPanel {
+    /// The toolbar entry: opens the window on the newest shot, closes it
+    /// when it is already open.
+    fn toggle_replays(&mut self, egui_ctx: &egui::Context) {
+        if self.replays.is_open() {
+            self.replays.close();
+        } else {
+            self.replays.open(egui_ctx, None, false);
+        }
+    }
+}
 
 impl MonitorUiPanel for Mlm2xProPanel {
     fn kind(&self) -> LaunchMonitorKind {
@@ -75,7 +91,51 @@ impl MonitorUiPanel for Mlm2xProPanel {
         true
     }
 
+    fn open_replays(
+        &mut self,
+        egui_ctx: &egui::Context,
+        shot: Option<&str>,
+        autoplay: bool,
+    ) -> bool {
+        self.replays.open(egui_ctx, shot, autoplay);
+        true
+    }
+
+    fn replays_open(&self) -> bool {
+        self.replays.is_open()
+    }
+
+    fn replays_shot(&self) -> Option<&str> {
+        self.replays.selected()
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, _cx: &MonitorUiContext<'_>) {
+        if ui
+            .add(egui::Button::new(egui::RichText::new("Shot Replays").strong()).corner_radius(14.0))
+            .on_hover_text("Watch saved shot videos in their own OS window")
+            .clicked()
+        {
+            self.toggle_replays(ui.ctx());
+        }
+    }
+
+    fn nav_toolbar(&mut self, ui: &mut egui::Ui, _cx: &MonitorUiContext<'_>, wide: bool) {
+        let shown = self.replays.is_open();
+        let text = if shown { "Shot Replays (open)" } else { "Shot Replays" };
+        if crate::ui::nav_item(ui, crate::ui::NavIcon::Replay, text, shown, wide)
+            .on_hover_text("Watch saved shot videos in their own OS window")
+            .clicked()
+        {
+            self.toggle_replays(ui.ctx());
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.replays.close();
+    }
+
     fn windows(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) {
+        self.replays.render(cx.ctx, cx.state, egui_ctx);
         if let Some(prompt) = &mut self.wifi_prompt {
             if !prompt.render(egui_ctx, cx) {
                 self.wifi_prompt = None;
@@ -424,6 +484,22 @@ fn needs_wifi_prompt(mode: ConnectionMode, settings: &AppSettings) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The unit has clips and no Alignment screen: the one replay window
+    /// opens for it too, on the asked shot.
+    #[test]
+    fn the_replay_window_opens_on_the_asked_shot() {
+        let mut panel = Mlm2xProPanel::default();
+        let egui_ctx = egui::Context::default();
+        assert!(!panel.replays_open());
+        assert!(panel.open_replays(&egui_ctx, Some("shot-7"), false));
+        assert!(panel.replays_open());
+        assert_eq!(panel.replays_shot(), Some("shot-7"));
+        assert!(panel.open_replays(&egui_ctx, Some("shot-8"), false));
+        assert_eq!(panel.replays_shot(), Some("shot-8"));
+        panel.on_exit();
+        assert!(!panel.replays_open());
+    }
+
     use super::*;
     use crate::state::SharedContext;
     use tokio::sync::mpsc;
