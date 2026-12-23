@@ -44,6 +44,12 @@ const MAX_IN_MEMORY_SHOTS: usize = 500;
 /// and the closest shot within it still wins.
 const ANNOUNCED_SHOT_WINDOW: i64 = 90;
 
+fn unix_secs(at: std::time::SystemTime) -> i64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(i64::MIN)
+}
+
 /// A dismissible warning notice about an unstable USB or Wi-Fi launch
 /// monitor connection. Cleared if the connection mode changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2043,19 +2049,64 @@ impl SharedContext {
     /// `None` when no shot of this session is close enough: the caller then
     /// has no identity to attach to — a clip falls back to the newest shot,
     /// an impact zip is dropped, never attached to a guessed one.
+    #[cfg(test)]
     pub fn find_shot_near(&self, at: std::time::SystemTime) -> Option<String> {
-        let at = at
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(i64::MIN);
+        self.find_shot_near_gap(at).map(|(id, _)| id)
+    }
+
+    /// Like [`find_shot_near`](Self::find_shot_near), with the distance in
+    /// seconds between `at` and the shot's record time.
+    pub fn find_shot_near_gap(&self, at: std::time::SystemTime) -> Option<(String, u64)> {
+        let at = unix_secs(at);
         self.read_ui(|ui| {
             let live = ui.live_store.as_ref().unwrap_or(&ui.shot_store);
             live.iter()
                 .filter(|s| s.session == *self.session_id)
                 .filter(|s| s.shot.result != RELAYED_RESULT)
-                .filter(|s| (s.created_at - at).unsigned_abs() <= ANNOUNCED_SHOT_WINDOW.unsigned_abs())
-                .min_by_key(|s| (s.created_at - at).unsigned_abs())
+                .map(|s| (s.id.clone(), (s.created_at - at).unsigned_abs()))
+                .filter(|(_, gap)| *gap <= ANNOUNCED_SHOT_WINDOW.unsigned_abs())
+                .min_by_key(|(_, gap)| *gap)
+        })
+    }
+
+    /// Signed seconds from `at` to the closest stored shot of this session
+    /// (positive: the shot is later). For the log line of a file that could
+    /// not be matched: it shows the clock offset between name and shot.
+    pub fn nearest_shot_offset_secs(&self, at: std::time::SystemTime) -> Option<i64> {
+        let at = unix_secs(at);
+        self.read_ui(|ui| {
+            let live = ui.live_store.as_ref().unwrap_or(&ui.shot_store);
+            live.iter()
+                .filter(|s| s.session == *self.session_id)
+                .filter(|s| s.shot.result != RELAYED_RESULT)
+                .map(|s| s.created_at - at)
+                .min_by_key(|d| d.unsigned_abs())
+        })
+    }
+
+    /// The newest stored shot of this session whose own (app-side) shot
+    /// number is `number`, and that number's record time.
+    pub fn find_shot_by_number(&self, number: i32) -> Option<String> {
+        self.read_ui(|ui| {
+            let live = ui.live_store.as_ref().unwrap_or(&ui.shot_store);
+            live.iter()
+                .filter(|s| s.session == *self.session_id)
+                .filter(|s| s.shot.result != RELAYED_RESULT)
+                .find(|s| s.shot.shot_number == number)
                 .map(|s| s.id.clone())
+        })
+    }
+
+    /// The id of this run's session, for per-session bookkeeping elsewhere.
+    pub fn session_key(&self) -> String {
+        self.session_id.to_string()
+    }
+
+    /// The app-side shot number of the stored shot `id`, if it is listed.
+    pub fn shot_number_of(&self, id: &str) -> Option<i32> {
+        self.read_ui(|ui| {
+            let live = ui.live_store.as_ref().unwrap_or(&ui.shot_store);
+            live.iter().find(|s| s.id == id).map(|s| s.shot.shot_number)
         })
     }
 
