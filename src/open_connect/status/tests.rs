@@ -273,13 +273,41 @@ fn no_status_between_a_shot_and_its_answer_or_just_after() {
     assert!(gate.open(t0 + Duration::from_secs(6)));
     // The time since the shot, for the 202 log line.
     assert_eq!(gate.since_shot(t0 + Duration::from_secs(3)), Some(Duration::from_secs(3)));
-    // Awaiting: a shot is in flight until an answer comes.
+    // In flight, in send order: a status's answer answers the status, the
+    // shot's answer acks — a status 200 never stands in for the shot's.
     let mut gate = ShotGate::default();
-    assert!(!gate.awaiting(), "no shot yet");
-    gate.shot_sent(t0);
-    assert!(gate.awaiting(), "the shot is in flight");
-    gate.answered(t0 + Duration::from_secs(1));
-    assert!(!gate.awaiting(), "the answer came");
+    gate.status_sent(t0);
+    gate.shot_sent(t0 + Duration::from_millis(10));
+    assert_eq!(gate.in_flight(), 2);
+    assert!(!gate.open(t0 + Duration::from_millis(20)), "a shot waits");
+    assert_eq!(
+        gate.answered(t0 + Duration::from_millis(30)),
+        Some(InFlight::Status),
+        "the first answer answers the first message"
+    );
+    assert!(
+        !gate.open(t0 + Duration::from_millis(40)),
+        "the shot still waits"
+    );
+    assert_eq!(
+        gate.answered(t0 + Duration::from_millis(50)),
+        Some(InFlight::Shot),
+        "then the shot's own answer acks"
+    );
+    assert_eq!(gate.in_flight(), 0);
+    // A lost status reply drops out of the line after its patience, so the
+    // shot's answer still finds the shot.
+    let mut gate = ShotGate::default();
+    gate.status_sent(t0);
+    gate.shot_sent(t0 + Duration::from_millis(100));
+    assert_eq!(
+        gate.answered(t0 + Duration::from_secs(3)),
+        Some(InFlight::Shot),
+        "a status older than a second is lost, the shot is not"
+    );
+    // An empty line answers nothing.
+    let mut gate = ShotGate::default();
+    assert_eq!(gate.answered(t0), None);
 }
 
 #[test]

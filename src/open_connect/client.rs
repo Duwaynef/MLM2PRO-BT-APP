@@ -659,17 +659,17 @@ fn handle_incoming_gspro_message(
         last_shot,
     };
     let now = Instant::now();
-    // A 200 acks a shot only while a shot awaits its answer: a 200 that
-    // answers a status message must not clear the armed bookkeeping, stamp
-    // the shot time or forget the remembered simulator ready — nor open the
-    // status gate before the shot's own answer. An error answer (5xx) always
-    // counts: it may be the shot's, and marking it when nothing waits is
-    // harmless.
-    let awaiting_shot = ctx.read_ui(|ui| ui.shot_gate.awaiting());
-
-    if response.code >= 500 || (response.code == 200 && awaiting_shot) {
-        ctx.update_ui(|ui| ui.shot_gate.answered(now));
-    }
+    // A 200 answers the oldest message in flight, in send order (GSPro
+    // replies 1:1): only a shot's answer acks. A 200 answering a status
+    // message must not clear the armed bookkeeping, stamp the shot time or
+    // forget the remembered simulator ready — nor stand in for a shot's
+    // answer. An error answer (5xx) answers the line too: it may be the
+    // shot's, and answering when nothing is in flight is harmless.
+    let answered_kind = if response.code == 200 || response.code >= 500 {
+        ctx.update_ui(|ui| ui.shot_gate.answered(now))
+    } else {
+        None
+    };
     if response.code == 202 {
         // GSPro says it is ready a few seconds after a shot's ack; it drives
         // part of its own ready display. Logged for the GSPro test.
@@ -681,7 +681,7 @@ fn handle_incoming_gspro_message(
         ));
     }
     match response.code {
-        200 if awaiting_shot => {
+        200 if answered_kind == Some(status::InFlight::Shot) => {
             let since = ctx.read_ui(|ui| ui.shot_gate.since_shot(now));
             ctx.logger.debug(format!(
                 "OpenConnectTCPClient: 200 \"{}\" acks the shot sent {}",
@@ -696,14 +696,20 @@ fn handle_incoming_gspro_message(
         200 => {
             // The answer to a status message (or to nothing we sent): the
             // shot bookkeeping stays untouched.
-            let since = ctx.read_ui(|ui| ui.status_sent_at.map(|at| now.saturating_duration_since(at)));
+            let (since, in_flight) = ctx.read_ui(|ui| {
+                (
+                    ui.status_sent_at.map(|at| now.saturating_duration_since(at)),
+                    ui.shot_gate.in_flight(),
+                )
+            });
             ctx.logger.debug(format!(
-                "OpenConnectTCPClient: 200 \"{}\" with no shot awaiting - not a shot ack{}",
+                "OpenConnectTCPClient: 200 \"{}\" with no shot awaiting - not a shot ack{} ({} message(s) in flight)",
                 response.message.as_deref().unwrap_or(""),
                 since.map_or(String::new(), |d| format!(
                     " (the status message went out {} ms ago)",
                     d.as_millis()
                 )),
+                in_flight,
             ));
         }
         201 if response.player.as_ref().and_then(|p| p.distance_to_target) != Some(0.0) => {
@@ -1813,6 +1819,10 @@ impl OpenConnectManager {
             self.status.sent(generation, message.fields, now);
             self.ctx
                 .update_ui(|ui| ui.status_sent_at = Some(now));
+            // In line with the answers: a 200 answering this must not stand
+            // in for a shot's answer.
+            self.ctx
+                .update_ui(|ui| ui.shot_gate.status_sent(now));
             self.ctx.logger.debug(format!(
                 "OpenConnectTCPClient: status sent (ready={}, ball={})",
                 message.fields.0,
@@ -1837,8 +1847,11 @@ impl OpenConnectManager {
             }
         };
         if self.send_raw_json(&json) {
+            let now = Instant::now();
             self.ctx
-                .update_ui(|ui| ui.status_sent_at = Some(Instant::now()));
+                .update_ui(|ui| ui.status_sent_at = Some(now));
+            self.ctx
+                .update_ui(|ui| ui.shot_gate.status_sent(now));
             self.ctx.logger.debug(format!(
                 "OpenConnectTCPClient: status sent now (ready={ready}, ball={})",
                 ball_detected.map_or("omitted".to_string(), |b| b.to_string())
@@ -2439,7 +2452,9 @@ impl OpenConnectManager {
         self.ctx.logger.debug("Relaying message to GSPro:");
         self.ctx.logger.debug(&json);
         let mut relayed_shot = false;
+        let mut parsed = false;
         if let Ok(msg) = serde_json::from_str::<OpenConnectApiMessage>(&json) {
+            parsed = true;
             self.ctx
                 .record_shot(shot_record_from_msg(&msg, &self.ctx, RELAYED_RESULT));
             relayed_shot = msg.has_shot_data();
@@ -2458,11 +2473,24 @@ impl OpenConnectManager {
                 return;
             }
         }
-        if self.send_raw_json(&json) && relayed_shot {
+        if self.send_raw_json(&json) {
             // A relayed shot is a shot: its answer must find the gate
             // awaiting, like one of our own, or its 200 would never ack.
-            self.ctx
-                .update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
+            // A relayed status-like message is in line too: GSPro answers
+            // those 1:1 as well.
+            let kind = if relayed_shot {
+                Some(status::InFlight::Shot)
+            } else if parsed {
+                Some(status::InFlight::Status)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                self.ctx.update_ui(|ui| match kind {
+                    status::InFlight::Shot => ui.shot_gate.shot_sent(Instant::now()),
+                    status::InFlight::Status => ui.shot_gate.status_sent(Instant::now()),
+                });
+            }
         }
     }
 }
@@ -4809,8 +4837,25 @@ mod tests {
             "a status 200 must not stamp the shot time"
         );
 
-        // The shot's own 200 acks.
+        // The evidence case: a status in flight when the shot goes out. Its
+        // 200 arrives first and answers the status — it never acks the shot;
+        // the shot's own 200, next in line, still acks.
+        std::thread::sleep(Duration::from_millis(20));
+        ctx.update_ui(|ui| ui.shot_gate.status_sent(Instant::now()));
+        std::thread::sleep(Duration::from_millis(20));
         ctx.update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
+        send(r#"{"Code": 200, "Message": "Message received"}"#);
+        assert!(
+            is_device_armed.load(Ordering::SeqCst),
+            "the status's 200 must not ack the shot waiting behind it"
+        );
+        assert!(
+            ctx.take_simulator_ready_dropped(),
+            "the status's 200 must not forget the remembered ready"
+        );
+        ctx.remember_simulator_ready_dropped();
+
+        // The shot's own 200, next in line, acks.
         send(r#"{"Code": 200, "Message": "Club & Ball Data received"}"#);
         assert!(
             !is_device_armed.load(Ordering::SeqCst),

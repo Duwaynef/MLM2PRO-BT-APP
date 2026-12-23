@@ -8,6 +8,7 @@
 
 use super::protocol::{build_sgo_keepalive_status, build_status_message, OpenConnectApiMessage};
 use crate::launch_monitor::{simulator_fields, BallWait, StatusFields};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// At most two status messages a second.
@@ -65,24 +66,44 @@ pub const AFTER_RESPONSE_GAP: Duration = Duration::from_millis(500);
 /// A shot nobody answers stops blocking after this.
 const RESPONSE_PATIENCE: Duration = Duration::from_secs(5);
 
+/// A message in flight, in send order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InFlight {
+    /// A shot: its answer acks it.
+    Shot,
+    /// A status message: its answer changes nothing.
+    Status,
+}
+
 /// Where the last shot stands: sent, answered, and when.
-#[derive(Debug, Default, Clone, Copy)]
+///
+/// GSPro answers a message 1:1, in send order (protocol survey of the
+/// working clients), so the gate keeps the kinds in flight in order: a
+/// reply answers the oldest in-flight message, and only a shot's answer
+/// acks. A 200 answering a status message therefore never clears the
+/// armed bookkeeping, and a status 200 that lands while a shot waits
+/// never stands in for the shot's answer.
+#[derive(Debug, Default, Clone)]
 pub struct ShotGate {
     sent_at: Option<Instant>,
-    awaiting: bool,
+    queue: VecDeque<(Instant, InFlight)>,
     answered_at: Option<Instant>,
 }
+
+/// A status nobody answers stops holding the line after this: its reply,
+/// when it comes at all, comes with the others within milliseconds, so a
+/// status older than this is a lost one and drops out of the line.
+const STATUS_REPLY_PATIENCE: Duration = Duration::from_secs(1);
 
 impl ShotGate {
     pub fn shot_sent(&mut self, now: Instant) {
         self.sent_at = Some(now);
-        self.awaiting = true;
+        self.queue.push_back((now, InFlight::Shot));
     }
 
-    /// A 200 or 5xx came back.
-    pub fn answered(&mut self, now: Instant) {
-        self.awaiting = false;
-        self.answered_at = Some(now);
+    /// A status message went out: its answer is in line too.
+    pub fn status_sent(&mut self, now: Instant) {
+        self.queue.push_back((now, InFlight::Status));
     }
 
     /// Time since the last shot was sent, for the log.
@@ -90,23 +111,43 @@ impl ShotGate {
         self.sent_at.map(|at| now.saturating_duration_since(at))
     }
 
-    /// Whether a shot was sent and has not been answered yet. A 200 is a
-    /// shot ack only while this holds: a 200 answering a status message
-    /// must not touch the armed bookkeeping.
-    pub fn awaiting(&self) -> bool {
-        self.awaiting
+    /// A 200 or 5xx came back: the oldest in-flight message is answered.
+    /// Returns what that message was — only [`InFlight::Shot`] acks. An
+    /// empty line answers nothing.
+    pub fn answered(&mut self, now: Instant) -> Option<InFlight> {
+        // Patience: a message nobody answers stops holding the line.
+        while let Some((at, kind)) = self.queue.front().copied() {
+            let age = now.saturating_duration_since(at);
+            let stale = match kind {
+                InFlight::Shot => age >= RESPONSE_PATIENCE,
+                InFlight::Status => age >= STATUS_REPLY_PATIENCE,
+            };
+            if !stale {
+                break;
+            }
+            self.queue.pop_front();
+        }
+        self.answered_at = Some(now);
+        self.queue.pop_front().map(|(_, kind)| kind)
     }
 
-    /// Whether a status message may go now.
+    /// Whether a status message may go now: no shot waiting for its answer,
+    /// and at least the gap after the last answer.
     pub fn open(&self, now: Instant) -> bool {
-        if self.awaiting {
-            let waited = self.sent_at.map_or(RESPONSE_PATIENCE, |at| now.saturating_duration_since(at));
-            if waited < RESPONSE_PATIENCE {
-                return false;
-            }
+        let shot_in_flight = self.queue.iter().any(|(at, kind)| {
+            *kind == InFlight::Shot
+                && now.saturating_duration_since(*at) < RESPONSE_PATIENCE
+        });
+        if shot_in_flight {
+            return false;
         }
         self.answered_at
             .is_none_or(|at| now.saturating_duration_since(at) >= AFTER_RESPONSE_GAP)
+    }
+
+    /// How many messages are in flight, for the log and the tests.
+    pub fn in_flight(&self) -> usize {
+        self.queue.len()
     }
 }
 

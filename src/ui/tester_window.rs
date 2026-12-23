@@ -32,6 +32,10 @@ const CLUBS: [(&str, &str); 6] = [
 const STRAIGHT_DEG: f64 = 0.5;
 /// The preview widens the launch angle so small putting errors are visible.
 const ANGLE_GAIN: f64 = 3.0;
+/// Timeline rows are one line high: a longer line is cut here. The cut
+/// keeps the row inside the window's width at the monospace size, so a
+/// long JSON line never wraps into the fixed row height.
+const MAX_ROW_CHARS: usize = 120;
 
 /// Port to offer: the one the app connects to, if it can be opened.
 /// The four readiness combinations of the OpenAPI status check.
@@ -359,9 +363,13 @@ impl TesterWindow {
                     } else {
                         line.push_str(&format!("  {}", entry.text));
                     }
-                    // One line high, like the wire log: the row height is
-                    // fixed, so a long JSON line truncates instead of
-                    // wrapping into the next row.
+                    // One line high, like the wire log: cut the text to the
+                    // row's width here — a long JSON line must not wrap into
+                    // the fixed row height.
+                    if line.chars().count() > MAX_ROW_CHARS {
+                        let cut: String = line.chars().take(MAX_ROW_CHARS - 1).collect();
+                        line = format!("{cut}…");
+                    }
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     ui.label(
                         RichText::new(line)
