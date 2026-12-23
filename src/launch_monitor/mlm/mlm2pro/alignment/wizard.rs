@@ -10,7 +10,9 @@ pub struct AlignmentWizard {
     /// Ball Placement mode: draw the hitting-area overlay over the video.
     /// Independent of `camera`, so toggling it never switches the view.
     pub ball_placement: bool,
-    /// Ball/Club Data ring selection, defaulting to `BallAreaActive`.
+    /// Ball/Club Data ring selection. Kept with the state the wizard names,
+    /// but nothing paints it any more, so only the tests read it.
+    #[allow(dead_code)]
     pub box_state: BoxUIState,
     /// Active camera tab (`CAMERA_GS` Impact Vision / `CAMERA_RS` Shot Vision).
     pub camera: u8,
@@ -32,7 +34,10 @@ impl AlignmentWizard {
         self.ball_placement = !self.ball_placement;
     }
 
-    /// Update the Ball/Club Data ring selection.
+    /// Update the Ball/Club Data ring selection. Only the tests still move it:
+    /// the two round toggles are gone and nothing paints the selection, so
+    /// nothing in the app has a reason to change it.
+    #[cfg(test)]
     pub fn set_box_state(&mut self, state: BoxUIState) {
         self.box_state = state;
     }

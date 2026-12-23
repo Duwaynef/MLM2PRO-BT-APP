@@ -10,7 +10,7 @@
 use super::alignment_window::overlay::{paint_gs_overlay, TileOverlay};
 use super::alignment_window::pumps::{stream_dims, CameraStartGate};
 use crate::launch_monitor::mlm2pro::alignment::{
-    BallPositionSample, BoxUIState, CAMERA_GS, GS_SENSOR_H, GS_SENSOR_W,
+    BallPositionSample, CAMERA_GS, GS_SENSOR_H, GS_SENSOR_W,
 };
 use crate::launch_monitor::mlm2pro::{Mlm2ProCommand, Mlm2ProView};
 use crate::launch_monitor::{BallState, MonitorCommand, MonitorUiContext};
@@ -351,7 +351,6 @@ fn paint_overlay(
     if plan.rings {
         let overlay = TileOverlay {
             sample,
-            box_state: BoxUIState::default(),
             camera: CAMERA_GS,
             center_line: true,
             ball_placement: true,

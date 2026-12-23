@@ -24,6 +24,9 @@ use super::tilt::extract_raw_tilt_fields;
 pub enum BoxUIState {
     #[default]
     BallAreaActive,
+    /// Kept with the state: the wizard still names a ring, but nothing paints
+    /// it any more, so only the tests construct it.
+    #[allow(dead_code)]
     ClubAreaActive,
 }
 
@@ -178,7 +181,10 @@ pub fn gs_center_line_x(sample: &BallPositionSample) -> Option<i32> {
 
 /// RS hitting-area ring: closed dashed ring `rx3→rx4→rx1→rx2→rx3` (Ball:
 /// `rx/ry`; Club: `narrowrx/narrowry`). Returns `None` when the wire carried
-/// no quad for the requested state.
+/// no quad for the requested state. Nothing paints this ring any more — the
+/// Ball/Club Data boxes left with the toggles — but the wire geometry stays,
+/// tested, as the protocol record.
+#[allow(dead_code)]
 pub fn rs_box_segments(
     sample: &BallPositionSample,
     state: BoxUIState,
@@ -289,6 +295,7 @@ pub fn dash_intervals(len: f32, on: f32, off: f32, phase: f32) -> Vec<(f32, f32)
 
 /// RS Ball Data ring colour (#FFFF00).
 // CONTENT_COLOR: the tracking box drawn over the alignment video, never chrome.
+#[allow(dead_code)]
 pub const RS_BOX_COLOR_BALL: [u8; 3] = [0xFF, 0xFF, 0x00];
 /// RS Club Data ring + GS narrow ring colour (#FF6C21).
 pub const RS_BOX_COLOR_CLUB: [u8; 3] = [0xFF, 0x6C, 0x21];
@@ -301,9 +308,13 @@ pub const CENTER_LINE_COLOR: [u8; 3] = [0xFF, 0xFF, 0xFF];
 /// GS centre-line alpha — opaque white over the grayscale Impact Vision feed.
 pub const GS_CENTER_LINE_ALPHA: u8 = 255;
 /// RS ring: dash {10,10} phase 1.5, stroke 3pt.
+#[allow(dead_code)]
 pub const RS_BOX_DASH_ON: f32 = 10.0;
+#[allow(dead_code)]
 pub const RS_BOX_DASH_OFF: f32 = 10.0;
+#[allow(dead_code)]
 pub const RS_BOX_DASH_PHASE: f32 = 1.5;
+#[allow(dead_code)]
 pub const RS_BOX_STROKE_DP: f32 = 3.0;
 /// RS centre line: solid, stroke 2pt.
 pub const RS_CENTER_STROKE_DP: f32 = 2.0;

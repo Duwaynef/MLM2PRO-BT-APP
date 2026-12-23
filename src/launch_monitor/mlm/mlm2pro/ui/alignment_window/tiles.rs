@@ -3,12 +3,12 @@
 
 use super::layout::{rs_view_rect, TileChrome, TileSlot};
 use super::overlay::{
-    paint_data_toggles, paint_gs_overlay, paint_legend_bar, paint_rs_overlay, TileOverlay,
+    paint_gs_overlay, paint_legend_bar, paint_rs_overlay, TileOverlay,
 };
 use super::pumps::{camera_stream, camera_stream_error, stream_label};
 use super::AlignmentWindowState;
 use crate::launch_monitor::mlm2pro::alignment::{
-    BallPositionSample, BoxUIState, CAMERA_GS, GS_SENSOR_H, GS_SENSOR_W,
+    BallPositionSample, CAMERA_GS, GS_SENSOR_H, GS_SENSOR_W,
 };
 use crate::launch_monitor::mlm2pro::Mlm2ProView;
 use crate::state::UiState;
@@ -30,12 +30,10 @@ pub(super) struct TilesLayout {
 pub(super) fn tile_overlay_ctx(
     layout: TilesLayout,
     sample: Option<&BallPositionSample>,
-    box_state: BoxUIState,
     camera: u8,
 ) -> Option<TileOverlay<'_>> {
     Some(TileOverlay {
         sample: sample?,
-        box_state,
         camera,
         center_line: layout.center_line,
         ball_placement: layout.ball_placement,
@@ -89,10 +87,8 @@ pub(super) fn render_camera_tiles(
     let overlay = tile_overlay_ctx(
         layout,
         ui_state.mlm2pro().ball_position.as_ref(),
-        state.wizard.box_state,
         camera,
     );
-    let mut toggle_click: Option<BoxUIState> = None;
     let container = ui.available_size().max(egui::vec2(1.0, 1.0));
     video_tile(
         ui,
@@ -104,11 +100,7 @@ pub(super) fn render_camera_tiles(
             container,
         },
         overlay.as_ref(),
-        &mut toggle_click,
     );
-    if let Some(box_state) = toggle_click {
-        state.wizard.set_box_state(box_state);
-    }
 }
 
 /// One live camera tile inside a fixed-size container. With a `9053` sample the
@@ -121,7 +113,6 @@ fn video_tile(
     pump: &FramePump,
     chrome: TileChrome<'_>,
     overlay: Option<&TileOverlay<'_>>,
-    toggle_click: &mut Option<BoxUIState>,
 ) {
     let container = chrome.container;
     ui.push_id(id, |ui| {
@@ -197,9 +188,6 @@ fn video_tile(
                     }
                 } else {
                     paint_rs_overlay(&clipped, img, ov);
-                    if ov.ball_placement && visible.width() > 0.0 {
-                        paint_data_toggles(ui, visible, ov.box_state, toggle_click);
-                    }
                 }
             },
         );

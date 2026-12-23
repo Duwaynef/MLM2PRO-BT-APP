@@ -1,15 +1,15 @@
 //! Alignment video overlay painting: RS/GS dashed hitting-area rings, vertical
-//! centre lines, the Ball Placement legend bar (Impact Vision), and the circular
-//! Ball/Club Data toggles (Shot Vision).
+//! centre lines, and the Ball Placement legend bar (Impact Vision). The Shot
+//! Vision tile draws its centre line only: the Ball/Club Data boxes and their
+//! two round toggles are gone for good, in every state.
 
 use crate::launch_monitor::mlm2pro::alignment::{
-    dash_intervals, gs_box_segments, gs_center_line_x, gs_narrow_segments, rs_box_segments,
-    rs_center_line_x, BallPositionSample, BoxUIState, SensorSegment, CENTER_LINE_COLOR,
-    GS_BOX_COLOR, GS_BOX_COLOR_NARROW, GS_BOX_DASH_OFF, GS_BOX_DASH_ON, GS_BOX_DASH_PHASE,
-    GS_BOX_STROKE_DP, GS_CENTER_LINE_ALPHA, GS_CENTER_STROKE_DP, GS_SENSOR_H, GS_SENSOR_W,
-    LEGEND_BALL_DATA, LEGEND_BALL_DOT, LEGEND_BAR_BG, LEGEND_CLUB_DATA, LEGEND_CLUB_DOT,
-    RS_BOX_COLOR_BALL, RS_BOX_COLOR_CLUB, RS_BOX_DASH_OFF, RS_BOX_DASH_ON, RS_BOX_DASH_PHASE,
-    RS_BOX_STROKE_DP, RS_CENTER_STROKE_DP, RS_SENSOR_H, RS_SENSOR_W,
+    dash_intervals, gs_box_segments, gs_center_line_x, gs_narrow_segments, rs_center_line_x,
+    BallPositionSample, SensorSegment, CENTER_LINE_COLOR, GS_BOX_COLOR,
+    GS_BOX_COLOR_NARROW, GS_BOX_DASH_OFF, GS_BOX_DASH_ON, GS_BOX_DASH_PHASE, GS_BOX_STROKE_DP,
+    GS_CENTER_LINE_ALPHA, GS_CENTER_STROKE_DP, GS_SENSOR_H, GS_SENSOR_W, LEGEND_BALL_DATA,
+    LEGEND_BALL_DOT, LEGEND_BAR_BG, LEGEND_CLUB_DATA, LEGEND_CLUB_DOT, RS_CENTER_STROKE_DP,
+    RS_SENSOR_H, RS_SENSOR_W,
 };
 use crate::ui::theme;
 use eframe::egui;
@@ -21,8 +21,6 @@ const LEGEND_BAR_H: f32 = 30.0;
 pub(crate) struct TileOverlay<'a> {
     /// The latest `9053` sample (rings + centre lines derive from it).
     pub sample: &'a BallPositionSample,
-    /// Ball/Club Data ring selection.
-    pub box_state: BoxUIState,
     /// Which sensor space this tile maps (`CAMERA_RS` 1536×1440 /
     /// `CAMERA_GS` 480×640).
     pub camera: u8,
@@ -97,32 +95,14 @@ fn centre_line(
     painter.line_segment([a, b], egui::Stroke::new(width, color));
 }
 
-/// RS overlay: hitting-area dashed ring per `BoxUIState` (Ball: `rx/ry` in
-/// `#FFFF00`, Club: `narrowrx/ry` in `#FF6C21`, dash `{10,10}` phase 1.5, 3pt
-/// stroke) plus opaque white 2pt centre line at `(rx4+rx3)/2`.
+/// RS overlay: the opaque white 2pt centre line at `(rx4+rx3)/2`. The Ball/Club
+/// Data boxes and their two round toggles are gone for good: the selection is
+/// not painted over the camera, in any state.
 pub(super) fn paint_rs_overlay(painter: &egui::Painter, img: egui::Rect, ov: &TileOverlay<'_>) {
     let s = ov.sample;
     let sw = (RS_SENSOR_W, RS_SENSOR_H);
     if !s.rs_present {
         return;
-    }
-    if ov.ball_placement {
-        if let Some(segs) = rs_box_segments(s, ov.box_state) {
-            let color = match ov.box_state {
-                BoxUIState::BallAreaActive => rgb(RS_BOX_COLOR_BALL),
-                BoxUIState::ClubAreaActive => rgb(RS_BOX_COLOR_CLUB),
-            };
-            let style = DashStyle {
-                on: RS_BOX_DASH_ON,
-                off: RS_BOX_DASH_OFF,
-                phase: RS_BOX_DASH_PHASE,
-                width: RS_BOX_STROKE_DP,
-                color,
-            };
-            for seg in segs {
-                dashed_sensor_segment(painter, img, sw, seg, style);
-            }
-        }
     }
     if ov.center_line {
         centre_line(
@@ -224,93 +204,11 @@ pub(super) fn paint_legend_bar(ui: &egui::Ui, video: egui::Rect) {
     }
 }
 
-/// Ball Placement RS Ball/Club Data toggles: two circular toggle buttons over the
-/// video's bottom-right corner (club above ball), active `#C8102E`, inactive
-/// `#404040`.
-pub(super) fn paint_data_toggles(
-    ui: &egui::Ui,
-    video: egui::Rect,
-    box_state: BoxUIState,
-    toggle_click: &mut Option<BoxUIState>,
-) {
-    let r = 22.0;
-    let ball_c = egui::pos2(video.max.x - r - 12.0, video.max.y - r - 12.0);
-    let club_c = egui::pos2(ball_c.x, ball_c.y - 2.0 * r - 12.0);
-    for (center, which, active) in [
-        (club_c, "club", box_state == BoxUIState::ClubAreaActive),
-        (ball_c, "ball", box_state == BoxUIState::BallAreaActive),
-    ] {
-        let circle = egui::Rect::from_center_size(center, egui::vec2(2.0 * r, 2.0 * r));
-        let response = ui.interact(
-            circle,
-            ui.id().with(("wizard_data_toggle", which)),
-            egui::Sense::click(),
-        );
-        let fill = if active {
-            rgb([0xC8, 0x10, 0x2E])
-        } else {
-            rgb([0x40, 0x40, 0x40])
-        };
-        ui.painter().circle_filled(center, r, fill);
-        let white = theme::video_text();
-        if which == "ball" {
-            paint_ball_glyph(ui.painter(), center, white);
-        } else {
-            paint_club_glyph(ui.painter(), center, white);
-        }
-        if response.clicked() {
-            *toggle_click = Some(match which {
-                "club" => BoxUIState::ClubAreaActive,
-                _ => BoxUIState::BallAreaActive,
-            });
-        }
-    }
-}
-
-/// Golf-ball-on-tee glyph (white strokes), centred at `c`.
-fn paint_ball_glyph(painter: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
-    painter.circle_stroke(
-        c + egui::vec2(0.0, -2.0),
-        7.0,
-        egui::Stroke::new(1.8_f32, color),
-    );
-    for d in [
-        egui::vec2(-2.5, -4.5),
-        egui::vec2(2.5, -4.5),
-        egui::vec2(0.0, -1.0),
-    ] {
-        painter.circle_filled(c + d, 1.1, color);
-    }
-    painter.line_segment(
-        [c + egui::vec2(0.0, 5.0), c + egui::vec2(0.0, 9.0)],
-        egui::Stroke::new(1.8_f32, color),
-    );
-    painter.line_segment(
-        [c + egui::vec2(-4.0, 9.0), c + egui::vec2(4.0, 9.0)],
-        egui::Stroke::new(1.8_f32, color),
-    );
-}
-
-/// Golf-club glyph (white strokes: shaft + head), centred at `c`.
-fn paint_club_glyph(painter: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
-    painter.line_segment(
-        [c + egui::vec2(6.0, -8.0), c + egui::vec2(-2.0, 2.0)],
-        egui::Stroke::new(2.0_f32, color),
-    );
-    painter.line_segment(
-        [c + egui::vec2(-2.0, 2.0), c + egui::vec2(-6.0, 6.0)],
-        egui::Stroke::new(4.0_f32, color),
-    );
-    painter.line_segment(
-        [c + egui::vec2(-6.0, 6.0), c + egui::vec2(-1.0, 8.0)],
-        egui::Stroke::new(3.0_f32, color),
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::layout::rs_view_rect;
     use super::*;
+    use crate::launch_monitor::mlm2pro::alignment::{rs_box_segments, BoxUIState, CAMERA_RS};
 
     #[test]
     fn sensor_to_view_is_linear_scale() {
@@ -337,6 +235,106 @@ mod tests {
             sensor_to_view(img, gs, (240, 320)),
             egui::pos2(250.0, 200.0)
         );
+    }
+
+    /// Paint one RS overlay into a pass and hand back every shape it drew.
+    fn rs_shapes(sample: &BallPositionSample, ball_placement: bool) -> Vec<egui::Shape> {
+        let ov = TileOverlay {
+            sample,
+            camera: CAMERA_RS,
+            center_line: true,
+            ball_placement,
+        };
+        let img = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 600.0));
+        let ctx = egui::Context::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(800.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_rs_overlay(ui.painter(), img, &ov);
+                });
+            },
+        );
+        out.shapes
+            .iter()
+            .map(|c| c.shape.clone())
+            // The panel's own background fill is not part of the overlay.
+            .filter(|s| !matches!(s, egui::Shape::Rect(_)))
+            .collect()
+    }
+
+    /// A known `9053` sample: the RS centre line lands exactly where preview
+    /// 14 put it — `(rx4+rx3)/2` in sensor space, linearly mapped onto the
+    /// view — and the tile draws that line and nothing else, with Ball
+    /// Placement on or off: the boxes and the round toggles are gone.
+    #[test]
+    fn the_rs_tile_draws_only_preview_14s_centre_line() {
+        let sample = BallPositionSample {
+            rs: [(100, 100), (200, 100), (600, 300), (900, 300)],
+            rs_present: true,
+            ..Default::default()
+        };
+        // Preview 14: x = (rx4 + rx3) / 2 = (900 + 600) / 2 = 750 of 1536,
+        // linearly scaled onto the 300pt-wide view: 146.484375.
+        let golden = 750.0 / 1536.0 * 300.0;
+        for ball_placement in [false, true] {
+            let shapes = rs_shapes(&sample, ball_placement);
+            assert_eq!(
+                shapes.len(),
+                1,
+                "ball_placement={ball_placement}: the RS overlay drew {:?}, it must be the centre line alone",
+                shapes.len()
+            );
+            match &shapes[0] {
+                egui::Shape::LineSegment { points, .. } => {
+                    assert!(
+                        (points[0].x - golden).abs() < 1e-3
+                            && (points[1].x - golden).abs() < 1e-3,
+                        "the centre line is at {points:?}, preview 14 puts it at {golden}"
+                    );
+                    assert!(
+                        points[0].y <= 0.0 && points[1].y >= 600.0,
+                        "the line spans the view: {points:?}"
+                    );
+                }
+                other => panic!("the RS overlay drew {other:?}, not a centre line"),
+            }
+        }
+    }
+
+    /// The two round toggles' widget id cannot exist any more: no source in
+    /// the alignment window names it, so nothing can paint or hit-test it.
+    #[test]
+    fn no_source_can_create_the_data_toggle_widgets() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/launch_monitor/mlm/mlm2pro/ui/alignment_window");
+        let mut hits = Vec::new();
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let text = std::fs::read_to_string(&p).unwrap_or_default();
+                    // Spelled out so this scan does not flag itself.
+                    let needle = ["wizard", "data", "toggle"].join("_");
+                    if text.contains(&needle) {
+                        hits.push(p.display().to_string());
+                    }
+                }
+            }
+        }
+        assert!(hits.is_empty(), "the toggle id is back: {hits:?}");
     }
 
     #[test]
