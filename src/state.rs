@@ -410,6 +410,9 @@ pub struct UiState {
     /// The active monitor's status says it is connected and armed, whichever
     /// driver it is (written by the backend from every status change).
     pub lm_armed: bool,
+    /// The last readiness a driver reported while NOT processing: what the
+    /// unit was just before a shot. `None`: no driver reports readiness.
+    pub ball_wait_settled: Option<crate::launch_monitor::BallWait>,
     /// Where the last shot stands, for the status messages' gap rule.
     pub shot_gate: crate::open_connect::status::ShotGate,
     /// The listed shots, newest first (`Arc` for O(1) snapshot): the live list,
@@ -524,6 +527,7 @@ impl UiState {
             monitor_state: MonitorStateSlot::default(),
             ball_wait: crate::launch_monitor::BallWait::default(),
             lm_armed: false,
+            ball_wait_settled: None,
             shot_gate: Default::default(),
             shot_store: Arc::new(Vec::new()),
             live_store: None,
@@ -999,6 +1003,7 @@ impl SharedContext {
             ui.monitor_state = MonitorStateSlot::default();
             ui.ball_wait = crate::launch_monitor::BallWait::default();
             ui.lm_armed = false;
+            ui.ball_wait_settled = None;
         });
     }
 
@@ -1273,6 +1278,9 @@ impl SharedContext {
                 ..wait
             };
             let changed = guard.ball_wait != wait;
+            if !wait.processing {
+                guard.ball_wait_settled = Some(wait);
+            }
             guard.ball_wait = wait;
             changed
         };
@@ -1291,6 +1299,13 @@ impl SharedContext {
             armed: guard.lm_armed,
             ..guard.ball_wait
         }
+    }
+
+    /// The readiness just before a shot: the last state reported while the
+    /// unit was not processing, never the transient processing state. `None`
+    /// for a driver that cannot report readiness (shots then say ready).
+    pub fn shot_readiness(&self) -> Option<crate::launch_monitor::BallWait> {
+        self.lock_ui().ball_wait_settled
     }
 
     /// Where the unit sees the ball, without any other repaint trigger.

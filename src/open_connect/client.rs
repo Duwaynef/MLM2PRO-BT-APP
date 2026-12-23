@@ -2129,7 +2129,7 @@ impl OpenConnectManager {
                 settings.open_connect.open_api_status,
                 settings.open_connect.open_api_include_ball_detected,
                 self.ctx.pureplay_simulator_active(),
-                &self.ctx.simulator_readiness(),
+                self.ctx.shot_readiness().as_ref(),
             );
         }
         // PretendSquareGolf invents values: while Tournament Mode is active

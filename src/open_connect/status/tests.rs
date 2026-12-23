@@ -79,7 +79,7 @@ fn ready_only_never_sends_the_ball_key() {
         let message = plan(&input).unwrap();
         assert!(!message.json.contains("LaunchMonitorBallDetected"), "{message:?}");
         let mut shot = shot();
-        apply_to_shot(&mut shot, true, false, false, &state);
+        apply_to_shot(&mut shot, true, false, false, Some(&state));
         assert!(!shot.build_payload(false).unwrap().contains("LaunchMonitorBallDetected"));
     }
 }
@@ -113,27 +113,66 @@ fn off_sends_nothing_and_leaves_the_shot_json_byte_identical() {
     assert!(plan(&off).is_none());
     let before = shot().build_payload(false).unwrap();
     let mut changed = shot();
-    apply_to_shot(&mut changed, false, true, false, &state);
+    apply_to_shot(&mut changed, false, true, false, Some(&state));
     assert_eq!(changed.build_payload(false).unwrap(), before);
     // On, with no ball state known: still identical.
     let mut unknown = shot();
-    apply_to_shot(&mut unknown, true, true, false, &wait(true, false, BallState::Unknown));
+    apply_to_shot(&mut unknown, true, true, false, Some(&wait(true, false, BallState::Unknown)));
+    // A driver that cannot report readiness (FW 4.x): untouched, ready.
+    let mut silent = shot();
+    apply_to_shot(&mut silent, true, true, false, None);
+    assert_eq!(silent.build_payload(false).unwrap(), before);
     assert_eq!(unknown.build_payload(false).unwrap(), before);
     // Pureplay: untouched.
     let mut pureplay = shot();
-    apply_to_shot(&mut pureplay, true, true, true, &state);
+    apply_to_shot(&mut pureplay, true, true, true, Some(&state));
     assert_eq!(pureplay.build_payload(false).unwrap(), before);
     assert!(!before.contains("LaunchMonitorBallDetected"));
 }
 
+/// A shot carries the real mapped ready state, taken from just before the
+/// shot (not processing), so a normal shot from a ready unit says true.
 #[test]
-fn a_shot_carries_the_ball_state_and_stays_ready() {
+fn a_shot_carries_the_real_ready_state_from_before_the_shot() {
+    let sent = |wait: Option<BallWait>, include: bool| {
+        let mut message = shot();
+        apply_to_shot(&mut message, true, include, false, wait.as_ref());
+        keys(&message.build_payload(false).unwrap())
+    };
+    // Ready and locked, both modes.
+    let locked = wait(true, false, BallState::Locked);
+    let both = sent(Some(locked), true);
+    assert_eq!((&both["LaunchMonitorIsReady"], &both["LaunchMonitorBallDetected"]), (&true.into(), &true.into()));
+    let only = sent(Some(locked), false);
+    assert_eq!(only["LaunchMonitorIsReady"], true);
+    assert!(only.get("LaunchMonitorBallDetected").is_none());
+    // Ready, ball not locked.
+    let found = sent(Some(wait(true, false, BallState::Found)), true);
+    assert_eq!((found["LaunchMonitorIsReady"].as_bool(), found["LaunchMonitorBallDetected"].as_bool()), (Some(true), Some(false)));
+    // The unit was not ready before the shot: says false, in both modes.
+    for include in [true, false] {
+        assert_eq!(sent(Some(wait(false, false, BallState::Missing)), include)["LaunchMonitorIsReady"], false);
+    }
+    // No readiness reported: true as always.
+    assert_eq!(sent(None, true)["LaunchMonitorIsReady"], true);
+}
+
+/// The context hands the shot the state from before processing began.
+#[test]
+fn the_shot_readiness_ignores_the_processing_state() {
+    let ctx = UiState::new(AppSettings::default());
+    let _ = ctx;
+    let dir = crate::testdirs::TempDirGuard::new("shot-readiness");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = crate::state::SharedContext::new_in_dir(dir.path().to_path_buf(), tx);
+    assert!(ctx.shot_readiness().is_none(), "no driver reports yet");
+    ctx.set_ball_wait(wait(true, false, BallState::Locked));
+    ctx.set_ball_wait(wait(true, true, BallState::Locked));
+    let before = ctx.shot_readiness().expect("reported");
+    assert!(before.waiting(), "the unit was ready when it fired");
     let mut message = shot();
-    apply_to_shot(&mut message, true, true, false, &wait(true, false, BallState::Locked));
-    let options = keys(&message.build_payload(false).unwrap());
-    assert_eq!(options["LaunchMonitorBallDetected"], true);
-    // A measured shot is never marked not ready.
-    assert_eq!(options["LaunchMonitorIsReady"], true);
+    apply_to_shot(&mut message, true, true, false, Some(&before));
+    assert_eq!(keys(&message.build_payload(false).unwrap())["LaunchMonitorIsReady"], true);
 }
 
 #[test]

@@ -127,23 +127,33 @@ impl StatusState {
     }
 }
 
-/// A shot carries the current ball state. Its `LaunchMonitorIsReady` stays
-/// as it always was (true): a measured shot is never held back or changed
-/// because of the status. Nothing happens for Pureplay or with the setting
-/// off, so the shot JSON is byte for byte what it was.
+/// A shot carries the real mapped `LaunchMonitorIsReady` and ball state.
+///
+/// `wait` is the readiness as it was JUST BEFORE the shot (the last state
+/// that was not processing, see `SharedContext::shot_readiness`), not the
+/// live one: by the time the shot message is built the unit is processing,
+/// which maps to "not ready" and would mark every normal shot from a ready
+/// unit as not ready. The unit was armed and ready when it fired, so the
+/// shot says true. `None` (FW 4.x / V2, any driver that cannot report
+/// readiness) keeps `true` as always. A measured shot is never held back.
+/// Nothing happens for Pureplay or with the setting off, so the shot JSON is
+/// byte for byte what it was.
 pub fn apply_to_shot(
     msg: &mut OpenConnectApiMessage,
     open_api_status: bool,
     include_ball_detected: bool,
     pureplay: bool,
-    wait: &BallWait,
+    wait: Option<&BallWait>,
 ) {
     if !open_api_status || pureplay {
         return;
     }
-    if let Some(options) = msg.shot_data_options.as_mut() {
-        options.launch_monitor_ball_detected = simulator_fields(wait, StatusFields::from_setting(include_ball_detected)).1;
-    }
+    let (Some(wait), Some(options)) = (wait, msg.shot_data_options.as_mut()) else {
+        return;
+    };
+    let (ready, ball) = simulator_fields(wait, StatusFields::from_setting(include_ball_detected));
+    options.launch_monitor_is_ready = ready;
+    options.launch_monitor_ball_detected = ball;
 }
 
 #[cfg(test)]
