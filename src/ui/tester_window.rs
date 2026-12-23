@@ -33,6 +33,22 @@ const STRAIGHT_DEG: f64 = 0.5;
 const ANGLE_GAIN: f64 = 3.0;
 
 /// Port to offer: the one the app connects to, if it can be opened.
+/// The four readiness combinations of the OpenAPI status check.
+const STATUS_COMBOS: [(&str, bool, Option<bool>); 4] = [
+    ("Not ready", false, Some(false)),
+    ("Ready, no ball", true, Some(false)),
+    ("Ready, ball", true, Some(true)),
+    ("Ready, no ball field", true, None),
+];
+
+fn tri(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "--",
+    }
+}
+
 fn default_port(settings: &OpenConnectSettings) -> u16 {
     let privileged = settings.gs_pro_port < 1024 && !cfg!(any(windows, target_os = "macos"));
     // Found from any of the well-known ports only.
@@ -237,6 +253,25 @@ impl TesterWindow {
             ui.label(format!("Shots: {}", state.shot_count));
             ui.label(format!("Heartbeats: {}", state.heartbeat_count));
             ui.label(format!("Messages: {}", state.message_count));
+            ui.separator();
+            ui.label(format!(
+                "Ready: {}   Ball: {}",
+                tri(state.last_ready),
+                tri(state.last_ball_detected)
+            ));
+        });
+        // The GSPro check: send each readiness combination on demand.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Send status:");
+            for (label, ready, ball) in STATUS_COMBOS {
+                if ui
+                    .button(label)
+                    .on_hover_text("One status message from the app with exactly these values")
+                    .clicked()
+                {
+                    self.ctx.send(BackendCommand::SendSimulatorStatus(ready, ball));
+                }
+            }
         });
         if let Status::Error(e) = &state.status {
             let palette = theme::Palette::of(ui.ctx());

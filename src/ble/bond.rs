@@ -82,12 +82,12 @@ pub async fn pair_ble_device(_mac: [u8; 6]) -> Result<PairOutcome, String> {
 
 /// The 48-bit Bluetooth address as Windows takes it.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn address_u64(mac: [u8; 6]) -> u64 {
+pub(super) fn address_u64(mac: [u8; 6]) -> u64 {
     mac.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
 }
 
 #[cfg(target_os = "windows")]
-mod windows_pair {
+pub(super) mod windows_pair {
     use super::{address_u64, PairOutcome};
     use std::time::{Duration, Instant};
     use windows::Devices::Bluetooth::BluetoothLEDevice;
@@ -102,7 +102,7 @@ mod windows_pair {
     const POLL: Duration = Duration::from_millis(50);
 
     /// Wait for `op` until `deadline`, cancelling it when the time is up.
-    fn wait<T>(op: IAsyncOperation<T>, deadline: Instant, what: &str) -> Result<T, String>
+    pub(in crate::ble) fn wait<T>(op: IAsyncOperation<T>, deadline: Instant, what: &str) -> Result<T, String>
     where
         T: windows::core::RuntimeType + 'static,
     {

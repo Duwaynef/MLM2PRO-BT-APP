@@ -186,6 +186,9 @@ async fn handle_monitor_event(
         MonitorEvent::Shot(msg) => open_connect.send_shot_data(*msg).await,
         MonitorEvent::ShotClipReady(clip) => handle_shot_clip_ready(ctx, clip),
         MonitorEvent::StatusChanged(status) => {
+            ctx.update_ui(|ui| {
+                ui.lm_armed = status.armed && status.link != MonitorLinkState::Disconnected;
+            });
             ctx.set_lm_status(status.text);
             ctx.update_ui(|ui| {
                 ui.lm_battery = status.battery;
@@ -511,6 +514,10 @@ async fn run_with_registry(
         std::collections::HashMap::new();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetworkSearchEvent>();
 
+    // OpenAPI status: the manager checks the readiness this often.
+    let mut status_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         let cmd = tokio::select! {
             // Shots first: one measured before `Shutdown` still goes out.
@@ -521,6 +528,10 @@ async fn run_with_registry(
             }
             Some(event) = net_rx.recv() => {
                 handle_network_search_event(&ctx, &mut search_streams, event);
+                continue;
+            }
+            _ = status_tick.tick() => {
+                open_connect.status_tick();
                 continue;
             }
             cmd = cmd_rx.recv() => cmd,
@@ -646,6 +657,9 @@ async fn run_with_registry(
                     continue;
                 }
                 open_connect.send_shot_data(*msg).await;
+            }
+            BackendCommand::SendSimulatorStatus(ready, ball) => {
+                open_connect.send_status_now(ready, ball);
             }
             BackendCommand::SendRawOpenConnectJson(json) => {
                 if ctx.tournament_refuse(ShotSource::Relay)

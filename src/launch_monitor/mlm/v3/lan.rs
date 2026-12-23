@@ -1238,6 +1238,9 @@ impl LanConnection {
                 Event::Command(Some(super::link::LinkCommand::Camera { start, camera_id })) => {
                     self.session.request_camera(start, camera_id);
                 }
+                Event::Command(Some(super::link::LinkCommand::BallViewCamera { start })) => {
+                    self.session.request_ball_view_camera(start);
+                }
                 Event::Command(None) => {
                     self.teardown(trace).await;
                     return RunEnd::Stopped;

@@ -280,6 +280,9 @@ pub enum BackendCommand {
         label: String,
     },
     SendShot(Box<OpenConnectApiMessage>),
+    /// The mock tester's helper: one status message with exactly these
+    /// values (ready, ball detected), at once.
+    SendSimulatorStatus(bool, Option<bool>),
     SendRawOpenConnectJson(String),
     SendTestShot,
     StartGsPro,
@@ -402,6 +405,16 @@ pub struct UiState {
     pub replay_prompt_shot: Option<String>,
     /// State only the active monitor's driver and its windows understand.
     pub monitor_state: MonitorStateSlot,
+    /// The unit's readiness and ball state, from whichever driver is active.
+    pub ball_wait: crate::launch_monitor::BallWait,
+    /// The active monitor's status says it is connected and armed, whichever
+    /// driver it is (written by the backend from every status change).
+    pub lm_armed: bool,
+    /// The last readiness a driver reported while NOT processing: what the
+    /// unit was just before a shot. `None`: no driver reports readiness.
+    pub ball_wait_settled: Option<crate::launch_monitor::BallWait>,
+    /// Where the last shot stands, for the status messages' gap rule.
+    pub shot_gate: crate::open_connect::status::ShotGate,
     /// The listed shots, newest first (`Arc` for O(1) snapshot): the live list,
     /// or a stored session while [`Self::live_store`] is set.
     pub shot_store: Arc<Vec<StoredShot>>,
@@ -512,6 +525,10 @@ impl UiState {
             replay_prompt_seq: 0,
             replay_prompt_shot: None,
             monitor_state: MonitorStateSlot::default(),
+            ball_wait: crate::launch_monitor::BallWait::default(),
+            lm_armed: false,
+            ball_wait_settled: None,
+            shot_gate: Default::default(),
             shot_store: Arc::new(Vec::new()),
             live_store: None,
             shown_session: None,
@@ -984,6 +1001,9 @@ impl SharedContext {
             ui.arm_unconfirmed = false;
             ui.alignment_prompt_seq = 0;
             ui.monitor_state = MonitorStateSlot::default();
+            ui.ball_wait = crate::launch_monitor::BallWait::default();
+            ui.lm_armed = false;
+            ui.ball_wait_settled = None;
         });
     }
 
@@ -1246,6 +1266,51 @@ impl SharedContext {
     pub fn set_lm_battery(&self, pct: u8) {
         self.lock_ui().lm_battery = format!("{pct}%");
         self.request_repaint();
+    }
+
+    /// The unit's readiness and ball state. Returns whether it changed.
+    pub fn set_ball_wait(&self, wait: crate::launch_monitor::BallWait) -> bool {
+        let changed = {
+            let mut guard = self.lock_ui();
+            // The ball's spot comes by its own route and jitters: kept.
+            let wait = crate::launch_monitor::BallWait {
+                spot: guard.ball_wait.spot,
+                ..wait
+            };
+            let changed = guard.ball_wait != wait;
+            if !wait.processing {
+                guard.ball_wait_settled = Some(wait);
+            }
+            guard.ball_wait = wait;
+            changed
+        };
+        if changed {
+            self.request_repaint();
+        }
+        changed
+    }
+
+    /// The unit's readiness for the simulator, from whichever driver is
+    /// active: armed from its status, the shot busy flag and ball state from
+    /// the drivers that have them (the others leave the ball unknown).
+    pub fn simulator_readiness(&self) -> crate::launch_monitor::BallWait {
+        let guard = self.lock_ui();
+        crate::launch_monitor::BallWait {
+            armed: guard.lm_armed,
+            ..guard.ball_wait
+        }
+    }
+
+    /// The readiness just before a shot: the last state reported while the
+    /// unit was not processing, never the transient processing state. `None`
+    /// for a driver that cannot report readiness (shots then say ready).
+    pub fn shot_readiness(&self) -> Option<crate::launch_monitor::BallWait> {
+        self.lock_ui().ball_wait_settled
+    }
+
+    /// Where the unit sees the ball, without any other repaint trigger.
+    pub fn set_ball_spot(&self, spot: Option<(i32, i32)>) {
+        self.lock_ui().ball_wait.spot = spot;
     }
 
     /// Update the charging badge. A change is logged once, like

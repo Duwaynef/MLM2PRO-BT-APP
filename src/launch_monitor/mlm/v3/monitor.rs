@@ -317,6 +317,38 @@ pub struct Shared {
     serial: Mutex<Option<String>>,
     /// Whose unit this engine runs, and so whose settings it uses.
     identity: V3Identity,
+    /// Per camera id: whether a start is wanted and how often a refused start
+    /// was retried (see [`camera_retry_delay`]).
+    camera_retry: Mutex<[CameraRetry; 2]>,
+    /// The ball position video wants the impact camera, which then starts
+    /// while the unit stays armed.
+    ball_view_camera: std::sync::atomic::AtomicBool,
+    /// This engine, for the delayed camera retry's thread.
+    me: std::sync::Weak<Shared>,
+}
+
+/// How many times a start the unit refused for its state is tried again.
+const CAMERA_RETRIES: u8 = 3;
+
+/// The wanted/attempt record of one camera's start.
+#[derive(Debug, Default, Clone, Copy)]
+struct CameraRetry {
+    wanted: bool,
+    retries: u8,
+}
+
+/// Whether the unit's refusal says only that its state is wrong right now
+/// (it answers `not allowed in current state (IdleTag)` while it is still
+/// settling after the session setup), as opposed to a real refusal.
+fn camera_refused_for_state(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("not allowed in current state")
+}
+
+/// The pause before the next try of a camera start the unit refused for its
+/// state: 1 s, 2 s, 3 s, then none (`None`: show the error).
+fn camera_retry_delay(retries_done: u8, text: &str) -> Option<Duration> {
+    (camera_refused_for_state(text) && retries_done < CAMERA_RETRIES)
+        .then(|| Duration::from_secs(u64::from(retries_done) + 1))
 }
 
 impl Shared {
@@ -332,7 +364,8 @@ impl Shared {
         event_tx: UnboundedSender<MonitorEvent>,
         identity: V3Identity,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             ctx,
             event_tx,
             identity,
@@ -368,6 +401,8 @@ impl Shared {
             trace: Mutex::new(None),
             lan_ip: Mutex::new(None),
             serial: Mutex::new(None),
+            camera_retry: Mutex::new([CameraRetry::default(); 2]),
+            ball_view_camera: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -476,6 +511,8 @@ impl Shared {
         } else {
             status_text(session)
         };
+        // The ball state first, so a status change finds it in place.
+        self.ctx.set_ball_wait(ball_wait_of(session));
         self.set_status(|status| {
             status.link = MonitorLinkState::Connected;
             status.armed = session.is_armed();
@@ -494,6 +531,13 @@ impl Shared {
         }
         self.lock().commands = None;
         self.lock().mode = None;
+        self.ball_view_camera
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Not ready and no ball, for a unit that does have a ball state.
+        self.ctx.set_ball_wait(crate::launch_monitor::BallWait {
+            ball: crate::launch_monitor::BallState::Missing,
+            ..crate::launch_monitor::BallWait::default()
+        });
         self.set_unit(None);
         self.set_serial(None);
         self.set_status(|status| {
@@ -647,6 +691,9 @@ impl Shared {
                 }
             }
             Output::CameraFailed(camera, text) => {
+                if self.retry_camera_start(camera, &text) {
+                    return;
+                }
                 self.log_line(
                     LogLevel::Warning,
                     &format!("MLM2XPRO: camera stream refused (CameraId={camera}): {text}"),
@@ -664,6 +711,9 @@ impl Shared {
                     }
                     if let Some(sample) = alignment::parse_ball_position_sample(&data) {
                         self.ctx.set_ball_position(sample);
+                    }
+                    if let Some(spot) = ball_spot(&data) {
+                        self.ctx.set_ball_spot(spot);
                     }
                 }
             }
@@ -839,6 +889,72 @@ impl Shared {
         }
     }
 
+    /// A start the unit refused only because of its state is tried again
+    /// after a short pause, up to [`CAMERA_RETRIES`] times, while the start is
+    /// still wanted and no stream is up. `true` when a retry was scheduled
+    /// (no error is shown yet). Only the MLM2PRO's Alignment window starts
+    /// cameras.
+    fn retry_camera_start(&self, camera: u8, text: &str) -> bool {
+        if self.identity != V3Identity::Mlm2Pro {
+            return false;
+        }
+        let Some(delay) = ({
+            let mut state = self.camera_retry.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(slot) = state.get_mut(usize::from(camera)) else {
+                return false;
+            };
+            if !slot.wanted {
+                return false;
+            }
+            let delay = camera_retry_delay(slot.retries, text);
+            if delay.is_some() {
+                slot.retries += 1;
+            }
+            delay.map(|d| (d, slot.retries))
+        }) else {
+            return false;
+        };
+        let (delay, attempt) = delay;
+        self.log_line(
+            LogLevel::Info,
+            &format!(
+                "MLM2PRO: camera start refused for the unit's state (CameraId={camera}); \
+                 try {attempt} of {CAMERA_RETRIES} in {} s",
+                delay.as_secs()
+            ),
+        );
+        let Some(me) = self.me.upgrade() else {
+            return false;
+        };
+        let shared = me;
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let still_wanted = shared
+                .camera_retry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(usize::from(camera))
+                .is_some_and(|s| s.wanted);
+            if still_wanted && !shared.ctx.has_camera_stream(camera) {
+                shared.log_line(
+                    LogLevel::Info,
+                    &format!("MLM2PRO: camera start (CameraId={camera}) sent again, try {attempt}"),
+                );
+                shared.request_camera(true, camera);
+            }
+        });
+        true
+    }
+
+    /// Note that a start (`true`) or stop is wanted for this camera.
+    fn want_camera(&self, camera: u8, wanted: bool) {
+        let mut state = self.camera_retry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = state.get_mut(usize::from(camera)) {
+            slot.wanted = wanted;
+            slot.retries = 0;
+        }
+    }
+
     /// A `9000` camera stream start: the stream goes to the MLM2PRO's UI
     /// state with a `0.0.0.0` host rewritten to the unit's address.
     fn camera_started(&self, data: &Value) {
@@ -877,6 +993,14 @@ impl Shared {
         let Some(commands) = self.lock().commands.clone() else {
             return;
         };
+        if start
+            && camera_id == super::session::CAMERA_DISARMED
+            && self.ball_view_camera.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // The ball position video: the unit stays armed.
+            let _ = commands.send(LinkCommand::BallViewCamera { start: true });
+            return;
+        }
         if start {
             let armed = self.lock().status.armed;
             if camera_id == super::session::CAMERA_ARMED && !armed {
@@ -887,6 +1011,17 @@ impl Shared {
             }
         }
         let _ = commands.send(LinkCommand::Camera { start, camera_id });
+    }
+
+    /// Start or stop the impact camera for the ball position video. Unlike
+    /// the Alignment window's start it leaves the unit armed.
+    pub fn ball_view_camera(&self, start: bool) {
+        use super::session::CAMERA_DISARMED;
+        self.ball_view_camera
+            .store(start, std::sync::atomic::Ordering::SeqCst);
+        self.want_camera(CAMERA_DISARMED, start);
+        self.ctx.clear_camera_stream_error(CAMERA_DISARMED);
+        self.request_camera(start, CAMERA_DISARMED);
     }
 
     /// The LAN address of the connected unit, when connected over LAN.
@@ -1032,6 +1167,28 @@ impl Shared {
                 last.number
             )));
         }
+    }
+}
+
+/// `9045`'s `ballOfInterest` as `Some(spot)`; `Some(None)` for a ball view
+/// without a ball (`[0,0]`), `None` for any other payload.
+pub(crate) fn ball_spot(data: &Value) -> Option<Option<(i32, i32)>> {
+    let at = data.get("ballOfInterest")?.as_array()?;
+    let x = at.first()?.as_f64()? as i32;
+    let y = at.get(1)?.as_f64()? as i32;
+    Some((x != 0 || y != 0).then_some((x, y)))
+}
+
+/// The session's readiness and ball state for the generic app.
+fn ball_wait_of(session: &Session) -> crate::launch_monitor::BallWait {
+    use crate::launch_monitor::{BallState, BallWait};
+    BallWait {
+        armed: session.is_armed(),
+        processing: session.is_processing_shot() || session.is_setting_up(),
+        ball: session.ball_ready().map_or(BallState::Unknown, |locked| {
+            BallState::from_view(session.active_balls(), locked)
+        }),
+        spot: None,
     }
 }
 
@@ -2093,6 +2250,16 @@ static CAMERAS: [CameraSpec; 2] = [
     },
 ];
 
+impl V3Monitor {
+    /// The ball position video's camera (MLM2PRO over LAN only): the impact
+    /// stream starts or stops without disarming the unit.
+    pub fn ball_view_camera(&self, start: bool) {
+        if self.shared.identity == V3Identity::Mlm2Pro && self.mode() != ConnectionMode::Bluetooth {
+            self.shared.ball_view_camera(start);
+        }
+    }
+}
+
 impl LiveVideoSource for V3Monitor {
     fn cameras(&self) -> &'static [CameraSpec] {
         &CAMERAS
@@ -2121,11 +2288,17 @@ impl LiveVideoSource for V3Monitor {
             return;
         }
         self.shared.ctx.clear_camera_stream_error(camera_id);
+        self.shared.want_camera(camera_id, true);
+        self.shared.log_line(
+            LogLevel::Info,
+            &format!("MLM2PRO: camera start requested (CameraId={camera_id})"),
+        );
         self.shared.request_camera(true, camera_id);
     }
 
     /// `10010 StopCameraStream`.
     fn stop_stream(&self, camera_id: u8) {
+        self.shared.want_camera(camera_id, false);
         self.shared.ctx.clear_camera_stream_error(camera_id);
         self.shared.request_camera(false, camera_id);
     }
@@ -2162,6 +2335,22 @@ mod tests {
     use uuid::Uuid;
     use std::time::Instant;
     use tokio::sync::mpsc::UnboundedReceiver;
+
+    /// A start refused only for the unit's state is retried 3 times with a
+    /// growing pause; any other refusal, and the fourth, show the error.
+    #[test]
+    fn a_state_refusal_of_the_camera_start_is_retried_three_times() {
+        let text = "The camera did not start: failed (code -1) - StartCameraStream not allowed in current state (IdleTag)";
+        assert_eq!(camera_retry_delay(0, text), Some(Duration::from_secs(1)));
+        assert_eq!(camera_retry_delay(1, text), Some(Duration::from_secs(2)));
+        assert_eq!(camera_retry_delay(2, text), Some(Duration::from_secs(3)));
+        assert_eq!(camera_retry_delay(3, text), None, "then the error shows");
+        assert_eq!(
+            camera_retry_delay(0, "The camera did not start: not supported (code 16)"),
+            None,
+            "a real refusal is not retried"
+        );
+    }
 
     /// Over USB the serial is unknown until the device identity step: the
     /// saved profile (the MLM2PRO's `KmsCache` entry) is found by the serial

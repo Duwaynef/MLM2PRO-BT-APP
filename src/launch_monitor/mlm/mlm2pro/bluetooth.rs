@@ -1619,11 +1619,13 @@ impl BluetoothManager {
     }
 
     pub async fn test_web_api(&self) {
-        self.ctx.set_lm_status("CHECKING 3RD PARTY TOKEN...");
+        // The result goes to a toast and the log: the connection status
+        // banner is the link's, and a token check must never overwrite it.
         let settings = self.ctx.get_settings();
         let user_id = settings.monitors.mlm2pro.web_api.web_api_user_id;
         if user_id == 0 {
-            self.ctx.set_lm_status("CONNECT TO YOUR MLM2PRO ONCE FIRST");
+            self.ctx
+                .show_snackbar("Token check: connect to your MLM2PRO over Bluetooth once first.", 6);
             return;
         }
 
@@ -1663,11 +1665,23 @@ impl BluetoothManager {
                         user.expire_date
                     ));
                 }
-                self.ctx.set_lm_status("3RD PARTY TOKEN CHECK SUCCESSFUL");
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                let expire = self
+                    .ctx
+                    .get_settings()
+                    .monitors
+                    .mlm2pro
+                    .web_api
+                    .web_api_expire_date;
+                self.ctx
+                    .show_snackbar(super::web_api::token_time_left(expire, now), 8);
                 return;
             }
         }
-        self.ctx.set_lm_status("3RD PARTY TOKEN CHECK FAILED");
+        self.ctx
+            .show_snackbar("Token check failed \u{2014} see the log for the reason.", 8);
         self.ctx.logger.error("Failed to get a valid response.");
     }
 }

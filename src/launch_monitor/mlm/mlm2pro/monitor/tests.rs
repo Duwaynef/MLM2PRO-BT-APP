@@ -580,3 +580,21 @@ async fn a_fw_6_0_9_mlm2pro_over_usb_runs_on_the_v3_usb_transport() {
     f.monitor.settings_changed().await;
     assert!(!driver.v3_active());
 }
+
+/// The token check reports in a toast and the log; the connection status
+/// banner stays what the link made it.
+#[tokio::test]
+async fn the_token_check_leaves_the_connection_status_alone() {
+    let ble = Fixture::new("token-status", ConnectionMode::ThirdPartyBle);
+    ble.ctx.set_lm_status("CONNECTED, READY");
+    // No user id yet: the check ends at once, with a toast.
+    let check = ble
+        .monitor
+        .execute(Mlm2ProCommand::TestWebApi.into())
+        .expect("the token check is a driver command");
+    check.await;
+    let state = ble.ctx.snapshot();
+    assert_eq!(state.lm_status, "CONNECTED, READY");
+    let toast = state.snackbar.map(|(text, _, _)| text).unwrap_or_default();
+    assert!(toast.contains("once first"), "{toast}");
+}

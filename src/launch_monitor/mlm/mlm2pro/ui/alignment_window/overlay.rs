@@ -17,7 +17,7 @@ use eframe::egui;
 const LEGEND_BAR_H: f32 = 30.0;
 
 /// Overlay inputs for one camera tile.
-pub(super) struct TileOverlay<'a> {
+pub(crate) struct TileOverlay<'a> {
     /// The latest `9053` sample (rings + centre lines derive from it).
     pub sample: &'a BallPositionSample,
     /// Ball/Club Data ring selection.
@@ -138,7 +138,7 @@ pub(super) fn paint_rs_overlay(painter: &egui::Painter, img: egui::Rect, ov: &Ti
 /// GS overlay: outer ring (`#FCD34D`, dash `{15,15}` phase 0, 2pt) and narrow
 /// ring (`#FF6C21`, same dash) drawn together, plus the white 3pt centre line
 /// at `(gsrx1+gsrx2)/2`.
-pub(super) fn paint_gs_overlay(painter: &egui::Painter, img: egui::Rect, ov: &TileOverlay<'_>) {
+pub(crate) fn paint_gs_overlay(painter: &egui::Painter, img: egui::Rect, ov: &TileOverlay<'_>) {
     let s = ov.sample;
     let sw = (GS_SENSOR_W, GS_SENSOR_H);
     if ov.ball_placement {

@@ -124,6 +124,14 @@ pub fn camera_command_allowed(command: Command, camera_id: u8, armed: bool) -> b
     }
 }
 
+/// A camera start also needs the unit's session to be open (`StartSession`
+/// answered): an idle unit answers `StartCameraStream not allowed in current
+/// state (IdleTag)` (the 2026-12-23 logs, unit state 1 and 2), and only a
+/// session started by the arm made it work later. A stop needs nothing.
+pub fn camera_session_ready(command: Command, in_session: bool) -> bool {
+    command != Command::StartCameraStream || in_session
+}
+
 /// The unit's code for a command it could not open under the key used.
 const CODE_KEY_REJECTED: i32 = 14;
 
@@ -272,6 +280,9 @@ pub struct Session {
     /// request order. Each goes out once the unit's arm state allows it
     /// ([`camera_command_allowed`]).
     cameras: VecDeque<(Command, u8)>,
+    /// The ball position video: the impact camera's start may go out while
+    /// armed. Set only by [`Self::request_ball_view_camera`].
+    impact_armed_ok: bool,
 }
 
 /// The `SetDeviceTime` (6000) payload. The unit answers the old FW4.x
@@ -345,12 +356,16 @@ impl Session {
             tilt: None,
             shot_since_arm: false,
             cameras: VecDeque::new(),
+            impact_armed_ok: false,
         }
     }
 
     /// Ask for one camera stream to start or stop. A newer request for the
     /// same camera replaces one still waiting.
     pub fn request_camera(&mut self, start: bool, camera_id: u8) {
+        if camera_id == CAMERA_DISARMED {
+            self.impact_armed_ok = false;
+        }
         self.cameras.retain(|(_, id)| *id != camera_id);
         let command = if start {
             Command::StartCameraStream
@@ -360,13 +375,30 @@ impl Session {
         self.cameras.push_back((command, camera_id));
     }
 
+    /// The ball position video's impact camera: unlike
+    /// [`Self::request_camera`], the start may go out while the unit is
+    /// armed (proven on FW 6 by a live run: accepted, 15 fps, ARM kept).
+    pub fn request_ball_view_camera(&mut self, start: bool) {
+        self.request_camera(start, CAMERA_DISARMED);
+        self.impact_armed_ok = start;
+    }
+
+    /// [`camera_command_allowed`], plus the ball position video's impact
+    /// start while armed.
+    fn camera_allowed(&self, command: Command, camera_id: u8) -> bool {
+        camera_command_allowed(command, camera_id, self.armed)
+            || (self.impact_armed_ok
+                && command == Command::StartCameraStream
+                && camera_id == CAMERA_DISARMED)
+    }
+
     /// Whether a camera start waits for the unit to be armed (`Some(true)`)
     /// or disarmed (`Some(false)`); `None` when none waits.
     #[cfg(test)]
     pub fn camera_waits_for(&self) -> Option<bool> {
         self.cameras.iter().find_map(|(command, id)| {
             (*command == Command::StartCameraStream
-                && !camera_command_allowed(*command, *id, self.armed))
+                && !self.camera_allowed(*command, *id))
             .then_some(*id == CAMERA_ARMED)
         })
     }
@@ -376,7 +408,10 @@ impl Session {
         let index = self
             .cameras
             .iter()
-            .position(|(command, id)| camera_command_allowed(*command, *id, self.armed))?;
+            .position(|(command, id)| {
+                self.camera_allowed(*command, *id)
+                    && camera_session_ready(*command, self.in_session)
+            })?;
         let (command, id) = self.cameras.remove(index)?;
         Some((command, json!({ "CameraId": id })))
     }
@@ -702,7 +737,14 @@ impl Session {
             return rested.then_some((Command::Disarm, Value::Null));
         }
         let arming = desired.armed && !self.armed && !self.held;
-        if !(arming || self.in_session) {
+        // A camera start waiting for its arm state also needs the session
+        // open, which the arm normally opens: open it without arming.
+        let camera_wants_session = !self.held
+            && self.cameras.iter().any(|(command, id)| {
+                !camera_session_ready(*command, self.in_session)
+                    && self.camera_allowed(*command, *id)
+            });
+        if !(arming || self.in_session || camera_wants_session) {
             return None;
         }
         let info = &desired.info;
@@ -714,7 +756,7 @@ impl Session {
         if self.info_sent.as_ref() != Some(&data) {
             return Some((Command::SetSessionInfo, data));
         }
-        if arming && !self.in_session {
+        if (arming || camera_wants_session) && !self.in_session {
             return Some((Command::StartSession, Value::Null));
         }
         if let Some(club) = &desired.club {
@@ -848,8 +890,9 @@ impl Session {
                 "{} failed: {} (code {code}) {}",
                 pending.command.name(),
                 protocol::error_text(code),
-                result.message.unwrap_or_default()
+                result.message.clone().unwrap_or_default()
             );
+            let unit_message = result.message.unwrap_or_default();
             out.push(Output::Log(text));
             if let Some(finished) = auth_finished {
                 out.push(finished);
@@ -869,7 +912,18 @@ impl Session {
                 let camera = camera_id_of(&pending.data).unwrap_or(CAMERA_ARMED);
                 out.push(Output::CameraFailed(
                     camera,
-                    format!("The camera did not start: {} (code {code})", protocol::error_text(code)),
+                    // The unit's own words stay in the text: the monitor
+                    // tells "not allowed in current state" (retried) from a
+                    // real refusal.
+                    if unit_message.trim().is_empty() {
+                        format!("The camera did not start: {} (code {code})", protocol::error_text(code))
+                    } else {
+                        format!(
+                            "The camera did not start: {} (code {code}) - {}",
+                            protocol::error_text(code),
+                            unit_message.trim()
+                        )
+                    },
                 ));
             }
         }
@@ -2779,9 +2833,16 @@ mod tests {
     fn camera_streams_follow_the_arm_state() {
         let mut talk = Talk::new(desired());
         assert!(talk.run().ends_with(&[10007]));
-        // Disarmed: Impact Vision starts at once.
+        // Disarmed: Impact Vision opens the session first (an idle unit
+        // refuses the start), then starts.
         talk.session.request_camera(true, CAMERA_DISARMED);
         assert_eq!(talk.session.camera_waits_for(), None);
+        let info = talk.sent().unwrap();
+        assert_eq!(info["CommandID"], 10008, "session info first");
+        talk.answer(&info, 0, Value::Null);
+        let open = talk.sent().unwrap();
+        assert_eq!(open["CommandID"], 10002, "StartSession, no arm");
+        talk.answer(&open, 0, Value::Null);
         let start = talk.sent().unwrap();
         assert_eq!(start["CommandID"], 10009);
         assert_eq!(start["Data"]["CameraId"], 1);
@@ -2792,6 +2853,12 @@ mod tests {
             json!({"CameraId": 1, "Url": "rtsp://0.0.0.0:1554/rapsodo/impact", "Width": 640, "Height": 480, "Fps": 30}),
         ));
         assert!(matches!(&started[..], [Output::CameraStarted(d)] if d["CameraId"] == 1), "{started:?}");
+        // The open session sends its settings (the club); no ARM goes out.
+        while let Some(next) = talk.sent() {
+            assert_ne!(next["CommandID"], 10004, "no ARM for a camera");
+            assert_ne!(next["CommandID"], 10009, "no second start");
+            talk.answer(&next, 0, Value::Null);
+        }
         // Disarmed: Shot Vision waits for the arm.
         talk.session.request_camera(true, CAMERA_ARMED);
         assert_eq!(talk.session.camera_waits_for(), Some(true));
@@ -2815,6 +2882,39 @@ mod tests {
         assert_eq!(start["Data"]["CameraId"], 1);
         let refused = talk.answer(&start, 16, Value::Null);
         assert!(refused.iter().any(|o| matches!(o, Output::CameraFailed(1, _))), "{refused:?}");
+    }
+
+    /// The ball position video: the impact camera starts while the unit is
+    /// ARMED (proven on FW 6 by a live run). The plain request keeps the old
+    /// rule, and the exemption never outlives a plain request.
+    #[test]
+    fn the_ball_view_starts_the_impact_camera_while_armed() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.run();
+        talk.receive(&fixtures::event(2007, Value::Null));
+        // Drain whatever the arm left to say.
+        while let Some(next) = talk.sent() {
+            talk.answer(&next, 0, Value::Null);
+        }
+        // The plain request waits for the disarm, as before.
+        talk.session.request_camera(true, CAMERA_DISARMED);
+        assert_eq!(talk.session.camera_waits_for(), Some(false));
+        assert!(talk.sent().is_none());
+        // The ball view's request goes out at once, still armed.
+        talk.session.request_ball_view_camera(true);
+        assert_eq!(talk.session.camera_waits_for(), None);
+        let start = talk.sent().unwrap();
+        assert_eq!(
+            (start["CommandID"].as_u64(), start["Data"]["CameraId"].as_u64()),
+            (Some(10009), Some(1))
+        );
+        talk.answer(&start, 0, Value::Null);
+        // Shot Vision is not exempt: it still needs the arm (it has it), and
+        // a later plain Impact request waits again.
+        talk.session.request_camera(true, CAMERA_DISARMED);
+        assert_eq!(talk.session.camera_waits_for(), Some(false), "no lasting exemption");
     }
 
     #[test]

@@ -102,6 +102,9 @@ pub enum Mlm2ProCommand {
     /// Scan for Wi-Fi networks although none is configured yet. Opens the
     /// Bluetooth link for it, which the next `Connect` continues on.
     ScanWifiForSetup,
+    /// The ball position video: start or stop the impact camera while the
+    /// unit stays armed. Only the V3 engine (FW 6) takes it.
+    BallViewCamera { start: bool },
 }
 
 impl From<Mlm2ProCommand> for MonitorCommand {
@@ -788,6 +791,16 @@ impl LaunchMonitor for Mlm2ProMonitor {
                 Ok(Box::pin(async move {
                     this.native_wifi.scan_wifi_for_setup().await;
                 }))
+            }
+            Some(Mlm2ProCommand::BallViewCamera { start }) => {
+                // FW 4.x keeps its own rule: the impact camera needs the
+                // unit disarmed there.
+                if !self.v3_active() {
+                    return Err(MonitorError::Unsupported("the ball position video on this firmware"));
+                }
+                let v3 = self.v3.clone();
+                let start = *start;
+                Ok(Box::pin(async move { v3.ball_view_camera(start) }))
             }
             None => Err(MonitorError::Unsupported("another monitor's command")),
         }

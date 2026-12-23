@@ -58,7 +58,7 @@ You choose the mode in **Settings** -> **Launch Monitor** -> **Connection Mode**
 2. Start your simulator and **load into a round or the range**.
 3. The MLM2PRO light turns **green** when it is ready for a shot. When you leave the round, it goes back to **blue**.
 
-The **Check Token** button on the MLM2PRO card checks your 3rd party token if you suspect it expired.
+The **Check Token** button (Settings, **Third-Party Authorization**) checks your 3rd party token and tells how long is left on it. It is only offered in Bluetooth Only mode.
 
 ## Option 2: Wi-Fi + Bluetooth (Full Features)
 
@@ -255,7 +255,6 @@ If an **ARM** — yours or the simulator's — goes out and the unit does not co
 - **Status line:** What the connection is doing right now, such as **CONNECTED, READY**, **DEVICE SLEEPING**, or **DISCONNECTED**.
 - **Batt** and **Signal:** Battery level — a bolt on the pill means the unit is charging — and Bluetooth signal strength in dBm (closer to 0 is stronger; around -80 dBm or lower is weak).
 - **Connect / Disconnect, ARM / DISARM:** Manual controls. After **Disconnect** the app leaves the unit alone until you click **Connect** again, even with **Auto-Connect Launch Monitor** on. One exception: when the simulator had armed the unit, **Disconnect** disarms it at once; a manual **ARM** is never overridden.
-- **Check Token:** Checks your 3rd party token from the Rapsodo app (Bluetooth Only mode).
 - **Refresh:** Refreshes the shot data connection. Use it if the light is green but shots are not appearing.
 
 ## Best Practices for a Stable Connection

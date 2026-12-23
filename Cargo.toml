@@ -131,6 +131,10 @@ windows = { version = "0.61", features = [
     # Pairing a unit on demand (`src/ble/bond.rs`): BluetoothLEDevice,
     # DeviceInformationPairing and the pairing-requested event handler.
     "Devices_Bluetooth",
+    # The connect-failure diagnostics (`src/ble/win_diag.rs`).
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Radios",
+    "Foundation_Collections",
     "Devices_Enumeration",
     "Foundation",
     "Win32_Foundation",

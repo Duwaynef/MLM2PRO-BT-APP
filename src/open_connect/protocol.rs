@@ -95,6 +95,15 @@ pub struct ShotDataOptions {
     pub contains_club_data: bool,
     #[serde(alias = "launchMonitorIsReady", default = "default_true")]
     pub launch_monitor_is_ready: bool,
+    /// Whether the launch monitor sees a ball (OpenAPI status). Absent from
+    /// the JSON unless a driver knows: today's messages stay byte for byte
+    /// what they were.
+    #[serde(
+        alias = "launchMonitorBallDetected",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub launch_monitor_ball_detected: Option<bool>,
     #[serde(alias = "isHeartBeat", default)]
     pub is_heart_beat: bool,
 }
@@ -382,6 +391,7 @@ impl OpenConnectApiMessage {
                 contains_ball_data: true,
                 contains_club_data,
                 launch_monitor_is_ready: true,
+                launch_monitor_ball_detected: None,
                 is_heart_beat: false,
             }),
             // Every driver that knows better says so; the default never
@@ -576,6 +586,55 @@ impl OpenConnectApiMessage {
         }
         Some(serde_json::to_string(&value))
     }
+}
+
+/// The pretend-SquareGolf keepalive with the unit's real readiness (OpenAPI
+/// status): the fixed message, with its two flags replaced. The SquareGolf
+/// shape always carries the ball key, so an unknown ball stays `true` as it
+/// always was. The values come from [`crate::launch_monitor::simulator_fields`].
+pub fn build_sgo_keepalive_status(ready: bool, ball_detected: Option<bool>) -> String {
+    build_sgo_keepalive_message().replace(
+        "\"LaunchMonitorIsReady\":true,\"LaunchMonitorBallDetected\":true",
+        &format!(
+            "\"LaunchMonitorIsReady\":{ready},\"LaunchMonitorBallDetected\":{}",
+            ball_detected.unwrap_or(true)
+        ),
+    )
+}
+
+/// A status-only message for any OpenConnect simulator: no ball or club data,
+/// `IsHeartBeat` true, and the readiness (OpenAPI status). The ball key is
+/// left out when `ball_detected` is `None`. Values from
+/// [`crate::launch_monitor::simulator_fields`].
+pub fn build_status_message(
+    shot_number: i32,
+    ready: bool,
+    ball_detected: Option<bool>,
+) -> Result<String, serde_json::Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Status {
+        #[serde(rename = "DeviceID")]
+        device_id: &'static str,
+        units: &'static str,
+        shot_number: i32,
+        #[serde(rename = "APIversion")]
+        api_version: &'static str,
+        shot_data_options: ShotDataOptions,
+    }
+    serde_json::to_string(&Status {
+        device_id: DEVICE_ID,
+        units: "Yards",
+        shot_number,
+        api_version: "1",
+        shot_data_options: ShotDataOptions {
+            contains_ball_data: false,
+            contains_club_data: false,
+            launch_monitor_is_ready: ready,
+            launch_monitor_ball_detected: ball_detected,
+            is_heart_beat: true,
+        },
+    })
 }
 
 pub fn build_sgo_keepalive_message() -> &'static str {

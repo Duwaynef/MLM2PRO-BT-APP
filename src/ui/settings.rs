@@ -163,6 +163,8 @@ pub(super) const SIMULATOR_RESTORE: &[&str] = &[
     "/OpenConnect/SplitPacketsBySimulator/MaxBogey",
     "/OpenConnect/SplitPacketsBySimulator/PureplayOpenConnect",
     "/OpenConnect/WaitForClubData",
+    "/OpenConnect/OpenApiStatus",
+    "/OpenConnect/OpenApiIncludeBallDetected",
     "/OpenConnect/EnableApiRelay",
 ];
 pub(super) const LAUNCH_MONITOR_RESTORE: &[&str] = &[
@@ -2282,6 +2284,63 @@ fn split_packets_row(
 /// simulator that does not split: a choice whose governing switch is on
 /// definitely splits, and the row is disabled with the reason. Auto and
 /// Custom may find a simulator that does not split, so they stay enabled.
+/// OpenAPI status: ready and ball state to every OpenConnect simulator.
+fn open_api_status_row(right: &mut egui::Ui, app: &mut AppShell, state: &UiState) {
+    let (_, slot) = check_row(right, |ui| {
+        let mut on = app.settings_draft.open_connect.open_api_status;
+        if ui
+            .checkbox(&mut on, "OpenAPI Status")
+            .on_hover_text(
+                "Tell the simulator when the launch monitor is ready and whether it \
+                 sees a ball. Never sent to Pureplay.",
+            )
+            .changed()
+        {
+            app.settings_draft.open_connect.open_api_status = on;
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        right,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/OpenConnect/OpenApiStatus"],
+        "",
+    );
+    // Indented under it; greyed while the status is off.
+    let (_, slot) = check_row(right, |ui| {
+        ui.add_space(18.0);
+        let mut on = app.settings_draft.open_connect.open_api_include_ball_detected;
+        let enabled = app.settings_draft.open_connect.open_api_status;
+        if ui
+            .add_enabled(enabled, egui::Checkbox::new(&mut on, "Include ball detected"))
+            .on_hover_text(
+                "Also tell the simulator whether the launch monitor sees a ball. \
+                 Turn off to send only Ready.",
+            )
+            .changed()
+        {
+            app.settings_draft.open_connect.open_api_include_ball_detected = on;
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        right,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/OpenConnect/OpenApiIncludeBallDetected"],
+        "",
+    );
+}
+
 fn wait_for_club_row(right: &mut egui::Ui, app: &mut AppShell, state: &UiState) {
     const WAIT_HINT: &str = "Off: the shot goes to the simulator immediately; club path and \
         attack angle are shown here only. On: the shot waits up to 3.5 s for them.";
@@ -2627,6 +2686,7 @@ fn render_simulator(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 }
             }
             wait_for_club_row(right, app, state);
+            open_api_status_row(right, app, state);
             if app.settings_draft.open_connect.pretend_sgo {
                 note(
                     right,
@@ -4147,6 +4207,9 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.open_connect.split_packets_by_simulator.pureplay_open_connect =
         draft.open_connect.split_packets_by_simulator.pureplay_open_connect;
     target.open_connect.wait_for_club_data = draft.open_connect.wait_for_club_data;
+    target.open_connect.open_api_status = draft.open_connect.open_api_status;
+    target.open_connect.open_api_include_ball_detected =
+        draft.open_connect.open_api_include_ball_detected;
 
     // Launch monitors: each one decides what belongs to its driver (MLM2PRO:
     // preserve bluetooth_device_name, known_bluetooth_ids, link_cache and the
@@ -4296,6 +4359,7 @@ mod tests {
     /// `merge_settings_draft`. Kept in PascalCase `Section.Field` form.
     const DOCUMENTED_EXCLUSIONS: &[&str] = &[
         // Written by the windows themselves when the user moves them.
+        "Monitors.Mlm2Pro.BallVideoWindow",
         "Monitors.SquareGolf.AlignmentWindow",
         "Monitors.SquareGolf.BallWindow",
         "Monitors.SquareGolf.TargetAngle",
@@ -4958,6 +5022,8 @@ mod tests {
             "/OpenConnect/SplitPacketsBySimulator/MaxBogey",
             "/OpenConnect/SplitPacketsBySimulator/PureplayOpenConnect",
             "/OpenConnect/WaitForClubData",
+            "/OpenConnect/OpenApiStatus",
+            "/OpenConnect/OpenApiIncludeBallDetected",
             "/OpenConnect/EnableApiRelay",
             "/LaunchMonitor/AutoStartLaunchMonitor",
             "/LaunchMonitor/ReconnectInterval",

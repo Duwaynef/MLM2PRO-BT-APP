@@ -5,7 +5,7 @@ use super::alignment_window::set_alignment_gate;
 use super::usb_bridge_prompt;
 use super::Mlm2ProPanel;
 use crate::launch_monitor::mlm2pro::settings::{tracking_mode, BallType, Mlm2ProSettings};
-use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProView, WifiMode};
+use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView, WifiMode};
 use crate::launch_monitor::{
     unit_is_up, ConnectionSlot, MonitorCommand, MonitorUiContext, SectionState, SwitchPick,
     WifiJoinInput,
@@ -142,6 +142,14 @@ pub(super) fn level_sensor_option(
 
 /// The ball in play. Over Bluetooth it only reaches the unit at the next
 /// connection, which the note next to it says.
+/// The token check needs the 3rd-party Bluetooth link's user id, which only
+/// that connection mode's handshake provides: it is offered in Bluetooth Only
+/// (any firmware) and hidden in the Wi-Fi and USB modes, whose V3 paths never
+/// set it.
+pub(super) fn token_check_visible(mode: ConnectionMode) -> bool {
+    mode == ConnectionMode::ThirdPartyBle
+}
+
 fn ball_selector(
     ui: &mut egui::Ui,
     cx: &MonitorUiContext<'_>,
@@ -554,6 +562,20 @@ impl Mlm2ProPanel {
                         }
                     });
                 });
+                if token_check_visible(cx.state.settings.monitors.mlm2pro.connection_mode) {
+                    setting_row(right, "", |ui| {
+                        if ui
+                            .button("Check Token")
+                            .on_hover_text(
+                                "Check that your 3rd party token from the Rapsodo app still \
+                                 works, and how long is left on it",
+                            )
+                            .clicked()
+                        {
+                            cx.ctx.send(MonitorCommand::from(Mlm2ProCommand::TestWebApi));
+                        }
+                    });
+                }
                 note(right, "Read-only; updated automatically on connect.");
             },
         );
@@ -637,5 +659,19 @@ impl Mlm2ProPanel {
             },
         );
         ui.add_space(6.0);
+    }
+}
+
+#[cfg(test)]
+mod token_check_tests {
+    use super::*;
+
+    /// The token check is offered in Bluetooth Only mode, whatever the
+    /// firmware, and hidden where only the V3 Wi-Fi and USB paths run.
+    #[test]
+    fn the_token_check_shows_in_bluetooth_only_mode_alone() {
+        assert!(token_check_visible(ConnectionMode::ThirdPartyBle));
+        assert!(!token_check_visible(ConnectionMode::NativeWifi));
+        assert!(!token_check_visible(ConnectionMode::Usb));
     }
 }

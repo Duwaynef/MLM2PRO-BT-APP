@@ -1,0 +1,391 @@
+//! Experimental: the ball position video. While a FW 6 MLM2PRO (Wi-Fi or USB)
+//! is armed and waits for a ball, a small window shows the impact camera live
+//! with the hitting area, the vertical centre line and a pill that says
+//! whether the ball is found, out of the area, or ready.
+//!
+//! Safety catch: the camera stops and the window closes at once on a shot
+//! (processing), a disarm and a disconnect, whatever the user pinned, until a
+//! hit test proves streaming does not hurt shot capture. Off by default.
+
+use super::alignment_window::overlay::{paint_gs_overlay, TileOverlay};
+use super::alignment_window::pumps::{stream_dims, CameraStartGate};
+use crate::launch_monitor::mlm2pro::alignment::{
+    BallPositionSample, BoxUIState, CAMERA_GS, GS_SENSOR_H, GS_SENSOR_W,
+};
+use crate::launch_monitor::mlm2pro::{Mlm2ProCommand, Mlm2ProView};
+use crate::launch_monitor::{BallState, MonitorCommand, MonitorUiContext};
+use crate::ui::theme;
+use crate::ui::video_tiles::{fit_aspect_inside, upload_texture};
+use crate::ui::wait_window::{Linger, WaitWindowRules};
+use crate::ui::window_place::PlacedWindow;
+use crate::video::{FramePump, RtspTransport};
+use eframe::egui;
+use std::time::Instant;
+
+const TITLE: &str = "Ball Position Video";
+/// Portrait, like the impact camera (480x640).
+const WINDOW_SIZE: [f32; 2] = [270.0, 360.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [90.0, 120.0];
+/// Narrower windows show the picture alone, as text would not be readable.
+const MIN_PILL_WIDTH: f32 = 110.0;
+
+/// What the pill on top of the video says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PillTone {
+    Error,
+    Warning,
+    Good,
+}
+
+/// The pill for the unit's ball state; nothing while the unit cannot tell.
+pub(crate) fn pill_for(ball: BallState) -> Option<(&'static str, PillTone)> {
+    match ball {
+        BallState::Unknown => None,
+        BallState::Missing => Some(("BALL NOT FOUND", PillTone::Error)),
+        BallState::Found => Some(("OUT OF HITTING AREA", PillTone::Warning)),
+        BallState::Locked => Some(("READY", PillTone::Good)),
+    }
+}
+
+/// What to draw over the video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverlayPlan {
+    /// The dashed hitting-area rings and the centre line.
+    pub rings: bool,
+    /// Fill the area: a ball is found, but outside it.
+    pub fill: bool,
+    /// The ball, only when its spot lies inside the picture.
+    pub dot: Option<(i32, i32)>,
+}
+
+/// Whether a `9053` sample may be drawn: every corner of its hitting area
+/// lies inside the 480x640 picture (a unit being moved sends values far
+/// outside, even negative ones).
+pub(crate) fn sample_in_picture(sample: &BallPositionSample) -> bool {
+    let inside = |(x, y): (i32, i32)| (0..=GS_SENSOR_W).contains(&x) && (0..=GS_SENSOR_H).contains(&y);
+    sample.gs.is_some_and(|quad| quad.into_iter().all(inside))
+}
+
+pub(crate) fn overlay_plan(
+    sample: Option<&BallPositionSample>,
+    ball: BallState,
+    spot: Option<(i32, i32)>,
+) -> OverlayPlan {
+    let usable = sample.is_some_and(sample_in_picture);
+    OverlayPlan {
+        rings: usable,
+        fill: usable && ball == BallState::Found,
+        // UNVERIFIED: `ballOfInterest` is assumed to be in the impact
+        // camera's pixels. Drawn only when it lies inside the picture.
+        dot: spot.filter(|&(x, y)| {
+            usable
+                && ball != BallState::Missing
+                && (0..=GS_SENSOR_W).contains(&x)
+                && (0..=GS_SENSOR_H).contains(&y)
+        }),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BallVideo {
+    rules: WaitWindowRules,
+    window: Option<PlacedWindow>,
+    pump: FramePump,
+    gate: CameraStartGate,
+    tex: Option<egui::TextureHandle>,
+    size: [usize; 2],
+    last_url: Option<String>,
+    started: (u32, u32, u32),
+    was_failed: bool,
+    /// The camera was asked for and not yet told to stop.
+    camera_on: bool,
+}
+
+/// Everything the open/close decision reads.
+pub(crate) struct Wants {
+    pub enabled: bool,
+    pub lan_v3: bool,
+    pub waiting: bool,
+    pub ready: bool,
+    pub alignment_open: bool,
+    pub linger: Linger,
+}
+
+impl BallVideo {
+    /// Whether the window is open now. The safety catch: only while the unit
+    /// is armed and not processing, over a V3 LAN link, and not while the
+    /// Alignment window has the impact camera (one decoder at a time).
+    pub(crate) fn wants_open(&mut self, wants: &Wants, now: f64) -> bool {
+        let by_rules = self.rules.is_open(
+            wants.waiting && wants.lan_v3,
+            wants.ready,
+            wants.enabled,
+            now,
+            wants.linger,
+        );
+        by_rules && wants.lan_v3 && wants.waiting && !wants.alignment_open
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        egui_ctx: &egui::Context,
+        cx: &MonitorUiContext<'_>,
+        alignment_open: bool,
+    ) {
+        let state = cx.state;
+        let mlm = &state.settings.monitors.mlm2pro;
+        let wait = state.ball_wait;
+        let now = egui_ctx.input(|i| i.time);
+        let linger = if mlm.ball_video_stay_open {
+            Linger::UntilNotWaiting
+        } else {
+            Linger::Secs(mlm.ball_video_close_delay())
+        };
+        let open = self.wants_open(
+            &Wants {
+                enabled: mlm.show_ball_position_video,
+                lan_v3: state.mlm2pro().v3_lan_connected,
+                waiting: wait.waiting(),
+                ready: wait.ball == BallState::Locked,
+                alignment_open,
+                linger,
+            },
+            now,
+        );
+        self.sync_camera(cx, open);
+        let save = |place: Option<crate::ui::window_place::SavedPlace>| {
+            if let Some(place) = place {
+                cx.ctx
+                    .update_settings(|s| s.monitors.mlm2pro.ball_video_window = place);
+            }
+        };
+        let mut place = mlm.ball_video_window.clone();
+        if !open {
+            if let Some(mut old) = self.window.take() {
+                save(old.close());
+            }
+            return;
+        }
+        self.window.take_if(|window| !window.follows(&place));
+        let pinned = self.rules.pinned();
+        let window = self.window.get_or_insert_with(|| {
+            PlacedWindow::open(egui_ctx, TITLE, false, std::mem::take(&mut place), WINDOW_SIZE, MIN_WINDOW_SIZE)
+        });
+        egui_ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let settings = &state.settings;
+        let scale_percent = settings.application_settings.clamped_ui_scale_percent();
+        let builder = window
+            .configure(theme::viewport_builder())
+            .with_min_inner_size(MIN_WINDOW_SIZE);
+        let id = egui::ViewportId::from_hash_of("mlm2pro_ball_video");
+        let plan = overlay_plan(state.mlm2pro().ball_position.as_ref(), wait.ball, wait.spot);
+        let pill = pill_for(wait.ball);
+        let sample = state.mlm2pro().ball_position.clone();
+        let error = state
+            .mlm2pro()
+            .camera_stream_errors
+            .get(usize::from(CAMERA_GS))
+            .and_then(Option::as_deref)
+            .map(str::to_string);
+        let mut pin_clicked = false;
+        let Self { pump, tex, size, .. } = self;
+        let still_open = theme::show_window(egui_ctx, id, builder, scale_percent, |ctx, ui| {
+            save(window.track(ctx));
+            let palette = theme::Palette::of(ctx);
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(rect, 0.0, theme::video_bg(&palette));
+            if let Some(frame) = pump.next_frame() {
+                upload_texture(ctx, "mlm2pro_ball_video", tex, size, &frame);
+            }
+            let stage = fit_aspect_inside(rect, GS_SENSOR_W as f32 / GS_SENSOR_H as f32);
+            ui.allocate_rect(rect, egui::Sense::hover());
+            match tex.as_ref() {
+                Some(tex) => {
+                    ui.painter().image(
+                        tex.id(),
+                        stage,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                    if let Some(sample) = sample.as_ref() {
+                        paint_overlay(&ui.painter().with_clip_rect(stage), stage, sample, &plan, &palette);
+                    }
+                }
+                None => {
+                    let text = error.clone().unwrap_or_else(|| pump.status().label());
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        text,
+                        egui::FontId::proportional(14.0),
+                        palette.muted,
+                    );
+                }
+            }
+            // The pill sits on top of the video, near its top edge.
+            if let Some((text, tone)) = pill.filter(|_| stage.width() >= MIN_PILL_WIDTH) {
+                paint_pill(ui, stage, text, tone, &palette);
+            }
+            // The pin keeps the window open until the user closes it.
+            let pin = egui::Rect::from_min_size(
+                egui::pos2(stage.right() - 48.0, stage.bottom() - 26.0),
+                egui::vec2(44.0, 22.0),
+            );
+            if stage.width() >= MIN_PILL_WIDTH {
+                let label = if pinned { "Pinned" } else { "Pin" };
+                if ui
+                    .put(pin, egui::Button::new(egui::RichText::new(label).size(11.0)))
+                    .on_hover_text("Keeps this window open until you close it. A shot, a disarm or a disconnect still closes it.")
+                    .clicked()
+                {
+                    pin_clicked = true;
+                }
+            }
+        });
+        if pin_clicked {
+            self.rules.toggle_pin();
+        }
+        if !still_open {
+            if let Some(mut closed) = self.window.take() {
+                save(closed.close());
+            }
+            self.rules.user_closed();
+        }
+    }
+
+    /// Ask for the impact camera while the window is open, stop it once it is
+    /// not, and keep the decoder in step with the stream.
+    fn sync_camera(&mut self, cx: &MonitorUiContext<'_>, open: bool) {
+        if open && !self.camera_on {
+            self.camera_on = true;
+            cx.ctx.send(MonitorCommand::from(Mlm2ProCommand::BallViewCamera { start: true }));
+        } else if !open && self.camera_on {
+            self.camera_on = false;
+            cx.ctx.send(MonitorCommand::from(Mlm2ProCommand::BallViewCamera { start: false }));
+        }
+        if !open {
+            self.stop_decoder();
+            return;
+        }
+        let state = cx.state;
+        let info = state
+            .mlm2pro()
+            .camera_streams
+            .get(usize::from(CAMERA_GS))
+            .and_then(Option::as_ref);
+        let url = info.map(|i| i.url.clone());
+        if url != self.last_url {
+            self.last_url = url.clone();
+            self.gate.reset();
+        }
+        let Some(url) = url else {
+            self.pump.stop();
+            return;
+        };
+        let (w, h, fps) = stream_dims(CAMERA_GS, info, state.settings.video.reduce_live_video);
+        let want = (w, h, fps);
+        if self.pump.is_running() && self.started != want {
+            self.pump.stop();
+        }
+        let now = Instant::now();
+        self.pump.fail_if_silent_start(now);
+        if !self.pump.is_running() && self.gate.allow(now) {
+            self.was_failed = false;
+            let _ = self.pump.start_live_with(&url, w, h, fps, RtspTransport::Tcp);
+            self.started = want;
+        } else if self.pump.produced() > 0 {
+            self.gate.reset();
+        }
+        let failed = matches!(self.pump.status(), crate::video::PumpStatus::Failed(_));
+        if failed && !self.was_failed {
+            self.gate.note_failure(now);
+        }
+        self.was_failed = failed;
+    }
+
+    pub(crate) fn stop_decoder(&mut self) {
+        self.pump.stop();
+        self.gate.reset();
+        self.tex = None;
+        self.size = [0, 0];
+        self.last_url = None;
+        self.started = (0, 0, 0);
+        self.was_failed = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn camera_on(&self) -> bool {
+        self.camera_on
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoder_running(&self) -> bool {
+        self.pump.is_running()
+    }
+}
+
+fn paint_overlay(
+    painter: &egui::Painter,
+    stage: egui::Rect,
+    sample: &BallPositionSample,
+    plan: &OverlayPlan,
+    palette: &theme::Palette,
+) {
+    let to_view = |(x, y): (i32, i32)| {
+        egui::pos2(
+            stage.min.x + x as f32 / GS_SENSOR_W as f32 * stage.width(),
+            stage.min.y + y as f32 / GS_SENSOR_H as f32 * stage.height(),
+        )
+    };
+    if plan.fill {
+        if let Some(quad) = sample.gs {
+            // The ring runs r3, r4, r1, r2.
+            let points = [quad[2], quad[3], quad[0], quad[1]].map(to_view).to_vec();
+            painter.add(egui::Shape::convex_polygon(
+                points,
+                palette.good.gamma_multiply(0.35),
+                egui::Stroke::NONE,
+            ));
+        }
+    }
+    if plan.rings {
+        let overlay = TileOverlay {
+            sample,
+            box_state: BoxUIState::default(),
+            camera: CAMERA_GS,
+            center_line: true,
+            ball_placement: true,
+        };
+        paint_gs_overlay(painter, stage, &overlay);
+    }
+    if let Some(spot) = plan.dot {
+        let at = to_view(spot);
+        painter.circle_filled(at, 5.0, palette.text);
+        painter.circle_stroke(at, 5.0, egui::Stroke::new(1.5_f32, palette.accent));
+    }
+}
+
+fn paint_pill(ui: &egui::Ui, stage: egui::Rect, text: &str, tone: PillTone, palette: &theme::Palette) {
+    let fill = match tone {
+        PillTone::Error => palette.error,
+        PillTone::Warning => palette.warning,
+        PillTone::Good => palette.good,
+    };
+    // Grows with the window, to be readable from the tee.
+    let font = (stage.width() * 0.07).clamp(11.0, 40.0);
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        egui::FontId::proportional(font),
+        theme::text_on(fill),
+    );
+    let pad = egui::vec2(font * 0.8, font * 0.35);
+    let rect = egui::Rect::from_center_size(
+        egui::pos2(stage.center().x, stage.top() + pad.y + galley.size().y * 0.5 + font * 0.4),
+        galley.size() + pad * 2.0,
+    );
+    ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
+    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, theme::text_on(fill));
+}
+
+#[cfg(test)]
+mod tests;

@@ -708,6 +708,15 @@ pub struct OpenConnectSettings {
     /// only. On: the shot waits up to `CLUB_MERGE_WAIT` for them. New key,
     /// no version bump: older files get the default.
     pub wait_for_club_data: bool,
+    /// OpenAPI status: tell the connected simulator when the launch monitor
+    /// is ready and whether it sees a ball (`LaunchMonitorIsReady`,
+    /// `LaunchMonitorBallDetected`), with a status message on every change.
+    /// On by default; never sent to Pureplay. New key, no version bump: a
+    /// file without it takes the default, on.
+    pub open_api_status: bool,
+    /// With OpenAPI status on: also send `LaunchMonitorBallDetected`. Off
+    /// sends only `LaunchMonitorIsReady` (see `StatusFields`). On by default.
+    pub open_api_include_ball_detected: bool,
     /// Where the simulator chooser window is, while the user places it. The
     /// window owns it, like the replay windows'.
     pub simulator_window: WindowGeometry,
@@ -989,6 +998,8 @@ impl Default for OpenConnectSettings {
             split_packets: true,
             split_packets_by_simulator: SplitPacketsBySimulator::default(),
             wait_for_club_data: false,
+            open_api_status: true,
+            open_api_include_ball_detected: true,
             simulator_window: WindowGeometry::default(),
         }
     }
@@ -3250,6 +3261,8 @@ pub(crate) mod distinctive {
         s.open_connect.split_packets_by_simulator.max_bogey = true;
         s.open_connect.split_packets_by_simulator.pureplay_open_connect = true;
         s.open_connect.wait_for_club_data = true;
+        s.open_connect.open_api_status = false;
+        s.open_connect.open_api_include_ball_detected = false;
         s.open_connect.simulator_window.maximized = true;
 
         s.monitors.mlm2pro.web_api.web_api_url = "https://webapi.distinctive.invalid/".to_string();
@@ -3290,6 +3303,10 @@ pub(crate) mod distinctive {
         s.video.show_ball_tracer = true;
         s.video.show_clubhead_overlay = true;
         s.monitors.mlm2pro.auto_wake = false;
+        s.monitors.mlm2pro.show_ball_position_video = true;
+        s.monitors.mlm2pro.ball_video_window.scale = 1.75;
+        s.monitors.mlm2pro.ball_video_close_delay = 6.5;
+        s.monitors.mlm2pro.ball_video_stay_open = true;
         s.launch_monitor.custom_export_path = "DistinctiveExport".to_string();
         s.monitors.mlm2pro.known_bluetooth_ids = vec!["distinctive-id-1".to_string()];
 
@@ -5194,6 +5211,14 @@ mod tests {
             "/Video/AlignmentGateEnabled",
             "/Monitors/Mlm2Pro/WifiMode",
             "/Monitors/Mlm2Pro/BallType",
+            // Added later: the experimental ball position video, off.
+            "/Monitors/Mlm2Pro/ShowBallPositionVideo",
+            "/Monitors/Mlm2Pro/BallVideoWindow",
+            "/Monitors/Mlm2Pro/BallVideoCloseDelay",
+            "/Monitors/Mlm2Pro/BallVideoStayOpen",
+            // Added later: OpenAPI status, on by default.
+            "/OpenConnect/OpenApiStatus",
+            "/OpenConnect/OpenApiIncludeBallDetected",
             // Added after version 0: the USB bridge choice defaults to TetherKit.
             "/Monitors/Mlm2Pro/UsbBridge",
             "/OpenConnect/SplitPackets",
@@ -5350,6 +5375,9 @@ mod tests {
                 // The old file has no such keys: they get the defaults, off.
                 split_packets_by_simulator: Default::default(),
                 wait_for_club_data: false,
+                // The old file has no such key: the default, on.
+                open_api_status: true,
+                open_api_include_ball_detected: true,
                 simulator_window: WindowGeometry::default(),
             }
         );
@@ -5442,6 +5470,11 @@ mod tests {
                 auto_wake: false,
                 known_bluetooth_ids: vec!["test-id-1".into(), "test-id-2".into()],
                 ball_type: Default::default(),
+                // The old file has no such keys: off, the default place.
+                show_ball_position_video: false,
+                ball_video_window: Default::default(),
+                ball_video_close_delay: 1.5,
+                ball_video_stay_open: false,
                 native_wifi: NativeWifiSettings {
                     wifi_mode: WifiMode::LocalNetwork,
                     wifi_ssid: "SimNet".into(),

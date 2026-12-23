@@ -130,6 +130,10 @@ pub struct State {
     pub log: Vec<LogEntry>,
     pub shot_count: u64,
     pub heartbeat_count: u64,
+    /// The readiness the last message carried (OpenAPI status): ready, and
+    /// whether a ball was detected (`None`: the key was absent).
+    pub last_ready: Option<bool>,
+    pub last_ball_detected: Option<bool>,
     pub message_count: u64,
     pub next_id: u64,
 }
@@ -149,6 +153,8 @@ impl Default for State {
             log: Vec::new(),
             shot_count: 0,
             heartbeat_count: 0,
+            last_ready: None,
+            last_ball_detected: None,
             message_count: 0,
             next_id: 0,
         }
@@ -208,6 +214,10 @@ impl State {
                 return None;
             }
         };
+        if let Some(options) = &message.shot_data_options {
+            self.last_ready = Some(options.launch_monitor_is_ready);
+            self.last_ball_detected = options.launch_monitor_ball_detected;
+        }
         if !is_shot(&message) {
             self.heartbeat_count += 1;
             self.add_log(Direction::Rx, raw, true);

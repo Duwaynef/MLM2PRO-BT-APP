@@ -388,6 +388,9 @@ pub(crate) struct ReplayPlayer {
     clip_b: Option<ClipFrames>,
     /// Shot shown last, and whether it had a clip for each angle.
     seen: Option<(String, [bool; 2])>,
+    /// The last reason `play_if_ready` logged for waiting, so a wait is one
+    /// log line and not one per frame.
+    autoplay_note: Option<&'static str>,
     /// What `clip_a` and `clip_b` were opened for: shot A's id, shot B's id
     /// while comparing, the slots with a clip, the preload mode and the
     /// lossless choice their stores were read with.
@@ -475,6 +478,7 @@ impl ReplayPlayer {
             clip_a: None,
             clip_b: None,
             seen: None,
+            autoplay_note: None,
             clips_of: None,
             compare: None,
             impact_frame_a: None,
@@ -565,6 +569,8 @@ impl ReplayPlayer {
     pub(crate) fn autoplay(&mut self) {
         self.autoplay = true;
         self.play_when_ready = true;
+        self.autoplay_note = None;
+        crate::crash::log_info("Shot replay: autoplay requested");
     }
 
     /// The angle to open with. A single video choice is that video, or the
@@ -1008,10 +1014,48 @@ impl ReplayPlayer {
     }
 
     /// Start what [`Self::autoplay`] asked for.
+    ///
+    /// Playing needs a clip to play: with none on disk yet the request waits
+    /// (the clip's arrival is picked up here on a later frame) instead of
+    /// marking the player as playing with no decoder behind it, which nothing
+    /// would ever start (the Alignment-window "video only plays after
+    /// switching the angle" hole). A shot that will never have a clip drops
+    /// the request.
     fn play_if_ready(&mut self, shot: &StoredShot, shots_dir: &Path) {
-        if self.play_when_ready && self.clip_a.as_ref().is_none_or(ClipFrames::is_probed) {
-            self.play_when_ready = false;
-            self.restart_from_zero(shot, shots_dir);
+        if !self.play_when_ready {
+            return;
+        }
+        let have_clip = self
+            .clip_targets(shot, shots_dir)
+            .iter()
+            .any(|(_, path)| path.is_some());
+        if !have_clip {
+            if shot.video == VideoFlag::Expected {
+                self.note_autoplay("autoplay waits: the clip has not arrived yet");
+            } else {
+                self.play_when_ready = false;
+                self.note_autoplay("autoplay skipped: the shot has no clip for this angle");
+            }
+            return;
+        }
+        if !self.clip_a.as_ref().is_none_or(ClipFrames::is_probed) {
+            self.note_autoplay("autoplay waits: the clip is not probed yet");
+            return;
+        }
+        self.play_when_ready = false;
+        self.autoplay_note = None;
+        crate::crash::log_info(&format!(
+            "Shot replay: autoplay started ({})",
+            self.angle.label()
+        ));
+        self.restart_from_zero(shot, shots_dir);
+    }
+
+    /// One INFO line per change of the reason `play_if_ready` is not playing.
+    fn note_autoplay(&mut self, reason: &'static str) {
+        if self.autoplay_note != Some(reason) {
+            self.autoplay_note = Some(reason);
+            crate::crash::log_info(&format!("Shot replay: {reason}"));
         }
     }
 
@@ -1098,6 +1142,20 @@ impl ReplayPlayer {
         if !arrived {
             return;
         }
+        for slot in (0..2).filter(|&i| clips[i] && !before[i]) {
+            crate::crash::log_info(&format!(
+                "Shot replay: clip attached (slot {}, {})",
+                slot + 1,
+                if self
+                    .clip_for_slot(slot as u8 + 1)
+                    .is_some_and(ClipFrames::is_probed)
+                {
+                    "probed"
+                } else {
+                    "not probed yet"
+                }
+            ));
+        }
         if self.compare.is_some() {
             // Comparing: a clip that arrives or goes is picked up by the
             // open clips' key at the next open, and nothing switches the
@@ -1141,6 +1199,19 @@ impl ReplayPlayer {
             self.play_when_ready |= self.autoplay && self.reached_eof;
             return;
         }
+        // Playing with no decoder running for the shown angle (the player
+        // was told to play before this clip existed): the arriving clip is
+        // the one to play, from the start.
+        if self.angle != ReplayAngle::SideBySide && !self.pump_a.is_running() {
+            let shown = self.slots_for_angle()[0];
+            if shown.is_some_and(|slot| clips[usize::from(slot) - 1] && !before[usize::from(slot) - 1]) {
+                crate::crash::log_info(
+                    "Shot replay: the shown clip arrived while playing without a decoder; starting it",
+                );
+                self.restart_from_zero(shot, shots_dir);
+                return;
+            }
+        }
         // Playing: the clip that just arrived starts in its own pane, from
         // its own start, as soon as its properties are read.
         if self.angle == ReplayAngle::SideBySide {
@@ -1148,6 +1219,18 @@ impl ReplayPlayer {
                 self.pending_join = Some(slot as u8 + 1);
                 self.pending_join_since = Some(Instant::now());
             }
+        }
+    }
+
+    /// The opened clip of `slot` (1 or 2) while it is open for the angle shown.
+    fn clip_for_slot(&self, slot: u8) -> Option<&ClipFrames> {
+        let [a, b] = self.slots_for_angle();
+        if a == Some(slot) {
+            self.clip_a.as_ref()
+        } else if b == Some(slot) {
+            self.clip_b.as_ref()
+        } else {
+            None
         }
     }
 
@@ -3556,6 +3639,72 @@ mod tests {
         player.show_new_clips(&two, &dir);
         assert_eq!(player.angle, ReplayAngle::Angle1);
         assert_eq!(player.pending_join, None);
+    }
+
+    /// The hole behind "the video only plays after switching the angle": the
+    /// player is told to autoplay before its clip exists. It must wait, not
+    /// mark itself as playing with no decoder, and play once the clip is
+    /// there.
+    #[test]
+    fn autoplay_before_the_clip_exists_waits_and_then_plays() {
+        let guard = crate::testdirs::TempDirGuard::new("autoplay-late");
+        let dir = guard.path().to_path_buf();
+        let shot_dir = dir.join("autoplay-late");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        let mut shot = sample_shot("autoplay-late", 1);
+        shot.video = VideoFlag::Expected;
+        let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
+        player.prefer(ReplayAngle::Angle1, &shot);
+        assert_eq!(player.angle, ReplayAngle::Angle1);
+        player.show_new_clips(&shot, &dir);
+        player.autoplay();
+        player.play_if_ready(&shot, &dir);
+        assert!(!player.playing, "nothing to play yet: not marked as playing");
+        assert!(player.play_when_ready, "the request waits for the clip");
+
+        // The clip arrives: the request is still there and now plays.
+        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
+        player.show_new_clips(&shot, &dir);
+        player.play_if_ready(&shot, &dir);
+        assert!(!player.play_when_ready, "the request was served");
+        assert!(player.playing, "playing from the clip's start");
+    }
+
+    /// A shot that will never have a clip drops the request: no endless wait
+    /// and no repaint loop.
+    #[test]
+    fn autoplay_for_a_shot_without_video_is_dropped() {
+        let guard = crate::testdirs::TempDirGuard::new("autoplay-none");
+        let dir = guard.path().to_path_buf();
+        let shot = sample_shot("autoplay-none", 1); // video: None
+        let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
+        player.autoplay();
+        player.play_if_ready(&shot, &dir);
+        assert!(!player.play_when_ready);
+        assert!(!player.playing);
+    }
+
+    /// A player already marked as playing with no decoder (as the old flow
+    /// left it) starts when the shown angle's clip arrives.
+    #[test]
+    fn a_clip_arriving_for_a_playing_player_without_a_decoder_starts_it() {
+        let guard = crate::testdirs::TempDirGuard::new("playing-nodecoder");
+        let dir = guard.path().to_path_buf();
+        let shot_dir = dir.join("playing-nodecoder");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        let mut shot = sample_shot("playing-nodecoder", 1);
+        shot.video = VideoFlag::Expected;
+        let mut player = ReplayPlayer::new(40, ReplayAngle::Angle1);
+        player.prefer(ReplayAngle::Angle1, &shot);
+        assert_eq!(player.angle, ReplayAngle::Angle1);
+        player.show_new_clips(&shot, &dir);
+        player.playing = true;
+        player.timeline.position = 0.9;
+        std::fs::write(shot_dir.join("angle_1.mp4"), b"clip").unwrap();
+        player.show_new_clips(&shot, &dir);
+        assert_eq!(player.angle, ReplayAngle::Angle1);
+        assert!(player.playing);
+        assert_eq!(player.timeline.position, player.playback_start(), "from the start");
     }
 
     /// Side by side, the 3 fps Impact Vision clip has to show the same moment as

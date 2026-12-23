@@ -31,7 +31,7 @@ Most problems have a quick fix. Find your symptom below and work through the ste
 
 - Power on the MLM2PRO and wait for a **solid red** light before opening the app.
 - Make sure your simulator is **in a round or on the range**. The unit only turns green when the simulator is ready for a shot.
-- Your 3rd party token may have expired. Click **Check Token** on the MLM2PRO card. If it fails, or the status shows **3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP**, open the Rapsodo app and re-authorize **Awesome Golf** under **Play** -> **Third Party**.
+- Your 3rd party token may have expired. Click **Check Token** under Settings, **Third-Party Authorization** (Bluetooth Only mode); it tells how long is left on the token. If it fails, or the status shows **3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP**, open the Rapsodo app and re-authorize **Awesome Golf** under **Play** -> **Third Party**.
 - **CONNECT TO YOUR MLM2PRO ONCE FIRST** means the app has not received your 3rd party token yet. Connect once with internet access.
 
 **The light is green but no shots appear**

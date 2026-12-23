@@ -110,9 +110,75 @@ pub async fn fetch_user_code(
     }
 }
 
+/// "5 h 12 min", "14 min", "2 h": a span of seconds as the token messages
+/// read it (the authorization lasts 24 hours, so hours and minutes).
+fn hours_minutes(secs: i64) -> String {
+    let minutes = secs.max(0) / 60;
+    let (h, m) = (minutes / 60, minutes % 60);
+    match (h, m) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// What the token check tells the user about the authorization's expiry
+/// (`expire_epoch`, Unix seconds; 0 or less when unknown). Never the token.
+pub fn token_time_left(expire_epoch: i64, now_epoch: i64) -> String {
+    if expire_epoch <= 0 {
+        return "Token expiry unknown".to_string();
+    }
+    let left = expire_epoch - now_epoch;
+    if left >= 60 {
+        format!("Token valid \u{2014} {} left", hours_minutes(left))
+    } else if left > 0 {
+        "Token valid \u{2014} less than a minute left".to_string()
+    } else if left > -60 {
+        "Token expired less than a minute ago \u{2014} reconnect over Bluetooth to renew".to_string()
+    } else {
+        format!(
+            "Token expired {} ago \u{2014} reconnect over Bluetooth to renew",
+            hours_minutes(-left)
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_message_tells_how_long_is_left() {
+        let now = 1_800_000_000;
+        assert_eq!(
+            token_time_left(now + 5 * 3600 + 12 * 60 + 30, now),
+            "Token valid \u{2014} 5 h 12 min left"
+        );
+        assert_eq!(token_time_left(now + 14 * 60, now), "Token valid \u{2014} 14 min left");
+        assert_eq!(token_time_left(now + 2 * 3600, now), "Token valid \u{2014} 2 h left");
+        assert_eq!(token_time_left(now + 59, now), "Token valid \u{2014} less than a minute left");
+        assert_eq!(token_time_left(now + 60, now), "Token valid \u{2014} 1 min left");
+    }
+
+    #[test]
+    fn an_expired_or_unknown_token_says_so() {
+        let now = 1_800_000_000;
+        assert_eq!(
+            token_time_left(now - 2 * 3600, now),
+            "Token expired 2 h ago \u{2014} reconnect over Bluetooth to renew"
+        );
+        assert_eq!(
+            token_time_left(now - 30, now),
+            "Token expired less than a minute ago \u{2014} reconnect over Bluetooth to renew"
+        );
+        assert_eq!(
+            token_time_left(now, now),
+            "Token expired less than a minute ago \u{2014} reconnect over Bluetooth to renew",
+            "the instant of expiry counts as expired"
+        );
+        assert_eq!(token_time_left(0, now), "Token expiry unknown");
+        assert_eq!(token_time_left(-5, now), "Token expiry unknown");
+    }
 
     #[test]
     fn vendor_code_decodes_cleanly() {
