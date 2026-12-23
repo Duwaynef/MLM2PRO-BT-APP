@@ -5,6 +5,7 @@ use super::protocol::BallStatus;
 use super::state::ConnectedUnit;
 use crate::launch_monitor::MonitorUiContext;
 use crate::ui::theme;
+use crate::ui::wait_window::{Linger, WaitWindowRules};
 use crate::ui::window_place::{PlacedWindow, SavedPlace};
 use eframe::egui;
 
@@ -65,18 +66,24 @@ impl BallView {
     }
 
     fn is_open(&mut self, unit: Option<&ConnectedUnit>, auto: bool, now: f64) -> bool {
-        match unit {
-            Some(unit) if unit.waiting && unit.ball == BallStatus::Ready => {
-                self.dismissed = false;
-                let ready_at = *self.ready_at.get_or_insert(now);
-                self.placing &= now - ready_at < READY_SECS;
-            }
-            _ => {
-                self.placing = unit.is_some_and(|unit| unit.waiting);
-                self.ready_at = None;
-            }
-        }
-        self.pinned || (auto && self.placing && !self.dismissed)
+        // The rules are shared with the MLM2PRO's ball video.
+        let mut rules = WaitWindowRules {
+            pinned: self.pinned,
+            dismissed: self.dismissed,
+            placing: self.placing,
+            ready_at: self.ready_at,
+        };
+        let open = rules.is_open(
+            unit.is_some_and(|unit| unit.waiting),
+            unit.is_some_and(|unit| unit.ball == BallStatus::Ready),
+            auto,
+            now,
+            Linger::Secs(READY_SECS),
+        );
+        self.dismissed = rules.dismissed;
+        self.placing = rules.placing;
+        self.ready_at = rules.ready_at;
+        open
     }
 
     pub fn show(

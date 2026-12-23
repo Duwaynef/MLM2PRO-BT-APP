@@ -402,6 +402,8 @@ pub struct UiState {
     pub replay_prompt_shot: Option<String>,
     /// State only the active monitor's driver and its windows understand.
     pub monitor_state: MonitorStateSlot,
+    /// The unit's readiness and ball state, from whichever driver is active.
+    pub ball_wait: crate::launch_monitor::BallWait,
     /// The listed shots, newest first (`Arc` for O(1) snapshot): the live list,
     /// or a stored session while [`Self::live_store`] is set.
     pub shot_store: Arc<Vec<StoredShot>>,
@@ -512,6 +514,7 @@ impl UiState {
             replay_prompt_seq: 0,
             replay_prompt_shot: None,
             monitor_state: MonitorStateSlot::default(),
+            ball_wait: crate::launch_monitor::BallWait::default(),
             shot_store: Arc::new(Vec::new()),
             live_store: None,
             shown_session: None,
@@ -984,6 +987,7 @@ impl SharedContext {
             ui.arm_unconfirmed = false;
             ui.alignment_prompt_seq = 0;
             ui.monitor_state = MonitorStateSlot::default();
+            ui.ball_wait = crate::launch_monitor::BallWait::default();
         });
     }
 
@@ -1246,6 +1250,30 @@ impl SharedContext {
     pub fn set_lm_battery(&self, pct: u8) {
         self.lock_ui().lm_battery = format!("{pct}%");
         self.request_repaint();
+    }
+
+    /// The unit's readiness and ball state. Returns whether it changed.
+    pub fn set_ball_wait(&self, wait: crate::launch_monitor::BallWait) -> bool {
+        let changed = {
+            let mut guard = self.lock_ui();
+            // The ball's spot comes by its own route and jitters: kept.
+            let wait = crate::launch_monitor::BallWait {
+                spot: guard.ball_wait.spot,
+                ..wait
+            };
+            let changed = guard.ball_wait != wait;
+            guard.ball_wait = wait;
+            changed
+        };
+        if changed {
+            self.request_repaint();
+        }
+        changed
+    }
+
+    /// Where the unit sees the ball, without any other repaint trigger.
+    pub fn set_ball_spot(&self, spot: Option<(i32, i32)>) {
+        self.lock_ui().ball_wait.spot = spot;
     }
 
     /// Update the charging badge. A change is logged once, like

@@ -3,6 +3,7 @@
 use crate::launch_monitor::mlm2pro::{ConnectionMode, WifiMode};
 use crate::launch_monitor::mlm::profile::{link_cache_coded_values_mut, scramble_values, unscramble_values};
 use crate::settings::deserialize_null_default;
+use crate::ui::window_place::SavedPlace;
 use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -23,12 +24,47 @@ pub struct Mlm2ProSettings {
     pub known_bluetooth_ids: Vec<String>,
     /// Told to the unit in every connection mode.
     pub ball_type: BallType,
+    /// Experimental: a live video of the impact camera opens while the unit
+    /// waits for a ball (FW 6 over Wi-Fi or USB). Off by default.
+    pub show_ball_position_video: bool,
+    /// Where the user left that window.
+    pub ball_video_window: SavedPlace,
+    /// How long it stays open after the ball is ready, in seconds.
+    #[serde(deserialize_with = "close_delay_or_default")]
+    pub ball_video_close_delay: f64,
+    /// Never close it because the ball is ready (a shot, disarm or
+    /// disconnect still closes it).
+    pub ball_video_stay_open: bool,
     #[serde(flatten)]
     pub native_wifi: NativeWifiSettings,
     #[serde(flatten)]
     pub web_api: WebApiSettings,
     #[serde(flatten)]
     pub usb: UsbSettings,
+}
+
+/// A close delay outside its range or not a number is the default.
+fn close_delay_or_default<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(match value.as_f64() {
+        Some(v) if (0.0..=MAX_BALL_VIDEO_CLOSE_DELAY).contains(&v) => v,
+        _ => DEFAULT_BALL_VIDEO_CLOSE_DELAY,
+    })
+}
+
+/// Seconds the ball position video stays after the ball is ready.
+pub const DEFAULT_BALL_VIDEO_CLOSE_DELAY: f64 = 1.5;
+pub const MAX_BALL_VIDEO_CLOSE_DELAY: f64 = 10.0;
+
+impl Mlm2ProSettings {
+    /// The close delay within its range, whatever the file says.
+    pub fn ball_video_close_delay(&self) -> f64 {
+        if self.ball_video_close_delay.is_finite() {
+            self.ball_video_close_delay.clamp(0.0, MAX_BALL_VIDEO_CLOSE_DELAY)
+        } else {
+            DEFAULT_BALL_VIDEO_CLOSE_DELAY
+        }
+    }
 }
 
 impl Default for Mlm2ProSettings {
@@ -39,6 +75,10 @@ impl Default for Mlm2ProSettings {
             auto_wake: true,
             known_bluetooth_ids: Vec::new(),
             ball_type: BallType::default(),
+            show_ball_position_video: false,
+            ball_video_window: SavedPlace::default(),
+            ball_video_close_delay: DEFAULT_BALL_VIDEO_CLOSE_DELAY,
+            ball_video_stay_open: false,
             native_wifi: NativeWifiSettings::default(),
             web_api: WebApiSettings::default(),
             usb: UsbSettings::default(),
@@ -58,6 +98,9 @@ impl Mlm2ProSettings {
         self.connection_mode = draft.connection_mode;
         self.auto_wake = draft.auto_wake;
         self.ball_type = draft.ball_type;
+        self.show_ball_position_video = draft.show_ball_position_video;
+        self.ball_video_close_delay = draft.ball_video_close_delay;
+        self.ball_video_stay_open = draft.ball_video_stay_open;
         // Native Wi-Fi (preserve link_cache)
         self.native_wifi.wifi_mode = draft.native_wifi.wifi_mode;
         self.native_wifi.wifi_ssid = draft.native_wifi.wifi_ssid.clone();

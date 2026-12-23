@@ -320,6 +320,9 @@ pub struct Shared {
     /// Per camera id: whether a start is wanted and how often a refused start
     /// was retried (see [`camera_retry_delay`]).
     camera_retry: Mutex<[CameraRetry; 2]>,
+    /// The ball position video wants the impact camera, which then starts
+    /// while the unit stays armed.
+    ball_view_camera: std::sync::atomic::AtomicBool,
     /// This engine, for the delayed camera retry's thread.
     me: std::sync::Weak<Shared>,
 }
@@ -399,6 +402,7 @@ impl Shared {
             lan_ip: Mutex::new(None),
             serial: Mutex::new(None),
             camera_retry: Mutex::new([CameraRetry::default(); 2]),
+            ball_view_camera: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -507,6 +511,8 @@ impl Shared {
         } else {
             status_text(session)
         };
+        // The ball state first, so a status change finds it in place.
+        self.ctx.set_ball_wait(ball_wait_of(session));
         self.set_status(|status| {
             status.link = MonitorLinkState::Connected;
             status.armed = session.is_armed();
@@ -525,6 +531,13 @@ impl Shared {
         }
         self.lock().commands = None;
         self.lock().mode = None;
+        self.ball_view_camera
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Not ready and no ball, for a unit that does have a ball state.
+        self.ctx.set_ball_wait(crate::launch_monitor::BallWait {
+            ball: crate::launch_monitor::BallState::Missing,
+            ..crate::launch_monitor::BallWait::default()
+        });
         self.set_unit(None);
         self.set_serial(None);
         self.set_status(|status| {
@@ -698,6 +711,9 @@ impl Shared {
                     }
                     if let Some(sample) = alignment::parse_ball_position_sample(&data) {
                         self.ctx.set_ball_position(sample);
+                    }
+                    if let Some(spot) = ball_spot(&data) {
+                        self.ctx.set_ball_spot(spot);
                     }
                 }
             }
@@ -977,6 +993,14 @@ impl Shared {
         let Some(commands) = self.lock().commands.clone() else {
             return;
         };
+        if start
+            && camera_id == super::session::CAMERA_DISARMED
+            && self.ball_view_camera.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // The ball position video: the unit stays armed.
+            let _ = commands.send(LinkCommand::BallViewCamera { start: true });
+            return;
+        }
         if start {
             let armed = self.lock().status.armed;
             if camera_id == super::session::CAMERA_ARMED && !armed {
@@ -987,6 +1011,17 @@ impl Shared {
             }
         }
         let _ = commands.send(LinkCommand::Camera { start, camera_id });
+    }
+
+    /// Start or stop the impact camera for the ball position video. Unlike
+    /// the Alignment window's start it leaves the unit armed.
+    pub fn ball_view_camera(&self, start: bool) {
+        use super::session::CAMERA_DISARMED;
+        self.ball_view_camera
+            .store(start, std::sync::atomic::Ordering::SeqCst);
+        self.want_camera(CAMERA_DISARMED, start);
+        self.ctx.clear_camera_stream_error(CAMERA_DISARMED);
+        self.request_camera(start, CAMERA_DISARMED);
     }
 
     /// The LAN address of the connected unit, when connected over LAN.
@@ -1132,6 +1167,28 @@ impl Shared {
                 last.number
             )));
         }
+    }
+}
+
+/// `9045`'s `ballOfInterest` as `Some(spot)`; `Some(None)` for a ball view
+/// without a ball (`[0,0]`), `None` for any other payload.
+pub(crate) fn ball_spot(data: &Value) -> Option<Option<(i32, i32)>> {
+    let at = data.get("ballOfInterest")?.as_array()?;
+    let x = at.first()?.as_f64()? as i32;
+    let y = at.get(1)?.as_f64()? as i32;
+    Some((x != 0 || y != 0).then_some((x, y)))
+}
+
+/// The session's readiness and ball state for the generic app.
+fn ball_wait_of(session: &Session) -> crate::launch_monitor::BallWait {
+    use crate::launch_monitor::{BallState, BallWait};
+    BallWait {
+        armed: session.is_armed(),
+        processing: session.is_processing_shot() || session.is_setting_up(),
+        ball: session.ball_ready().map_or(BallState::Unknown, |locked| {
+            BallState::from_view(session.active_balls(), locked)
+        }),
+        spot: None,
     }
 }
 
@@ -2192,6 +2249,16 @@ static CAMERAS: [CameraSpec; 2] = [
         label: "Impact Vision",
     },
 ];
+
+impl V3Monitor {
+    /// The ball position video's camera (MLM2PRO over LAN only): the impact
+    /// stream starts or stops without disarming the unit.
+    pub fn ball_view_camera(&self, start: bool) {
+        if self.shared.identity == V3Identity::Mlm2Pro && self.mode() != ConnectionMode::Bluetooth {
+            self.shared.ball_view_camera(start);
+        }
+    }
+}
 
 impl LiveVideoSource for V3Monitor {
     fn cameras(&self) -> &'static [CameraSpec] {

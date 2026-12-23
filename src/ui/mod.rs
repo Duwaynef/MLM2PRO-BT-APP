@@ -12,6 +12,7 @@ pub mod place_controls;
 pub mod replay_browser;
 pub mod theme;
 pub mod video_tiles;
+pub mod wait_window;
 pub mod window_chrome;
 pub mod window_place;
 

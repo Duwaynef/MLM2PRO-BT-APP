@@ -4281,6 +4281,7 @@ mod tests {
     /// `merge_settings_draft`. Kept in PascalCase `Section.Field` form.
     const DOCUMENTED_EXCLUSIONS: &[&str] = &[
         // Written by the windows themselves when the user moves them.
+        "Monitors.Mlm2Pro.BallVideoWindow",
         "Monitors.SquareGolf.AlignmentWindow",
         "Monitors.SquareGolf.BallWindow",
         "Monitors.SquareGolf.TargetAngle",

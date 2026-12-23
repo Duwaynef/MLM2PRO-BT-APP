@@ -17,8 +17,8 @@
 //!   `ZMQFileTransfer` `:64646` and persisted under `shots/`.
 
 mod layout;
-mod overlay;
-mod pumps;
+pub(crate) mod overlay;
+pub(crate) mod pumps;
 #[cfg(test)]
 mod tests;
 mod tiles;

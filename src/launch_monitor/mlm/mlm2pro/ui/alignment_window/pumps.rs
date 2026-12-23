@@ -37,7 +37,7 @@ pub(super) fn camera_retry_backoff(streak: u32) -> Duration {
 /// exhausted so a dead endpoint can never turn into a per-frame `ffmpeg`
 /// spawn storm.
 #[derive(Clone, Debug, Default)]
-pub(super) struct CameraStartGate {
+pub(crate) struct CameraStartGate {
     streak: u32,
     retry_at: Option<Instant>,
     exhausted: bool,
@@ -45,7 +45,7 @@ pub(super) struct CameraStartGate {
 
 impl CameraStartGate {
     /// `true` when a spawn is allowed right now.
-    pub(super) fn allow(&mut self, now: Instant) -> bool {
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
         if self.exhausted {
             return false;
         }
@@ -59,7 +59,7 @@ impl CameraStartGate {
     }
 
     /// Record one failed start episode: schedule the next retry, or give up.
-    pub(super) fn note_failure(&mut self, now: Instant) {
+    pub(crate) fn note_failure(&mut self, now: Instant) {
         self.streak = self.streak.saturating_add(1);
         if self.streak >= MAX_CAMERA_START_ATTEMPTS {
             self.exhausted = true;
@@ -70,7 +70,7 @@ impl CameraStartGate {
     }
 
     /// Forget the failure history (new URL / user click / frames flowing).
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 
@@ -121,7 +121,7 @@ pub(super) fn camera_stopped_at(ui_state: &UiState, camera_id: u8) -> Option<Ins
 /// agrees with the wire and is used as-is, with `768x720` when no event
 /// arrived yet. The frame rate is the event's when sane (1..=60), else the
 /// rate the unit is known to send: 20 for Shot Vision, 5 for Impact Vision.
-pub(super) fn stream_dims(
+pub(crate) fn stream_dims(
     camera_id: u8,
     info: Option<&CameraStreamInfo>,
     reduce: bool,

@@ -42,6 +42,8 @@ pub enum LinkCommand {
     /// Start (`10009`) or stop (`10010`) one camera's RTSP stream. Only the
     /// LAN modes carry the streams; over Bluetooth it is dropped.
     Camera { start: bool, camera_id: u8 },
+    /// The ball position video's impact camera: may start while armed.
+    BallViewCamera { start: bool },
 }
 
 pub struct Characteristics {
@@ -166,7 +168,7 @@ impl Link {
                         }
                         Some(LinkCommand::Resubscribe) => self.resubscribe().await,
                         // No camera streams over Bluetooth.
-                        Some(LinkCommand::Camera { .. }) => {
+                        Some(LinkCommand::Camera { .. } | LinkCommand::BallViewCamera { .. }) => {
                             self.trace_line("MLM2XPRO: camera stream request dropped - Bluetooth carries no video");
                         }
                         Some(LinkCommand::Stop(ack)) => return End::Stopped(Some(ack)),

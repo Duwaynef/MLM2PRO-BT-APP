@@ -280,6 +280,9 @@ pub struct Session {
     /// request order. Each goes out once the unit's arm state allows it
     /// ([`camera_command_allowed`]).
     cameras: VecDeque<(Command, u8)>,
+    /// The ball position video: the impact camera's start may go out while
+    /// armed. Set only by [`Self::request_ball_view_camera`].
+    impact_armed_ok: bool,
 }
 
 /// The `SetDeviceTime` (6000) payload. The unit answers the old FW4.x
@@ -353,12 +356,16 @@ impl Session {
             tilt: None,
             shot_since_arm: false,
             cameras: VecDeque::new(),
+            impact_armed_ok: false,
         }
     }
 
     /// Ask for one camera stream to start or stop. A newer request for the
     /// same camera replaces one still waiting.
     pub fn request_camera(&mut self, start: bool, camera_id: u8) {
+        if camera_id == CAMERA_DISARMED {
+            self.impact_armed_ok = false;
+        }
         self.cameras.retain(|(_, id)| *id != camera_id);
         let command = if start {
             Command::StartCameraStream
@@ -368,13 +375,30 @@ impl Session {
         self.cameras.push_back((command, camera_id));
     }
 
+    /// The ball position video's impact camera: unlike
+    /// [`Self::request_camera`], the start may go out while the unit is
+    /// armed (proven on FW 6 by a live run: accepted, 15 fps, ARM kept).
+    pub fn request_ball_view_camera(&mut self, start: bool) {
+        self.request_camera(start, CAMERA_DISARMED);
+        self.impact_armed_ok = start;
+    }
+
+    /// [`camera_command_allowed`], plus the ball position video's impact
+    /// start while armed.
+    fn camera_allowed(&self, command: Command, camera_id: u8) -> bool {
+        camera_command_allowed(command, camera_id, self.armed)
+            || (self.impact_armed_ok
+                && command == Command::StartCameraStream
+                && camera_id == CAMERA_DISARMED)
+    }
+
     /// Whether a camera start waits for the unit to be armed (`Some(true)`)
     /// or disarmed (`Some(false)`); `None` when none waits.
     #[cfg(test)]
     pub fn camera_waits_for(&self) -> Option<bool> {
         self.cameras.iter().find_map(|(command, id)| {
             (*command == Command::StartCameraStream
-                && !camera_command_allowed(*command, *id, self.armed))
+                && !self.camera_allowed(*command, *id))
             .then_some(*id == CAMERA_ARMED)
         })
     }
@@ -385,7 +409,7 @@ impl Session {
             .cameras
             .iter()
             .position(|(command, id)| {
-                camera_command_allowed(*command, *id, self.armed)
+                self.camera_allowed(*command, *id)
                     && camera_session_ready(*command, self.in_session)
             })?;
         let (command, id) = self.cameras.remove(index)?;
@@ -718,7 +742,7 @@ impl Session {
         let camera_wants_session = !self.held
             && self.cameras.iter().any(|(command, id)| {
                 !camera_session_ready(*command, self.in_session)
-                    && camera_command_allowed(*command, *id, self.armed)
+                    && self.camera_allowed(*command, *id)
             });
         if !(arming || self.in_session || camera_wants_session) {
             return None;
@@ -2858,6 +2882,39 @@ mod tests {
         assert_eq!(start["Data"]["CameraId"], 1);
         let refused = talk.answer(&start, 16, Value::Null);
         assert!(refused.iter().any(|o| matches!(o, Output::CameraFailed(1, _))), "{refused:?}");
+    }
+
+    /// The ball position video: the impact camera starts while the unit is
+    /// ARMED (proven on FW 6 by a live run). The plain request keeps the old
+    /// rule, and the exemption never outlives a plain request.
+    #[test]
+    fn the_ball_view_starts_the_impact_camera_while_armed() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted);
+        talk.run();
+        talk.receive(&fixtures::event(2007, Value::Null));
+        // Drain whatever the arm left to say.
+        while let Some(next) = talk.sent() {
+            talk.answer(&next, 0, Value::Null);
+        }
+        // The plain request waits for the disarm, as before.
+        talk.session.request_camera(true, CAMERA_DISARMED);
+        assert_eq!(talk.session.camera_waits_for(), Some(false));
+        assert!(talk.sent().is_none());
+        // The ball view's request goes out at once, still armed.
+        talk.session.request_ball_view_camera(true);
+        assert_eq!(talk.session.camera_waits_for(), None);
+        let start = talk.sent().unwrap();
+        assert_eq!(
+            (start["CommandID"].as_u64(), start["Data"]["CameraId"].as_u64()),
+            (Some(10009), Some(1))
+        );
+        talk.answer(&start, 0, Value::Null);
+        // Shot Vision is not exempt: it still needs the arm (it has it), and
+        // a later plain Impact request waits again.
+        talk.session.request_camera(true, CAMERA_DISARMED);
+        assert_eq!(talk.session.camera_waits_for(), Some(false), "no lasting exemption");
     }
 
     #[test]
