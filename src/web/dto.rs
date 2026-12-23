@@ -517,10 +517,20 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
             active: active == layout.id,
         });
     }
+    // The unnamed fallback (nothing connected, the tester) has no buttons of
+    // its own: the page would draw an empty Remote tab. The layouts are one
+    // set for every simulator, so with nothing connected the page shows the
+    // same cards the desktop editor opens on (GSPro's); a press is refused
+    // until a simulator is connected (`actions.rs` `remote_card`).
+    let view_def = if def.groups.is_empty() {
+        crate::remote::defs::gspro()
+    } else {
+        def
+    };
     let views: Vec<RemoteViewDto> = PREVIEW_SLOTS
         .iter()
         .map(|(slot, _)| {
-            let layout = preview(settings, def, *slot);
+            let layout = preview(settings, view_def, *slot);
             RemoteViewDto {
                 slot: format!("{slot:?}"),
                 aim: match layout.aim {
@@ -557,7 +567,7 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
                                 changed: card.changed,
                                 has_key: card.key.is_some(),
                                 key: card.key.as_ref().map(|k| k.spec()),
-                                default_key: default_key(def, &card.action).map(|k| k.spec()),
+                                default_key: default_key(view_def, &card.action).map(|k| k.spec()),
                                 hold: match card.hold {
                                     HoldMode::Off => "Off",
                                     HoldMode::KeepDown => "KeepDown",

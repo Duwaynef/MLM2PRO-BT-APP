@@ -4749,3 +4749,91 @@ fn the_tablet_home_and_settings_stay_compact_and_clip_with_an_ellipsis() {
     // The This Phone subtitle names the resolved brightness for Follow PC.
     assert!(js.contains("Follow PC (${word})"));
 }
+
+/// W5: with the hotkey remote on and no simulator connected (or the unnamed
+/// fallback), the page's Remote tab used to get four views with no groups
+/// and drew an empty page. Every version now carries the cards, and a press
+/// is still refused with a state reason until a simulator is connected.
+#[test]
+fn the_remote_page_has_its_cards_with_no_simulator_connected() {
+    let (ctx, _rx, _guard) = context("remote-no-sim");
+    ctx.update_settings(|s| s.remote.enabled = true);
+    let remote = super::dto::snapshot(&ctx).remote;
+    assert!(remote.enabled);
+    assert!(remote.simulator.is_none());
+    assert_eq!(remote.views.len(), 4);
+    for view in &remote.views {
+        let cards: usize = view.groups.iter().map(|g| g.cards.len()).sum();
+        assert!(cards > 0, "{} has no cards with nothing connected", view.slot);
+    }
+    // The layout menu's rows are there too.
+    assert!(!remote.layouts.is_empty());
+    // A press refuses with the state reason, never a press of a guessed key.
+    let refusal = super::actions::remote_card(&ctx, crate::remote::DeviceSlot::PhonePortrait, "club_up")
+        .expect_err("a press with nothing connected is refused");
+    assert!(
+        refusal.message.contains("No simulator"),
+        "unexpected refusal: {}",
+        refusal.message
+    );
+}
+
+/// W2: the top-left Back goes to the parent page and never calls the
+/// browser's history for a sub-page; deeper pages rewrite the one entry the
+/// list-to-page step pushed, so Back never replays visited menus.
+#[test]
+fn the_settings_back_button_goes_up_one_level_not_through_history() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let js = std::fs::read_to_string(root.join("src/web/assets/app.js")).unwrap();
+    let start = js.find("$(\"settings-back\").addEventListener").expect("back handler");
+    let handler = &js[start..js[start..].find("function renderSettingsTab").unwrap() + start];
+    assert!(handler.contains("openSettingsPage(parent.id, true)"), "{handler}");
+    let before_parent = &handler[..handler.find("openSettingsPage(parent.id").unwrap()];
+    assert!(
+        !before_parent.contains("history.back()"),
+        "a sub-page's Back must not use the browser history"
+    );
+    assert!(js.contains("history.replaceState({ mlm2proSettings: id }"));
+    assert!(js.contains("if (fromList) history.pushState({ mlm2proSettings: id }"));
+}
+
+/// W3: the text size is this device's own choice: a CSS variable, a store in
+/// the browser, no PC setting, and every plain px font size in the sheet is
+/// multiplied by it.
+#[test]
+fn the_text_size_is_a_per_device_scale_on_every_font_size() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let css = std::fs::read_to_string(root.join("src/web/assets/app.css")).unwrap();
+    let js = std::fs::read_to_string(root.join("src/web/assets/app.js")).unwrap();
+    let html = std::fs::read_to_string(root.join("src/web/assets/index.html")).unwrap();
+    assert!(css.contains("--font-scale: 1;"));
+    for line in css.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("font-size: ") {
+            let plain_px = value.trim_end_matches(';').ends_with("px")
+                && !value.contains("calc")
+                && !value.contains("clamp");
+            assert!(!plain_px, "an unscaled font size: {line}");
+        }
+    }
+    assert!(html.contains("id=\"device-fontsize\""));
+    assert!(js.contains("setProperty(\"--font-scale\""));
+    assert!(js.contains("size: raw && FONT_SIZES.some"), "the size is stored with the device look");
+}
+
+/// W4/W5: the shot values share the row's width, and the remote sheet is
+/// contained by its own page (position: relative), so it sits below the
+/// safe-area inset instead of covering the viewport under the notch.
+#[test]
+fn the_shot_rows_fill_their_width_and_the_remote_sheet_stays_in_its_page() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let css = std::fs::read_to_string(root.join("src/web/assets/app.css")).unwrap();
+    let js = std::fs::read_to_string(root.join("src/web/assets/app.js")).unwrap();
+    assert!(css.contains("grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));"));
+    assert!(css.contains("#page-remote { position: relative;"));
+    assert!(js.contains("event.key === \"Escape\" && remoteSheetKind"));
+    // The select overlay covers the whole row (W1), the name and reset
+    // controls sit above it.
+    assert!(css.contains("max-width: none;\n  min-width: 0;\n  height: 100%;"));
+    assert!(css.contains(".set-name-btn { position: relative; z-index: 2;"));
+}

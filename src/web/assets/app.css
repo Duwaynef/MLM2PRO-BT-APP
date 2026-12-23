@@ -35,6 +35,10 @@
   --safe-left: env(safe-area-inset-left, 0px);
   /* The fixed bottom bar's height: the body pads the content clear of it. */
   --tabbar: 62px;
+  /* This device's text size (Settings → This Phone → Text size): app.js sets
+     the factor from this browser's own store; every plain px font-size is
+     multiplied by it. */
+  --font-scale: 1;
   /* Content colours the theme does not own: the video letterbox and the
      ink drawn over it. Everything else below derives from the palette. */
   --video-bg: #000000;
@@ -71,7 +75,7 @@ html, body {
   background: var(--surface);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 16px;
+  font-size: calc(16px * var(--font-scale));
   touch-action: manipulation;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
@@ -138,10 +142,10 @@ html.page-locked { overflow: hidden; overscroll-behavior: none; }
 }
 
 h1, h2, h3, p, dl, dd { margin: 0; }
-h1 { color: var(--strong); font-size: 24px; line-height: 1.15; }
-h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
-.lead { margin: 8px 0 16px; font-size: 16px; }
-.weak { color: var(--muted); font-size: 13px; }
+h1 { color: var(--strong); font-size: calc(24px * var(--font-scale)); line-height: 1.15; }
+h2 { color: var(--strong); font-size: calc(18px * var(--font-scale)); line-height: 1.2; }
+.lead { margin: 8px 0 16px; font-size: calc(16px * var(--font-scale)); }
+.weak { color: var(--muted); font-size: calc(13px * var(--font-scale)); }
 
 /* ── The bottom bar, on every page and every shape: icons with labels, and
    the Home cards' level as a fourth item (Full / Compact / Dots, a
@@ -180,7 +184,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 16px;
+  font-size: calc(16px * var(--font-scale));
   font-weight: 650;
   cursor: pointer;
 }
@@ -194,7 +198,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   stroke-linejoin: round;
 }
 .tab.selected { color: var(--accent); }
-.tab-label { font-size: 11px; font-weight: 500; }
+.tab-label { font-size: calc(11px * var(--font-scale)); font-weight: 500; }
 /* The level button shows the level in force and cycles on tap. */
 .card-level-button { flex: 1 1 0; }
 
@@ -218,10 +222,10 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 /* The head's video buttons share the title line, right-aligned; they wrap
    under the title when the line is too narrow for them. */
 #last-videos { flex-wrap: wrap; justify-content: flex-end; min-width: 0; margin-left: auto; }
-.card-head h2 { font-size: 17px; margin: 0; }
+.card-head h2 { font-size: calc(17px * var(--font-scale)); margin: 0; }
 /* Unavailable video: name and a small "no video" on one line. */
 .video-btn { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
-.video-btn small.no-video { font-size: 11px; font-weight: 650; opacity: 0.75; margin-left: 6px; }
+.video-btn small.no-video { font-size: calc(11px * var(--font-scale)); font-weight: 650; opacity: 0.75; margin-left: 6px; }
 /* Recent shots below Last Shot only where there is room (tablet-sized); the
    list scrolls inside its card so the tiles keep the height they grew into. */
 #home-recent-card { display: none; }
@@ -241,7 +245,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   padding: 8px 12px;
   margin-bottom: 8px;
   color: var(--video-ink);
-  font-size: 17px;
+  font-size: calc(17px * var(--font-scale));
   font-weight: 750;
   letter-spacing: 0.02em;
   background: var(--idle);
@@ -269,7 +273,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   border-radius: 8px;
   background: var(--card);
   color: var(--strong);
-  font-size: 14px;
+  font-size: calc(14px * var(--font-scale));
   line-height: 1.4;
 }
 #boot { color: var(--muted); }
@@ -297,7 +301,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--strong);
-  font-size: 12px;
+  font-size: calc(12px * var(--font-scale));
   font-weight: 650;
   padding: 3px 9px;
   white-space: nowrap;
@@ -315,7 +319,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
 .pill.warn { background: var(--warn); border-color: var(--warn); color: var(--state-ink); }
 
 .button-row { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
-.button-row.small .button { min-height: 44px; font-size: 16px; padding: 6px 12px; }
+.button-row.small .button { min-height: 44px; font-size: calc(16px * var(--font-scale)); padding: 6px 12px; }
 
 .button {
   min-height: 44px;
@@ -325,7 +329,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   background: var(--button);
   color: var(--strong);
   font: inherit;
-  font-size: 16px;
+  font-size: calc(16px * var(--font-scale));
   font-weight: 650;
   padding: 8px 14px;
   cursor: pointer;
@@ -374,7 +378,7 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
 }
-.metric-label { color: var(--muted); font-size: 12px; }
+.metric-label { color: var(--muted); font-size: calc(12px * var(--font-scale)); }
 /* The value centres in the space under its label instead of hugging it, and
    grows with the tile where there is room. */
 .metric-value {
@@ -452,27 +456,35 @@ h2 { color: var(--strong); font-size: 18px; line-height: 1.2; }
   border-top: 1px solid var(--border);
 }
 .shot-details[hidden] { display: none; }
-.detail-item { display: flex; justify-content: space-between; gap: 6px; font-size: 13px; }
+.detail-item { display: flex; justify-content: space-between; gap: 6px; font-size: calc(13px * var(--font-scale)); }
 .detail-label { color: var(--muted); overflow-wrap: anywhere; }
 .detail-value { color: var(--strong); font-weight: 650; white-space: nowrap; }
 .shot-main { min-width: 0; display: flex; align-items: center; gap: 10px; }
 .club-pill {
   flex: 0 0 auto; min-width: 38px; text-align: center; padding: 4px 8px;
   border-radius: 999px; border: 1px solid var(--border);
-  color: var(--strong); font-size: 14px; font-weight: 750;
+  color: var(--strong); font-size: calc(14px * var(--font-scale)); font-weight: 750;
 }
-.shot-stats { display: flex; flex-wrap: wrap; gap: 2px 14px; min-width: 0; }
+.shot-stats {
+  /* The values share the row's whole width, so a row never sits in the left
+     third with the rest empty. */
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+  gap: 4px 14px;
+  min-width: 0;
+}
 .shot-stat { display: flex; flex-direction: column; line-height: 1.2; white-space: nowrap; }
-.shot-stat-label { color: var(--muted); font-size: 11px; }
-.shot-stat-value { color: var(--strong); font-size: 15px; font-weight: 700; }
-.shot-meta { grid-column: 1 / -1; color: var(--muted); font-size: 13px; padding-top: 6px; border-top: 1px solid var(--border); }
+.shot-stat-label { color: var(--muted); font-size: calc(11px * var(--font-scale)); }
+.shot-stat-value { color: var(--strong); font-size: calc(15px * var(--font-scale)); font-weight: 700; }
+.shot-meta { grid-column: 1 / -1; color: var(--muted); font-size: calc(13px * var(--font-scale)); padding-top: 6px; border-top: 1px solid var(--border); }
 .shot-meta[hidden] { display: none; }
-.shot-videos { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.shot-videos { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; min-width: 0; }
 /* The buttons grow with their content (app.js gives both the widest one's
    width); wrapping stacks them instead of pushing text out of the card. */
 .video-row .button { flex: 0 0 auto; justify-content: center; }
 
-.field-label { display: block; color: var(--muted); font-size: 13px; margin: 10px 0 5px; }
+.field-label { display: block; color: var(--muted); font-size: calc(13px * var(--font-scale)); margin: 10px 0 5px; }
 
 /* Form controls: >=16px text so Safari does not zoom on focus. */
 input[type="text"], input[type="number"], input[type="password"], select, textarea {
@@ -483,16 +495,16 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
   background: var(--panel);
   color: var(--strong);
   font: inherit;
-  font-size: 16px;
+  font-size: calc(16px * var(--font-scale));
   padding: 6px 10px;
 }
 
-#pair-code { text-align: center; font-size: 26px; letter-spacing: 0.18em; font-weight: 750; margin-bottom: 12px; }
+#pair-code { text-align: center; font-size: calc(26px * var(--font-scale)); letter-spacing: 0.18em; font-weight: 750; margin-bottom: 12px; }
 
 /* The state colours as text follow the contrast level's floor (the
    desktop's own rule): the read model carries the lifted colour, and the
    plain one is the fallback where it is missing. */
-.message { min-height: 20px; color: var(--warn-text, var(--warn)); font-size: 14px; margin-top: 8px; overflow-wrap: anywhere; }
+.message { min-height: 20px; color: var(--warn-text, var(--warn)); font-size: calc(14px * var(--font-scale)); margin-top: 8px; overflow-wrap: anywhere; }
 .message:empty { display: none; }
 
 /* A row of the settings pages: name on the left, the control on the right —
@@ -507,13 +519,13 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
   padding: 8px 14px;
 }
 .setting-row + .setting-row { border-top: 1px solid var(--border); }
-.setting-row label { color: var(--strong); font-size: 16px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.setting-row label { color: var(--strong); font-size: calc(16px * var(--font-scale)); flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .setting-row select { width: auto; max-width: 62%; min-width: 0; }
 .setting-row input { width: 120px; min-width: 0; }
 .check-row { display: flex; align-items: center; gap: 8px; min-height: 44px; }
 .check-row input { width: 24px; height: 24px; }
-.check-row label, .check-row span { font-size: 16px; color: var(--strong); }
-.setting-note { grid-column: 1 / -1; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.check-row label, .check-row span { font-size: calc(16px * var(--font-scale)); color: var(--strong); }
+.setting-note { grid-column: 1 / -1; color: var(--muted); font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }
 
 /* The HTTPS handoff: one button on its own line under the row it belongs
    to (the rows are flex now, so a full flex basis is the full row), with
@@ -565,7 +577,7 @@ input[type="checkbox"]:checked::after {
   color: var(--video-ink);
   border-radius: 10px;
   padding: 10px 14px;
-  font-size: 15px;
+  font-size: calc(15px * var(--font-scale));
   font-weight: 650;
   box-shadow: 0 4px 18px color-mix(in srgb, var(--video-bg) 50%, transparent);
 }
@@ -637,7 +649,7 @@ video {
   border-radius: 10px;
   background: color-mix(in srgb, var(--video-bg) 55%, transparent);
   color: var(--video-ink);
-  font-size: 14px;
+  font-size: calc(14px * var(--font-scale));
 }
 .video-x {
   position: absolute;
@@ -650,7 +662,7 @@ video {
   border-radius: 10px;
   background: color-mix(in srgb, var(--video-bg) 55%, transparent);
   color: var(--video-ink);
-  font-size: 20px;
+  font-size: calc(20px * var(--font-scale));
   line-height: 1;
 }
 .video-bottom {
@@ -718,7 +730,7 @@ video {
   min-width: 4ch;
   text-align: right;
   color: var(--muted);
-  font-size: 12px;
+  font-size: calc(12px * var(--font-scale));
   font-variant-numeric: tabular-nums;
 }
 .video-controls {
@@ -775,7 +787,7 @@ video {
   background: transparent;
   color: var(--strong);
   padding: 4px 14px;
-  font-size: 14px;
+  font-size: calc(14px * var(--font-scale));
   font-weight: 650;
 }
 .segmented .button:hover { background: var(--hover); }
@@ -891,7 +903,7 @@ video {
 }
 
 .transport { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
-.frame-label { display: block; color: var(--muted); font-size: 13px; margin: 10px 0 3px; }
+.frame-label { display: block; color: var(--muted); font-size: calc(13px * var(--font-scale)); margin: 10px 0 3px; }
 /* The UA margin on ranges would push a 100%-wide slider past the card. */
 input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: var(--accent); }
 
@@ -906,7 +918,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
 @media (min-width: 700px) and (orientation: portrait) {
   .last-shot .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   /* The four monitor buttons stay on one row at tablet-portrait widths. */
-  .button-row.small .button { flex: 1 1 0; min-width: 0; padding: 6px 4px; font-size: 14px; }
+  .button-row.small .button { flex: 1 1 0; min-width: 0; padding: 6px 4px; font-size: calc(14px * var(--font-scale)); }
 }
 /* Three cards in two columns: Putting takes the whole second row instead of
    leaving an empty cell beside it. */
@@ -932,11 +944,11 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
      margins and the grid gap used to add together. */
   .grid { gap: 10px; margin-bottom: 10px; }
   /* Compact, coloured status lines. */
-  .status-banner { font-size: 13px; padding: 4px 8px; margin-bottom: 5px; }
+  .status-banner { font-size: calc(13px * var(--font-scale)); padding: 4px 8px; margin-bottom: 5px; }
   .pills { gap: 5px; }
   .button-row.small { gap: 6px; }
   /* Buttons wrap in one or two rows, never stacked full-width. */
-  .button-row.small .button { flex: 1 1 auto; min-width: 0; padding: 6px 8px; font-size: 15px; }
+  .button-row.small .button { flex: 1 1 auto; min-width: 0; padding: 6px 8px; font-size: calc(15px * var(--font-scale)); }
   /* Last Shot stays the focus: 2x4 tiles, big numbers, no scroll for the key rows.
      The row floor keeps a tile a readable one-line tile when the page is short:
      below it the grid would crush the tiles into slivers no layout can save. */
@@ -947,15 +959,16 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
      roomy page still fits without scrolling. */
   #page-home > .grid, #page-home > .last-shot { flex-shrink: 0; }
   .metric { padding: 5px 7px; }
-  .metric-label { font-size: 11px; }
+  .metric-label { font-size: calc(11px * var(--font-scale)); }
   .tab { flex: 1 1 0; min-height: 46px; padding: 8px 4px; }
-  .card-level-button { font-size: 13px; padding: 6px 8px; }
+  .card-level-button { font-size: calc(13px * var(--font-scale)); padding: 6px 8px; }
   .shot-row { grid-template-columns: minmax(0, 1fr); }
   .shot-videos { justify-content: flex-start; }
+  .shot-videos > * { flex: 1 1 0; min-width: 0; }
   .setting-row { grid-template-columns: minmax(0, 1fr); }
   /* The equal-width video buttons stay on one line at phone widths. */
-  #last-videos .video-btn { font-size: 13px; padding: 6px 8px; }
-  .video-btn small.no-video { font-size: 10px; margin-left: 4px; }
+  #last-videos .video-btn { font-size: calc(13px * var(--font-scale)); padding: 6px 8px; }
+  .video-btn small.no-video { font-size: calc(10px * var(--font-scale)); margin-left: 4px; }
   /* The key tiles stay clear of the fixed tab bar. */
   .last-shot .card-head { margin-bottom: 4px; }
   .last-shot .metrics { gap: 4px; }
@@ -974,16 +987,16 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   .card { padding: 8px; margin-bottom: 8px; }
   /* Three cards side by side: one row, so Last Shot keeps the screen. */
   .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 6px; }
-  .status-banner { font-size: 13px; padding: 3px 8px; margin-bottom: 4px; }
+  .status-banner { font-size: calc(13px * var(--font-scale)); padding: 3px 8px; margin-bottom: 4px; }
   .pills { gap: 4px; }
-  .pill { font-size: 11px; padding: 2px 7px; }
+  .pill { font-size: calc(11px * var(--font-scale)); padding: 2px 7px; }
   .button-row.small { gap: 5px; }
   /* Slim buttons, one row of four where possible, still 44px targets. */
-  .button-row.small .button { min-height: 44px; padding: 4px 6px; font-size: 13px; flex: 1 1 0; min-width: 0; }
+  .button-row.small .button { min-height: 44px; padding: 4px 6px; font-size: calc(13px * var(--font-scale)); flex: 1 1 0; min-width: 0; }
   /* Slimmer chrome so the key tiles stay above the fold. */
   .card { padding: 6px; margin-bottom: 5px; }
   .card-head { margin-bottom: 3px; }
-  .card-head h2 { font-size: 14px; }
+  .card-head h2 { font-size: calc(14px * var(--font-scale)); }
   .status-banner { margin-bottom: 3px; }
   .last-shot .card-head { margin-bottom: 2px; }
   /* Last Shot wins the space the cards do not use, but never shrinks below
@@ -999,12 +1012,12 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   }
   .metric { padding: 3px 6px; }
   .metric-value { line-height: 1; font-size: clamp(18px, min(16cqw, 10vh), 40px); }
-  .metric-label { font-size: 9px; }
-  .metric-unit { font-size: 11px; }
+  .metric-label { font-size: calc(9px * var(--font-scale)); }
+  .metric-unit { font-size: calc(11px * var(--font-scale)); }
   /* The bar stays at the bottom, slimmer: icons inline beside the labels. */
   .tab { min-height: 40px; padding: 4px 8px; flex-direction: row; }
   .tab svg { width: 20px; height: 20px; }
-  .card-level-button { font-size: 13px; }
+  .card-level-button { font-size: calc(13px * var(--font-scale)); }
 }
 
 /* The video window's own layout lives above (.video-modal): the whole
@@ -1021,7 +1034,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   .card { padding: 7px; margin-bottom: 7px; }
   .metric { padding: 4px 6px; }
   .metric-value { font-size: clamp(18px, min(24cqw, 9vh), 40px); }
-  .status-banner { font-size: 12px; padding: 3px 7px; }
+  .status-banner { font-size: calc(12px * var(--font-scale)); padding: 3px 7px; }
 }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
@@ -1050,7 +1063,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
 
 /* The pairing code: big, centred digits on the numeric keypad. */
 #pair-code {
-  font-size: 26px;
+  font-size: calc(26px * var(--font-scale));
   letter-spacing: 6px;
   text-align: center;
 }
@@ -1067,7 +1080,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   border-radius: 10px;
   background: var(--panel);
   color: var(--text);
-  font-size: 16px;
+  font-size: calc(16px * var(--font-scale));
 }
 .settings-form {
   display: grid;
@@ -1095,7 +1108,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   color: var(--text);
   font: inherit;
   font-weight: 700;
-  font-size: 16px;
+  font-size: calc(16px * var(--font-scale));
   text-align: left;
   cursor: pointer;
 }
@@ -1103,13 +1116,13 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   width: 14px;
   flex: 0 0 auto;
   color: var(--muted);
-  font-size: 13px;
+  font-size: calc(13px * var(--font-scale));
 }
 .section-count {
   margin-left: auto;
   color: var(--muted);
   font-weight: 600;
-  font-size: 13px;
+  font-size: calc(13px * var(--font-scale));
 }
 .section-body { padding: 4px 2px 8px; }
 .setting-row.wide {
@@ -1140,7 +1153,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   flex: 1 1 auto;
   min-width: 0;
   color: var(--strong);
-  font-size: 15px;
+  font-size: calc(15px * var(--font-scale));
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -1148,13 +1161,13 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   min-height: 38px;
   min-width: 42px;
   flex: 0 0 auto;
-  font-size: 15px;
+  font-size: calc(15px * var(--font-scale));
 }
 .reset-button {
   min-height: 38px;
   margin-top: 6px;
   justify-self: start;
-  font-size: 14px;
+  font-size: calc(14px * var(--font-scale));
 }
 
 /* ── App update (K5): the card's notes and the full-screen progress ─────── */
@@ -1163,7 +1176,7 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--panel);
-  font-size: 13px;
+  font-size: calc(13px * var(--font-scale));
   line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1193,11 +1206,11 @@ input[type="range"] { width: 100%; margin: 0; min-height: 44px; accent-color: va
 }
 .update-overlay-card h2 {
   margin: 0 0 10px;
-  font-size: 18px;
+  font-size: calc(18px * var(--font-scale));
 }
 .update-overlay-card p {
   margin: 0 0 14px;
-  font-size: 14px;
+  font-size: calc(14px * var(--font-scale));
   min-height: 20px;
 }
 .update-bar {
@@ -1249,7 +1262,7 @@ html[data-level="high"] :focus-visible { outline-color: var(--border); outline-w
 input:disabled, select:disabled, textarea:disabled { opacity: 0.45; cursor: default; }
 .device-note {
   color: var(--muted);
-  font-size: 12px;
+  font-size: calc(12px * var(--font-scale));
   line-height: 1.4;
   margin: 2px 0 10px;
   overflow-wrap: anywhere;
@@ -1267,7 +1280,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.45; cursor: defa
 
 /* The arrow by the name: only where the name is tappable — on the page, not
    inside the popup (the card outside .grid keeps the base rule's hidden). */
-.card-arrow { display: none; margin-left: 6px; color: var(--muted); font-size: 13px; }
+.card-arrow { display: none; margin-left: 6px; color: var(--muted); font-size: calc(13px * var(--font-scale)); }
 html[data-cards="compact"] .grid .card-arrow { display: inline; }
 html[data-cards="compact"] .grid .button-row.small,
 html[data-cards="compact"] .grid .choices { display: none; }
@@ -1302,7 +1315,7 @@ html[data-cards="dots"] .card-dots {
   background: transparent;
   color: var(--strong);
   font: inherit;
-  font-size: 13px;
+  font-size: calc(13px * var(--font-scale));
   font-weight: 650;
   cursor: pointer;
 }
@@ -1347,7 +1360,7 @@ html[data-cards="dots"] .card-dots {
   border-radius: 10px;
   background: color-mix(in srgb, var(--video-bg) 35%, transparent);
   color: var(--video-ink);
-  font-size: 18px;
+  font-size: calc(18px * var(--font-scale));
   line-height: 1;
   cursor: pointer;
 }
@@ -1419,21 +1432,21 @@ html[data-cards="dots"] .card-dots {
   border-radius: 0;
   background: transparent;
   color: var(--text);
-  font-size: 16px;
+  font-size: calc(16px * var(--font-scale));
 }
 .settings-search-wrap .settings-search:focus { outline: none; }
 
 /* The list and the page rows. */
 .set-gap { height: 10px; }
 .set-head {
-  font-size: 13px;
+  font-size: calc(13px * var(--font-scale));
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.4px;
   padding: 18px 16px 6px;
 }
 .set-group { background: var(--card); border-radius: 12px; overflow: hidden; }
-.set-foot { font-size: 13px; color: var(--muted); padding: 7px 16px 0; overflow-wrap: anywhere; }
+.set-foot { font-size: calc(13px * var(--font-scale)); color: var(--muted); padding: 7px 16px 0; overflow-wrap: anywhere; }
 .set-row {
   display: flex;
   flex-wrap: wrap;
@@ -1446,7 +1459,7 @@ html[data-cards="dots"] .card-dots {
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 16px;
+  font-size: calc(16px * var(--font-scale));
   text-align: left;
   cursor: pointer;
 }
@@ -1478,20 +1491,20 @@ html[data-cards="dots"] .card-dots {
 .set-name { color: var(--strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .set-sub {
   display: block;
-  font-size: 13px;
+  font-size: calc(13px * var(--font-scale));
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.set-chev { color: var(--muted); font-size: 22px; line-height: 1; margin-left: auto; }
+.set-chev { color: var(--muted); font-size: calc(22px * var(--font-scale)); line-height: 1; margin-left: auto; }
 .set-row-name { flex: 1; min-width: 0; color: var(--strong); overflow-wrap: break-word; }
-.set-note { flex-basis: 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.set-note { flex-basis: 100%; color: var(--muted); font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }
 /* The compact locked / HTTPS-only row: the short reason on the right. */
-.set-locked { margin-left: auto; color: var(--muted); font-size: 14px; }
+.set-locked { margin-left: auto; color: var(--muted); font-size: calc(14px * var(--font-scale)); }
 .set-plain {
   color: var(--muted);
-  font-size: 15px;
+  font-size: calc(15px * var(--font-scale));
   display: block;
   min-width: 0;
   overflow: hidden;
@@ -1504,7 +1517,7 @@ html[data-cards="dots"] .card-dots {
   border: 0;
   color: var(--accent);
   font: inherit;
-  font-size: 15px;
+  font-size: calc(15px * var(--font-scale));
   min-height: 44px;
   min-width: 44px;
   cursor: pointer;
@@ -1547,6 +1560,10 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   position: absolute;
   inset: 0;
   width: 100%;
+  /* The plain row rule caps a select at 62%: the overlay must cover the
+     whole row, or the value and the chevron on the right do nothing. */
+  max-width: none;
+  min-width: 0;
   height: 100%;
   opacity: 0;
   border: 0;
@@ -1565,7 +1582,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   max-width: 55%;
   min-width: 0;
   color: var(--muted);
-  font-size: 15px;
+  font-size: calc(15px * var(--font-scale));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1576,14 +1593,14 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   flex: none;
   margin-left: 6px;
   color: var(--muted);
-  font-size: 15px;
+  font-size: calc(15px * var(--font-scale));
   white-space: nowrap;
 }
 .set-chev-pick {
   flex: none;
   margin-left: 6px;
   color: var(--muted);
-  font-size: 9px;
+  font-size: calc(9px * var(--font-scale));
   line-height: 1.2;
   display: flex;
   flex-direction: column;
@@ -1651,7 +1668,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   background: transparent;
   border: 0;
   color: var(--accent);
-  font-size: 20px;
+  font-size: calc(20px * var(--font-scale));
   line-height: 1;
   cursor: pointer;
   flex: none;
@@ -1669,7 +1686,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 14px;
+  font-size: calc(14px * var(--font-scale));
   cursor: pointer;
   min-height: 40px;
 }
@@ -1693,7 +1710,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   border-radius: 50%;
   border: 0;
   color: var(--on-accent);
-  font-size: 17px;
+  font-size: calc(17px * var(--font-scale));
   line-height: 1;
   font-weight: 700;
   flex: none;
@@ -1715,7 +1732,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   min-width: 44px;
   padding: 2px 10px;
   font: inherit;
-  font-size: 13px;
+  font-size: calc(13px * var(--font-scale));
   cursor: pointer;
   flex: none;
 }
@@ -1724,7 +1741,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   background: transparent;
   border: 0;
   color: var(--muted);
-  font-size: 20px;
+  font-size: calc(20px * var(--font-scale));
   line-height: 1;
   min-width: 44px;
   min-height: 44px;
@@ -1743,7 +1760,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   border: 0;
   color: var(--accent);
   font: inherit;
-  font-size: 17px;
+  font-size: calc(17px * var(--font-scale));
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1752,8 +1769,8 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   cursor: pointer;
   flex: none;
 }
-.settings-back-arrow { font-size: 28px; font-weight: 300; margin-top: -4px; }
-.settings-title { flex: 1; text-align: center; color: var(--strong); font-size: 22px; }
+.settings-back-arrow { font-size: calc(28px * var(--font-scale)); font-weight: 300; margin-top: -4px; }
+.settings-title { flex: 1; text-align: center; color: var(--strong); font-size: calc(22px * var(--font-scale)); }
 
 /* Short landscape: compact rows, the summaries hidden. */
 @media (orientation: landscape) and (max-height: 500px) {
@@ -1763,14 +1780,17 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   #settings-list .set-sub { display: none; }
   .set-icon { width: 26px; height: 26px; }
   .settings-nav { min-height: 44px; }
-  .settings-title { font-size: 19px; }
+  .settings-title { font-size: calc(19px * var(--font-scale)); }
 }
 
 /* ── The Remote tab ──────────────────────────────────────────────────────
    The mockup's rules: the cards fill their area (the aim pad a strip at
    the bottom upright, the right half sideways), theme colours only, the
    safe areas on all four sides, and the sheet edits one card. */
-#page-remote { overflow: hidden; display: flex; flex-direction: column; padding: 0; }
+/* position: relative makes the sheet (absolute, inset 0) fill THIS page —
+   below the safe-area padding, above the tab bar. Without it the sheet
+   covered the whole viewport and its Back/Done bar sat under the notch. */
+#page-remote { position: relative; overflow: hidden; display: flex; flex-direction: column; padding: 0; }
 .remote-top {
   /* The body already carries the safe areas and the tab bar: adding them
      here again doubled the insets and pushed the cards off the screen. */
@@ -1791,7 +1811,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
 .remote-btn.fill { background: var(--accent); color: var(--on-accent); border-radius: 10px; padding: 8px 16px; }
 .remote-notice {
   margin: 0 calc(14px + var(--safe-right)) 8px calc(14px + var(--safe-left));
-  font-size: 12px; border: 1px solid var(--warn); color: var(--warn);
+  font-size: calc(12px * var(--font-scale)); border: 1px solid var(--warn); color: var(--warn);
   border-radius: 10px; padding: 7px 10px; flex: none;
 }
 .remote-body {
@@ -1799,13 +1819,13 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   padding: 0 14px 8px 14px;
   overflow: hidden; position: relative;
 }
-.remote-off { margin: auto; text-align: center; color: var(--muted); font-size: 14px; padding: 20px; }
+.remote-off { margin: auto; text-align: center; color: var(--muted); font-size: calc(14px * var(--font-scale)); padding: 20px; }
 /* Upright: the groups fill the column; the aim pad sits last and taller. */
 .remote-fit { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .remote-g { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .remote-g.aim { flex: 3.1; }
 .remote-head {
-  font-size: 12px; color: var(--muted); text-transform: uppercase;
+  font-size: calc(12px * var(--font-scale)); color: var(--muted); text-transform: uppercase;
   letter-spacing: .5px; margin: 6px 2px 4px; flex: none;
 }
 .remote-grid {
@@ -1824,7 +1844,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
 .rcard {
   background: var(--card); border: 0; border-radius: 14px; padding: 0;
   display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 4px; font: inherit; font-size: 12px; color: var(--strong);
+  gap: 4px; font: inherit; font-size: calc(12px * var(--font-scale)); color: var(--strong);
   position: relative; text-align: center; min-width: 0; cursor: pointer;
   touch-action: none; overflow: hidden;
 }
@@ -1838,7 +1858,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
 .rcard.ok svg { color: var(--ok); }
 .rcard.warn svg { color: var(--warn); }
 .rcard .rc-tag {
-  position: absolute; top: 5px; right: 7px; font-size: 9px;
+  position: absolute; top: 5px; right: 7px; font-size: calc(9px * var(--font-scale));
   color: var(--muted); text-transform: uppercase;
 }
 .rcard.changed:before {
@@ -1866,13 +1886,13 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
      padding — never a column crammed at the card bottom. */
   .rcard {
     flex-direction: row; align-items: center; justify-content: center;
-    gap: 4px; padding: 4px 6px; font-size: 9px; line-height: 1.2;
+    gap: 4px; padding: 4px 6px; font-size: calc(9px * var(--font-scale)); line-height: 1.2;
   }
   .rcard svg { width: 14px; height: 14px; }
   .rcard .rc-lbl { padding: 0; }
   .rcard .rc-lbl { padding: 0 2px; }
-  .rcard .rc-tag { font-size: 8px; top: 3px; right: 4px; }
-  .remote-head { margin: 2px 2px 1px; font-size: 9px; line-height: 1.2; }
+  .rcard .rc-tag { font-size: calc(8px * var(--font-scale)); top: 3px; right: 4px; }
+  .remote-head { margin: 2px 2px 1px; font-size: calc(9px * var(--font-scale)); line-height: 1.2; }
 }
 /* The sheet: a full-screen editor over the page. */
 .remote-sheet {
@@ -1895,15 +1915,15 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
 .remote-row .rc-val { color: var(--muted); display: flex; align-items: center; gap: 8px; }
 .remote-row .rc-val button { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 4px 2px; }
 .remote-row .rc-val .rc-dim { color: var(--muted); }
-.remote-seg { display: flex; background: var(--button); border-radius: 10px; padding: 3px; font-size: 13px; }
+.remote-seg { display: flex; background: var(--button); border-radius: 10px; padding: 3px; font-size: calc(13px * var(--font-scale)); }
 .remote-seg button { border: 0; background: transparent; color: var(--text); font: inherit; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
 .remote-seg button.on { background: var(--card); font-weight: 600; color: var(--strong); }
 .remote-dots { display: flex; gap: 8px; align-items: center; }
 .remote-dot { width: 20px; height: 20px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; }
 .remote-dot.sel { outline: 2px solid var(--strong); outline-offset: 2px; }
-.remote-note { font-size: 12px; color: var(--muted); padding: 0 6px 10px; }
+.remote-note { font-size: calc(12px * var(--font-scale)); color: var(--muted); padding: 0 6px 10px; }
 .remote-icons { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
-.remote-icons .rcard { height: 62px; font-size: 10px; }
+.remote-icons .rcard { height: 62px; font-size: calc(10px * var(--font-scale)); }
 /* The layout picker: one row per layout, the mark at the right. */
 .remote-li {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1929,13 +1949,16 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   text-align: left; cursor: pointer; padding: 0; margin: 0;
   min-height: 44px; display: flex; align-items: center;
 }
+/* Above the row's transparent select (z-index 1): the name opens its note. */
+.set-name-btn { position: relative; z-index: 2; flex: 0 1 auto; max-width: 60%; margin-right: auto; }
 .set-name-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .set-reset-line {
+  position: relative; z-index: 2; /* above the row's transparent select */
   flex-basis: 100%; display: flex; align-items: center;
   justify-content: space-between; gap: 10px;
   padding: 6px 2px 8px 0; border-top: 1px solid var(--border);
 }
-.set-reset-default { color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+.set-reset-default { color: var(--muted); font-size: calc(14px * var(--font-scale)); overflow-wrap: anywhere; }
 .set-reset-btn {
   background: none; border: 0; color: var(--accent); font: inherit;
   cursor: pointer; min-height: 44px; padding: 4px 10px; flex: none;

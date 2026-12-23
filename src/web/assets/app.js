@@ -1397,6 +1397,8 @@ function renderSettingsResults(host, query) {
     ["Theme", "This Phone", "this-phone"],
     ["Dark or light", "This Phone", "this-phone"],
     ["Contrast", "This Phone", "this-phone"],
+    ["Text size", "This Phone", "this-phone"],
+    ["Font size", "This Phone", "this-phone"],
     ["Last Shot values", "This Phone", "device-lastshot-values"],
     ["Shot rows", "This Phone", "device-table-values"],
     ["Automatic videos", "This Phone", "this-phone"],
@@ -1454,8 +1456,15 @@ function applySettingsPanes() {
 }
 
 function openSettingsPage(id, push) {
+  // Only the step from the list into a page pushes a history entry; going
+  // deeper rewrites that one entry, so the browser's Back (and the swipe)
+  // leaves Settings in one step and never replays the menus visited.
+  const fromList = settingsView === null;
   settingsView = id;
-  if (push) history.pushState({ mlm2proSettings: id }, "");
+  if (push) {
+    if (fromList) history.pushState({ mlm2proSettings: id }, "");
+    else history.replaceState({ mlm2proSettings: id }, "");
+  }
   renderSettingsTab();
 }
 
@@ -1483,14 +1492,18 @@ window.addEventListener("popstate", (event) => {
 
 $("settings-back").addEventListener("click", () => {
   if (settingsView === null) return;
-  const page = pageById(settingsView);
-  const back = page && page.parent ? page.parent : null;
-  if (back === null && settingsView !== null) {
-    // A top-level page: the entry the open pushed goes with the Back.
-    history.back();
+  const current = pageById(settingsView);
+  const parent = current && current.parent ? pageById(current.parent) : null;
+  // One level up: the parent page, never the browser's history.
+  if (parent) {
+    settingsHighlight = null;
+    openSettingsPage(parent.id, true);
     return;
   }
-  history.back();
+  // A top-level page: back to the list. The entry the open pushed goes with
+  // it (when it is still the current one), so the browser's Back stays even.
+  if (history.state && history.state.mlm2proSettings !== undefined) history.back();
+  else closeSettingsPage();
 });
 
 function renderSettingsTab() {
@@ -1974,6 +1987,17 @@ for (const button of document.querySelectorAll("#setting-auto-videos-angle-row b
 // strict CSP stays as strict as it was and every name goes in through
 // textContent only.
 
+// This device's text size: a factor in the --font-scale CSS variable that
+// every plain px font-size in app.css is multiplied by. Stored in this
+// browser's look entry like the theme; no PC setting, no specs row.
+const FONT_SIZES = [
+  { id: "90", label: "Small", scale: 0.9 },
+  { id: "100", label: "Default", scale: 1 },
+  { id: "115", label: "Large", scale: 1.15 },
+  { id: "130", label: "Larger", scale: 1.3 },
+  { id: "150", label: "Largest", scale: 1.5 },
+];
+
 const DEVICE_LOOK_KEY = "mlm2pro-device-look";
 const DEVICE_PAINT_KEY = "mlm2pro-device-paint";
 // This device's own display choices: which Last Shot values show, in which
@@ -2044,10 +2068,16 @@ function deviceLook() {
       dark: raw && raw.dark === "light" ? "light" : "dark",
       level: raw && typeof raw.level === "string" ? raw.level : "auto",
       style: raw && typeof raw.style === "string" ? raw.style : "pc",
+      size: raw && FONT_SIZES.some((s) => s.id === raw.size) ? raw.size : "100",
     };
   } catch {
-    return { theme: "pc", dark: "dark", level: "auto", style: "pc" };
+    return { theme: "pc", dark: "dark", level: "auto", style: "pc", size: "100" };
   }
+}
+
+function applyFontScale() {
+  const pick = FONT_SIZES.find((s) => s.id === deviceLook().size) || FONT_SIZES[1];
+  document.documentElement.style.setProperty("--font-scale", String(pick.scale));
 }
 
 // The six design style presets: the page's `data-style` values, in the
@@ -2249,6 +2279,11 @@ function renderDeviceLook() {
     look.style = "pc";
     saveDeviceLook(look);
   }
+  const sizeSelect = $("device-fontsize");
+  if (sizeSelect.options.length === 0) {
+    rebuildSelect(sizeSelect, FONT_SIZES.map((s) => ({ value: s.id, label: s.label })));
+  }
+  sizeSelect.value = look.size;
   themeSelect.value = look.theme;
   contrastSelect.value = look.level;
   $("device-style").value = look.style;
@@ -2264,6 +2299,7 @@ function renderDeviceLook() {
     ["device-dark", "device-dark-value"],
     ["device-contrast", "device-contrast-value"],
     ["device-style", "device-style-value"],
+    ["device-fontsize", "device-fontsize-value"],
   ]) {
     const sel = $(selId);
     const val = $(valId);
@@ -2296,6 +2332,18 @@ $("device-style").addEventListener("change", () => {
   renderDeviceLook();
   applyLook();
 });
+$("device-fontsize").addEventListener("change", () => {
+  const next = deviceLook();
+  next.size = $("device-fontsize").value;
+  saveDeviceLook(next);
+  renderDeviceLook();
+  applyFontScale();
+  // Text measured at the old size: fit the tiles and rows again.
+  reEqualVideos();
+  fitRecentList();
+  fitMetricTiles();
+});
+applyFontScale();
 $("device-contrast").addEventListener("change", () => {
   const next = deviceLook();
   next.level = $("device-contrast").value;
@@ -4211,6 +4259,14 @@ function remoteDragEnd(ev) {
 }
 
 // ── the sheets ──────────────────────────────────────────────────────────────
+
+// Escape closes the open sheet, like Back and Done.
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && remoteSheetKind && page === "remote") {
+    event.preventDefault();
+    remoteSheetClose();
+  }
+});
 
 function remoteSheetClose() {
   remoteSheetKind = null;
