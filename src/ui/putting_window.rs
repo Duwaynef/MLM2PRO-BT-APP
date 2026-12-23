@@ -6,8 +6,10 @@ use crate::putting_tracker::{NativePuttingConfig, NativePuttingTracker, TrackerS
 use crate::state::SharedContext;
 use crate::ui::ball_picker::BallPicker;
 use crate::ui::camera_controls::CameraControlsPanel;
+use crate::ui::place_controls::{PlaceControls, WindowOptions};
 use crate::ui::putting_settings::{self, PanelInput, START_ZONE, TRACK_ZONE};
 use crate::ui::theme;
+use crate::ui::window_place::{PlacedWindow, SavedPlace};
 use eframe::egui;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,6 +41,8 @@ pub struct PuttingWindowState {
     pub ball_picker: BallPicker,
     /// "Pick Ball (Auto-Match)" is on: the next click in the picture is the ball.
     pub pick_ball: bool,
+    /// The popup's screen, position and size, in the window's settings panel.
+    pub place_controls: PlaceControls,
 }
 
 impl PuttingWindowState {
@@ -59,6 +63,7 @@ impl PuttingWindowState {
             camera_controls: CameraControlsPanel::default(),
             ball_picker: BallPicker::default(),
             pick_ball: false,
+            place_controls: PlaceControls::default(),
         }
     }
 }
@@ -72,6 +77,127 @@ impl Default for PuttingWindowState {
 /// Viewport ID of the native putting tracker window (used to focus it from the toolbar).
 pub fn putting_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("putting_tracker_window")
+}
+
+/// Viewport ID of the borderless video-only putting popup.
+pub fn putting_popup_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("putting_tracker_popup")
+}
+
+/// The putting popup's place and size, as the Settings page and the Putting
+/// window's settings panel show it.
+pub const PUTTING_WINDOW: WindowOptions = WindowOptions {
+    name: "Putting",
+    get: |settings| &settings.putting.popup_place,
+    get_mut: |settings| &mut settings.putting.popup_place,
+};
+
+/// The popup's opening size and its smallest size, in points.
+const POPUP_DEFAULT_SIZE: [f32; 2] = [560.0, 420.0];
+const POPUP_MIN_SIZE: [f32; 2] = [320.0, 240.0];
+
+/// The borderless video-only putting popup: the camera picture with the
+/// tracking overlays at the chosen place, no configuration controls. It opens
+/// when the putter is selected and the auto-open is on — in every layout,
+/// Classic included — and closes with the putter, as the full window does.
+///
+/// The camera is never opened twice: the popup draws the tracker's newest
+/// frame, the one the Putting page and the full window draw from as well.
+pub struct PuttingPopup {
+    window: Option<PlacedWindow>,
+    /// The setting the window was opened with.
+    opened_for: SavedPlace,
+}
+
+impl PuttingPopup {
+    pub fn new() -> Self {
+        Self {
+            window: None,
+            opened_for: SavedPlace::default(),
+        }
+    }
+
+    /// Draw the popup. `false` once the user closed the window from outside;
+    /// its place is saved when it goes.
+    pub fn render(
+        &mut self,
+        app_ctx: &SharedContext,
+        tracker: &Arc<NativePuttingTracker>,
+        state: &mut PuttingWindowState,
+        egui_ctx: &egui::Context,
+    ) -> bool {
+        let scale_percent = app_ctx
+            .get_settings()
+            .application_settings
+            .clamped_ui_scale_percent();
+        let place = app_ctx.get_settings().putting.popup_place.clone();
+        // Another place was picked in the settings: go there.
+        if self.opened_for != place {
+            self.opened_for = place.clone();
+            self.window = None;
+        }
+        let mut window = self.window.take().unwrap_or_else(|| {
+            PlacedWindow::open_borderless(
+                egui_ctx,
+                "MLM2PRO Putting",
+                false,
+                place,
+                POPUP_DEFAULT_SIZE,
+                POPUP_MIN_SIZE,
+            )
+        });
+        let builder = window
+            .configure(theme::viewport_builder())
+            .with_min_inner_size(POPUP_MIN_SIZE);
+        let still_open = theme::show_window(
+            egui_ctx,
+            putting_popup_viewport_id(),
+            builder,
+            scale_percent,
+            |vp_ctx, ui| {
+                window.track(vp_ctx);
+                // Up to the edges of the window, past the margin of its panel:
+                // the picture fills the borderless window, and there is
+                // nothing else in it — no controls, no configuration.
+                let area = vp_ctx.screen_rect();
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                ui.set_clip_rect(area);
+                ui.painter().rect_filled(area, 0.0, egui::Color32::BLACK);
+                let mut snap = tracker.snapshot();
+                snap.running |= tracker.is_running();
+                draw_camera_view(app_ctx, state, vp_ctx, &mut ui, &snap, false);
+            },
+        );
+        if !still_open {
+            self.save_drag(app_ctx);
+        }
+        self.window = still_open.then_some(window);
+        still_open
+    }
+
+    /// Close the popup, saving where the user dragged it to.
+    pub fn close(&mut self, app_ctx: &SharedContext) {
+        self.save_drag(app_ctx);
+        self.window = None;
+    }
+
+    /// Tests read where the popup window was placed, in desktop units.
+    #[cfg(test)]
+    pub fn shape_for_test(&self) -> Option<(Option<egui::Pos2>, egui::Vec2)> {
+        self.window.as_ref().map(|w| w.shape_for_test())
+    }
+
+    fn save_drag(&mut self, app_ctx: &SharedContext) {
+        if let Some(place) = self.window.as_mut().and_then(|w| w.close()) {
+            app_ctx.update_settings(|s| s.putting.popup_place = place);
+        }
+    }
+}
+
+impl Default for PuttingPopup {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Renders the separate putting-tracker viewport. Returns `false` when the
@@ -217,7 +343,12 @@ fn render_inner(
                     snap: &snap,
                     cameras: (!state.camera_scanning).then_some(&state.cameras[..]),
                 };
-                putting_settings::show(ui, input)
+                let out = putting_settings::show(ui, input);
+                // Where the borderless video popup opens, the same controls
+                // as the Settings page's Putting section.
+                let live = app_ctx.snapshot();
+                state.place_controls.show(ui, app_ctx, &live, &PUTTING_WINDOW);
+                out
             })
             .inner;
         cfg_changed = out.changed;
@@ -292,11 +423,47 @@ fn render_inner(
             });
         });
 
+    // The camera picture with its overlays: the window's body, the Putting
+    // page and the borderless popup all draw it from the one camera.
+    let picked_changed = draw_camera_view(app_ctx, state, ctx, ui, &snap, true);
+
+    // ------------------------------------------------------------------
+    // Act on buttons (after panels, to avoid borrow conflicts)
+    // ------------------------------------------------------------------
+    if start_clicked {
+        start_camera(app_ctx, tracker, state);
+    }
+    if stop_clicked {
+        tracker.stop_nonblocking();
+        state.camera_controls.close();
+    }
+    if (cfg_changed || picked_changed) && tracker.is_running() {
+        tracker.update_config(state.draft.clone());
+    }
+}
+
+/// The camera picture with its tracking overlays — zones, trail, ball,
+/// ignored blobs and errors — contain-fit in `ui`. The preview window, the
+/// Putting page and the borderless popup all draw it from the tracker's
+/// newest frame, so the camera runs once for all of them.
+///
+/// `interactive` adds what only a configured view takes: the calibration
+/// clicks and their marks, and the ball picking. The popup draws the view
+/// without them. Returns whether the ball pick changed the draft.
+fn draw_camera_view(
+    app_ctx: &SharedContext,
+    state: &mut PuttingWindowState,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    snap: &crate::putting_tracker::TrackerSnapshot,
+    interactive: bool,
+) -> bool {
+    let mut picked_changed = false;
     // Preview area. While calibrating it takes clicks: a click lands in the
     // tracking picture — the same pixel space the tracker measures in.
-    let calibrating = state.calib.mode != CalibMode::Off;
+    let calibrating = interactive && state.calib.mode != CalibMode::Off;
     // Calibration marks win over picking the ball.
-    let picking = state.pick_ball && !calibrating;
+    let picking = interactive && state.pick_ball && !calibrating;
     let response = ui.allocate_rect(
         ui.available_rect_before_wrap(),
         if calibrating || picking {
@@ -337,9 +504,9 @@ fn render_inner(
         }
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
-                pick_ball_at(app_ctx, state, &snap, rect, pos);
+                pick_ball_at(app_ctx, state, snap, rect, pos);
                 if !state.pick_ball {
-                    cfg_changed = true;
+                    picked_changed = true;
                 }
             }
         }
@@ -350,7 +517,7 @@ fn render_inner(
             .rect_filled(rect, 0.0, theme::video_bg(&theme::Palette::of(ui.ctx())));
         let msg = if let Some(err) = &snap.error {
             err.as_str()
-        } else if running {
+        } else if snap.running {
             "Starting camera..."
         } else {
             "Camera stopped -- press Start Camera"
@@ -571,20 +738,7 @@ fn render_inner(
             }
         }
     }
-
-    // ------------------------------------------------------------------
-    // Act on buttons (after panels, to avoid borrow conflicts)
-    // ------------------------------------------------------------------
-    if start_clicked {
-        start_camera(app_ctx, tracker, state);
-    }
-    if stop_clicked {
-        tracker.stop_nonblocking();
-        state.camera_controls.close();
-    }
-    if cfg_changed && tracker.is_running() {
-        tracker.update_config(state.draft.clone());
-    }
+    picked_changed
 }
 
 /// A click while picking the ball: match color and size from the newest frame

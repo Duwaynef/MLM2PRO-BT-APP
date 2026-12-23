@@ -255,6 +255,8 @@ pub struct AppShell {
     /// What [`putting_follows_club`] said last.
     putting_follow: Option<bool>,
     putting_window_state: putting_window::PuttingWindowState,
+    /// The borderless video-only putting popup, while the putter is selected.
+    putting_popup: Option<putting_window::PuttingPopup>,
     /// Every launch monitor the user can choose from.
     monitors: MonitorRegistry,
     /// The one the backend is driving, see [`Self::sync_monitor`].
@@ -283,6 +285,8 @@ pub struct AppShell {
     last_shot_window: Option<WindowMemory>,
     replay_popup: Option<replay_popup::ReplayPopup>,
     popup_place: place_controls::PlaceControls,
+    /// The putting popup's place controls, on the Settings Putting page.
+    putting_place: place_controls::PlaceControls,
     main_window: WindowMemory,
     /// The main window's chrome: the "Hide the title bar" setting as it was
     /// when the app started. The window is already open with the chrome it
@@ -401,6 +405,7 @@ impl AppShell {
             embedded_drawn: false,
             putting_follow: None,
             putting_window_state,
+            putting_popup: None,
             monitors,
             monitor,
             monitor_panel: (monitor.ui_panel)(),
@@ -421,6 +426,7 @@ impl AppShell {
             last_shot_window: None,
             replay_popup: None,
             popup_place: Default::default(),
+            putting_place: Default::default(),
             main_window,
             hide_title_bar,
             chrome_close_pressed: false,
@@ -580,8 +586,10 @@ impl AppShell {
         self.putting_window_state.camera_controls.close();
     }
 
-    /// Open and close the Putting viewport with the putter ("Auto Close"). Acts
-    /// on changes only, so the user can still open or close it in between.
+    /// Open and close the borderless video popup with the putter ("Auto
+    /// Close"), in every layout. Acts on changes only, so the user can still
+    /// open or close the full Putting window in between; the popup and the
+    /// window share the one camera.
     fn sync_putting_window(&mut self, state: &UiState) {
         let follow = putting_follows_club(state);
         if follow == self.putting_follow {
@@ -590,9 +598,31 @@ impl AppShell {
         self.putting_follow = follow;
         match follow {
             // Not raised: the simulator keeps the keyboard.
-            Some(true) => self.show_putting(),
-            Some(false) if self.show_putting_window => self.close_putting(),
+            Some(true) => self.open_putting_popup(),
+            Some(false) => {
+                if let Some(mut popup) = self.putting_popup.take() {
+                    popup.close(&self.ctx);
+                }
+                // The full window or a popped-out page still wants the camera:
+                // closing the popup alone leaves it running for them.
+                if self.show_putting_window || self.putting_tracker.is_running() {
+                    self.close_putting();
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// The borderless video-only popup at its chosen place, with the camera
+    /// running once for it, the Putting page and the full window.
+    fn open_putting_popup(&mut self) {
+        if self.putting_popup.is_none() {
+            self.putting_popup = Some(putting_window::PuttingPopup::new());
+            putting_window::start_camera(
+                &self.ctx,
+                &self.putting_tracker,
+                &self.putting_window_state,
+            );
         }
     }
 
@@ -1853,6 +1883,21 @@ impl eframe::App for AppShell {
             }
         }
 
+        // The borderless video-only popup, in every layout: the putter's
+        // picture at its chosen place, the camera shared with the page and
+        // the window above.
+        if let Some(mut popup) = self.putting_popup.take() {
+            let still_open = popup.render(
+                &self.ctx,
+                &self.putting_tracker,
+                &mut self.putting_window_state,
+                egui_ctx,
+            );
+            if still_open {
+                self.putting_popup = Some(popup);
+            }
+        }
+
         if let Some(tester) = &mut self.tester {
             if !tester.render(scale_percent, egui_ctx) {
                 self.tester = None;
@@ -2887,8 +2932,14 @@ mod tests {
         let mut select = |club: &str| {
             ctx.set_gspro_club(club);
             app.sync_putting_window(&ctx.snapshot());
-            assert_eq!(app.show_putting_window, app.putting_tracker.is_running());
-            app.show_putting_window
+            // The borderless video popup is what follows the putter now; the
+            // camera runs while it (or the full window) is open.
+            assert_eq!(
+                app.putting_popup.is_some(),
+                app.putting_tracker.is_running(),
+                "the camera runs with the popup"
+            );
+            app.putting_popup.is_some()
         };
         let auto = |on| ctx.update_settings(|s| s.putting.only_launch_when_putting = on);
 
@@ -2913,6 +2964,74 @@ mod tests {
         assert!(app.show_putting_window && app.putting_tracker.is_running());
         app.close_putting();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The putter opens a borderless video-only popup at the chosen place in
+    /// every layout — Classic included — and leaves it with the putter. A
+    /// corner picked in the settings moves it while the putter is selected.
+    #[test]
+    fn the_putting_popup_opens_at_its_chosen_corner_in_every_layout() {
+        use crate::ui::window_place::{set_monitors_for_test, Corner, SavedPlace};
+        set_monitors_for_test(Some(vec![(0.0, 0.0, 1920.0, 1080.0, true)]));
+        let mut test = WindowTest::new("putting-popup");
+        test.resize(1280.0, 720.0);
+        let ctx = test.ctx.clone();
+        ctx.update_settings(|s| {
+            s.application_settings.onboarded_v2 = true;
+            s.putting.native_putting.camera_index = 99;
+            s.putting.popup_place = SavedPlace {
+                corner: Corner::TopLeft,
+                ..Default::default()
+            };
+        });
+        ctx.set_putting_wanted(true);
+        // The place the corner asks for on one 1920x1080 screen: the 5 %
+        // margins and the popup's opening size.
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))
+            .shrink2(egui::vec2(96.0, 54.0));
+        let size = egui::vec2(560.0, 420.0);
+        let shape = |test: &WindowTest| -> Option<(Option<egui::Pos2>, egui::Vec2)> {
+            test.app.putting_popup.as_ref().and_then(|p| p.shape_for_test())
+        };
+        // Classic: the popup at the top left, and no full window behind it.
+        ctx.set_gspro_club("PT");
+        test.frame(Vec::new());
+        assert!(!test.app.show_putting_window, "the full window stays shut");
+        assert_eq!(shape(&test), Some((Some(area.min), size)), "TopLeft");
+        // The popup is the video only: no camera or settings controls in it.
+        let (_, popup) = test.window("MLM2PRO Putting");
+        for forbidden in ["Start Camera", "Stop Camera", "<< Show Settings", "Hide Settings >>"] {
+            assert!(
+                !popup.iter().any(|d| d.text == forbidden),
+                "{forbidden} is configuration, not video"
+            );
+        }
+        // Cockpit: the same popup; leaving the putter closes it.
+        ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit
+        });
+        ctx.set_gspro_club("DR");
+        test.frame(Vec::new());
+        assert!(shape(&test).is_none(), "leaving the putter closes the popup");
+        ctx.set_gspro_club("PT");
+        test.frame(Vec::new());
+        assert_eq!(
+            shape(&test),
+            Some((Some(area.min), size)),
+            "Cockpit opens it again, at the chosen corner"
+        );
+        // Another corner in the settings moves it while the putter is selected.
+        ctx.update_settings(|s| s.putting.popup_place.corner = Corner::BottomLeft);
+        test.frame(Vec::new());
+        assert_eq!(
+            shape(&test),
+            Some((Some(egui::pos2(area.min.x, area.max.y - size.y)), size)),
+            "BottomLeft"
+        );
+        ctx.set_gspro_club("DR");
+        test.frame(Vec::new());
+        assert!(shape(&test).is_none());
+        set_monitors_for_test(None);
     }
 
     /// A fresh shot video prompt opens the Shot Replay window; the window for

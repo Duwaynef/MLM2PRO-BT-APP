@@ -470,6 +470,12 @@ impl PlacedWindow {
         };
         Some(self.saved.clone())
     }
+
+    /// Tests read where the window was placed and in desktop units.
+    #[cfg(test)]
+    pub fn shape_for_test(&self) -> (Option<egui::Pos2>, egui::Vec2) {
+        (self.position, self.size)
+    }
 }
 
 /// Where the user left a normal window.
@@ -804,6 +810,10 @@ pub fn can_place_windows() -> bool {
 /// The connected monitors; empty if they cannot be known.
 #[cfg(any(windows, target_os = "macos"))]
 fn monitors() -> Vec<Monitor> {
+    #[cfg(test)]
+    if let Some(monitors) = test_monitors() {
+        return monitors;
+    }
     let all = display_info::DisplayInfo::all().unwrap_or_default();
     all.into_iter()
         .map(|m| Monitor {
@@ -826,6 +836,10 @@ fn monitors() -> Vec<Monitor> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn monitors() -> Vec<Monitor> {
+    #[cfg(test)]
+    if let Some(monitors) = test_monitors() {
+        return monitors;
+    }
     use x11rb::connection::Connection;
     use x11rb::protocol::randr::ConnectionExt as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -930,6 +944,42 @@ fn uses_x11() -> bool {
 fn uses_x11() -> bool {
     let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     prefer_x11() || !(set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"))
+}
+
+// Tests pin the monitors [`place`] sees on their thread; `None` lets the
+// real query run again. `(x, y, width, height, primary)` per monitor.
+#[cfg(test)]
+type MonitorSpec = (f32, f32, f32, f32, bool);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MONITORS: std::cell::RefCell<Option<Vec<Monitor>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_monitors() -> Option<Vec<Monitor>> {
+    TEST_MONITORS.with(|pinned| pinned.borrow().clone())
+}
+
+#[cfg(test)]
+pub fn set_monitors_for_test(monitors: Option<Vec<MonitorSpec>>) {
+    TEST_MONITORS.with(|pinned| {
+        *pinned.borrow_mut() = monitors.map(|list| {
+            list.into_iter()
+                .enumerate()
+                .map(|(i, (x, y, w, h, primary))| Monitor {
+                    id: ScreenId {
+                        name: format!("test-{i}"),
+                        model: String::new(),
+                    },
+                    rect: egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
+                    scale: None,
+                    primary,
+                })
+                .collect()
+        })
+    });
 }
 
 #[cfg(test)]

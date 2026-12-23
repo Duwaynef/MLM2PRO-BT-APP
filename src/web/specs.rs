@@ -3417,6 +3417,9 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // The main window's own chrome: a choice about the computer's window
     // itself, picked on the computer's Settings page, where the window is.
     ("/ApplicationSettings/HideTitleBar", R_PC),
+    // The putting popup's place: picked on the computer's Settings page, or
+    // by dragging the popup window itself.
+    ("/Putting/PopupPlace", R_DRIVER),
     // The computer's system tray: a choice about the computer's own window.
     ("/ApplicationSettings/TrayEnabled", R_PC),
     ("/ApplicationSettings/MinimizeToTray", R_PC),

@@ -1152,6 +1152,11 @@ pub struct PuttingSettings {
     pub use_native_putting: bool,
     #[serde(default)]
     pub native_putting: crate::putting_tracker::NativePuttingConfig,
+    /// Where the borderless video-only putting popup opens when the putter is
+    /// selected: screen, corner or moved place and size, like the shot video
+    /// popup's `VideoSettings::popup_window`.
+    #[serde(default)]
+    pub popup_place: SavedPlace,
 }
 
 impl Default for PuttingSettings {
@@ -1173,6 +1178,7 @@ impl Default for PuttingSettings {
             hide_exe_logs: true,
             use_native_putting: true,
             native_putting: Default::default(),
+            popup_place: Default::default(),
         }
     }
 }
@@ -3364,6 +3370,12 @@ pub(crate) mod distinctive {
             ..Default::default()
         };
         s.putting.native_putting = np;
+        s.putting.popup_place = SavedPlace {
+            corner: crate::ui::window_place::Corner::TopLeft,
+            position: Some([7.0, 8.0]),
+            scale: 1.25,
+            ..Default::default()
+        };
 
         s.video.alignment_gate_enabled = false;
         s.video.optimizer_enabled = true;
@@ -4961,7 +4973,7 @@ mod tests {
     /// from its default.
     fn flat_settings_json() -> Value {
         let enc = |plain: &str| scramble_setting_value(plain).unwrap();
-        serde_json::json!({
+        let mut document = serde_json::json!({
             "ApplicationSettings": {
                 "DarkTheme": false,
                 "Theme": "Glacier",
@@ -5085,7 +5097,17 @@ mod tests {
                 "AutoResumeTiltStream": false,
                 "AlignmentOverlayEnabled": false
             }
-        })
+        });
+        // The putting popup's place, built apart: the json! macro is at its
+        // recursion limit with one more nested object inside it.
+        document["Putting"]["PopupPlace"] = serde_json::json!({
+            "Screen": {"Name": "FlatScreen", "Model": "FlatModel"},
+            "Corner": "TopLeft",
+            "Position": [10.0, 20.0],
+            "Scale": 1.25,
+            "Size": [300.0, 400.0],
+        });
+        document
     }
 
     /// Keeps the upgrade test complete: every setting the upgraded file has must
@@ -5376,6 +5398,16 @@ mod tests {
                     send_without_pt_club: true,
                     save_replays: true,
                     replay_quality: crate::putting_tracker::PuttingReplayQuality::High,
+                },
+                popup_place: SavedPlace {
+                    screen: Some(crate::ui::window_place::ScreenId {
+                        name: "FlatScreen".into(),
+                        model: "FlatModel".into(),
+                    }),
+                    corner: crate::ui::window_place::Corner::TopLeft,
+                    position: Some([10.0, 20.0]),
+                    scale: 1.25,
+                    size: Some([300.0, 400.0]),
                 },
             }
         );
@@ -6379,6 +6411,33 @@ mod tests {
         assert_eq!(endless.last_shot_loops, 0, "saved endless stays endless");
         let seven: VideoSettings = serde_json::from_str(r#"{"LastShotLoops": 7}"#).unwrap();
         assert_eq!(seven.last_shot_loops, 7, "saved counts stay counts");
+    }
+
+    /// The putting popup's place round-trips through `Settings.json` under
+    /// its PascalCase key, and a file without the key keeps the default:
+    /// the main screen, bottom right.
+    #[test]
+    fn the_putting_popup_place_round_trips() {
+        let place = SavedPlace {
+            corner: crate::ui::window_place::Corner::TopLeft,
+            position: Some([10.0, 20.0]),
+            scale: 1.25,
+            ..Default::default()
+        };
+        let putting = PuttingSettings {
+            popup_place: place.clone(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&putting).unwrap();
+        assert!(json.contains("\"PopupPlace\""), "{json}");
+        let back: PuttingSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.popup_place, place);
+        let old: PuttingSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.popup_place, SavedPlace::default());
+        assert_eq!(
+            old.popup_place.corner,
+            crate::ui::window_place::Corner::BottomRight
+        );
     }
 }
 

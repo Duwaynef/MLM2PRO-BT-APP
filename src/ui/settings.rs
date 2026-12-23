@@ -2954,7 +2954,7 @@ fn render_putting(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             "Open and Close Putting Window With the Putter",
                         )
                         .on_hover_text(
-                            "Opens the putting window and starts the camera when your \
+                            "Opens the putting video popup and starts the camera when your \
                              simulator selects the putter, and closes it for every other \
                              club (Auto Close on the Home page).",
                         )
@@ -2973,6 +2973,19 @@ fn render_putting(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     &mut app.undo,
                     &["/Putting/OnlyLaunchWhenPutting"],
                     "",
+                );
+                sub_heading(left, "Putting Video Popup");
+                note(
+                    left,
+                    "Where the borderless video-only popup opens when your \
+                     simulator selects the putter. The full Putting window keeps \
+                     every setting.",
+                );
+                app.putting_place.show(
+                    left,
+                    &app.ctx,
+                    state,
+                    &crate::ui::putting_window::PUTTING_WINDOW,
                 );
             }
         },
@@ -4320,6 +4333,9 @@ mod tests {
         "Putting.PuttingPort",
         "Putting.LaunchBallTracker",
         "Putting.NativePutting",
+        // Saved at once by the place controls on the Putting page and in the
+        // Putting window's panel, like the video popup's place below.
+        "Putting.PopupPlace",
         // Video: overlay toggled from the Video window, gate applied live.
         "Video.AlignmentGateEnabled",
         "Video.AlignmentOverlayEnabled",
