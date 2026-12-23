@@ -1010,6 +1010,9 @@ pub async fn run(name: &str, out: Option<&Path>) -> Result<ScenarioOutcome, Stri
     let ctx = SharedContext::new_in_dir(work.clone(), cmd_tx).with_headless(true);
     let include_ball = scenario.include_ball_detected;
     ctx.update_settings(|s: &mut AppSettings| {
+        // Debug level: the status messages and their replies log at Debug,
+        // and the app log is part of the evidence.
+        s.application_settings.log_level = crate::logger::LogLevel::Debug;
         s.open_connect.simulator = Simulator::Custom;
         s.open_connect.gs_pro_ip = "127.0.0.1".to_string();
         s.open_connect.gs_pro_port = port;

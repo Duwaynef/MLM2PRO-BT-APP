@@ -359,6 +359,10 @@ impl TesterWindow {
                     } else {
                         line.push_str(&format!("  {}", entry.text));
                     }
+                    // One line high, like the wire log: the row height is
+                    // fixed, so a long JSON line truncates instead of
+                    // wrapping into the next row.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     ui.label(
                         RichText::new(line)
                             .monospace()
