@@ -12277,6 +12277,84 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         }
     }
 
+    /// The putting panel draws nothing over anything: in every layout, at
+    /// three sizes, with the sections expanded and collapsed and the panel
+    /// scrolled to the top, the middle and the bottom, no two widget texts
+    /// overlap. The place controls used to sit at a fixed spot on top of
+    /// the sections, outside the scroll flow; these are their rows now.
+    /// (The camera's own modes need a camera: the harness has none, so the
+    /// picture side stays at "looking for cameras" here.)
+    #[test]
+    fn the_putting_panel_never_draws_over_itself() {
+        use crate::settings::UiLayout;
+        for layout in [
+            UiLayout::Classic,
+            UiLayout::Cockpit,
+            UiLayout::Canvas,
+            UiLayout::RangeHud,
+        ] {
+            let inline = !matches!(layout, UiLayout::Classic);
+            for (width, height) in [(640.0, 480.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+                for expanded in [true, false] {
+                    for wheels in [0.0_f32, 12.0, 60.0] {
+                        let tag = format!("put-overlap-{layout:?}-{width}-{expanded}-{wheels}");
+                        let mut test = WindowTest::new(&tag);
+                        set_layout(&mut test, layout);
+                        if inline {
+                            test.app.page = ActivePage::Putting;
+                        } else {
+                            test.app.open_putting_window(&test.egui_ctx);
+                        }
+                        test.app.putting_window_state.settings_visible = true;
+                        test.resize(width, height);
+                        let title = if inline { MAIN } else { "MLM2PRO Putting Tracker" };
+                        // The header's two buttons set every section at once.
+                        let label = if expanded { "Expand All" } else { "Collapse All" };
+                        for _ in 0..2 {
+                            let pos = test
+                                .window(title)
+                                .1
+                                .iter()
+                                .find(|d| d.text == label)
+                                .map(|d| d.rect.center());
+                            match pos {
+                                Some(pos) => click_in_windows(&mut test, pos),
+                                None => test.frame(Vec::new()),
+                            }
+                        }
+                        // Into the scroll area, to the wanted depth: the wheel
+                        // clamps at the end, so the last one is the bottom.
+                        if wheels > 0.0 {
+                            test.wheel(width - 150.0, height / 2.0, wheels);
+                        }
+                        test.frame(Vec::new());
+                        let (size, texts) = test.window(title);
+                        let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                        let visible: Vec<(egui::Rect, String)> = texts
+                            .iter()
+                            .filter(|d| d.rect.intersects(d.clip) && d.clip.intersects(panel))
+                            .map(|d| (d.rect, d.text.clone()))
+                            .collect();
+                        for (i, (a, ta)) in visible.iter().enumerate() {
+                            for (b, tb) in visible.iter().skip(i + 1) {
+                                let ox = (a.max.x.min(b.max.x) - a.min.x.max(b.min.x)).max(0.0);
+                                let oy = (a.max.y.min(b.max.y) - a.min.y.max(b.min.y)).max(0.0);
+                                if ox > 2.0 && oy > 2.0 {
+                                    panic!(
+                                        "{layout:?} at {width}x{height}, {label}, \
+                                         wheels {wheels}: {ta:?} {a:?} and {tb:?} {b:?} \
+                                         overlap"
+                                    );
+                                }
+                            }
+                        }
+                        test.app.close_putting();
+                    }
+                }
+            }
+        }
+    }
+
     /// The sections fill the window: at 1280x720 the cards span at least
     /// ninety percent of it — no empty half beside a stack that hugs its
     /// content (docs/GUI_ACCEPTANCE.md).

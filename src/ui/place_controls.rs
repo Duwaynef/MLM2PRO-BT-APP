@@ -36,6 +36,19 @@ pub struct PlaceControls {
     entering: Option<String>,
 }
 
+/// How the three rows are drawn: the Settings page's labelled rows, or a
+/// side panel's plain rows — the label left without a colon and the combo
+/// at the page's width — so a panel can carry them inside its own scroll
+/// flow, in the same style as its other rows.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowStyle {
+    /// The Settings page: "Screen:" and friends, as its own rows are.
+    #[default]
+    Settings,
+    /// A side panel's rows: the label without a colon.
+    Panel,
+}
+
 impl PlaceControls {
     pub fn show(
         &mut self,
@@ -44,10 +57,46 @@ impl PlaceControls {
         state: &UiState,
         window: &WindowOptions,
     ) {
-        let Self { screens, entering } = self;
-        window_place(ui, ctx, state, window, screens);
-        window_size(ui, ctx, state, window, entering);
+        self.show_with(ui, ctx, state, window, RowStyle::Settings);
     }
+
+    /// The same controls in a side panel's own row style.
+    pub fn show_in_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &SharedContext,
+        state: &UiState,
+        window: &WindowOptions,
+    ) {
+        self.show_with(ui, ctx, state, window, RowStyle::Panel);
+    }
+
+    fn show_with(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &SharedContext,
+        state: &UiState,
+        window: &WindowOptions,
+        style: RowStyle,
+    ) {
+        let Self { screens, entering } = self;
+        window_place(ui, ctx, state, window, screens, style);
+        window_size(ui, ctx, state, window, entering, style);
+    }
+}
+
+/// One row in the given style: the label carries no colon in a panel.
+fn row(
+    ui: &mut egui::Ui,
+    label: &str,
+    style: RowStyle,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Rect {
+    let label = match style {
+        RowStyle::Settings => label.to_string(),
+        RowStyle::Panel => label.trim_end_matches(':').to_string(),
+    };
+    setting_row(ui, &label, add).1
 }
 
 /// Applied at once: the window moves there, and it changes the same setting
@@ -58,6 +107,7 @@ fn window_place(
     state: &UiState,
     window: &WindowOptions,
     screens: &mut ScreenList,
+    style: RowStyle,
 ) {
     const AUTOMATIC: &str = "Automatic (main screen)";
     let place = window.saved(state);
@@ -81,7 +131,7 @@ fn window_place(
     };
     let place_screen = &place;
     let screens_ref = screens;
-    setting_row(ui, "Screen:", |ui| {
+    row(ui, "Screen:", style, |ui| {
         ui.add_enabled_ui(can_place, |ui| {
             combo(ui, &screen_id, &current, form::MENU_WIDTH, |ui| {
                 let automatic = place_screen.screen.is_none();
@@ -105,7 +155,7 @@ fn window_place(
     } else {
         place.corner.label().to_string()
     };
-    setting_row(ui, "Position:", |ui| {
+    row(ui, "Position:", style, |ui| {
         ui.add_enabled_ui(can_place, |ui| {
             combo(ui, &corner_id, &corner_label, form::MENU_WIDTH, |ui| {
                 for corner in Corner::ALL {
@@ -152,6 +202,7 @@ fn window_size(
     state: &UiState,
     window: &WindowOptions,
     entering: &mut Option<String>,
+    style: RowStyle,
 ) {
     let place = window.saved(state);
     let by_hand = place.size.is_some();
@@ -170,7 +221,7 @@ fn window_size(
          pick a size here to undo that.",
         window.name
     );
-    setting_row(ui, "Size:", |ui| {
+    row(ui, "Size:", style, |ui| {
         combo(ui, &size_id, current, form::MENU_WIDTH, |ui| {
             for (value, label) in WINDOW_SCALES {
                 let selected = preset.is_some_and(|(current, _)| *current == value);
@@ -186,7 +237,7 @@ fn window_size(
         .on_hover_text(size_hover);
     });
     if current == "Custom" && picked.is_none() {
-        setting_row(ui, "", |ui| {
+        row(ui, "", style, |ui| {
             ui.horizontal(|ui| {
                 let text = entering.get_or_insert_with(|| scale.to_string());
                 let mut value = parse_scale(text).unwrap_or(scale);
@@ -268,7 +319,14 @@ mod tests {
             };
             let _ = self.egui.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    window_size(ui, &self.ctx, &state, &ALIGNMENT_WINDOW, &mut self.entering)
+                    window_size(
+                        ui,
+                        &self.ctx,
+                        &state,
+                        &ALIGNMENT_WINDOW,
+                        &mut self.entering,
+                        RowStyle::Settings,
+                    )
                 });
             });
         }

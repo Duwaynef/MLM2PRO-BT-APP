@@ -332,7 +332,14 @@ fn render_inner(
             .inner_margin(egui::Margin::symmetric(10, 2));
         let out = egui::SidePanel::right("putting_cfg_panel")
             .resizable(true)
-            .default_width(400.0)
+            // Narrow windows leave the camera picture and the HUD what is
+            // left of the panel: the panel opens at its narrowest there,
+            // and the user can still drag it wider.
+            .default_width(if ui.available_width() < 900.0 {
+                340.0
+            } else {
+                400.0
+            })
             .width_range(340.0..=560.0)
             .frame(frame)
             .show_inside(ui, |ui| {
@@ -346,13 +353,12 @@ fn render_inner(
                     pick_ball: &mut state.pick_ball,
                     snap: &snap,
                     cameras: (!state.camera_scanning).then_some(&state.cameras[..]),
+                    // The popup's place and size are rows of the panel's own
+                    // flow, drawn inside its scroll area with the sections.
+                    place_controls: Some(&mut state.place_controls),
+                    place_window: Some(&PUTTING_WINDOW),
                 };
-                let out = putting_settings::show(ui, input);
-                // Where the borderless video popup opens, the same controls
-                // as the Settings page's Putting section.
-                let live = app_ctx.snapshot();
-                state.place_controls.show(ui, app_ctx, &live, &PUTTING_WINDOW);
-                out
+                putting_settings::show(ui, input)
             })
             .inner;
         cfg_changed = out.changed;
@@ -381,50 +387,132 @@ fn render_inner(
     // ------------------------------------------------------------------
     // Left/main pane: bottom HUD + preview
     // ------------------------------------------------------------------
-    let hud_h = 46.0;
+    // The HUD sits beside the settings panel while it is open, so its room
+    // is what is left of the window. Widgets are placed in sequence with an
+    // explicit spacer between them — never a right-to-left group that
+    // overflows backwards over what precedes it — and the readouts are one
+    // truncating label, so nothing paints over anything at any width: one
+    // row when the controls and a readout all fit beside each other, two
+    // rows — controls over readouts — when only the controls fit, and three
+    // when even the controls do not (the panel then clips what overflows
+    // instead of overlapping it).
+    let hud_room = ui.available_width();
+    let toggle_w = if hud_room < 420.0 { 120.0 } else { 164.0 };
+    // The right-hand group at its widest: the toggle, the ball radius and
+    // the rate ("r = 123.4 px" and "240 fps" together are under 150).
+    let readout_group_w = toggle_w + 150.0;
+    let one_row =
+        hud_room >= 130.0 + readout_group_w + 48.0 + 2.0 * ui.spacing().item_spacing.x;
+    let controls_row = hud_room >= 130.0 + toggle_w + 8.0;
+    let hud_h = if one_row {
+        46.0
+    } else if controls_row {
+        84.0
+    } else {
+        118.0
+    };
     egui::TopBottomPanel::bottom("putting_hud")
         .exact_height(hud_h)
         .show_inside(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                if running {
-                    if ui
-                        .add_sized(egui::vec2(130.0, 34.0), egui::Button::new("Stop Camera"))
-                        .clicked()
-                    {
-                        stop_clicked = true;
-                    }
-                } else if ui
-                    .add_sized(egui::vec2(130.0, 34.0), egui::Button::new("Start Camera"))
+            let mut hide_clicked = false;
+            let mut toggle = |ui: &mut egui::Ui| {
+                let label = if state.settings_visible {
+                    "Hide Settings >>"
+                } else {
+                    "<< Show Settings"
+                };
+                let w = toggle_w.min(ui.available_width().max(40.0));
+                if ui
+                    .add_sized(egui::vec2(w, 34.0), egui::Button::new(label))
                     .clicked()
                 {
+                    hide_clicked = true;
+                }
+            };
+            let mut camera_clicked = false;
+            let mut camera_button = |ui: &mut egui::Ui| {
+                let label = if running { "Stop Camera" } else { "Start Camera" };
+                let w = 130.0_f32.min(ui.available_width().max(60.0));
+                if ui
+                    .add_sized(egui::vec2(w, 34.0), egui::Button::new(label))
+                    .clicked()
+                {
+                    camera_clicked = true;
+                }
+            };
+            // The state, the last putt and the rate as one truncating line:
+            // two truncating labels side by side would each claim the whole
+            // remainder and paint over one another.
+            let readouts = |ui: &mut egui::Ui| {
+                let mut text = state_badge(&snap.state, running).to_string();
+                if let Some((speed, hla)) = snap.last_putt {
+                    text.push_str(&format!("   Last: {speed:.1} mph  {hla:+.1}°"));
+                }
+                if let Some(r) = snap.detected_ball.as_ref().map(|b| b.radius_px) {
+                    text.push_str(&format!("   r = {r:.1} px"));
+                }
+                text.push_str(&format!("   {:.0} fps", snap.fps));
+                ui.separator();
+                ui.add(egui::Label::new(text).truncate());
+            };
+            if one_row {
+                ui.horizontal_centered(|ui| {
+                    camera_button(ui);
+                    // The middle takes exactly what is left of the row after
+                    // the camera button and the right-hand group.
+                    ui.horizontal(|ui| {
+                        let middle = (ui.available_width() - readout_group_w - 8.0).max(0.0);
+                        ui.set_width(middle);
+                        let mut text = state_badge(&snap.state, running).to_string();
+                        if let Some((speed, hla)) = snap.last_putt {
+                            text
+                                .push_str(&format!("   Last: {speed:.1} mph  {hla:+.1}°"));
+                        }
+                        ui.separator();
+                        ui.add(egui::Label::new(text).truncate());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_width(readout_group_w);
+                        toggle(ui);
+                        if let Some(r) = snap.detected_ball.as_ref().map(|b| b.radius_px) {
+                            ui.monospace(format!("r = {r:.1} px"));
+                        }
+                        ui.monospace(format!("{:.0} fps", snap.fps));
+                    });
+                });
+            } else {
+                ui.vertical(|ui| {
+                    // The controls row: the camera button, then the toggle at
+                    // the row's end when it fits beside it, on a row of its
+                    // own when it does not.
+                    let mut toggle_alone = true;
+                    ui.horizontal(|ui| {
+                        camera_button(ui);
+                        let gap = ui.available_width() - toggle_w;
+                        if gap >= 8.0 {
+                            ui.allocate_response(egui::vec2(gap, 1.0), egui::Sense::hover());
+                            toggle(ui);
+                            toggle_alone = false;
+                        }
+                    });
+                    if toggle_alone {
+                        ui.horizontal(|ui| {
+                            toggle(ui);
+                        });
+                    }
+                    readouts(ui);
+                });
+            }
+            if hide_clicked {
+                state.settings_visible = !state.settings_visible;
+            }
+            if camera_clicked {
+                if running {
+                    stop_clicked = true;
+                } else {
                     start_clicked = true;
                 }
-
-                ui.separator();
-                ui.label(state_badge(&snap.state, running));
-
-                if let Some((speed, hla)) = snap.last_putt {
-                    ui.separator();
-                    ui.monospace(format!("Last: {speed:.1} mph  {hla:+.1}°"));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let toggle_label = if state.settings_visible {
-                        "Hide Settings >>"
-                    } else {
-                        "<< Show Settings"
-                    };
-                    if ui
-                        .add_sized(egui::vec2(164.0, 34.0), egui::Button::new(toggle_label))
-                        .clicked()
-                    {
-                        state.settings_visible = !state.settings_visible;
-                    }
-                    if let Some(r) = snap.detected_ball.as_ref().map(|b| b.radius_px) {
-                        ui.monospace(format!("r = {r:.1} px"));
-                    }
-                    ui.monospace(format!("{:.0} fps", snap.fps));
-                });
-            });
+            }
         });
 
     // The camera picture with its overlays: the window's body, the Putting

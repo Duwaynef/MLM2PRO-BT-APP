@@ -19,7 +19,7 @@ pub const START_ZONE: egui::Color32 = crate::ui::theme::PUTTING_START_ZONE;
 pub const TRACK_ZONE: egui::Color32 = crate::ui::theme::PUTTING_TRACK_ZONE;
 
 /// Ids of all sections.
-const SECTIONS: [&str; 9] = [
+const SECTIONS: [&str; 10] = [
     "camera",
     "exposure",
     "focus",
@@ -29,6 +29,7 @@ const SECTIONS: [&str; 9] = [
     "zones",
     "speed",
     "replay",
+    "place",
 ];
 
 /// What the panel works on.
@@ -46,6 +47,12 @@ pub struct PanelInput<'a> {
     pub snap: &'a TrackerSnapshot,
     /// Index and name of each camera, `None` while they are looked for.
     pub cameras: Option<&'a [(u32, String)]>,
+    /// The window's place and size controls, as rows of this panel's own
+    /// flow — inside the scroll area, never over it; `None` where a panel
+    /// does not carry them.
+    pub place_controls: Option<&'a mut crate::ui::place_controls::PlaceControls>,
+    /// Which window's place those controls move.
+    pub place_window: Option<&'static crate::ui::place_controls::WindowOptions>,
 }
 
 /// What the user wants.
@@ -266,6 +273,23 @@ fn camera(ui: &mut egui::Ui, input: &mut PanelInput, out: &mut PanelOutput) {
             None => panel::note(ui, "Start the camera to see what it offers."),
         }
     });
+
+    // The video popup's place and size, as rows of this panel's own flow —
+    // the same controls the Settings page's Putting section carries, in the
+    // panel's row style, inside the scroll area.
+    let place = input.place_controls.as_deref_mut();
+    let place_window = input.place_window;
+    if let (Some(controls), Some(window)) = (place, place_window) {
+        let live = input.ctx.snapshot();
+        panel::section(ui, "place", "Video Popup", "", false, |ui| {
+            panel::note(
+                ui,
+                "Where the borderless video-only popup opens when your \
+                 simulator selects the putter.",
+            );
+            controls.show_in_panel(ui, input.ctx, &live, window);
+        });
+    }
 }
 
 fn ball_detection(ui: &mut egui::Ui, input: &mut PanelInput) {
@@ -911,6 +935,8 @@ mod tests {
                                 pick_ball: &mut false,
                                 snap: &snap,
                                 cameras: Some(&cameras),
+                                place_controls: None,
+                                place_window: None,
                             };
                             let out = show(ui, input);
                             assert!(!out.changed && !out.save);
@@ -969,6 +995,8 @@ mod tests {
                         pick_ball: &mut false,
                         snap: &TrackerSnapshot::default(),
                         cameras: Some(&[]),
+                        place_controls: None,
+                        place_window: None,
                     };
                     show(ui, input);
                 });
@@ -1100,6 +1128,8 @@ mod tests {
                             pick_ball: &mut false,
                             snap,
                             cameras: Some(&[]),
+                            place_controls: None,
+                            place_window: None,
                         };
                         show(ui, input);
                     });
