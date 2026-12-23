@@ -82,9 +82,84 @@ pub fn init_backend() {
     }
 }
 
+/// The camera list on Windows: the nokhwa (Media Foundation) cameras first —
+/// their indices do not move — then the DirectShow-only ones, merged without
+/// duplicates. The indices the settings store refer to this list, and
+/// [`OpenCamera::open`] opens each entry through the backend it came from.
+#[cfg(target_os = "windows")]
+pub(super) fn merged_camera_list() -> Vec<super::dshow::merge::MergedCamera> {
+    use super::dshow::merge::{merge, KnownCamera};
+    init_backend();
+    // On Windows nokhwa lists Media Foundation sources; its `misc` is the
+    // source's symbolic link, the same form as DirectShow's `DevicePath`.
+    let mf: Vec<KnownCamera> = nokhwa::query(nokhwa::utils::ApiBackend::Auto)
+        .map(|list| {
+            list.iter()
+                .map(|info| {
+                    let path = info.misc();
+                    KnownCamera {
+                        name: info.human_name(),
+                        path: (!path.is_empty()).then_some(path),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dshow: Vec<KnownCamera> = super::dshow::graph::enumerate()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|device| KnownCamera {
+            name: device.name,
+            path: (!device.path.is_empty()).then_some(device.path),
+        })
+        .collect();
+    merge(&mf, &dshow)
+}
+
+/// Opens `cfg.camera_index` through DirectShow when the merged list says it is
+/// a camera only DirectShow sees; `Ok(None)` when it is a nokhwa camera (or
+/// not in the list at all), which [`OpenCamera::open`] then tries itself.
+#[cfg(target_os = "windows")]
+fn open_direct_show(cfg: &NativePuttingConfig) -> Result<Option<OpenCamera>, NokhwaError> {
+    use super::dshow::merge::Source;
+    let list = merged_camera_list();
+    let Some(entry) = list.get(cfg.camera_index as usize) else {
+        return Ok(None);
+    };
+    let Source::DirectShow { path } = &entry.source else {
+        return Ok(None);
+    };
+    let device = super::dshow::graph::enumerate()
+        .map_err(NokhwaError::GeneralError)?
+        .into_iter()
+        .find(|device| {
+            (!path.is_empty() && &device.path == path) || (&device.name == &entry.name)
+        })
+        .ok_or_else(|| {
+            NokhwaError::GeneralError(format!("{} is no longer connected", entry.name))
+        })?;
+    let request = super::dshow::modes::Request {
+        width: cfg.camera_width,
+        height: cfg.camera_height,
+        fps: cfg.camera_fps,
+    };
+    let session = super::dshow::graph::DshowCamera::open(&device, request)
+        .map_err(NokhwaError::GeneralError)?;
+    let modes = session.modes().to_vec();
+    let mode = session.mode();
+    Ok(Some(OpenCamera {
+        source: CameraSource::DirectShow(session),
+        modes,
+        mode,
+        // The DirectShow camera controls (Linux V4L2 and the Kiyo) do not
+        // apply; the graph path leaves its picture settings alone.
+        slow_in_low_light: None,
+    }))
+}
+
 /// An open camera. Dropping it stops the camera.
 pub struct OpenCamera {
-    camera: Camera,
+    source: CameraSource,
     /// Everything it offers.
     pub modes: Vec<CameraMode>,
     /// What it was asked for.
@@ -92,11 +167,29 @@ pub struct OpenCamera {
     slow_in_low_light: Option<LowLight>,
 }
 
+/// The two ways a camera can be open.
+enum CameraSource {
+    /// nokhwa: Media Foundation on Windows, V4L2 on Linux, AVFoundation on macOS.
+    Nokhwa(Camera),
+    /// A camera only DirectShow sees, on Windows: the graph in
+    /// [`super::dshow::graph`] delivers its frames.
+    #[cfg(target_os = "windows")]
+    DirectShow(super::dshow::graph::DshowCamera),
+}
+
 impl Drop for OpenCamera {
     fn drop(&mut self) {
-        let _ = self.camera.stop_stream();
-        if let Some(LowLight) = self.slow_in_low_light.take() {
-            let _ = LowLight::set(&mut self.camera, true);
+        match &mut self.source {
+            CameraSource::Nokhwa(camera) => {
+                let _ = camera.stop_stream();
+                if let Some(LowLight) = self.slow_in_low_light.take() {
+                    let _ = LowLight::set(camera, true);
+                }
+            }
+            // The DirectShow session stops its graph, joins its thread and
+            // releases its COM objects itself.
+            #[cfg(target_os = "windows")]
+            CameraSource::DirectShow(_) => {}
         }
     }
 }
@@ -104,6 +197,12 @@ impl Drop for OpenCamera {
 impl OpenCamera {
     pub fn open(cfg: &NativePuttingConfig) -> Result<Self, NokhwaError> {
         init_backend();
+        // A camera only DirectShow sees is not in nokhwa's list at all; the
+        // merged list decides which backend this index belongs to.
+        #[cfg(target_os = "windows")]
+        if let Some(open) = open_direct_show(cfg)? {
+            return Ok(open);
+        }
         let index = || CameraIndex::Index(cfg.camera_index);
         let request = RequestedFormat::new::<RgbFormat>;
         let common = CameraFormat::new_from(640, 480, FrameFormat::MJPEG, 30);
@@ -125,29 +224,45 @@ impl OpenCamera {
             .then(|| LowLight::set(&mut camera, false).ok())
             .flatten();
         let mut open = Self {
-            camera,
+            source: CameraSource::Nokhwa(camera),
             modes,
             mode,
             slow_in_low_light,
         };
-        open.camera.open_stream()?;
+        open.open_stream()?;
         Ok(open)
     }
 
     /// Waits for the next frame.
     pub fn frame(&mut self) -> Result<Buffer, NokhwaError> {
-        // Video4Linux hands out its whole buffer, of which a compressed picture
-        // is only a fraction. The rest must not end up in the replay buffer.
-        #[cfg(target_os = "linux")]
-        {
-            let format = self.camera.camera_format();
-            if format.format() == FrameFormat::MJPEG {
-                let raw = self.camera.frame_raw()?;
-                let jpeg = &raw[..jpeg_len(&raw).unwrap_or(raw.len())];
-                return Ok(Buffer::new(format.resolution(), jpeg, FrameFormat::MJPEG));
+        match &mut self.source {
+            CameraSource::Nokhwa(camera) => {
+                // Video4Linux hands out its whole buffer, of which a compressed
+                // picture is only a fraction. The rest must not end up in the
+                // replay buffer.
+                #[cfg(target_os = "linux")]
+                {
+                    let format = camera.camera_format();
+                    if format.format() == FrameFormat::MJPEG {
+                        let raw = camera.frame_raw()?;
+                        let jpeg = &raw[..jpeg_len(&raw).unwrap_or(raw.len())];
+                        return Ok(Buffer::new(format.resolution(), jpeg, FrameFormat::MJPEG));
+                    }
+                }
+                camera.frame()
             }
+            #[cfg(target_os = "windows")]
+            CameraSource::DirectShow(session) => session.frame(),
         }
-        self.camera.frame()
+    }
+
+    fn open_stream(&mut self) -> Result<(), NokhwaError> {
+        match &mut self.source {
+            CameraSource::Nokhwa(camera) => camera.open_stream(),
+            // The DirectShow graph is already running.
+            #[cfg(target_os = "windows")]
+            CameraSource::DirectShow(_) => Ok(()),
+        }
     }
 }
 

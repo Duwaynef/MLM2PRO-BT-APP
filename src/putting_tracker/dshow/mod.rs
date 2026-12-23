@@ -25,10 +25,10 @@
 //! (the camera list). [`graph`] is the Windows-only COM code.
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-mod convert;
+pub mod convert;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-mod merge;
+pub mod merge;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-mod modes;
+pub mod modes;
 #[cfg(target_os = "windows")]
-mod graph;
+pub mod graph;
