@@ -8,9 +8,9 @@ mod debug_tool;
 mod settings_sections;
 mod usb_bridge_prompt;
 
-use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView};
+use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProView};
 use crate::launch_monitor::{
-    ConnectionSlot, LaunchMonitorKind, MonitorAction, MonitorCommand, MonitorSettingsSection,
+    ConnectionSlot, LaunchMonitorKind, MonitorSettingsSection,
     MonitorUiContext, MonitorUiPanel, SectionPlacement, SectionState,
 };
 use crate::settings::AppSettings;
@@ -24,12 +24,6 @@ use usb_bridge_prompt::UsbBridgePrompt;
 use crate::launch_monitor::mlm::connected_unit;
 use crate::launch_monitor::mlm::wifi_fields::WifiFields;
 use crate::launch_monitor::mlm::wifi_prompt::{self, WifiPrompt};
-
-const HOME_ACTIONS: [MonitorAction; 1] = [MonitorAction {
-    label: "Check Token",
-    hover: "Check that your 3rd party token from the Rapsodo app still works",
-    command: || MonitorCommand::from(Mlm2ProCommand::TestWebApi),
-}];
 
 const SECTIONS: [MonitorSettingsSection; 3] = [
     MonitorSettingsSection {
@@ -306,10 +300,6 @@ impl MonitorUiPanel for Mlm2ProPanel {
              and check ball placement",
             wide,
         );
-    }
-
-    fn home_actions(&self) -> &'static [MonitorAction] {
-        &HOME_ACTIONS
     }
 
     fn intercept_connect(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) -> bool {
