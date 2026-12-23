@@ -1463,14 +1463,14 @@ impl eframe::App for AppShell {
                                 self.goto_page(ActivePage::Help, &ui_state);
                             }
 
-                            // In the top-bar state the status cards live in
-                            // the toolbar as chips. Home always has them;
-                            // other pages take them only with room to spare,
-                            // so the minimum window never scrolls to the
-                            // dots, and the tabs never move.
+                            // The LM / SIM / Putting chips live on the toolbar
+                            // in every HomeCardsState (Expanded, Collapsed,
+                            // TopBar) on Home; other pages take them only with
+                            // room to spare, so the minimum window never
+                            // scrolls to the dots, and the tabs never move.
                             let chips_fit = self.page == ActivePage::Home
                                 || egui_ctx.screen_rect().width() >= 1000.0;
-                            if cards_state == crate::settings::HomeCardsState::TopBar && chips_fit {
+                            if chips_fit {
                                 // The chips decide the Ko-fi icon stage for
                                 // this frame and size themselves against it.
                                 home::chips(self, egui_ctx, ui, &ui_state);
@@ -4396,10 +4396,12 @@ mod tests {
         // point is in the empty stretch of the bar — left of the right
         // button group's content, right of the tabs — where no widget of
         // the bar takes a click.
-        let grab_at = egui::pos2(450.0, 27.0);
+        // (the bar's empty stretch: between the last chip and the right
+        // button group, where no widget of the bar takes a click)
+        let grab_at = egui::pos2(640.0, 27.0);
         test.frame(vec![move_to(grab_at)]);
         test.frame(vec![press(grab_at)]);
-        for x in [470.0, 510.0, 550.0] {
+        for x in [660.0, 700.0, 740.0] {
             test.frame(vec![move_to(egui::pos2(x, 27.0))]);
         }
         let dragged = test
@@ -4411,18 +4413,18 @@ mod tests {
             })
             .next_back()
             .expect("the bar dragged the window");
-        // The grab is (450, 27) + inner.min - outer.min = (450, 27); the
-        // window goes to pointer - grab = (550, 27) - (450, 27).
+        // The grab is (640, 27) + inner.min - outer.min = (640, 27); the
+        // window goes to pointer - grab = (740, 27) - (640, 27).
         assert!(
             (dragged - egui::pos2(100.0, 0.0)).length() < 0.5,
             "the window did not follow the pointer: {dragged:?}"
         );
-        test.frame(vec![release(egui::pos2(550.0, 27.0))]);
+        test.frame(vec![release(egui::pos2(740.0, 27.0))]);
         test.frame(Vec::new());
 
         // A double click on the empty bar maximizes or restores. The command
         // goes out on the second release itself.
-        let dbl = egui::pos2(450.0, 27.0);
+        let dbl = egui::pos2(640.0, 27.0);
         let t0 = 100.0;
         test.frame_at(t0, vec![move_to(dbl)]);
         test.frame_at(t0 + 0.05, vec![press(dbl)]);
@@ -5198,6 +5200,11 @@ mod tests {
             // `WindowTest` to be built claimed. Re-claim it for this draw, or a
             // sibling test would draw this window at the wrong screen size.
             self.screen.borrow_mut().events = events.clone();
+            // The map is keyed by window title and a title lags its content
+            // by a frame: without a clear, a renamed window leaves its old
+            // entry (and its old content) behind forever and a test would
+            // read the stale one.
+            self.screen.borrow_mut().windows.clear();
             use_fake_windows(&self.egui_ctx, &self.failures, &self.empty, &self.screen);
             let (app, frame) = (&mut self.app, &mut self.frame);
             let size = self.screen.borrow().size;
@@ -5620,49 +5627,245 @@ mod tests {
         }
     }
 
-    /// The Cockpit rail's bottom pills stack one above the other, pinned at
-    /// the rail's bottom: a collapsed bottom block laid the two pills on top
-    /// of each other instead.
+    /// The Cockpit rail's bottom status chips stack vertically one above
+    /// another (Simulator, MLM2PRO, Putting), pinned at the rail's bottom,
+    /// with no inline Connect/Disconnect pill buttons covering them.
     #[test]
     fn the_cockpit_rail_pills_stack_at_the_rail_bottom() {
         let mut test = WindowTest::with_shots("rail-pills");
-        test.ctx.update_settings(|s| s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit);
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit
+        });
         test.resize(1280.0, 720.0);
         let (_, drawn) = test.window(MAIN);
         let sim = drawn
             .iter()
             .find(|d| d.text == "Simulator")
-            .expect("the simulator pill");
+            .expect("the simulator chip");
         let mon = drawn
             .iter()
             .find(|d| d.text == "MLM2PRO" && d.rect.min.y > 300.0)
-            .expect("the monitor pill");
+            .expect("the monitor chip");
+        let put = drawn
+            .iter()
+            .find(|d| d.text == "Putting" && d.rect.min.y > 300.0)
+            .expect("the putting chip");
         assert!(
-            sim.rect.max.y < mon.rect.min.y,
-            "the rail's pills overlap: {:?} and {:?}",
+            sim.rect.max.y < mon.rect.min.y && mon.rect.max.y < put.rect.min.y,
+            "the rail's chips overlap: {:?}, {:?}, {:?}",
             sim.rect,
-            mon.rect
+            mon.rect,
+            put.rect
         );
         assert!(
-            mon.rect.max.y > 600.0,
-            "the rail's pills are not at its bottom: {:?}",
-            mon.rect
+            put.rect.max.y > 600.0,
+            "the rail's chips are not at its bottom: {:?}",
+            put.rect
         );
-        let frames = test.screen.borrow().windows.get(MAIN).unwrap().2.clone();
-        let pill_rect = |label: &Drawn| {
-            frames
+        assert!(
+            !drawn
                 .iter()
-                .filter(|f| f.rect.contains(label.rect.center()))
-                .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
-                .unwrap_or_else(|| panic!("no pill frame around {:?}", label.text))
-                .rect
-        };
-        let sim_pill = pill_rect(sim);
-        let mon_pill = pill_rect(mon);
-        assert!(
-            (sim_pill.width() - mon_pill.width()).abs() < 0.5,
-            "the rail's pills have different widths: {sim_pill:?} and {mon_pill:?}"
+                .any(|d| (d.text == "Connect" || d.text == "Disconnect") && d.rect.min.x < 200.0),
+            "old inline pill buttons should not appear in the Cockpit rail"
         );
+    }
+
+    /// G1: Every layout's main bar shows the shared Simulator, MLM2PRO and
+    /// Putting chips; clicking each opens the shared card_popup with that
+    /// card's controls; Escape and clicking the chip again close it; Canvas
+    /// has no Connections tile; Classic shows the chips in every HomeCardsState.
+    #[test]
+    fn every_layout_bar_chips_open_and_close_the_card_popup() {
+        let layouts = [
+            crate::settings::UiLayout::Classic,
+            crate::settings::UiLayout::Cockpit,
+            crate::settings::UiLayout::Canvas,
+            crate::settings::UiLayout::RangeHud,
+        ];
+        for layout in layouts {
+            let mut test = WindowTest::with_shots("bar-chips");
+            test.ctx.update_settings(|s| {
+                s.application_settings.ui_layout = layout;
+                s.home_panels.cards_state = crate::settings::HomeCardsState::Expanded;
+                // The startup simulator search would move the card off its
+                // idle buttons mid-test; the chips' popups show the idle card.
+                s.open_connect.auto_connect = false;
+            });
+            test.ctx.update_ui(|ui| {
+                ui.simulator_link = crate::state::SimulatorLink {
+                    phase: crate::state::SimulatorPhase::Idle,
+                    label: String::new(),
+                };
+            });
+            test.resize(1280.0, 800.0);
+
+            // Canvas Home must not contain the old Connections tile.
+            if layout == crate::settings::UiLayout::Canvas {
+                let (_, drawn) = test.window(MAIN);
+                assert!(
+                    !drawn.iter().any(|d| d.text == "Connections"),
+                    "Canvas Home still draws a Connections tile"
+                );
+            }
+
+            // Pick each chip strictly inside its bar region (not a Home card).
+            let find_chip = |test: &WindowTest, name: &str| -> egui::Rect {
+                let (size, drawn) = test.window(MAIN);
+                drawn
+                    .iter()
+                    .find(|d| {
+                        let text_matches =
+                            d.text == name || (name == "Simulator" && d.text == "Sim");
+                        if !text_matches {
+                            return false;
+                        }
+                        match layout {
+                            crate::settings::UiLayout::Classic
+                            | crate::settings::UiLayout::RangeHud => d.rect.max.y < 70.0,
+                            crate::settings::UiLayout::Cockpit => {
+                                d.rect.max.x < 200.0 && d.rect.min.y > 300.0
+                            }
+                            crate::settings::UiLayout::Canvas => d.rect.min.y > size.y - 80.0,
+                        }
+                    })
+                    .unwrap_or_else(|| panic!("{layout:?}: missing bar chip {name:?}"))
+                    .rect
+            };
+
+            let popup_open = |test: &WindowTest| -> bool {
+                test.egui_ctx
+                    .data(|d| {
+                        d.get_temp::<Option<crate::ui::home::HomeChip>>(egui::Id::new(
+                            "home_chip_popup",
+                        ))
+                    })
+                    .flatten()
+                    .is_some()
+            };
+
+            for (chip_name, expected_chip, expected_text) in [
+                (
+                    "Simulator",
+                    crate::ui::home::HomeChip::Simulator,
+                    "Connect",
+                ),
+                (
+                    "MLM2PRO",
+                    crate::ui::home::HomeChip::Monitor,
+                    "Connect",
+                ),
+                ("Putting", crate::ui::home::HomeChip::Putting, "Putting"),
+            ] {
+                let rect = find_chip(&test, chip_name);
+                click_at(&mut test, rect.center());
+                test.draw();
+                assert_eq!(
+                    test.egui_ctx.data(|d| {
+                        d.get_temp::<Option<crate::ui::home::HomeChip>>(egui::Id::new(
+                            "home_chip_popup",
+                        ))
+                    }),
+                    Some(Some(expected_chip)),
+                    "{layout:?}: clicking {chip_name} did not open its popup"
+                );
+                let (_, drawn) = test.window(MAIN);
+                assert!(
+                    drawn.iter().any(|d| d.text == "×"),
+                    "{layout:?}: {chip_name} popup missing close X"
+                );
+                assert!(
+                    drawn.iter().any(|d| d.text.contains(expected_text)),
+                    "{layout:?}: {chip_name} popup missing {expected_text:?}"
+                );
+
+                // Clicking the same chip again closes it.
+                click_at(&mut test, rect.center());
+                test.draw();
+                assert!(
+                    !popup_open(&test),
+                    "{layout:?}: clicking {chip_name} again did not close its popup"
+                );
+
+                // Re-open and close with Escape.
+                click_at(&mut test, rect.center());
+                test.draw();
+                assert!(
+                    popup_open(&test),
+                    "{layout:?}: re-opening {chip_name} popup failed"
+                );
+                test.frame(vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                }]);
+                test.frame(Vec::new());
+                assert!(
+                    !popup_open(&test),
+                    "{layout:?}: Escape did not close {chip_name} popup"
+                );
+            }
+        }
+    }
+
+    /// L1: Clicking Previous/Next/Latest in the full-size Last Shot window
+    /// browses older shots, keeps the browsed shot when a new shot arrives,
+    /// shows a "New shot" cue, and replaces the shot at once when at newest.
+    #[test]
+    fn the_last_shot_window_previous_next_and_latest_browse_shots() {
+        let mut test = WindowTest::new("last-shot-browse");
+        test.store_shots(&[
+            ("s1", "PW", "Short", 1),
+            ("s2", "7I", "Good", 2),
+        ]);
+        test.app.open_last_shot_window(&test.egui_ctx);
+        test.resize(1000.0, 700.0);
+
+        let ls_has_text = |test: &WindowTest, needle: &str| -> bool {
+            let screen = test.screen.borrow();
+            let Some((_, texts, _)) = screen
+                .windows
+                .iter()
+                .find(|(name, _)| name.contains("Last Shot"))
+                .map(|(_, v)| v)
+            else {
+                return false;
+            };
+            texts.iter().any(|d| d.text == needle)
+        };
+
+        assert!(ls_has_text(&test, "Shot 2"), "starts on newest shot");
+
+        // Click Previous to view Shot 1 (older).
+        let prev = window_text_rect(&test, "Last Shot", "Previous").expect("Previous button");
+        click_in_windows(&mut test, prev.center());
+        assert!(ls_has_text(&test, "Shot 1"), "Previous shows older shot");
+        assert!(ls_has_text(&test, "Latest"), "Latest button appears when browsing");
+
+        // A new shot arrives while browsing: view must stay on Shot 1.
+        test.store_shots(&[("s3", "DR", "Long", 3)]);
+        test.draw();
+        test.draw();
+        assert!(ls_has_text(&test, "Shot 1"), "new shot does not yank while browsing");
+        assert!(ls_has_text(&test, "New shot"), "shows New shot cue while browsing");
+
+        // Clicking Next steps toward newer (Shot 2).
+        let next = window_text_rect(&test, "Last Shot", "Next").expect("Next button");
+        click_in_windows(&mut test, next.center());
+        assert!(ls_has_text(&test, "Shot 2"), "Next steps to newer shot");
+
+        // Clicking Latest jumps straight to newest (Shot 3).
+        let latest = window_text_rect(&test, "Last Shot", "Latest").expect("Latest button");
+        click_in_windows(&mut test, latest.center());
+        assert!(ls_has_text(&test, "Shot 3"), "Latest jumps to newest");
+        assert!(!ls_has_text(&test, "Latest"), "Latest hides at newest");
+
+        // At newest, a new shot replaces it immediately.
+        test.store_shots(&[("s4", "5I", "Pure", 4)]);
+        test.draw();
+        test.draw();
+        assert!(ls_has_text(&test, "Shot 4"), "new shot replaces newest immediately");
     }
 
     /// The stat tiles of one row are a grid: every tile of a row shares its

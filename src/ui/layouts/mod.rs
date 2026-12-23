@@ -7,12 +7,12 @@
 //! theme apply to them as they do to Classic.
 
 use super::{nav_item, theme, window_chrome, ActivePage, AppShell, NavIcon};
-use crate::launch_monitor::{MonitorCommand, MonitorUiContext};
+use crate::launch_monitor::MonitorUiContext;
 use crate::measurement::ShotRecord;
 use crate::settings::UiLayout;
 use crate::shot_store::StoredShot;
-use crate::state::{BackendCommand, SimulatorPhase, UiState};
-use crate::status::{MonitorBar, SimulatorBar};
+use crate::state::UiState;
+use crate::status::MonitorBar;
 use eframe::egui;
 
 mod canvas;
@@ -104,6 +104,16 @@ pub(super) fn selected_index(entries: &[Entry<'_>], picked: &Option<String>) -> 
             .as_ref()
             .and_then(|key| entries.iter().position(|e| &e.key == key))
             .unwrap_or(0),
+    )
+}
+
+/// The monitor's status state, for the tray's view.
+pub(super) fn monitor_bar(app: &AppShell, state: &UiState) -> MonitorBar {
+    let status = app.ctx.monitor_status();
+    MonitorBar::from(
+        state.monitor_link.or_else(|| status.as_ref().map(|s| s.link)),
+        status.as_ref().map(|s| s.armed).unwrap_or(false),
+        state.arm_unconfirmed,
     )
 }
 
@@ -276,150 +286,6 @@ pub(super) fn nav_items(
     }
     if nav_item(ui, NavIcon::Help, "Help", app.page == ActivePage::Help, wide).clicked() {
         app.goto_page(ActivePage::Help, state);
-    }
-}
-
-// ── Status pills ────────────────────────────────────────────────────────
-
-pub(super) fn monitor_bar(app: &AppShell, state: &UiState) -> MonitorBar {
-    let status = app.ctx.monitor_status();
-    MonitorBar::from(
-        state.monitor_link.or_else(|| status.as_ref().map(|s| s.link)),
-        status.as_ref().map(|s| s.armed).unwrap_or(false),
-        state.arm_unconfirmed,
-    )
-}
-
-/// One pill: a tone dot, the name, the fixed status phrase (unless
-/// `compact`) and the connect/disconnect button of the card it stands for.
-/// Returns whether the button was pressed.
-fn status_pill(
-    ui: &mut egui::Ui,
-    name: &str,
-    phrase: &str,
-    tone: crate::status::Tone,
-    hover: &str,
-    action: Option<&str>,
-    compact: bool,
-) -> bool {
-    let palette = theme::Palette::of(ui.ctx());
-    let tokens = theme::StyleTokens::of(ui.ctx());
-    let mut pressed = false;
-    egui::Frame::new()
-        .fill(tokens.card_fill(&palette))
-        .stroke(tokens.card_stroke)
-        .corner_radius(tokens.pill_radius)
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            if compact {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot.center(), 4.5, tone.color(ui.ctx()));
-                    ui.label(egui::RichText::new(name).strong().size(13.0))
-                        .on_hover_text(if hover.is_empty() { phrase } else { hover });
-                });
-            } else {
-                // The phrase on a line of its own inside the pill: beside the
-                // name it truncates to "MLM2PRO CONNECT…" in a narrow rail,
-                // and no width is set from the content — the pill takes the
-                // space it is given and the phrase wraps inside it.
-                ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let (dot, _) =
-                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot.center(), 4.5, tone.color(ui.ctx()));
-                        ui.label(egui::RichText::new(name).strong().size(13.0))
-                            .on_hover_text(if hover.is_empty() { phrase } else { hover });
-                        if let Some(label) = action {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    pressed = ui.small_button(label).clicked();
-                                },
-                            );
-                        }
-                    });
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(phrase).color(palette.muted).size(12.0),
-                        )
-                        .wrap(),
-                    );
-                });
-            }
-        });
-    pressed
-}
-
-/// The launch monitor's pill: its link status, and Connect or Disconnect
-/// through the same commands (and the same Wi-Fi prompt) as the Home card.
-pub(super) fn monitor_pill(
-    app: &mut AppShell,
-    ctx: &egui::Context,
-    ui: &mut egui::Ui,
-    state: &UiState,
-    compact: bool,
-) {
-    let bar = monitor_bar(app, state);
-    let action = match bar {
-        MonitorBar::NotConnected => Some("Connect"),
-        MonitorBar::Connected | MonitorBar::Armed | MonitorBar::ArmUnconfirmed => Some("Disconnect"),
-        MonitorBar::Connecting => None,
-    };
-    let name = app.monitor.short_name;
-    if status_pill(ui, name, bar.phrase(), bar.tone(), &state.lm_status, action, compact) {
-        let command = if bar == MonitorBar::NotConnected {
-            MonitorCommand::Connect
-        } else {
-            MonitorCommand::Disconnect
-        };
-        let cx = MonitorUiContext {
-            ctx: &app.ctx,
-            state,
-        };
-        let held_back =
-            matches!(command, MonitorCommand::Connect) && app.monitor_panel.intercept_connect(ctx, &cx);
-        if !held_back {
-            app.ctx.send(command);
-        }
-    }
-}
-
-/// The simulator's pill, with the Simulator card's own connect, cancel and
-/// disconnect commands.
-pub(super) fn simulator_pill(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, compact: bool) {
-    let phase = state.simulator_link.phase;
-    let bar = SimulatorBar::from(phase);
-    let name = state
-        .simulator
-        .as_ref()
-        .map(|t| t.label.clone())
-        .filter(|l| !l.is_empty())
-        .unwrap_or_else(|| "Simulator".into());
-    let action = match phase {
-        SimulatorPhase::Idle => "Connect",
-        SimulatorPhase::Looking | SimulatorPhase::Connecting | SimulatorPhase::Choosing => "Cancel",
-        SimulatorPhase::Connected => "Disconnect",
-    };
-    if status_pill(
-        ui,
-        &name,
-        bar.phrase(),
-        bar.tone(),
-        &state.gspro_status,
-        Some(action),
-        compact,
-    ) {
-        app.ctx.send(match phase {
-            SimulatorPhase::Idle => BackendCommand::ConnectGsPro,
-            SimulatorPhase::Connected => BackendCommand::DisconnectGsPro,
-            _ => BackendCommand::CancelSimulatorChoice,
-        });
     }
 }
 

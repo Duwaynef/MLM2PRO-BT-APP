@@ -1642,6 +1642,18 @@ pub enum HomeChip {
     Putting,
 }
 
+/// Where the shared LM / SIM / Putting status chips live and which way their
+/// popup opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChipPlacement {
+    /// Horizontal top bar (Classic, Range HUD): popup opens below the chip.
+    TopBar,
+    /// Vertical side rail (Cockpit): popup opens beside the chip.
+    SideRail,
+    /// Horizontal bottom dock (Canvas): popup opens above the chip.
+    BottomDock,
+}
+
 /// The toolbar chips of the top-bar state: a dot in the card's exact banner
 /// colour, the short name and the main info, and a click that opens a popup
 /// with the card's complete content — the same code the card runs. The
@@ -1678,8 +1690,9 @@ pub fn kofi_icon_stage(ui: &egui::Ui, ctx: &egui::Context) -> bool {
     (room - right_full) < 8.0
 }
 
+/// Classic toolbar wrapper: measures room against the right button group,
+/// manages the Ko-fi cup icon stage, and draws the shared status chips.
 pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: &UiState) {
-    let palette = theme::Palette::of(ctx);
     // The button group on the right is pinned to the toolbar's right edge, so
     // the chips size themselves against the space that is really left: the
     // toolbar measures that group as it draws it and the chips read it here.
@@ -1697,6 +1710,30 @@ pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: 
     });
     let right = (right_full - if kofi_on { kofi_saving(ui) } else { 0.0 }).max(60.0);
     let available = (room - right - 24.0).max(0.0);
+    status_chips(
+        app,
+        ctx,
+        ui,
+        state,
+        ChipPlacement::TopBar,
+        Some(available),
+    );
+}
+
+/// Shared LM / SIM / Putting status chips used by every layout's main bar.
+/// Each chip shows the name and coloured status dot (from `SimulatorBar`,
+/// `MonitorBar`, `PuttingBar`), and clicking it opens the shared `card_popup`
+/// anchored relative to `placement`.
+pub fn status_chips(
+    app: &mut AppShell,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &UiState,
+    placement: ChipPlacement,
+    max_width: Option<f32>,
+) {
+    let palette = theme::Palette::of(ctx);
+    let available = max_width.unwrap_or_else(|| ui.available_width()).max(0.0);
 
     let name_font = egui::FontId::proportional(12.0);
     let info_font = egui::FontId::proportional(11.0);
@@ -1705,10 +1742,20 @@ pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: 
             return 0.0;
         }
         ui.painter()
-            .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
+            .layout_no_wrap(text.to_owned(), font, palette.strong)
             .size()
             .x
     };
+
+    let sim_bar = crate::status::SimulatorBar::from(state.simulator_link.phase);
+    let mon_bar = crate::status::MonitorBar::from(
+        state
+            .monitor_link
+            .or_else(|| app.ctx.monitor_status().map(|s| s.link)),
+        app.ctx.monitor_status().map(|s| s.armed).unwrap_or(false),
+        state.arm_unconfirmed,
+    );
+    let put_bar = state.putting_bar;
 
     let sim_name = state
         .simulator
@@ -1743,162 +1790,85 @@ pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: 
         ""
     };
 
-    // One entry per chip at the four stages, widest first: name + info, the
-    // name alone, the short name, and the initial. The first stage that
-    // fits the room decides; the dots never move and the full text is on the
-    // hover, so nothing is lost when a stage drops away.
-    let stages: [[String; 3]; 5] = [
-        [sim_name.clone(), mon_name.clone(), put_name.into()],
-        [sim_name.clone(), mon_name.clone(), put_name.into()],
-        ["Sim".into(), mon_name.clone(), put_name.into()],
-        ["Sim".into(), mon_name.clone(), "Put".into()],
-        ["S".into(), "M".into(), "P".into()],
+    let tones = [
+        sim_bar.tone().color(ui.ctx()),
+        mon_bar.tone().color(ui.ctx()),
+        put_bar.tone().color(ui.ctx()),
     ];
-    let infos: [[String; 3]; 5] = [
-        [sim_info.clone(), mon_info.clone(), put_info.into()],
-        [String::new(), String::new(), String::new()],
-        [String::new(), String::new(), String::new()],
-        [String::new(), String::new(), String::new()],
-        [String::new(), String::new(), String::new()],
-    ];
-    // usize::MAX while nothing fits; the loop breaks on the first stage
-    // that does, so "no break" is what forces the dots-only stage.
-    let mut stage = usize::MAX;
-    for st in 0..5 {
-        let mut total = 8.0 * 2.0;
-        for i in 0..3 {
-            let mut w = 17.0;
-            w += w_of(ui, &stages[st][i], name_font.clone());
-            if !infos[st][i].is_empty() {
-                w += 6.0 + w_of(ui, &infos[st][i], info_font.clone());
-            }
-            if i == 0 && !badge.is_empty() {
-                w += 4.0 + 14.0;
-            }
-            total += w + 8.0;
-        }
-        if total <= available {
-            stage = st;
-            break;
-        }
-    }
-    if stage == usize::MAX {
-        // Even the initials do not fit: dots only, still clickable.
-        stage = 5;
-    }
-
+    let phrases = [sim_bar.phrase(), mon_bar.phrase(), put_bar.phrase()];
     let hovers: [String; 3] = [
-        format!(
-            "{} — {} · {}",
-            state.gspro_status, sim_name, sim_info
-        ),
+        format!("{} — {} · {}", state.gspro_status, sim_name, sim_info),
         format!(
             "{} — {} · {}",
             state.lm_status,
             app.monitor.short_name,
-            if mon_info.is_empty() { state.lm_status.clone() } else { mon_info }
+            if mon_info.is_empty() {
+                state.lm_status.clone()
+            } else {
+                mon_info.clone()
+            }
         ),
         format!(
             "{} — putting {}",
-            state.putting_bar.phrase(),
+            put_bar.phrase(),
             if state.putting_enabled { "on" } else { "off" }
         ),
     ];
 
-    let dot_w = if stage == 5 {
-        ((available - 4.0 - 16.0) / 3.0).clamp(12.0, 22.0)
-    } else {
-        22.0
-    };
-    let dot_count = if stage == 5 {
-        (((available - 4.0 + 8.0) / (dot_w + 8.0)) as usize).clamp(1, 3)
-    } else {
-        3
-    };
-
     let mut clicked = None;
     let mut rects: [egui::Rect; 3] = [egui::Rect::ZERO; 3];
-    let old_spacing = ui.spacing().item_spacing.x;
-    ui.spacing_mut().item_spacing.x = 8.0;
-    ui.add_space(4.0);
-    for i in 0..dot_count {
-        let mut w = dot_w;
-        if stage < 5 {
-            w = 17.0;
-            w += w_of(ui, &stages[stage][i], name_font.clone());
-            if !infos[stage][i].is_empty() {
-                w += 6.0 + w_of(ui, &infos[stage][i], info_font.clone());
-            }
-            if i == 0 && !badge.is_empty() {
-                w += 4.0 + 14.0;
-            }
-            w += 8.0;
-        }
-        // The dots-only stage may go below the usual chip floor so three
-        // dots always fit the room left of the right group.
-        let chip_w = if stage == 5 {
-            w.clamp(12.0, 260.0)
-        } else {
-            w.clamp(22.0, 260.0)
-        };
-        let resp = ui.add(
-            theme::toolbar_button("", None)
-                .min_size(egui::vec2(chip_w, theme::TOOLBAR_HEIGHT)),
-        );
-        let rect = resp.rect;
-        rects[i] = rect;
-        ui.painter().circle_filled(
-            rect.left_center() + egui::vec2(9.0, 0.0),
-            4.0,
-            match i {
-                0 => crate::status::SimulatorBar::from(state.simulator_link.phase)
-                    .tone()
-                    .color(ui.ctx()),
-                1 => crate::status::MonitorBar::from(
-                    state.monitor_link.or_else(|| {
-                        app.ctx.monitor_status().map(|s| s.link)
-                    }),
-                    app.ctx.monitor_status().map(|s| s.armed).unwrap_or(false),
-                    state.arm_unconfirmed,
-                )
-                .tone()
-                .color(ui.ctx()),
-                _ => state.putting_bar.tone().color(ui.ctx()),
-            },
-        );
-        if stage < 5 {
+
+    if placement == ChipPlacement::SideRail {
+        let names: [&str; 3] = [&sim_name, &mon_name, put_name];
+        let chip_w = ui.available_width().max(80.0);
+        let tokens = theme::StyleTokens::of(ui.ctx());
+        for i in 0..3 {
+            let text_h = 16.0;
+            let phrase_h = 14.0;
+            let chip_h = text_h + phrase_h + 12.0;
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(chip_w, chip_h), egui::Sense::click());
+            rects[i] = rect;
+            let stroke = if resp.hovered() {
+                egui::Stroke::new(tokens.card_stroke.width.max(1.0), palette.accent)
+            } else {
+                tokens.card_stroke
+            };
+            ui.painter().rect(
+                rect,
+                tokens.pill_radius,
+                tokens.card_fill(&palette),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            // Dot + name on the top line, fixed status phrase underneath so
+            // nothing ever covers the name or status in a narrow rail.
+            let top_y = rect.min.y + 6.0 + text_h * 0.5;
+            ui.painter()
+                .circle_filled(egui::pos2(rect.min.x + 11.0, top_y), 4.0, tones[i]);
             let name_g = ui.painter().layout_no_wrap(
-                stages[stage][i].clone(),
+                names[i].to_owned(),
                 name_font.clone(),
                 palette.strong,
             );
             ui.painter().galley(
-                egui::pos2(rect.min.x + 17.0, rect.center().y - name_g.size().y / 2.0),
+                egui::pos2(rect.min.x + 20.0, top_y - name_g.size().y / 2.0),
                 name_g.clone(),
                 palette.strong,
             );
-            let mut x = rect.min.x + 17.0 + name_g.size().x;
-            if !infos[stage][i].is_empty() {
-                let info_g = ui.painter().layout_no_wrap(
-                    infos[stage][i].clone(),
-                    info_font.clone(),
-                    palette.muted,
-                );
-                ui.painter().galley(
-                    egui::pos2(x + 6.0, rect.center().y - info_g.size().y / 2.0),
-                    info_g,
-                    palette.muted,
-                );
-                x += 6.0 + w_of(ui, &infos[stage][i], info_font.clone());
-            }
             if i == 0 && !badge.is_empty() {
+                let bx = rect.min.x + 20.0 + name_g.size().x + 4.0;
                 let br = egui::Rect::from_min_size(
-                    egui::pos2(x + 4.0, rect.center().y - 7.0),
+                    egui::pos2(bx, top_y - 7.0),
                     egui::vec2(12.0, 14.0),
                 );
-                let fill = if badge == "T" { palette.accent } else { palette.warning };
+                let bfill = if badge == "T" {
+                    palette.accent
+                } else {
+                    palette.warning
+                };
                 ui.painter()
-                    .rect_filled(br, egui::CornerRadius::same(3), fill);
+                    .rect_filled(br, egui::CornerRadius::same(3), bfill);
                 ui.painter().text(
                     br.center(),
                     egui::Align2::CENTER_CENTER,
@@ -1907,21 +1877,177 @@ pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: 
                     palette.strong,
                 );
             }
+            let phrase_y = rect.min.y + 6.0 + text_h + 2.0;
+            let phrase_g = ui.painter().layout(
+                phrases[i].to_owned(),
+                info_font.clone(),
+                palette.muted,
+                (chip_w - 28.0).max(40.0),
+            );
+            ui.painter().galley(
+                egui::pos2(rect.min.x + 20.0, phrase_y),
+                phrase_g,
+                palette.muted,
+            );
+            if resp.on_hover_text(hovers[i].clone()).clicked() {
+                clicked = Some(match i {
+                    0 => HomeChip::Simulator,
+                    1 => HomeChip::Monitor,
+                    _ => HomeChip::Putting,
+                });
+            }
         }
-        if resp.clone().on_hover_text(hovers[i].clone()).clicked() {
-            clicked = Some(match i {
-                0 => HomeChip::Simulator,
-                1 => HomeChip::Monitor,
-                _ => HomeChip::Putting,
-            });
+    } else {
+        // One entry per chip at the five stages, widest first: name + info,
+        // the name alone, the short name, and the initial. The first stage
+        // that fits the room decides; the dots never move and the full text
+        // is on the hover, so nothing is lost when a stage drops away.
+        let stages: [[String; 3]; 5] = [
+            [sim_name.clone(), mon_name.clone(), put_name.into()],
+            [sim_name.clone(), mon_name.clone(), put_name.into()],
+            ["Sim".into(), mon_name.clone(), put_name.into()],
+            ["Sim".into(), mon_name.clone(), "Put".into()],
+            ["S".into(), "M".into(), "P".into()],
+        ];
+        let infos: [[String; 3]; 5] = [
+            [sim_info.clone(), mon_info.clone(), put_info.into()],
+            [String::new(), String::new(), String::new()],
+            [String::new(), String::new(), String::new()],
+            [String::new(), String::new(), String::new()],
+            [String::new(), String::new(), String::new()],
+        ];
+        // usize::MAX while nothing fits; the loop breaks on the first stage
+        // that does, so "no break" is what forces the dots-only stage.
+        let mut stage = usize::MAX;
+        for st in 0..5 {
+            let mut total = 8.0 * 2.0;
+            for i in 0..3 {
+                let mut w = 17.0;
+                w += w_of(ui, &stages[st][i], name_font.clone());
+                if !infos[st][i].is_empty() {
+                    w += 6.0 + w_of(ui, &infos[st][i], info_font.clone());
+                }
+                if i == 0 && !badge.is_empty() {
+                    w += 4.0 + 14.0;
+                }
+                total += w + 8.0;
+            }
+            if total <= available {
+                stage = st;
+                break;
+            }
         }
+        if stage == usize::MAX {
+            // Even the initials do not fit: dots only, still clickable.
+            stage = 5;
+        }
+
+        let dot_w = if stage == 5 {
+            ((available - 4.0 - 16.0) / 3.0).clamp(12.0, 22.0)
+        } else {
+            22.0
+        };
+        let dot_count = if stage == 5 {
+            (((available - 4.0 + 8.0) / (dot_w + 8.0)) as usize).clamp(1, 3)
+        } else {
+            3
+        };
+
+        let old_spacing = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add_space(4.0);
+        for i in 0..dot_count {
+            let mut w = dot_w;
+            if stage < 5 {
+                w = 17.0;
+                w += w_of(ui, &stages[stage][i], name_font.clone());
+                if !infos[stage][i].is_empty() {
+                    w += 6.0 + w_of(ui, &infos[stage][i], info_font.clone());
+                }
+                if i == 0 && !badge.is_empty() {
+                    w += 4.0 + 14.0;
+                }
+                w += 8.0;
+            }
+            // The dots-only stage may go below the usual chip floor so three
+            // dots always fit the room left of the right group.
+            let chip_w = if stage == 5 {
+                w.clamp(12.0, 260.0)
+            } else {
+                w.clamp(22.0, 260.0)
+            };
+            let resp = ui.add(
+                theme::toolbar_button("", None)
+                    .min_size(egui::vec2(chip_w, theme::TOOLBAR_HEIGHT)),
+            );
+            let rect = resp.rect;
+            rects[i] = rect;
+            ui.painter()
+                .circle_filled(rect.left_center() + egui::vec2(9.0, 0.0), 4.0, tones[i]);
+            if stage < 5 {
+                let name_g = ui.painter().layout_no_wrap(
+                    stages[stage][i].clone(),
+                    name_font.clone(),
+                    palette.strong,
+                );
+                ui.painter().galley(
+                    egui::pos2(rect.min.x + 17.0, rect.center().y - name_g.size().y / 2.0),
+                    name_g.clone(),
+                    palette.strong,
+                );
+                let mut x = rect.min.x + 17.0 + name_g.size().x;
+                if !infos[stage][i].is_empty() {
+                    let info_g = ui.painter().layout_no_wrap(
+                        infos[stage][i].clone(),
+                        info_font.clone(),
+                        palette.muted,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(x + 6.0, rect.center().y - info_g.size().y / 2.0),
+                        info_g,
+                        palette.muted,
+                    );
+                    x += 6.0 + w_of(ui, &infos[stage][i], info_font.clone());
+                }
+                if i == 0 && !badge.is_empty() {
+                    let br = egui::Rect::from_min_size(
+                        egui::pos2(x + 4.0, rect.center().y - 7.0),
+                        egui::vec2(12.0, 14.0),
+                    );
+                    let fill = if badge == "T" {
+                        palette.accent
+                    } else {
+                        palette.warning
+                    };
+                    ui.painter()
+                        .rect_filled(br, egui::CornerRadius::same(3), fill);
+                    ui.painter().text(
+                        br.center(),
+                        egui::Align2::CENTER_CENTER,
+                        badge.to_string(),
+                        egui::FontId::proportional(10.0),
+                        palette.strong,
+                    );
+                }
+            }
+            if resp.clone().on_hover_text(hovers[i].clone()).clicked() {
+                clicked = Some(match i {
+                    0 => HomeChip::Simulator,
+                    1 => HomeChip::Monitor,
+                    _ => HomeChip::Putting,
+                });
+            }
+        }
+        ui.spacing_mut().item_spacing.x = old_spacing;
     }
-    ui.spacing_mut().item_spacing.x = old_spacing;
+
     let open = ctx
         .data(|d| d.get_temp::<Option<HomeChip>>(egui::Id::new("home_chip_popup")))
         .flatten();
     // Clicking the chip that is already open closes it again, the way the
     // collapsed cards' names do; any other chip switches the popup to it.
+    // Opening a chip also closes any collapsed-card popup so never more than
+    // one popup is open.
     let want = match clicked {
         Some(chip) if open == Some(chip) => {
             ctx.data_mut(|d| {
@@ -1932,8 +2058,9 @@ pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: 
         }
         Some(chip) => {
             ctx.data_mut(|d| {
-                d.insert_temp(egui::Id::new("home_chip_popup"), Some(chip));
+                d.insert_temp::<Option<HomeChip>>(egui::Id::new("home_chip_popup"), Some(chip));
                 d.insert_temp(egui::Id::new("home_chip_rect"), rects[chip as usize]);
+                d.insert_temp::<Option<HomeChip>>(egui::Id::new("home_collapsed_popup"), None);
             });
             Some(chip)
         }
@@ -1949,6 +2076,7 @@ pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: 
             state,
             which,
             anchor,
+            placement,
             egui::Id::new("home_chip_popup_area"),
             egui::Id::new("home_chip_popup"),
         );
@@ -1960,29 +2088,51 @@ pub fn chips(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: 
 /// Tournament and Pureplay rules and the test-shot hold come with it — under
 /// an X. It closes by the X, Escape, a press outside it, or the name/chip
 /// again (the callers toggle that). The anchor is the chip's or the card
-/// name's rect; the popup sits under it, shifted left when it would run past
-/// the right edge, and never moves the layout behind it: an Area floats over
-/// the frame.
+/// name's rect; placement chooses whether the popup sits below a top chip,
+/// beside a rail chip, or above a dock chip, never moving the layout behind
+/// it: an Area floats over the frame.
+#[allow(clippy::too_many_arguments)]
 fn card_popup(
     app: &mut AppShell,
     ctx: &egui::Context,
     state: &UiState,
     which: HomeChip,
     anchor: egui::Rect,
+    placement: ChipPlacement,
     area_id: egui::Id,
     open_key: egui::Id,
 ) {
     let screen = ctx.screen_rect();
     let width = (screen.width() / 2.4).clamp(300.0, 560.0);
-    // Under the chip / the card's name, shifted left when it would run
-    // past the right edge, so the popup never leaves the screen.
-    let pos = egui::pos2(
-        anchor.min.x.min((screen.width() - width - 8.0).max(8.0)),
-        anchor.max.y + 6.0,
-    );
+    let area = match placement {
+        ChipPlacement::TopBar => {
+            let pos = egui::pos2(
+                anchor.min.x.min((screen.width() - width - 8.0).max(8.0)),
+                anchor.max.y + 6.0,
+            );
+            egui::Area::new(area_id).fixed_pos(pos)
+        }
+        ChipPlacement::SideRail => {
+            let x = if anchor.max.x + 6.0 + width <= screen.max.x - 8.0 {
+                anchor.max.x + 6.0
+            } else {
+                (anchor.min.x - 6.0 - width).max(8.0)
+            };
+            let y = anchor.max.y.min((screen.max.y - 8.0).max(8.0));
+            egui::Area::new(area_id)
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(egui::pos2(x, y))
+        }
+        ChipPlacement::BottomDock => {
+            let x = anchor.min.x.min((screen.width() - width - 8.0).max(8.0));
+            let y = (anchor.min.y - 6.0).max(8.0);
+            egui::Area::new(area_id)
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(egui::pos2(x, y))
+        }
+    };
     let mut closed = false;
-    let resp = egui::Area::new(area_id)
-        .fixed_pos(pos)
+    let resp = area
         .order(egui::Order::Tooltip)
         .show(ctx, |ui| {
             egui::Frame::popup(&ctx.style()).show(ui, |ui| {
@@ -2069,6 +2219,16 @@ fn collapsed_card_popup(app: &mut AppShell, ctx: &egui::Context, state: &UiState
     let Some(which) = which else {
         return;
     };
+    if ctx
+        .data(|d| d.get_temp::<Option<HomeChip>>(egui::Id::new("home_chip_popup")))
+        .flatten()
+        .is_some()
+    {
+        ctx.data_mut(|d| {
+            d.insert_temp::<Option<HomeChip>>(egui::Id::new("home_collapsed_popup"), None);
+        });
+        return;
+    }
     let anchor = ctx
         .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_collapsed_rect")))
         .unwrap_or_else(|| ctx.screen_rect());
@@ -2078,6 +2238,7 @@ fn collapsed_card_popup(app: &mut AppShell, ctx: &egui::Context, state: &UiState
         state,
         which,
         anchor,
+        ChipPlacement::TopBar,
         egui::Id::new("home_collapsed_popup_area"),
         egui::Id::new("home_collapsed_popup"),
     );

@@ -52,8 +52,14 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
                 .show_inside(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    simulator_pill(app, ui, state, false);
-                    monitor_pill(app, ctx, ui, state, false);
+                    super::super::home::status_chips(
+                        app,
+                        ctx,
+                        ui,
+                        state,
+                        super::super::home::ChipPlacement::SideRail,
+                        None,
+                    );
                     trace_warning(app, ctx, ui, state);
                     super::super::update_button(&app.ctx, ui, state);
                     super::super::welcome_button(app, ctx, ui, state);

@@ -40,8 +40,15 @@ fn strip(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
             ui.horizontal(|ui| {
                 bar_leading_space(app, ui);
                 ui.spacing_mut().item_spacing.x = 8.0;
-                monitor_pill(app, ctx, ui, state, true);
-                simulator_pill(app, ui, state, true);
+                let max_chips_w = (ctx.screen_rect().width() - 420.0).clamp(180.0, 560.0);
+                super::super::home::status_chips(
+                    app,
+                    ctx,
+                    ui,
+                    state,
+                    super::super::home::ChipPlacement::TopBar,
+                    Some(max_chips_w),
+                );
                 if let Some(club) = club {
                     ui.label(egui::RichText::new(format!("Club {club}")).strong());
                 }

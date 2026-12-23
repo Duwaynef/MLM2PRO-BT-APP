@@ -52,8 +52,13 @@ pub fn last_thumb_rects() -> Vec<(crate::settings::LastShotArrangement, egui::Re
 /// Everything the Last Shot window owns. Held by `AppShell`, never cloned.
 pub struct LastShotWindowState {
     player: ReplayPlayer,
-    /// Id of the shot the player is set up for; the newest shot replaces it.
+    /// Id of the shot the player is set up for.
     shown: Option<String>,
+    /// Shot id the user browsed to with Previous/Next; `None` follows newest.
+    picked: Option<String>,
+    /// Newest shot id last seen while at the newest (or after clicking Latest),
+    /// used to show a "New shot" cue when a newer shot arrives during browsing.
+    latest_seen: Option<String>,
     /// Plays left after the one running; `None` is endless. Reset for every
     /// new shot (the first play is one of the setting's plays).
     plays_left: Option<u8>,
@@ -95,6 +100,8 @@ impl LastShotWindowState {
         Self {
             player: ReplayPlayer::default(),
             shown: None,
+            picked: None,
+            latest_seen: None,
             plays_left: None,
             wait_since: None,
             fullscreen: false,
@@ -113,6 +120,8 @@ impl LastShotWindowState {
     /// log says so.
     pub fn stop(&mut self, ctx: &SharedContext) {
         let had = self.shown.take();
+        self.picked = None;
+        self.latest_seen = None;
         self.player.close();
         if let Some(id) = had {
             ctx.logger
@@ -177,8 +186,8 @@ fn render_body(
     vp_ctx: &egui::Context,
     ui: &mut egui::Ui,
 ) {
-    // --- the newest shot, whether it is from this session or an earlier one --
-    let Some(shot) = ui_state.shot_store.first() else {
+    // --- the newest shot, or the older shot the user picked with Prev/Next --
+    let Some(newest) = ui_state.shot_store.first() else {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Last Shot").strong().size(16.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -191,17 +200,68 @@ fn render_body(
         ui.weak("No shots yet -- connect and swing!");
         return;
     };
+    let current_idx = match state.picked.as_deref() {
+        Some(id) => match ui_state.shot_store.iter().position(|s| s.id == id) {
+            Some(0) | None => {
+                state.picked = None;
+                0
+            }
+            Some(i) => i,
+        },
+        None => 0,
+    };
+    let browsing = state.picked.is_some();
+    if !browsing {
+        state.latest_seen = Some(newest.id.clone());
+    }
+    let has_prev = current_idx + 1 < ui_state.shot_store.len();
+    let has_next = current_idx > 0;
+    let new_shot_arrived = browsing && state.latest_seen.as_deref() != Some(newest.id.as_str());
+    let shot = &ui_state.shot_store[current_idx];
     let s = &shot.shot;
-    // A new shot replaces what the window shows at once.
+    // Set up videos and title for whichever shot is shown (newest when not
+    // browsing, or the picked older shot while browsing).
     setup_for_new_shot(state, shot, &ui_state.settings.video, &ctx.shots_dir());
     release_wait(state, shot, &ui_state.settings.video, &ctx.shots_dir());
 
-    // --- one slim header line: club chip, shot number, result, the buttons --
+    // --- one slim header line: club chip, shot number, result, nav, buttons --
     let palette = theme::Palette::of(ui.ctx());
     ui.horizontal(|ui| {
         theme::pill(ui, &s.club, palette.accent);
         ui.label(egui::RichText::new(format!("Shot {}", s.shot_number)).strong());
         ui.weak(&s.result);
+        ui.add_space(8.0);
+        if ui
+            .add_enabled(has_prev, egui::Button::new("Previous"))
+            .on_hover_text("Show the previous (older) shot")
+            .clicked()
+        {
+            state.picked = Some(ui_state.shot_store[current_idx + 1].id.clone());
+        }
+        if ui
+            .add_enabled(has_next, egui::Button::new("Next"))
+            .on_hover_text("Show the next (newer) shot")
+            .clicked()
+        {
+            state.picked = if current_idx == 1 {
+                None
+            } else {
+                Some(ui_state.shot_store[current_idx - 1].id.clone())
+            };
+        }
+        if browsing {
+            if ui
+                .button("Latest")
+                .on_hover_text("Jump back to the newest shot")
+                .clicked()
+            {
+                state.picked = None;
+                state.latest_seen = Some(newest.id.clone());
+            }
+            if new_shot_arrived {
+                theme::pill(ui, "New shot", palette.accent);
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Close").clicked() {
                 vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);

@@ -49,9 +49,24 @@ fn dock(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             tokens.popup_frame(&palette).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // The dock is an Area sized by its content: without a bound
+                // the row's minimum width — nav, chips and the right buttons
+                // together — ran past both window edges at the small sizes.
+                // Bounded, the row wraps the chips onto a second line instead.
+                ui.set_max_width((ctx.screen_rect().width() - 24.0).max(240.0));
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     nav_items(app, ctx, ui, state, false);
+                    ui.separator();
+                    let max_chips_w = (ctx.screen_rect().width() - 580.0).clamp(180.0, 560.0);
+                    super::super::home::status_chips(
+                        app,
+                        ctx,
+                        ui,
+                        state,
+                        super::super::home::ChipPlacement::BottomDock,
+                        Some(max_chips_w),
+                    );
                     trace_warning(app, ctx, ui, state);
                     super::super::update_button(&app.ctx, ui, state);
                     super::super::welcome_button(app, ctx, ui, state);
@@ -108,31 +123,26 @@ fn home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 });
             });
             ui.horizontal_top(|ui| {
-                tile(ui, egui::vec2(wide, bottom_h), |ui| {
-                    ui.label(egui::RichText::new("Shot Data").strong().size(16.0));
+                tile(ui, egui::vec2(inner_w, bottom_h), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Shot Data").strong().size(16.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} shot{} this session",
+                                    list.len(),
+                                    if list.len() == 1 { "" } else { "s" }
+                                ))
+                                .color(palette.muted),
+                            );
+                        });
+                    });
                     egui::ScrollArea::vertical()
                         .id_salt("canvas_feed")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             shot_ticker(ui, &list, selected, &mut app.layout.selected, 40);
                         });
-                });
-                tile(ui, egui::vec2(narrow, bottom_h), |ui| {
-                    ui.label(egui::RichText::new("Connections").strong().size(16.0));
-                    ui.add_space(6.0);
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    let ectx = ui.ctx().clone();
-                    monitor_pill(app, &ectx, ui, state, false);
-                    simulator_pill(app, ui, state, false);
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} shot{} this session",
-                            list.len(),
-                            if list.len() == 1 { "" } else { "s" }
-                        ))
-                        .color(palette.muted),
-                    );
                 });
             });
         });
