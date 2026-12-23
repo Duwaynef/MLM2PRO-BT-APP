@@ -1,5 +1,6 @@
 //! Range HUD: a slim status strip, a giant bay-readable stage and a
-//! slide-over drawer for the shot history or a quick jump into Settings.
+//! slide-over drawer for the shot history. Settings, Help and Putting are
+//! pages of the main window; the layout choice is a row of the Settings page.
 
 use super::*;
 
@@ -11,7 +12,7 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
         app.layout.drawer = Drawer::Closed;
     }
     strip(app, ctx, state);
-    central(app, ctx, state, egui::Margin::same(14), stage);
+    central(app, ctx, state, egui::Margin::same(14), 0, stage);
     if app.layout.drawer != Drawer::Closed {
         drawer(app, ctx, state);
     }
@@ -40,7 +41,7 @@ fn strip(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
             ui.horizontal(|ui| {
                 bar_leading_space(app, ui);
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let max_chips_w = (ctx.screen_rect().width() - 420.0).clamp(180.0, 560.0);
+                let max_chips_w = (ctx.screen_rect().width() - 700.0).clamp(150.0, 560.0);
                 super::super::home::status_chips(
                     app,
                     ctx,
@@ -56,19 +57,19 @@ fn strip(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     bar_window_buttons_reserve(app, ui);
-                    toggle(app, ui, "Settings", Drawer::Settings);
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("Replays").strong())
-                                .corner_radius(theme::StyleTokens::of(ctx).button_corner())
-                                .min_size(egui::vec2(0.0, theme::TOOLBAR_HEIGHT)),
-                        )
-                        .on_hover_text("Open the Shot Replays window on this shot")
-                        .clicked()
+                    // Settings is the Settings page itself, never a menu; the
+                    // layout choice is a row on that page.
+                    if theme::pill_tab_button(
+                        ui,
+                        "Settings",
+                        app.page == ActivePage::Settings,
+                        theme::TOOLBAR_HEIGHT,
+                    )
+                    .clicked()
                     {
-                        open_replays(app, ctx, state);
+                        app.layout.drawer = Drawer::Closed;
+                        app.goto_page(ActivePage::Settings, state);
                     }
-                    toggle(app, ui, "History", Drawer::History);
                     // Help, as the other layouts carry it: the bar's own pill
                     // button, selected while the Help page is open.
                     if theme::pill_tab_button(
@@ -79,8 +80,51 @@ fn strip(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                     )
                     .clicked()
                     {
+                        app.layout.drawer = Drawer::Closed;
                         app.goto_page(ActivePage::Help, state);
                     }
+                    if theme::pill_tab_button(
+                        ui,
+                        "Putting",
+                        app.page == ActivePage::Putting,
+                        theme::TOOLBAR_HEIGHT,
+                    )
+                    .on_hover_text("The putting camera and its settings")
+                    .clicked()
+                    {
+                        app.layout.drawer = Drawer::Closed;
+                        app.goto_page(ActivePage::Putting, state);
+                    }
+                    // The driver's pages, right to left: Alignment (where the
+                    // unit has it), then Replays.
+                    let pages = app.monitor_panel.embedded_pages();
+                    if pages.contains(&crate::launch_monitor::EmbeddedPage::Alignment)
+                        && theme::pill_tab_button(
+                            ui,
+                            "Alignment",
+                            app.page == ActivePage::Alignment,
+                            theme::TOOLBAR_HEIGHT,
+                        )
+                        .on_hover_text("Line up and level your launch monitor")
+                        .clicked()
+                    {
+                        app.layout.drawer = Drawer::Closed;
+                        app.goto_page(ActivePage::Alignment, state);
+                    }
+                    if pages.contains(&crate::launch_monitor::EmbeddedPage::Replays)
+                        && theme::pill_tab_button(
+                            ui,
+                            "Replays",
+                            app.page == ActivePage::Replays,
+                            theme::TOOLBAR_HEIGHT,
+                        )
+                        .on_hover_text("Watch this shot's videos")
+                        .clicked()
+                    {
+                        app.layout.drawer = Drawer::Closed;
+                        open_replays(app, ctx, state);
+                    }
+                    toggle(app, ui, "History", Drawer::History);
                     if app.page != ActivePage::Home
                         && theme::pill_tab_button(ui, "HUD", false, theme::TOOLBAR_HEIGHT).clicked()
                     {
@@ -134,12 +178,9 @@ fn drawer(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 ui.set_height(height);
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(match which {
-                            Drawer::History => "Shot History",
-                            _ => "Settings",
-                        })
-                        .strong()
-                        .size(18.0),
+                        egui::RichText::new("Shot History")
+                            .strong()
+                            .size(18.0),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Close").clicked() {
@@ -166,37 +207,8 @@ fn drawer(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                                 );
                             });
                     }
-                    _ => settings_jump(app, ctx, ui, state),
+                    Drawer::Closed => {}
                 }
             });
         });
-}
-
-/// The Settings drawer: jumps to the pages and windows, and the layout switch.
-fn settings_jump(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: &UiState) {
-    ui.spacing_mut().item_spacing.y = 6.0;
-    let width = ui.available_width();
-    let button = |ui: &mut egui::Ui, label: &str| {
-        ui.add(egui::Button::new(label).min_size(egui::vec2(width, 34.0)))
-    };
-    if button(ui, "Open Settings").clicked() {
-        app.goto_page(ActivePage::Settings, state);
-        app.layout.drawer = Drawer::Closed;
-    }
-    if button(ui, "Open Help").clicked() {
-        app.goto_page(ActivePage::Help, state);
-        app.layout.drawer = Drawer::Closed;
-    }
-    if button(ui, "Putting Cam").clicked() {
-        app.open_putting_window(ctx);
-    }
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new("Layout").strong());
-    let current = state.settings.application_settings.ui_layout;
-    for layout in crate::settings::UiLayout::ALL {
-        if ui.selectable_label(layout == current, layout.label()).clicked() {
-            app.ctx
-                .update_settings(|s| s.application_settings.ui_layout = layout);
-        }
-    }
 }

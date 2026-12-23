@@ -1677,6 +1677,9 @@ pub enum ChipPlacement {
     SideRail,
     /// Horizontal bottom dock (Canvas): popup opens above the chip.
     BottomDock,
+    /// The collapsed Cockpit rail: only the LM and SIM status dots (no
+    /// Putting chip); the popup opens beside them like the full rail's.
+    SideRailCollapsed,
 }
 
 /// The toolbar chips of the top-bar state: a dot in the card's exact banner
@@ -1843,7 +1846,42 @@ pub fn status_chips(
     let mut clicked = None;
     let mut rects: [egui::Rect; 3] = [egui::Rect::ZERO; 3];
 
-    if placement == ChipPlacement::SideRail {
+    if placement == ChipPlacement::SideRailCollapsed {
+        // The narrow rail keeps only what must stay visible: the status dot
+        // of the simulator and of the launch monitor, each a button that
+        // opens its card popup. The Putting chip is hidden.
+        let tokens = theme::StyleTokens::of(ui.ctx());
+        let dot_w = ui.available_width().max(28.0);
+        for i in 0..2 {
+            let (rect, resp) = ui.allocate_exact_size(
+                egui::vec2(dot_w, theme::TOOLBAR_HEIGHT),
+                egui::Sense::click(),
+            );
+            rects[i] = rect;
+            // Where the dot sits, for the tests that click it.
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(("rail_status_dot", i)), rect));
+            let stroke = if resp.hovered() {
+                egui::Stroke::new(tokens.card_stroke.width.max(1.0), palette.accent)
+            } else {
+                tokens.card_stroke
+            };
+            ui.painter().rect(
+                rect,
+                tokens.pill_radius,
+                tokens.card_fill(&palette),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().circle_filled(rect.center(), 5.0, tones[i]);
+            if resp.on_hover_text(hovers[i].clone()).clicked() {
+                clicked = Some(if i == 0 {
+                    HomeChip::Simulator
+                } else {
+                    HomeChip::Monitor
+                });
+            }
+        }
+    } else if placement == ChipPlacement::SideRail {
         let names: [&str; 3] = [&sim_name, &mon_name, put_name];
         let chip_w = ui.available_width().max(80.0);
         let tokens = theme::StyleTokens::of(ui.ctx());
@@ -2137,7 +2175,7 @@ fn card_popup(
             );
             egui::Area::new(area_id).fixed_pos(pos)
         }
-        ChipPlacement::SideRail => {
+        ChipPlacement::SideRail | ChipPlacement::SideRailCollapsed => {
             let x = if anchor.max.x + 6.0 + width <= screen.max.x - 8.0 {
                 anchor.max.x + 6.0
             } else {

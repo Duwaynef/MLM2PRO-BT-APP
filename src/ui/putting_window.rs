@@ -91,9 +91,22 @@ pub fn render(
         [640.0, 400.0],
         scale_percent,
         |vp_ctx, ui| {
-            render_inner(app_ctx, tracker, state, vp_ctx, ui);
+            draw_content(app_ctx, tracker, state, vp_ctx, ui);
         },
     )
+}
+
+/// The putting tracker's content (preview, HUD, settings panel) in `ui`: the
+/// window's body, or the Putting page of the main window. The caller makes
+/// sure only one of them draws it.
+pub fn draw_content(
+    app_ctx: &SharedContext,
+    tracker: &Arc<NativePuttingTracker>,
+    state: &mut PuttingWindowState,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+) {
+    render_inner(app_ctx, tracker, state, ctx, ui);
 }
 
 /// Start the camera with the settings of the window, unless it runs already.

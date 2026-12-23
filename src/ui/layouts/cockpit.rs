@@ -7,6 +7,42 @@ use super::*;
 
 /// The rail's width.
 const RAIL_WIDTH: f32 = 188.0;
+/// The collapsed rail's width: the nav icons and the two status dots.
+const COLLAPSED_WIDTH: f32 = 60.0;
+/// Where the last frame drew the rail's collapse chevron (tests click it).
+pub(in crate::ui) const RAIL_TOGGLE: &str = "cockpit_rail_toggle";
+
+/// The rail's collapse / expand chevron; `true` when clicked.
+fn rail_toggle(ui: &mut egui::Ui, collapsed: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(if collapsed { ui.available_width().max(28.0) } else { 28.0 }, 28.0),
+        egui::Sense::click(),
+    );
+    let palette = theme::Palette::of(ui.ctx());
+    let tokens = theme::StyleTokens::of(ui.ctx());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, tokens.button_corner(), palette.hover);
+    }
+    // A chevron: pointing left collapses, pointing right expands.
+    let c = rect.center();
+    let dir = if collapsed { 1.0 } else { -1.0 };
+    let stroke = egui::Stroke::new(1.8_f32, palette.strong);
+    ui.painter().line_segment(
+        [c + egui::vec2(-3.0 * dir, -6.0), c + egui::vec2(3.0 * dir, 0.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [c + egui::vec2(3.0 * dir, 0.0), c + egui::vec2(-3.0 * dir, 6.0)],
+        stroke,
+    );
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(RAIL_TOGGLE), rect));
+    let hover = if collapsed { "Expand the menu" } else { "Collapse the menu" };
+    resp.on_hover_text(hover)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
 
 pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
     if app.hide_title_bar {
@@ -22,24 +58,42 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
             });
     }
     let palette = theme::Palette::of(ctx);
+    let collapsed = state.settings.application_settings.cockpit_rail_collapsed;
     egui::SidePanel::left("cockpit_rail")
-        .exact_width(RAIL_WIDTH)
+        .exact_width(if collapsed { COLLAPSED_WIDTH } else { RAIL_WIDTH })
         .resizable(false)
         .frame(
             egui::Frame::new()
                 .fill(palette.panel)
-                .inner_margin(egui::Margin::same(10)),
+                .inner_margin(egui::Margin::same(if collapsed { 8 } else { 10 })),
         )
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(
-                egui::RichText::new("MLM2PRO")
-                    .strong()
-                    .size(18.0)
-                    .color(palette.strong),
-            );
+            // The title and the collapse chevron; collapsed, the chevron
+            // alone (it expands the rail again).
+            let mut toggle = false;
+            if collapsed {
+                toggle = rail_toggle(ui, true);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("MLM2PRO")
+                            .strong()
+                            .size(18.0)
+                            .color(palette.strong),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        toggle = rail_toggle(ui, false);
+                    });
+                });
+            }
+            if toggle {
+                app.ctx
+                    .update_settings(|s| s.application_settings.cockpit_rail_collapsed = !collapsed);
+            }
             ui.add_space(8.0);
-            nav_items(app, ctx, ui, state, true);
+            let nav = if collapsed { NavStyle::Icons } else { NavStyle::Wide };
+            nav_items(app, ctx, ui, state, nav);
             // The pills stay pinned at the rail's bottom: a bottom panel
             // inside the rail takes the strip off the bottom of what the
             // navigation leaves, and its rows stack downwards in it — a
@@ -49,20 +103,21 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
                 .show_inside(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    super::super::home::status_chips(
-                        app,
-                        ctx,
-                        ui,
-                        state,
-                        super::super::home::ChipPlacement::SideRail,
-                        None,
-                    );
-                    trace_warning(app, ctx, ui, state);
-                    super::super::update_button(&app.ctx, ui, state);
-                    super::super::welcome_button(app, ctx, ui, state);
+                    let placement = if collapsed {
+                        super::super::home::ChipPlacement::SideRailCollapsed
+                    } else {
+                        super::super::home::ChipPlacement::SideRail
+                    };
+                    super::super::home::status_chips(app, ctx, ui, state, placement, None);
+                    // Collapsed, only the two status dots stay.
+                    if !collapsed {
+                        trace_warning(app, ctx, ui, state);
+                        super::super::update_button(&app.ctx, ui, state);
+                        super::super::welcome_button(app, ctx, ui, state);
+                    }
                 });
         });
-    central(app, ctx, state, egui::Margin::same(12), home);
+    central(app, ctx, state, egui::Margin::same(12), 0, home);
 }
 
 /// The two columns. Each scrolls on its own, so the ticker never pushes the
@@ -115,7 +170,7 @@ fn home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                                     stored.is_some() || !list.is_empty(),
                                     egui::Button::new(egui::RichText::new("Open Shot Replays").strong()),
                                 )
-                                .on_hover_text("Watch this shot's videos in the Shot Replays window");
+                                .on_hover_text("Watch this shot's videos on the Shot Replays page");
                             if button.clicked() {
                                 open_replays(app, ui.ctx(), state);
                             }

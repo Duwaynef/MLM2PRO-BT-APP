@@ -12,7 +12,8 @@ use crate::launch_monitor::mlm::connected_unit;
 use crate::launch_monitor::mlm::mlm2pro::ui::ReplaysWindow;
 use crate::launch_monitor::mlm::wifi_fields::{WifiFields, WifiFieldsSpec};
 use crate::launch_monitor::{
-    unit_is_up, ConnectionSlot, LaunchMonitorKind, MonitorSettingsSection,
+    unit_is_up, ConnectionSlot, EmbeddedNav, EmbeddedPage, LaunchMonitorKind,
+    MonitorSettingsSection,
     MonitorUiContext, MonitorUiPanel, SectionPlacement, SectionState, SwitchPick,
 };
 use crate::settings::AppSettings;
@@ -36,6 +37,12 @@ pub struct Mlm2xProPanel {
     /// The one Shot Replays window (the MLM2PRO's Alignment window without its
     /// Alignment screen).
     replays: ReplaysWindow,
+    /// The shell draws the pages inside the main window.
+    embedded: bool,
+    /// The Shot Replays page is drawn in the main window.
+    inline_shown: bool,
+    /// A page change an opener asked for, for the shell to take.
+    nav: Option<EmbeddedNav>,
 }
 
 /// The rows the generic Video page used to draw, under the same keys and
@@ -97,16 +104,71 @@ impl MonitorUiPanel for Mlm2xProPanel {
         shot: Option<&str>,
         autoplay: bool,
     ) -> bool {
+        if self.embedded && !self.replays.is_open() {
+            self.replays.select(shot, autoplay);
+            self.nav = Some(EmbeddedNav::To(EmbeddedPage::Replays));
+            return true;
+        }
         self.replays.open(egui_ctx, shot, autoplay);
         true
     }
 
     fn replays_open(&self) -> bool {
-        self.replays.is_open()
+        self.replays.is_open() || self.inline_shown
     }
 
     fn replays_shot(&self) -> Option<&str> {
+        if self.inline_shown {
+            return self.replays.selected_anywhere();
+        }
         self.replays.selected()
+    }
+
+    fn embedded_pages(&self) -> &'static [EmbeddedPage] {
+        &[EmbeddedPage::Replays]
+    }
+
+    fn set_embedded(&mut self, on: bool) {
+        self.embedded = on;
+    }
+
+    fn embedded_popped_out(&self, _page: EmbeddedPage) -> bool {
+        self.replays.is_open()
+    }
+
+    fn embedded_pop_out(&mut self, egui_ctx: &egui::Context, _page: EmbeddedPage) {
+        self.inline_shown = false;
+        self.replays.pop_out(egui_ctx);
+    }
+
+    fn embedded_bring_back(&mut self, _cx: &MonitorUiContext<'_>) {
+        self.replays.close();
+    }
+
+    fn draw_embedded(
+        &mut self,
+        ui: &mut egui::Ui,
+        cx: &MonitorUiContext<'_>,
+        _page: EmbeddedPage,
+    ) {
+        if !self.inline_shown {
+            // Entering the page: point the player at the shot again, as the
+            // window's opening does.
+            let shot = self.replays.selected_anywhere().map(str::to_string);
+            self.replays.select(shot.as_deref(), false);
+            self.inline_shown = true;
+        }
+        self.replays.draw_embedded(cx.ctx, cx.state, ui);
+    }
+
+    fn embedded_left(&mut self, _cx: &MonitorUiContext<'_>) {
+        if std::mem::take(&mut self.inline_shown) && !self.replays.is_open() {
+            self.replays.stop_content();
+        }
+    }
+
+    fn take_embedded_nav(&mut self) -> Option<EmbeddedNav> {
+        self.nav.take()
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, _cx: &MonitorUiContext<'_>) {

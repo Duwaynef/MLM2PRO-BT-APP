@@ -43,6 +43,33 @@ pub struct SectionState<'a> {
     pub pending_switch: &'a mut Option<SwitchPick>,
 }
 
+/// A page of a driver that can be drawn inside the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddedPage {
+    /// The Shot Replays browser.
+    Replays,
+    /// The pre-session Alignment screen.
+    Alignment,
+}
+
+impl EmbeddedPage {
+    /// The page's name in the navigation and its header.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Replays => "Shot Replays",
+            Self::Alignment => "Alignment",
+        }
+    }
+}
+
+/// Where a driver asks the shell to go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddedNav {
+    To(EmbeddedPage),
+    /// The page is done (a session was started): back to Home.
+    Home,
+}
+
 /// A device-specific button on the Home page.
 pub struct MonitorAction {
     pub label: &'static str,
@@ -228,6 +255,52 @@ pub trait MonitorUiPanel {
     /// The shot the open Shot Replays window shows (`None`: closed, or on no
     /// shot yet).
     fn replays_shot(&self) -> Option<&str> {
+        None
+    }
+
+    /// The pages this driver can draw inside the main window (Cockpit,
+    /// Canvas, Range HUD) instead of in its own window. Empty: none.
+    fn embedded_pages(&self) -> &'static [EmbeddedPage] {
+        &[]
+    }
+
+    /// The shell tells the driver every frame whether its pages are drawn
+    /// inside the main window (`true`: every layout but Classic). Openers
+    /// that would raise the window then ask for the page instead
+    /// ([`take_embedded_nav`](Self::take_embedded_nav)), unless the page is
+    /// popped out.
+    fn set_embedded(&mut self, _on: bool) {}
+
+    /// Whether `page`'s content is in its own window right now, so the page
+    /// in the main window shows a placeholder and never a second instance.
+    fn embedded_popped_out(&self, _page: EmbeddedPage) -> bool {
+        false
+    }
+
+    /// Move `page`'s content into its own window and raise it.
+    fn embedded_pop_out(&mut self, _egui_ctx: &egui::Context, _page: EmbeddedPage) {}
+
+    /// Close the window of a popped-out page; the page in the main window
+    /// shows the content again.
+    fn embedded_bring_back(&mut self, _cx: &MonitorUiContext<'_>) {}
+
+    /// Draw `page`'s content into `ui`, the main window's central area.
+    /// Never called while the page is popped out.
+    fn draw_embedded(
+        &mut self,
+        _ui: &mut egui::Ui,
+        _cx: &MonitorUiContext<'_>,
+        _page: EmbeddedPage,
+    ) {
+    }
+
+    /// Called every frame the main window shows none of the driver's pages:
+    /// stop what only the page's content ran (decoders, camera streams).
+    fn embedded_left(&mut self, _cx: &MonitorUiContext<'_>) {}
+
+    /// A page change the driver asks for (an opener that found its page in
+    /// the main window), taken once.
+    fn take_embedded_nav(&mut self) -> Option<EmbeddedNav> {
         None
     }
 

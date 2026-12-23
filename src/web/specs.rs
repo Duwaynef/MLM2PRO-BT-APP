@@ -3431,6 +3431,8 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/HomePanels/ShowShot", R_PC),
     ("/HomePanels/ShowResult", R_PC),
     ("/HomePanels/ShowDate", R_PC),
+    // The Cockpit rail's collapsed state: the desktop's own navigation.
+    ("/ApplicationSettings/CockpitRailCollapsed", R_PC),
     // The path and port each simulator choice remembers: written by the app
     // when the choice changes (on the desktop or from the phone's own
     // simulator row), and the page never shows a program path — not the one
