@@ -167,6 +167,9 @@ impl ShotDetailsWindow {
                     ("Impact & timing", timing_section),
                     ("Quality", quality_section),
                 ];
+                // The rect goes to the window only under test; the closure
+                // is therefore mut-carrying there only.
+                #[cfg_attr(not(test), allow(unused_mut))]
                 let mut draw = |ui: &mut egui::Ui, title: &str, f: SectionFn| {
                     let resp = ui.group(|ui| {
                         // The card spans the column it is in, as the settings
@@ -180,6 +183,8 @@ impl ShotDetailsWindow {
                     });
                     #[cfg(test)]
                     self.section_rects.push(resp.response.rect);
+                    #[cfg(not(test))]
+                    let _ = resp;
                     ui.add_space(8.0);
                 };
                 if cols == 2 {

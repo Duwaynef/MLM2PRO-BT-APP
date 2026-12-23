@@ -4920,8 +4920,10 @@ mod tests {
     /// the unit's frame index where the clip really has it.
     #[test]
     fn the_burst_lines_up_at_the_clip_own_rate() {
-        assert!((impact_secs(2, 3.0, 10.0, None, Some(9.52)) - 9.52 / 3.0).abs() < 1e-9);
-        assert!((impact_secs(2, 30.0, 10.0, None, Some(9.52)) - 9.52 / 30.0).abs() < 1e-9);
+        // The record's frame is an f32; the seconds follow the f32's value.
+        let gs = 9.52f32 as f64;
+        assert!((impact_secs(2, 3.0, 10.0, None, Some(9.52)) - gs / 3.0).abs() < 1e-9);
+        assert!((impact_secs(2, 30.0, 10.0, None, Some(9.52)) - gs / 30.0).abs() < 1e-9);
     }
 
     /// The unit's own impact frame on the burst — the zip's `gsImpactFrame`,

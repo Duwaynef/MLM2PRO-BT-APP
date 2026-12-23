@@ -48,7 +48,7 @@ pub const IMPACT_VIDEO_FPS: u32 = 3;
 /// rate, stands in while nothing is known. One helper for every view of the
 /// burst, so no clip is ever lined up at another clip's rate.
 pub fn impact_vision_secs(gs_impact_frame: f64, clip_fps: f64) -> f64 {
-    (gs_impact_frame / clip_fps.max(1.0))
+    gs_impact_frame / clip_fps.max(1.0)
 }
 
 const END_OF_CENTRAL_DIR_SIG: u32 = 0x0605_4b50;
