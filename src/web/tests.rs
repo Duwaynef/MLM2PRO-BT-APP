@@ -4994,9 +4994,18 @@ fn the_settings_back_button_goes_up_one_level_not_through_history() {
 #[test]
 fn the_text_size_is_a_per_device_scale_on_every_font_size() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let css = std::fs::read_to_string(root.join("src/web/assets/app.css")).unwrap();
-    let js = std::fs::read_to_string(root.join("src/web/assets/app.js")).unwrap();
-    let html = std::fs::read_to_string(root.join("src/web/assets/index.html")).unwrap();
+    // A CRLF checkout — the Windows runner's git — must not change the
+    // answer: every multi-line assertion below speaks LF, like the
+    // include_str tests in this file.
+    let css = std::fs::read_to_string(root.join("src/web/assets/app.css"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let js = std::fs::read_to_string(root.join("src/web/assets/app.js"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let html = std::fs::read_to_string(root.join("src/web/assets/index.html"))
+        .unwrap()
+        .replace("\r\n", "\n");
     assert!(css.contains("--font-scale: 1;"));
     for line in css.lines() {
         let line = line.trim();
@@ -5018,8 +5027,14 @@ fn the_text_size_is_a_per_device_scale_on_every_font_size() {
 #[test]
 fn the_shot_rows_fill_their_width_and_the_remote_sheet_stays_in_its_page() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let css = std::fs::read_to_string(root.join("src/web/assets/app.css")).unwrap();
-    let js = std::fs::read_to_string(root.join("src/web/assets/app.js")).unwrap();
+    // A CRLF checkout — the Windows runner's git — must not change the
+    // answer: the multi-line assertion below speaks LF.
+    let css = std::fs::read_to_string(root.join("src/web/assets/app.css"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let js = std::fs::read_to_string(root.join("src/web/assets/app.js"))
+        .unwrap()
+        .replace("\r\n", "\n");
     assert!(css.contains("grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));"));
     assert!(css.contains("#page-remote { position: relative;"));
     assert!(js.contains("event.key === \"Escape\" && remoteSheetKind"));
