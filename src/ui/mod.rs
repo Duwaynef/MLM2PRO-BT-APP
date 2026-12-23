@@ -9468,7 +9468,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                     "Closes After:", "Place and Resize by Hand...", "Shot Quality Badge",
                     "Ball Tracer", "Clubhead Overlay", "Decode:", "Encode:", "Check Again",
                     "Automatically Download Shot Videos",
-                    "Save the Impact Zip with Each Shot", "Require Alignment Before Session",
+                    "Require Alignment Before Session",
                     "Keep Alignment Level Sensor Active",
                     "Reduce Live Video Quality (Slow Computers)",
                 ],
@@ -9495,6 +9495,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 &[
                     "Log Level:", "Clear Log File on Startup",
                     "Keep Backup of Previous Log File", "Export Logs for Support...",
+                    "Keep the unit's shot zip files",
                     "Open OpenConnect Tester", "Test Last Shot as Popup",
                 ],
             ),
@@ -12018,6 +12019,47 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         assert!(!test.ctx.get_settings().open_connect.open_api_status);
         click(&mut test, pos);
         assert!(!test.ctx.get_settings().open_connect.open_api_include_ball_detected);
+    }
+
+    /// The "Keep the unit's shot zip files" checkbox sits on the
+    /// Diagnostics page and its click drives the one key behind it, off by
+    /// default, on and off again.
+    #[test]
+    fn keep_shot_zips_checkbox_on_the_diagnostics_page() {
+        let mut test = WindowTest::new("keep-shot-zips");
+        test.app.page = ActivePage::Settings;
+        // The row sits on the Diagnostics page of the sidebar settings.
+        settings::show_page(&test.egui_ctx, settings::Page::Diagnostics);
+        test.resize(1400.0, 1400.0);
+        let find = |test: &WindowTest, label: &str| {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            texts
+                .iter()
+                .find(|d| d.text == label)
+                .map(|d| d.rect.center())
+        };
+        let click = |test: &mut WindowTest, pos: egui::Pos2| {
+            test.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                test.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                }]);
+            }
+            test.frame(Vec::new());
+            test.frame(Vec::new());
+        };
+        let val = |test: &WindowTest| test.app.settings_draft.video.save_impact_zip;
+        assert!(!val(&test), "off by default");
+        let pos = find(&test, "Keep the unit's shot zip files")
+            .expect("the checkbox is on the Diagnostics page");
+        click(&mut test, pos);
+        assert!(val(&test), "the click turns it on");
+        click(&mut test, pos);
+        assert!(!val(&test), "and off again");
     }
 
     /// The Auto Close toggle is a plain button like its neighbours: the

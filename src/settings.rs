@@ -2903,7 +2903,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/Video/AlignmentGateEnabled" => "Require Alignment Before Session",
         "/Video/AutoResumeTiltStream" => "Keep Alignment Level Sensor Active",
         "/Video/AutoDownloadShotVideos" => "Automatically Download Shot Videos",
-        "/Video/SaveImpactZip" => "Save the Impact Zip with Each Shot",
+        "/Video/SaveImpactZip" => "Keep the unit's shot zip files",
         "/Video/AutoOpenShotReplay" => "After Each Shot",
         "/Video/AutoLoadShotHistory" => "Load Previous Shots on Startup",
         "/Video/GroupShotsBySession" => "Save Each Session in Its Own Folder",

@@ -308,6 +308,9 @@ impl Page {
                     card(ui, app, state, "Log file", CardOpts::default(), |ui, app| {
                         render_log_card(app, ui, state)
                     });
+                    card(ui, app, state, "Shot files", CardOpts::default(), |ui, app| {
+                        render_shot_files_card(app, ui, state)
+                    });
                 },
                 |ui, app| {
                     card(ui, app, state, "Tools", CardOpts::default(), |ui, app| {
@@ -525,6 +528,7 @@ pub(super) const DEBUG_RESTORE: &[&str] = &[
     "/ApplicationSettings/LogLevel",
     "/ApplicationSettings/RotateLogOnStartup",
     "/ApplicationSettings/BackupLogOnRotate",
+    "/Video/SaveImpactZip",
 ];
 
 /// The Settings page's editing state, borrowed for one hook call. A macro
@@ -2570,6 +2574,47 @@ fn render_log_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         );
     });
     note(ui, "Applies when the app starts");
+}
+
+/// The Diagnostics page's "Shot files" card: the one file-keeping switch.
+/// The row moved here from the Rapsodo drivers' "Shot Videos" section —
+/// keeping the unit's zip is an inspection aid, and the Diagnostics page is
+/// where an inspection aid belongs. Same key (`Video.SaveImpactZip`), same
+/// behaviour: on, the zip is saved beside the shot's clips; off, the temp
+/// file is deleted as before.
+fn render_shot_files_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.video.save_impact_zip,
+                "Keep the unit's shot zip files",
+            )
+            .on_hover_text(
+                "Keeps the unit's impact-data zip next to each shot's videos, \
+                 for inspection. Off saves space; on, each shot downloads one \
+                 more file after its videos.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/SaveImpactZip"],
+        "",
+    );
+    note(
+        ui,
+        "Only Rapsodo units deliver the zip: it holds the Impact Vision \
+         frames and the shot's own data.",
+    );
 }
 
 fn render_tools_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
@@ -5512,7 +5557,6 @@ mod tests {
             Page::Replay,
             &[
                 "Automatically Download Shot Videos",
-                "Save the Impact Zip with Each Shot",
                 "Require Alignment Before Session",
                 "Keep Alignment Level Sensor Active",
                 "Reduce Live Video Quality (Slow Computers)",
@@ -5796,9 +5840,8 @@ mod tests {
     fn the_rapsodo_video_rows_live_in_the_shot_videos_section() {
         use super::Page;
         use crate::launch_monitor::mlm2pro::ConnectionMode;
-        const MOVED: [&str; 4] = [
+        const MOVED: [&str; 3] = [
             "Automatically Download Shot Videos",
-            "Save the Impact Zip with Each Shot",
             "Reduce Live Video Quality (Slow Computers)",
             "Require Alignment Before Session",
         ];
@@ -5818,6 +5861,20 @@ mod tests {
             assert_eq!(rows.len(), 1, "{label} drawn {rows:?} — once, in the section");
             assert!(rows[0].1.y > title_y, "{label} is not in the Shot Videos card");
         }
+        // The keep-the-zip switch moved to the Diagnostics page's "Shot
+        // files" card: there exactly once, never in the section.
+        let diagnostics = page_texts(&pages, Page::Diagnostics);
+        let kept: Vec<_> = diagnostics
+            .iter()
+            .filter(|(t, _)| t == "Keep the unit's shot zip files")
+            .collect();
+        assert_eq!(kept.len(), 1, "the switch drawn {kept:?} — once, on Diagnostics");
+        assert!(
+            !replay
+                .iter()
+                .any(|(t, _)| t == "Keep the unit's shot zip files"),
+            "the switch on Replay as well"
+        );
         // The storage rows are on the Shots & Storage page, never on Replay.
         let storage = page_texts(&pages, Page::ShotsStorage);
         for label in ["Save Each Session in Its Own Folder", "Load Previous Shots on Startup"] {

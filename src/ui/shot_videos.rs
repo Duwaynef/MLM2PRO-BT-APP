@@ -45,32 +45,9 @@ pub(crate) fn common_rows(
         &["/Video/AutoDownloadShotVideos"],
         "",
     );
-    let (_, slot) = form::check_row(ui, |ui| {
-        if ui
-            .checkbox(
-                &mut draft.video.save_impact_zip,
-                "Save the Impact Zip with Each Shot",
-            )
-            .on_hover_text(
-                "Keeps the unit's impact data zip next to the shot's videos. \
-                 Off saves space; on, each shot downloads one more file after its videos.",
-            )
-            .changed()
-        {
-            dirty = true;
-        }
-    });
-    form::restore_in(
-        ui,
-        slot,
-        cx.ctx,
-        &cx.state.settings,
-        edit.json,
-        draft,
-        edit.undo,
-        &["/Video/SaveImpactZip"],
-        "",
-    );
+    // The keep-the-zip switch lives on the Diagnostics page ("Shot files"
+    // card) — keeping the unit's zip is an inspection aid, and one key has
+    // one control.
     // The one "After Each Shot" choice lives on the Video page, next to the
     // replay options; this section must not carry a second switch for the
     // same keys.

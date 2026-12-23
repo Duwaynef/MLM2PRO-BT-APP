@@ -53,7 +53,7 @@ pub struct Mlm2xProPanel {
 const SHOT_VIDEOS_SECTION: MonitorSettingsSection = MonitorSettingsSection {
     title: "Shot Videos",
     placement: SectionPlacement::AfterVideo,
-    restore: &["/Video/AutoDownloadShotVideos", "/Video/SaveImpactZip"],
+    restore: &["/Video/AutoDownloadShotVideos"],
 };
 
 const SECTIONS: &[MonitorSettingsSection] = &[];
