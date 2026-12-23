@@ -249,6 +249,59 @@ fn header_reserve(ui: &egui::Ui, browsing: bool, new_shot_arrived: bool, fullscr
     w + gap * (gaps + 2.0) + 6.0
 }
 
+/// The width the right-hand button group takes: its three buttons and the two
+/// gaps between them, from the same galleys the buttons use.
+fn header_right_group_width(ui: &egui::Ui, fullscreen_label: &str) -> f32 {
+    let body = egui::TextStyle::Body.resolve(ui.style()).size;
+    let text_w = |text: &str| -> f32 {
+        ui.fonts(|f| {
+            f.layout_no_wrap(
+                text.to_owned(),
+                egui::FontId::proportional(body),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+        })
+    };
+    let button = |text: &str| -> f32 { text_w(text) + 2.0 * ui.spacing().button_padding.x + 3.0 };
+    button("Close") + button(fullscreen_label) + button("Customize") + 2.0 * ui.spacing().item_spacing.x
+}
+
+/// The three buttons at the row's right, in draw order (Close first: it ends
+/// up rightmost). Returns their rects so the tests can check the pill's painted
+/// text against them.
+fn header_right_group(
+    ui: &mut egui::Ui,
+    state: &mut LastShotWindowState,
+    vp_ctx: &egui::Context,
+    fullscreen_label: &str,
+) -> Vec<egui::Rect> {
+    let close = ui.button("Close");
+    if close.clicked() {
+        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    let (label, hover) = if state.fullscreen {
+        ("Windowed", "Leave full screen")
+    } else {
+        (fullscreen_label, "Show full screen")
+    };
+    let full = ui.button(label).on_hover_text(hover);
+    if full.clicked() {
+        state.fullscreen = !state.fullscreen;
+        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+            state.fullscreen,
+        ));
+    }
+    let customize = ui
+        .button("Customize")
+        .on_hover_text("Choose the values and the layout");
+    if customize.clicked() {
+        state.customize = !state.customize;
+    }
+    vec![close.rect, full.rect, customize.rect]
+}
+
 fn render_body(
     ctx: &SharedContext,
     state: &mut LastShotWindowState,
@@ -306,92 +359,117 @@ fn render_body(
             }
         }
     }
-    // Wrapped, so a window too narrow for the fixed pieces keeps every one
-    // of them inside: the right-hand buttons go to a second row instead of
-    // pushing the pill off the edge.
-    ui.horizontal_wrapped(|ui| {
+    // Measured, not wrapped blindly: a closure widget — the pill's frame, the
+    // right-hand group — cannot report its wanted width before it is added, so
+    // `horizontal_wrapped` squeezes it into what is left of the row instead of
+    // moving it out, and an opaque button then paints over the pill's label.
+    // Decide up front, from the same galleys the widgets use, whether the right
+    // group fits beside the pill; when it does not, the group takes its own row
+    // and the pill keeps its full width on the first.
+    let right_label = if state.fullscreen { "Windowed" } else { "Full Screen" };
+    let right_w = header_right_group_width(ui, right_label);
+    let mut second_row = false;
+    ui.horizontal(|ui| {
         theme::pill(ui, &s.club, palette.accent);
         // The shot's own label and result are the row's slack: in a narrow
         // window they ellipsize — the result first — so the "New shot" pill
-        // and the buttons keep their width and stay inside the window.
-        let rest = ui.available_width();
-        let reserve = header_reserve(ui, browsing, new_shot_arrived, state.fullscreen);
-        ui.allocate_new_ui(
-            egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-                ui.cursor().min,
-                egui::vec2((rest - reserve).max(0.0), ui.available_height()),
-            )),
-            |ui| {
-                ui.horizontal(|ui| {
-                    if !title.is_empty() {
-                        ui.add(egui::Label::new(egui::RichText::new(&title).strong()).truncate());
-                    }
-                    if labels.show_result {
-                        ui.add(egui::Label::new(egui::RichText::new(&s.result).weak()).truncate());
-                    }
-                });
-            },
-        );
+        // and the buttons keep their width and stay inside the window. With
+        // neither label shown the block would only waste width, so it is
+        // skipped entirely.
+        let has_slack = !title.is_empty() || labels.show_result;
+        if has_slack {
+            let rest = ui.available_width();
+            let reserve = header_reserve(ui, browsing, new_shot_arrived, state.fullscreen);
+            ui.allocate_new_ui(
+                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2((rest - reserve).max(0.0), ui.available_height()),
+                )),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        if !title.is_empty() {
+                            ui.add(egui::Label::new(egui::RichText::new(&title).strong()).truncate());
+                        }
+                        if labels.show_result {
+                            ui.add(egui::Label::new(egui::RichText::new(&s.result).weak()).truncate());
+                        }
+                    });
+                },
+            );
+        }
         ui.add_space(8.0);
-        if ui
+        #[cfg(test)]
+        let mut rects = vp_ctx
+            .data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("ls_header_rects")))
+            .unwrap_or_default();
+        let prev = ui
             .add_enabled(has_prev, egui::Button::new("Previous"))
-            .on_hover_text("Show the previous (older) shot")
-            .clicked()
-        {
+            .on_hover_text("Show the previous (older) shot");
+        if prev.clicked() {
             state.picked = Some(ui_state.shot_store[current_idx + 1].id.clone());
         }
-        if ui
+        let next = ui
             .add_enabled(has_next, egui::Button::new("Next"))
-            .on_hover_text("Show the next (newer) shot")
-            .clicked()
-        {
+            .on_hover_text("Show the next (newer) shot");
+        if next.clicked() {
             state.picked = if current_idx == 1 {
                 None
             } else {
                 Some(ui_state.shot_store[current_idx - 1].id.clone())
             };
         }
+        #[cfg(test)]
+        rects.extend([prev.rect, next.rect]);
         if browsing {
-            if ui
+            let latest = ui
                 .button("Latest")
-                .on_hover_text("Jump back to the newest shot")
-                .clicked()
-            {
+                .on_hover_text("Jump back to the newest shot");
+            if latest.clicked() {
                 state.picked = None;
                 state.latest_seen = Some(newest.id.clone());
             }
+            #[cfg(test)]
+            rects.push(latest.rect);
             if new_shot_arrived {
                 theme::pill(ui, "New shot", palette.accent);
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Close").clicked() {
-                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            let (label, hover) = if state.fullscreen {
-                ("Windowed", "Leave full screen")
-            } else {
-                ("Full Screen", "Show full screen")
-            };
-            if ui
-                .button(label)
-                .on_hover_text(hover)
-                .clicked()
-            {
-                state.fullscreen = !state.fullscreen;
-                vp_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                    state.fullscreen,
-                ));
-            }
-            if ui
-                .button("Customize")
-                .on_hover_text("Choose the values and the layout")
-                .clicked()
-            {
-                state.customize = !state.customize;
-            }
-        });
+        if ui.available_width() >= right_w {
+            #[cfg(test)]
+            let mut group_rects = Vec::new();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                #[cfg(test)]
+                group_rects.extend(header_right_group(ui, state, vp_ctx, right_label));
+                #[cfg(not(test))]
+                header_right_group(ui, state, vp_ctx, right_label);
+            });
+            #[cfg(test)]
+            rects.extend(group_rects);
+        } else {
+            second_row = true;
+        }
+        #[cfg(test)]
+        vp_ctx.data_mut(|d| d.insert_temp(egui::Id::new("ls_header_rects"), rects));
     });
+    if second_row {
+        // The group did not fit beside the pill: its own row, right-aligned,
+        // so nothing paints over the pill above.
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                #[cfg(test)]
+                let rects = header_right_group(ui, state, vp_ctx, right_label);
+                #[cfg(test)]
+                vp_ctx.data_mut(|d| {
+                    let mut old =
+                        d.get_temp::<Vec<egui::Rect>>(egui::Id::new("ls_header_rects")).unwrap_or_default();
+                    old.extend(rects);
+                    d.insert_temp(egui::Id::new("ls_header_rects"), old);
+                });
+                #[cfg(not(test))]
+                header_right_group(ui, state, vp_ctx, right_label);
+            });
+        });
+    }
     ui.separator();
     // Esc closes the Customize panel first, then leaves full screen, and
     // only then closes the window.
@@ -911,95 +989,121 @@ mod tests {
     /// buttons instead of pushing the pill off the edge.
     #[test]
     fn the_header_keeps_the_new_shot_pill_inside_the_window() {
+        // Both label configurations the window runs with: the shot label and
+        // result shown, and the real app's settings with neither shown.
         for (w, h) in [(640.0, 480.0), (800.0, 600.0), (1000.0, 700.0)] {
-            let guard = crate::testdirs::TempDirGuard::new("lastshot-pill-header");
-            let dir = guard.path().to_path_buf();
-            std::fs::create_dir_all(&dir).unwrap();
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = SharedContext::new_in_dir(dir.clone(), tx);
-            ctx.update_settings(|s| s.video.auto_load_shot_history = true);
-            for (id, club, result, number) in
-                [("pill-new", "7I", "Good", 2), ("pill-old", "PT", "Short", 1)]
-            {
-                let at = std::time::UNIX_EPOCH
-                    + std::time::Duration::from_secs(1_700_000_000 + number);
-                let shot = crate::measurement::ShotRecord {
-                    shot_number: number as i32,
-                    result: result.into(),
-                    club: club.into(),
-                    ball_speed: 148.0,
+            for (show_shot, show_result, club) in [(true, true, "7I"), (false, false, "3 Wood")] {
+                let guard = crate::testdirs::TempDirGuard::new("lastshot-pill-header");
+                let dir = guard.path().to_path_buf();
+                std::fs::create_dir_all(&dir).unwrap();
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+                ctx.update_settings(|s| {
+                    s.video.auto_load_shot_history = true;
+                    s.home_panels.show_shot = show_shot;
+                    s.home_panels.show_result = show_result;
+                });
+                for (id, number, result) in [("pill-new", 2, "Good"), ("pill-old", 1, "Short")] {
+                    let at = std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(1_700_000_000 + number);
+                    let shot = crate::measurement::ShotRecord {
+                        shot_number: number as i32,
+                        result: result.into(),
+                        club: club.into(),
+                        ball_speed: 148.0,
+                        ..Default::default()
+                    };
+                    crate::shot_store::save_shot(
+                        &ctx.shots_dir(),
+                        &crate::shot_store::StoredShot::new(id.into(), at, shot),
+                    )
+                    .unwrap();
+                }
+                ctx.load_shot_store();
+                let ids: Vec<String> = ctx
+                    .snapshot()
+                    .shot_store
+                    .iter()
+                    .map(|s| s.id.clone())
+                    .collect();
+                assert_eq!(ids.len(), 2);
+                let ui_state = ctx.snapshot();
+                let mut state = LastShotWindowState::new();
+                // Browse the older shot with a newer one unseen: the pill shows.
+                state.browse_with_unseen_newer_for_test(&ids[1]);
+
+                let egui_ctx = egui::Context::default();
+                crate::ui::theme::install_fonts(&egui_ctx);
+                // The real window runs under the app's theme: its button
+                // padding, text sizes and spacing are what make the row tight.
+                let key = crate::ui::theme::theme_key(&ctx.get_settings().application_settings);
+                crate::ui::theme::apply(&egui_ctx, key);
+                let mut texts = Vec::new();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
                     ..Default::default()
                 };
-                crate::shot_store::save_shot(
-                    &ctx.shots_dir(),
-                    &crate::shot_store::StoredShot::new(id.into(), at, shot),
-                )
-                .unwrap();
-            }
-            ctx.load_shot_store();
-            let ids: Vec<String> = ctx
-                .snapshot()
-                .shot_store
-                .iter()
-                .map(|s| s.id.clone())
-                .collect();
-            assert_eq!(ids.len(), 2);
-            let ui_state = ctx.snapshot();
-            let mut state = LastShotWindowState::new();
-            // Browse the older shot with a newer one unseen: the pill shows.
-            state.browse_with_unseen_newer_for_test(&ids[1]);
-
-            let egui_ctx = egui::Context::default();
-            let mut texts = Vec::new();
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(w, h),
-                )),
-                ..Default::default()
-            };
-            let output = egui_ctx.run(input, |run_ctx| {
-                egui::CentralPanel::default().show(run_ctx, |ui| {
-                    render_body(&ctx, &mut state, &ui_state, run_ctx, ui);
+                let output = egui_ctx.run(input, |run_ctx| {
+                    egui::CentralPanel::default().show(run_ctx, |ui| {
+                        render_body(&ctx, &mut state, &ui_state, run_ctx, ui);
+                    });
                 });
-            });
-            let mut collect = |shapes: &[egui::epaint::ClippedShape]| {
-                for cs in shapes {
-                    match &cs.shape {
-                        egui::Shape::Text(t) => {
-                            texts.push((t.galley.text().to_string(), t.visual_bounding_rect()));
-                        }
-                        egui::Shape::Vec(vs) => {
-                            for s in vs {
-                                if let egui::Shape::Text(t) = s {
-                                    texts.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                let mut collect = |shapes: &[egui::epaint::ClippedShape]| {
+                    for cs in shapes {
+                        match &cs.shape {
+                            egui::Shape::Text(t) => {
+                                texts.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                            }
+                            egui::Shape::Vec(vs) => {
+                                for s in vs {
+                                    if let egui::Shape::Text(t) = s {
+                                        texts.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                                    }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-            };
-            collect(&output.shapes);
-            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
-            let pill = texts
-                .iter()
-                .find(|(t, _)| t == "New shot")
-                .unwrap_or_else(|| panic!("{w}x{h}: the pill is drawn"))
-                .1;
-            assert!(
-                window.contains_rect(pill),
-                "{w}x{h}: the pill {pill:?} leaves the window"
-            );
-            for (text, rect) in texts.iter().filter(|(t, _)| t != "New shot") {
+                };
+                collect(&output.shapes);
+                let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+                let pill = texts
+                    .iter()
+                    .find(|(t, _)| t == "New shot")
+                    .unwrap_or_else(|| panic!("{w}x{h} labels={show_shot}: the pill is drawn"))
+                    .1;
                 assert!(
-                    !pill.intersects(*rect),
-                    "{w}x{h}: the pill overlaps {text:?}"
+                    window.contains_rect(pill),
+                    "{w}x{h} labels={show_shot}: the pill {pill:?} leaves the window"
                 );
+                for (text, rect) in texts.iter().filter(|(t, _)| t != "New shot") {
+                    assert!(
+                        !pill.intersects(*rect),
+                        "{w}x{h} labels={show_shot}: the pill overlaps {text:?}"
+                    );
+                }
+                // The painted text must also stay clear of the other widgets:
+                // an opaque button drawn over it hides it even while its rect
+                // stays inside the window. The header records the rects of the
+                // nav buttons and the right-hand group for exactly this check.
+                let rects = egui_ctx
+                    .data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("ls_header_rects")))
+                    .unwrap_or_default();
+                assert!(!rects.is_empty(), "{w}x{h}: the header recorded no rects");
+                for rect in &rects {
+                    assert!(
+                        !pill.intersects(*rect),
+                        "{w}x{h} labels={show_shot}: the pill {pill:?} is painted under a header widget {rect:?}"
+                    );
+                }
+                let _ = std::fs::remove_dir_all(&dir);
             }
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
 
     /// A new shot is the one the player has not shown yet.
     #[test]
