@@ -720,7 +720,7 @@ fn render_hero_metrics(
     // on their own backgrounds — on a card-filled panel they were the panel,
     // and only the accent bars and the text showed. The stroke, corner and
     // margin stay theme::card's, so the panel still reads as a panel.
-    theme::card(ui)
+    let card = theme::card(ui)
         .fill(theme::Palette::of(ui.ctx()).surface)
         .show(ui, |ui| {
         // At the minimum window height there is no room for both the cards
@@ -760,13 +760,15 @@ fn render_hero_metrics(
             if title.on_hover_text(&hint).clicked() {
                 set_last_shot_level(&app.ctx, level.next());
             }
-            if ui
+            let customize = ui
                 .button("Customize")
                 .on_hover_text(
                     "Choose which values this panel shows, in which order, and how much room they get",
-                )
-                .clicked()
-            {
+                );
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("home_panel_customize_button"), customize.rect)
+            });
+            if customize.clicked() {
                 toggle_home_customize(ui.ctx(), HomeCard::Panel);
             }
             // The shot's own label and result beside the title: hideable in
@@ -817,6 +819,19 @@ fn render_hero_metrics(
         ui.add_space(8.0);
         render_expanded_rows(ui, state, latest_shot);
     });
+    // Where the Customize popup anchors: under the whole panel, so it never
+    // covers the tiles. Read next frame.
+    let rect = card.response.rect;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new("home_panel_rect"), rect));
+}
+
+/// The Last Shot panel's tile sizing: one metrics row per Customize size
+/// (`cards::TileLook`) — fonts, insets and gap together.
+pub(crate) fn tile_sizing(state: &UiState) -> crate::ui::replay_stats::Sizing {
+    crate::ui::replay_stats::Sizing::Tile(crate::ui::last_shot_window::cards::TileLook::of(
+        state.settings.home_panels.last_shot_panel.density,
+    ))
 }
 
 /// The picked values in their order as band cards: the shot's value, or the
@@ -857,20 +872,20 @@ fn render_collapsed_bar(
         }
         return;
     }
-    let scale = state.settings.home_panels.last_shot_panel.density.scale();
+    let sizing = tile_sizing(state);
     let width = ui.available_width();
     // The "+N" button's own room, kept clear of the row so nothing clips.
     let btn_room = 46.0 + crate::ui::last_shot_window::cards::GAP;
     let row_w = (width - btn_room).max(40.0);
     let slim = level.slim();
-    let hidden = crate::ui::replay_stats::overflow_cards(ui, &cards, row_w, slim, scale);
-    let (rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, slim, row_w, true, scale);
+    let hidden = crate::ui::replay_stats::overflow_cards(ui, &cards, row_w, slim, sizing);
+    let (rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, slim, row_w, true, sizing);
     ui.allocate_ui_with_layout(
         egui::vec2(row_w, row_h),
         egui::Layout::top_down(egui::Align::LEFT),
         |ui| {
             let mut rects = Vec::new();
-            crate::ui::replay_stats::draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, scale);
+            crate::ui::replay_stats::draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, sizing);
         },
     );
     if hidden > 0
@@ -919,10 +934,10 @@ fn render_expanded_rows(
         }
         return;
     }
-    let scale = state.settings.home_panels.last_shot_panel.density.scale();
+    let sizing = tile_sizing(state);
     let width = ui.available_width();
-    let (mut rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, false, width, false, scale);
-    let gap = crate::ui::last_shot_window::cards::GAP;
+    let (mut rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, false, width, false, sizing);
+    let gap = sizing.gap();
     // The shot card keeps at least this many table rows visible: five on a
     // normal window, three on the minimum height — but never more than the
     // table can show, so a short list does not hold room empty. The rows
@@ -943,7 +958,7 @@ fn render_expanded_rows(
             false,
             (width - crate::ui::replay_stats::SCROLLBAR_W).max(40.0),
             false,
-            scale,
+            sizing,
         )
         .0;
     }
@@ -962,13 +977,13 @@ fn render_expanded_rows(
                     .show(ui, |ui| {
                         let mut rects = Vec::new();
                         crate::ui::replay_stats::draw_rows(
-                            ui, &cards, &rows, row_h, false, &mut rects, scale,
+                            ui, &cards, &rows, row_h, false, &mut rects, sizing,
                         );
                     });
             } else {
                 let mut rects = Vec::new();
                 crate::ui::replay_stats::draw_rows(
-                    ui, &cards, &rows, row_h, false, &mut rects, scale,
+                    ui, &cards, &rows, row_h, false, &mut rects, sizing,
                 );
             }
         },
@@ -2321,6 +2336,8 @@ fn home_customize_open(ctx: &egui::Context) -> Option<HomeCard> {
 
 fn toggle_home_customize(ctx: &egui::Context, which: HomeCard) {
     let open = home_customize_open(ctx);
+    // The next opening is placed afresh, then left where the user drags it.
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("home_customize_placed", which)), false));
     ctx.data_mut(|d| {
         d.insert_temp(
             egui::Id::new("home_customize_open"),
@@ -2354,6 +2371,26 @@ fn set_home_panel(
 /// The compact Customize popup of one Home card: density on top, the value
 /// list with its drag reorder, Reset with an Undo, and the card behind the
 /// popup updates as the edits land. Esc or Done closes it.
+/// What the Customize popup takes besides its value list: title, size row,
+/// the two checkboxes, the list's caption, the buttons and the frame.
+const POPUP_CHROME_H: f32 = 80.0;
+/// The width of the wide popup's left column (size, checkboxes, buttons).
+const POPUP_LEFT_W: f32 = 240.0;
+/// The wide popup's width with its frame.
+const POPUP_W: f32 = POPUP_LEFT_W + 340.0 + 40.0;
+
+/// Where the Last Shot panel's Customize popup opens: under the whole panel
+/// (never over its tiles), starting at the Customize button and kept inside
+/// the screen's width.
+pub(crate) fn customize_anchor(screen: egui::Rect, panel: egui::Rect, button: egui::Rect) -> egui::Pos2 {
+    let x = button
+        .min
+        .x
+        .min(screen.max.x - POPUP_W - 4.0)
+        .max(screen.min.x + 4.0);
+    egui::pos2(x, panel.max.y + 6.0)
+}
+
 fn home_customize_popup(
     egui_ctx: &egui::Context,
     cx: &crate::state::SharedContext,
@@ -2364,8 +2401,31 @@ fn home_customize_popup(
         HomeCard::Panel => "Customize — Last Shot panel",
         HomeCard::Table => "Customize — Shot Data",
     };
-    let mut close = false;
-    egui::Window::new(title)
+    let close = std::cell::Cell::new(false);
+    // The Last Shot panel's popup opens under the panel, at its Customize
+    // button, so it never covers the tiles — it follows the panel's bottom as
+    // a size change makes the tiles taller — and the list scrolls in the room
+    // the screen leaves it. Once the user drags it, it stays where they put it.
+    let placed_id = egui::Id::new(("home_customize_placed", which));
+    let anchor = if which == HomeCard::Panel {
+        egui_ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
+            .map(|panel| {
+                let button = egui_ctx
+                    .data(|d| {
+                        d.get_temp::<egui::Rect>(egui::Id::new("home_panel_customize_button"))
+                    })
+                    .unwrap_or(panel);
+                customize_anchor(egui_ctx.screen_rect(), panel, button)
+            })
+    } else {
+        None
+    };
+    let list_h = match anchor {
+        Some(pos) => (egui_ctx.screen_rect().max.y - pos.y - POPUP_CHROME_H).clamp(96.0, 320.0),
+        None => 320.0,
+    };
+    let mut window = egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
         // Opened at the right of the window, so the card being edited —
@@ -2381,121 +2441,156 @@ fn home_customize_popup(
                     (screen.height() * 0.18).max(40.0),
                 )
             }
-        })
-        .show(egui_ctx, |ui| {
-            ui.set_width(340.0);
-            // Density on top, behind its own label.
-            ui.horizontal(|ui| {
-                ui.strong("Size:");
-                let mut density = snapshot(cx, state, which).density;
-                let _ = egui::ComboBox::from_id_salt(("home_density", which))
-                    .selected_text(density.label())
-                    .show_ui(ui, |ui| {
-                    // Roomier option cells: padding inside each and space
-                    // between them.
-                    ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    for option in crate::settings::HomeDensity::ALL {
-                        if ui
-                            .selectable_value(&mut density, option, option.label())
-                            .on_hover_text("How much room a row takes")
-                            .changed()
-                        {
-                            let mut updated = snapshot(cx, state, which);
-                            updated.density = option;
-                            commit_home_panel(cx, which, &updated);
-                        }
-                    }
-                    });
-            });
-            ui.add_space(6.0);
-            // The shot label toggles, on the same setting in both popups:
-            // they hide the shot number and the result in the Last Shot
-            // panel's header, the Last Shot window's header and the Shot
-            // Data table's columns — both on by default.
-            let mut show_shot = state.settings.home_panels.show_shot;
-            if ui
-                .checkbox(&mut show_shot, "Show number")
-                .on_hover_text(
-                    "The shot's number — in the Last Shot panel's header, the \
-                     Last Shot window and the Shot Data table",
-                )
-                .changed()
-            {
-                let value = show_shot;
-                cx.update_settings(move |s| s.home_panels.show_shot = value);
-            }
-            let mut show_result = state.settings.home_panels.show_result;
-            if ui
-                .checkbox(&mut show_result, "Show result")
-                .on_hover_text(
-                    "The shot's result — in the Last Shot panel's header, the \
-                     Last Shot window and the Shot Data table",
-                )
-                .changed()
-            {
-                let value = show_result;
-                cx.update_settings(move |s| s.home_panels.show_result = value);
-            }
-            ui.add_space(6.0);
-            ui.weak("Values — Drag a row or use the arrows to reorder");
-            let mut values = snapshot(cx, state, which).values;
-            let mut bold = snapshot(cx, state, which).bold;
-            let mut reorder = egui_ctx
-                .data(|d| d.get_temp::<Option<usize>>(egui::Id::new("home_reorder")))
-                .flatten();
-            egui::ScrollArea::vertical()
-                .id_salt(("home_customize_list", which))
-                .max_height(320.0)
-                .show(ui, |ui| {
-                    if which == HomeCard::Table {
-                        // The table's columns each get a Bold box.
-                        crate::ui::metric_picker::pick_rows_bold(
-                            ui,
-                            &mut values,
-                            &mut bold,
-                            &mut reorder,
-                        );
-                    } else {
-                        crate::ui::metric_picker::pick_rows(ui, &mut values, &mut reorder);
-                    }
-                });
-            egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("home_reorder"), reorder));
-            let live = snapshot(cx, state, which);
-            if values != live.values || bold != live.bold {
-                let mut updated = live;
-                updated.values = values;
-                updated.bold = bold;
-                commit_home_panel(cx, which, &updated);
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Reset to default").clicked() {
-                    home_reset(which, cx, state, egui_ctx);
+        });
+    // `placed_id` holds "the user moved it".
+    let moved = egui_ctx.data(|d| d.get_temp::<bool>(placed_id)).unwrap_or(false);
+    if let (false, Some(pos)) = (moved, anchor) {
+        window = window.current_pos(pos);
+    }
+    let controls = |ui: &mut egui::Ui| {
+    // Density on top, behind its own label.
+    ui.horizontal(|ui| {
+        ui.strong("Size:");
+        let mut density = snapshot(cx, state, which).density;
+        let _ = egui::ComboBox::from_id_salt(("home_density", which))
+            .selected_text(density.label())
+            .show_ui(ui, |ui| {
+            // Roomier option cells: padding inside each and space
+            // between them.
+            ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for option in crate::settings::HomeDensity::ALL {
+                if ui
+                    .selectable_value(&mut density, option, option.label())
+                    .on_hover_text("How much room a row takes")
+                    .changed()
+                {
+                    let mut updated = snapshot(cx, state, which);
+                    updated.density = option;
+                    commit_home_panel(cx, which, &updated);
                 }
-                let undone = egui_ctx.data(|d| {
-                    d.get_temp::<crate::settings::HomePanelSettings>(egui::Id::new((
-                        "home_undo",
-                        which,
-                    )))
-                });
-                // A real button: `ui.weak` is a label with hover sense, so
-                // its `clicked()` never fired and a Reset could not be undone.
-                if undone.is_some() && ui.button("Undo").clicked() {
-                    home_undo(which, cx, egui_ctx);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Done").clicked() {
-                        close = true;
-                    }
-                });
+            }
             });
-            if egui_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                close = true;
+    });
+    ui.add_space(6.0);
+    // The shot label toggles, on the same setting in both popups:
+    // they hide the shot number and the result in the Last Shot
+    // panel's header, the Last Shot window's header and the Shot
+    // Data table's columns — both on by default.
+    let mut show_shot = state.settings.home_panels.show_shot;
+    if ui
+        .checkbox(&mut show_shot, "Show number")
+        .on_hover_text(
+            "The shot's number — in the Last Shot panel's header, the \
+             Last Shot window and the Shot Data table",
+        )
+        .changed()
+    {
+        let value = show_shot;
+        cx.update_settings(move |s| s.home_panels.show_shot = value);
+    }
+    let mut show_result = state.settings.home_panels.show_result;
+    if ui
+        .checkbox(&mut show_result, "Show result")
+        .on_hover_text(
+            "The shot's result — in the Last Shot panel's header, the \
+             Last Shot window and the Shot Data table",
+        )
+        .changed()
+    {
+        let value = show_result;
+        cx.update_settings(move |s| s.home_panels.show_result = value);
+    }
+    };
+    let list = |ui: &mut egui::Ui| {
+    ui.add_space(6.0);
+    ui.weak("Values — Drag a row or use the arrows to reorder");
+    let mut values = snapshot(cx, state, which).values;
+    let mut bold = snapshot(cx, state, which).bold;
+    let mut reorder = egui_ctx
+        .data(|d| d.get_temp::<Option<usize>>(egui::Id::new("home_reorder")))
+        .flatten();
+    egui::ScrollArea::vertical()
+        .id_salt(("home_customize_list", which))
+        .max_height(list_h)
+        .show(ui, |ui| {
+            if which == HomeCard::Table {
+                // The table's columns each get a Bold box.
+                crate::ui::metric_picker::pick_rows_bold(
+                    ui,
+                    &mut values,
+                    &mut bold,
+                    &mut reorder,
+                );
+            } else {
+                crate::ui::metric_picker::pick_rows(ui, &mut values, &mut reorder);
             }
         });
-    if close {
+    egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("home_reorder"), reorder));
+    let live = snapshot(cx, state, which);
+    if values != live.values || bold != live.bold {
+        let mut updated = live;
+        updated.values = values;
+        updated.bold = bold;
+        commit_home_panel(cx, which, &updated);
+    }
+    };
+    let buttons = |ui: &mut egui::Ui| {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Reset to default").clicked() {
+            home_reset(which, cx, state, egui_ctx);
+        }
+        let undone = egui_ctx.data(|d| {
+            d.get_temp::<crate::settings::HomePanelSettings>(egui::Id::new((
+                "home_undo",
+                which,
+            )))
+        });
+        // A real button: `ui.weak` is a label with hover sense, so
+        // its `clicked()` never fired and a Reset could not be undone.
+        if undone.is_some() && ui.button("Undo").clicked() {
+            home_undo(which, cx, egui_ctx);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Done").clicked() {
+                close.set(true);
+            }
+        });
+    });
+    };
+    let shown = window
+        .show(egui_ctx, |ui| {
+            if anchor.is_some() {
+                // Wide and short, so it fits under the panel: the size and
+                // the buttons left, the value list right.
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(POPUP_LEFT_W);
+                        controls(ui);
+                        buttons(ui);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(340.0);
+                        list(ui);
+                    });
+                });
+            } else {
+                ui.set_width(340.0);
+                controls(ui);
+                list(ui);
+                buttons(ui);
+            }
+            if egui_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close.set(true);
+            }
+        });
+    if shown.as_ref().is_some_and(|w| w.response.drag_delta() != egui::Vec2::ZERO) {
+        egui_ctx.data_mut(|d| d.insert_temp(placed_id, true));
+    }
+    if close.get() {
         egui_ctx.data_mut(|d| {
+            d.insert_temp(placed_id, false);
             d.insert_temp::<Option<HomeCard>>(egui::Id::new("home_customize_open"), None);
         });
     }

@@ -3264,6 +3264,9 @@ mod tests {
         /// colour); a plain label's colour is picked by its widget at paint
         /// time, so it stays `None` here.
         color: Option<egui::Color32>,
+        /// The colour the text is painted with when it carries none of its
+        /// own: what `painter.galley(.., colour)` was given.
+        paint: egui::Color32,
     }
 
     /// A drawn rectangle (a card, a field, a scroll area's content) and the
@@ -3320,6 +3323,7 @@ mod tests {
                             rect: text.visual_bounding_rect(),
                             clip,
                             color,
+                            paint: text.fallback_color,
                         })
                     }
                     _ => {}
@@ -6650,6 +6654,221 @@ fn the_shot_table_labels_follow_the_date_setting() {
     dated.sort();
     dated_ticker.sort();
     assert_eq!(dated, dated_ticker, "the table and the ticker disagree");
+}
+
+/// The Home Last Shot tiles' size sets spacing and type together: each size
+/// (picked in the popup's own Size menu by clicks) changes the tile's insets,
+/// the gap between tiles, the tile height AND the fonts; the value grows with
+/// the size and is the biggest text of the tile; the tiles fill the row; the
+/// label reads in the clear label colour at every contrast level; and the
+/// Customize popup opens under the panel, on screen, off the tiles.
+#[test]
+fn the_last_shot_tiles_size_sets_spacing_and_type_together() {
+    use crate::settings::{HomeDensity, LastShotLevel};
+    use crate::ui::last_shot_window::cards;
+    let mut test = WindowTest::new("tile-sizes");
+    test.store_shots(&[("s1", "7I", "Good", 1)]);
+    test.ctx.update_settings(|s| {
+        s.home_panels.last_shot_panel.level = Some(LastShotLevel::Expanded);
+    });
+    test.resize(1280.0, 800.0);
+
+    struct Measured {
+        per_row: usize,
+        tile_h: f32,
+        gap_x: f32,
+        gap_y: f32,
+        pad_top: f32,
+        pad_left: f32,
+        value_h: f32,
+        label_h: f32,
+        label_paint: egui::Color32,
+        card: egui::Color32,
+        right_gap: f32,
+    }
+    let measure = |test: &mut WindowTest| -> Measured {
+        cards::clear_card_rects();
+        test.frame(Vec::new());
+        let tiles: Vec<egui::Rect> = cards::last_card_rects().into_iter().map(|(c, _)| c).collect();
+        let drawn = test.window(MAIN).1;
+        let first_y = tiles.iter().map(|t| t.min.y).fold(f32::MAX, f32::min);
+        let row: Vec<egui::Rect> = tiles
+            .iter()
+            .copied()
+            .filter(|t| (t.min.y - first_y).abs() < 1.0)
+            .collect();
+        let mut row_sorted = row.clone();
+        row_sorted.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        let gap_x = row_sorted[1].min.x - row_sorted[0].max.x;
+        let second_y = tiles
+            .iter()
+            .map(|t| t.min.y)
+            .filter(|y| *y > first_y + 1.0)
+            .fold(f32::MAX, f32::min);
+        let gap_y = second_y - row_sorted[0].max.y;
+        // The Ball Speed tile: the one holding the shot's 148.0.
+        let ball = *tiles
+            .iter()
+            .find(|t| drawn.iter().any(|d| d.text == "148.0" && t.contains_rect(d.rect)))
+            .expect("the Ball Speed tile");
+        let inside: Vec<&Drawn> = drawn.iter().filter(|d| ball.contains_rect(d.rect)).collect();
+        let value = inside.iter().find(|d| d.text == "148.0").unwrap();
+        let label = inside.iter().find(|d| d.text == "Ball Speed").unwrap();
+        let panel = test
+            .egui_ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
+            .expect("the panel's rect");
+        let right = row_sorted.last().unwrap().max.x;
+        let palette = theme::Palette::of(&test.egui_ctx);
+        Measured {
+            per_row: row.len(),
+            tile_h: ball.height(),
+            gap_x,
+            gap_y,
+            pad_top: label.rect.min.y - ball.min.y,
+            pad_left: label.rect.min.x - ball.min.x,
+            value_h: value.rect.height(),
+            label_h: label.rect.height(),
+            label_paint: label.paint,
+            card: palette.card,
+            right_gap: panel.max.x - right,
+        }
+    };
+    let pick_size = |test: &mut WindowTest, density: HomeDensity| {
+        // The popup's own Size menu, by clicks.
+        if !main_has(test, "Size:") {
+            let custom = test
+                .window(MAIN)
+                .1
+                .iter()
+                .filter(|d| d.text == "Customize")
+                .min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
+                .expect("the panel's Customize button")
+                .rect
+                .center();
+            click_in_windows(test, custom);
+            test.frame(Vec::new());
+        }
+        let current = test.ctx.snapshot().settings.home_panels.last_shot_panel.density;
+        if current != density {
+            let menu = window_text_rect(test, MAIN, current.label()).expect("the Size menu");
+            click_in_windows(test, menu.center());
+            test.frame(Vec::new());
+            let option = test
+                .window(MAIN)
+                .1
+                .iter()
+                .filter(|d| d.text == density.label())
+                .max_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
+                .expect("the size option")
+                .rect
+                .center();
+            click_in_windows(test, option);
+            test.frame(Vec::new());
+        }
+        assert_eq!(
+            test.ctx.snapshot().settings.home_panels.last_shot_panel.density,
+            density
+        );
+    };
+
+    let mut by_size = Vec::new();
+    for density in HomeDensity::ALL {
+        pick_size(&mut test, density);
+        // Close the popup while measuring: Escape.
+        let m = measure(&mut test);
+        let look = cards::TileLook::of(density);
+        // The table is the one source: the drawn gap and insets are its own.
+        assert!((m.gap_x - look.gap).abs() < 1.5, "{density:?} gap {} vs {}", m.gap_x, look.gap);
+        assert!((m.gap_y - look.gap).abs() < 1.5, "{density:?} row gap {}", m.gap_y);
+        assert!((m.pad_left - look.pad_x).abs() < 2.0, "{density:?} left inset {}", m.pad_left);
+        assert!(m.pad_top >= look.pad_y - 1.0, "{density:?} top inset {}", m.pad_top);
+        // The value is the focus: the biggest text of the tile, near its font.
+        assert!(m.value_h > m.label_h * 1.1, "{density:?} value {} vs label {}", m.value_h, m.label_h);
+        assert!(m.value_h >= look.value * 0.7, "{density:?} value text {} for font {}", m.value_h, look.value);
+        // The tiles fill the row: at most one gap empty at its right.
+        let margin_left = 12.0;
+        assert!(
+            m.right_gap <= margin_left + look.gap + 1.5,
+            "{density:?}: {} empty at the right of the first row",
+            m.right_gap
+        );
+        by_size.push(m);
+    }
+    let (c, f, s) = (&by_size[0], &by_size[1], &by_size[2]);
+    // Every metric moves with the size, together.
+    assert!(c.gap_x < f.gap_x && f.gap_x < s.gap_x, "the gap grows");
+    assert!(c.pad_left < f.pad_left && f.pad_left < s.pad_left, "the side inset grows");
+    assert!(c.pad_top < f.pad_top && f.pad_top < s.pad_top, "the top inset grows");
+    assert!(c.tile_h < f.tile_h && f.tile_h < s.tile_h, "the tile grows");
+    assert!(c.value_h < f.value_h && f.value_h < s.value_h, "the value grows");
+    assert!(c.label_h < f.label_h && f.label_h < s.label_h, "the label grows");
+    // Compact packs the most tiles per row, Spacious the fewest.
+    assert!(c.per_row > s.per_row && c.per_row >= f.per_row && f.per_row >= s.per_row);
+
+    // The label's colour: the clear token at every contrast level, held to
+    // its floor on the card, and never the soft muted one.
+    pick_size(&mut test, HomeDensity::Comfortable);
+    for level in theme::ContrastLevel::ALL {
+        test.ctx
+            .update_settings(move |s| s.application_settings.contrast_level = level);
+        let m = measure(&mut test);
+        let palette = theme::Palette::of(&test.egui_ctx);
+        assert_eq!(m.label_paint, cards::label_color(&palette), "{level:?}: the label token");
+        assert!(
+            theme::contrast(m.label_paint, m.card) >= cards::LABEL_CONTRAST - 0.05,
+            "{level:?}: label contrast {}",
+            theme::contrast(m.label_paint, m.card)
+        );
+        if level == theme::ContrastLevel::Standard {
+            assert_ne!(m.label_paint, palette.muted, "not the soft muted colour");
+        }
+    }
+    test.ctx
+        .update_settings(|s| s.application_settings.contrast_level = theme::ContrastLevel::Standard);
+
+    // The Customize popup sits under the panel: on screen, off the tiles.
+    let mut checked = 0;
+    for (w, h) in [(1280.0f32, 720.0f32), (1100.0, 760.0), (1920.0, 1080.0)] {
+        for density in HomeDensity::ALL {
+            test.resize(w, h);
+            pick_size(&mut test, density);
+            cards::clear_card_rects();
+            test.frame(Vec::new());
+            test.frame(Vec::new());
+            let tiles: Vec<egui::Rect> =
+                cards::last_card_rects().into_iter().map(|(c, _)| c).collect();
+            let title = window_text_rect(&test, MAIN, "Customize — Last Shot panel")
+                .expect("the popup's title");
+            let done = window_text_rect(&test, MAIN, "Done").expect("the popup's Done");
+            // A capped panel scrolls its tiles: only what shows counts.
+            let panel = test
+                .egui_ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
+                .expect("the panel's rect");
+            let tiles_bottom = tiles
+                .iter()
+                .filter(|t| t.min.y < panel.max.y)
+                .map(|t| t.max.y.min(panel.max.y))
+                .fold(0.0, f32::max);
+            // Under the panel when the screen has the room for the popup
+            // (about 190 px); in a window where the capped panel already
+            // reaches the bottom there is none, and it stays on screen.
+            if h - panel.max.y >= 190.0 {
+                checked += 1;
+                assert!(
+                    title.min.y >= tiles_bottom,
+                    "{w}x{h} {density:?}: the popup ({}) covers the tiles (bottom {tiles_bottom})",
+                    title.min.y
+                );
+            }
+            assert!(
+                done.max.y <= h && done.max.x <= w,
+                "{w}x{h} {density:?}: the popup leaves the screen: {done:?}"
+            );
+        }
+    }
+    assert!(checked >= 5, "the no-cover rule was checked in {checked} windows");
 }
 
 /// The Shot Data table's Customize popup carries a Bold box on every column:

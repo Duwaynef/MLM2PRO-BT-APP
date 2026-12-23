@@ -106,6 +106,133 @@ pub fn side_size(font: f32) -> f32 {
     font * 0.6
 }
 
+/// How one card is dressed beyond its fonts: the text inset left of the
+/// stripe, the inset above and below the text, and whether the label reads
+/// in the clear label colour ([`label_color`]) or in the soft muted one the
+/// replay windows keep. The Home Last Shot tiles' per-size table
+/// ([`TileLook`]) fills it; [`CardStyle::plain`] is the cards' old look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardStyle {
+    pub font: f32,
+    /// The unit's size.
+    pub small: f32,
+    /// The label's size: `None` is `small`.
+    pub label: Option<f32>,
+    /// `None`: [`pad_left`] of the font.
+    pub pad_x: Option<f32>,
+    pub pad_y: f32,
+    pub clear_label: bool,
+}
+
+impl CardStyle {
+    /// The look every card had before the Home tiles got their own table.
+    pub fn plain(font: f32, small: f32) -> Self {
+        Self {
+            font,
+            small,
+            label: None,
+            pad_x: None,
+            pad_y: 10.0,
+            clear_label: false,
+        }
+    }
+    /// The text inset left of the stripe.
+    /// The text inset right of the content.
+    pub fn right(&self) -> f32 {
+        self.pad_x.map_or(10.0, |x| (x * 0.6).max(10.0))
+    }
+    pub fn label_size(&self) -> f32 {
+        self.label.unwrap_or(self.small)
+    }
+    pub fn left(&self) -> f32 {
+        self.pad_x.unwrap_or_else(|| pad_left(self.font))
+    }
+}
+
+/// The Home Last Shot tiles' metrics, one row per size — the only place the
+/// sizes are defined: the value (the focus, large), the label above it and
+/// the unit beside it, the insets, and the gap between tiles all change
+/// together, in the full tiles and in the slim one-row ones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileLook {
+    pub value: f32,
+    pub label: f32,
+    pub unit: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub gap: f32,
+    pub slim_value: f32,
+    pub slim_label: f32,
+    pub slim_unit: f32,
+    pub slim_pad_y: f32,
+}
+
+impl TileLook {
+    pub fn of(density: crate::settings::HomeDensity) -> Self {
+        use crate::settings::HomeDensity as D;
+        match density {
+            D::Compact => Self {
+                value: 26.0,
+                label: 14.0,
+                unit: 14.0,
+                pad_x: 14.0,
+                pad_y: 6.0,
+                gap: 6.0,
+                slim_value: 18.0,
+                slim_label: 13.0,
+                slim_unit: 13.0,
+                slim_pad_y: 5.0,
+            },
+            D::Comfortable => Self {
+                value: 34.0,
+                label: 16.0,
+                unit: 17.0,
+                pad_x: 18.0,
+                pad_y: 9.0,
+                gap: 9.0,
+                slim_value: 22.0,
+                slim_label: 14.0,
+                slim_unit: 15.0,
+                slim_pad_y: 7.0,
+            },
+            D::Spacious => Self {
+                value: 44.0,
+                label: 18.0,
+                unit: 22.0,
+                pad_x: 24.0,
+                pad_y: 13.0,
+                gap: 14.0,
+                slim_value: 28.0,
+                slim_label: 16.0,
+                slim_unit: 18.0,
+                slim_pad_y: 9.0,
+            },
+        }
+    }
+    /// The card style of the full tile or the slim one-row tile.
+    pub fn style(&self, slim: bool) -> CardStyle {
+        CardStyle {
+            font: if slim { self.slim_value } else { self.value },
+            small: if slim { self.slim_unit } else { self.unit },
+            label: Some(if slim { self.slim_label } else { self.label }),
+            pad_x: Some(self.pad_x),
+            pad_y: if slim { self.slim_pad_y } else { self.pad_y },
+            clear_label: true,
+        }
+    }
+}
+
+/// The contrast the label holds against the card.
+pub const LABEL_CONTRAST: f32 = 4.5;
+
+/// The label colour of the Home tiles: the theme's body-text token (`text`,
+/// one step under the value's `strong`), lifted toward the theme's own
+/// direction until it holds [`LABEL_CONTRAST`] on the card — so it reads at
+/// every contrast level and in every custom theme, never the soft `muted`.
+pub fn label_color(palette: &theme::Palette) -> egui::Color32 {
+    theme::readable_on(palette, palette.text, palette.card, LABEL_CONTRAST)
+}
+
 /// The pieces of a card's value. With the metric's id the sign letters and
 /// the unit split follow [`value_parts`]; a row that is not a measurement
 /// (no id — the replay player's Result and Club) keeps its value as it is:
@@ -225,61 +352,86 @@ pub fn card_sized(
     font: f32,
     small: f32,
 ) -> egui::Response {
+    card_styled(ui, metric, id, rect, CardStyle::plain(font, small))
+}
+
+/// [`card_sized`] with the whole [`CardStyle`]: the value shrinks only when
+/// the text block would not fit the card's height between its insets, down
+/// to a floor of 12 px.
+pub fn card_styled(
+    ui: &mut egui::Ui,
+    metric: Option<&ShotMetric>,
+    id: Option<MetricId>,
+    rect: egui::Rect,
+    style: CardStyle,
+) -> egui::Response {
+    let (font, small) = (style.font, style.small);
     let (response, label, parts, palette, strong) = chrome_metric(ui, metric, id, rect);
+    let label_color = if style.clear_label {
+        label_color(&palette)
+    } else {
+        palette.muted
+    };
     // The galleys first, so the two rows are laid out from the heights they
     // really take: the number row is taller than its font size. The size
     // estimate can drift from the font's real metrics, so a block taller
     // than the card allows shrinks its number — the 10 px insets hold.
-    let avail = (rect.height() - 20.0).max(8.0);
+    let avail = (rect.height() - 2.0 * style.pad_y).max(8.0);
     let mut font = font;
     let mut small = small;
     let built = loop {
-        // The label and unit never outgrow the card's own ratio: a shrinking
-        // number takes its small text with it, and a fixed small (the compact
-        // band's) stays.
-        small = small.min(small_size(font));
-        let g = value_galleys(ui, &label, &parts, font, small);
+        // The unit never outgrows the card's own ratio: a shrinking number
+        // takes its unit with it, and a fixed small (the compact band's)
+        // stays. A tile with its own table keeps its label size.
+        if style.label.is_none() {
+            small = small.min(small_size(font));
+        }
+        let g = value_galleys_l(ui, &label, &parts, font, small, style.label_size());
         if g.block_h() <= avail || font <= 12.0 {
             break g;
         }
         font -= 1.0;
     };
     let g = built;
-    let text_x = rect.min.x + pad_left(font);
+    let text_x = rect.min.x + style.pad_x.unwrap_or_else(|| pad_left(font));
     let top = rect.center().y - g.block_h() / 2.0;
     let label_h = g.label.size().y;
     ui.painter()
-        .galley(egui::pos2(text_x, top), g.label.clone(), palette.muted);
+        .galley(egui::pos2(text_x, top), g.label.clone(), label_color);
     paint_value_row(
         ui,
         &g,
         text_x,
         top + label_h + 4.0,
         strong,
-        palette.muted,
+        if style.clear_label { label_color } else { palette.muted },
     );
     response
 }
 
-/// One compact card: label and value side by side on one line — the replay
-/// windows' Compact size. The same fill, stripe and pieces as [`card_sized`].
-pub fn card_row(
+/// [`card_row`] with the whole [`CardStyle`] (its `pad_y` only matters to
+/// the height the caller allots).
+pub fn card_row_styled(
     ui: &mut egui::Ui,
     metric: Option<&ShotMetric>,
     id: Option<MetricId>,
     rect: egui::Rect,
-    font: f32,
-    small: f32,
+    style: CardStyle,
 ) -> egui::Response {
     let (response, label, parts, palette, strong) = chrome_metric(ui, metric, id, rect);
-    let g = value_galleys(ui, &label, &parts, font, small);
-    let text_x = rect.min.x + pad_left(font);
+    let g = value_galleys_l(ui, &label, &parts, style.font, style.small, style.label_size());
+    let label_color = if style.clear_label {
+        label_color(&palette)
+    } else {
+        palette.muted
+    };
+    let text_x = rect.min.x + style.left();
     let cy = rect.center().y;
     let label_w = g.label.size().x;
     ui.painter().galley(
         egui::pos2(text_x, cy - g.label.size().y / 2.0),
         g.label.clone(),
-        palette.muted,
+        label_color,
     );
     paint_value_row(
         ui,
@@ -287,28 +439,25 @@ pub fn card_row(
         text_x + label_w + 8.0,
         cy - g.num.size().y / 2.0,
         strong,
-        palette.muted,
+        if style.clear_label { label_color } else { palette.muted },
     );
     response
 }
 
-/// What a compact row card wants at its sizes: the width — label and value
-/// side by side with the card's insets — and the height, the taller of the
-/// two texts plus the 7 px insets top and bottom: about half a card high.
-pub fn row_card_size(
+/// [`row_card_size`] at a whole [`CardStyle`]: the insets are its own.
+pub fn row_card_size_styled(
     ui: &mut egui::Ui,
     id: Option<MetricId>,
     label: &str,
     value: &str,
     unit: &str,
-    font: f32,
-    small: f32,
+    style: CardStyle,
 ) -> (f32, f32) {
     let parts = value_parts_of(id, value, unit);
-    let g = value_galleys(ui, label, &parts, font, small);
+    let g = value_galleys_l(ui, label, &parts, style.font, style.small, style.label_size());
     (
-        pad_left(font) + g.label.size().x + 8.0 + g.row_w() + 10.0,
-        g.line_h() + 14.0,
+        style.left() + g.label.size().x + 8.0 + g.row_w() + style.right(),
+        g.line_h() + 2.0 * style.pad_y,
     )
 }
 
@@ -573,24 +722,17 @@ fn galley(ui: &mut egui::Ui, text: egui::RichText) -> std::sync::Arc<egui::Galle
     egui::WidgetText::from(text).into_galley(ui, None, f32::INFINITY, egui::FontSelection::Default)
 }
 
-/// What one card's text wants at `font`, measured for real: the number row's
-/// width (number, degree sign, letter and unit at their own sizes, the gaps
-/// [`card_sized`] leaves between them), the label's width, and the text
-/// block's height (the label row, the 4 px gap and the number row). `small`
-/// is the label and unit size the card draws at. A grid sizes its cells and
-/// its rows from this, so a card's text never runs past its card and the
-/// rows are exactly as tall as the cards' content.
-pub fn text_sizes(
+/// [`text_sizes`] at a whole [`CardStyle`] (its label size too).
+pub fn text_sizes_styled(
     ui: &mut egui::Ui,
     id: Option<MetricId>,
     label: &str,
     value: &str,
     unit: &str,
-    font: f32,
-    small: f32,
+    style: CardStyle,
 ) -> (f32, f32, f32) {
     let parts = value_parts_of(id, value, unit);
-    let g = value_galleys(ui, label, &parts, font, small);
+    let g = value_galleys_l(ui, label, &parts, style.font, style.small, style.label_size());
     (g.row_w(), g.label.size().x, g.block_h())
 }
 
@@ -639,8 +781,20 @@ fn value_galleys(
     font: f32,
     small: f32,
 ) -> ValueGalleys {
+    value_galleys_l(ui, label, parts, font, small, small)
+}
+
+/// [`value_galleys`] with the label's own size.
+fn value_galleys_l(
+    ui: &mut egui::Ui,
+    label: &str,
+    parts: &ValueParts,
+    font: f32,
+    small: f32,
+    label_size: f32,
+) -> ValueGalleys {
     ValueGalleys {
-        label: galley(ui, egui::RichText::new(label).size(small)),
+        label: galley(ui, egui::RichText::new(label).size(label_size)),
         num: galley(ui, egui::RichText::new(&parts.number).size(font).strong()),
         deg: parts
             .degree
@@ -660,6 +814,11 @@ thread_local! {
     /// test: the text must sit inside the insets, clear of the stripe.
     static CARDS: std::cell::RefCell<Vec<(egui::Rect, egui::Rect)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub fn clear_card_rects() {
+    CARDS.with(|cards| cards.borrow_mut().clear());
 }
 
 #[cfg(test)]

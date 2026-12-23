@@ -33,6 +33,8 @@ The user's own rules for the desktop app and the phone/tablet page. A UI change 
 
 ## Home cards (AGENTS.md GUI rules)
 - Max 2 rows of controls; fixed grids Simulator 2x2, LM 2x3, Putting 2x2; the three cards always the same size and in line.
+- Classic Last Shot tiles: the size (Compact / Comfortable / Spacious) sets padding, gap, tile size AND fonts together (one table, `cards::TileLook`), never only the font. The value is large and the focus, the label above it is readable from a couple of feet (the `text` token lifted to 4.5:1 on the card, never the soft `muted`), the tiles fill the row width, and the Customize popup opens under the panel and never covers the tiles.
+- Shot Data: any column can be bold with its own checkbox in Customize (default Ball Speed, Carry, Total).
 - Classic Last Shot: no collapse chevron; the "Last Shot" title is shown in every level and toggles it.
 
 ## Remote hotkeys

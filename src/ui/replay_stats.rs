@@ -492,32 +492,59 @@ fn card_label(card: &StatCard) -> &'static str {
     card.label
 }
 
+/// How a band sizes its cards: the replay windows' fixed fonts times a
+/// scale, or the Home Last Shot tiles' per-size table ([`cards::TileLook`]:
+/// fonts, insets and the gap together).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Sizing {
+    Scale(f32),
+    Tile(cards::TileLook),
+}
+
+impl Sizing {
+    pub(crate) fn style(self, slim: bool) -> cards::CardStyle {
+        match self {
+            Sizing::Scale(scale) => {
+                let (font, small) = if slim {
+                    (SLIM_FONT, SLIM_SMALL)
+                } else {
+                    (FULL_FONT, FULL_SMALL)
+                };
+                let mut style = cards::CardStyle::plain(font * scale, small * scale);
+                style.pad_y = if slim { 7.0 } else { 10.0 };
+                style
+            }
+            Sizing::Tile(look) => look.style(slim),
+        }
+    }
+    pub(crate) fn gap(self) -> f32 {
+        match self {
+            Sizing::Scale(_) => cards::GAP,
+            Sizing::Tile(look) => look.gap,
+        }
+    }
+}
+
 /// What one card wants at the size's fonts: its width and its height, at the
 /// widest value the stat can carry.
-fn card_sizes(ui: &mut egui::Ui, card: &StatCard, slim: bool, scale: f32) -> (f32, f32) {
+fn card_sizes(ui: &mut egui::Ui, card: &StatCard, slim: bool, sizing: Sizing) -> (f32, f32) {
     let label = card_label(card);
+    let style = sizing.style(slim);
     if slim {
-        cards::row_card_size(
-            ui,
-            card.id,
-            label,
-            card.worst_value,
-            card.worst_unit,
-            SLIM_FONT * scale,
-            SLIM_SMALL * scale,
-        )
+        cards::row_card_size_styled(ui, card.id, label, card.worst_value, card.worst_unit, style)
     } else {
-        let font = FULL_FONT * scale;
-        let (row_w, label_w, block) = cards::text_sizes(
+        let (row_w, label_w, block) = cards::text_sizes_styled(
             ui,
             card.id,
             label,
             card.worst_value,
             card.worst_unit,
-            font,
-            FULL_SMALL * scale,
+            style,
         );
-        (row_w.max(label_w) + cards::pad_left(font) + 10.0, block + 20.0)
+        (
+            row_w.max(label_w) + style.left() + style.right(),
+            block + 2.0 * style.pad_y,
+        )
     }
 }
 
@@ -534,14 +561,14 @@ pub(crate) fn pack(
     slim: bool,
     width: f32,
     one_row: bool,
-    scale: f32,
+    sizing: Sizing,
 ) -> (Vec<Vec<(usize, f32)>>, f32 /*row_h*/) {
-    let gap = cards::GAP;
+    let gap = sizing.gap();
     let mut row_h: f32 = 0.0;
     let min_need = cards
         .iter()
         .map(|card| {
-            let (w, h) = card_sizes(ui, card, slim, scale);
+            let (w, h) = card_sizes(ui, card, slim, sizing);
             row_h = row_h.max(h);
             w
         })
@@ -589,7 +616,7 @@ pub fn render_band(
 
     // The packing: one row for the two single-row sizes, rows for Expanded,
     // capped and scrolled in a short window so the videos keep their room.
-    let (mut rows, row_h) = pack(ui, &cards, slim, cards_w, one_row, 1.0);
+    let (mut rows, row_h) = pack(ui, &cards, slim, cards_w, one_row, Sizing::Scale(1.0));
     let rows_h = rows.len() as f32 * row_h + (rows.len() as f32 - 1.0).max(0.0) * gap;
     let mut band_h = rows_h.max(row_h);
     let mut capped = false;
@@ -597,7 +624,7 @@ pub fn render_band(
         let cap = (avail_h - BELOW).max(row_h);
         if rows_h > cap {
             capped = true;
-            rows = pack(ui, &cards, slim, (cards_w - SCROLLBAR_W).max(40.0), false, 1.0).0;
+            rows = pack(ui, &cards, slim, (cards_w - SCROLLBAR_W).max(40.0), false, Sizing::Scale(1.0)).0;
             band_h = cap;
         }
     }
@@ -615,9 +642,9 @@ pub fn render_band(
                     .scroll_bar_visibility(
                         egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                     )
-                    .show(ui, |ui| draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, 1.0));
+                    .show(ui, |ui| draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, Sizing::Scale(1.0)));
             } else {
-                draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, 1.0);
+                draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, Sizing::Scale(1.0));
             }
         },
     );
@@ -634,7 +661,7 @@ pub fn overflow(ui: &mut egui::Ui, stats: &ReplayStatsSettings) -> usize {
     }
     let cards = worst_cards(&stats.stats);
     let slim = stats.size == ReplayStatsSize::Slim;
-    overflow_cards(ui, &cards, ui.available_width(), slim, 1.0)
+    overflow_cards(ui, &cards, ui.available_width(), slim, Sizing::Scale(1.0))
 }
 
 /// How many of `cards` one row at `width` cannot hold: what a "+N" counts.
@@ -645,12 +672,12 @@ pub(crate) fn overflow_cards(
     cards: &[StatCard],
     width: f32,
     slim: bool,
-    scale: f32,
+    sizing: Sizing,
 ) -> usize {
-    let gap = cards::GAP;
+    let gap = sizing.gap();
     let min_need = cards
         .iter()
-        .map(|card| card_sizes(ui, card, slim, scale).0)
+        .map(|card| card_sizes(ui, card, slim, sizing).0)
         .fold(0.0, f32::max);
     let fits = |n: usize| width - (n as f32 - 1.0) * gap >= min_need * n as f32;
     let per_row = (1..=cards.len()).rev().find(|n| fits(*n)).unwrap_or(1);
@@ -784,9 +811,9 @@ pub(crate) fn draw_rows(
     row_h: f32,
     slim: bool,
     rects: &mut Vec<egui::Rect>,
-    scale: f32,
+    sizing: Sizing,
 ) {
-    let gap = cards::GAP;
+    let gap = sizing.gap();
     // The rows' own gap is the space added between them; the layout's own
     // vertical spacing stays out of it, so every row gap is exactly the
     // cards' gap.
@@ -801,24 +828,11 @@ pub(crate) fn draw_rows(
                 let card = &cards[*index];
                 let (rect, _) =
                     ui.allocate_at_least(egui::vec2(*w, row_h), egui::Sense::hover());
+                let style = sizing.style(slim);
                 let response = if slim {
-                    cards::card_row(
-                        ui,
-                        card.metric.as_ref(),
-                        card.id,
-                        rect,
-                        SLIM_FONT * scale,
-                        SLIM_SMALL * scale,
-                    )
+                    cards::card_row_styled(ui, card.metric.as_ref(), card.id, rect, style)
                 } else {
-                    cards::card_sized(
-                        ui,
-                        card.metric.as_ref(),
-                        card.id,
-                        rect,
-                        FULL_FONT * scale,
-                        FULL_SMALL * scale,
-                    )
+                    cards::card_styled(ui, card.metric.as_ref(), card.id, rect, style)
                 };
                 rects.push(rect);
                 if let Some(hover) = card.metric.as_ref().and_then(|m| m.hover) {
