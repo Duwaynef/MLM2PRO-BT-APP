@@ -232,12 +232,14 @@ fn resolve_shot(
     let learned = &mut learned_all[idx];
     if found.is_none() {
         if let Some(n) = unit_number {
+            // Only the learned offset speaks for the unit's numbers: a bare
+            // unit number colliding with an app one means nothing until a
+            // match has taught what the unit counts.
             let by_offset = learned
                 .offset
                 .and_then(|o| i32::try_from(n as i64 - o).ok())
                 .and_then(|app| ctx.find_shot_by_number(app));
-            let direct = i32::try_from(n).ok().and_then(|app| ctx.find_shot_by_number(app));
-            found = by_offset.or(direct).map(|id| (id, MatchedBy::Number));
+            found = by_offset.map(|id| (id, MatchedBy::Number));
         }
     }
     if found.is_none() {
@@ -726,6 +728,14 @@ async fn run_download(job: DownloadJob) {
 
 #[cfg(test)]
 mod tests {
+    /// The learned-number table is process-wide and capped at eight
+    /// sessions: the matching tests run one at a time, or an eviction
+    /// could drop another test's entry mid-match.
+    fn match_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -953,6 +963,7 @@ mod tests {
     /// whichever zone the PC is in.
     #[test]
     fn a_utc_name_matches_the_shot_in_a_non_utc_zone() {
+        let _lock = match_lock();
         let (_g, ctx, ids) = ctx_with_shots("utc", &[1]);
         let west = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
         let utc = chrono::FixedOffset::east_opt(0).unwrap();
@@ -963,6 +974,7 @@ mod tests {
     /// A unit whose clock shows local time still matches, by the local reading.
     #[test]
     fn a_local_name_still_matches() {
+        let _lock = match_lock();
         let (_g, ctx, ids) = ctx_with_shots("local", &[1]);
         let west = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
         let m = announced_moments_in(&name_now(west, 0), &west);
@@ -974,6 +986,7 @@ mod tests {
     /// unmatched and reports the offset.
     #[test]
     fn the_shot_number_is_the_fallback_and_unknown_is_dropped() {
+        let _lock = match_lock();
         let (_g, ctx, ids) = ctx_with_shots("number", &[1, 2]);
         let utc = chrono::FixedOffset::east_opt(0).unwrap();
         // Shot 2 matches by time and teaches: unit number 82 = app number 2.
@@ -993,10 +1006,29 @@ mod tests {
         assert!((3590..=3610).contains(&secs.abs()), "about an hour off, got {secs}");
     }
 
+    /// A unit number that collides with an app one means nothing on its
+    /// own: with no learned offset and no sibling to follow, the file is
+    /// dropped and the offset to the closest shot is reported.
+    #[test]
+    fn a_colliding_number_without_a_learned_offset_drops_the_file() {
+        let _lock = match_lock();
+        let (_g, ctx, _ids) = ctx_with_shots("collide", &[3]);
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        // An hour away: no time match; the unit's shot 3 collides with app
+        // shot 3, but nothing has taught the app what the unit's numbers
+        // mean, and there is no sibling.
+        let far = announced_moments_in(&name_now(utc, 3600), &utc);
+        let secs = resolve_shot(&ctx, far, Some(3))
+            .unwrap_err()
+            .expect("a shot to compare with");
+        assert!((3590..=3610).contains(&secs.abs()), "about an hour off, got {secs}");
+    }
+
     /// A file of the same unit shot arriving seconds after its sibling goes
     /// to the sibling's shot, even when its own name matches nothing.
     #[test]
     fn a_file_right_after_its_sibling_follows_it() {
+        let _lock = match_lock();
         let (_g, ctx, ids) = ctx_with_shots("sibling", &[7]);
         let utc = chrono::FixedOffset::east_opt(0).unwrap();
         let m = announced_moments_in(&name_now(utc, 0), &utc);
