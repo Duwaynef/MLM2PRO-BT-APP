@@ -204,6 +204,7 @@ pub fn pick_rows(
     ui: &mut egui::Ui,
     values: &mut Vec<MetricId>,
     reorder: &mut Option<usize>,
+    note: &dyn Fn(&MetricId) -> Option<&'static str>,
 ) {
     pick_rows_generic(
         ui,
@@ -212,6 +213,7 @@ pub fn pick_rows(
         MetricId::ALL,
         &|id: &MetricId| metric_name(*id),
         &mut |_, _| {},
+        note,
     );
 }
 
@@ -222,6 +224,7 @@ pub fn pick_rows_bold(
     values: &mut Vec<MetricId>,
     bold: &mut Vec<MetricId>,
     reorder: &mut Option<usize>,
+    note: &dyn Fn(&MetricId) -> Option<&'static str>,
 ) {
     pick_rows_generic(
         ui,
@@ -242,6 +245,7 @@ pub fn pick_rows_bold(
                 }
             }
         },
+        note,
     );
 }
 
@@ -256,6 +260,7 @@ pub fn pick_rows_generic<T>(
     all: &[T],
     name: &dyn Fn(&T) -> &'static str,
     extra: &mut dyn FnMut(&mut egui::Ui, &T),
+    note: &dyn Fn(&T) -> Option<&'static str>,
 ) where
     T: PartialEq + Clone,
 {
@@ -295,6 +300,16 @@ pub fn pick_rows_generic<T>(
                     values.retain(|v| *v != id);
                 }
                 extra(ui, &id);
+                // The draw-time hide's own footnote, at the row's right:
+                // subtle, and only while the option leaves it hidden.
+                if let Some(n) = note(&id) {
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.weak(egui::RichText::new(n).size(11.0));
+                        },
+                    );
+                }
                 if up && index > 0 {
                     let mut order = pending_order.take().unwrap_or_else(|| values.clone());
                     let pos = order.iter().position(|v| *v == id).unwrap_or(index);

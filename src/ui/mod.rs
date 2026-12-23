@@ -6804,6 +6804,9 @@ fn the_last_shot_tiles_size_sets_spacing_and_type_together() {
     test.store_shots(&[("s1", "7I", "Good", 1)]);
     test.ctx.update_settings(|s| {
         s.home_panels.last_shot_panel.level = Some(LastShotLevel::Expanded);
+        // This test pins the packing and the type, not the hide: every
+        // picked value draws, dashed or measured.
+        s.home_panels.auto_hide_empty = false;
     });
     test.resize(1280.0, 800.0);
 
@@ -7018,6 +7021,8 @@ fn the_last_shot_tiles_step_down_to_keep_two_rows() {
     test.ctx.update_settings(|s| {
         s.home_panels.last_shot_panel.level = Some(LastShotLevel::Expanded);
         s.home_panels.last_shot_panel.density = HomeDensity::Spacious;
+        // The ladder steps on the drawn tile count, so none hides.
+        s.home_panels.auto_hide_empty = false;
     });
     let row_count = |test: &mut WindowTest| -> usize {
         cards::clear_card_rects();
@@ -7189,6 +7194,8 @@ fn the_home_slim_row_draws_content_sized_tiles() {
     test.ctx.update_settings(|s| {
         s.home_panels.last_shot_panel.level = Some(LastShotLevel::Compact);
         s.home_panels.last_shot_panel.density = HomeDensity::Compact;
+        // The row's tile count is what this test pins, so none hides.
+        s.home_panels.auto_hide_empty = false;
     });
     test.resize(1920.0, 1080.0);
     crate::ui::last_shot_window::cards::clear_card_rects();
@@ -7281,6 +7288,142 @@ fn the_customize_popup_done_sits_in_the_title_row_and_closes() {
     check_and_close(&mut test, HomeCard::Table);
 }
 
+/// A shot the unit gave no club data for: ball speed only, so the club
+/// columns have nothing to show.
+fn store_shot_without_club(test: &mut WindowTest) {
+    test.ctx
+        .update_settings(|s| s.video.auto_load_shot_history = true);
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_019);
+    let shot = crate::measurement::ShotRecord {
+        shot_number: 19,
+        result: "Success".into(),
+        club: "7I".into(),
+        ball_speed: 45.0,
+        ..Default::default()
+    };
+    let stored = crate::shot_store::StoredShot::new("hc-19".into(), at, shot);
+    crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+    test.ctx.load_shot_store();
+}
+
+/// The same club once the unit sent club data: the club columns get
+/// something to show again.
+fn store_shot_with_club(test: &mut WindowTest) {
+    test.ctx
+        .update_settings(|s| s.video.auto_load_shot_history = true);
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_020);
+    let shot = crate::measurement::ShotRecord {
+        shot_number: 20,
+        result: "Success".into(),
+        club: "7I".into(),
+        ball_speed: 46.0,
+        club_speed: 36.9,
+        smash_factor: 1.22,
+        ..Default::default()
+    };
+    let stored = crate::shot_store::StoredShot::new("hc-20".into(), at, shot);
+    crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+    test.ctx.load_shot_store();
+}
+
+/// With auto-hide on — the default — a Shot Data column no shown shot
+/// carries a value for is left out at draw time, while its box stays
+/// ticked in the list and its place in it; it comes back with the data.
+/// Off, the column shows as it always did.
+#[test]
+fn the_shot_table_hides_the_columns_the_shown_shots_lack() {
+    let texts = |test: &WindowTest| -> Vec<String> {
+        test.window(MAIN)
+            .1
+            .iter()
+            .map(|d| d.text.clone())
+            .collect()
+    };
+    let mut test = WindowTest::new("auto-hide-table");
+    store_shot_without_club(&mut test);
+    test.resize(1280.0, 720.0);
+    test.scroll_to_shot_table();
+    let drawn = texts(&test);
+    assert!(
+        drawn.iter().any(|t| t == "Ball Speed"),
+        "a column the shot carries stays"
+    );
+    assert!(
+        !drawn.iter().any(|t| t == "Club Speed" || t == "Smash"),
+        "the club columns the shot lacks are hidden at draw time"
+    );
+    // The boxes stay ticked and the order untouched: the setting still
+    // lists them, and the option is on.
+    let settings = test.ctx.get_settings();
+    assert!(settings.home_panels.auto_hide_empty);
+    assert!(settings
+        .home_panels
+        .shots_table
+        .values
+        .contains(&crate::ui::shot_metrics::MetricId::ClubSpeed));
+    assert!(settings
+        .home_panels
+        .shots_table
+        .values
+        .contains(&crate::ui::shot_metrics::MetricId::Smash));
+    // The data arrives: the columns come back.
+    store_shot_with_club(&mut test);
+    test.frame(Vec::new());
+    test.frame(Vec::new());
+    let drawn = texts(&test);
+    assert!(
+        drawn.iter().any(|t| t == "Club Speed") && drawn.iter().any(|t| t == "Smash"),
+        "the club columns come back with the data"
+    );
+    // Off: a club-less shot's columns show again, with their dashes.
+    test.ctx
+        .update_settings(|s| s.home_panels.auto_hide_empty = false);
+    test.frame(Vec::new());
+    test.frame(Vec::new());
+    let drawn = texts(&test);
+    assert!(
+        drawn.iter().any(|t| t == "Club Speed" || t == "Smash"),
+        "with the option off the columns show"
+    );
+}
+
+/// The Last Shot panel hides, at draw time, the tiles the current shot
+/// has no value for while the option is on — and keeps the dashes when
+/// it is off.
+#[test]
+fn the_last_shot_panel_hides_the_tiles_the_shot_lacks() {
+    let texts = |test: &WindowTest| -> Vec<String> {
+        test.window(MAIN)
+            .1
+            .iter()
+            .map(|d| d.text.clone())
+            .collect()
+    };
+    let mut test = WindowTest::new("auto-hide-panel");
+    store_shot_without_club(&mut test);
+    test.resize(1280.0, 720.0);
+    test.frame(Vec::new());
+    test.frame(Vec::new());
+    let drawn = texts(&test);
+    assert!(
+        drawn.iter().any(|t| t == "Ball Speed"),
+        "the tile the shot carries stays"
+    );
+    assert!(
+        !drawn.iter().any(|t| t == "Carry (LM)" || t == "Total (LM)"),
+        "the tiles the shot lacks are hidden at draw time"
+    );
+    test.ctx
+        .update_settings(|s| s.home_panels.auto_hide_empty = false);
+    test.frame(Vec::new());
+    test.frame(Vec::new());
+    let drawn = texts(&test);
+    assert!(
+        drawn.iter().any(|t| t == "Carry (LM)"),
+        "with the option off the dashed tiles show as they did"
+    );
+}
+
 /// The Shot Data table's Customize popup carries a Bold box on every column:
 /// Ball Speed, Carry and Total are bold by default, a click on a box toggles
 /// that column's weight in the table behind it and lands in the settings,
@@ -7290,6 +7433,9 @@ fn the_shot_table_customize_popup_bolds_any_column() {
     use crate::ui::shot_metrics::MetricId;
     let mut test = WindowTest::new("table-bold");
     test.store_shots(&[("s2", "7I", "Good", 2), ("s1", "PT", "Short", 1)]);
+    // The bold boxes pin every picked column's cell, so none hides.
+    test.ctx
+        .update_settings(|s| s.home_panels.auto_hide_empty = false);
     test.resize(1280.0, 720.0);
     test.scroll_to_shot_table();
     assert_eq!(
@@ -10306,6 +10452,9 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
     fn the_shot_table_centers_its_data_under_matching_headers() {
         let mut test = WindowTest::new("table-centered");
         test.store_shots(&[("c1", "7I", "Success", 7)]);
+        // The centring pins every picked column's header, so none hides.
+        test.ctx
+            .update_settings(|s| s.home_panels.auto_hide_empty = false);
         test.resize(1280.0, 720.0);
         test.scroll_to_shot_table();
         let (_, texts) = test.window(MAIN);

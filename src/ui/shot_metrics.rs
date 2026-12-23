@@ -337,6 +337,13 @@ pub fn table_labels(numbers: &[(i32, Option<i64>)], show_date: bool) -> Vec<Stri
         .collect()
 }
 
+/// Whether the shot carries a measured value for `id` — the same gate
+/// [`tiles`] uses, so "no data" for a column or a tile means exactly what
+/// the draw-time hide means: nothing was measured, not "zero".
+pub fn has_value(id: MetricId, shot: &ShotRecord) -> bool {
+    tiles(shot).iter().any(|t| t.id == Some(id))
+}
+
 /// Every measured value of the shot, in display order. A value the unit did
 /// not measure gets no tile: `None` stays absent, and 0 speeds and spin
 /// rates are not measurements. The spin axis and the launch angles appear

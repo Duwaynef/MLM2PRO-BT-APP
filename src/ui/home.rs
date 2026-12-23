@@ -809,7 +809,8 @@ fn render_hero_metrics(
             });
         });
         if home_customize_open(ui.ctx()) == Some(HomeCard::Panel) {
-            home_customize_popup(ui.ctx(), &app.ctx, state, HomeCard::Panel);
+            let hidden = hidden_panel_values(state, latest_shot);
+            home_customize_popup(ui.ctx(), &app.ctx, state, HomeCard::Panel, &hidden);
         }
         if compact {
             return;
@@ -837,22 +838,75 @@ pub(crate) fn tile_sizing(state: &UiState) -> crate::ui::replay_stats::Sizing {
 }
 
 /// The picked values in their order as band cards: the shot's value, or the
-/// dim dash when the shot lacks it, packed at the widest value each card can
-/// carry — so neither the rows nor the "+N" ever depend on the shot.
+/// dim dash when the shot lacks it, packed at the width each tile draws.
+/// With auto-hide on and a shot in hand, the values the shot lacks are left
+/// out at draw time — their boxes stay ticked, so they come back with the
+/// data; with no shot at all the dashes stay, as they always did.
 fn panel_cards(state: &UiState, latest_shot: Option<&ShotRecord>) -> Vec<crate::ui::replay_stats::StatCard> {
     let tiles: Vec<shot_metrics::ShotMetric> =
         latest_shot.map(shot_metrics::tiles).unwrap_or_default();
+    let hide = state.settings.home_panels.auto_hide_empty && latest_shot.is_some();
     state
         .settings
         .home_panels
         .last_shot_panel
         .values
         .iter()
+        .filter(|id| !hide || tiles.iter().any(|t| t.id == Some(**id)))
         .map(|id| {
             crate::ui::replay_stats::metric_card(
                 *id,
                 tiles.iter().find(|t| t.id == Some(*id)).cloned(),
             )
+        })
+        .collect()
+}
+
+/// The picked values the Last Shot panel's draw leaves out because the
+/// current shot lacks them — the Customize popup's "(no data — hidden)"
+/// footnote's list. Empty with no shot in hand: the dashes stay then.
+fn hidden_panel_values(
+    state: &UiState,
+    latest_shot: Option<&ShotRecord>,
+) -> Vec<crate::ui::shot_metrics::MetricId> {
+    if !state.settings.home_panels.auto_hide_empty {
+        return Vec::new();
+    }
+    let Some(shot) = latest_shot else {
+        return Vec::new();
+    };
+    state
+        .settings
+        .home_panels
+        .last_shot_panel
+        .values
+        .iter()
+        .copied()
+        .filter(|id| !shot_metrics::has_value(*id, shot))
+        .collect()
+}
+
+/// The picked values the Shot Data table's draw leaves out because no shown
+/// shot carries them — the same footnote's list for the table's popup. With
+/// no rows shown there is nothing to judge, so none hide.
+fn hidden_table_values(
+    state: &UiState,
+    shown: &[usize],
+) -> Vec<crate::ui::shot_metrics::MetricId> {
+    if shown.is_empty() || !state.settings.home_panels.auto_hide_empty {
+        return Vec::new();
+    }
+    state
+        .settings
+        .home_panels
+        .shots_table
+        .values
+        .iter()
+        .copied()
+        .filter(|id| {
+            !shown
+                .iter()
+                .any(|&i| shot_metrics::has_value(*id, &state.shot_store[i].shot))
         })
         .collect()
 }
@@ -1119,7 +1173,8 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             app.confirm_clear_shots = None;
         }
         if home_customize_open(ui.ctx()) == Some(HomeCard::Table) {
-            home_customize_popup(ui.ctx(), &app.ctx, state, HomeCard::Table);
+            let hidden = hidden_table_values(state, &shown);
+            home_customize_popup(ui.ctx(), &app.ctx, state, HomeCard::Table, &hidden);
         }
         if app.confirm_clear_shots.is_some() {
             render_clear_choice(app, ui, state);
@@ -2436,6 +2491,7 @@ fn home_customize_popup(
     cx: &crate::state::SharedContext,
     state: &UiState,
     which: HomeCard,
+    hidden_ids: &[crate::ui::shot_metrics::MetricId],
 ) {
     let title = match which {
         HomeCard::Panel => "Customize — Last Shot panel",
@@ -2557,6 +2613,12 @@ fn home_customize_popup(
         .id_salt(("home_customize_list", which))
         .max_height(list_h)
         .show(ui, |ui| {
+            // The draw-time hide's footnote: a value the draw leaves out
+            // for lack of data says so next to its row, while it is on.
+            let hidden = state.settings.home_panels.auto_hide_empty;
+            let note = |id: &crate::ui::shot_metrics::MetricId| -> Option<&'static str> {
+                (hidden && hidden_ids.contains(id)).then_some("(no data — hidden)")
+            };
             if which == HomeCard::Table {
                 // The table's columns each get a Bold box.
                 crate::ui::metric_picker::pick_rows_bold(
@@ -2564,9 +2626,10 @@ fn home_customize_popup(
                     &mut values,
                     &mut bold,
                     &mut reorder,
+                    &note,
                 );
             } else {
-                crate::ui::metric_picker::pick_rows(ui, &mut values, &mut reorder);
+                crate::ui::metric_picker::pick_rows(ui, &mut values, &mut reorder, &note);
             }
         });
     egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("home_reorder"), reorder));
@@ -2594,6 +2657,28 @@ fn home_customize_popup(
         // its `clicked()` never fired and a Reset could not be undone.
         if undone.is_some() && ui.button("Undo").clicked() {
             home_undo(which, cx, egui_ctx);
+        }
+        // One setting for both popups, like Show number and Show result:
+        // the draw leaves out what has no data, while the boxes above stay
+        // ticked. On the buttons row so the popup never grows taller than
+        // the room under the panel.
+        let mut auto_hide = state.settings.home_panels.auto_hide_empty;
+        let hide_label = if which == HomeCard::Table {
+            "Auto hide empty columns"
+        } else {
+            "Auto hide empty values"
+        };
+        if ui
+            .checkbox(&mut auto_hide, hide_label)
+            .on_hover_text(
+                "Leave out the columns (values) with no data in the shown \
+                 shots: their boxes stay ticked and their order untouched, \
+                 and they come back when a shot carries the value",
+            )
+            .changed()
+        {
+            let value = auto_hide;
+            cx.update_settings(move |s| s.home_panels.auto_hide_empty = value);
         }
     });
     };
@@ -2880,7 +2965,19 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
         cols.push(("Result", "Invalid", TableCol::Result));
     }
     cols.push(("Club", "PT", TableCol::Club));
+    // With auto-hide on, a metric column no shown shot carries a value for
+    // is left out at draw time: its box stays ticked and its place in the
+    // list untouched, so it comes back when a shot carries the value. The
+    // id columns and the replay action never hide.
     for id in &state.settings.home_panels.shots_table.values {
+        if panels.auto_hide_empty
+            && !shown.is_empty()
+            && !shown
+                .iter()
+                .any(|&i| crate::ui::shot_metrics::has_value(*id, &state.shot_store[i].shot))
+        {
+            continue;
+        }
         cols.push((
             crate::ui::shot_metrics::table_name(*id),
             sample_for(*id),

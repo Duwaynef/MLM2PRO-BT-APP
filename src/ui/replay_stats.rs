@@ -997,6 +997,7 @@ pub fn show_customize_window(
                         &all,
                         &|stat| stat_name(*stat),
                         &mut |_, _| {},
+                        &|_| None,
                     );
                 });
             if values != stats.stats {

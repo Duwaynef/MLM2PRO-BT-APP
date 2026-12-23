@@ -3439,6 +3439,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/HomePanels/ShotsTable/Bold", R_PC),
     ("/HomePanels/ShowResult", R_PC),
     ("/HomePanels/ShowDate", R_PC),
+    ("/HomePanels/AutoHideEmpty", R_PC),
     // Each layout's Home arrangement is the desktop layouts' own.
     ("/HomePanels/CockpitHome", R_PC),
     ("/HomePanels/CanvasHome", R_PC),

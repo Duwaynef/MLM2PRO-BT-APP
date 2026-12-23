@@ -2237,6 +2237,13 @@ pub struct HomePanelsSettings {
     /// The shot labels carry the created date after the number: off by
     /// default, so the table stays narrow on "#1"-style labels.
     pub show_date: bool,
+    /// Empty columns and tiles hide while it is on: a Shot Data column no
+    /// shown shot carries a value for, and a Last Shot tile the current shot
+    /// lacks, are left out at draw time — their boxes stay ticked and the
+    /// order untouched, so they come back when data arrives. One setting for
+    /// both popups, like Show number and Show result; off draws the dash as
+    /// it always did.
+    pub auto_hide_empty: bool,
     /// What each alternative layout's Home shows: the Last Shot window's
     /// arrangement engine with a setting of its own per layout (Classic's
     /// Home is the cards and stays as it is).
@@ -2275,6 +2282,7 @@ impl Default for HomePanelsSettings {
             show_shot: true,
             show_result: true,
             show_date: false,
+            auto_hide_empty: true,
             cockpit_home: LastShotLayout::cockpit_home(),
             canvas_home: LastShotLayout::canvas_home(),
             range_hud_home: LastShotLayout::range_hud_home(),
@@ -2309,6 +2317,7 @@ impl Serialize for HomePanelsSettings {
             "ShowShot": self.show_shot,
             "ShowResult": self.show_result,
             "ShowDate": self.show_date,
+            "AutoHideEmpty": self.auto_hide_empty,
             "CockpitHome": self.cockpit_home,
             "CanvasHome": self.canvas_home,
             "RangeHudHome": self.range_hud_home,
@@ -2394,6 +2403,7 @@ impl HomePanelsSettings {
             show_shot: flag("ShowShot", default.show_shot),
             show_result: flag("ShowResult", default.show_result),
             show_date: flag("ShowDate", default.show_date),
+            auto_hide_empty: flag("AutoHideEmpty", default.auto_hide_empty),
             cockpit_home: LastShotLayout::sanitize_over(get("CockpitHome"), &default.cockpit_home),
             canvas_home: LastShotLayout::sanitize_over(get("CanvasHome"), &default.canvas_home),
             range_hud_home: LastShotLayout::sanitize_over(
@@ -3268,6 +3278,7 @@ pub(crate) mod distinctive {
         s.home_panels.show_shot = false;
         s.home_panels.show_result = false;
         s.home_panels.show_date = true;
+        s.home_panels.auto_hide_empty = false;
         s.home_panels.last_shot_panel = HomePanelSettings {
             values: {
                 let mut rev = crate::ui::shot_metrics::TILE_ORDER.to_vec();
@@ -3668,6 +3679,23 @@ mod tests {
         assert_eq!(json["ShowResult"], false);
         assert_eq!(json["ShowDate"], true);
         assert_eq!(HomePanelsSettings::sanitize(json), s, "they survive a restart");
+    }
+
+    /// The auto-hide-empty flag: on by default, a file without the key
+    /// keeps the default, and a turned-off value survives a restart.
+    #[test]
+    fn the_auto_hide_empty_flag_defaults_on_and_round_trips() {
+        let d = HomePanelsSettings::default();
+        assert!(d.auto_hide_empty);
+        let old = HomePanelsSettings::sanitize(serde_json::json!({}));
+        assert!(old.auto_hide_empty, "a file without the key keeps the default");
+        let s = HomePanelsSettings {
+            auto_hide_empty: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["AutoHideEmpty"], false);
+        assert_eq!(HomePanelsSettings::sanitize(json), s, "it survives a restart");
     }
 
     /// The Shot Data bold columns: Ball Speed, Carry and Total by default, a
@@ -5431,6 +5459,9 @@ mod tests {
             "/HomePanels/ShotsTable/Bold",
             "/HomePanels/ShowResult",
             "/HomePanels/ShowDate",
+            // Added after version 0: the draw-time hide of empty columns
+            // and tiles, on by default.
+            "/HomePanels/AutoHideEmpty",
         ];
         fn unchanged(path: String, a: &Value, default: &Value, out: &mut Vec<String>) {
             match (a, default) {
