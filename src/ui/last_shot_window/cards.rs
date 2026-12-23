@@ -467,18 +467,28 @@ pub fn card_row_styled(
         palette.muted
     };
     let text_x = rect.min.x + style.left();
-    let cy = rect.center().y;
-    let label_w = g.label.size().x;
+    // One baseline line for the whole tile: the number row's bottom edge is
+    // the line the label and the unit sit on, and the block centres in the
+    // tile, so nothing inside sits high or low beside the number. The number
+    // never descends, so the bottom of its glyphs IS the baseline; the label
+    // and the unit are placed on that same line (their own descenders hang
+    // below it, as in any text).
+    let num_top = rect.center().y - g.num.size().y / 2.0;
+    let label_top = num_top + g.num.size().y - g.label.size().y;
+    #[cfg(test)]
+    crate::ui::last_shot_window::cards::record_tile_baseline(
+        num_top + g.num.mesh_bounds.max.y,
+    );
     ui.painter().galley(
-        egui::pos2(text_x, cy - g.label.size().y / 2.0),
+        egui::pos2(text_x, label_top),
         g.label.clone(),
         label_color,
     );
     paint_value_row(
         ui,
         &g,
-        text_x + label_w + 8.0,
-        cy - g.num.size().y / 2.0,
+        text_x + g.label.size().x + 8.0,
+        num_top,
         strong,
         if style.clear_label { label_color } else { palette.muted },
     );
@@ -865,6 +875,30 @@ pub fn clear_card_rects() {
 #[cfg(test)]
 pub fn last_card_rects() -> Vec<(egui::Rect, egui::Rect)> {
     CARDS.with(|cards| cards.borrow().clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The baseline y of every one-line tile of the last draw, in the order
+    /// the tiles were drawn — the line the label, the number and the unit
+    /// share. The number never descends, so its glyph bottom IS the
+    /// baseline; the tests read it to check the whole tile sits on it.
+    static TILE_BASELINES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub fn record_tile_baseline(y: f32) {
+    TILE_BASELINES.with(|b| b.borrow_mut().push(y));
+}
+
+#[cfg(test)]
+pub fn clear_tile_baselines() {
+    TILE_BASELINES.with(|b| b.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub fn last_tile_baselines() -> Vec<f32> {
+    TILE_BASELINES.with(|b| b.borrow().clone())
 }
 
 #[cfg(test)]

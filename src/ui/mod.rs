@@ -448,17 +448,14 @@ impl AppShell {
     }
 
     /// Swap the driver-specific UI once the backend drives another monitor.
-    /// The page the shell shows in its central area. Home is vertical-only
-    /// scroll: the content UI's available_width is always the viewport width,
-    /// so cards/tiles/table size to fit the window instead of inflating to
-    /// their desired width. Every layout shows Settings and Help this way.
+    /// The page the shell shows in its central area. Home fits the window
+    /// with no page-level scroll of its own: the status cards and the Last
+    /// Shot panel take their content height and the Shot Data table takes
+    /// the rest, scrolling inside its own card. Every layout shows Settings
+    /// and Help this way.
     fn show_page(&mut self, ui: &mut egui::Ui, ui_state: &UiState) {
         match self.page {
-            ActivePage::Home => {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| home::render(self, ui, ui_state));
-            }
+            ActivePage::Home => home::render(self, ui, ui_state),
             ActivePage::Settings => settings::render(self, ui, ui_state),
             ActivePage::Help => {
                 if !self.kofi_texture_attempted {
@@ -6927,15 +6924,25 @@ fn the_last_shot_tiles_size_sets_spacing_and_type_together() {
         let m = measure(&mut test);
         let look = cards::TileLook::of(density);
         // The table is the one source: the drawn gap and insets are its own.
-        assert!((m.gap_x - look.gap).abs() < 1.5, "{density:?} gap {} vs {}", m.gap_x, look.gap);
+        // The row is justified to the panel's width: the drawn gap is the
+        // size's own gap plus the even share of the row's leftover, so it is
+        // never less than the size's gap (and the leftovers no longer pile
+        // up at the row's end).
+        assert!(
+            m.gap_x >= look.gap - 0.5,
+            "{density:?} gap {} below its own {}",
+            m.gap_x,
+            look.gap
+        );
         assert!((m.gap_y - look.gap).abs() < 1.5, "{density:?} row gap {}", m.gap_y);
         assert!((m.pad_left - look.pad_x).abs() < 2.0, "{density:?} left inset {}", m.pad_left);
         assert!(m.pad_top >= look.pad_y - 1.0, "{density:?} top inset {}", m.pad_top);
         // The value is the focus: the biggest text of the tile, near its font.
         assert!(m.value_h > m.label_h * 1.1, "{density:?} value {} vs label {}", m.value_h, m.label_h);
         assert!(m.value_h >= look.value * 0.7, "{density:?} value text {} for font {}", m.value_h, look.value);
-        // The leftover stays at the row's end: at most one tile's width plus
-        // its gap empty at the right, or another tile would have fit.
+        // The justified row runs out to the panel's right edge, so only the
+        // card's own margin is left past the last tile — never a whole tile's
+        // worth of empty row.
         assert!(
             m.right_gap <= m.tile_w + look.gap + 1.5,
             "{density:?}: {} empty at the right of the first row",
@@ -7080,8 +7087,10 @@ fn the_last_shot_tiles_step_down_to_keep_two_rows() {
         .collect();
     row.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
     let gap_x = row[1].min.x - row[0].max.x;
+    // The row is justified, so the drawn gap is the Spacious size's own gap
+    // plus the even share of the leftover — never below the size's gap.
     assert!(
-        (gap_x - cards::TileLook::of(HomeDensity::Spacious).gap).abs() < 1.5,
+        gap_x >= cards::TileLook::of(HomeDensity::Spacious).gap - 0.5,
         "1920x1080 steps Spacious down: drawn gap {gap_x}"
     );
 }
@@ -7528,6 +7537,155 @@ fn the_big_stats_groups_follow_the_values_list() {
 /// hero the marked (or, with none, the first two) values and the rest as
 /// tiles — unticked values nowhere in the area, and the area filled to
 /// its bottom at 1920x1080 and 1280x720.
+/// The collapsed Last Shot row is one line: the title, the Customize
+/// button, the tiles and the "+N" share its centre; inside a tile the
+/// label, the number and the unit sit on one baseline; the justified
+/// tiles and the "+N" end at the panel's right inner padding, and the
+/// panel spans the window's width like the other Home cards. The full
+/// panel justifies every row but the last to that padding.
+#[test]
+fn the_last_shot_row_is_centred_and_justified() {
+    use crate::settings::{HomeDensity, LastShotLevel};
+    for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
+        for density in [HomeDensity::Compact, HomeDensity::Comfortable] {
+            for level in [
+                LastShotLevel::Compact,
+                LastShotLevel::Standard,
+                LastShotLevel::Expanded,
+            ] {
+                let mut test = WindowTest::new("row-align");
+                store_shots_with_carry(&mut test);
+                test.ctx.update_settings(|s| {
+                    s.home_panels.last_shot_panel.level = Some(level);
+                    s.home_panels.last_shot_panel.density = density;
+                });
+                test.resize(w, h);
+                crate::ui::last_shot_window::cards::clear_card_rects();
+                crate::ui::last_shot_window::cards::clear_tile_baselines();
+                test.frame(Vec::new());
+                let (size, drawn) = test.window(MAIN);
+                let panel = test
+                    .egui_ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
+                    .expect("the panel's rect");
+                // The panel spans the window's width: the same outer
+                // margin at both edges, like the other Home cards.
+                let left = panel.min.x;
+                assert!(
+                    (size.x - panel.max.x - left).abs() < 1.5,
+                    "{w}x{h} {level:?} {density:?}: margins {left} vs {} panel {panel:?}",
+                    size.x - panel.max.x
+                );
+                assert!(left > 2.0, "{w}x{h}: the panel has an outer margin");
+                let inner_right =
+                    panel.max.x - crate::ui::theme::card_chrome(&test.egui_ctx) / 2.0;
+                let tiles: Vec<egui::Rect> =
+                    crate::ui::last_shot_window::cards::last_card_rects()
+                        .into_iter()
+                        .map(|(c, _)| c)
+                        .collect();
+                let tile_cy = tiles[0].center().y;
+                let near = |text: &str| -> Option<f32> {
+                    drawn
+                        .iter()
+                        .find(|d| d.text == text && (d.rect.center().y - tile_cy).abs() < 60.0)
+                        .map(|d| d.rect.center().y)
+                };
+                if level != LastShotLevel::Expanded {
+                    // One centre line for the row. Compact shares it with the
+                    // title and Customize; Standard's tiles and "+N" share the
+                    // tile row's line (its title sits in the header above).
+                    let mut centres: Vec<f32> = tiles.iter().map(|t| t.center().y).collect();
+                    if level == LastShotLevel::Compact {
+                        for needle in ["Last Shot", "Customize"] {
+                            if let Some(c) = near(needle) {
+                                centres.push(c);
+                            }
+                        }
+                    }
+                    if let Some(d) = drawn.iter().find(|d| {
+                        d.text.starts_with('+') && (d.rect.center().y - tile_cy).abs() < 60.0
+                    }) {
+                        centres.push(d.rect.center().y);
+                    }
+                    assert!(centres.len() >= 2, "{w}x{h}: the row's parts draw");
+                    for c in &centres[1..] {
+                        assert!(
+                            (c - centres[0]).abs() < 1.5,
+                            "{w}x{h} {density:?}: centre line broken: {centres:?}"
+                        );
+                    }
+                    // One baseline inside every slim tile: the number never
+                    // descends, so its glyph bottom IS the line; the label
+                    // and the unit sit on that same line and only their own
+                    // descenders hang below it. (The full tiles of the
+                    // Standard and Expanded levels stack their label over the
+                    // value, so this is the collapsed row's own check.)
+                    if level == LastShotLevel::Compact {
+                        let baselines =
+                            crate::ui::last_shot_window::cards::last_tile_baselines();
+                        assert_eq!(
+                            baselines.len(),
+                            tiles.len(),
+                            "{w}x{h}: a baseline recorded per tile"
+                        );
+                        for (t, &baseline) in tiles.iter().zip(baselines.iter()) {
+                            let parts: Vec<(String, f32)> = drawn
+                                .iter()
+                                .filter(|d| t.contains_rect(d.rect))
+                                .map(|d| (d.text.clone(), d.rect.max.y))
+                                .collect();
+                            assert!(!parts.is_empty(), "{w}x{h}: the tile draws its texts");
+                            for (text, bottom) in &parts {
+                                if text == "°" {
+                                    continue; // the degree sign is a superscript
+                                }
+                                assert!(
+                                    *bottom >= baseline - 1.5 && *bottom <= baseline + 5.5,
+                                    "{w}x{h} {density:?}: {text:?} sits at {bottom}, off the \
+                                     tile's baseline {baseline} in {t:?}"
+                                );
+                            }
+                        }
+                    }
+                    // The row's last element ends at the inner padding.
+                    let last_right = crate::ui::home::last_collapse_row_end();
+                    assert!(
+                        (last_right - inner_right).abs() < 3.0,
+                        "{w}x{h} {density:?}: the row ends at {last_right}, inner right {inner_right}"
+                    );
+                } else {
+                    // Every row but the last is justified; the last stays
+                    // left-aligned with the same gap.
+                    let first_y = tiles.iter().map(|r| r.min.y).fold(f32::MAX, f32::min);
+                    let last_y = tiles.iter().map(|r| r.min.y).fold(0.0, f32::max);
+                    let in_row = |y: f32| -> Vec<egui::Rect> {
+                        tiles
+                            .iter()
+                            .copied()
+                            .filter(|r| (r.min.y - y).abs() < 1.0)
+                            .collect()
+                    };
+                    let row0 = in_row(first_y);
+                    let rown = in_row(last_y);
+                    let right_of = |row: &Vec<egui::Rect>| {
+                        row.iter().map(|r| r.max.x).fold(0.0, f32::max)
+                    };
+                    assert!(
+                        (right_of(&row0) - inner_right).abs() < 3.0,
+                        "{w}x{h} {density:?}: the first row ends at {}, inner {inner_right}",
+                        right_of(&row0)
+                    );
+                    assert!(
+                        rown.len() == tiles.len() || right_of(&rown) < inner_right - 20.0,
+                        "{w}x{h} {density:?}: the last row is left-aligned"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_cockpit_big_stats_fill_their_area_and_skip_unticked() {
     use crate::settings::{LastShotArea, LastShotValuePick, UiLayout};
@@ -11383,6 +11541,226 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 "the {:?} card has {total} actions: three rows of them",
                 descriptor.kind
             );
+        }
+    }
+
+    /// The Home page fits the window: there is no page-level scrollbar — the
+    /// page is not a scroll area and a wheel over it moves nothing — the
+    /// status cards and the Last Shot panel take their content height, and
+    /// the Shot Data card takes the height that is left: its bottom is the
+    /// window's bottom and its table scrolls inside the card alone.
+    #[test]
+    fn the_home_page_fits_the_window() {
+        use crate::settings::{HomeCardsState, LastShotLevel};
+        let mut test = WindowTest::new("home-fit");
+        test.app.page = ActivePage::Home;
+        test.ctx
+            .update_settings(|s| s.home_panels.cards_state = HomeCardsState::Expanded);
+        // Fifteen shots, each with its own club, so the table's rows can be
+        // told apart and the table's own scrolling measured.
+        test.store_shots(&[
+            ("fit-01", "C01", "Good", 1),
+            ("fit-02", "C02", "Good", 2),
+            ("fit-03", "C03", "Good", 3),
+            ("fit-04", "C04", "Good", 4),
+            ("fit-05", "C05", "Good", 5),
+            ("fit-06", "C06", "Good", 6),
+            ("fit-07", "C07", "Good", 7),
+            ("fit-08", "C08", "Good", 8),
+            ("fit-09", "C09", "Good", 9),
+            ("fit-10", "C10", "Good", 10),
+            ("fit-11", "C11", "Good", 11),
+            ("fit-12", "C12", "Good", 12),
+            ("fit-13", "C13", "Good", 13),
+            ("fit-14", "C14", "Good", 14),
+            ("fit-15", "C15", "Good", 15),
+        ]);
+        // The page fits: the Shot Data card is the last element and takes the
+        // height that is left — its bottom is the window's bottom. A page
+        // scroll area would instead leave the card clipped off the bottom
+        // (its bottom past the window); with no page to scroll there is no
+        // overflow.
+        let fits = |test: &mut WindowTest, w: f32, h: f32, when: &str| {
+            test.resize(w, h);
+            let (size, _texts) = test.window(MAIN);
+            let shot_card = crate::ui::home::HOME_SHOT_CARD
+                .with(|c| *c.borrow())
+                .expect("the Shot Data card was drawn");
+            assert!(
+                (shot_card.bottom() - size.y).abs() < 2.0,
+                "{when}: the Shot Data card ends at {} in a {size:?} window \
+                 (the page must fit, the table absorb the rest)",
+                shot_card.bottom()
+            );
+            assert!(
+                shot_card.min.y >= 0.0 && shot_card.max.x <= size.x + 1.0,
+                "{when}: the Shot Data card {shot_card:?} is off the window"
+            );
+        };
+        // The level the app shows at each size — Expanded on a tall window,
+        // Compact at the minimum height — fits.
+        for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (960.0, 560.0)] {
+            test.ctx
+                .update_settings(|s| s.home_panels.last_shot_panel.level = None);
+            fits(&mut test, w, h, &format!("{w}x{h} default"));
+        }
+        // Every level fits the tall windows.
+        for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
+            for level in LastShotLevel::ALL {
+                test.ctx.update_settings(|s| {
+                    s.home_panels.last_shot_panel.level = Some(level)
+                });
+                fits(&mut test, w, h, &format!("{w}x{h} {level:?}"));
+            }
+        }
+        // At the minimum window the panel is the stepped-down Compact, and
+        // the page still fits.
+        test.ctx.update_settings(|s| {
+            s.home_panels.last_shot_panel.level = Some(LastShotLevel::Compact)
+        });
+        fits(&mut test, 960.0, 560.0, "960x560 Compact");
+
+        // Only the table scrolls: at the minimum window the table's rows
+        // overflow it, a wheel over the page moves nothing (the page is not a
+        // scroll area), and a wheel over the table moves the rows alone.
+        test.ctx.update_settings(|s| {
+            s.home_panels.last_shot_panel.level = Some(LastShotLevel::Compact)
+        });
+        test.resize(960.0, 560.0);
+        let (size, texts) = test.window(MAIN);
+        let title_y = |texts: &[Drawn]| -> f32 {
+            texts
+                .iter()
+                .find(|d| d.text == "Shot Data")
+                .expect("the Shot Data title")
+                .rect
+                .min
+                .y
+        };
+        let club_rows = |texts: &[Drawn]| -> Vec<(String, egui::Rect)> {
+            texts
+                .iter()
+                .filter(|d| {
+                    d.text.len() == 3
+                        && d.text.starts_with('C')
+                        && d.text[1..].bytes().all(|b| b.is_ascii_digit())
+                        && d.clip.contains_rect(d.rect)
+                })
+                .map(|d| (d.text.clone(), d.rect))
+                .collect()
+        };
+        let title_before = title_y(&texts);
+        let rows_before: Vec<String> = club_rows(&texts).into_iter().map(|(c, _)| c).collect();
+        assert!(
+            rows_before.len() < 15,
+            "the table shows every row at once: {rows_before:?}"
+        );
+        // A wheel over the status cards (the page, not a scroll area) moves
+        // nothing.
+        let page_y = crate::ui::home::HOME_CARDS
+            .with(|c| c.borrow().first().map(|(_, r)| r.center().y))
+            .unwrap_or(90.0);
+        test.wheel(size.x / 2.0, page_y, 6.0);
+        let (_, texts) = test.window(MAIN);
+        assert!(
+            (title_y(&texts) - title_before).abs() < 0.5,
+            "the page scrolled under a wheel: {} -> {}",
+            title_before,
+            title_y(&texts)
+        );
+        // A wheel over the table's own rows scrolls them inside the card; the
+        // page (the title) stays put. The wheel lands on a drawn row, so it
+        // is inside the table's scrolling body.
+        let shot_card =
+            crate::ui::home::HOME_SHOT_CARD.with(|c| *c.borrow()).expect("the card");
+        let (_, texts) = test.window(MAIN);
+        let row = club_rows(&texts)
+            .last()
+            .expect("a visible row to wheel over")
+            .1;
+        // Negative: scroll down, past the newest rows, to the older ones.
+        test.wheel(row.center().x, row.center().y, -3.0);
+        let (_, texts) = test.window(MAIN);
+        assert!(
+            (title_y(&texts) - title_before).abs() < 0.5,
+            "the page moved while the table scrolled: {} -> {}",
+            title_before,
+            title_y(&texts)
+        );
+        let rows_after: Vec<String> = club_rows(&texts).into_iter().map(|(c, _)| c).collect();
+        assert_ne!(
+            rows_before, rows_after,
+            "the table did not scroll inside its card: {rows_before:?} vs {rows_after:?} \
+             (card {shot_card:?})"
+        );
+    }
+
+    /// Every Home card stands off the window border by the same outer margin
+    /// ([`crate::ui::home::CARD_SIDE_MARGIN`]): the three status cards, the
+    /// Last Shot panel and the Shot Data card. None touches the edge, the row
+    /// of status cards ends a margin from the right, and the three stay equal
+    /// in size and in line with each other.
+    #[test]
+    fn the_home_cards_share_one_outer_margin() {
+        use crate::settings::HomeCardsState;
+        let mut test = WindowTest::new("home-margin");
+        test.app.page = ActivePage::Home;
+        test.ctx
+            .update_settings(|s| s.home_panels.cards_state = HomeCardsState::Expanded);
+        let margin = crate::ui::home::CARD_SIDE_MARGIN as f32;
+        for w in [960.0, 1280.0, 1920.0] {
+            test.resize(w, 720.0);
+            let (size, _) = test.window(MAIN);
+            let where_ = format!("{w}x720");
+            // The three status cards: equal width, in line, the row standing
+            // off the border by the margin at both edges.
+            let cards = crate::ui::home::HOME_CARDS.with(|c| c.borrow().clone());
+            assert_eq!(cards.len(), 3, "{where_}: the three status cards draw");
+            let leftmost = cards.iter().map(|(_, r)| r.min.x).fold(f32::MAX, f32::min);
+            let rightmost = cards.iter().map(|(_, r)| r.max.x).fold(f32::MIN, f32::max);
+            let widths: Vec<f32> = cards.iter().map(|(_, r)| r.width()).collect();
+            let tops: Vec<f32> = cards.iter().map(|(_, r)| r.min.y).collect();
+            let bottoms: Vec<f32> = cards.iter().map(|(_, r)| r.max.y).collect();
+            assert!(
+                (leftmost - margin).abs() < 1.5,
+                "{where_}: the status cards' left edge is at {leftmost}, margin {margin}"
+            );
+            assert!(
+                (rightmost - (size.x - margin)).abs() < 1.5,
+                "{where_}: the status cards' right edge is at {rightmost}, expected {}",
+                size.x - margin
+            );
+            for (what, vals) in [("width", widths), ("top", tops), ("bottom", bottoms)] {
+                let first = vals[0];
+                for v in vals.iter().skip(1) {
+                    assert!(
+                        (v - first).abs() < 1.0,
+                        "{where_}: the status cards' {what} differ: {vals:?}"
+                    );
+                }
+            }
+            // The Last Shot panel and the Shot Data card: the same margin at
+            // both edges.
+            let panel = test
+                .egui_ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
+                .expect("the panel's rect");
+            let shot = crate::ui::home::HOME_SHOT_CARD
+                .with(|c| *c.borrow())
+                .expect("the Shot Data card");
+            for (name, r) in [("Last Shot panel", panel), ("Shot Data card", shot)] {
+                assert!(
+                    (r.min.x - margin).abs() < 1.5,
+                    "{where_}: the {name}'s left edge is at {}, margin {margin}",
+                    r.min.x
+                );
+                assert!(
+                    (r.max.x - (size.x - margin)).abs() < 1.5,
+                    "{where_}: the {name}'s right edge is at {}, expected {}",
+                    r.max.x,
+                    size.x - margin
+                );
+            }
         }
     }
 

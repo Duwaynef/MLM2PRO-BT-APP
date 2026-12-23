@@ -703,9 +703,9 @@ pub fn render_band(
                     .scroll_bar_visibility(
                         egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                     )
-                    .show(ui, |ui| draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, Sizing::Scale(1.0)));
+                    .show(ui, |ui| draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, Sizing::Scale(1.0), None));
             } else {
-                draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, Sizing::Scale(1.0));
+                draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, Sizing::Scale(1.0), None);
             }
         },
     );
@@ -879,7 +879,11 @@ pub fn render_controls(
     picked
 }
 
-/// The band's cards, row by row, in the turned-on order.
+/// The band's cards, row by row, in the turned-on order. `justify` is the
+/// width the rows are justified to: the leftover after the tiles is handed
+/// out as even extra gaps between them (the same gap in every row, so the
+/// last row stays left-aligned with it), never into wider tiles.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_rows(
     ui: &mut egui::Ui,
     cards: &[StatCard],
@@ -888,8 +892,32 @@ pub(crate) fn draw_rows(
     slim: bool,
     rects: &mut Vec<egui::Rect>,
     sizing: Sizing,
+    justify: Option<f32>,
 ) {
     let gap = sizing.gap();
+    // One extra gap for every row, taken from the fullest row: the last,
+    // shorter row keeps the same gap and stays left-aligned.
+    let extra = match justify {
+        Some(jw) => {
+            let per = rows.iter().map(|r| r.len()).max().unwrap_or(1);
+            let used: f32 = rows
+                .first()
+                .map(|r| {
+                    r.iter().map(|(_, w)| *w).sum::<f32>()
+                        + (r.len() as f32 - 1.0).max(0.0) * gap
+                })
+                .unwrap_or(0.0);
+            // The leftover goes into the gaps *between* the tiles: a row of
+            // `per` tiles has `per - 1` gaps to share it, so the row ends
+            // exactly at the justify width. A lone tile has no gap to fill.
+            if per > 1 {
+                (jw - used).max(0.0) / (per - 1) as f32
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
+    };
     // The rows' own gap is the space added between them; the layout's own
     // vertical spacing stays out of it, so every row gap is exactly the
     // cards' gap.
@@ -899,7 +927,7 @@ pub(crate) fn draw_rows(
             ui.add_space(gap);
         }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
+            ui.spacing_mut().item_spacing.x = gap + extra;
             for (index, w) in row {
                 let card = &cards[*index];
                 let (rect, _) =

@@ -65,6 +65,10 @@ thread_local! {
     /// tests to find, so the last frame leaves its rect here for a click.
     pub(crate) static SHOT_MENU_BUTTON: std::cell::RefCell<Option<egui::Rect>> =
         const { std::cell::RefCell::new(None) };
+    /// The Shot Data card's outer rect (frame with margins): the fit test
+    /// checks it takes the height that is left and stays inside the window.
+    pub(crate) static HOME_SHOT_CARD: std::cell::RefCell<Option<egui::Rect>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Note one control row of `card`: its vertical band and its cell count, in
@@ -90,12 +94,17 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         HOME_AUTO_BTN.with(|c| c.borrow_mut().clear());
         HOME_TITLES.with(|t| t.borrow_mut().clear());
         SHOT_MENU_BUTTON.with(|b| *b.borrow_mut() = None);
+        HOME_SHOT_CARD.with(|c| *c.borrow_mut() = None);
     }
     let total_width = ui.available_width();
     let spacing = 8.0;
-    // Exact one-third of the available width (no min floor) so the three
-    // cards always fit inside the window, even when maximized or narrow.
-    let card_width = (total_width - spacing * 2.0) / 3.0;
+    // The three status cards stand off the window border by the same outer
+    // margin as the Last Shot and Shot Data cards (CARD_SIDE_MARGIN each
+    // side), so their width is a third of what is left inside that margin —
+    // sized off the full width they would overflow the frame and widen the
+    // whole page.
+    let cards_width = total_width - 2.0 * CARD_SIDE_MARGIN as f32;
+    let card_width = (cards_width - spacing * 2.0) / 3.0;
     let ctx = ui.ctx().clone();
 
     if let Some(warning) = &state.link_warning {
@@ -112,11 +121,16 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             .data(|d| d.get_temp::<bool>(egui::Id::new("home_cards_open")))
             .unwrap_or(true);
     if cards_state != crate::settings::HomeCardsState::TopBar {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = spacing;
-            simulator_card(app, ui, state, card_width, cards_open);
-            monitor_card(app, &ctx, ui, state, card_width, cards_open);
-            putting_card(app, ui, state, card_width, cards_open);
+        // The same outer margin as the Last Shot and Shot Data cards below,
+        // so all five stand off the window border equally.
+        let side = egui::Frame::new().inner_margin(egui::Margin::symmetric(CARD_SIDE_MARGIN, 0));
+        side.show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = spacing;
+                simulator_card(app, ui, state, card_width, cards_open);
+                monitor_card(app, &ctx, ui, state, card_width, cards_open);
+                putting_card(app, ui, state, card_width, cards_open);
+            });
         });
         if collapsed {
             // A collapsed card's name opens that section's controls; the
@@ -186,9 +200,11 @@ pub(crate) fn render_link_warning(
     }
 }
 
-/// Horizontal outer margin (px) on each side of the Last Shot and Shot Data
-/// cards.
-const CARD_SIDE_MARGIN: i8 = 6;
+/// Horizontal outer margin (px) on each side of every Home card — the three
+/// status cards, the Last Shot panel and the Shot Data card all stand off the
+/// window border by this much, so none touches the edge and none is wider
+/// than the room between the margins.
+pub(crate) const CARD_SIDE_MARGIN: i8 = 6;
 
 /// The Simulator software card: header, status banner with its badges and
 /// the simulator's buttons. The top bar's chip popup reuses it as it is.
@@ -733,7 +749,21 @@ fn render_hero_metrics(
         let level = last_shot_level(state, ui.ctx().screen_rect().height());
         let hint = format!("{} — click for {}", level.label(), level.next().label());
         let compact = level == LastShotLevel::Compact;
-        ui.horizontal(|ui| {
+        // Compact is the one row where the title, its button, the shot's
+        // label, the slim tiles and the "+N" all share a single centre line.
+        // The row is allocated at the tile row's own height so every item
+        // centres on that line — `ui.horizontal` centres them in the button
+        // height instead and leaves the taller tiles off the line. Standard
+        // and Expanded keep their tiles on rows of their own below.
+        let row_height = if compact {
+            collapsed_row_height(ui, state, latest_shot, level)
+        } else {
+            ui.spacing().interact_size.y
+        };
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), row_height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
             // The title itself opens or closes the panel in every level: the
             // accent bar and the text, and the pointer with a soft highlight
             // under it so it reads clickable.
@@ -797,7 +827,8 @@ fn render_hero_metrics(
                 }
             }
             if compact {
-                // Compact is one row: the clickable title, Customize and the slim tiles.
+                // Compact: the clickable title, Customize and the slim tiles
+                // share this one row, on one centre line.
                 render_collapsed_bar(ui, &app.ctx, state, latest_shot, level);
                 return;
             }
@@ -816,6 +847,8 @@ fn render_hero_metrics(
             return;
         }
         if level.one_row() {
+            // Standard: the slim row of cards sits on its own row below the
+            // header, as it always has.
             ui.horizontal(|ui| render_collapsed_bar(ui, &app.ctx, state, latest_shot, level));
             return;
         }
@@ -911,6 +944,28 @@ fn hidden_table_values(
         .collect()
 }
 
+/// The height of the collapsed panel's one row: the tile row's own height
+/// (the tallest card's), or the button height when there is nothing to show.
+/// The row is allocated at this height so the title, the tiles and the "+N"
+/// all centre on the same line.
+fn collapsed_row_height(
+    ui: &mut egui::Ui,
+    state: &UiState,
+    latest_shot: Option<&ShotRecord>,
+    level: LastShotLevel,
+) -> f32 {
+    let cards = panel_cards(state, latest_shot);
+    if cards.is_empty() {
+        return ui.spacing().interact_size.y;
+    }
+    let sizing = tile_sizing(state);
+    let slim = level.slim();
+    let width = ui.available_width();
+    let (_, row_h) =
+        crate::ui::replay_stats::pack(ui, &cards, slim, width, true, sizing);
+    row_h.max(ui.spacing().interact_size.y)
+}
+
 /// The collapsed panel: one row of the picked values in their order, as many
 /// as fit, stretched evenly over the width like the replay band's row, and
 /// the rest behind the "+N" — which expands the panel.
@@ -929,29 +984,95 @@ fn render_collapsed_bar(
         return;
     }
     let sizing = tile_sizing(state);
+    let gap = sizing.gap();
     let width = ui.available_width();
-    // The "+N" button's own room, kept clear of the row so nothing clips.
-    let btn_room = 46.0 + crate::ui::last_shot_window::cards::GAP;
-    let row_w = (width - btn_room).max(40.0);
     let slim = level.slim();
-    let hidden = crate::ui::replay_stats::overflow_cards(ui, &cards, row_w, slim, sizing);
-    let (rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, slim, row_w, true, sizing);
+    let s0 = ui.spacing().item_spacing.x;
+    // The "+N" button's width is its galley at the button text style plus
+    // its padding — measured exactly as the button draws it.
+    let btn_w_of = |hidden: usize, ui: &egui::Ui| -> f32 {
+        if hidden == 0 {
+            0.0
+        } else {
+            egui::WidgetText::from(format!("+{hidden}"))
+                .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button)
+                .size()
+                .x
+                + 2.0 * ui.spacing().button_padding.x
+        }
+    };
+    // The button's width depends on how many values did not fit, and the
+    // block the tiles are packed into depends on the button's width: settle
+    // the two together (the digit count changes at most once or twice). The
+    // block leaves the row's own item spacing (s0) before the button — the
+    // spacing the block's advance adds — and the button ends at the row's
+    // right edge.
+    let mut btn_w = btn_w_of(0, ui);
+    for _ in 0..4 {
+        let block_w = (width - s0 - btn_w).max(40.0);
+        let (rows, _) = crate::ui::replay_stats::pack(ui, &cards, slim, block_w, true, sizing);
+        let n = rows.first().map(|r| r.len()).unwrap_or(0);
+        let new_btn_w = btn_w_of(cards.len().saturating_sub(n), ui);
+        let stable = (new_btn_w - btn_w).abs() < 0.5;
+        btn_w = new_btn_w;
+        if stable {
+            break;
+        }
+    }
+    // The final pack at the settled block width: the tiles fit inside it,
+    // so nothing overflows the row.
+    let block_w = (width - s0 - btn_w).max(40.0);
+    let (rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, slim, block_w, true, sizing);
+    let n = rows.first().map(|r| r.len()).unwrap_or(0);
+    let hidden = cards.len().saturating_sub(n);
     ui.allocate_ui_with_layout(
-        egui::vec2(row_w, row_h),
+        egui::vec2(block_w, row_h),
         egui::Layout::top_down(egui::Align::LEFT),
         |ui| {
             let mut rects = Vec::new();
-            crate::ui::replay_stats::draw_rows(ui, &cards, &rows, row_h, slim, &mut rects, sizing);
+            crate::ui::replay_stats::draw_rows(
+                ui,
+                &cards,
+                &rows,
+                row_h,
+                slim,
+                &mut rects,
+                sizing,
+                Some(block_w),
+            );
         },
     );
-    if hidden > 0
-        && ui
-            .button(format!("+{hidden}"))
-            .on_hover_text("More values — click to expand the panel")
-            .clicked()
-    {
-        set_last_shot_level(ctx, LastShotLevel::Expanded);
+    if hidden > 0 {
+        ui.spacing_mut().item_spacing.x = gap;
+        let btn = ui.button(format!("+{hidden}"));
+        #[cfg(test)]
+        crate::ui::home::record_collapse_row_end(btn.rect.max.x);
+        if btn.on_hover_text("More values — click to expand the panel").clicked() {
+            set_last_shot_level(ctx, LastShotLevel::Expanded);
+        }
+    } else {
+        // No "+N": the justified tiles are the row's last element.
+        #[cfg(test)]
+        crate::ui::home::record_collapse_row_end(ui.cursor().min.x);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The right edge the collapsed Last Shot row ends on — the "+N"
+    /// button's right edge, or the tiles' when there is no button. The row
+    /// must end exactly on the panel's right inner padding.
+    static COLLAPSE_ROW_END: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::NAN) };
+}
+
+#[cfg(test)]
+pub fn record_collapse_row_end(x: f32) {
+    COLLAPSE_ROW_END.with(|c| c.set(x));
+}
+
+#[cfg(test)]
+pub fn last_collapse_row_end() -> f32 {
+    COLLAPSE_ROW_END.with(|c| c.get())
 }
 
 /// The level the Last Shot card shows: the saved one, or — for a file that
@@ -1071,13 +1192,27 @@ fn render_expanded_rows(
                     .show(ui, |ui| {
                         let mut rects = Vec::new();
                         crate::ui::replay_stats::draw_rows(
-                            ui, &cards, &rows, row_h, false, &mut rects, sizing,
+                            ui,
+                            &cards,
+                            &rows,
+                            row_h,
+                            false,
+                            &mut rects,
+                            sizing,
+                            Some(ui.available_width()),
                         );
                     });
             } else {
                 let mut rects = Vec::new();
                 crate::ui::replay_stats::draw_rows(
-                    ui, &cards, &rows, row_h, false, &mut rects, sizing,
+                    ui,
+                    &cards,
+                    &rows,
+                    row_h,
+                    false,
+                    &mut rects,
+                    sizing,
+                    Some(ui.available_width()),
                 );
             }
         },
@@ -1111,7 +1246,7 @@ fn band_height(
 }
 
 fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
-    theme::card(ui).show(ui, |ui| {
+    let card = theme::card(ui).show(ui, |ui| {
         // The rows the filters leave: indexes into the store, newest first.
         let filtering = app.shot_filters.is_filtering();
         let shown = shot_filters::matching(&state.shot_store, &app.shot_filters);
@@ -1191,6 +1326,10 @@ fn render_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 render_shot_table(app, ui, state, &shown);
             });
     });
+    #[cfg(test)]
+    HOME_SHOT_CARD.with(|c| *c.borrow_mut() = Some(card.response.rect));
+    #[cfg(not(test))]
+    drop(card);
 }
 
 /// The filter controls: the club menu, the Show menu, the Advanced button
@@ -2932,9 +3071,13 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
     let bold = &state.settings.home_panels.shots_table.bold;
     let header_height = 32.0 * scale;
     // Down to the bottom of the window, if that is not too little: at least
-    // the header and three rows, whatever the density.
-    let body_height = (ui.available_height() - header_height - ui.spacing().item_spacing.y)
-        .max(3.0 * 32.0 * scale + header_height);
+    // three rows, whatever the density. The header is drawn above the scroll
+    // area, so the body's own floor is the rows alone — counting the header
+    // here too made the card taller than the leftover at the minimum window
+    // and pushed it off the bottom.
+    let body_height =
+        (ui.available_height() - header_height - ui.spacing().item_spacing.y)
+            .max(3.0 * 32.0 * scale);
     let palette = theme::Palette::of(ui.ctx());
     let header_text = palette.button_text;
     let base = egui::TextStyle::Body.resolve(ui.style()).size;
