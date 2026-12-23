@@ -116,6 +116,23 @@ pub(super) fn merged_camera_list() -> Vec<super::dshow::merge::MergedCamera> {
     merge(&mf, &dshow)
 }
 
+/// Matches a listed DirectShow device against the selected merged entry: when
+/// the entry has a non-empty path, match by path only; fall back to name only
+/// when the entry path is empty.
+#[cfg(any(target_os = "windows", test))]
+fn dshow_entry_matches(
+    device_name: &str,
+    device_path: &str,
+    entry_name: &str,
+    entry_path: &str,
+) -> bool {
+    if !entry_path.is_empty() {
+        device_path == entry_path
+    } else {
+        device_name == entry_name
+    }
+}
+
 /// Opens `cfg.camera_index` through DirectShow when the merged list says it is
 /// a camera only DirectShow sees; `Ok(None)` when it is a nokhwa camera (or
 /// not in the list at all), which [`OpenCamera::open`] then tries itself.
@@ -132,9 +149,7 @@ fn open_direct_show(cfg: &NativePuttingConfig) -> Result<Option<OpenCamera>, Nok
     let device = super::dshow::graph::enumerate()
         .map_err(NokhwaError::GeneralError)?
         .into_iter()
-        .find(|device| {
-            (!path.is_empty() && device.path == *path) || device.name == entry.name
-        })
+        .find(|device| dshow_entry_matches(&device.name, &device.path, &entry.name, path))
         .ok_or_else(|| {
             NokhwaError::GeneralError(format!("{} is no longer connected", entry.name))
         })?;
@@ -186,8 +201,8 @@ impl Drop for OpenCamera {
                     let _ = LowLight::set(camera, true);
                 }
             }
-            // The DirectShow session stops its graph, joins its thread and
-            // releases its COM objects itself.
+            // The DirectShow session stops its graph and releases its COM
+            // objects itself.
             #[cfg(target_os = "windows")]
             CameraSource::DirectShow(_) => {}
         }
@@ -566,5 +581,17 @@ pub(super) mod tests {
         assert_eq!(pixel(428, 318), [0, 0, 200]);
         assert_eq!(pixel(852, 321), [255, 255, 255]);
         assert_eq!(pixel(852, 479), [255, 255, 255]);
+    }
+
+    #[test]
+    fn dshow_entry_matches_prefers_path_exclusively() {
+        // Non-empty entry path: only an exact path match counts, never name.
+        assert!(dshow_entry_matches("Cam A", "\\\\?\\usb#1", "Cam B", "\\\\?\\usb#1"));
+        assert!(!dshow_entry_matches("Cam A", "\\\\?\\usb#2", "Cam A", "\\\\?\\usb#1"));
+        assert!(!dshow_entry_matches("Cam A", "", "Cam A", "\\\\?\\usb#1"));
+        // Empty entry path: fall back to friendly name.
+        assert!(dshow_entry_matches("Cam A", "\\\\?\\usb#2", "Cam A", ""));
+        assert!(dshow_entry_matches("Cam A", "", "Cam A", ""));
+        assert!(!dshow_entry_matches("Cam B", "", "Cam A", ""));
     }
 }

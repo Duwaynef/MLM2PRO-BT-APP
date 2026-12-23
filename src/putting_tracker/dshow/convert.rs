@@ -54,8 +54,9 @@ pub struct RawFrame<'a> {
     /// The sample's bytes.
     pub data: &'a [u8],
     pub width: u32,
-    /// The format's `biHeight`: positive means bottom-up (the first row in
-    /// `data` is the bottom one), negative means top-down.
+    /// The format's `biHeight`. Only uncompressed RGB (RGB24, BI_RGB) is
+    /// bottom-up when positive; YUY2 and FourCC mono (`Y800`/`GREY`/`Y8`) are
+    /// always top-down regardless of sign.
     pub height: i32,
     /// Bytes per row including any padding. `0` derives it from `width`.
     pub stride: u32,
@@ -118,10 +119,11 @@ fn stride_for(frame: &RawFrame, bytes_per_pixel: usize) -> Result<usize, String>
     Ok(stride)
 }
 
-/// The offset of image row `y` in the sample, honouring the orientation: a
-/// bottom-up format (`biHeight` positive) stores its last row first.
+/// The offset of image row `y` in the sample, honouring the orientation: only
+/// uncompressed RGB (RGB24, BI_RGB) is bottom-up when `biHeight` is positive;
+/// YUY2 and FourCC mono (`Y800`/`GREY`/`Y8`) are always top-down.
 fn row_offset(frame: &RawFrame, stride: usize, y: usize, height: usize) -> usize {
-    if frame.height > 0 {
+    if frame.subtype == Subtype::Rgb24 && frame.height > 0 {
         (height - 1 - y) * stride
     } else {
         y * stride
@@ -360,12 +362,34 @@ mod tests {
 
     #[test]
     fn grey_expands_to_rgb() {
-        // 2x1: 0x40 and 0xC0, stride 4 (padded), bottom-up.
+        // 2x1: 0x40 and 0xC0, stride 4 (padded), top-down.
         let data = [0x40, 0xC0, 0x00, 0x00];
         let mut out = Vec::new();
         convert_to_rgb24(&frame(Subtype::Grey, &data, 2, 1, 4), &mut out).unwrap();
         assert_eq!(&out[0..3], &[0x40, 0x40, 0x40]);
         assert_eq!(&out[3..6], &[0xC0, 0xC0, 0xC0]);
+    }
+
+    #[test]
+    fn grey_positive_bi_height_stays_top_down() {
+        // 2x2 with positive biHeight: FourCC mono is always top-down.
+        let data = [0x10, 0x20, 0x00, 0x00, 0xC0, 0xD0, 0x00, 0x00];
+        let mut out = Vec::new();
+        convert_to_rgb24(&frame(Subtype::Grey, &data, 2, 2, 4), &mut out).unwrap();
+        assert_eq!(&out[0..3], &[0x10, 0x10, 0x10]);
+        assert_eq!(&out[3..6], &[0x20, 0x20, 0x20]);
+        assert_eq!(&out[6..9], &[0xC0, 0xC0, 0xC0]);
+        assert_eq!(&out[9..12], &[0xD0, 0xD0, 0xD0]);
+    }
+
+    #[test]
+    fn yuy2_positive_bi_height_stays_top_down() {
+        // 2x2 with positive biHeight: row 0 black (Y=16), row 1 white (Y=235).
+        let data = [16, 128, 16, 128, 235, 128, 235, 128];
+        let mut out = Vec::new();
+        convert_to_rgb24(&frame(Subtype::Yuy2, &data, 2, 2, 4), &mut out).unwrap();
+        assert_eq!(&out[0..6], &[0, 0, 0, 0, 0, 0]);
+        assert_eq!(&out[6..12], &[255, 255, 255, 255, 255, 255]);
     }
 
     #[test]

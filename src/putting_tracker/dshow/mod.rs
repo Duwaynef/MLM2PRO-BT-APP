@@ -18,7 +18,7 @@
 //! through the grabber to a null renderer (`ICaptureGraphBuilder2::
 //! RenderStream`), the grabber calls [`FrameSink`]'s `BufferCB` with each
 //! sample, and [`convert`] turns it into the tracker's RGB24. The graph runs
-//! on its own thread; dropping the camera stops it and releases everything.
+//! on the opening thread; dropping the camera stops it and releases everything.
 //!
 //! The three platform-neutral pieces are unit-tested on every OS:
 //! [`convert`] (frame decoding), [`modes`] (the mode choice) and [`merge`]

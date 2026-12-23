@@ -20,8 +20,8 @@
 //!    graph's thread; [`super::convert`] turns it into the tracker's RGB24 and
 //!    the buffer goes down a channel to [`DshowCamera::frame`], the same
 //!    `nokhwa::Buffer` type the nokhwa path hands the tracker.
-//! 4. The graph runs on its own thread; dropping the camera stops it, joins
-//!    the thread and releases every COM object.
+//! 4. The graph runs on the opening thread; dropping the camera stops it and
+//!    releases every COM object.
 
 // The qedit interfaces below are declared in COM's PascalCase, as the headers
 // and the windows crate's own bindings name them; the macro turns those names
@@ -41,7 +41,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use windows::core::{w, implement, interface, IUnknown, IUnknown_Vtbl, GUID, HRESULT, Interface};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, E_NOTIMPL};
-use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows::Win32::Media::DirectShow::{
     IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder, IAMStreamConfig,
     IMediaControl, IPin, VIDEO_STREAM_CONFIG_CAPS,
@@ -49,8 +48,7 @@ use windows::Win32::Media::DirectShow::{
 use windows::Win32::Media::MediaFoundation::{
     AM_MEDIA_TYPE, CLSID_CaptureGraphBuilder2, CLSID_FilterGraph, CLSID_SystemDeviceEnum,
     CLSID_VideoInputDeviceCategory, FORMAT_VideoInfo, FORMAT_VideoInfo2, MEDIATYPE_Video,
-    MEDIASUBTYPE_MJPG, MEDIASUBTYPE_RGB24, MEDIASUBTYPE_YUY2, PIN_CATEGORY_CAPTURE,
-    PIN_CATEGORY_PREVIEW, VIDEOINFOHEADER, VIDEOINFOHEADER2,
+    PIN_CATEGORY_CAPTURE, PIN_CATEGORY_PREVIEW, VIDEOINFOHEADER, VIDEOINFOHEADER2,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, IBindCtx,
@@ -64,9 +62,6 @@ use windows::Win32::System::Variant::{VariantClear, VariantInit, VT_BSTR};
 /// DirectShow path uses).
 const CLSID_SAMPLE_GRABBER: GUID = GUID::from_u128(0xc1f400a0_3f08_11d3_9f0b_006008039e37);
 const CLSID_NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_006008039e37);
-/// `MEDIASUBTYPE_Y800`, which the windows-rs metadata does not carry: the
-/// 'Y800' FourCC with the video subtypes' `00AA00389B71` suffix.
-const MEDIASUBTYPE_Y800: GUID = GUID::from_u128(0x3030_3859_0000_0010_8000_00aa_0038_9b71);
 
 /// The qedit Sample Grabber's `ISampleGrabber` (qedit.h): IUnknown, then the
 /// seven methods below. The `BOOL` parameters are C ints, declared as `i32` —
@@ -79,9 +74,9 @@ pub unsafe trait ISampleGrabber: IUnknown {
     /// The media type the grabber prefers. A null format block asks for the
     /// subtype alone and lets the graph negotiate the rest.
     unsafe fn SetMediaType(&self, pmt: *const AM_MEDIA_TYPE) -> HRESULT;
-    /// The media type the graph actually connected; free it with
-    /// [`delete_media_type`].
-    unsafe fn GetConnectedMediaType(&self, ppmt: *mut *mut AM_MEDIA_TYPE) -> HRESULT;
+    /// The media type the graph actually connected; free its contents with
+    /// [`free_media_type`].
+    unsafe fn GetConnectedMediaType(&self, pmt: *mut AM_MEDIA_TYPE) -> HRESULT;
     /// `TRUE` hands the callback whole sample buffers instead of samples.
     unsafe fn SetBufferSamples(&self, buffer_them: i32) -> HRESULT;
     unsafe fn GetCurrentBuffer(&self, pbuffersize: *mut i32, pbbuffer: *mut u8) -> HRESULT;
@@ -110,20 +105,11 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 /// sample is dropped: live tracking wants the newest, not the backlog.
 const FRAME_QUEUE: usize = 4;
 
-/// A COM reference moved to the graph's thread. windows-rs interfaces are
-/// raw pointers and so not `Send`; this one is confined to the single thread
-/// it was moved to, which is the standard DirectShow pattern: the capture
-/// thread runs the graph, and the session stops it through its own reference.
-struct SendCom<T>(T);
-
-// SAFETY: the reference never leaves the thread that owns it, and the filter
-// graph is built to be stopped from another thread than the one running it.
-unsafe impl Send for SendCom<IMediaControl> {}
-
 /// COM on the thread that uses it: every COM call of a session happens on the
 /// thread that opened it (and on the one that drops it), so the initialization
-/// must outlive the session. Multi-threaded, like the graph's own thread: no
-/// callback touches COM, and the filters are all free-threaded.
+/// must outlive the session. Multi-threaded when the thread has no apartment
+/// yet; if it already belongs to another apartment (`RPC_E_CHANGED_MODE`), all
+/// graph calls stay on that thread and COM is not uninitialized here.
 struct ComGuard {
     /// Whether this guard initialized the thread, and so must uninitialize it.
     initialized: bool,
@@ -288,7 +274,8 @@ fn same_device(name: &str, path: &str, wanted: &DshowDevice) -> bool {
 struct Layout {
     subtype: Subtype,
     width: u32,
-    /// The format's `biHeight`: positive is bottom-up (first row last).
+    /// The format's `biHeight`. Only RGB24 is bottom-up when positive; the
+    /// other subtypes are top-down whatever the sign.
     height: i32,
     /// Bytes per row including padding; `0` derives it from the width.
     stride: u32,
@@ -334,9 +321,9 @@ impl ISampleGrabberCB_Impl for FrameSink_Impl {
     }
 }
 
-/// An open DirectShow camera. The graph runs on [`Self::thread`]; the grabber
-/// delivers converted frames through [`Self::rx`]. Dropping it stops the graph,
-/// joins the thread and releases every COM object.
+/// An open DirectShow camera. The graph is started and stopped on the thread
+/// that initialized COM; the grabber delivers converted frames through
+/// [`Self::rx`]. Dropping it stops the graph and releases every COM object.
 ///
 /// The allow covers the fields that are only ever held: the COM objects live
 /// until this struct drops, in declaration order, so that the graph's pieces
@@ -355,7 +342,6 @@ pub struct DshowCamera {
     /// the grabber is released, before this field drops.
     sink: ISampleGrabberCB,
     alive: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
     /// Everything the camera offers, largest and fastest first.
     modes: Vec<CameraMode>,
     /// The mode it runs in.
@@ -368,16 +354,11 @@ impl Drop for DshowCamera {
     fn drop(&mut self) {
         // No more conversion or sending from the callback.
         self.alive.store(false, Ordering::Release);
-        // Stop unblocks Run on the graph thread. Joining before the COM objects
-        // go means no callback can be in flight when they are released.
+        // Stop the graph before the interfaces and COM initialization release
+        // with the fields, in declaration order.
         unsafe {
             let _ = self.control.Stop();
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        // The interfaces, the grabber's hold on the callback and the COM
-        // initialization release with the fields, in declaration order.
     }
 }
 
@@ -402,11 +383,11 @@ impl DshowCamera {
             .map_err(|e| format!("the camera cannot join the graph: {e}"))?;
 
         let config = find_stream_config(&source)?;
-        let offered = stream_modes(&config)?;
+        let (offered, mut caps) = stream_modes(&config)?;
         let Some(index) = modes::pick(&offered, request) else {
             return Err(format!("{} offers no usable mode", device.name));
         };
-        let mode = set_mode(&config, offered[index])?;
+        let mode = set_mode(&config, offered[index], &mut caps[index])?;
 
         // The Sample Grabber and the null renderer the stream ends in.
         let grabber_filter: IBaseFilter = unsafe {
@@ -415,18 +396,20 @@ impl DshowCamera {
         .map_err(|e| {
             format!("the Sample Grabber cannot be created (is qedit.dll available?): {e}")
         })?;
+        unsafe { graph.AddFilter(&grabber_filter, w!("Sample Grabber")) }
+            .map_err(|e| format!("the Sample Grabber cannot join the graph: {e}"))?;
         let grabber = grabber_filter
             .cast::<ISampleGrabber>()
             .map_err(|e| format!("the Sample Grabber offers no ISampleGrabber: {e}"))?;
         unsafe { grabber.SetOneShot(0) }
             .ok()
             .map_err(|e| format!("the grabber refuses one-shot: {e}"))?;
-        // The grabber's preferred type: the subtype alone, no format block —
-        // as OpenCV's DirectShow path does; the graph negotiates the rest.
+        // The grabber's preferred type: the driver's exact subtype, no format
+        // block, and GUID_NULL formattype so VideoInfo2 streams connect too.
         let preferred = AM_MEDIA_TYPE {
             majortype: MEDIATYPE_Video,
-            subtype: subtype_guid(mode.subtype),
-            formattype: FORMAT_VideoInfo,
+            subtype: caps[index].0.subtype,
+            formattype: GUID::zeroed(),
             ..Default::default()
         };
         unsafe { grabber.SetMediaType(&preferred as *const AM_MEDIA_TYPE) }
@@ -487,25 +470,14 @@ impl DshowCamera {
         let control = graph
             .cast::<IMediaControl>()
             .map_err(|e| format!("the graph offers no media control: {e}"))?;
-        // The graph's thread stops it through its own reference.
-        let thread_control = SendCom(control.clone());
-        let thread = std::thread::Builder::new()
-            .name("dshow-capture".into())
-            .spawn(move || {
-                // COM on the graph's thread, for the filters running on it.
-                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                // Blocks until Stop. A failed Run ends the session: frame()
-                // then reports the channel closed and the camera reopens.
-                unsafe {
-                    let _ = thread_control.0.Run();
-                }
-                // The reference is released before COM goes away on this thread.
-                drop(thread_control);
-                if hr.is_ok() {
-                    unsafe { CoUninitialize() };
-                }
-            })
-            .map_err(|e| format!("the capture thread cannot be started: {e}"))?;
+        // Start synchronously on the thread that initialized COM and built the
+        // graph; no raw COM pointers cross thread boundaries.
+        if let Err(e) = unsafe { control.Run() } {
+            unsafe {
+                let _ = control.Stop();
+            }
+            return Err(format!("the capture graph cannot be started: {e}"));
+        }
 
         let camera_modes = camera_modes(&offered);
         let chosen = CameraMode {
@@ -515,7 +487,7 @@ impl DshowCamera {
         };
         Ok(Self {
             rx,
-            control: control.clone(),
+            control,
             graph,
             builder,
             source,
@@ -524,7 +496,6 @@ impl DshowCamera {
             null_renderer,
             sink,
             alive,
-            thread: Some(thread),
             modes: camera_modes,
             mode: Some(chosen),
             com,
@@ -585,7 +556,8 @@ fn layout_of(mode: Mode) -> Layout {
     Layout {
         subtype: mode.subtype,
         width: mode.width,
-        // Positive: bottom-up, as the format was set.
+        // Positive, so a fallback RGB24 layout reads bottom-up; the other
+        // subtypes ignore the sign.
         height: i32::try_from(mode.height).unwrap_or(i32::MAX),
         stride: 0, // derived from the width
     }
@@ -594,15 +566,15 @@ fn layout_of(mode: Mode) -> Layout {
 /// The geometry of the frames the grabber actually delivers, from the connected
 /// media type; `None` when it cannot be read.
 fn connected_layout(grabber: &ISampleGrabber) -> Option<Layout> {
-    let mut connected: *mut AM_MEDIA_TYPE = ptr::null_mut();
-    if unsafe { grabber.GetConnectedMediaType(&mut connected) }.is_err() || connected.is_null() {
+    let mut connected = AM_MEDIA_TYPE::default();
+    if unsafe { grabber.GetConnectedMediaType(&mut connected) }.is_err() {
         return None;
     }
-    // SAFETY: the grabber allocated the type and its format block.
+    // SAFETY: GetConnectedMediaType filled the caller-allocated struct.
     unsafe {
-        let layout = parse_layout(&*connected);
-        // Always freed, whatever the type turned out to be.
-        delete_media_type(connected);
+        let layout = parse_layout(&connected);
+        // Free only pbFormat and pUnk — never the stack struct itself.
+        free_media_type(&mut connected);
         layout
     }
 }
@@ -653,8 +625,76 @@ fn find_stream_config(source: &IBaseFilter) -> Result<IAMStreamConfig, String> {
     Err("the camera offers no stream configuration".to_string())
 }
 
-/// The modes the camera's capture pin offers.
-fn stream_modes(config: &IAMStreamConfig) -> Result<Vec<Mode>, String> {
+/// An owned deep copy of a driver-supplied `AM_MEDIA_TYPE` whose `pbFormat`
+/// and `pUnk` are released on drop.
+struct OwnedMediaType(AM_MEDIA_TYPE);
+
+impl OwnedMediaType {
+    /// Deep-copies `src`, allocating a fresh format block with `CoTaskMemAlloc`
+    /// and cloning `pUnk`.
+    ///
+    /// # Safety
+    ///
+    /// `src` must be a valid `AM_MEDIA_TYPE` whose `pbFormat` (when non-null)
+    /// points to at least `cbFormat` readable bytes.
+    unsafe fn clone_from(src: &AM_MEDIA_TYPE) -> Result<Self, String> {
+        let mut copy = AM_MEDIA_TYPE {
+            majortype: src.majortype,
+            subtype: src.subtype,
+            bFixedSizeSamples: src.bFixedSizeSamples,
+            bTemporalCompression: src.bTemporalCompression,
+            lSampleSize: src.lSampleSize,
+            formattype: src.formattype,
+            pUnk: std::mem::ManuallyDrop::new(Option::clone(&src.pUnk)),
+            cbFormat: 0,
+            pbFormat: ptr::null_mut(),
+        };
+        if !src.pbFormat.is_null() && src.cbFormat > 0 {
+            let size = src.cbFormat as usize;
+            let dst = unsafe { CoTaskMemAlloc(size) }.cast::<u8>();
+            if dst.is_null() {
+                unsafe { free_media_type(&mut copy) };
+                return Err("out of memory copying the camera's media type".to_string());
+            }
+            unsafe { ptr::copy_nonoverlapping(src.pbFormat, dst, size) };
+            copy.pbFormat = dst;
+            copy.cbFormat = src.cbFormat;
+        }
+        Ok(Self(copy))
+    }
+
+    /// Updates `AvgTimePerFrame` in this media type's `VIDEOINFOHEADER` or
+    /// `VIDEOINFOHEADER2` format block when present and large enough.
+    fn set_avg_time_per_frame(&mut self, interval: i64) {
+        if self.0.pbFormat.is_null() {
+            return;
+        }
+        let cb = self.0.cbFormat as usize;
+        if self.0.formattype == FORMAT_VideoInfo && cb >= std::mem::size_of::<VIDEOINFOHEADER>() {
+            // SAFETY: formattype and cbFormat confirm a full VIDEOINFOHEADER.
+            let header = unsafe { &mut *(self.0.pbFormat.cast::<VIDEOINFOHEADER>()) };
+            header.AvgTimePerFrame = interval;
+        } else if self.0.formattype == FORMAT_VideoInfo2
+            && cb >= std::mem::size_of::<VIDEOINFOHEADER2>()
+        {
+            // SAFETY: formattype and cbFormat confirm a full VIDEOINFOHEADER2.
+            let header = unsafe { &mut *(self.0.pbFormat.cast::<VIDEOINFOHEADER2>()) };
+            header.AvgTimePerFrame = interval;
+        }
+    }
+}
+
+impl Drop for OwnedMediaType {
+    fn drop(&mut self) {
+        // SAFETY: OwnedMediaType owns pbFormat and pUnk inside self.0.
+        unsafe { free_media_type(&mut self.0) };
+    }
+}
+
+/// The modes the camera's capture pin offers, paired with deep copies of the
+/// driver's own `AM_MEDIA_TYPE` entries so [`set_mode`] passes the driver's
+/// exact subtype GUID, `cbFormat` and `BITMAPINFOHEADER`.
+fn stream_modes(config: &IAMStreamConfig) -> Result<(Vec<Mode>, Vec<OwnedMediaType>), String> {
     let mut count = 0;
     let mut size = 0;
     unsafe { config.GetNumberOfCapabilities(&mut count, &mut size) }
@@ -669,7 +709,8 @@ fn stream_modes(config: &IAMStreamConfig) -> Result<Vec<Mode>, String> {
         ));
     }
     let mut caps = vec![0u8; size as usize];
-    let mut out = Vec::new();
+    let mut modes = Vec::new();
+    let mut media_types = Vec::new();
     for index in 0..count {
         let mut media: *mut AM_MEDIA_TYPE = ptr::null_mut();
         // One bad capability does not sink the list.
@@ -680,12 +721,19 @@ fn stream_modes(config: &IAMStreamConfig) -> Result<Vec<Mode>, String> {
         }
         // SAFETY: GetStreamCaps allocated the media type.
         let mode = unsafe { mode_of(media) };
+        let owned = if mode.is_some() {
+            // SAFETY: media is valid and non-null.
+            unsafe { OwnedMediaType::clone_from(&*media) }.ok()
+        } else {
+            None
+        };
         unsafe { delete_media_type(media) };
-        if let Some(mode) = mode {
-            out.push(mode);
+        if let (Some(mode), Some(owned)) = (mode, owned) {
+            modes.push(mode);
+            media_types.push(owned);
         }
     }
-    Ok(out)
+    Ok((modes, media_types))
 }
 
 /// One capability as a [`Mode`], when its media type is a video format this
@@ -723,8 +771,12 @@ unsafe fn video_info(media: &AM_MEDIA_TYPE) -> Option<(i32, i32, i64)> {
     if media.pbFormat.is_null() {
         return None;
     }
+    let cb = media.cbFormat as usize;
     if media.formattype == FORMAT_VideoInfo {
-        // SAFETY: the format type says pbFormat holds a VIDEOINFOHEADER.
+        if cb < std::mem::size_of::<VIDEOINFOHEADER>() {
+            return None;
+        }
+        // SAFETY: formattype and cbFormat confirm pbFormat holds a VIDEOINFOHEADER.
         let header = unsafe { &*(media.pbFormat.cast::<VIDEOINFOHEADER>()) };
         Some((
             header.bmiHeader.biWidth,
@@ -732,7 +784,10 @@ unsafe fn video_info(media: &AM_MEDIA_TYPE) -> Option<(i32, i32, i64)> {
             header.AvgTimePerFrame,
         ))
     } else if media.formattype == FORMAT_VideoInfo2 {
-        // SAFETY: the format type says pbFormat holds a VIDEOINFOHEADER2.
+        if cb < std::mem::size_of::<VIDEOINFOHEADER2>() {
+            return None;
+        }
+        // SAFETY: formattype and cbFormat confirm pbFormat holds a VIDEOINFOHEADER2.
         let header = unsafe { &*(media.pbFormat.cast::<VIDEOINFOHEADER2>()) };
         Some((
             header.bmiHeader.biWidth,
@@ -744,48 +799,18 @@ unsafe fn video_info(media: &AM_MEDIA_TYPE) -> Option<(i32, i32, i64)> {
     }
 }
 
-/// Sets the camera to `mode` and returns the mode it settled on: the driver
-/// may clamp the rate, and [`GetFormat`] tells what it chose.
+/// Sets the camera to `mode` using the driver's own `AM_MEDIA_TYPE` copy and
+/// returns the mode it settled on: the driver may clamp the rate, and
+/// [`GetFormat`] tells what it chose.
 ///
 /// [`GetFormat`]: IAMStreamConfig::GetFormat
-fn set_mode(config: &IAMStreamConfig, mode: Mode) -> Result<Mode, String> {
-    let header = VIDEOINFOHEADER {
-        AvgTimePerFrame: mode.frame_interval,
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: mode.width as i32,
-            biHeight: i32::try_from(mode.height)
-                .map_err(|_| "the mode is too large".to_string())?,
-            biPlanes: 1,
-            biBitCount: bits_per_pixel(mode.subtype),
-            // MJPG carries its FourCC; the raw formats are BI_RGB.
-            biCompression: if mode.subtype == Subtype::Mjpg {
-                0x4750_4a4d
-            } else {
-                0
-            },
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    let size = std::mem::size_of::<VIDEOINFOHEADER>();
-    let format = unsafe { CoTaskMemAlloc(size) }.cast::<VIDEOINFOHEADER>();
-    if format.is_null() {
-        return Err("out of memory setting the camera's format".to_string());
-    }
-    // SAFETY: CoTaskMemAlloc returned `size` writable bytes.
-    unsafe { format.write(header) };
-    let media = AM_MEDIA_TYPE {
-        majortype: MEDIATYPE_Video,
-        subtype: subtype_guid(mode.subtype),
-        formattype: FORMAT_VideoInfo,
-        pbFormat: format.cast::<u8>(),
-        ..Default::default()
-    };
-    let set = unsafe { config.SetFormat(&media) };
-    unsafe { CoTaskMemFree(Some(format as *const c_void)) };
-    set.map_err(|e| {
+fn set_mode(
+    config: &IAMStreamConfig,
+    mode: Mode,
+    media: &mut OwnedMediaType,
+) -> Result<Mode, String> {
+    media.set_avg_time_per_frame(mode.frame_interval);
+    unsafe { config.SetFormat(&media.0) }.map_err(|e| {
         format!(
             "the camera refuses the {} format: {e}",
             mode.subtype.label()
@@ -801,20 +826,25 @@ fn set_mode(config: &IAMStreamConfig, mode: Mode) -> Result<Mode, String> {
     Ok(settled)
 }
 
-fn bits_per_pixel(subtype: Subtype) -> u16 {
-    match subtype {
-        Subtype::Rgb24 | Subtype::Mjpg => 24,
-        Subtype::Grey => 8,
-        Subtype::Yuy2 => 16,
-    }
-}
-
-fn subtype_guid(subtype: Subtype) -> GUID {
-    match subtype {
-        Subtype::Rgb24 => MEDIASUBTYPE_RGB24,
-        Subtype::Grey => MEDIASUBTYPE_Y800,
-        Subtype::Yuy2 => MEDIASUBTYPE_YUY2,
-        Subtype::Mjpg => MEDIASUBTYPE_MJPG,
+/// Releases the contents of an `AM_MEDIA_TYPE` the way the SDK's
+/// `FreeMediaType` does: frees `pbFormat` and releases `pUnk`, without freeing
+/// the `AM_MEDIA_TYPE` struct itself.
+///
+/// # Safety
+///
+/// `media` must hold a `CoTaskMemAlloc`-allocated `pbFormat` (or null) and a
+/// valid `pUnk` (or `None`).
+unsafe fn free_media_type(media: &mut AM_MEDIA_TYPE) {
+    unsafe {
+        if !media.pbFormat.is_null() {
+            CoTaskMemFree(Some(media.pbFormat as *const c_void));
+            media.pbFormat = ptr::null_mut();
+            media.cbFormat = 0;
+        }
+        // Releasing the extension unknown, if there is one.
+        let extension =
+            std::mem::replace(&mut media.pUnk, std::mem::ManuallyDrop::new(None));
+        drop(std::mem::ManuallyDrop::into_inner(extension));
     }
 }
 
@@ -823,22 +853,15 @@ fn subtype_guid(subtype: Subtype) -> GUID {
 ///
 /// # Safety
 ///
-/// `media` must come from `GetStreamCaps`, `GetFormat` or
-/// `GetConnectedMediaType`, and must not be used afterwards.
+/// `media` must come from `GetStreamCaps` or `GetFormat`, and must not be used
+/// afterwards.
 unsafe fn delete_media_type(media: *mut AM_MEDIA_TYPE) {
     if media.is_null() {
         return;
     }
     // SAFETY: the pointer came from the COM call that allocated it.
     unsafe {
-        if !(*media).pbFormat.is_null() {
-            CoTaskMemFree(Some((*media).pbFormat as *const c_void));
-            (*media).pbFormat = ptr::null_mut();
-        }
-        // Releasing the extension unknown, if there is one.
-        let extension =
-            std::mem::replace(&mut (*media).pUnk, std::mem::ManuallyDrop::new(None));
-        drop(std::mem::ManuallyDrop::into_inner(extension));
+        free_media_type(&mut *media);
         CoTaskMemFree(Some(media as *const c_void));
     }
 }
