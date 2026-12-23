@@ -2130,12 +2130,21 @@ pub struct HomePanelSettings {
 }
 
 /// The Home page's own settings: the Last Shot panel's and the Shot Data
-/// table's values and density, and where the status cards live.
+/// table's values and density, where the status cards live, and which shot
+/// labels the Shot Data table shows (one set, shared by the table).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HomePanelsSettings {
     pub last_shot_panel: HomePanelSettings,
     pub shots_table: HomePanelSettings,
     pub cards_state: HomeCardsState,
+    /// The Shot Data table's "Shot" column (the shot number) shows: on by
+    /// default, hideable in the table's Customize popup.
+    pub show_shot: bool,
+    /// The Shot Data table's "Result" column shows: on by default.
+    pub show_result: bool,
+    /// The shot labels carry the created date after the number: off by
+    /// default, so the table stays narrow on "#1"-style labels.
+    pub show_date: bool,
 }
 
 impl Default for HomePanelSettings {
@@ -2162,6 +2171,9 @@ impl Default for HomePanelsSettings {
                 level: None,
             },
             cards_state: HomeCardsState::Expanded,
+            show_shot: true,
+            show_result: true,
+            show_date: false,
         }
     }
 }
@@ -2182,6 +2194,9 @@ impl Serialize for HomePanelsSettings {
             "LastShotPanel": panel(&self.last_shot_panel),
             "ShotsTable": panel(&self.shots_table),
             "CardsState": self.cards_state,
+            "ShowShot": self.show_shot,
+            "ShowResult": self.show_result,
+            "ShowDate": self.show_date,
         })
         .serialize(ser)
     }
@@ -2233,10 +2248,18 @@ impl HomePanelsSettings {
         let default = HomePanelsSettings::default();
         let cards_state = serde_json::from_value::<HomeCardsState>(get("CardsState"))
             .unwrap_or(default.cards_state);
+        let flag = |key: &str, d: bool| -> bool {
+            get(key)
+                .as_bool()
+                .unwrap_or(d)
+        };
         Self {
             last_shot_panel: panel("LastShotPanel", &default.last_shot_panel),
             shots_table: panel("ShotsTable", &default.shots_table),
             cards_state,
+            show_shot: flag("ShowShot", default.show_shot),
+            show_result: flag("ShowResult", default.show_result),
+            show_date: flag("ShowDate", default.show_date),
         }
     }
 }
@@ -3101,6 +3124,9 @@ pub(crate) mod distinctive {
     pub fn settings() -> AppSettings {
         let mut s = AppSettings::default();
         s.home_panels.cards_state = HomeCardsState::TopBar;
+        s.home_panels.show_shot = false;
+        s.home_panels.show_result = false;
+        s.home_panels.show_date = true;
         s.home_panels.last_shot_panel = HomePanelSettings {
             values: {
                 let mut rev = crate::ui::shot_metrics::TILE_ORDER.to_vec();
@@ -3428,6 +3454,30 @@ mod tests {
         }
         assert_eq!(seen, LastShotLevel::ALL.to_vec());
         assert_eq!(level, LastShotLevel::Expanded, "the cycle closes");
+    }
+
+    /// The Shot Data table's label settings: the number and the result show
+    /// by default, the date does not; the three survive a restart, and a
+    /// file without the keys keeps the defaults.
+    #[test]
+    fn the_shot_label_columns_persist_and_default_cleanly() {
+        let d = HomePanelsSettings::default();
+        assert!(d.show_shot && d.show_result && !d.show_date);
+        let old = HomePanelsSettings::sanitize(serde_json::json!({
+            "LastShotPanel": { "Values": ["Carry"] }
+        }));
+        assert!(old.show_shot && old.show_result && !old.show_date);
+        let s = HomePanelsSettings {
+            show_shot: false,
+            show_result: false,
+            show_date: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["ShowShot"], false);
+        assert_eq!(json["ShowResult"], false);
+        assert_eq!(json["ShowDate"], true);
+        assert_eq!(HomePanelsSettings::sanitize(json), s, "they survive a restart");
     }
 
     /// The Home panels section reads tolerantly: unknown and repeated ids
@@ -5083,6 +5133,11 @@ mod tests {
             "/OpenConnect/SimulatorSlots",
             // Added after version 0: the hotkey remote's section.
             "/Remote",
+            // Added after version 0: the Shot Data table's label columns —
+            // the number and the result show, the date does not.
+            "/HomePanels/ShowShot",
+            "/HomePanels/ShowResult",
+            "/HomePanels/ShowDate",
         ];
         fn unchanged(path: String, a: &Value, default: &Value, out: &mut Vec<String>) {
             match (a, default) {

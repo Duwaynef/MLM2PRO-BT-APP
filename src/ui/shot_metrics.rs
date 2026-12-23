@@ -305,9 +305,9 @@ pub fn value(id: MetricId, shot: &ShotRecord) -> Option<f64> {
 /// numbers collide across sessions and sources. When no number collides, all
 /// labels stay bare `#N`; when any number collides, every label carries its
 /// created time (to the minute first, then seconds, then index on a
-/// remaining collision). The Shot Data table's Shot column and every
-/// layout's shot ticker label their rows from this one function, so a row
-/// reads the same in both and no two rows of a list look identical.
+/// remaining collision). Every layout's shot ticker labels its rows from
+/// this function; the Shot Data table uses [`table_labels`], which shows the
+/// number alone while the date setting is off.
 pub fn list_labels(numbers: &[(i32, Option<i64>)]) -> Vec<String> {
     use std::collections::{HashMap, HashSet};
     let mut counts: HashMap<i32, usize> = HashMap::new();
@@ -327,6 +327,43 @@ pub fn list_labels(numbers: &[(i32, Option<i64>)]) -> Vec<String> {
             // The created time tells the shots apart; to the minute first, and
             // to the second when two of them were made in the same minute, so
             // the labels of a list never repeat.
+            let mut label = match at {
+                Some(at) => format!("#{number} · {}", at.format("%b %d %H:%M")),
+                None => format!("#{number} · {}", index + 1),
+            };
+            if used.contains(&label) {
+                if let Some(at) = at {
+                    label = format!("#{number} · {}", at.format("%b %d %H:%M:%S"));
+                }
+            }
+            if used.contains(&label) {
+                label = format!("#{number} · {}", index + 1);
+            }
+            used.insert(label.clone());
+            label
+        })
+        .collect()
+}
+
+/// The Shot Data table's shot labels. With the date setting off (the
+/// default) a label is the bare `#N` — the number alone, the space saving
+/// the table asks for. With it on, every label carries its created date,
+/// falling back to seconds and then to the list index so no two rows of a
+/// list look identical.
+pub fn table_labels(numbers: &[(i32, Option<i64>)], show_date: bool) -> Vec<String> {
+    if !show_date {
+        return numbers
+            .iter()
+            .map(|(number, _)| format!("#{number}"))
+            .collect();
+    }
+    use std::collections::HashSet;
+    let mut used: HashSet<String> = HashSet::new();
+    numbers
+        .iter()
+        .enumerate()
+        .map(|(index, (number, created))| {
+            let at = created.and_then(|at| chrono::DateTime::from_timestamp(at, 0));
             let mut label = match at {
                 Some(at) => format!("#{number} · {}", at.format("%b %d %H:%M")),
                 None => format!("#{number} · {}", index + 1),
@@ -670,5 +707,34 @@ mod tests {
         // live in the replay player, not in this list.
         assert!(ids.iter().all(|id| id.is_some()));
         assert_eq!(MetricId::ALL.len(), 20);
+    }
+
+    /// The table's labels: the number alone while the date setting is off —
+    /// however many shots share a unit number — and the created date on
+    /// every label when it is on, never repeating within a list.
+    #[test]
+    fn table_labels_stay_the_number_alone_until_the_date_is_asked_for() {
+        let numbers = [
+            (3, Some(1_700_000_010)),
+            (3, Some(1_700_000_020)),
+            (3, Some(1_700_000_025)),
+        ];
+        assert_eq!(
+            table_labels(&numbers, false),
+            vec!["#3", "#3", "#3"],
+            "the number alone, however many share it"
+        );
+        let dated = table_labels(&numbers, true);
+        assert_eq!(
+            dated.iter().collect::<std::collections::HashSet<_>>().len(),
+            3,
+            "the dated labels repeat: {dated:?}"
+        );
+        assert!(
+            dated.iter().all(|l| l.starts_with("#3 · ")),
+            "{dated:?}"
+        );
+        // A missing created time falls back to the list index.
+        assert_eq!(table_labels(&[(5, None)], true), vec!["#5 · 1"]);
     }
 }

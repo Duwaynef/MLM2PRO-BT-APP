@@ -239,6 +239,31 @@ fn render_home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &["/HomePanels/ShotsTable/Density"],
         "",
     );
+    let mut show_date = app.settings_draft.home_panels.show_date;
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(&mut show_date, "Shot labels carry the date")
+            .on_hover_text(
+                "The Shot Data table's Shot labels show the created date after \
+                 the number. Off (the default): the number alone, in less space.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    app.settings_draft.home_panels.show_date = show_date;
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/HomePanels/ShowDate"],
+        "",
+    );
     let states = HomeCardsState::ALL.map(|c| (c, c.label()));
     let current = app.settings_draft.home_panels.cards_state.label();
     let (_, slot) = setting_row(ui, "Status cards:", |ui| {

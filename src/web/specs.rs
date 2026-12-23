@@ -3426,6 +3426,11 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // its own layout and takes only the colours.
     ("/ApplicationSettings/DesignStyle", R_PC),
     ("/ApplicationSettings/UiLayout", R_PC),
+    // The desktop Shot Data table's own columns and labels: the phone page
+    // shows shots its own way and does not carry the table's toggles.
+    ("/HomePanels/ShowShot", R_PC),
+    ("/HomePanels/ShowResult", R_PC),
+    ("/HomePanels/ShowDate", R_PC),
     // The path and port each simulator choice remembers: written by the app
     // when the choice changes (on the desktop or from the phone's own
     // simulator row), and the page never shows a program path — not the one

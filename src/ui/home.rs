@@ -1571,16 +1571,18 @@ pub struct ShotColumns {
 impl ShotColumns {
     /// Returns whether the table has to take new [`Self::widths`].
     fn fit(&mut self, room: f32, scale: f32, smallest: impl FnOnce() -> Vec<f32>) -> bool {
+        let smallest = smallest();
         // A density change keeps the room but changes the text size, so it
-        // needs new widths too.
+        // needs new widths too — as does a column appearing or hiding, which
+        // changes how many there are.
         if !self.widths.is_empty()
             && (self.room - room).abs() < 0.5
             && (self.scale - scale).abs() < 1e-4
+            && self.shares.len() == smallest.len()
         {
             return false;
         }
         self.scale = scale;
-        let smallest = smallest();
         if self.shares.len() != smallest.len() {
             self.shares = vec![1.0; smallest.len()];
         }
@@ -2346,6 +2348,29 @@ fn home_customize_popup(
                     });
             });
             ui.add_space(6.0);
+            if which == HomeCard::Table {
+                // The table's own columns: the shot number and its result,
+                // each hideable — both on by default.
+                let mut show_shot = state.settings.home_panels.show_shot;
+                if ui
+                    .checkbox(&mut show_shot, "Show number")
+                    .on_hover_text("The Shot column — each shot's number")
+                    .changed()
+                {
+                    let value = show_shot;
+                    cx.update_settings(move |s| s.home_panels.show_shot = value);
+                }
+                let mut show_result = state.settings.home_panels.show_result;
+                if ui
+                    .checkbox(&mut show_result, "Show result")
+                    .on_hover_text("The Result column — each shot's result")
+                    .changed()
+                {
+                    let value = show_result;
+                    cx.update_settings(move |s| s.home_panels.show_result = value);
+                }
+                ui.add_space(6.0);
+            }
             ui.weak("Values — Drag a row or use the arrows to reorder");
             let mut values = snapshot(cx, state, which).values;
             let mut reorder = egui_ctx
@@ -2592,25 +2617,32 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
     let header_text = palette.button_text;
     let base = egui::TextStyle::Body.resolve(ui.style()).size;
 
-    // The Shot column carries the same labels the layouts' shot tickers show
-    // (`shot_metrics::list_labels`), computed over the full store so a filter
-    // never changes a shot's label.
-    let all_labels = crate::ui::shot_metrics::list_labels(
+    // The Shot column's labels are the table's own (`shot_metrics::table_labels`),
+    // computed over the full store so a filter never changes a shot's label:
+    // the number alone while the date setting is off, the date with it on.
+    let labels_on = state.settings.home_panels.show_date;
+    let all_labels = crate::ui::shot_metrics::table_labels(
         &state
             .shot_store
             .iter()
             .map(|stored| (stored.shot.shot_number, Some(stored.created_at)))
             .collect::<Vec<_>>(),
+        labels_on,
     );
     let labels: Vec<String> = shown.iter().map(|&idx| all_labels[idx].clone()).collect();
     let widest_shot = shot_column_widest(&labels);
-    // The fixed id columns stay; the picked metrics follow in their order;
-    // the replay action closes the row.
-    let mut cols: Vec<(&str, &str, TableCol)> = vec![
-        ("Shot", &widest_shot, TableCol::Shot),
-        ("Result", "Invalid", TableCol::Result),
-        ("Club", "PT", TableCol::Club),
-    ];
+    // The fixed id columns stay — each hideable in the card's Customize
+    // popup; the picked metrics follow in their order; the replay action
+    // closes the row.
+    let panels = &state.settings.home_panels;
+    let mut cols: Vec<(&str, &str, TableCol)> = Vec::new();
+    if panels.show_shot {
+        cols.push(("Shot", &widest_shot, TableCol::Shot));
+    }
+    if panels.show_result {
+        cols.push(("Result", "Invalid", TableCol::Result));
+    }
+    cols.push(("Club", "PT", TableCol::Club));
     for id in &state.settings.home_panels.shots_table.values {
         cols.push((
             crate::ui::shot_metrics::table_name(*id),

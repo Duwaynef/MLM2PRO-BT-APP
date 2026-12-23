@@ -6070,95 +6070,173 @@ mod tests {
         }
     }
 
-    /// One label per shot in every list: the Shot Data table's Shot column
-    /// and the layouts' tickers label their rows from one function, and two
-    /// shots sharing a unit number are told apart by their created time, so
-    /// no two rows of a list look identical.
-    #[test]
-    fn the_shot_labels_are_unique_and_shared_between_table_and_ticker() {
-        let mut test = WindowTest::new("shot-labels");
-        // Two shots of the same number, from two created times, and one of
-        // its own: the store's order is newest first.
-        let shots = [
-            ("lab-a", 1, 1_700_000_010i64),
-            ("lab-b", 1, 1_700_000_020),
-            ("lab-c", 2, 1_700_000_030),
-        ];
-        test.ctx
-            .update_settings(|s| s.video.auto_load_shot_history = true);
-        for (id, number, at) in shots {
-            let shot = crate::measurement::ShotRecord {
-                shot_number: number,
-                result: "Good".into(),
-                club: "7I".into(),
-                ball_speed: 148.0,
-                ..Default::default()
-            };
-            let stored = crate::shot_store::StoredShot::new(
-                id.into(),
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(at as u64),
-                shot,
-            );
-            crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
-        }
-        test.ctx.load_shot_store();
-        let direct = crate::ui::shot_metrics::list_labels(&[
-            (1, Some(1_700_000_010)),
-            (1, Some(1_700_000_020)),
-            (2, Some(1_700_000_030)),
-        ]);
-        assert!(
-            direct.iter().collect::<std::collections::HashSet<_>>().len() == 3,
-            "the labels collide: {direct:?}"
+/// The Shot Data table's labels follow the date setting: with it off (the
+/// default) the number alone, however many shots share a unit number — the
+/// space saving the user asked for; with it on, every label carries its
+/// created date and no two rows look identical. The layouts' ticker keeps
+/// the dated labels, so with the date on the table and the ticker agree.
+#[test]
+fn the_shot_table_labels_follow_the_date_setting() {
+    let mut test = WindowTest::new("shot-labels");
+    // Two shots of the same number, from two created times, and one of
+    // its own: the store's order is newest first.
+    let shots = [
+        ("lab-a", 1, 1_700_000_010i64),
+        ("lab-b", 1, 1_700_000_020),
+        ("lab-c", 2, 1_700_000_030),
+    ];
+    test.ctx
+        .update_settings(|s| s.video.auto_load_shot_history = true);
+    for (id, number, at) in shots {
+        let shot = crate::measurement::ShotRecord {
+            shot_number: number,
+            result: "Good".into(),
+            club: "7I".into(),
+            ball_speed: 148.0,
+            ..Default::default()
+        };
+        let stored = crate::shot_store::StoredShot::new(
+            id.into(),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(at as u64),
+            shot,
         );
-        assert!(
-            direct[0].starts_with("#1 · ")
-                && direct[1].starts_with("#1 · ")
-                && direct[2].starts_with("#2 · "),
-            "{direct:?}"
-        );
-        let unique = crate::ui::shot_metrics::list_labels(&[
-            (1, Some(1_700_000_010)),
-            (2, Some(1_700_000_020)),
-            (3, Some(1_700_000_030)),
-        ]);
-        assert_eq!(unique, vec!["#1", "#2", "#3"]);
-
-        // The table (Classic) and the ticker (Cockpit) show the same set.
-        test.ctx.update_settings(|s| s.application_settings.ui_layout = crate::settings::UiLayout::Classic);
-        test.resize(1280.0, 900.0);
-        test.scroll_to_shot_table();
-        let (_, drawn) = test.window(MAIN);
-        let table: Vec<String> = drawn
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+    }
+    test.ctx.load_shot_store();
+    let labels_of = |test: &WindowTest| -> Vec<String> {
+        test.window(MAIN)
+            .1
             .iter()
             .filter(|d| d.text.starts_with('#'))
             .map(|d| d.text.clone())
-            .collect();
-        assert_eq!(table.len(), 3, "the table shows {table:?}");
-        assert!(
-            table.iter().collect::<std::collections::HashSet<_>>().len() == 3,
-            "the table's rows look identical: {table:?}"
-        );
+            .collect()
+    };
+    test.ctx.update_settings(|s| {
+        s.application_settings.ui_layout = crate::settings::UiLayout::Classic
+    });
+    test.resize(1280.0, 900.0);
+    test.scroll_to_shot_table();
+    let mut table = labels_of(&test);
+    assert_eq!(table.len(), 3, "the table shows {table:?}");
+    // Date off (the default): the number alone, duplicates and all.
+    table.sort();
+    assert_eq!(table, vec!["#1", "#1", "#2"], "the table shows {table:?}");
 
-        test.ctx.update_settings(|s| s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit);
-        test.resize(1280.0, 900.0);
-        let (_, drawn) = test.window(MAIN);
-        let ticker: Vec<String> = drawn
-            .iter()
-            .filter(|d| d.text.starts_with('#'))
-            .map(|d| d.text.split("   ").next().unwrap_or(&d.text).to_string())
-            .collect();
-        assert_eq!(ticker.len(), 3, "the ticker shows {ticker:?}");
-        assert_eq!(
-            ticker.iter().collect::<std::collections::HashSet<_>>().len(),
-            3,
-            "the ticker's rows look identical: {ticker:?}"
-        );
-        let table_set: std::collections::HashSet<_> = table.iter().collect();
-        for label in &ticker {
-            assert!(table_set.contains(label), "{label} is not the table's label");
-        }
-    }
+    // The ticker keeps the dated, unique labels.
+    test.ctx.update_settings(|s| {
+        s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit
+    });
+    test.resize(1280.0, 900.0);
+    let ticker: Vec<String> = labels_of(&test)
+        .iter()
+        .map(|t| t.split("   ").next().unwrap_or(t).to_string())
+        .collect();
+    assert_eq!(ticker.len(), 3, "the ticker shows {ticker:?}");
+    assert!(
+        ticker.iter().collect::<std::collections::HashSet<_>>().len() == 3,
+        "the ticker's rows look identical: {ticker:?}"
+    );
+
+    // Date on: the table's labels carry the date and match the ticker's.
+    test.ctx.update_settings(|s| {
+        s.home_panels.show_date = true;
+        s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
+    });
+    test.resize(1280.0, 900.0);
+    test.scroll_to_shot_table();
+    let mut dated = labels_of(&test);
+    assert_eq!(dated.len(), 3, "the table shows {dated:?}");
+    assert!(
+        dated.iter().all(|t| t.contains(" · ")),
+        "the labels carry no date: {dated:?}"
+    );
+    assert!(
+        dated.iter().collect::<std::collections::HashSet<_>>().len() == 3,
+        "the table's rows look identical: {dated:?}"
+    );
+    dated.sort();
+    let mut ticker_sorted = ticker;
+    ticker_sorted.sort();
+    assert_eq!(dated, ticker_sorted, "the table and the ticker disagree");
+}
+
+/// The Shot Data table's Customize popup hides and shows its Shot and
+/// Result columns, and the choices stay in the settings: the table behind
+/// the popup updates as the clicks land.
+#[test]
+fn the_shot_table_customize_popup_hides_and_shows_its_columns() {
+    let mut test = WindowTest::new("table-columns");
+    test.store_shots(&[("s2", "7I", "Good", 2), ("s1", "PT", "Short", 1)]);
+    test.resize(1280.0, 720.0);
+    test.scroll_to_shot_table();
+
+    // Both columns show by default, with the number-alone labels.
+    assert!(main_has(&test, "Shot"), "the Shot column starts shown");
+    assert!(main_has(&test, "Result"), "the Result column starts shown");
+    assert!(main_has(&test, "#1"), "the labels start shown");
+
+    // The table toolbar's Customize button: the one beside the hamburger.
+    let burger = crate::ui::home::SHOT_MENU_BUTTON
+        .with(|b| *b.borrow())
+        .expect("the hamburger button was drawn");
+    let customize = test
+        .window(MAIN)
+        .1
+        .iter()
+        .find(|d| {
+            d.text == "Customize"
+                && (d.rect.center().y - burger.center().y).abs() < 6.0
+                && d.rect.max.x <= burger.min.x
+        })
+        .expect("the table's Customize button")
+        .rect
+        .center();
+    click_in_windows(&mut test, customize);
+    test.frame(Vec::new());
+    assert!(
+        main_has(&test, "Show number") && main_has(&test, "Show result"),
+        "the popup carries the column toggles"
+    );
+
+    // Hide the Result column: its header goes, the popup stays open.
+    let result_box = window_text_rect(&test, MAIN, "Show result")
+        .expect("Show result")
+        .center();
+    click_in_windows(&mut test, result_box);
+    test.frame(Vec::new());
+    assert!(!main_has(&test, "Result"), "the Result column is hidden");
+    assert!(main_has(&test, "Show result"), "the popup stays open");
+    assert!(
+        !test.ctx.snapshot().settings.home_panels.show_result,
+        "the choice landed in the settings"
+    );
+
+    // Show it again.
+    let result_box = window_text_rect(&test, MAIN, "Show result")
+        .expect("Show result")
+        .center();
+    click_in_windows(&mut test, result_box);
+    test.frame(Vec::new());
+    assert!(main_has(&test, "Result"), "the Result column is back");
+    assert!(test.ctx.snapshot().settings.home_panels.show_result);
+
+    // Hide the Shot column: its header and the labels go with it.
+    let number_box = window_text_rect(&test, MAIN, "Show number")
+        .expect("Show number")
+        .center();
+    click_in_windows(&mut test, number_box);
+    test.frame(Vec::new());
+    assert!(!main_has(&test, "Shot"), "the Shot column is hidden");
+    assert!(!main_has(&test, "#1"), "the labels go with the column");
+    assert!(!test.ctx.snapshot().settings.home_panels.show_shot);
+
+    // Close the popup: the table keeps the choice.
+    let done = window_text_rect(&test, MAIN, "Done").expect("Done").center();
+    click_in_windows(&mut test, done);
+    test.frame(Vec::new());
+    assert!(!main_has(&test, "Shot"));
+    assert!(!test.ctx.snapshot().settings.home_panels.show_shot);
+}
 
     /// The Export Logs window draws at the theme's normal type sizes: its
     /// body line and its checkbox label carry the same bounding height as
@@ -7705,6 +7783,27 @@ mod tests {
             });
             test.app.settings_draft = test.ctx.get_settings();
             test.resize(960.0, 560.0);
+            // The editor sits below the section's two columns, and the Home
+            // rows above them grew with the table's label toggles: scroll it
+            // into view, the way a user does.
+            for _ in 0..60 {
+                let texts = test.window(MAIN).1;
+                if texts.iter().any(|d| d.text == "Custom Theme") {
+                    break;
+                }
+                let drawn = test.window(MAIN).0;
+                test.frame(vec![
+                    egui::Event::PointerMoved(egui::pos2(
+                        drawn.x / 2.0,
+                        drawn.y / 2.0,
+                    )),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -120.0),
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]);
+            }
             let (size, texts, frames) = {
                 let screen = test.screen.borrow();
                 screen.windows[MAIN].clone()

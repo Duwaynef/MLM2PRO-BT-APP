@@ -503,8 +503,8 @@ pub(super) fn kpi_grid(
 // ── Shot ticker ─────────────────────────────────────────────────────────
 
 /// The one-line summary of a shot in the lists: the shot's label from
-/// [`crate::ui::shot_metrics::list_labels`] — the same label the Shot Data
-/// table's Shot column shows — then what tells the shots apart.
+/// [`crate::ui::shot_metrics::list_labels`], then what tells the shots
+/// apart.
 fn ticker_text(label: &str, shot: &ShotRecord) -> String {
     let mut parts = vec![label.to_string()];
     if !shot.club.is_empty() {
@@ -536,7 +536,7 @@ pub(super) fn shot_ticker(
     }
     // The labels of the whole list, not only of the shown rows: two shots
     // sharing a number are told apart by their created time wherever they
-    // sit in the list, as in the Shot Data table.
+    // sit in the list.
     let labels = crate::ui::shot_metrics::list_labels(
         &entries
             .iter()
