@@ -659,6 +659,10 @@ fn handle_incoming_gspro_message(
         last_shot,
     };
     let now = Instant::now();
+    // A 200 acks a shot only while a shot awaits its answer: a 200 that
+    // answers a status message must not clear the armed bookkeeping, stamp
+    // the shot time or forget the remembered simulator ready.
+    let awaiting_shot = ctx.read_ui(|ui| ui.shot_gate.awaiting());
 
     if response.code == 200 || response.code >= 500 {
         ctx.update_ui(|ui| ui.shot_gate.answered(now));
@@ -674,7 +678,15 @@ fn handle_incoming_gspro_message(
         ));
     }
     match response.code {
-        200 => incoming.shot_ack(now),
+        200 if awaiting_shot => incoming.shot_ack(now),
+        200 => {
+            // The answer to a status message (or to nothing we sent): the
+            // shot bookkeeping stays untouched.
+            ctx.logger.debug(format!(
+                "OpenConnectTCPClient: 200 \"{}\" with no shot awaiting - not a shot ack",
+                response.message.as_deref().unwrap_or(""),
+            ));
+        }
         201 if response.player.as_ref().and_then(|p| p.distance_to_target) != Some(0.0) => {
             incoming.player_info(response.player.as_ref());
             incoming.arm(now);
@@ -2202,6 +2214,10 @@ impl OpenConnectManager {
 
         if self.send_raw_json(&payload) {
             self.ctx.logger.info("Second attempt worked!");
+            // The shot awaits its answer on this connection too, like the
+            // first attempt's.
+            self.ctx
+                .update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
             self.remember_sent(&msg);
             self.ctx
                 .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_SUCCESS));
@@ -2370,9 +2386,11 @@ impl OpenConnectManager {
         self.relay.set_last_message(json.clone());
         self.ctx.logger.debug("Relaying message to GSPro:");
         self.ctx.logger.debug(&json);
+        let mut relayed_shot = false;
         if let Ok(msg) = serde_json::from_str::<OpenConnectApiMessage>(&json) {
             self.ctx
                 .record_shot(shot_record_from_msg(&msg, &self.ctx, RELAYED_RESULT));
+            relayed_shot = msg.has_shot_data();
             if self.wire_protocol() == Wire::Pureplay {
                 // A relay client's shot goes out as Pureplay frames; its
                 // values are estimates, the default provenance.
@@ -2388,7 +2406,12 @@ impl OpenConnectManager {
                 return;
             }
         }
-        self.send_raw_json(&json);
+        if self.send_raw_json(&json) && relayed_shot {
+            // A relayed shot is a shot: its answer must find the gate
+            // awaiting, like one of our own, or its 200 would never ack.
+            self.ctx
+                .update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
+        }
     }
 }
 
@@ -4634,7 +4657,8 @@ mod tests {
         mgr.disconnect();
     }
 
-    /// Code 200 clears the armed flag; Code 201 arms, and respects the hold.
+    /// Code 200 clears the armed flag — but only for a shot that awaits its
+    /// answer; Code 201 arms, and respects the hold.
     #[test]
     fn incoming_codes_drive_the_monitor() {
         let (_guard, ctx, mut cmd_rx) = test_ctx();
@@ -4643,6 +4667,8 @@ mod tests {
         let is_device_armed = Arc::new(AtomicBool::new(true));
         let stamp = Arc::new(Mutex::new(Instant::now()));
 
+        // A shot is in flight: its 200 is the ack.
+        ctx.update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
         handle_incoming_gspro_message(
             r#"{"Code": 200, "Message": "GSPro received shot"}"#,
             &ctx,
@@ -4682,6 +4708,70 @@ mod tests {
         ctx.release_remote_arm();
         assert_eq!(auto_arms(false), 1, "the hold is over");
         assert_eq!(auto_arms(false), 0, "already armed");
+    }
+
+    /// A 200 is a shot ack only while a shot awaits its answer: a 200 that
+    /// answers a status message changes nothing — not the armed bookkeeping,
+    /// not the shot stamp, not the remembered simulator ready — while the
+    /// shot's own 200 acks. (The bug: every 200 acked, so a simulator that
+    /// answers status messages disarmed the bookkeeping between shots.)
+    #[test]
+    fn a_status_200_changes_nothing_and_a_shot_200_acks() {
+        let (_guard, ctx, _cmd_rx) = test_ctx();
+        let relay = OpenConnectRelay::new(ctx.clone());
+        let is_putting = Arc::new(AtomicBool::new(false));
+        let is_device_armed = Arc::new(AtomicBool::new(true));
+        let stamp = Arc::new(Mutex::new(Instant::now()));
+        let send = |raw: &str| {
+            handle_incoming_gspro_message(
+                raw,
+                &ctx,
+                &relay,
+                &is_putting,
+                &is_device_armed,
+                &stamp,
+                &stamp,
+            );
+        };
+
+        // The simulator armed the unit and a remembered ready is in place.
+        send(r#"{"Code": 201, "Player": {"DistanceToTarget": 150.0, "Club": "DR"}}"#);
+        ctx.remember_simulator_ready_dropped();
+        let armed_stamp = *stamp.lock().unwrap();
+
+        // The 200 answering a status message: nothing changes.
+        std::thread::sleep(Duration::from_millis(20));
+        send(r#"{"Code": 200, "Message": "Message received"}"#);
+        assert!(
+            is_device_armed.load(Ordering::SeqCst),
+            "a status 200 must not clear the armed flag"
+        );
+        assert!(
+            ctx.take_simulator_ready_dropped(),
+            "a status 200 must not forget the remembered ready"
+        );
+        ctx.remember_simulator_ready_dropped();
+        assert_eq!(
+            *stamp.lock().unwrap(),
+            armed_stamp,
+            "a status 200 must not stamp the shot time"
+        );
+
+        // The shot's own 200 acks.
+        ctx.update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
+        send(r#"{"Code": 200, "Message": "Club & Ball Data received"}"#);
+        assert!(
+            !is_device_armed.load(Ordering::SeqCst),
+            "the shot's 200 clears the armed flag"
+        );
+        assert!(
+            !ctx.take_simulator_ready_dropped(),
+            "the shot's 200 forgets the remembered ready"
+        );
+        assert!(
+            *stamp.lock().unwrap() > armed_stamp,
+            "the shot's 200 stamps the shot time"
+        );
     }
 
     /// The remembered ready (a 201 the alignment hold dropped) is forgotten
@@ -4731,6 +4821,8 @@ mod tests {
         ctx.remember_simulator_ready_dropped();
 
         // A shot (200), doubled: the memory goes and the armed flag clears.
+        // The shot is in flight, so its 200s are shot acks.
+        ctx.update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
         send(r#"{"Code": 200, "Message": "IT shot"}"#);
         send(r#"{"Code": 200, "Message": "IT shot"}"#);
         assert!(!is_device_armed.load(Ordering::SeqCst), "200 clears armed");
@@ -4862,6 +4954,7 @@ mod tests {
         send(
             r#"{"Code": 201, "Message": "IT ready", "Player": {"DistanceToTarget": 150.0, "Club": "7I"}}"#,
         );
+        ctx.update_ui(|ui| ui.shot_gate.shot_sent(Instant::now()));
         send(r#"{"Code": 200, "Message": "IT shot"}"#);
         assert!(!is_device_armed.load(Ordering::SeqCst));
         assert_eq!(drains(), (0, 0), "the shot sends nothing");

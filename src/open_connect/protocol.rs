@@ -451,6 +451,17 @@ impl OpenConnectApiMessage {
                 .is_some_and(|o| o.contains_club_data && !o.contains_ball_data)
     }
 
+    /// Whether the message carries ball or club data: a shot (or its club
+    /// half), as opposed to a status/keepalive message. The flags win over
+    /// `IsHeartBeat`: the "pretend SGO" payload sends real shots with
+    /// `IsHeartBeat: true`.
+    pub fn has_shot_data(&self) -> bool {
+        match &self.shot_data_options {
+            Some(o) => o.contains_ball_data || o.contains_club_data,
+            None => self.ball_data.is_some() || self.club_data.is_some(),
+        }
+    }
+
     pub fn random_test_shot(shot_number: i32, pretend_sgo: bool) -> Self {
         let mut rng = rand::thread_rng();
         let speed = round1(rng.gen_range(30.0..160.0));

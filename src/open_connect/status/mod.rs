@@ -90,6 +90,13 @@ impl ShotGate {
         self.sent_at.map(|at| now.saturating_duration_since(at))
     }
 
+    /// Whether a shot was sent and has not been answered yet. A 200 is a
+    /// shot ack only while this holds: a 200 answering a status message
+    /// must not touch the armed bookkeeping.
+    pub fn awaiting(&self) -> bool {
+        self.awaiting
+    }
+
     /// Whether a status message may go now.
     pub fn open(&self, now: Instant) -> bool {
         if self.awaiting {

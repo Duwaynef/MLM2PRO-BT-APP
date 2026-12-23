@@ -273,6 +273,13 @@ fn no_status_between_a_shot_and_its_answer_or_just_after() {
     assert!(gate.open(t0 + Duration::from_secs(6)));
     // The time since the shot, for the 202 log line.
     assert_eq!(gate.since_shot(t0 + Duration::from_secs(3)), Some(Duration::from_secs(3)));
+    // Awaiting: a shot is in flight until an answer comes.
+    let mut gate = ShotGate::default();
+    assert!(!gate.awaiting(), "no shot yet");
+    gate.shot_sent(t0);
+    assert!(gate.awaiting(), "the shot is in flight");
+    gate.answered(t0 + Duration::from_secs(1));
+    assert!(!gate.awaiting(), "the answer came");
 }
 
 #[test]
