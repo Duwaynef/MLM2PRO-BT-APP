@@ -314,7 +314,7 @@ pub async fn run(
     run_with_registry(ctx, cmd_rx, opts, &MonitorRegistry::with_defaults()).await;
 }
 
-async fn run_with_registry(
+pub(crate) async fn run_with_registry(
     ctx: SharedContext,
     mut cmd_rx: UnboundedReceiver<BackendCommand>,
     opts: BackendOptions,

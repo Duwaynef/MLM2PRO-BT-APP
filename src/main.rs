@@ -45,6 +45,7 @@ mod updates;
 mod web;
 mod video;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use backend::BackendOptions;
@@ -85,6 +86,12 @@ struct CliOptions {
     /// `--after-update <version>`: the update started this process. Only
     /// recorded in the restart logs; nothing else changes.
     after_update: Option<String>,
+    /// `--openapi-scenario <name>`: run one OpenAPI scenario — the real
+    /// OpenConnect client against the built-in GSPro-like tester with a
+    /// simulated unit, no hardware, no GUI.
+    openapi_scenario: Option<String>,
+    /// `--out <dir>`: where `--openapi-scenario` writes its timelines.
+    scenario_out: Option<PathBuf>,
 }
 
 const USAGE: &str = "\
@@ -120,6 +127,17 @@ Headless flags:
                          with MLM2PRO_REPROVISION; the flag wins.
   --after-update <ver>   Set by the built-in update on the new process; only
                          adds restart notes to the log. Do not use by hand.
+  --openapi-scenario <name>
+                         Run one OpenAPI scenario: the app's real OpenConnect
+                         client against the built-in GSPro-like tester with a
+                         simulated launch monitor — no hardware, no GUI. Writes
+                         the tester's timeline to --out (default
+                         /tmp/mlm2pro-bt-app/openapi-scenarios/<name>/) and
+                         backs it up to research/tests/. Exits 0 when the
+                         indicator sequence matches.
+                         Scenarios: fw6-normal, fw4-normal, square-normal,
+                         no-202, status-200-off, ball-field-off
+  --out <dir>            Output folder for --openapi-scenario
   -h, --help             Print this help and exit
 
 Headless runs skip the alignment window. On FW 4.x Native Wi-Fi the device is
@@ -162,6 +180,8 @@ where
         step_timeout_secs: None,
         remote_test: None,
         list_remote_keys: false,
+        openapi_scenario: None,
+        scenario_out: None,
     };
     let mut timeout_specified = false;
     // After `--remote-test`, every argument that is not another flag is a
@@ -248,6 +268,18 @@ where
                 timeout_specified = true;
             }
             "--list-remote-keys" => opts.list_remote_keys = true,
+            "--openapi-scenario" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--openapi-scenario requires a scenario name".to_string())?;
+                opts.openapi_scenario = Some(value.as_ref().to_string());
+            }
+            "--out" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--out requires a folder".to_string())?;
+                opts.scenario_out = Some(PathBuf::from(value.as_ref()));
+            }
             "--remote-test" => {
                 collecting_keys = true;
                 opts.remote_test.get_or_insert_with(remote::RemoteTestOpts::default);
@@ -302,8 +334,36 @@ where
     if opts.list_remote_keys && (opts.headless || opts.remote_test.is_some()) {
         return Err("--list-remote-keys stands alone".to_string());
     }
+    if let Some(name) = &opts.openapi_scenario {
+        if opts.headless
+            || opts.arm
+            || opts.disarm
+            || timeout_specified
+            || opts.sequence.is_some()
+            || opts.step_timeout_secs.is_some()
+            || opts.remote_test.is_some()
+            || opts.list_remote_keys
+            || opts.disconnect_only
+        {
+            return Err("--openapi-scenario is a standalone command; it does not combine with the other flags".to_string());
+        }
+        if !scenario_names().contains(&name.as_str()) {
+            return Err(format!(
+                "unknown --openapi-scenario {name:?}; known: {}",
+                scenario_names().join(", ")
+            ));
+        }
+    }
+    if opts.scenario_out.is_some() && opts.openapi_scenario.is_none() {
+        return Err("--out requires --openapi-scenario".to_string());
+    }
 
     Ok(Some(opts))
+}
+
+/// The scenario names, for the CLI validation.
+fn scenario_names() -> Vec<&'static str> {
+    open_connect::scenario::names()
 }
 
 fn parse_cli_args() -> Result<Option<CliOptions>, String> {
@@ -502,6 +562,16 @@ fn main() -> eframe::Result<()> {
     }
     if let Some(rt) = &opts.remote_test {
         std::process::exit(remote::run_cli_test(rt));
+    }
+
+    // The OpenAPI scenarios: the real client against the built-in tester,
+    // with a simulated unit — before anything else starts, no GUI, no
+    // hardware, no settings of the user's own.
+    if let Some(name) = &opts.openapi_scenario {
+        std::process::exit(open_connect::scenario::run_cli(
+            name,
+            opts.scenario_out.as_deref(),
+        ));
     }
 
     // Started by the built-in update: leave a note before anything can fail
@@ -751,5 +821,25 @@ mod tests {
         assert!(parse_cli_args_from(["--sequence", "ble:connect", "--step-timeout", "0"]).is_err());
         assert!(parse_cli_args_from(["--sequence", "ble:connect", "--arm"]).is_err());
         assert!(parse_cli_args_from(["--sequence", "ble:connect", "--disconnect-only"]).is_err());
+    }
+
+    #[test]
+    fn the_openapi_scenario_flag_parses_and_stands_alone() {
+        let opts =
+            parse_cli_args_from(["--openapi-scenario", "fw6-normal", "--out", "/tmp/x"])
+                .unwrap()
+                .unwrap();
+        assert_eq!(opts.openapi_scenario.as_deref(), Some("fw6-normal"));
+        assert_eq!(opts.scenario_out, Some(PathBuf::from("/tmp/x")));
+        assert!(parse_cli_args_from(["--openapi-scenario"]).is_err());
+        assert!(parse_cli_args_from(["--openapi-scenario", "nope"]).is_err());
+        assert!(parse_cli_args_from(["--out", "/tmp/x"]).is_err());
+        assert!(parse_cli_args_from([
+            "--openapi-scenario",
+            "fw6-normal",
+            "--headless"
+        ])
+        .is_err());
+        assert!(USAGE.contains("--openapi-scenario"));
     }
 }
