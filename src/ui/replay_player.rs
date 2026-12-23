@@ -170,7 +170,9 @@ fn impact_secs(
         },
         _ => {
             let frame = gs_impact_frame.map_or(IMPACT_VISION_IMPACT_FRAME, |f| f as f64);
-            (frame / fps.max(1.0)).min(duration)
+            // The clip's own rate turns the unit's frame index into
+            // seconds — the one helper every view of the burst uses.
+            (riff::impact_vision_secs(frame, fps)).min(duration)
         }
     }
 }
@@ -4911,6 +4913,15 @@ mod tests {
         // The Impact Vision slot keeps its own frame-9 assumption, announced
         // frame or not.
         assert!((impact_secs(2, 3.0, 10.0, Some(121), None) - 3.0).abs() < 1e-9);
+    }
+
+    /// The burst lines up at the clip's own rate: the generated clip at
+    /// 3 fps and the unit's impact.mp4 at the rate it announces both put
+    /// the unit's frame index where the clip really has it.
+    #[test]
+    fn the_burst_lines_up_at_the_clip_own_rate() {
+        assert!((impact_secs(2, 3.0, 10.0, None, Some(9.52)) - 9.52 / 3.0).abs() < 1e-9);
+        assert!((impact_secs(2, 30.0, 10.0, None, Some(9.52)) - 9.52 / 30.0).abs() < 1e-9);
     }
 
     /// The unit's own impact frame on the burst — the zip's `gsImpactFrame`,

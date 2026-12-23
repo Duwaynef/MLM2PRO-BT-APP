@@ -37,6 +37,20 @@ use std::path::Path;
 /// `-framerate 3`).
 pub const IMPACT_VIDEO_FPS: u32 = 3;
 
+/// Seconds from the start of an Impact Vision clip to the unit's own impact
+/// instant: `gs_impact_frame` is the unit's frame index into the burst the
+/// clip plays. The clip's frames are the burst's frames one for one — the
+/// generated clip encodes the zip's 30 PNGs in order, and the unit's own
+/// impact.mp4 carries the same burst at the rate it announces — so the
+/// clip's own rate is what turns the index into seconds. `clip_fps` is that
+/// rate where it is known: the rate a player probed from the file, or the
+/// rate a shot stored with the clip; [`IMPACT_VIDEO_FPS`], the generation
+/// rate, stands in while nothing is known. One helper for every view of the
+/// burst, so no clip is ever lined up at another clip's rate.
+pub fn impact_vision_secs(gs_impact_frame: f64, clip_fps: f64) -> f64 {
+    (gs_impact_frame / clip_fps.max(1.0))
+}
+
 const END_OF_CENTRAL_DIR_SIG: u32 = 0x0605_4b50;
 const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
 const CENTRAL_DIRECTORY_SIG: u32 = 0x0201_4b50;
@@ -1515,6 +1529,20 @@ mod tests {
             let json = serde_json::to_string(&d).unwrap().to_lowercase();
             assert!(!json.contains("deviceid") && !json.contains("deviceserial"), "{name}");
         }
+    }
+
+    /// The one helper: the unit's frame index over the clip's own rate —
+    /// the generated clip at 3 fps, the unit's impact.mp4 at the rate it
+    /// announces, a degenerate rate never dividing by zero.
+    #[test]
+    fn the_impact_secs_helper_divides_by_the_clip_own_rate() {
+        // The generated 30-PNG clip: frame 9.52 at 3 fps is 3.17 s in.
+        assert!((impact_vision_secs(9.52, 3.0) - 9.52 / 3.0).abs() < 1e-9);
+        // The unit's own impact.mp4, announced at 30: the same frame index
+        // of that clip is 0.32 s in.
+        assert!((impact_vision_secs(9.52, 30.0) - 9.52 / 30.0).abs() < 1e-9);
+        // A degenerate rate stands as one, never dividing by zero.
+        assert!((impact_vision_secs(9.52, 0.0) - 9.52).abs() < 1e-9);
     }
 
     /// GUI-check prep hook: builds one fully playable shot directory out of

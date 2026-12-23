@@ -303,7 +303,17 @@ impl ShotDetailsWindow {
             }
         });
         if let Some(gs) = details.timing.as_ref().and_then(|t| t.gs_impact_frame) {
-            let secs = gs as f64 / IMPACT_VIDEO_FPS.max(1) as f64;
+            // The clip's own rate: what was probed from the file, else the
+            // rate the shot stored with it, else the generation rate.
+            let clip_fps = clip
+                .and_then(|c| c.info())
+                .map(|i| i.fps as f64)
+                .or(shot.angle2_clip_fps.map(|f| f as f64))
+                .unwrap_or(IMPACT_VIDEO_FPS as f64);
+            let secs = crate::launch_monitor::mlm2pro::riff::impact_vision_secs(
+                gs as f64,
+                clip_fps,
+            );
             ui.label(
                 egui::RichText::new(format!(
                     "Impact at frame {gs:.2} of the burst — {secs:.2} s into the clip"
@@ -518,7 +528,7 @@ fn club_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>
     });
 }
 
-fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>) {
+fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, clip_fps: Option<u32>) {
     let grid = egui::Grid::new("details_timing").num_columns(2).spacing([16.0, 4.0]);
     grid.show(ui, |ui| {
         let t = details.timing.as_ref();
@@ -535,7 +545,15 @@ fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u3
             "Impact in clip",
             t.and_then(|t| t.gs_impact_frame).map_or_else(
                 || "—".into(),
-                |v| format!("{:.2} s in", v as f64 / IMPACT_VIDEO_FPS.max(1) as f64),
+                |v| {
+                    // The clip's stored rate, the generation rate standing in
+                    // while nothing is known — the one helper.
+                    let fps = clip_fps.map(|f| f as f64).unwrap_or(IMPACT_VIDEO_FPS as f64);
+                    format!(
+                        "{:.2} s into the clip",
+                        crate::launch_monitor::mlm2pro::riff::impact_vision_secs(v as f64, fps)
+                    )
+                },
             ),
         );
         row(
