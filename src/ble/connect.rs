@@ -342,7 +342,12 @@ impl BleLink for BleLinkPeripheral<'_> {
             let mac = self.0.address().into_inner();
             let task = tokio::task::spawn_blocking(move || super::win_diag::probe_blocking(mac));
             let limit = super::win_diag::PROBE_LIMIT + Duration::from_secs(1);
-            let probe = match timeout(limit, task).await {
+            let rssi = timeout(Duration::from_secs(1), self.0.properties())
+                .await
+                .ok()
+                .and_then(|r| r.ok().flatten())
+                .and_then(|p| p.rssi);
+            let mut probe = match timeout(limit, task).await {
                 Ok(Ok(probe)) => probe,
                 Ok(Err(e)) => super::win_diag::Probe {
                     note: Some(format!("probe failed: {e}")),
@@ -353,6 +358,7 @@ impl BleLink for BleLinkPeripheral<'_> {
                     ..Default::default()
                 },
             };
+            probe.rssi = rssi;
             Some(super::win_diag::failure_line(what, elapsed_ms, &probe))
         })
     }

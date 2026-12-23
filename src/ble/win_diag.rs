@@ -28,6 +28,8 @@ pub struct Probe {
     pub is_paired: Option<bool>,
     pub can_pair: Option<bool>,
     pub protection_level: Option<String>,
+    /// The last advertisement's signal strength (dBm), from btleplug.
+    pub rssi: Option<i16>,
     /// Why part of the probe is missing (lookup failure, timeout).
     pub note: Option<String>,
 }
@@ -43,7 +45,7 @@ pub fn failure_line(attempt: &str, elapsed_ms: u128, probe: &Probe) -> String {
         .map_or(String::new(), |b| format!(" (protocol error 0x{b:02X})"));
     let mut line = format!(
         "BLE Windows diagnostic ({attempt}, failed after {elapsed_ms} ms): GATT services call {}{protocol}, \
-         services {}, connection {}, address type {}, paired {}, can pair {}, protection {}",
+         services {}, connection {}, address type {}, paired {}, can pair {}, protection {}, last RSSI {}",
         opt(&probe.gatt_status),
         opt(&probe.services),
         opt(&probe.connection),
@@ -51,6 +53,7 @@ pub fn failure_line(attempt: &str, elapsed_ms: u128, probe: &Probe) -> String {
         opt(&probe.is_paired),
         opt(&probe.can_pair),
         opt(&probe.protection_level),
+        probe.rssi.map_or_else(|| "?".to_string(), |r| format!("{r} dBm")),
     );
     if let Some(note) = &probe.note {
         line.push_str(&format!("; {note}"));
@@ -179,6 +182,7 @@ mod tests {
             is_paired: Some(false),
             can_pair: Some(true),
             protection_level: Some("Default".into()),
+            rssi: Some(-62),
             note: None,
         };
         let line = failure_line("attempt 1", 265, &probe);
@@ -192,6 +196,7 @@ mod tests {
             "paired false",
             "can pair true",
             "protection Default",
+            "last RSSI -62 dBm",
         ] {
             assert!(line.contains(part), "{part} in {line}");
         }
