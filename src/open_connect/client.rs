@@ -661,10 +661,13 @@ fn handle_incoming_gspro_message(
     let now = Instant::now();
     // A 200 acks a shot only while a shot awaits its answer: a 200 that
     // answers a status message must not clear the armed bookkeeping, stamp
-    // the shot time or forget the remembered simulator ready.
+    // the shot time or forget the remembered simulator ready — nor open the
+    // status gate before the shot's own answer. An error answer (5xx) always
+    // counts: it may be the shot's, and marking it when nothing waits is
+    // harmless.
     let awaiting_shot = ctx.read_ui(|ui| ui.shot_gate.awaiting());
 
-    if response.code == 200 || response.code >= 500 {
+    if response.code >= 500 || (response.code == 200 && awaiting_shot) {
         ctx.update_ui(|ui| ui.shot_gate.answered(now));
     }
     if response.code == 202 {
