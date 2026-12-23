@@ -1547,6 +1547,10 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   position: absolute;
   inset: 0;
   width: 100%;
+  /* The plain row rule caps a select at 62%: the overlay must cover the
+     whole row, or the value and the chevron on the right do nothing. */
+  max-width: none;
+  min-width: 0;
   height: 100%;
   opacity: 0;
   border: 0;
