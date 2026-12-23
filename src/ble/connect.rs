@@ -275,6 +275,18 @@ trait BleLink {
     fn discover_services(&self) -> Pin<Box<dyn Future<Output = btleplug::Result<()>> + Send + '_>>;
     /// The characteristics known from the discovery calls so far.
     fn known_characteristics(&self) -> Vec<Uuid>;
+    /// Windows only: the diagnostic line once per connect (radio, USB link).
+    fn preflight_diagnostic(&self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(async { None })
+    }
+    /// Windows only: the diagnostic line for a failed connect call.
+    fn failure_diagnostic(
+        &self,
+        _what: &'static str,
+        _elapsed_ms: u128,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(async { None })
+    }
 }
 
 /// [`BleLink`] over a real [`Peripheral`], applying the timeouts this module
@@ -305,6 +317,44 @@ impl BleLink for BleLinkPeripheral<'_> {
 
     fn known_characteristics(&self) -> Vec<Uuid> {
         self.0.characteristics().into_iter().map(|c| c.uuid).collect()
+    }
+
+    #[cfg(windows)]
+    fn preflight_diagnostic(&self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(async move {
+            let task = tokio::task::spawn_blocking(super::win_diag::preflight);
+            let limit = super::win_diag::PROBE_LIMIT + Duration::from_secs(1);
+            match timeout(limit, task).await {
+                Ok(Ok(line)) => Some(line),
+                Ok(Err(e)) => Some(format!("BLE Windows diagnostic: preflight failed: {e}")),
+                Err(_) => Some("BLE Windows diagnostic: preflight timed out".to_string()),
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    fn failure_diagnostic(
+        &self,
+        what: &'static str,
+        elapsed_ms: u128,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+        Box::pin(async move {
+            let mac = self.0.address().into_inner();
+            let task = tokio::task::spawn_blocking(move || super::win_diag::probe_blocking(mac));
+            let limit = super::win_diag::PROBE_LIMIT + Duration::from_secs(1);
+            let probe = match timeout(limit, task).await {
+                Ok(Ok(probe)) => probe,
+                Ok(Err(e)) => super::win_diag::Probe {
+                    note: Some(format!("probe failed: {e}")),
+                    ..Default::default()
+                },
+                Err(_) => super::win_diag::Probe {
+                    note: Some("probe timed out".to_string()),
+                    ..Default::default()
+                },
+            };
+            Some(super::win_diag::failure_line(what, elapsed_ms, &probe))
+        })
     }
 }
 
@@ -529,6 +579,11 @@ async fn connect_awaited<L: BleLink>(
     attempt: usize,
     limit: Duration,
 ) -> Result<()> {
+    if attempt == 1 {
+        if let Some(line) = p.preflight_diagnostic().await {
+            logger.info(line);
+        }
+    }
     let start = Instant::now();
     match timeout(limit, p.connect()).await {
         Ok(Ok(())) => {
@@ -543,6 +598,12 @@ async fn connect_awaited<L: BleLink>(
                 "BLE: connect attempt {attempt}: {first} after {} ms - closing the link and trying once more",
                 start.elapsed().as_millis()
             ));
+            if let Some(line) = p
+                .failure_diagnostic("first attempt", start.elapsed().as_millis())
+                .await
+            {
+                logger.warn(line);
+            }
             let _ = timeout(CALL_TIMEOUT, p.disconnect()).await;
             sleep(SETTLE_DELAY).await;
             match timeout(limit, p.connect()).await {
@@ -554,6 +615,12 @@ async fn connect_awaited<L: BleLink>(
                     Ok(())
                 }
                 Ok(Err(second)) => {
+                    if let Some(line) = p
+                        .failure_diagnostic("retry", start.elapsed().as_millis())
+                        .await
+                    {
+                        logger.warn(line);
+                    }
                     Err(second).context(format!("could not connect (first attempt: {first})"))
                 }
                 Err(_) => bail!("timed out connecting (retry)"),

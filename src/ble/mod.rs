@@ -11,6 +11,8 @@ pub mod filter;
 mod gatt;
 mod pair_agent;
 mod scan;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod win_diag;
 
 pub use bond::{pair_ble_device, requires_encryption, PairOutcome, PAIR_HINT};
 #[allow(unused_imports)]
