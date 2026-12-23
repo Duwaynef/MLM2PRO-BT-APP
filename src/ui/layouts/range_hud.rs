@@ -55,7 +55,7 @@ fn strip(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 trace_warning(app, ctx, ui, state);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    bar_window_buttons(app, ctx, ui);
+                    bar_window_buttons_reserve(app, ui);
                     toggle(app, ui, "Settings", Drawer::Settings);
                     if ui
                         .add(
@@ -89,6 +89,7 @@ fn strip(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 });
             });
         });
+    bar_window_buttons_area(app, ctx);
 }
 
 /// The giant numbers, six large stat tiles and the flight arc.

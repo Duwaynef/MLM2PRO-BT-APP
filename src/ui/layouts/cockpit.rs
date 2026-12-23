@@ -11,17 +11,14 @@ const RAIL_WIDTH: f32 = 188.0;
 pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
     if app.hide_title_bar {
         egui::TopBottomPanel::top("cockpit_chrome")
-            .exact_height(34.0)
-            .frame(bar_frame(ctx))
+            .exact_height(window_chrome::CAPTION_BAR_HEIGHT)
+            .show_separator_line(false)
+            .frame(chrome_bar_frame(ctx))
             .show(ctx, |ui| {
-                bar_drag(app, ctx, ui);
-                ui.horizontal(|ui| {
-                    bar_leading_space(app, ui);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        bar_window_buttons(app, ctx, ui);
-                    });
-                });
+                let bar_rect = ui.max_rect();
+                bar_drag_rect(app, ctx, ui, bar_rect);
+                bar_leading_space(app, ui);
+                bar_window_buttons(app, ctx, ui);
             });
     }
     let palette = theme::Palette::of(ctx);

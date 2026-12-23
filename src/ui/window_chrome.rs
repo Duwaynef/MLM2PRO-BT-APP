@@ -1,31 +1,30 @@
-//! The main window's own title bar — the Settings "Hide the title bar"
-//! switch.
+//! The windows' own title bar — the Settings "Hide the title bar" switch.
 //!
-//! With the setting on, the main window is opened without the system
-//! decorations on Windows and Linux: its top bar draws the minimize,
-//! maximize/restore and close buttons at the right end, the empty bar space
-//! drags the window, a double click there maximizes or restores it, and the
-//! window resizes from every edge and corner. On macOS the native frame and
-//! its traffic lights stay: the title hides, the title bar turns transparent
-//! and the content view fills the window, so the traffic lights sit inside
-//! the app's top bar and the bar keeps the space they need at its left.
+//! With the setting on, windows are opened without system decorations on
+//! Windows and Linux: their top bar draws Windows 11-style minimize,
+//! maximize/restore and close buttons flush at the top-right corner, the
+//! empty bar space drags the window, a double click there maximizes or
+//! restores it, and the window resizes from every edge and corner. On macOS
+//! the native frame and its traffic lights stay: the title hides, the title
+//! bar turns transparent and the content view fills the window, so the
+//! traffic lights sit inside the app's top bar and the bar keeps the space
+//! they need at its left.
 //!
-//! Only the main window is affected — every other window keeps its title bar.
-//! The setting applies after restarting the app: the window is already open
-//! with the chrome it was opened with, so the shell remembers the value it
-//! started with and a change waits for the next start.
+//! For the main window the setting applies after restarting the app (its
+//! native viewport is already open). Sub-windows are created when opened and
+//! pick up the live setting on open.
 //!
-//! The close button runs the very same close handling as the system close
-//! button: it raises the flag [`super::AppShell::chrome_close_pressed`], and
-//! the shell's update treats it exactly like a close request from the window
-//! manager — the unsaved-text question first, the close after.
+//! On the main window, the close button runs the very same close handling as
+//! the system close button: it raises [`super::AppShell::chrome_close_pressed`].
+//! On sub-windows, it returns the same close signal as `close_requested()` so
+//! each window runs its existing close teardown.
 
 use eframe::egui;
 
 use super::{theme, AppShell};
 
-/// The top bar's own frame margin, shared by the bar and the drag rect: the
-/// drag rect is the whole bar, margins included.
+/// The top bar's own frame margin, shared by taller bars (Classic, Range HUD)
+/// and their drag rect.
 pub const BAR_MARGIN: egui::Margin = egui::Margin {
     left: 14,
     right: 14,
@@ -44,9 +43,75 @@ pub const EDGE: f32 = 6.0;
 /// so the app's own buttons never sit under them.
 pub const MACOS_TRAFFIC_LIGHTS: f32 = 78.0;
 
-/// The width of one of the three window buttons; the gap between them is the
-/// bar's own item spacing.
-pub const BUTTON_SIZE: f32 = 28.0;
+/// Standard Windows 11 title-bar height, in points.
+pub const CAPTION_BAR_HEIGHT: f32 = 32.0;
+
+/// Width of one Windows 11 caption button (Minimize / Maximize / Close).
+pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+
+/// Total width reserved for the three flush caption buttons.
+pub const CAPTION_BUTTONS_WIDTH: f32 = CAPTION_BUTTON_WIDTH * 3.0;
+
+fn hide_title_bar_live_id() -> egui::Id {
+    egui::Id::new("chrome_hide_title_bar_live")
+}
+
+fn sub_window_hide_id(viewport_id: egui::ViewportId) -> egui::Id {
+    viewport_id.0.with("chrome_hide_title_bar")
+}
+
+/// Record the live "Hide the title bar" setting so newly opened sub-windows
+/// honour it immediately.
+pub fn set_hide_title_bar(ctx: &egui::Context, hide: bool) {
+    ctx.data_mut(|d| d.insert_temp(hide_title_bar_live_id(), hide));
+}
+
+/// The live "Hide the title bar" setting recorded on `ctx`.
+pub fn hide_title_bar_live(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(hide_title_bar_live_id()))
+        .unwrap_or(false)
+}
+
+/// Latch "Hide the title bar" for a sub-window on its first frame so toggling
+/// the setting applies to windows opened after the change without flipping an
+/// already-open window's decorations mid-life.
+pub fn sub_window_hide_title_bar(
+    parent_ctx: &egui::Context,
+    viewport_id: egui::ViewportId,
+    first: bool,
+) -> bool {
+    let key = sub_window_hide_id(viewport_id);
+    if first {
+        let live = hide_title_bar_live(parent_ctx);
+        parent_ctx.data_mut(|d| d.insert_temp(key, live));
+        live
+    } else {
+        parent_ctx
+            .data(|d| d.get_temp::<bool>(key))
+            .unwrap_or_else(|| hide_title_bar_live(parent_ctx))
+    }
+}
+
+/// Forget a closed sub-window's latched "Hide the title bar" value so its
+/// next open picks up the current setting.
+pub fn clear_sub_window_hide_title_bar(
+    parent_ctx: &egui::Context,
+    viewport_id: egui::ViewportId,
+) {
+    parent_ctx.data_mut(|d| d.remove::<bool>(sub_window_hide_id(viewport_id)));
+}
+
+/// The three caption button rects stored for tests (Minimize, Maximize, Close).
+#[cfg(test)]
+pub fn button_rects(ctx: &egui::Context, viewport_id: egui::ViewportId) -> Option<[egui::Rect; 3]> {
+    ctx.data(|d| d.get_temp(egui::Id::new(("window_button_rects", viewport_id))))
+}
+
+/// The draggable title-bar rect stored for tests.
+#[cfg(test)]
+pub fn drag_rect(ctx: &egui::Context, viewport_id: egui::ViewportId) -> Option<egui::Rect> {
+    ctx.data(|d| d.get_temp(egui::Id::new(("titlebar_drag_rect", viewport_id))))
+}
 
 /// Whether the app draws the window buttons itself: Windows and Linux. macOS
 /// keeps its native traffic lights inside the bar.
@@ -149,21 +214,55 @@ impl Edge {
 }
 
 /// The top bar's drag and double-click handling, for the frameless main
-/// window. Call at the very start of the top bar's panel, before any of its
-/// widgets: the interact rect covers the whole bar — margins included — and
-/// sits behind every widget of it, so a press on empty bar space drags the
-/// window while a press on a button stays the button's.
+/// window with [`BAR_MARGIN`] (Classic, Range HUD). Call at the very start of
+/// the top bar's panel, before any of its widgets: the interact rect covers
+/// the bar's full width and height (excluding the top-right caption buttons)
+/// and sits behind every widget of it, so a press on empty bar space drags
+/// the window while a press on a button stays the button's.
 pub fn bar_interactions(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui) {
-    let content = ui.min_rect();
+    let inner = ui.max_rect();
     let bar_rect = egui::Rect::from_min_max(
-        content.min - egui::vec2(BAR_MARGIN.left as f32, BAR_MARGIN.top as f32),
-        content.max + egui::vec2(BAR_MARGIN.right as f32, BAR_MARGIN.bottom as f32),
+        inner.min - egui::vec2(BAR_MARGIN.left as f32, BAR_MARGIN.top as f32),
+        inner.max + egui::vec2(BAR_MARGIN.right as f32, BAR_MARGIN.bottom as f32),
     );
-    let resp = ui.interact(
-        bar_rect,
+    bar_interactions_rect(app, ctx, ui, bar_rect);
+}
+
+/// The top bar's drag and double-click handling for an explicit `bar_rect`
+/// (used by zero-margin 32 px bars like Cockpit and Canvas).
+pub fn bar_interactions_rect(
+    app: &mut AppShell,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    bar_rect: egui::Rect,
+) {
+    let drag_rect = egui::Rect::from_min_max(
+        bar_rect.min,
+        egui::pos2(
+            (bar_rect.max.x - CAPTION_BUTTONS_WIDTH).max(bar_rect.min.x),
+            bar_rect.max.y,
+        ),
+    );
+    drag_region(
+        ctx,
+        ui,
         egui::Id::new("titlebar_drag"),
-        egui::Sense::click_and_drag(),
+        drag_rect,
+        &mut app.chrome_drag_grab,
     );
+}
+
+fn drag_region(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    drag_rect: egui::Rect,
+    grab_slot: &mut Option<egui::Vec2>,
+) {
+    let vp_id = ctx.viewport_id();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("titlebar_drag_rect", vp_id)), drag_rect));
+
+    let resp = ui.interact(drag_rect, id, egui::Sense::click_and_drag());
 
     // The drag: the window follows the pointer through the window's own place
     // commands. The grab is the offset of the pointer from the window's outer
@@ -176,41 +275,31 @@ pub fn bar_interactions(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::
     // could never see its second click. It is the Wayland fallback below —
     // sent once the drag has begun, where the client cannot place its own
     // window at all and a double click never moves far enough to send it.
-    // (And the commands are sent outside every `data` closure: the context
-    // lock is one and the same, and holding it across a command deadlocks
-    // the thread.)
     let down = resp.is_pointer_button_down_on();
-    if down && app.chrome_drag_grab.is_none() {
-        app.chrome_drag_grab = grab_offset(ctx);
+    if down && grab_slot.is_none() {
+        *grab_slot = grab_offset(ctx);
     } else if !down {
-        // The button is up: the next press grabs anew.
-        app.chrome_drag_grab = None;
+        *grab_slot = None;
     }
     if resp.drag_started() && on_wayland() {
-        // Wayland: the client cannot place its own toplevel — winit no-ops
-        // `set_outer_position` there ("Not possible on Wayland") — so the
-        // compositor moves it instead: the interactive move starts once the
-        // drag has begun. A double click never moves, so this never sees the
-        // clicks of one, and the grab goes: the window's place is no longer
-        // ours to command.
-        app.chrome_drag_grab = None;
+        *grab_slot = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
     if resp.dragged() {
-        if let Some(grab) = app.chrome_drag_grab {
+        if let Some(grab) = *grab_slot {
             if let Some(pos) = drag_target(ctx, grab) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
             }
         }
     }
     if resp.drag_stopped() {
-        app.chrome_drag_grab = None;
+        *grab_slot = None;
     }
 
     // A double click on the empty bar maximizes or restores, like the system
     // title bar's.
     if resp.double_clicked() {
-        app.chrome_drag_grab = None;
+        *grab_slot = None;
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
@@ -240,71 +329,295 @@ fn drag_target(ctx: &egui::Context, grab: egui::Vec2) -> Option<egui::Pos2> {
     })
 }
 
-/// The three window buttons at the right end of the top bar. Call inside the
-/// toolbar's right-aligned group, before its other buttons: added first in
-/// the right-to-left group they sit at the very right, and the group's
-/// measured width — which the chips size themselves against — includes them,
-/// so the chips keep their own space.
-pub fn window_buttons(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui) {
-    // Added rightmost first: close, maximize, minimize — the bar reads
-    // minimize, maximize, close from left to right, like the system's.
-    let close = button(ui, "titlebar_close");
-    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    let max_label = if maximized { "Restore" } else { "Maximize" };
-    let max = button(ui, "titlebar_maximize");
-    let min = button(ui, "titlebar_minimize");
-    let rects = [min.rect, max.rect, close.rect];
+/// Actions returned by [`draw_caption_buttons`].
+#[derive(Debug, Clone, Copy, Default)]
+struct CaptionAction {
+    minimize: bool,
+    toggle_maximize: bool,
+    close: bool,
+}
 
-    if close.on_hover_text("Close").clicked() {
-        // The system close button's own path: the shell's update asks about
-        // unsaved text and closes when there is none, exactly as it does for
-        // a close request from the window manager.
+/// The three Windows 11-style caption buttons flush in the top-right corner
+/// of a 32 px zero-margin bar (Cockpit, Canvas).
+pub fn window_buttons(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui) {
+    let top_right = egui::pos2(ctx.screen_rect().max.x, ctx.screen_rect().min.y);
+    let action = draw_caption_buttons(ctx, ui, top_right);
+    apply_main_caption_action(app, ctx, action);
+}
+
+/// The three Windows 11-style caption buttons rendered flush in the
+/// top-right corner of the window, independent of any panel margin or
+/// horizontal scroll (Classic, Range HUD).
+pub fn caption_buttons_area(app: &mut AppShell, ctx: &egui::Context) {
+    let screen = ctx.screen_rect();
+    let area_pos = egui::pos2(screen.max.x - CAPTION_BUTTONS_WIDTH, screen.min.y);
+    let top_right = egui::pos2(screen.max.x, screen.min.y);
+    let mut action = CaptionAction::default();
+    egui::Area::new(egui::Id::new("window_caption_buttons"))
+        .fixed_pos(area_pos)
+        .default_size(egui::vec2(CAPTION_BUTTONS_WIDTH, CAPTION_BAR_HEIGHT))
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            action = draw_caption_buttons(ctx, ui, top_right);
+        });
+    apply_main_caption_action(app, ctx, action);
+}
+
+fn apply_main_caption_action(app: &mut AppShell, ctx: &egui::Context, action: CaptionAction) {
+    if action.close {
         app.chrome_close_pressed = true;
     }
-    if max.on_hover_text(max_label).clicked() {
+    if action.toggle_maximize {
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
-    if min.on_hover_text("Minimize").clicked() {
+    if action.minimize {
         app.minimize_main_window(ctx);
     }
+}
 
-    let color = ctx.style().visuals.strong_text_color();
+/// Shared title bar for every sub-window when "Hide the title bar" is enabled.
+/// Returns `true` when the user clicked the Close caption button, so the
+/// caller closes the viewport through its normal OS close path.
+pub fn sub_window_title_bar(
+    vp_ctx: &egui::Context,
+    viewport_id: egui::ViewportId,
+    title: &str,
+) -> bool {
+    let palette = theme::Palette::of(vp_ctx);
+    let focused = vp_ctx.input(|i| i.viewport().focused.unwrap_or(true));
+    let mut close_clicked = false;
+    let bar_id = viewport_id.0.with("chrome_bar");
+
+    egui::TopBottomPanel::top(bar_id)
+        .exact_height(CAPTION_BAR_HEIGHT)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(palette.panel)
+                .inner_margin(egui::Margin::ZERO),
+        )
+        .show(vp_ctx, |ui| {
+            let bar_rect = ui.max_rect();
+            if draws_window_buttons() {
+                let drag_rect = egui::Rect::from_min_max(
+                    bar_rect.min,
+                    egui::pos2(
+                        (bar_rect.max.x - CAPTION_BUTTONS_WIDTH).max(bar_rect.min.x),
+                        bar_rect.max.y,
+                    ),
+                );
+                let grab_key = viewport_id.0.with("chrome_drag_grab");
+                let mut grab = vp_ctx.data(|d| d.get_temp::<Option<egui::Vec2>>(grab_key)).flatten();
+                drag_region(
+                    vp_ctx,
+                    ui,
+                    viewport_id.0.with("titlebar_drag"),
+                    drag_rect,
+                    &mut grab,
+                );
+                vp_ctx.data_mut(|d| {
+                    if let Some(g) = grab {
+                        d.insert_temp(grab_key, Some(g));
+                    } else {
+                        d.remove::<Option<egui::Vec2>>(grab_key);
+                    }
+                });
+
+                // Title text on the left (small / weak, dimmed when unfocused).
+                let title_color = if focused { palette.muted } else { theme::mix(palette.panel, palette.muted, 0.7) };
+                let title_rect = egui::Rect::from_min_max(
+                    egui::pos2(bar_rect.min.x + 12.0, bar_rect.min.y),
+                    egui::pos2(drag_rect.max.x - 8.0, bar_rect.max.y),
+                );
+                if title_rect.is_positive() {
+                    let clipped = ui.painter().with_clip_rect(title_rect);
+                    clipped.text(
+                        egui::pos2(title_rect.min.x, title_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        title,
+                        egui::FontId::proportional(12.0),
+                        title_color,
+                    );
+                }
+
+                // Flush top-right caption buttons.
+                let top_right = egui::pos2(bar_rect.max.x, bar_rect.min.y);
+                let action = draw_caption_buttons(vp_ctx, ui, top_right);
+                if action.close {
+                    close_clicked = true;
+                }
+                if action.toggle_maximize {
+                    let maximized = vp_ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if action.minimize {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            } else {
+                // macOS: keep native traffic lights at left, show title.
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(MACOS_TRAFFIC_LIGHTS);
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(12.0)
+                            .color(palette.muted),
+                    );
+                });
+            }
+
+            // Subtle bottom hairline under the title bar.
+            ui.painter().line_segment(
+                [
+                    egui::pos2(bar_rect.min.x, bar_rect.max.y - 0.5),
+                    egui::pos2(bar_rect.max.x, bar_rect.max.y - 0.5),
+                ],
+                egui::Stroke::new(1.0_f32, border_color(&palette, focused)),
+            );
+        });
+
+    close_clicked
+}
+
+/// Draw the three flush 46×32 Windows 11 caption buttons ending at `top_right`
+/// (order left→right: Minimize, Maximize/Restore, Close).
+fn draw_caption_buttons(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    top_right: egui::Pos2,
+) -> CaptionAction {
+    let palette = theme::Palette::of(ctx);
+    let (maximized, focused) = ctx.input(|i| {
+        let v = i.viewport();
+        (v.maximized.unwrap_or(false), v.focused.unwrap_or(true))
+    });
+
+    let close_rect = egui::Rect::from_min_size(
+        egui::pos2(top_right.x - CAPTION_BUTTON_WIDTH, top_right.y),
+        egui::vec2(CAPTION_BUTTON_WIDTH, CAPTION_BAR_HEIGHT),
+    );
+    let max_rect = egui::Rect::from_min_size(
+        egui::pos2(close_rect.min.x - CAPTION_BUTTON_WIDTH, top_right.y),
+        egui::vec2(CAPTION_BUTTON_WIDTH, CAPTION_BAR_HEIGHT),
+    );
+    let min_rect = egui::Rect::from_min_size(
+        egui::pos2(max_rect.min.x - CAPTION_BUTTON_WIDTH, top_right.y),
+        egui::vec2(CAPTION_BUTTON_WIDTH, CAPTION_BAR_HEIGHT),
+    );
+    let rects = [min_rect, max_rect, close_rect];
+
+    let vp_id = ctx.viewport_id();
+    let min_resp = ui.interact(
+        min_rect,
+        egui::Id::new(("titlebar_minimize", vp_id)),
+        egui::Sense::click(),
+    );
+    let max_resp = ui.interact(
+        max_rect,
+        egui::Id::new(("titlebar_maximize", vp_id)),
+        egui::Sense::click(),
+    );
+    let close_resp = ui.interact(
+        close_rect,
+        egui::Id::new(("titlebar_close", vp_id)),
+        egui::Sense::click(),
+    );
+
+    let max_label = if maximized { "Restore" } else { "Maximize" };
+    let min_action = min_resp.clone().on_hover_text("Minimize").clicked();
+    let max_action = max_resp.clone().on_hover_text(max_label).clicked();
+    let close_action = close_resp.clone().on_hover_text("Close").clicked();
+
+    let glyph_rest = if focused { palette.text } else { palette.muted };
     let painter = ui.painter();
-    draw_window_button_icon(painter, rects[0], color, WindowButtonIcon::Minimize);
-    draw_window_button_icon(
-        painter,
-        rects[1],
-        color,
+
+    let paint_btn = |rect: egui::Rect,
+                     resp: &egui::Response,
+                     is_close: bool,
+                     icon: WindowButtonIcon| {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let fill = if is_close {
+            if pressed {
+                Some(palette.caption_close_pressed)
+            } else if hovered {
+                Some(palette.caption_close_hover)
+            } else {
+                None
+            }
+        } else if pressed {
+            Some(palette.caption_pressed)
+        } else if hovered {
+            Some(palette.caption_hover)
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        }
+        let icon_color = if is_close && (hovered || pressed) {
+            palette.on_caption_close
+        } else {
+            glyph_rest
+        };
+        if palette.high_contrast && (hovered || pressed) {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(
+                    1.0_f32,
+                    if is_close {
+                        palette.on_caption_close
+                    } else {
+                        palette.border
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+        draw_window_button_icon(painter, rect, icon_color, icon);
+    };
+
+    paint_btn(min_rect, &min_resp, false, WindowButtonIcon::Minimize);
+    paint_btn(
+        max_rect,
+        &max_resp,
+        false,
         if maximized {
             WindowButtonIcon::Restore
         } else {
             WindowButtonIcon::Maximize
         },
     );
-    draw_window_button_icon(painter, rects[2], color, WindowButtonIcon::Close);
+    paint_btn(close_rect, &close_resp, true, WindowButtonIcon::Close);
 
     // Where they were drawn, for the tests to click.
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("window_button_rects"), rects));
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(("window_button_rects", vp_id)), rects);
+        if vp_id == egui::ViewportId::ROOT {
+            d.insert_temp(egui::Id::new("window_button_rects"), rects);
+        }
+    });
+
+    CaptionAction {
+        minimize: min_action,
+        toggle_maximize: max_action,
+        close: close_action,
+    }
 }
 
-fn button(ui: &mut egui::Ui, id: &str) -> egui::Response {
-    ui.push_id(egui::Id::new(id), |ui| {
-        ui.add(
-            theme::toolbar_button("", None).min_size(egui::vec2(BUTTON_SIZE, theme::TOOLBAR_HEIGHT)),
-        )
-    })
-    .inner
-}
-
-/// The glyph of one of the three window buttons, centred in `rect`: the same
-/// drawing style as [`theme::draw_power_icon`] — the egui font has no glyphs
-/// for them.
+/// The glyph of one of the three window buttons, centred in `rect`: Windows 11
+/// thin 10×10 px, 1 px pixel-aligned strokes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowButtonIcon {
     Minimize,
     Maximize,
     Restore,
     Close,
+}
+
+fn snap_half(v: f32) -> f32 {
+    v.floor() + 0.5
 }
 
 pub fn draw_window_button_icon(
@@ -314,51 +627,57 @@ pub fn draw_window_button_icon(
     icon: WindowButtonIcon,
 ) {
     let c = rect.center();
-    let stroke = egui::Stroke::new(1.8_f32, color);
+    let stroke = egui::Stroke::new(1.0_f32, color);
+    let half = 5.0_f32;
     match icon {
         WindowButtonIcon::Minimize => {
-            // A low horizontal bar, like the system's.
-            let w = rect.height() * 0.30;
-            let y = c.y + rect.height() * 0.16;
-            painter.line_segment([egui::pos2(c.x - w, y), egui::pos2(c.x + w, y)], stroke);
+            let y = snap_half(c.y);
+            painter.line_segment(
+                [
+                    egui::pos2((c.x - half).round(), y),
+                    egui::pos2((c.x + half).round(), y),
+                ],
+                stroke,
+            );
         }
         WindowButtonIcon::Maximize => {
-            // A square outline.
-            let s = rect.height() * 0.28;
+            let min = egui::pos2(snap_half(c.x - half), snap_half(c.y - half));
+            let max = egui::pos2(snap_half(c.x + half), snap_half(c.y + half));
             painter.rect_stroke(
-                egui::Rect::from_center_size(c, egui::vec2(s * 2.0, s * 2.0)),
-                egui::CornerRadius::same(1),
+                egui::Rect::from_min_max(min, max),
+                egui::CornerRadius::ZERO,
                 stroke,
                 egui::StrokeKind::Middle,
             );
         }
         WindowButtonIcon::Restore => {
-            // Two offset square outlines: the window behind, the one in front.
-            let s = rect.height() * 0.21;
+            // Front square (8×8, lower-left) and back square's visible top/right L (upper-right).
+            let fx0 = snap_half(c.x - half);
+            let fy0 = snap_half(c.y - half + 2.0);
+            let fx1 = snap_half(c.x + half - 2.0);
+            let fy1 = snap_half(c.y + half);
             painter.rect_stroke(
-                egui::Rect::from_center_size(
-                    c + egui::vec2(-s * 0.5, s * 0.5),
-                    egui::vec2(s * 1.8, s * 1.8),
-                ),
-                egui::CornerRadius::same(1),
+                egui::Rect::from_min_max(egui::pos2(fx0, fy0), egui::pos2(fx1, fy1)),
+                egui::CornerRadius::ZERO,
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            painter.rect_stroke(
-                egui::Rect::from_center_size(
-                    c + egui::vec2(s * 0.5, -s * 0.5),
-                    egui::vec2(s * 1.8, s * 1.8),
-                ),
-                egui::CornerRadius::same(1),
-                stroke,
-                egui::StrokeKind::Middle,
-            );
+            let bx0 = fx0 + 2.0;
+            let by0 = fy0 - 2.0;
+            let bx1 = fx1 + 2.0;
+            let by1 = fy1 - 2.0;
+            painter.line_segment([egui::pos2(bx0, by0), egui::pos2(bx0, fy0)], stroke);
+            painter.line_segment([egui::pos2(bx0, by0), egui::pos2(bx1, by0)], stroke);
+            painter.line_segment([egui::pos2(bx1, by0), egui::pos2(bx1, by1)], stroke);
+            painter.line_segment([egui::pos2(fx1, by1), egui::pos2(bx1, by1)], stroke);
         }
         WindowButtonIcon::Close => {
-            // An X.
-            let s = rect.height() * 0.16;
-            painter.line_segment([c + egui::vec2(-s, -s), c + egui::vec2(s, s)], stroke);
-            painter.line_segment([c + egui::vec2(-s, s), c + egui::vec2(s, -s)], stroke);
+            let x0 = snap_half(c.x - half);
+            let y0 = snap_half(c.y - half);
+            let x1 = snap_half(c.x + half);
+            let y1 = snap_half(c.y + half);
+            painter.line_segment([egui::pos2(x0, y0), egui::pos2(x1, y1)], stroke);
+            painter.line_segment([egui::pos2(x0, y1), egui::pos2(x1, y0)], stroke);
         }
     }
 }
@@ -685,5 +1004,81 @@ mod tests {
         );
         assert_eq!(bar.min, egui::pos2(0.0, 0.0));
         assert_eq!(bar.max, egui::pos2(960.0, 54.0));
+    }
+
+    /// Caption button palette tokens are defined across every built-in theme,
+    /// dark/light mode, and contrast level, with readable close-hover glyphs.
+    #[test]
+    fn caption_tokens_follow_every_theme_and_contrast_level() {
+        use crate::settings::AppTheme;
+        for theme in AppTheme::ALL {
+            if !theme.is_builtin() {
+                continue;
+            }
+            for dark in [true, false] {
+                for level in theme::ContrastLevel::ALL {
+                    let p = theme::Palette::new(theme, dark, level);
+                    assert_ne!(
+                        p.caption_hover, p.panel,
+                        "{theme:?} dark={dark} {level:?}: hover must differ from panel"
+                    );
+                    assert_ne!(
+                        p.caption_pressed, p.panel,
+                        "{theme:?} dark={dark} {level:?}: pressed must differ from panel"
+                    );
+                    assert_ne!(
+                        p.caption_close_hover, p.caption_close_pressed,
+                        "{theme:?} dark={dark} {level:?}: close pressed must differ from hover"
+                    );
+                    let close_contrast = theme::contrast(p.caption_close_hover, p.on_caption_close);
+                    assert!(
+                        close_contrast >= 4.5,
+                        "{theme:?} dark={dark} {level:?}: close glyph contrast {close_contrast:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Windows 11 caption button glyphs use crisp 1 px strokes.
+    #[test]
+    fn caption_icons_use_one_pixel_strokes() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(CAPTION_BUTTON_WIDTH, CAPTION_BAR_HEIGHT),
+        );
+        for icon in [
+            WindowButtonIcon::Minimize,
+            WindowButtonIcon::Maximize,
+            WindowButtonIcon::Restore,
+            WindowButtonIcon::Close,
+        ] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("icon_test"),
+                    ));
+                    draw_window_button_icon(&painter, rect, theme::Palette::of(ctx).text, icon);
+                },
+            );
+            assert!(!out.shapes.is_empty(), "{icon:?} drew nothing");
+            for s in out.shapes {
+                match s.shape {
+                    egui::epaint::Shape::LineSegment { stroke, .. } => {
+                        assert_eq!(stroke.width, 1.0, "{icon:?} stroke width");
+                    }
+                    egui::epaint::Shape::Rect(r) => {
+                        assert_eq!(r.stroke.width, 1.0, "{icon:?} stroke width");
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

@@ -156,6 +156,14 @@ pub(super) fn bar_frame(ctx: &egui::Context) -> egui::Frame {
         ))
 }
 
+/// The frame of a dedicated 32 px frameless title-bar strip (Cockpit, Canvas):
+/// zero margin so the Windows 11 caption buttons sit flush at the top-right.
+pub(super) fn chrome_bar_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::panel_fill(ctx))
+        .inner_margin(egui::Margin::ZERO)
+}
+
 /// The frameless window's bar: the empty space drags the window. Call first
 /// in the bar, before any widget.
 pub(super) fn bar_drag(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -164,11 +172,43 @@ pub(super) fn bar_drag(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::U
     }
 }
 
-/// The frameless window's own buttons, at the right end. Call first inside a
-/// right-to-left row.
+/// The frameless window's drag/double-click region for an explicit `bar_rect`
+/// (zero-margin 32 px bars).
+pub(super) fn bar_drag_rect(
+    app: &mut AppShell,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    bar_rect: egui::Rect,
+) {
+    if app.hide_title_bar && window_chrome::draws_window_buttons() {
+        window_chrome::bar_interactions_rect(app, ctx, ui, bar_rect);
+    }
+}
+
+/// The frameless window's own buttons, flush in the top-right corner of a
+/// 32 px zero-margin bar (Cockpit, Canvas).
 pub(super) fn bar_window_buttons(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui) {
     if app.hide_title_bar && window_chrome::draws_window_buttons() {
         window_chrome::window_buttons(app, ctx, ui);
+    }
+}
+
+/// Reserve room for the flush top-right caption buttons inside a taller
+/// padded toolbar (Range HUD).
+pub(super) fn bar_window_buttons_reserve(app: &AppShell, ui: &mut egui::Ui) {
+    if app.hide_title_bar && window_chrome::draws_window_buttons() {
+        ui.add_space(
+            (window_chrome::CAPTION_BUTTONS_WIDTH - window_chrome::BAR_MARGIN.right as f32)
+                .max(0.0),
+        );
+    }
+}
+
+/// Draw the frameless window's flush top-right caption buttons over a taller
+/// padded toolbar (Range HUD).
+pub(super) fn bar_window_buttons_area(app: &mut AppShell, ctx: &egui::Context) {
+    if app.hide_title_bar && window_chrome::draws_window_buttons() {
+        window_chrome::caption_buttons_area(app, ctx);
     }
 }
 

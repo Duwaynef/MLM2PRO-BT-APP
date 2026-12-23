@@ -73,6 +73,71 @@ pub struct Palette {
     pub good: egui::Color32,
     pub warning: egui::Color32,
     pub error: egui::Color32,
+    /// Windows 11-style caption button fills (top-right Minimize/Maximize/Close).
+    pub caption_hover: egui::Color32,
+    pub caption_pressed: egui::Color32,
+    pub caption_close_hover: egui::Color32,
+    pub caption_close_pressed: egui::Color32,
+    /// Glyph colour on `caption_close_hover` / `caption_close_pressed`.
+    pub on_caption_close: egui::Color32,
+}
+
+/// Windows 11 close-button hover red (#C42B1C).
+const CAPTION_CLOSE_RED: egui::Color32 = rgb(0xC42B1C);
+
+fn caption_tokens(
+    dark: bool,
+    high_contrast: bool,
+    panel: egui::Color32,
+    strong: egui::Color32,
+    hover: egui::Color32,
+    accent: egui::Color32,
+    error: egui::Color32,
+) -> (
+    egui::Color32,
+    egui::Color32,
+    egui::Color32,
+    egui::Color32,
+    egui::Color32,
+) {
+    let caption_hover = if high_contrast {
+        hover
+    } else {
+        mix(panel, strong, 0.09)
+    };
+    let caption_pressed = if high_contrast {
+        accent
+    } else {
+        mix(panel, strong, 0.16)
+    };
+    let caption_close_hover = if high_contrast {
+        error
+    } else {
+        mix(CAPTION_CLOSE_RED, error, 0.15)
+    };
+    let caption_close_pressed = if high_contrast {
+        mix(
+            error,
+            if dark {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::BLACK
+            },
+            0.22,
+        )
+    } else if dark {
+        mix(caption_close_hover, panel, 0.20)
+    } else {
+        mix(caption_close_hover, egui::Color32::BLACK, 0.14)
+    };
+    let on_caption_close = text_on(caption_close_hover);
+    (
+        caption_hover,
+        caption_pressed,
+        caption_close_hover,
+        caption_close_pressed,
+        on_caption_close,
+    )
 }
 
 const fn rgb(hex: u32) -> egui::Color32 {
@@ -138,7 +203,13 @@ impl Palette {
             good: colors.good,
             warning: colors.warning,
             error: colors.error,
+            caption_hover: egui::Color32::TRANSPARENT,
+            caption_pressed: egui::Color32::TRANSPARENT,
+            caption_close_hover: egui::Color32::TRANSPARENT,
+            caption_close_pressed: egui::Color32::TRANSPARENT,
+            on_caption_close: egui::Color32::WHITE,
         }
+        .with_caption_tokens()
     }
 
     /// The theme's own colours, exactly as the theme defines them.
@@ -249,7 +320,13 @@ impl Palette {
             good: OK,
             warning: WARN,
             error: DANGER,
+            caption_hover: egui::Color32::TRANSPARENT,
+            caption_pressed: egui::Color32::TRANSPARENT,
+            caption_close_hover: egui::Color32::TRANSPARENT,
+            caption_close_pressed: egui::Color32::TRANSPARENT,
+            on_caption_close: egui::Color32::WHITE,
         }
+        .with_caption_tokens()
     }
 
     /// Pure black/white surfaces and text; the theme only picks the accent.
@@ -300,7 +377,31 @@ impl Palette {
             good: OK,
             warning: WARN,
             error: DANGER,
+            caption_hover: egui::Color32::TRANSPARENT,
+            caption_pressed: egui::Color32::TRANSPARENT,
+            caption_close_hover: egui::Color32::TRANSPARENT,
+            caption_close_pressed: egui::Color32::TRANSPARENT,
+            on_caption_close: egui::Color32::WHITE,
         }
+        .with_caption_tokens()
+    }
+
+    fn with_caption_tokens(mut self) -> Self {
+        let (hover, pressed, close_hover, close_pressed, on_close) = caption_tokens(
+            self.dark,
+            self.high_contrast,
+            self.panel,
+            self.strong,
+            self.hover,
+            self.accent,
+            self.error,
+        );
+        self.caption_hover = hover;
+        self.caption_pressed = pressed;
+        self.caption_close_hover = close_hover;
+        self.caption_close_pressed = close_pressed;
+        self.on_caption_close = on_close;
+        self
     }
 
     /// The palette installed by [`apply`].
@@ -766,6 +867,7 @@ fn levelize(p: &mut Palette, level: ContrastLevel) {
         }
         ContrastLevel::Standard | ContrastLevel::High => {}
     }
+    *p = p.with_caption_tokens();
 }
 
 /// A state colour used as text at a contrast level, held to its floor: 3:1 at
@@ -913,7 +1015,13 @@ impl BaseColors {
             good: self.good,
             warning: self.warning,
             error: self.error,
+            caption_hover: egui::Color32::TRANSPARENT,
+            caption_pressed: egui::Color32::TRANSPARENT,
+            caption_close_hover: egui::Color32::TRANSPARENT,
+            caption_close_pressed: egui::Color32::TRANSPARENT,
+            on_caption_close: egui::Color32::WHITE,
         }
+        .with_caption_tokens()
     }
 }
 
@@ -1618,10 +1726,17 @@ pub fn show_window(
 ) -> bool {
     let mut still_open = true;
     let mut shown = false;
-    let builder = builder.with_transparent(false);
+    let already_frameless = builder.decorations == Some(false);
     let title = builder.title.clone().unwrap_or_default();
 
     let first = is_first_frame(parent_ctx, viewport_id);
+    let hide_title_bar = if already_frameless {
+        false
+    } else {
+        super::window_chrome::sub_window_hide_title_bar(parent_ctx, viewport_id, first)
+    };
+    let builder =
+        super::window_chrome::main_viewport(builder, hide_title_bar).with_transparent(false);
     if first {
         // Before it is created, so that a hang there shows in the log as well.
         crate::crash::log_info(&format!("Opening window \"{title}\""));
@@ -1646,16 +1761,30 @@ pub fn show_window(
                     vp_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 sync_zoom_factor(vp_ctx, scale_percent);
+                if hide_title_bar
+                    && super::window_chrome::sub_window_title_bar(vp_ctx, viewport_id, &title)
+                {
+                    still_open = false;
+                    return;
+                }
                 let bg = Palette::of(vp_ctx).surface;
                 egui::CentralPanel::default()
                     .frame(egui::Frame::central_panel(&vp_ctx.style()).fill(bg))
                     .show(vp_ctx, |ui| {
                         body(vp_ctx, ui);
                     });
+                if hide_title_bar && super::window_chrome::draws_window_buttons() {
+                    super::window_chrome::draw_window_border(vp_ctx);
+                    super::window_chrome::edge_resize_zones(vp_ctx);
+                }
             });
             content += content_started.elapsed();
         });
     });
+
+    if !still_open {
+        super::window_chrome::clear_sub_window_hide_title_bar(parent_ctx, viewport_id);
+    }
 
     match result {
         Ok(()) => {

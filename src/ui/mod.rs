@@ -1287,6 +1287,12 @@ impl eframe::App for AppShell {
 
         let nav_height = 54.0;
         let chrome_on = self.hide_title_bar;
+        // Propagate the live setting so newly opened sub-windows honour it
+        // immediately; the main window keeps `self.hide_title_bar` until restart.
+        window_chrome::set_hide_title_bar(
+            egui_ctx,
+            ui_state.settings.application_settings.hide_title_bar,
+        );
         let layout = ui_state.settings.application_settings.ui_layout;
         if layout == crate::settings::UiLayout::Classic {
         egui::TopBottomPanel::top("top_toolbar")
@@ -1493,15 +1499,16 @@ impl eframe::App for AppShell {
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                                    // The frameless main window's own window
-                                    // buttons, at the very right of the bar.
-                                    // Added first in the right-to-left group
-                                    // they sit at the right end, and the
-                                    // group's measured width — which the
-                                    // chips size themselves against —
-                                    // includes them.
+                                    // Reserve space for the flush top-right
+                                    // caption buttons (rendered outside the
+                                    // horizontal scroll area below so they
+                                    // stay pinned to the window corner).
                                     if chrome_on && window_chrome::draws_window_buttons() {
-                                        window_chrome::window_buttons(self, egui_ctx, ui);
+                                        ui.add_space(
+                                            (window_chrome::CAPTION_BUTTONS_WIDTH
+                                                - window_chrome::BAR_MARGIN.right as f32)
+                                                .max(0.0),
+                                        );
                                     }
 
                                     update_button(&self.ctx, ui, &ui_state);
@@ -1649,6 +1656,9 @@ impl eframe::App for AppShell {
                         });
                     });
             });
+            if chrome_on && window_chrome::draws_window_buttons() {
+                window_chrome::caption_buttons_area(self, egui_ctx);
+            }
         }
 
         if layout == crate::settings::UiLayout::Classic {
@@ -3168,6 +3178,8 @@ mod tests {
     struct Screen {
         size: Option<egui::Vec2>,
         windows: std::collections::BTreeMap<String, (egui::Vec2, Vec<Drawn>, Vec<Framed>)>,
+        /// Commands emitted by each child viewport on its last frame.
+        viewport_cmds: std::collections::HashMap<egui::ViewportId, Vec<egui::ViewportCommand>>,
         /// Input events the child viewports are drawn with: the fake window
         /// renderer builds its own RawInput per viewport, so a wheel or a
         /// pointer move a test wants inside one has to travel this far.
@@ -3204,6 +3216,12 @@ mod tests {
                 ..Default::default()
             };
             let output = ctx.run(input, |ctx| (window.viewport_ui_cb)(ctx));
+            if let Some(vp_out) = output.viewport_output.get(&id) {
+                screen
+                    .borrow_mut()
+                    .viewport_cmds
+                    .insert(id, vp_out.commands.clone());
+            }
             if let Some(size) = size {
                 let title = window.builder.title.clone().unwrap_or_default();
                 let drawn = (size, Drawn::all(&output), Framed::all(&output));
@@ -5090,6 +5108,22 @@ mod tests {
                 .map(|v| v.commands.clone())
                 .unwrap_or_default();
             self.cursor = output.platform_output.cursor_icon;
+            // A command a sub-window sends while its nested viewport run is
+            // in flight lands in this frame's outer output, not the nested
+            // one's: keep the non-root commands per viewport so a sub-window
+            // test can read what its own buttons sent.
+            let screen = self.screen.clone();
+            for (id, vp) in output.viewport_output.iter() {
+                if *id == egui::ViewportId::ROOT || vp.commands.is_empty() {
+                    continue;
+                }
+                screen
+                    .borrow_mut()
+                    .viewport_cmds
+                    .entry(*id)
+                    .or_default()
+                    .extend(vp.commands.iter().cloned());
+            }
         }
 
         /// The backend commands sent since the last drain.
@@ -5205,6 +5239,7 @@ mod tests {
             // entry (and its old content) behind forever and a test would
             // read the stale one.
             self.screen.borrow_mut().windows.clear();
+            self.screen.borrow_mut().viewport_cmds.clear();
             use_fake_windows(&self.egui_ctx, &self.failures, &self.empty, &self.screen);
             let (app, frame) = (&mut self.app, &mut self.frame);
             let size = self.screen.borrow().size;
@@ -9457,5 +9492,261 @@ mod tests {
             texts.iter().any(|t| t.text == "Shot Optimizer"),
             "optimizer area must draw when placed even if optimizer_enabled is false"
         );
+    }
+
+    fn assert_flush_caption_buttons(
+        rects: [egui::Rect; 3],
+        window_width: f32,
+        label: &str,
+    ) {
+        let [min_r, max_r, close_r] = rects;
+        let w = window_chrome::CAPTION_BUTTON_WIDTH;
+        let h = window_chrome::CAPTION_BAR_HEIGHT;
+        assert!(
+            (close_r.max.x - window_width).abs() < 0.5,
+            "{label}: close not flush right ({close_r:?} vs width {window_width})"
+        );
+        assert!(
+            close_r.min.y.abs() < 0.5,
+            "{label}: close not flush top ({close_r:?})"
+        );
+        assert!(
+            (max_r.max.x - close_r.min.x).abs() < 0.5,
+            "{label}: gap between maximize and close ({max_r:?} vs {close_r:?})"
+        );
+        assert!(
+            (min_r.max.x - max_r.min.x).abs() < 0.5,
+            "{label}: gap between minimize and maximize ({min_r:?} vs {max_r:?})"
+        );
+        for (name, r) in [("min", min_r), ("max", max_r), ("close", close_r)] {
+            assert!(
+                (r.width() - w).abs() < 0.5 && (r.height() - h).abs() < 0.5,
+                "{label}: {name} wrong size {r:?} (expected {w}x{h})"
+            );
+        }
+    }
+
+    #[test]
+    fn main_window_caption_buttons_work_in_every_layout() {
+        use crate::settings::UiLayout;
+        if !window_chrome::draws_window_buttons() {
+            return;
+        }
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        for layout in UiLayout::ALL {
+            let mut test = WindowTest::new(&format!("chrome-layout-{layout:?}"));
+            test.app.hide_title_bar = false;
+            test.ctx
+                .update_settings(|s| s.application_settings.ui_layout = layout);
+            test.resize(1280.0, 720.0);
+            assert!(
+                window_chrome::button_rects(&test.egui_ctx, egui::ViewportId::ROOT).is_none(),
+                "{layout:?}: no own caption buttons when HideTitleBar is off"
+            );
+
+            // Turn HideTitleBar on and draw.
+            let mut test = WindowTest::new(&format!("chrome-layout-on-{layout:?}"));
+            test.app.hide_title_bar = true;
+            test.ctx.update_settings(|s| {
+                s.application_settings.ui_layout = layout;
+                s.application_settings.hide_title_bar = true;
+            });
+            test.viewport.inner_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(100.0, 100.0),
+                egui::vec2(1280.0, 720.0),
+            ));
+            test.viewport.outer_rect = test.viewport.inner_rect;
+            test.resize(1280.0, 720.0);
+
+            let rects = window_chrome::button_rects(&test.egui_ctx, egui::ViewportId::ROOT)
+                .unwrap_or_else(|| panic!("{layout:?}: caption buttons missing"));
+            assert_flush_caption_buttons(rects, 1280.0, &format!("{layout:?}"));
+
+            // Pressing a caption button never starts a window drag.
+            let close_pos = rects[2].center();
+            test.frame(vec![egui::Event::PointerMoved(close_pos)]);
+            test.frame(vec![pointer(close_pos, true)]);
+            assert!(
+                test.app.chrome_drag_grab.is_none(),
+                "{layout:?}: pressing Close started drag grab"
+            );
+            assert!(
+                !test.view_cmds().iter().any(|c| matches!(
+                    c,
+                    egui::ViewportCommand::OuterPosition(_) | egui::ViewportCommand::StartDrag
+                )),
+                "{layout:?}: pressing Close emitted drag command: {:?}",
+                test.view_cmds()
+            );
+            // Release completes Close -> requests close on the root viewport.
+            // The drawn close button only raises the app-level flag; the
+            // update turns that flag into the Close command on the next
+            // frame, exactly as it does for the system close button.
+            test.frame(vec![pointer(close_pos, false)]);
+            test.frame(vec![]);
+            assert!(
+                test.view_cmds()
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::Close)),
+                "{layout:?}: clicking Close did not request close: {:?}",
+                test.view_cmds()
+            );
+
+            // Maximize toggles maximized state.
+            let max_pos = rects[1].center();
+            test.frame(vec![egui::Event::PointerMoved(max_pos)]);
+            test.frame(vec![pointer(max_pos, true)]);
+            test.frame(vec![pointer(max_pos, false)]);
+            assert!(
+                test.view_cmds()
+                    .contains(&egui::ViewportCommand::Maximized(true)),
+                "{layout:?}: clicking Maximize did not send Maximized(true): {:?}",
+                test.view_cmds()
+            );
+
+            // Empty title-bar drag area starts a drag.
+            let drag_rect = window_chrome::drag_rect(&test.egui_ctx, egui::ViewportId::ROOT)
+                .unwrap_or_else(|| panic!("{layout:?}: drag rect missing"));
+            let from = egui::pos2(drag_rect.max.x - 40.0, drag_rect.center().y);
+            let to = from + egui::vec2(50.0, 20.0);
+            test.frame(vec![egui::Event::PointerMoved(from)]);
+            test.frame(vec![pointer(from, true)]);
+            test.frame(vec![egui::Event::PointerMoved(to)]);
+            assert!(
+                test.view_cmds()
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::OuterPosition(_))),
+                "{layout:?}: dragging empty title bar did not move window: {:?}",
+                test.view_cmds()
+            );
+            test.frame(vec![pointer(to, false)]);
+        }
+    }
+
+    #[test]
+    fn sub_windows_honour_hide_title_bar_and_caption_buttons() {
+        if !window_chrome::draws_window_buttons() {
+            return;
+        }
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+
+        enum Sub {
+            LastShot,
+            Alignment,
+            Putting,
+        }
+
+        for which in [Sub::LastShot, Sub::Alignment, Sub::Putting] {
+            let (name, vp_id) = match which {
+                Sub::LastShot => ("Last Shot", last_shot_window::last_shot_viewport_id()),
+                Sub::Alignment => (
+                    "Alignment & Shot Replays",
+                    egui::ViewportId::from_hash_of("mlm2pro_alignment_window"),
+                ),
+                Sub::Putting => ("Putting Tracker", putting_window::putting_viewport_id()),
+            };
+
+            let mut test = WindowTest::new(&format!("sub-chrome-{name}"));
+            let open = |test: &mut WindowTest, which: &Sub| match which {
+                Sub::LastShot => test.app.open_last_shot_window(&test.egui_ctx),
+                Sub::Alignment => {
+                    let mut shot = StoredShot::new(
+                        "sub-shot".into(),
+                        std::time::UNIX_EPOCH,
+                        crate::measurement::ShotRecord::default(),
+                    );
+                    shot.angle1 = Some("angle_1.mp4".into());
+                    test.app.open_shot_replay(&shot, &test.egui_ctx);
+                }
+                Sub::Putting => test.app.open_putting_window(&test.egui_ctx),
+            };
+            let is_open = |test: &WindowTest, which: &Sub| match which {
+                Sub::LastShot => test.app.last_shot_state.is_some(),
+                Sub::Alignment => test.app.monitor_panel.replays_open(),
+                Sub::Putting => test.app.show_putting_window,
+            };
+
+            // HideTitleBar off: no own caption buttons.
+            test.ctx
+                .update_settings(|s| s.application_settings.hide_title_bar = false);
+            open(&mut test, &which);
+            test.resize(1280.0, 720.0);
+            assert!(
+                window_chrome::button_rects(&test.egui_ctx, vp_id).is_none(),
+                "{name}: no own caption buttons when HideTitleBar is off"
+            );
+
+            // Close and reopen with HideTitleBar on (verifies live apply on open).
+            match which {
+                Sub::LastShot => test.app.last_shot_state = None,
+                Sub::Alignment => test.app.monitor_panel.on_exit(),
+                Sub::Putting => test.app.close_putting(),
+            }
+            test.draw();
+            // A programmatic close does not pass show_window's close path,
+            // which is what forgets the latched hide value: drop it here the
+            // way the window's own Close button does, so the reopen below
+            // picks up the new setting.
+            window_chrome::clear_sub_window_hide_title_bar(&test.egui_ctx, vp_id);
+            test.ctx
+                .update_settings(|s| s.application_settings.hide_title_bar = true);
+            open(&mut test, &which);
+            test.resize(1280.0, 720.0);
+
+            let rects = window_chrome::button_rects(&test.egui_ctx, vp_id)
+                .unwrap_or_else(|| panic!("{name}: caption buttons missing"));
+            assert_flush_caption_buttons(rects, 1280.0, name);
+
+            // Pressing Maximize does not emit a drag, and clicking it maximizes THAT viewport.
+            let max_pos = rects[1].center();
+            test.draw_with(vec![egui::Event::PointerMoved(max_pos)]);
+            test.draw_with(vec![pointer(max_pos, true)]);
+            let cmds_on_press = test
+                .screen
+                .borrow()
+                .viewport_cmds
+                .get(&vp_id)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !cmds_on_press.iter().any(|c| matches!(
+                    c,
+                    egui::ViewportCommand::OuterPosition(_) | egui::ViewportCommand::StartDrag
+                )),
+                "{name}: pressing Maximize started a drag: {cmds_on_press:?}"
+            );
+            test.draw_with(vec![pointer(max_pos, false)]);
+            let cmds_on_click = test
+                .screen
+                .borrow()
+                .viewport_cmds
+                .get(&vp_id)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                cmds_on_click.contains(&egui::ViewportCommand::Maximized(true)),
+                "{name}: clicking Maximize did not send Maximized(true): {cmds_on_click:?}"
+            );
+
+            // Clicking Close closes THAT sub-window.
+            let close_pos = rects[2].center();
+            test.draw_with(vec![egui::Event::PointerMoved(close_pos)]);
+            test.draw_with(vec![pointer(close_pos, true)]);
+            test.draw_with(vec![pointer(close_pos, false)]);
+            assert!(
+                !is_open(&test, &which),
+                "{name}: clicking Close did not close the sub-window"
+            );
+        }
     }
 }
