@@ -516,7 +516,7 @@ pub fn handle_file_ready(
         FILE_TYPE_RIF => {
             if !settings.video.save_impact_zip {
                 step.ok_with(format!(
-                    "{about}; RIF files are not downloaded by this app yet"
+                    "{about}; skipped: \"Keep the unit's shot zip files\" is off"
                 ));
                 return;
             }
