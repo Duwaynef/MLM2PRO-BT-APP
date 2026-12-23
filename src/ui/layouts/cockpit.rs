@@ -93,7 +93,14 @@ fn home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     kpi_grid(ui, shot, 3, 9, 20.0);
                     ui.label(egui::RichText::new("Shot Ticker").strong().size(16.0));
                     ui.add_space(4.0);
-                    shot_ticker(ui, &list, selected, &mut app.layout.selected, 40);
+                    shot_ticker(
+                                ui,
+                                &list,
+                                selected,
+                                &mut app.layout.selected,
+                                40,
+                                state.settings.home_panels.show_date,
+                            );
                 });
         });
         cols[1].push_id("cockpit_right", |ui| {

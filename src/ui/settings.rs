@@ -244,8 +244,10 @@ fn render_home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         if ui
             .checkbox(&mut show_date, "Shot labels carry the date")
             .on_hover_text(
-                "The Shot Data table's Shot labels show the created date after \
-                 the number. Off (the default): the number alone, in less space.",
+                "The shot labels carry the created date after the number — in \
+                 the Last Shot panel's header, the Last Shot window, the Shot \
+                 Data table and the layouts' shot lists. Off (the default): \
+                 the number alone, in less space.",
             )
             .changed()
         {

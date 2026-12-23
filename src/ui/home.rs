@@ -769,6 +769,29 @@ fn render_hero_metrics(
             {
                 toggle_home_customize(ui.ctx(), HomeCard::Panel);
             }
+            // The shot's own label and result beside the title: hideable in
+            // this panel's Customize popup; the number alone by default,
+            // the created date with the date setting on — the same setting
+            // as the Last Shot window's header and the Shot Data table.
+            let labels = &state.settings.home_panels;
+            if let Some(shot) = latest_shot {
+                if labels.show_shot {
+                    let mut title = format!("Shot {}", shot.shot_number);
+                    if labels.show_date {
+                        if let Some(stored) = state.shot_store.first() {
+                            if let Some(at) =
+                                chrono::DateTime::from_timestamp(stored.created_at, 0)
+                            {
+                                title = format!("{title} · {}", at.format("%b %d %H:%M"));
+                            }
+                        }
+                    }
+                    ui.label(egui::RichText::new(title).strong());
+                }
+                if labels.show_result {
+                    ui.weak(&shot.result);
+                }
+            }
             if compact {
                 // Compact is one row: the clickable title, Customize and the slim tiles.
                 render_collapsed_bar(ui, &app.ctx, state, latest_shot, level);
@@ -2348,29 +2371,35 @@ fn home_customize_popup(
                     });
             });
             ui.add_space(6.0);
-            if which == HomeCard::Table {
-                // The table's own columns: the shot number and its result,
-                // each hideable — both on by default.
-                let mut show_shot = state.settings.home_panels.show_shot;
-                if ui
-                    .checkbox(&mut show_shot, "Show number")
-                    .on_hover_text("The Shot column — each shot's number")
-                    .changed()
-                {
-                    let value = show_shot;
-                    cx.update_settings(move |s| s.home_panels.show_shot = value);
-                }
-                let mut show_result = state.settings.home_panels.show_result;
-                if ui
-                    .checkbox(&mut show_result, "Show result")
-                    .on_hover_text("The Result column — each shot's result")
-                    .changed()
-                {
-                    let value = show_result;
-                    cx.update_settings(move |s| s.home_panels.show_result = value);
-                }
-                ui.add_space(6.0);
+            // The shot label toggles, on the same setting in both popups:
+            // they hide the shot number and the result in the Last Shot
+            // panel's header, the Last Shot window's header and the Shot
+            // Data table's columns — both on by default.
+            let mut show_shot = state.settings.home_panels.show_shot;
+            if ui
+                .checkbox(&mut show_shot, "Show number")
+                .on_hover_text(
+                    "The shot's number — in the Last Shot panel's header, the \
+                     Last Shot window and the Shot Data table",
+                )
+                .changed()
+            {
+                let value = show_shot;
+                cx.update_settings(move |s| s.home_panels.show_shot = value);
             }
+            let mut show_result = state.settings.home_panels.show_result;
+            if ui
+                .checkbox(&mut show_result, "Show result")
+                .on_hover_text(
+                    "The shot's result — in the Last Shot panel's header, the \
+                     Last Shot window and the Shot Data table",
+                )
+                .changed()
+            {
+                let value = show_result;
+                cx.update_settings(move |s| s.home_panels.show_result = value);
+            }
+            ui.add_space(6.0);
             ui.weak("Values — Drag a row or use the arrows to reorder");
             let mut values = snapshot(cx, state, which).values;
             let mut reorder = egui_ctx

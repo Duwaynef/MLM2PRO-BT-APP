@@ -6070,11 +6070,11 @@ mod tests {
         }
     }
 
-/// The Shot Data table's labels follow the date setting: with it off (the
+/// The shot labels follow the date setting on every list: with it off (the
 /// default) the number alone, however many shots share a unit number — the
 /// space saving the user asked for; with it on, every label carries its
-/// created date and no two rows look identical. The layouts' ticker keeps
-/// the dated labels, so with the date on the table and the ticker agree.
+/// created date and no two rows look identical. The table and the layouts'
+/// ticker label their rows the same way.
 #[test]
 fn the_shot_table_labels_follow_the_date_setting() {
     let mut test = WindowTest::new("shot-labels");
@@ -6111,6 +6111,12 @@ fn the_shot_table_labels_follow_the_date_setting() {
             .map(|d| d.text.clone())
             .collect()
     };
+    let ticker_labels = |test: &WindowTest| -> Vec<String> {
+        labels_of(test)
+            .iter()
+            .map(|t| t.split("   ").next().unwrap_or(t).to_string())
+            .collect()
+    };
     test.ctx.update_settings(|s| {
         s.application_settings.ui_layout = crate::settings::UiLayout::Classic
     });
@@ -6122,22 +6128,17 @@ fn the_shot_table_labels_follow_the_date_setting() {
     table.sort();
     assert_eq!(table, vec!["#1", "#1", "#2"], "the table shows {table:?}");
 
-    // The ticker keeps the dated, unique labels.
+    // The ticker labels its rows the same way: number alone, for now.
     test.ctx.update_settings(|s| {
         s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit
     });
     test.resize(1280.0, 900.0);
-    let ticker: Vec<String> = labels_of(&test)
-        .iter()
-        .map(|t| t.split("   ").next().unwrap_or(t).to_string())
-        .collect();
+    let mut ticker = ticker_labels(&test);
     assert_eq!(ticker.len(), 3, "the ticker shows {ticker:?}");
-    assert!(
-        ticker.iter().collect::<std::collections::HashSet<_>>().len() == 3,
-        "the ticker's rows look identical: {ticker:?}"
-    );
+    ticker.sort();
+    assert_eq!(ticker, vec!["#1", "#1", "#2"], "the ticker shows {ticker:?}");
 
-    // Date on: the table's labels carry the date and match the ticker's.
+    // Date on: both lists carry the date, unique, and they agree.
     test.ctx.update_settings(|s| {
         s.home_panels.show_date = true;
         s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
@@ -6154,10 +6155,19 @@ fn the_shot_table_labels_follow_the_date_setting() {
         dated.iter().collect::<std::collections::HashSet<_>>().len() == 3,
         "the table's rows look identical: {dated:?}"
     );
+    test.ctx.update_settings(|s| {
+        s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit
+    });
+    test.resize(1280.0, 900.0);
+    let mut dated_ticker = ticker_labels(&test);
+    assert_eq!(dated_ticker.len(), 3, "the ticker shows {dated_ticker:?}");
+    assert!(
+        dated_ticker.iter().collect::<std::collections::HashSet<_>>().len() == 3,
+        "the ticker's rows look identical: {dated_ticker:?}"
+    );
     dated.sort();
-    let mut ticker_sorted = ticker;
-    ticker_sorted.sort();
-    assert_eq!(dated, ticker_sorted, "the table and the ticker disagree");
+    dated_ticker.sort();
+    assert_eq!(dated, dated_ticker, "the table and the ticker disagree");
 }
 
 /// The Shot Data table's Customize popup hides and shows its Shot and
@@ -6236,6 +6246,100 @@ fn the_shot_table_customize_popup_hides_and_shows_its_columns() {
     test.frame(Vec::new());
     assert!(!main_has(&test, "Shot"));
     assert!(!test.ctx.snapshot().settings.home_panels.show_shot);
+}
+
+/// The Last Shot panel's Customize popup toggles the shot number and the
+/// result on every surface they show — the panel's own header, the Last
+/// Shot window's header and the Shot Data table's columns — and the date
+/// setting puts the date on all of their labels.
+#[test]
+fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
+    let mut test = WindowTest::new("panel-labels");
+    test.store_shots(&[("s1", "PT", "Good", 1)]);
+    test.resize(1280.0, 720.0);
+
+    // The panel's header shows the number and the result by default.
+    assert!(
+        main_has(&test, "Shot 1"),
+        "the panel's header shows the number"
+    );
+    assert!(main_has(&test, "Good"), "the panel's header shows the result");
+
+    // The panel's Customize button: the one on the title's row.
+    let title = window_text_rect(&test, MAIN, "Last Shot")
+        .expect("the panel's title")
+        .center();
+    let customize = test
+        .window(MAIN)
+        .1
+        .iter()
+        .find(|d| d.text == "Customize" && (d.rect.center().y - title.y).abs() < 12.0)
+        .expect("the panel's Customize button")
+        .rect
+        .center();
+    click_in_windows(&mut test, customize);
+    test.frame(Vec::new());
+    assert!(
+        main_has(&test, "Show number") && main_has(&test, "Show result"),
+        "the popup carries the toggles"
+    );
+
+    // Number off: the panel's header loses it, and so does the settings.
+    let number_box = window_text_rect(&test, MAIN, "Show number")
+        .expect("Show number")
+        .center();
+    click_in_windows(&mut test, number_box);
+    test.frame(Vec::new());
+    assert!(
+        !main_has(&test, "Shot 1"),
+        "the panel's header hides the number"
+    );
+    assert!(
+        !test.ctx.snapshot().settings.home_panels.show_shot,
+        "the choice landed in the settings"
+    );
+
+    // Result off: the panel's header and the table's column lose it.
+    let result_box = window_text_rect(&test, MAIN, "Show result")
+        .expect("Show result")
+        .center();
+    click_in_windows(&mut test, result_box);
+    test.frame(Vec::new());
+    assert!(!main_has(&test, "Good"), "the result is hidden everywhere");
+    assert!(!main_has(&test, "Result"), "the table's column goes with it");
+
+    // The Last Shot window's header obeys the same setting: no number, no
+    // result beside the club pill.
+    test.app.open_last_shot_window(&test.egui_ctx);
+    test.frame(Vec::new());
+    let (_, win) = test.window("Last Shot");
+    assert!(
+        !win.iter().any(|d| d.text == "Shot 1" || d.text == "Good"),
+        "the window's header still shows them: {:?}",
+        win.iter().map(|d| &d.text).collect::<Vec<_>>()
+    );
+
+    // Number back on with the date on: every label carries the date.
+    let number_box = window_text_rect(&test, MAIN, "Show number")
+        .expect("Show number")
+        .center();
+    click_in_windows(&mut test, number_box);
+    test.ctx
+        .update_settings(|s| s.home_panels.show_date = true);
+    test.frame(Vec::new());
+    assert!(
+        main_texts(&test).iter().any(|t| t.starts_with("Shot 1 · ")),
+        "the panel's header carries no date"
+    );
+    assert!(
+        main_texts(&test).iter().any(|t| t.starts_with("#1 · ")),
+        "the table's labels carry no date"
+    );
+    let (_, win) = test.window("Last Shot");
+    assert!(
+        win.iter().any(|d| d.text.starts_with("Shot 1 · ")),
+        "the window's header carries no date"
+    );
 }
 
     /// The Export Logs window draws at the theme's normal type sizes: its

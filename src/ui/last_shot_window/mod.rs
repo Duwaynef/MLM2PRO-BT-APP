@@ -242,10 +242,24 @@ fn render_body(
 
     // --- one slim header line: club chip, shot number, result, nav, buttons --
     let palette = theme::Palette::of(ui.ctx());
+    let labels = &ui_state.settings.home_panels;
     ui.horizontal(|ui| {
         theme::pill(ui, &s.club, palette.accent);
-        ui.label(egui::RichText::new(format!("Shot {}", s.shot_number)).strong());
-        ui.weak(&s.result);
+        // The shot's own label and result: hideable in the Last Shot
+        // panel's Customize popup; the number alone by default, the
+        // created date with the date setting on.
+        if labels.show_shot {
+            let mut title = format!("Shot {}", s.shot_number);
+            if labels.show_date {
+                if let Some(at) = chrono::DateTime::from_timestamp(shot.created_at, 0) {
+                    title = format!("{title} · {}", at.format("%b %d %H:%M"));
+                }
+            }
+            ui.label(egui::RichText::new(title).strong());
+        }
+        if labels.show_result {
+            ui.weak(&s.result);
+        }
         ui.add_space(8.0);
         if ui
             .add_enabled(has_prev, egui::Button::new("Previous"))

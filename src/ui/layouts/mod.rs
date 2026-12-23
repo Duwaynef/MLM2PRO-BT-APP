@@ -503,7 +503,7 @@ pub(super) fn kpi_grid(
 // ── Shot ticker ─────────────────────────────────────────────────────────
 
 /// The one-line summary of a shot in the lists: the shot's label from
-/// [`crate::ui::shot_metrics::list_labels`], then what tells the shots
+/// [`crate::ui::shot_metrics::table_labels`], then what tells the shots
 /// apart.
 fn ticker_text(label: &str, shot: &ShotRecord) -> String {
     let mut parts = vec![label.to_string()];
@@ -527,6 +527,7 @@ pub(super) fn shot_ticker(
     selected: Option<usize>,
     selection: &mut Option<String>,
     limit: usize,
+    show_date: bool,
 ) {
     let palette = theme::Palette::of(ui.ctx());
     let tokens = theme::StyleTokens::of(ui.ctx());
@@ -534,14 +535,15 @@ pub(super) fn shot_ticker(
         ui.label(egui::RichText::new("No shots yet").color(palette.muted));
         return;
     }
-    // The labels of the whole list, not only of the shown rows: two shots
-    // sharing a number are told apart by their created time wherever they
-    // sit in the list.
-    let labels = crate::ui::shot_metrics::list_labels(
+    // The labels of the whole list, not only of the shown rows, labelled
+    // the way the Shot Data table labels them: the number alone while the
+    // date setting is off, the created date with it on.
+    let labels = crate::ui::shot_metrics::table_labels(
         &entries
             .iter()
             .map(|e| (e.shot.shot_number, e.stored.map(|s| s.created_at)))
             .collect::<Vec<_>>(),
+        show_date,
     );
     for (i, entry) in entries.iter().take(limit).enumerate() {
         let is_selected = selected == Some(i);

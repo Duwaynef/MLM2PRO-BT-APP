@@ -138,7 +138,14 @@ fn home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         .id_salt("canvas_feed")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            shot_ticker(ui, &list, selected, &mut app.layout.selected, 40);
+                            shot_ticker(
+                                ui,
+                                &list,
+                                selected,
+                                &mut app.layout.selected,
+                                40,
+                                state.settings.home_panels.show_date,
+                            );
                         });
                 });
             });

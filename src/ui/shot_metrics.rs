@@ -299,57 +299,12 @@ pub fn value(id: MetricId, shot: &ShotRecord) -> Option<f64> {
     }
 }
 
-/// One label per shot of a shown list, newest first: the shot's own number,
-/// and the shot's created time appended when any shot of the list shares a
-/// number with another — the unit's numbering restarts per session, so
-/// numbers collide across sessions and sources. When no number collides, all
-/// labels stay bare `#N`; when any number collides, every label carries its
-/// created time (to the minute first, then seconds, then index on a
-/// remaining collision). Every layout's shot ticker labels its rows from
-/// this function; the Shot Data table uses [`table_labels`], which shows the
-/// number alone while the date setting is off.
-pub fn list_labels(numbers: &[(i32, Option<i64>)]) -> Vec<String> {
-    use std::collections::{HashMap, HashSet};
-    let mut counts: HashMap<i32, usize> = HashMap::new();
-    for (number, _) in numbers {
-        *counts.entry(*number).or_insert(0) += 1;
-    }
-    let any_collision = counts.values().any(|&count| count >= 2);
-    let mut used: HashSet<String> = HashSet::new();
-    numbers
-        .iter()
-        .enumerate()
-        .map(|(index, (number, created))| {
-            if !any_collision {
-                return format!("#{number}");
-            }
-            let at = created.and_then(|at| chrono::DateTime::from_timestamp(at, 0));
-            // The created time tells the shots apart; to the minute first, and
-            // to the second when two of them were made in the same minute, so
-            // the labels of a list never repeat.
-            let mut label = match at {
-                Some(at) => format!("#{number} · {}", at.format("%b %d %H:%M")),
-                None => format!("#{number} · {}", index + 1),
-            };
-            if used.contains(&label) {
-                if let Some(at) = at {
-                    label = format!("#{number} · {}", at.format("%b %d %H:%M:%S"));
-                }
-            }
-            if used.contains(&label) {
-                label = format!("#{number} · {}", index + 1);
-            }
-            used.insert(label.clone());
-            label
-        })
-        .collect()
-}
-
 /// The Shot Data table's shot labels. With the date setting off (the
 /// default) a label is the bare `#N` — the number alone, the space saving
 /// the table asks for. With it on, every label carries its created date,
 /// falling back to seconds and then to the list index so no two rows of a
-/// list look identical.
+/// list look identical. Every layout's shot ticker labels its rows from
+/// this one function, so a row reads the same in both.
 pub fn table_labels(numbers: &[(i32, Option<i64>)], show_date: bool) -> Vec<String> {
     if !show_date {
         return numbers

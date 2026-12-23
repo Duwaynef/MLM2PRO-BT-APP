@@ -156,7 +156,14 @@ fn drawer(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                             .id_salt("hud_history")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                shot_ticker(ui, &list, selected, &mut app.layout.selected, 100);
+                                shot_ticker(
+                                    ui,
+                                    &list,
+                                    selected,
+                                    &mut app.layout.selected,
+                                    100,
+                                    state.settings.home_panels.show_date,
+                                );
                             });
                     }
                     _ => settings_jump(app, ctx, ui, state),
