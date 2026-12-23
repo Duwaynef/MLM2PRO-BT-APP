@@ -105,6 +105,16 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 /// sample is dropped: live tracking wants the newest, not the backlog.
 const FRAME_QUEUE: usize = 4;
 
+/// A COM reference moved to the graph's thread. windows-rs interfaces are
+/// raw pointers and so not `Send`; this one is confined to the single thread
+/// it was moved to, which is the standard DirectShow pattern: the capture
+/// thread runs the graph, and the session stops it through its own reference.
+struct SendCom<T>(T);
+
+// SAFETY: the reference never leaves the thread that owns it, and the filter
+// graph is built to be stopped from another thread than the one running it.
+unsafe impl Send for SendCom<IMediaControl> {}
+
 /// COM on the thread that uses it: every COM call of a session happens on the
 /// thread that opened it (and on the one that drops it), so the initialization
 /// must outlive the session. Multi-threaded, like the graph's own thread: no
@@ -466,7 +476,7 @@ impl DshowCamera {
             .cast::<IMediaControl>()
             .map_err(|e| format!("the graph offers no media control: {e}"))?;
         // The graph's thread stops it through its own reference.
-        let thread_control = control.clone();
+        let thread_control = SendCom(control.clone());
         let thread = std::thread::Builder::new()
             .name("dshow-capture".into())
             .spawn(move || {
@@ -475,8 +485,10 @@ impl DshowCamera {
                 // Blocks until Stop. A failed Run ends the session: frame()
                 // then reports the channel closed and the camera reopens.
                 unsafe {
-                    let _ = thread_control.Run();
+                    let _ = thread_control.0.Run();
                 }
+                // The reference is released before COM goes away on this thread.
+                drop(thread_control);
                 if hr.is_ok() {
                     unsafe { CoUninitialize() };
                 }
