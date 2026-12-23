@@ -2242,6 +2242,17 @@ impl SharedContext {
             self.discard_temp_clip(zip);
             return None;
         };
+        // The zip's own record rides with the shot when the driver's
+        // download path did not carry it already — the V3 path attaches
+        // the zip, not the clip — parsed here while the temp file is
+        // still in place, and kept only when it holds something.
+        let parsed_details = if stored.details.is_none() {
+            crate::launch_monitor::mlm2pro::riff::parse_riff_details(zip)
+                .ok()
+                .filter(|d| !d.is_empty())
+        } else {
+            None
+        };
         let attached = match shot_store::attach_shot_impact_zip(&shots_dir, stored, zip) {
             Ok(Some(name)) => {
                 self.logger
@@ -2263,6 +2274,15 @@ impl SharedContext {
         self.show_updated_shot(stored);
         self.discard_temp_clip(zip);
         if attached.is_some() {
+            if let Some(d) = parsed_details {
+                stored.details = Some(d);
+                // The attach saved its own clone of the shot; the record
+                // rides with a save of its own.
+                if let Err(e) = shot_store::save_shot(&shots_dir, stored) {
+                    self.logger.error(format!("ShotStore: {e}"));
+                }
+                self.show_updated_shot(stored);
+            }
             self.apply_retention_locked(false, false);
         }
         attached
@@ -3125,6 +3145,49 @@ mod tests {
             list.insert(0, old);
         });
         assert_eq!(ctx.find_shot_near(at).as_deref(), Some(first.as_str()));
+    }
+
+    /// A zip that arrives for a shot without a record — the V3 path
+    /// attaches the zip, not the clip — carries the shot's own details
+    /// record into the store; a zip that holds nothing readable attaches
+    /// no record and changes nothing else.
+    #[test]
+    fn an_impact_zip_carries_the_details_record_when_the_shot_has_none() {
+        let (_guard, ctx, dir) = test_ctx("zip-details");
+        ctx.record_shot(sample_record(1));
+        ctx.drain_shot_store();
+        let first = ctx.latest_shot_id().expect("recorded");
+        let zip = dir.join("real-details.zip");
+        std::fs::write(
+            &zip,
+            include_bytes!("launch_monitor/mlm/mlm2pro/riff_fixtures/details_fixture_1.zip"),
+        )
+        .unwrap();
+        let attached = ctx.attach_shot_impact_zip(Some(first.as_str()), &zip);
+        assert_eq!(attached.as_deref(), Some(first.as_str()));
+        ctx.drain_shot_store();
+        let stored = shot_store::load_shots(&ctx.shots_dir());
+        let a = stored.iter().find(|s| s.id == first).expect("A stored");
+        let d = a.details.as_ref().expect("the record rode with the zip");
+        assert!(!d.is_empty());
+        assert!(d.timing.as_ref().and_then(|t| t.gs_impact_frame).is_some());
+
+        // A shot whose zip holds nothing readable keeps no record.
+        std::thread::sleep(Duration::from_millis(1100));
+        ctx.record_shot(sample_record(2));
+        ctx.drain_shot_store();
+        let second = ctx.latest_shot_id().expect("recorded");
+        let junk = dir.join("junk.zip");
+        std::fs::write(&junk, b"not a zip at all").unwrap();
+        assert_eq!(
+            ctx.attach_shot_impact_zip(Some(second.as_str()), &junk)
+                .as_deref(),
+            Some(second.as_str())
+        );
+        ctx.drain_shot_store();
+        let stored = shot_store::load_shots(&ctx.shots_dir());
+        let b = stored.iter().find(|s| s.id == second).expect("B stored");
+        assert!(b.details.is_none(), "an unreadable zip attaches no record");
     }
 
     fn sample_putt(num: i32) -> ShotRecord {
