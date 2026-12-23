@@ -157,7 +157,25 @@ pub struct StatusState {
     last: Option<(u64, Instant, (bool, Option<bool>))>,
 }
 
+/// While OpenAPI status is on and the readiness is known, the current state
+/// goes out again after this long even without a change, so a lost update
+/// self-heals: the working clients send their heartbeat every 3-5 s carrying
+/// the current state. Never during the shot gate — the tick checks it as
+/// always.
+pub const KEEPALIVE: Duration = Duration::from_secs(5);
+
 impl StatusState {
+    /// Whether the keep-alive is due: the last status of this connection
+    /// went out at least [`KEEPALIVE`] ago. A connection that sent nothing
+    /// gets its first message from [`Self::due`], not from here.
+    pub fn keepalive_due(&self, generation: u64, now: Instant) -> bool {
+        match self.last {
+            None => false,
+            Some((last_gen, at, _)) => {
+                last_gen == generation && now.saturating_duration_since(at) >= KEEPALIVE
+            }
+        }
+    }
     /// Whether `fields` should go now: a new connection always gets the
     /// current state; otherwise only a change, at most every [`MIN_GAP`]
     /// (a throttled change goes out on a later tick).

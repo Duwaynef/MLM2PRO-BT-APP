@@ -1810,7 +1810,11 @@ impl OpenConnectManager {
         };
         let generation = self.conn_gen.load(Ordering::SeqCst);
         let now = Instant::now();
-        if !self.status.due(generation, message.fields, now)
+        // On a change, or the keep-alive: the current state goes out again
+        // after five seconds even without one, so a lost update self-heals.
+        // The gate decides as always: never during a shot's answer.
+        if (!self.status.due(generation, message.fields, now)
+            && !self.status.keepalive_due(generation, now))
             || !self.ctx.read_ui(|ui| ui.shot_gate.open(now))
         {
             return;

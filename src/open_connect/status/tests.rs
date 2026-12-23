@@ -311,6 +311,22 @@ fn no_status_between_a_shot_and_its_answer_or_just_after() {
 }
 
 #[test]
+fn the_keepalive_repeats_the_current_state_after_five_seconds() {
+    let t0 = Instant::now();
+    let mut state = StatusState::default();
+    assert!(!state.keepalive_due(1, t0), "nothing sent yet");
+    state.sent(1, (true, Some(false)), t0);
+    assert!(!state.keepalive_due(1, t0 + Duration::from_secs(4)));
+    assert!(state.keepalive_due(1, t0 + KEEPALIVE));
+    // A new connection's first message is `due`'s job, not the keep-alive's.
+    assert!(!state.keepalive_due(2, t0 + KEEPALIVE));
+    // And a send resets the clock.
+    state.sent(1, (true, Some(false)), t0 + KEEPALIVE);
+    assert!(!state.keepalive_due(1, t0 + KEEPALIVE + Duration::from_secs(4)));
+    assert!(state.keepalive_due(1, t0 + 2 * KEEPALIVE));
+}
+
+#[test]
 fn the_status_message_without_a_ball_key_has_the_plain_shape() {
     let json = crate::open_connect::protocol::build_status_message(0, true, None).unwrap();
     assert_eq!(

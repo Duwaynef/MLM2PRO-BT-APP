@@ -591,6 +591,24 @@ async fn gspro_flow(script: &Script, ready_pair: bool) -> Result<Vec<String>, St
     .await?;
     steps.push("ball locked: light green, ball yes".into());
 
+    // The keep-alive: with no change, the current state goes out again
+    // after five seconds, so a lost update self-heals.
+    let before = timeline_len(&script.tester);
+    tokio::time::sleep(Duration::from_millis(5600)).await;
+    wait_timeline(
+        &script.tester,
+        "the keep-alive status",
+        before,
+        |e| {
+            e.direction == tester::Direction::Rx
+                && e.kind == tester::MsgKind::Status
+                && e.ready == Some(true)
+                && e.ball == Some(true)
+        },
+    )
+    .await?;
+    steps.push("keep-alive: the current state repeated after 5 s".into());
+
     // Shot 1: out with the readiness from just before it.
     let since = timeline_len(&script.tester);
     let number = script.control.fire_shot();
