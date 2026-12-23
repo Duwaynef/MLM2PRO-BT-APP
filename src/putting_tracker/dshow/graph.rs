@@ -23,6 +23,11 @@
 //! 4. The graph runs on its own thread; dropping the camera stops it, joins
 //!    the thread and releases every COM object.
 
+// The qedit interfaces below are declared in COM's PascalCase, as the headers
+// and the windows crate's own bindings name them; the macro turns those names
+// into vtable fields and trait methods too.
+#![allow(non_snake_case)]
+
 use super::convert::{self, RawFrame, Subtype};
 use super::modes::{self, Mode, Request};
 use crate::putting_tracker::capture::CameraMode;
@@ -66,9 +71,7 @@ const MEDIASUBTYPE_Y800: GUID = GUID::from_u128(0x30303859_0000_0010_800000aa003
 /// The qedit Sample Grabber's `ISampleGrabber` (qedit.h): IUnknown, then the
 /// seven methods below. The `BOOL` parameters are C ints, declared as `i32` —
 /// the windows crate's `BOOL` is a newtype, and the two are the same in the
-/// ABI either way. The allow covers the COM method names the macro generates
-/// vtable entries for.
-#[allow(non_snake_case)]
+/// ABI either way.
 #[interface("6b652fff-11fe-4fce-92ad-0266b5d7c78f")]
 pub unsafe trait ISampleGrabber: IUnknown {
     /// `TRUE` stops the graph after the first sample; `FALSE` keeps it running.
@@ -92,9 +95,7 @@ pub unsafe trait ISampleGrabber: IUnknown {
     ) -> HRESULT;
 }
 
-/// The callback the grabber calls per sample (qedit.h). The allow covers the
-/// COM method names, as above.
-#[allow(non_snake_case)]
+/// The callback the grabber calls per sample (qedit.h).
 #[interface("0579154a-2b53-4994-b0d0-e773148eff85")]
 pub unsafe trait ISampleGrabberCB: IUnknown {
     /// Not used: [`ISampleGrabber::SetCallback`] is asked for `BufferCB`.
@@ -304,7 +305,6 @@ struct FrameSink {
     tx: SyncSender<Buffer>,
 }
 
-#[allow(non_snake_case)] // The COM method names, as above.
 impl ISampleGrabberCB_Impl for FrameSink_Impl {
     unsafe fn SampleCB(&self, _sampletime: f64, _psample: *mut c_void) -> HRESULT {
         E_NOTIMPL // SetCallback asked for BufferCB.
