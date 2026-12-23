@@ -333,6 +333,9 @@ pub struct Scenario {
     pub has_ball_view: bool,
     pub reply_200_to_status: bool,
     pub gspro_ready_delay: Option<Duration>,
+    /// The tester concatenates its replies ("{200}{201}" in one write):
+    /// the app's framer must split them.
+    pub concat_replies: bool,
     /// The indicator sequence the scenario must produce, ready and ball per
     /// step, in order. A leading "connected, not yet armed" grey may appear
     /// ahead of it (the first status tick racing the 201).
@@ -361,6 +364,7 @@ impl Scenario {
                 has_ball_view: true,
                 reply_200_to_status: true,
                 gspro_ready_delay: Some(READY_DELAY),
+                concat_replies: false,
                 expected_light: vec![
                     (Some(true), Some(false)),
                     (Some(true), Some(true)),
@@ -380,6 +384,7 @@ impl Scenario {
                 has_ball_view: false,
                 reply_200_to_status: true,
                 gspro_ready_delay: Some(READY_DELAY),
+                concat_replies: false,
                 expected_light: vec![
                     (Some(true), None),
                     (Some(false), None),
@@ -395,6 +400,7 @@ impl Scenario {
                 has_ball_view: true,
                 reply_200_to_status: true,
                 gspro_ready_delay: Some(READY_DELAY),
+                concat_replies: false,
                 expected_light: vec![
                     (Some(true), Some(false)),
                     (Some(true), Some(true)),
@@ -411,6 +417,7 @@ impl Scenario {
                 has_ball_view: true,
                 reply_200_to_status: true,
                 gspro_ready_delay: None,
+                concat_replies: false,
                 expected_light: vec![
                     (Some(true), Some(false)),
                     (Some(true), Some(true)),
@@ -430,6 +437,7 @@ impl Scenario {
                 has_ball_view: true,
                 reply_200_to_status: false,
                 gspro_ready_delay: Some(READY_DELAY),
+                concat_replies: false,
                 expected_light: vec![
                     (Some(true), Some(false)),
                     (Some(true), Some(true)),
@@ -449,12 +457,33 @@ impl Scenario {
                 has_ball_view: true,
                 reply_200_to_status: true,
                 gspro_ready_delay: Some(READY_DELAY),
+                concat_replies: false,
                 expected_light: vec![
                     (Some(true), None),
                     (Some(false), None),
                     (Some(true), None),
                 ],
                 run: |s| Box::pin(ball_field_off_flow(s)),
+            },
+            Scenario {
+                name: "gspro-concat",
+                description: "GSPro concatenates its replies (\"{200}{201}\" in one \
+                    read): the framer must split them and the flow must hold",
+                include_ball_detected: true,
+                has_ball_view: true,
+                reply_200_to_status: true,
+                gspro_ready_delay: Some(READY_DELAY),
+                concat_replies: true,
+                expected_light: vec![
+                    (Some(true), Some(false)),
+                    (Some(true), Some(true)),
+                    (Some(false), Some(false)),
+                    (Some(true), Some(false)),
+                    (Some(true), Some(true)),
+                    (Some(false), Some(false)),
+                    (Some(true), Some(false)),
+                ],
+                run: |s| Box::pin(gspro_concat_flow(s)),
             },
         ]
     }
@@ -922,6 +951,33 @@ async fn gspro_flow_without_ball_fields(script: &Script) -> Result<Vec<String>, 
     Ok(steps)
 }
 
+/// The flow where the tester concatenates its replies: the shot's ack and
+/// the player 201 in one write, the ready pair in one write. The app's
+/// framer splits them; the flow must hold exactly.
+async fn gspro_concat_flow(script: &Script) -> Result<Vec<String>, String> {
+    let mut steps = gspro_flow(script, true).await?;
+    let state = tester::lock(&script.tester);
+    // Proof the tester really concatenated: the wire log holds the whole
+    // write — one carrying the ack and the 201, one carrying the pair.
+    let concat_ack = state.log.iter().any(|e| {
+        e.direction == tester::Direction::Tx
+            && e.text.contains(r#""Code":200"#)
+            && e.text.contains(r#""Code":201"#)
+    });
+    let concat_pair = state.log.iter().any(|e| {
+        e.direction == tester::Direction::Tx
+            && e.text.contains(r#""Code":202"#)
+            && e.text.contains(r#""Code":201"#)
+    });
+    if !concat_ack || !concat_pair {
+        return Err(format!(
+            "the tester must send the ack+201 and the pair+201 in one write (ack={concat_ack}, pair={concat_pair})"
+        ));
+    }
+    steps.push("the concatenated writes were split cleanly: ack+201, then 202+201".into());
+    Ok(steps)
+}
+
 // ---------------------------------------------------------------------------
 // The runner
 // ---------------------------------------------------------------------------
@@ -1013,6 +1069,7 @@ pub async fn run(name: &str, out: Option<&Path>) -> Result<ScenarioOutcome, Stri
         let mut state = tester::lock(&tester.shared);
         state.reply_200_to_status = scenario.reply_200_to_status;
         state.gspro_ready_delay = scenario.gspro_ready_delay;
+        state.concat_replies = scenario.concat_replies;
     }
     tester.command(tester::Command::Start {
         ip: "127.0.0.1".to_string(),
@@ -1393,6 +1450,11 @@ mod tests {
     #[tokio::test]
     async fn ball_field_off_omits_the_ball_key() {
         check("ball-field-off").await;
+    }
+
+    #[tokio::test]
+    async fn gspro_concat_replies_split_cleanly() {
+        check("gspro-concat").await;
     }
 
     /// The sequence matcher: the initial unknown drops, a leading grey is

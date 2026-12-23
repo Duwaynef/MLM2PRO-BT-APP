@@ -201,6 +201,10 @@ pub struct State {
     pub reply_200_to_status: bool,
     /// `None`: the tester never sends the 202 (the no-202 scenario).
     pub gspro_ready_delay: Option<Duration>,
+    /// GSPro sometimes concatenates its replies — "{200}{201}" in one read
+    /// (protocol survey). When on, the shot's ack goes out with the player
+    /// 201 in one write, and the ready pair with the fresh 201 in one write.
+    pub concat_replies: bool,
     // Received traffic.
     pub shots: Vec<Shot>,
     pub log: Vec<LogEntry>,
@@ -237,6 +241,7 @@ impl Default for State {
             ack_mode: AckMode::Ok,
             reply_200_to_status: true,
             gspro_ready_delay: Some(DEFAULT_READY_DELAY),
+            concat_replies: false,
             shots: Vec::new(),
             log: Vec::new(),
             timeline: Vec::new(),
@@ -320,9 +325,26 @@ impl State {
         }
     }
 
-    /// Records a reply the tester is about to send on the timeline.
+    /// Records a reply the tester is about to send on the timeline — one
+    /// entry per object: a concatenated write ("{200}{201}") is two replies
+    /// the app's framer splits, and the timeline shows both.
     fn add_timeline_tx(&mut self, json: &str) {
-        self.add_timeline(Direction::Tx, Self::reply_kind(json), None, None, None, json);
+        let mut framer = JsonObjectFramer::default();
+        let objects = framer.push(json.as_bytes());
+        if objects.is_empty() {
+            self.add_timeline(Direction::Tx, Self::reply_kind(json), None, None, None, json);
+            return;
+        }
+        for object in objects {
+            self.add_timeline(
+                Direction::Tx,
+                Self::reply_kind(&object),
+                None,
+                None,
+                None,
+                object,
+            );
+        }
     }
 
     /// Records the light change a received message caused, once it has one.
@@ -494,20 +516,27 @@ async fn send(stream: &mut TcpStream, shared: &Shared, json: String) -> Result<(
 /// GSPro, a few seconds after a shot's 200: a 202 "GSPro ready", then a
 /// fresh 201 (the real capture waits 4-11 s). The pair goes through the
 /// connection's outbound queue like every other message; when the client is
-/// gone the queue is dropped and the pair never goes.
+/// gone the queue is dropped and the pair never goes. With `concat`, both
+/// objects go in one write — GSPro concatenates replies sometimes.
 fn schedule_gspro_ready(
     outbound: mpsc::UnboundedSender<String>,
     shared: Shared,
     delay: Duration,
+    concat: bool,
     repaint: Repaint,
 ) {
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        if outbound.send(GSPRO_READY.to_string()).is_err() {
+        let player = lock(&shared).player_info();
+        let chunk = if concat {
+            format!("{GSPRO_READY}{player}")
+        } else {
+            GSPRO_READY.to_string()
+        };
+        if outbound.send(chunk).is_err() {
             return;
         }
-        let player = lock(&shared).player_info();
-        if outbound.send(player).is_err() {
+        if !concat && outbound.send(player).is_err() {
             return;
         }
         repaint();
@@ -545,17 +574,32 @@ async fn serve_client(
                 for raw in framer.push(&buf[..n]) {
                     let reply = lock(shared).receive(raw);
                     if let Some(reply) = reply {
+                        // Read the settings once: the guard must not live
+                        // into a block that locks again.
+                        let (delay, concat) = {
+                            let state = lock(shared);
+                            (state.gspro_ready_delay, state.concat_replies)
+                        };
                         if reply.shot {
-                            if let Some(delay) = lock(shared).gspro_ready_delay {
+                            if let Some(delay) = delay {
                                 schedule_gspro_ready(
                                     outbound_tx.clone(),
                                     shared.clone(),
                                     delay,
+                                    concat,
                                     repaint.clone(),
                                 );
                             }
                         }
-                        send(stream, shared, reply.json).await?;
+                        if reply.shot && concat {
+                            // GSPro concatenates: the ack and the player
+                            // 201 in one write, split by the app's framer.
+                            let player = lock(shared).player_info();
+                            send(stream, shared, format!("{}{}", reply.json, player))
+                                .await?;
+                        } else {
+                            send(stream, shared, reply.json).await?;
+                        }
                     }
                 }
                 let dropped = framer.take_overflow_count();
