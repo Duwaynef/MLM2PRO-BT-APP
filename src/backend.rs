@@ -235,7 +235,10 @@ fn handle_shot_clip_ready(ctx: &SharedContext, clip: ShotClipDownload) {
             &clip.path,
             clip.angle,
             clip.impact_frame,
-            clip.overlay.as_ref(),
+            crate::state::ClipExtras {
+                overlay: clip.overlay.as_ref(),
+                details: clip.details.as_deref(),
+            },
         );
         if let (true, Some(shot_id)) = (open_replay, attached) {
             ctx.update_ui(|ui| {

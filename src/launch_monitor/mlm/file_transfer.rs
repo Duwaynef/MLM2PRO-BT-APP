@@ -662,6 +662,7 @@ impl ShotClipSource for ZmqClipSource {
                 // video, say) sets the impact frame; this is only the bytes.
                 impact_frame: None,
                 overlay: None,
+                details: None,
             })
         })
     }

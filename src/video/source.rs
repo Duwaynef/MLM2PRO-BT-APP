@@ -60,6 +60,12 @@ pub struct ShotClipDownload {
     /// beside the shot's clips, never into the mp4. `None` when the zip
     /// carried no readable data.
     pub overlay: Option<crate::impact_overlay::ImpactOverlay>,
+    /// The shot's compact record from the same RIFF zip (the exit velocity
+    /// components, the unit's impact frame on the burst, the capture times,
+    /// the detections and the quality flags): stored in the shot's own JSON.
+    /// `None` when the zip carried nothing readable. Boxed: the record is
+    /// hundreds of bytes and this struct rides in three enums.
+    pub details: Option<Box<crate::shot_details::ShotDetails>>,
 }
 
 /// Live video control. Starting and stopping are requests: the outcome shows up

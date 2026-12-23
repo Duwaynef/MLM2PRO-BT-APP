@@ -791,6 +791,16 @@ pub struct WebOverride {
     pub tls: crate::settings::WebTlsMode,
 }
 
+    /// The optional payloads a clip brings with it: the overlay side car
+    /// and the details record. Both are optional inside, so the struct is
+    /// always passed and its fields say what came.
+    pub struct ClipExtras<'a> {
+        /// The overlay side car to save beside the shot's clips.
+        pub overlay: Option<&'a crate::impact_overlay::ImpactOverlay>,
+        /// The compact record to store in the shot's own JSON.
+        pub details: Option<&'a crate::shot_details::ShotDetails>,
+    }
+
 impl SharedContext {
     pub fn new(cmd_tx: UnboundedSender<BackendCommand>) -> Self {
         Self::new_in_dir(resolve_data_dir(), cmd_tx)
@@ -2082,7 +2092,7 @@ impl SharedContext {
         clip: &Path,
         angle: Option<u8>,
         impact_frame: Option<u32>,
-        overlay: Option<&crate::impact_overlay::ImpactOverlay>,
+        extras: ClipExtras<'_>,
     ) -> Option<String> {
         // Pending shot writes land first: the lists and the disk must not
         // be worked on while a queued write is still coming.
@@ -2097,7 +2107,7 @@ impl SharedContext {
             self.discard_temp_clip(clip);
             return None;
         };
-        if let Some(overlay) = overlay {
+        if let Some(overlay) = extras.overlay {
             match crate::impact_overlay::save(&shots_dir, stored, overlay) {
                 Ok(()) => self.logger.debug(format!(
                     "ShotStore: saved the shot's Impact extras beside shot {}",
@@ -2105,6 +2115,13 @@ impl SharedContext {
                 )),
                 Err(e) => self.logger.error(format!("ShotStore: {e}")),
             }
+        }
+        if let Some(details) = extras.details {
+            // The compact record rides in the shot's own JSON: the store
+            // saves it with the clip below.
+            stored.details = Some(details.clone());
+            self.logger
+                .debug(format!("ShotStore: stored the shot's details record for {}", stored.id));
         }
         let attached = match shot_store::attach_shot_video(
             &shots_dir,
@@ -2771,7 +2788,7 @@ mod tests {
 
         let clip = dir.join("clip4.mp4");
         std::fs::write(&clip, b"clip").unwrap();
-        ctx.attach_shot_video(None, 15, &clip, Some(1), None, None);
+        ctx.attach_shot_video(None, 15, &clip, Some(1), None, ClipExtras { overlay: None, details: None });
         ctx.drain_shot_store();
 
         let shot = ctx.read_ui(|ui| ui.shot_store[0].clone());
@@ -2906,8 +2923,8 @@ mod tests {
         let ctx1 = ctx.clone();
         let ctx2 = ctx.clone();
         let (c1_for_task, c2_for_task) = (c1.clone(), c2.clone());
-        let t1 = std::thread::spawn(move || ctx1.attach_shot_video(None, 30, &c1_for_task, Some(1), None, None));
-        let t2 = std::thread::spawn(move || ctx2.attach_shot_video(None, 30, &c2_for_task, Some(2), None, None));
+        let t1 = std::thread::spawn(move || ctx1.attach_shot_video(None, 30, &c1_for_task, Some(1), None, ClipExtras { overlay: None, details: None }));
+        let t2 = std::thread::spawn(move || ctx2.attach_shot_video(None, 30, &c2_for_task, Some(2), None, ClipExtras { overlay: None, details: None }));
         t1.join().unwrap();
         t2.join().unwrap();
 
@@ -2975,7 +2992,7 @@ mod tests {
 
         let clip = dir.join("clip.mp4");
         std::fs::write(&clip, b"video").unwrap();
-        let attached = ctx.attach_shot_video(Some(&first), 40, &clip, Some(1), None, None);
+        let attached = ctx.attach_shot_video(Some(&first), 40, &clip, Some(1), None, ClipExtras { overlay: None, details: None });
         assert_eq!(attached.as_ref(), Some(&first));
         let videos = |id: &str| {
             let store = ctx.snapshot().shot_store;
@@ -2986,7 +3003,7 @@ mod tests {
 
         // Its shot was deleted: the clip must not end up on another one.
         std::fs::write(&clip, b"video").unwrap();
-        assert_eq!(ctx.attach_shot_video(Some("gone"), 40, &clip, Some(1), None, None), None);
+        assert_eq!(ctx.attach_shot_video(Some("gone"), 40, &clip, Some(1), None, ClipExtras { overlay: None, details: None }), None);
         assert!(!clip.exists());
         assert_eq!(videos(&ctx.latest_shot_id().unwrap()), 0);
     }
@@ -3428,7 +3445,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(ctx.shots_dir()).unwrap().count(), 0);
 
         // No clip for a shot that is gone.
-        ctx.attach_shot_video(None, 30, &clip.path, None, None, None);
+        ctx.attach_shot_video(None, 30, &clip.path, None, None, ClipExtras { overlay: None, details: None });
         assert!(listed(&ctx).is_empty());
     }
 

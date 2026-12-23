@@ -1116,12 +1116,27 @@ impl RdcZmqClient {
                         None
                     }
                 };
+                // The compact record — the velocity components, the unit's
+                // own impact frame on the burst, the capture times, the
+                // detections and the quality flags — rides along too: a zip
+                // with nothing readable leaves the shot without it and never
+                // blocks the video.
+                let details = match riff::parse_riff_details(&zip_for_task) {
+                    Ok(d) if !d.is_empty() => Some(Box::new(d)),
+                    Ok(_) => None,
+                    Err(e) => {
+                        ctx_for_task.logger.warn(format!(
+                            "RDC: Impact Vision {stem_for_task} details not read: {e}"
+                        ));
+                        None
+                    }
+                };
                 let frames = riff::extract_riff_zip(&zip_for_task, &frames_dir)?;
                 if let Err(e) = riff::generate_impact_video(&frames_dir, &video) {
                     let _ = std::fs::remove_file(&video);
                     return Err(e);
                 }
-                Ok((video, frames, overlay))
+                Ok((video, frames, overlay, details))
             })
             .await;
 
@@ -1130,7 +1145,7 @@ impl RdcZmqClient {
             let _ = std::fs::remove_dir_all(&work_dir);
 
             match generated {
-                Ok(Ok((video, frames, overlay))) => {
+                Ok(Ok((video, frames, overlay, details))) => {
                     ctx.logger.info(format!(
                         "FileTransfer: Impact Vision {stem} generated from {frames} frames ({bytes} byte zip) in {} ms",
                         started.elapsed().as_millis()
@@ -1147,6 +1162,7 @@ impl RdcZmqClient {
                         // announced frame is the swing video's, not this.
                         impact_frame: None,
                         overlay,
+                        details,
                     }));
                 }
                 Ok(Err(e)) => {

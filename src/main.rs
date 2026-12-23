@@ -32,6 +32,7 @@ mod transform;
 mod tray;
 mod settings;
 mod settings_upgrade;
+mod shot_details;
 mod shot_store;
 mod state;
 mod status;

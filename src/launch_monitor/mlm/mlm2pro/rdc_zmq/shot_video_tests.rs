@@ -224,7 +224,10 @@ async fn both_videos_of_a_shot_arrive_although_the_unit_serves_one_client() {
                 &clip.path,
                 clip.angle,
                 clip.impact_frame,
-                clip.overlay.as_ref(),
+                crate::state::ClipExtras {
+                    overlay: clip.overlay.as_ref(),
+                    details: clip.details.as_deref(),
+                },
             );
         let shot = ctx.snapshot().shot_store[0].clone();
         assert_eq!(attached.as_ref(), Some(&shot.id));

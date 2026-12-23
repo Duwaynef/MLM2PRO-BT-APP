@@ -426,6 +426,233 @@ pub fn parse_riff_overlay(zip: &Path) -> Result<crate::impact_overlay::ImpactOve
     })
 }
 
+/// Case-insensitive key lookup: the exact key first, then the first key
+/// that matches ignoring case (a firmware that renames a key reads as
+/// `None`, never as a failure).
+fn get_ci<'a>(obj: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    obj.get(key).or_else(|| {
+        obj.as_object()?
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    })
+}
+
+/// The shot's compact record from the zip's JSON data: [`ShotDetails`]
+/// read out of `algoResult.json`, `imageProperties.json` and
+/// `triggerData.json`. Tolerant by design — every file and every field is
+/// optional, key lookup is case-insensitive (a firmware that renames a key
+/// reads as `None`, never as a failure), and a zip with nothing readable
+/// yields an empty record rather than an error: an unknown firmware never
+/// fails the shot. The identifiers `algoResult.json` also carries are
+/// never read out — the struct has no field for them.
+pub fn parse_riff_details(zip: &Path) -> Result<crate::shot_details::ShotDetails, String> {
+    use crate::shot_details::{
+        DetailsBall, DetailsBallDetection, DetailsClubDetection, DetailsExposure, DetailsPipeline,
+        DetailsQuality, DetailsTiming, ShotDetails,
+    };
+
+    let data = std::fs::read(zip).map_err(|e| format!("cannot read {}: {e}", zip.display()))?;
+    let entries = read_central_directory(&data)?;
+    // One JSON file out of the archive, when it is there and parses.
+    let json_of = |name: &str| -> Option<serde_json::Value> {
+        let entry = entries
+            .iter()
+            .find(|e| e.name.rsplit(['/', '\\']).next() == Some(name))?;
+        let payload = read_entry_data(&data, entry).ok()?;
+        serde_json::from_slice(&payload).ok()
+    };
+    let f_of = |v: &serde_json::Value| -> Option<f32> {
+        v.as_f64()
+            .or_else(|| v.as_i64().map(|i| i as f64))
+            .map(|f| f as f32)
+    };
+    let i_of = |v: &serde_json::Value| -> Option<i64> {
+        v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)).or_else(|| v.as_f64().map(|f| f as i64))
+    };
+    let u_of = |v: &serde_json::Value| -> Option<u32> {
+        i_of(v).and_then(|i| u32::try_from(i).ok())
+    };
+    let b_of = |v: &serde_json::Value| -> Option<bool> { v.as_bool() };
+
+    let mut out = ShotDetails::default();
+
+    // --- imageProperties.json: the cameras' own data and the burst's clock ---
+    let mut frame0_ns: Option<i64> = None;
+    let mut gs_frame_ts_us: Vec<i32> = Vec::new();
+    let mut exposure = DetailsExposure::default();
+    if let Some(ip) = json_of("imageProperties.json") {
+        if let Some(cams) = ip.get("cams").and_then(|v| v.as_array()) {
+            for cam in cams {
+                // The GS camera is the one whose images are the burst; the
+                // type name leads, the id (0 = GS, 1 = RS) stands in for a
+                // firmware that omits it.
+                let gs = get_ci(cam, "camType")
+                    .and_then(|v| v.as_str())
+                    .map(|t| t.eq_ignore_ascii_case("GS"))
+                    .unwrap_or_else(|| cam.get("camID").and_then(|v| v.as_u64()) == Some(0));
+                if gs {
+                    exposure.gs_exposure_manual = get_ci(cam, "exposureTimeManual").and_then(u_of);
+                    exposure.gs_gain_manual = get_ci(cam, "exposureGainManual").and_then(u_of);
+                    if let Some(images) = get_ci(cam, "images").and_then(|v| v.as_array()) {
+                        let tss: Vec<i64> = images
+                            .iter()
+                            .filter_map(|im| get_ci(im, "ts").and_then(i_of))
+                            .collect();
+                        if let Some(&first) = tss.first() {
+                            frame0_ns = Some(first);
+                            gs_frame_ts_us =
+                                tss.iter().map(|t| ((t - first) / 1000) as i32).collect();
+                        }
+                    }
+                } else {
+                    exposure.rs_exposure_s = get_ci(cam, "exposureTime").and_then(f_of);
+                    exposure.rs_gain = get_ci(cam, "exposureGain").and_then(f_of);
+                }
+            }
+        }
+    }
+
+    // --- algoResult.json: the result, the impact frame, the detections ---
+    let summary_value = json_of("algoResult.json");
+    let summary = summary_value
+        .as_ref()
+        .and_then(|v| get_ci(v, "ShotSummary"))
+        .or(summary_value.as_ref());
+    let club = summary_value
+        .as_ref()
+        .and_then(|v| get_ci(v, "ClubDataSummary"));
+
+    let mut ball = DetailsBall::default();
+    let mut timing = DetailsTiming::default();
+    let mut quality = DetailsQuality::default();
+    if let Some(s) = summary {
+        ball.vx = get_ci(s, "vx").and_then(f_of);
+        ball.vy = get_ci(s, "vy").and_then(f_of);
+        ball.vz = get_ci(s, "vz").and_then(f_of);
+        ball.is_chip_shot = get_ci(s, "IsChipShot").and_then(b_of);
+        ball.golf_init_dist = get_ci(s, "golfInitDist").and_then(f_of);
+        ball.init_ball_x = get_ci(s, "initBallX").and_then(f_of);
+        ball.init_ball_y = get_ci(s, "initBallY").and_then(f_of);
+        ball.roll_start_xz_end_xz = get_ci(s, "rollStartXZEndXZ")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 4)
+            .and_then(|a| {
+                Some([
+                    f_of(&a[0])?,
+                    f_of(&a[1])?,
+                    f_of(&a[2])?,
+                    f_of(&a[3])?,
+                ])
+            });
+        ball.zero_launch_direction_angle = get_ci(s, "zeroLaunchDirectionAngle").and_then(f_of);
+
+        timing.gs_fps = get_ci(s, "gsFrameRate").and_then(f_of);
+        timing.rs_fps = get_ci(s, "rsFrameRate").and_then(f_of);
+        timing.trace_starting_frame = get_ci(s, "TraceStartingFrame").and_then(u_of);
+        timing.trace_last_index = get_ci(s, "TraceLastIndex").and_then(u_of);
+        timing.ball_lost_frame = get_ci(s, "ballLostFrame").and_then(i_of).map(|i| i as i32);
+        // The ball-loss instant, on the burst's clock.
+        if let (Some(ts), Some(frame0)) = (
+            get_ci(s, "ballLostTimeStamp").and_then(i_of).filter(|t| *t > 0),
+            frame0_ns,
+        ) {
+            timing.ball_lost_ts_us = Some((ts - frame0) / 1000);
+        }
+        timing.gs_frame_ts_us = gs_frame_ts_us;
+        // The ball detections, in the frames the burst holds.
+        if let Some(dets) = get_ci(s, "gs Detections").and_then(|v| v.as_array()) {
+            for det in dets {
+                let Some(dr) = get_ci(det, "DetectionResult") else {
+                    continue;
+                };
+                let (Some(frame), Some(x), Some(y), Some(r)) = (
+                    get_ci(dr, "frame").and_then(u_of),
+                    get_ci(dr, "x").and_then(f_of),
+                    get_ci(dr, "y").and_then(f_of),
+                    get_ci(dr, "r").and_then(f_of),
+                ) else {
+                    continue;
+                };
+                quality.gs_detections.push(DetailsBallDetection { frame, x, y, r });
+            }
+        }
+    }
+    if let Some(c) = club {
+        timing.gs_impact_frame = get_ci(c, "gsImpactFrame").and_then(f_of);
+        quality.club_data_num_gs_obs = get_ci(c, "ClubDataNumGsObs").and_then(f_of);
+        quality.club_data_proj_error = get_ci(c, "ClubDataProjError").and_then(f_of);
+        // The clubhead poses, compact: the frame, the time to impact and
+        // the three keypoints (a keypoint below zero is the detector's
+        // "not seen" and reads as None).
+        if let Some(dets) = get_ci(c, "gs Detections").and_then(|v| v.as_array()) {
+            for det in dets {
+                let Some(dr) = get_ci(det, "DetectionResult") else {
+                    continue;
+                };
+                let Some(frame) = get_ci(dr, "frame").and_then(u_of) else {
+                    continue;
+                };
+                let kp = |name: &str| -> Option<f32> {
+                    get_ci(dr, name).and_then(f_of).filter(|v| *v >= 0.0)
+                };
+                quality.club_detections.push(DetailsClubDetection {
+                    frame,
+                    time_s: get_ci(dr, "time").and_then(f_of).unwrap_or(0.0),
+                    head_x: kp("HeadCenterKpntX"),
+                    head_y: kp("HeadCenterKpntY"),
+                    toe_x: kp("headToeKpntX"),
+                    toe_y: kp("headToeKpntY"),
+                    joint_x: kp("ShaftHeadJointKpntX"),
+                    joint_y: kp("ShaftHeadJointKpntY"),
+                });
+            }
+        }
+    }
+
+    // --- triggerData.json: the pipeline on the burst's clock, and the temps ---
+    let mut pipeline = DetailsPipeline::default();
+    if let Some(td) = json_of("triggerData.json") {
+        if let Some(frame0) = frame0_ns {
+            let off = |key: &str| -> Option<i64> {
+                get_ci(&td, key).and_then(i_of).map(|ts| (ts - frame0) / 1000)
+            };
+            pipeline.start_gs_cam = off("StartGSCamTime");
+            pipeline.before_capture = off("BeforeCaptureTs");
+            pipeline.after_capture = off("AfterCaptureTs");
+            pipeline.radar_proc_start = off("BeforeRProcTs");
+            pipeline.radar_proc_done = off("AfterRProcTs");
+            pipeline.done_time = off("DoneTime");
+            pipeline.before_fetch = off("BeforeFetchTs");
+        }
+        quality.battery_temp_c = get_ci(&td, "BatteryTemp").and_then(f_of);
+        quality.cpu_temp_c = get_ci(&td, "CpuTemp").and_then(f_of);
+        quality.npu_temp_c = get_ci(&td, "NpuTemp").and_then(f_of);
+    }
+
+    // --- assemble: every section only when it carries something ---
+    if exposure.gs_exposure_manual.is_some()
+        || exposure.gs_gain_manual.is_some()
+        || exposure.rs_exposure_s.is_some()
+        || exposure.rs_gain.is_some()
+    {
+        quality.exposure = Some(exposure);
+    }
+    if !pipeline.eq(&DetailsPipeline::default()) {
+        timing.pipeline = Some(pipeline);
+    }
+    if !ball.eq(&DetailsBall::default()) {
+        out.ball = Some(ball);
+    }
+    if !timing.eq(&DetailsTiming::default()) {
+        out.timing = Some(timing);
+    }
+    if !quality.eq(&DetailsQuality::default()) {
+        out.quality = Some(quality);
+    }
+    Ok(out)
+}
+
 /// Arguments for the official app's command with `encoder`, run in the directory
 /// of the frames: a `%` in its path would be taken for part of the pattern.
 fn impact_video_args(encoder: &str, out: &Path) -> Vec<std::ffi::OsString> {
@@ -987,6 +1214,226 @@ mod tests {
             let json = serde_json::to_vec_pretty(&overlay).expect("serialize");
             std::fs::write(&out, json).expect("write the side car for the GUI check");
             eprintln!("side car written to {out}");
+        }
+    }
+
+    /// The details record over a real-shaped zip: every field the record
+    /// carries, read from the three JSON files the parser reads, with the
+    /// identifiers the archive also carries sitting right there to be
+    /// ignored. Offsets are microseconds from GS frame 0's ts, truncated
+    /// toward zero.
+    #[test]
+    fn the_details_record_parses_a_real_shaped_zip() {
+        let (_guard, dir) = temp_dir("details");
+        let algo = r#"{
+            "ShotSummary": {
+                "vx": 0.19906195421081824, "vy": 6.0368658246932965, "vz": 21.55661020919191,
+                "IsChipShot": false, "golfInitDist": 2.3696148779649717,
+                "initBallX": 494.5, "initBallY": 236.5,
+                "rollStartXZEndXZ": [-0.44487549999377146, 34.161666082091486, -1.0961850059700004, 50.2],
+                "zeroLaunchDirectionAngle": -0.14094987511634827,
+                "gsFrameRate": 240.0, "rsFrameRate": 40.0,
+                "TraceStartingFrame": 120, "TraceLastIndex": 65,
+                "ballLostFrame": 30, "ballLostTimeStamp": 285524738998,
+                "gs Detections": [
+                    {"DetectionResult": {"frame": 0, "x": 494.5, "y": 236.5, "r": 25.0}},
+                    {"DetectionResult": {"frame": 11, "x": 435.0, "y": 239.0, "r": 16.0}},
+                    {"DetectionResult": {"x": 1.0}}
+                ],
+                "deviceId": "MUSTNOTAPPEAR", "deviceSerial": "MUSTNOTAPPEAR"
+            },
+            "ClubDataSummary": {
+                "gsImpactFrame": 9.5244722366333,
+                "ClubDataNumGsObs": 10.0, "ClubDataProjError": 4.026437470568169,
+                "gs Detections": [
+                    {"DetectionResult": {
+                        "frame": 0, "time": -0.03968529495194819,
+                        "HeadCenterKpntX": 224.3858642578125, "HeadCenterKpntY": 319.24578857421875,
+                        "headToeKpntX": -1.0, "headToeKpntY": -1.0,
+                        "ShaftHeadJointKpntX": 240.97537231445312, "ShaftHeadJointKpntY": 379.970458984375
+                    }}
+                ]
+            }
+        }"#;
+        let image_props = r#"{
+            "Accel_X": -33, "camCount": 2,
+            "cams": [
+                {"camID": 0, "camType": "GS", "exposureGainManual": 2, "exposureTimeManual": 15,
+                 "fps": 240, "width": 640, "height": 480, "imageFormat": "GRAY8",
+                 "images": [
+                    {"id": 0, "rawTS": 285370482000, "ts": 285370482000},
+                    {"id": 1, "rawTS": 285374292000, "ts": 285374648666}
+                 ]},
+                {"camID": 1, "camType": "RS", "exposureGain": 1.0, "exposureTime": 0.0015,
+                 "file": "rapshot.mp4", "fps": 40, "width": 1536, "height": 1440, "imageFormat": "H265",
+                 "images": [{"frameNo": 0, "size": 100, "sliceType": "P", "ts": 282182836000}]}
+            ]
+        }"#;
+        let trigger = r#"{
+            "AfterCaptureTs": 285370177574, "AfterRProcTs": 285486409961,
+            "BatteryCapacity": 0, "BatteryPercent": 57, "BatteryTemp": 18.8, "BatteryVoltage": 7.607,
+            "BeforeCaptureTs": 285369812164, "BeforeFetchTs": 285486115377, "BeforeRProcTs": 285486115377,
+            "CpuTemp": 43.6, "DoneTime": 285485383123, "NpuTemp": 42.3, "StartGSCamTime": 285368717623
+        }"#;
+        let zip = build_zip(
+            &dir,
+            &[
+                ("RIFF_test/gscamOuts/frame_0_exp_15_gain_2.png", b"png", METHOD_STORED),
+                ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_DEFLATE),
+                ("RIFF_test/imageProperties.json", image_props.as_bytes(), METHOD_STORED),
+                ("RIFF_test/triggerData.json", trigger.as_bytes(), METHOD_STORED),
+            ],
+        );
+        let d = parse_riff_details(&zip).expect("parse");
+        assert!(!d.is_empty());
+        let ball = d.ball.as_ref().expect("ball");
+        assert!((ball.vx.unwrap() - 0.199).abs() < 1e-3);
+        assert!((ball.vz.unwrap() - 21.557).abs() < 1e-2);
+        assert_eq!(ball.is_chip_shot, Some(false));
+        assert!((ball.golf_init_dist.unwrap() - 2.3696).abs() < 1e-3);
+        assert_eq!((ball.init_ball_x.unwrap(), ball.init_ball_y.unwrap()), (494.5, 236.5));
+        assert_eq!(ball.roll_start_xz_end_xz.map(|r| r.len()), Some(4));
+        let timing = d.timing.as_ref().expect("timing");
+        assert!((timing.gs_impact_frame.unwrap() - 9.5245).abs() < 1e-3);
+        assert_eq!((timing.gs_fps.unwrap(), timing.rs_fps.unwrap()), (240.0, 40.0));
+        assert_eq!(timing.trace_starting_frame, Some(120));
+        assert_eq!(timing.trace_last_index, Some(65));
+        assert_eq!(timing.ball_lost_frame, Some(30));
+        // Microseconds from frame 0's ts, truncated toward zero.
+        assert_eq!(timing.ball_lost_ts_us, Some(154256));
+        assert_eq!(timing.gs_frame_ts_us, vec![0, 4166]);
+        let pipe = timing.pipeline.as_ref().expect("pipeline");
+        assert_eq!(pipe.start_gs_cam, Some(-1764));
+        assert_eq!(pipe.before_capture, Some(-669));
+        assert_eq!(pipe.after_capture, Some(-304));
+        assert_eq!(pipe.done_time, Some(114901));
+        assert_eq!(pipe.before_fetch, Some(115633));
+        let quality = d.quality.as_ref().expect("quality");
+        // The malformed detection (no frame) is dropped, the rest kept.
+        assert_eq!(quality.gs_detections.len(), 2);
+        assert_eq!(quality.gs_detections[0].frame, 0);
+        assert_eq!(quality.club_detections.len(), 1);
+        let club = &quality.club_detections[0];
+        assert_eq!(club.frame, 0);
+        assert!((club.time_s + 0.0397).abs() < 1e-3);
+        assert!(club.head_x.is_some() && club.head_y.is_some());
+        // A keypoint at -1 is the detector's "not seen": it reads as None.
+        assert!(club.toe_x.is_none() && club.toe_y.is_none());
+        assert!((club.joint_x.unwrap() - 240.98).abs() < 0.01);
+        let exp = quality.exposure.as_ref().expect("exposure");
+        assert_eq!((exp.gs_exposure_manual.unwrap(), exp.gs_gain_manual.unwrap()), (15, 2));
+        assert!((exp.rs_exposure_s.unwrap() - 0.0015).abs() < 1e-6);
+        assert!((quality.club_data_num_gs_obs.unwrap() - 10.0).abs() < 1e-6);
+        assert!((quality.club_data_proj_error.unwrap() - 4.026).abs() < 1e-2);
+        assert!((quality.battery_temp_c.unwrap() - 18.8).abs() < 1e-3);
+        assert!((quality.cpu_temp_c.unwrap() - 43.6).abs() < 1e-3);
+        assert!((quality.npu_temp_c.unwrap() - 42.3).abs() < 1e-3);
+    }
+
+    /// Nothing identifying ever reaches the stored record: the serial and
+    /// device id sit in the source JSON of the test above, and the record's
+    /// serialization carries neither the values nor the key names.
+    #[test]
+    fn the_details_record_never_carries_identifiers() {
+        let (_guard, dir) = temp_dir("details-id");
+        let algo = r#"{
+            "ShotSummary": {"vx": 1.0, "deviceId": "MUSTNOTAPPEAR", "deviceSerial": "MUSTNOTAPPEAR2"},
+            "ClubDataSummary": {"gsImpactFrame": 7.5}
+        }"#;
+        let zip = build_zip(
+            &dir,
+            &[
+                ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED),
+                ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_STORED),
+            ],
+        );
+        let d = parse_riff_details(&zip).expect("parse");
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("MUSTNOTAPPEAR"), "{json}");
+        assert!(!json.contains("deviceId"), "{json}");
+        assert!(!json.contains("deviceSerial"), "{json}");
+        // And the stored shot JSON carries the record, still clean.
+        let shot = crate::shot_store::StoredShot::new(
+            "s".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        let mut stored = shot;
+        stored.details = Some(d);
+        let shot_json = serde_json::to_string(&stored).unwrap();
+        assert!(shot_json.contains("\"details\""), "{shot_json}");
+        assert!(!shot_json.contains("MUSTNOTAPPEAR"), "{shot_json}");
+        assert!(!shot_json.contains("deviceId"), "{shot_json}");
+        assert!(!shot_json.contains("deviceSerial"), "{shot_json}");
+    }
+
+    /// A firmware that renames keys reads as missing, never as a failure; a
+    /// zip with no readable JSON at all is an empty record, not an error.
+    #[test]
+    fn the_details_record_is_case_tolerant_and_never_fails() {
+        let (_guard, dir) = temp_dir("details-tolerant");
+        // Renamed (lower-case) keys still read.
+        let algo = r#"{
+            "shotsummary": {"VX": 2.5, "GOLFINITDIST": 2.4, "BALLLOSTFRAME": 12},
+            "clubdatasummary": {"GSIMPACTFRAME": 6.25}
+        }"#;
+        let zip = build_zip(
+            &dir,
+            &[
+                ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED),
+                ("RIFF_test/algoResult.json", algo.as_bytes(), METHOD_STORED),
+            ],
+        );
+        let d = parse_riff_details(&zip).expect("parse");
+        assert!((d.ball.as_ref().unwrap().vx.unwrap() - 2.5).abs() < 1e-6);
+        assert!((d.ball.as_ref().unwrap().golf_init_dist.unwrap() - 2.4).abs() < 1e-6);
+        assert_eq!(d.timing.as_ref().unwrap().ball_lost_frame, Some(12));
+        assert!((d.timing.as_ref().unwrap().gs_impact_frame.unwrap() - 6.25).abs() < 1e-6);
+
+        // Damaged JSON reads as missing, never as a failure.
+        let zip = build_zip(
+            &dir,
+            &[
+                ("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED),
+                ("RIFF_test/algoResult.json", b"{not json", METHOD_STORED),
+                ("RIFF_test/triggerData.json", b"[[[" , METHOD_STORED),
+            ],
+        );
+        let d = parse_riff_details(&zip).expect("a damaged zip is never an error");
+        assert!(d.is_empty(), "{d:?}");
+
+        // No JSON files at all: empty, not an error.
+        let zip = build_zip(
+            &dir,
+            &[("RIFF_test/gscamOuts/frame_0_exp_8_gain_1.png", b"png", METHOD_STORED)],
+        );
+        assert!(parse_riff_details(&zip).expect("parse").is_empty());
+    }
+
+    /// The record against a **real** RIFF zip — a manual check, never run in
+    /// CI (the zip carries the unit's serial, so it never comes near the
+    /// repository): set `MLM2PRO_REAL_RIFF_ZIP` to a copy's path and the
+    /// record must parse, stay under the 15 KB target and carry no
+    /// identifiers.
+    #[test]
+    fn a_real_zip_parses_into_a_small_details_record() {
+        let Ok(zip) = std::env::var("MLM2PRO_REAL_RIFF_ZIP") else {
+            eprintln!("skipped: MLM2PRO_REAL_RIFF_ZIP not set");
+            return;
+        };
+        let d = parse_riff_details(Path::new(&zip)).expect("a real zip parses");
+        assert!(!d.is_empty(), "a real shot carries details");
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("deviceId"), "{json}");
+        assert!(!json.contains("deviceSerial"), "{json}");
+        assert!(
+            json.len() < 15 * 1024,
+            "the record stays compact: {} bytes",
+            json.len()
+        );
+        if let Ok(out) = std::env::var("MLM2PRO_REAL_RIFF_DETAILS_OUT") {
+            std::fs::write(&out, serde_json::to_vec_pretty(&d).unwrap()).expect("write");
+            eprintln!("details record written to {out}");
         }
     }
 }

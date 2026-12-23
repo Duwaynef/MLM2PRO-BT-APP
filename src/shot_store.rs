@@ -105,6 +105,14 @@ pub struct StoredShot {
     /// and read as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact_zip: Option<String>,
+    /// The shot's compact extras from its RIFF zip — the exit velocity
+    /// components, the unit's own impact frame on the Impact Vision burst,
+    /// the per-frame capture times, the ball and clubhead detections and
+    /// the quality flags ([`crate::shot_details::ShotDetails`]). `None` for
+    /// shots without a zip, whose zip never arrived, and for files saved
+    /// before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<crate::shot_details::ShotDetails>,
     /// The shot lies in the folder of its session. Follows from where it was
     /// found, so it is not stored.
     #[serde(skip)]
@@ -130,6 +138,7 @@ impl StoredShot {
             video: VideoFlag::None,
             swing_impact_frame: None,
             impact_zip: None,
+            details: None,
         }
     }
 
@@ -1669,5 +1678,36 @@ mod tests {
             assert!(!zip2_path.exists());
             assert!(!overlay2_path.exists());
         }
+    }
+
+    /// A file saved before `details` existed carries no such key and loads
+    /// as `None`; the record round-trips through the shot JSON; and neither
+    /// spelling carries the identifiers the zip's JSON also holds.
+    #[test]
+    fn details_default_for_old_files_and_round_trip_clean() {
+        let mut shot = StoredShot::new(
+            "s1".into(),
+            std::time::UNIX_EPOCH,
+            crate::measurement::ShotRecord::default(),
+        );
+        // The old-file shape: no `details` key at all.
+        let old_json = serde_json::to_string(&shot).unwrap();
+        assert!(!old_json.contains("details"), "{old_json}");
+        let loaded: StoredShot = serde_json::from_str(&old_json).unwrap();
+        assert_eq!(loaded.details, None);
+        // The record round-trips, and the identifiers stay out.
+        shot.details = Some(crate::shot_details::ShotDetails {
+            timing: Some(crate::shot_details::DetailsTiming {
+                gs_impact_frame: Some(9.5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&shot).unwrap();
+        assert!(json.contains("\"details\""), "{json}");
+        assert!(!json.contains("deviceId"), "{json}");
+        assert!(!json.contains("deviceSerial"), "{json}");
+        let back: StoredShot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.details, shot.details);
     }
 }
