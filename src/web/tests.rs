@@ -5056,18 +5056,18 @@ fn the_multi_line_css_contract_holds(css: &str) {
     assert!(css.contains("height: 100vh;\n  height: 100dvh;"));
 }
 
-/// The contract holds when the checkout hands the tests CRLF bytes: the
-/// simulation really is CRLF, and the normalisation the contract goes through
-/// is the one the tests use.
+/// The contract holds when the tests hand it CRLF bytes: the simulation
+/// really is CRLF, and the normalisation the contract goes through is the
+/// one the tests use. The host checkout may be CRLF itself — a Windows
+/// runner checks it out that way — so the simulation starts from
+/// LF-normalised bytes; the contract still runs on a real CRLF copy either
+/// way.
 #[test]
 fn the_multi_line_css_contract_holds_a_crlf_checkout() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let raw = std::fs::read_to_string(root.join("src/web/assets/app.css")).unwrap();
-    let checkout = raw.replace('\n', "\r\n");
-    assert!(
-        checkout.contains("\r\n") && !raw.contains("\r\n"),
-        "the simulation really is CRLF while this checkout is LF"
-    );
+    let checkout = raw.replace("\r\n", "\n").replace('\n', "\r\n");
+    assert!(checkout.contains("\r\n"), "the simulation really is CRLF");
     the_multi_line_css_contract_holds(&checkout);
 }
 
