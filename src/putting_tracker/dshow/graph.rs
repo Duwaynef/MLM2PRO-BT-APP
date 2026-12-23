@@ -66,7 +66,9 @@ const MEDIASUBTYPE_Y800: GUID = GUID::from_u128(0x30303859_0000_0010_800000aa003
 /// The qedit Sample Grabber's `ISampleGrabber` (qedit.h): IUnknown, then the
 /// seven methods below. The `BOOL` parameters are C ints, declared as `i32` —
 /// the windows crate's `BOOL` is a newtype, and the two are the same in the
-/// ABI either way.
+/// ABI either way. The allow covers the COM method names the macro generates
+/// vtable entries for.
+#[allow(non_snake_case)]
 #[interface("6b652fff-11fe-4fce-92ad-0266b5d7c78f")]
 pub unsafe trait ISampleGrabber: IUnknown {
     /// `TRUE` stops the graph after the first sample; `FALSE` keeps it running.
@@ -90,7 +92,9 @@ pub unsafe trait ISampleGrabber: IUnknown {
     ) -> HRESULT;
 }
 
-/// The callback the grabber calls per sample (qedit.h).
+/// The callback the grabber calls per sample (qedit.h). The allow covers the
+/// COM method names, as above.
+#[allow(non_snake_case)]
 #[interface("0579154a-2b53-4994-b0d0-e773148eff85")]
 pub unsafe trait ISampleGrabberCB: IUnknown {
     /// Not used: [`ISampleGrabber::SetCallback`] is asked for `BufferCB`.
@@ -300,6 +304,7 @@ struct FrameSink {
     tx: SyncSender<Buffer>,
 }
 
+#[allow(non_snake_case)] // The COM method names, as above.
 impl ISampleGrabberCB_Impl for FrameSink_Impl {
     unsafe fn SampleCB(&self, _sampletime: f64, _psample: *mut c_void) -> HRESULT {
         E_NOTIMPL // SetCallback asked for BufferCB.
@@ -332,6 +337,11 @@ impl ISampleGrabberCB_Impl for FrameSink_Impl {
 /// An open DirectShow camera. The graph runs on [`Self::thread`]; the grabber
 /// delivers converted frames through [`Self::rx`]. Dropping it stops the graph,
 /// joins the thread and releases every COM object.
+///
+/// The allow covers the fields that are only ever held: the COM objects live
+/// until this struct drops, in declaration order, so that the graph's pieces
+/// outlive the graph itself and the COM initialization comes last.
+#[allow(dead_code)]
 pub struct DshowCamera {
     rx: Receiver<Buffer>,
     control: IMediaControl,
@@ -820,7 +830,7 @@ unsafe fn delete_media_type(media: *mut AM_MEDIA_TYPE) {
         // Releasing the extension unknown, if there is one.
         let extension =
             std::mem::replace(&mut (*media).pUnk, std::mem::ManuallyDrop::new(None));
-        drop(extension);
+        drop(std::mem::ManuallyDrop::into_inner(extension));
         CoTaskMemFree(Some(media as *const c_void));
     }
 }
