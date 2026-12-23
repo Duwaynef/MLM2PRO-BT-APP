@@ -241,12 +241,13 @@ fn header_reserve(ui: &egui::Ui, browsing: bool, new_shot_arrived: bool, fullscr
     } else {
         gaps += 1.0;
     }
-    // The right group: Close, Full Screen / Windowed, Customize.
+    // The right group: Close, Full Screen / Windowed, Customize, Details.
     w += button(ui, "Close")
         + button(ui, if fullscreen { "Windowed" } else { "Full Screen" })
-        + button(ui, "Customize");
-    // +2 for the gaps inside the right group, +6 slack.
-    w + gap * (gaps + 2.0) + 6.0
+        + button(ui, "Customize")
+        + button(ui, "Details");
+    // +3 for the gaps inside the right group, +6 slack.
+    w + gap * (gaps + 3.0) + 6.0
 }
 
 /// The width the right-hand button group takes: its three buttons and the two
@@ -265,7 +266,11 @@ fn header_right_group_width(ui: &egui::Ui, fullscreen_label: &str) -> f32 {
         })
     };
     let button = |text: &str| -> f32 { text_w(text) + 2.0 * ui.spacing().button_padding.x + 3.0 };
-    button("Close") + button(fullscreen_label) + button("Customize") + 2.0 * ui.spacing().item_spacing.x
+    button("Close")
+        + button(fullscreen_label)
+        + button("Customize")
+        + button("Details")
+        + 3.0 * ui.spacing().item_spacing.x
 }
 
 /// The three buttons at the row's right, in draw order (Close first: it ends
@@ -276,7 +281,7 @@ fn header_right_group(
     state: &mut LastShotWindowState,
     vp_ctx: &egui::Context,
     fullscreen_label: &str,
-) -> Vec<egui::Rect> {
+) -> (Vec<egui::Rect>, bool) {
     let close = ui.button("Close");
     if close.clicked() {
         vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -299,7 +304,13 @@ fn header_right_group(
     if customize.clicked() {
         state.customize = !state.customize;
     }
-    vec![close.rect, full.rect, customize.rect]
+    let details = ui
+        .button("Details")
+        .on_hover_text("Show the shot's extra data from the unit's zip");
+    (
+        vec![close.rect, full.rect, customize.rect, details.rect],
+        details.clicked(),
+    )
 }
 
 fn render_body(
@@ -369,6 +380,7 @@ fn render_body(
     let right_label = if state.fullscreen { "Windowed" } else { "Full Screen" };
     let right_w = header_right_group_width(ui, right_label);
     let mut second_row = false;
+    let mut details_clicked = false;
     ui.horizontal(|ui| {
         theme::pill(ui, &s.club, palette.accent);
         // The shot's own label and result are the row's slack: in a narrow
@@ -438,10 +450,12 @@ fn render_body(
             #[cfg(test)]
             let mut group_rects = Vec::new();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (group, details) = header_right_group(ui, state, vp_ctx, right_label);
                 #[cfg(test)]
-                group_rects.extend(header_right_group(ui, state, vp_ctx, right_label));
+                group_rects.extend(group);
                 #[cfg(not(test))]
-                header_right_group(ui, state, vp_ctx, right_label);
+                drop(group);
+                details_clicked = details;
             });
             #[cfg(test)]
             rects.extend(group_rects);
@@ -456,8 +470,7 @@ fn render_body(
         // so nothing paints over the pill above.
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                #[cfg(test)]
-                let rects = header_right_group(ui, state, vp_ctx, right_label);
+                let (rects, details) = header_right_group(ui, state, vp_ctx, right_label);
                 #[cfg(test)]
                 vp_ctx.data_mut(|d| {
                     let mut old =
@@ -466,9 +479,14 @@ fn render_body(
                     d.insert_temp(egui::Id::new("ls_header_rects"), old);
                 });
                 #[cfg(not(test))]
-                header_right_group(ui, state, vp_ctx, right_label);
+                drop(rects);
+                details_clicked = details;
             });
         });
+    }
+    // The Details button asks the shell for the shot's details window.
+    if details_clicked {
+        ctx.update_ui(|ui| ui.details_request = Some(shot.id.clone()));
     }
     ui.separator();
     // Esc closes the Customize panel first, then leaves full screen, and

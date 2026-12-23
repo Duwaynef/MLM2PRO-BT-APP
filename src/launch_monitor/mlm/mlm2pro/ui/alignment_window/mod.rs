@@ -693,6 +693,11 @@ fn render_inner(
                 // Shot selection, Older / Newer and "Saved in" live here.
                 let shots_dir = ctx.shots_dir();
                 state.replay.render_shot_controls(ui, ui_state, &shots_dir);
+                // The picker's Details button: raise the request to the
+                // shell, which opens the shot's details window.
+                if let Some(shot_id) = state.replay.take_details_request() {
+                    ctx.update_ui(|ui| ui.details_request = Some(shot_id));
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tabs = [

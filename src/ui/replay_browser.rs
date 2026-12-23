@@ -21,6 +21,9 @@ pub struct ReplayBrowser {
     /// The top bar's picker chose another shot: the next [`Self::ui`] points
     /// the player at it.
     switch_pending: bool,
+    /// The shot whose "Shot details" window the picker's Details button asked
+    /// for; the host window takes it and raises the request to the shell.
+    details_request: Option<String>,
 }
 
 impl ReplayBrowser {
@@ -45,6 +48,13 @@ impl ReplayBrowser {
     /// See [`ReplayPlayer::take_picked`].
     pub fn take_picked(&mut self) -> Option<ReplayAngle> {
         self.player.take_picked()
+    }
+
+    /// The shot the picker's Details button asked about, taken once. The
+    /// host window turns it into [`UiState::details_request`](crate::state::
+    /// UiState::details_request).
+    pub fn take_details_request(&mut self) -> Option<String> {
+        self.details_request.take()
     }
 
     /// Whether the page is comparing two shots.
@@ -76,6 +86,20 @@ impl ReplayBrowser {
             if picked != current {
                 self.shot = Some(candidates[picked].id.clone());
                 self.switch_pending = true;
+            }
+            // The shot on screen — the pick, else the newest one the player
+            // shows — and its Details button, which asks the host window for
+            // the shot's details window.
+            let target = self
+                .shot
+                .as_deref()
+                .unwrap_or(candidates[current].id.as_str());
+            if ui
+                .button("Details")
+                .on_hover_text("Show this shot's extra data from the unit's zip")
+                .clicked()
+            {
+                self.details_request = Some(target.to_string());
             }
         }
         saved_in_link(ui, shots_dir);
@@ -205,9 +229,23 @@ impl ReplayBrowser {
 fn shot_picker(ui: &mut egui::Ui, shots: &[&StoredShot], current: usize) -> usize {
     let mut picked = current;
     ui.horizontal(|ui| {
+        // The row carries the Details button beside it; on a narrow bar the
+        // combo gives up what the button takes, so the row never overflows
+        // the window's own width.
+        // The row carries the Details button beside it; on a narrow bar the
+        // combo keeps the shot number only — its button is sized to its
+        // text — so the row never pushes past the window's own width. The
+        // popup keeps the full label.
+        let narrow = ui.available_width() < 700.0;
+        let width = if narrow { 105.0 } else { 170.0 };
+        let text = if narrow {
+            format!("#{}", shots[current].shot.shot_number)
+        } else {
+            shots[current].label()
+        };
         egui::ComboBox::from_id_salt("inline_replay_shot_picker")
-            .selected_text(shots[current].label())
-            .width(170.0)
+            .selected_text(text)
+            .width(width)
             .show_ui(ui, |ui| {
                 for (i, shot) in shots.iter().enumerate() {
                     let label = ui.selectable_label(i == current, shot.label());

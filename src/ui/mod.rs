@@ -37,6 +37,7 @@ mod replay_popup;
 pub(crate) mod replay_stats;
 mod remote_editor;
 mod sessions;
+pub(crate) mod shot_details_window;
 pub(crate) mod shot_filters;
 pub(crate) mod shot_metrics;
 pub(crate) mod shot_videos;
@@ -266,6 +267,8 @@ pub struct AppShell {
     /// The built-in OpenConnect tester, while its window is open.
     tester: Option<tester_window::TesterWindow>,
     sessions_window: Option<sessions::SessionsWindow>,
+    /// The Shot Details window, while one is open.
+    shot_details_window: Option<shot_details_window::ShotDetailsWindow>,
     /// The remote layout editor, while its window is open.
     show_remote_editor: bool,
     remote_editor: remote_editor::RemoteEditor,
@@ -412,6 +415,7 @@ impl AppShell {
             monitor_panel: (monitor.ui_panel)(),
             tester: None,
             sessions_window: None,
+            shot_details_window: None,
             show_remote_editor: false,
             remote_editor: Default::default(),
             chooser_window: None,
@@ -635,6 +639,18 @@ impl AppShell {
     fn open_sessions(&mut self, egui_ctx: &egui::Context) {
         self.sessions_window.get_or_insert_default();
         theme::focus_window(egui_ctx, sessions::viewport_id());
+    }
+
+    /// Act on [`UiState::details_request`]: the Last Shot window's header or
+    /// the replay window's picker asked for a shot's details. Opens (or
+    /// refocuses) the Shot Details window for it.
+    fn sync_shot_details_request(&mut self, egui_ctx: &egui::Context) {
+        let shot_id = self.ctx.update_ui(|ui| ui.details_request.take());
+        if let Some(shot_id) = shot_id {
+            self.shot_details_window =
+                Some(shot_details_window::ShotDetailsWindow::new(shot_id));
+            theme::focus_window(egui_ctx, shot_details_window::viewport_id());
+        }
     }
 
     /// Open or focus the remote layout editor.
@@ -1411,6 +1427,7 @@ impl eframe::App for AppShell {
         self.sync_putting_window(&ui_state);
         self.sync_chooser_window(egui_ctx, &ui_state);
         self.sync_shot_replay_prompt(egui_ctx, &ui_state);
+        self.sync_shot_details_request(egui_ctx);
         let cx = MonitorUiContext {
             ctx: &self.ctx,
             state: &ui_state,
@@ -1903,6 +1920,11 @@ impl eframe::App for AppShell {
         if let Some(window) = &mut self.sessions_window {
             if !window.render(&self.ctx, &ui_state, scale_percent, egui_ctx) {
                 self.sessions_window = None;
+            }
+        }
+        if let Some(window) = &mut self.shot_details_window {
+            if !window.render(&self.ctx, &ui_state, scale_percent, egui_ctx) {
+                self.shot_details_window = None;
             }
         }
         if self.show_remote_editor
@@ -5782,6 +5804,38 @@ mod tests {
             );
             // The replay window opens only on shots with clips.
             shot.angle1 = Some("angle_1.mp4".to_string());
+            // The store reads the shots back: the details window resolves
+            // its shot by id from the store, as in the app.
+            self.ctx
+                .update_settings(|s| s.video.auto_load_shot_history = true);
+            // A details record, as a real zip would have left it, so the
+            // Shot Details window opens on it in every window test. The
+            // shot rides the store too: the window resolves it by id.
+            shot.details = Some(crate::shot_details::ShotDetails {
+                ball: Some(crate::shot_details::DetailsBall {
+                    vx: Some(4.0),
+                    vy: Some(30.0),
+                    vz: Some(60.0),
+                    golf_init_dist: Some(1.5),
+                    ..Default::default()
+                }),
+                timing: Some(crate::shot_details::DetailsTiming {
+                    gs_impact_frame: Some(9.5),
+                    gs_fps: Some(240.0),
+                    ..Default::default()
+                }),
+                quality: Some(crate::shot_details::DetailsQuality {
+                    gs_detections: vec![crate::shot_details::DetailsBallDetection {
+                        frame: 9,
+                        x: 300.0,
+                        y: 240.0,
+                        r: 6.0,
+                    }],
+                    ..Default::default()
+                }),
+            });
+            crate::shot_store::save_shot(&self.ctx.shots_dir(), &shot).unwrap();
+            self.ctx.load_shot_store();
             // The Wi-Fi setup, as nothing is configured.
             self.ctx.update_settings(|s| {
                 s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
@@ -5804,6 +5858,10 @@ mod tests {
             self.app.open_putting_window(&self.egui_ctx);
             self.app.open_tester(&self.egui_ctx);
             self.app.open_sessions(&self.egui_ctx);
+            // The Shot Details window, as the Last Shot header's Details
+            // button opens it.
+            self.app.shot_details_window =
+                Some(shot_details_window::ShotDetailsWindow::new(shot.id.clone()));
             // The remote layout editor, as the Settings page opens it.
             self.app.open_remote_editor(&self.egui_ctx);
             // The advanced shot-filter rules window, as the Advanced button opens it.
@@ -12062,6 +12120,163 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         assert!(!val(&test), "and off again");
     }
 
+    /// A shot carrying a details record, as a real zip would have left it.
+    fn details_shot(id: &str, at: std::time::SystemTime) -> StoredShot {
+        let mut shot = StoredShot::new(
+            id.into(),
+            at,
+            crate::measurement::ShotRecord {
+                shot_number: 1,
+                result: "Good".into(),
+                club: "7I".into(),
+                ball_speed: 148.0,
+                ..Default::default()
+            },
+        );
+        shot.details = Some(crate::shot_details::ShotDetails {
+            ball: Some(crate::shot_details::DetailsBall {
+                vx: Some(4.0),
+                vy: Some(30.0),
+                vz: Some(60.0),
+                golf_init_dist: Some(1.5),
+                ..Default::default()
+            }),
+            timing: Some(crate::shot_details::DetailsTiming {
+                gs_impact_frame: Some(9.5),
+                gs_fps: Some(240.0),
+                ..Default::default()
+            }),
+            quality: Some(crate::shot_details::DetailsQuality {
+                gs_detections: vec![crate::shot_details::DetailsBallDetection {
+                    frame: 9,
+                    x: 300.0,
+                    y: 240.0,
+                    r: 6.0,
+                }],
+                ..Default::default()
+            }),
+        });
+        shot
+    }
+
+    /// The Last Shot window's Details button asks for the shot's details
+    /// window: the request rides [`UiState::details_request`], the shell
+    /// opens the window on it, and the window shows the record's sections
+    /// in the app's units.
+    #[test]
+    fn the_last_shot_details_button_opens_the_details_window() {
+        let mut test = WindowTest::new("details-last-shot");
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_050);
+        let shot = details_shot("details-shot", at);
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &shot).unwrap();
+        test.ctx.load_shot_store();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        test.resize(1280.0, 800.0);
+        // Draw until the header's Details button is up.
+        let mut pos = None;
+        for _ in 0..10 {
+            test.frame(Vec::new());
+            pos = window_text_rect(&test, "Last Shot", "Details").map(|r| r.center());
+            if pos.is_some() {
+                break;
+            }
+        }
+        let pos = pos.expect("the Details button is in the Last Shot header");
+        click_in_windows(&mut test, pos);
+        test.frame(Vec::new());
+        assert!(
+            test.app.shot_details_window.is_some(),
+            "the shell opened the window"
+        );
+        // The window follows the main window's size in the harness: make the
+        // main one tall enough for the whole record to be up at once.
+        test.resize(1280.0, 2400.0);
+        for _ in 0..3 {
+            test.frame(Vec::new());
+        }
+        let (_, texts) = test.window("Shot details");
+        let all: Vec<String> = texts.iter().map(|t| t.text.clone()).collect();
+        let has = |needle: &str| all.iter().any(|t| t.contains(needle));
+        for section in ["Ball", "Club", "Impact & timing", "Quality"] {
+            assert!(has(section), "the {section} section is missing: {all:?}");
+        }
+        // The app's units and the unit's own numbers.
+        assert!(has("mph"), "{all:?}");
+        assert!(has("yd"), "{all:?}");
+        assert!(has("9.50"), "the unit's impact frame: {all:?}");
+    }
+
+    /// The replay window's shot picker carries the same Details button: its
+    /// click rides through the host window to the shell, which opens the
+    /// window for the shot on screen.
+    #[test]
+    fn the_replay_picker_details_button_opens_the_details_window() {
+        let mut test = WindowTest::with_shots("details-replay");
+        // The one open_all opened is set aside: this test is about the
+        // picker's own button.
+        test.app.shot_details_window = None;
+        test.resize(1280.0, 800.0);
+        let mut pos = None;
+        for _ in 0..10 {
+            test.frame(Vec::new());
+            pos = window_text_rect(&test, "Shot Replay", "Details").map(|r| r.center());
+            if pos.is_some() {
+                break;
+            }
+        }
+        let pos = pos.expect("the Details button is in the replay top bar");
+        click_in_windows(&mut test, pos);
+        test.frame(Vec::new());
+        assert!(
+            test.app.shot_details_window.is_some(),
+            "the shell opened the window"
+        );
+        let (_, texts) = test.window("Shot details");
+        // The newest stored shot carries no record: the honest answer.
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text == "No extra data for this shot"),
+            "{:?}",
+            texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+    }
+
+    /// The details window fits from its 640x480 minimum up to 1920x1080:
+    /// nothing is cut off at the sides at any of them, in every state.
+    #[test]
+    fn the_details_window_fits_from_640x480_up() {
+        let mut test = WindowTest::new("details-fits");
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_050);
+        let shot = details_shot("details-shot", at);
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &shot).unwrap();
+        test.ctx.load_shot_store();
+        test.app.shot_details_window =
+            Some(shot_details_window::ShotDetailsWindow::new("details-shot".into()));
+        for (width, height) in [
+            (640.0, 480.0),
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+        ] {
+            test.resize(width, height);
+            test.frame(Vec::new());
+            let (size, texts) = test.window("Shot details");
+            assert!(size.x >= 640.0 && size.y >= 480.0, "{size:?} at {width}x{height}");
+            assert!(size.x <= 1920.0 && size.y <= 1080.0, "{size:?}");
+            for t in &texts {
+                assert!(
+                    t.rect.right() <= size.x + 1.0,
+                    "{} overflows the side at {size:?} ({width}x{height})",
+                    t.text
+                );
+            }
+        }
+    }
+
     /// The Auto Close toggle is a plain button like its neighbours: the
     /// state lives in its text, and its footprint — the cell it fills, the
     /// button's own rect — is the same in both states, at every contrast
@@ -12300,16 +12515,16 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         test.open_all();
         for _ in 0..3 {
             let windows = test.draw();
-            assert_eq!(windows.len(), 11, "{windows:?}");
+            assert_eq!(windows.len(), 12, "{windows:?}");
             assert!(windows.iter().all(Option::is_some), "{windows:?}");
         }
         // And while nothing is drawn for them: closed by the user, reopened.
         test.app.tester = None;
-        assert_eq!(test.draw().len(), 10);
+        assert_eq!(test.draw().len(), 11);
         test.app.open_tester(&test.egui_ctx);
         test.app.open_tester(&test.egui_ctx);
         let windows = test.draw();
-        assert!(windows.len() == 11 && windows.iter().all(Option::is_some));
+        assert!(windows.len() == 12 && windows.iter().all(Option::is_some));
         assert_eq!(test.empty.get(), 0, "empty windows");
     }
 

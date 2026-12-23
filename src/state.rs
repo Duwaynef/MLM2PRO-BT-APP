@@ -403,6 +403,11 @@ pub struct UiState {
     pub replay_prompt_seq: u64,
     /// The shot [`Self::replay_prompt_seq`] was bumped for.
     pub replay_prompt_shot: Option<String>,
+    /// The shot whose "Shot details" window was asked for — the Last Shot
+    /// window's header or the replay window's shot picker set it; the shell
+    /// takes it on the next frame and opens the window. Consumed here:
+    /// `None` again once acted on.
+    pub details_request: Option<String>,
     /// State only the active monitor's driver and its windows understand.
     pub monitor_state: MonitorStateSlot,
     /// The unit's readiness and ball state, from whichever driver is active.
@@ -530,6 +535,7 @@ impl UiState {
             alignment_prompt_seq: 0,
             replay_prompt_seq: 0,
             replay_prompt_shot: None,
+            details_request: None,
             monitor_state: MonitorStateSlot::default(),
             ball_wait: crate::launch_monitor::BallWait::default(),
             lm_armed: None,
