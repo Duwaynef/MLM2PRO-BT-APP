@@ -1690,6 +1690,12 @@ pub enum LastShotArea {
     /// The Shot Optimizer's sliders; a place can hold it, but until the
     /// optimizer exists it shows nothing and gives its space to the others.
     Optimizer,
+    /// The shots' landing grid (the layouts' dispersion plot): where the
+    /// recent shots finished, the shown one ringed.
+    DistributionGrid,
+    /// The big carry / total numbers with the other stats as tiles (the Range
+    /// HUD's stage card).
+    BigStats,
 }
 
 /// The shape of the Last Shot window's three areas. `Auto` picks one from the
@@ -1762,6 +1768,52 @@ impl LastShotLayout {
         values
     }
 
+    /// The Cockpit Home's own arrangement: the hero numbers with their stats
+    /// large on the left, the flight picture and the distribution grid
+    /// stacked beside it.
+    pub fn cockpit_home() -> Self {
+        Self {
+            arrangement: LastShotArrangement::LargeLeft,
+            places: [
+                LastShotArea::BigStats,
+                LastShotArea::Drawings,
+                LastShotArea::DistributionGrid,
+                LastShotArea::Optimizer,
+            ],
+            ..Self::default()
+        }
+    }
+
+    /// The Canvas Home's own arrangement: the hero tile left, the grid and
+    /// the flight picture stacked right.
+    pub fn canvas_home() -> Self {
+        Self {
+            arrangement: LastShotArrangement::LargeLeft,
+            places: [
+                LastShotArea::BigStats,
+                LastShotArea::DistributionGrid,
+                LastShotArea::Drawings,
+                LastShotArea::Optimizer,
+            ],
+            ..Self::default()
+        }
+    }
+
+    /// The Range HUD Home's own arrangement: the giant carry / total card
+    /// large on top, the picture and the grid below it.
+    pub fn range_hud_home() -> Self {
+        Self {
+            arrangement: LastShotArrangement::LargeTop,
+            places: [
+                LastShotArea::BigStats,
+                LastShotArea::Drawings,
+                LastShotArea::DistributionGrid,
+                LastShotArea::Optimizer,
+            ],
+            ..Self::default()
+        }
+    }
+
     /// The one ratio a divider may hold: enough of each side stays usable.
     pub fn clamp_split(ratio: f32) -> f32 {
         if ratio.is_finite() {
@@ -1814,16 +1866,17 @@ impl LastShotLayout {
     /// The tolerant read: whatever the file holds, the result is a usable
     /// layout — unknown or damaged entries fall back, never fail.
     pub fn sanitize(value: serde_json::Value) -> Self {
+        Self::sanitize_over(value, &Self::default())
+    }
+
+    /// [`Self::sanitize`] with the layout a damaged or missing part falls
+    /// back to: the Last Shot window's default, or a Home layout's own.
+    pub fn sanitize_over(value: serde_json::Value, base: &Self) -> Self {
         let obj = value.as_object().cloned().unwrap_or_default();
         let get = |key: &str| obj.get(key).cloned().unwrap_or(serde_json::Value::Null);
         let arrangement = serde_json::from_value::<LastShotArrangement>(get("Arrangement"))
-            .unwrap_or_default();
-        let default_places = [
-            LastShotArea::Values,
-            LastShotArea::Drawings,
-            LastShotArea::Video,
-            LastShotArea::Optimizer,
-        ];
+            .unwrap_or(base.arrangement);
+        let default_places = base.places;
         let mut places = default_places;
         let parsed: Vec<Option<LastShotArea>> = get("Places")
             .as_array()
@@ -1854,7 +1907,7 @@ impl LastShotLayout {
             // A missing or damaged list falls back to the default picks; an
             // empty saved list stays empty (every value off is a choice).
             _ => {
-                values = Self::default_values();
+                values = base.values.clone();
                 None
             }
         };
@@ -1878,8 +1931,8 @@ impl LastShotLayout {
                 values.push(LastShotValuePick { id, big });
             }
         }
-        let keep_missing = get("KeepMissing").as_bool().unwrap_or(false);
-        let mut splits = LAST_SHOT_DEFAULT_SPLITS;
+        let keep_missing = get("KeepMissing").as_bool().unwrap_or(base.keep_missing);
+        let mut splits = base.splits;
         if let Some(list) = get("Splits").as_array() {
             if list.len() == 2
                 && list.iter().all(|v| v.as_f64().is_some_and(|f| f.is_finite()))
@@ -2179,6 +2232,12 @@ pub struct HomePanelsSettings {
     /// The shot labels carry the created date after the number: off by
     /// default, so the table stays narrow on "#1"-style labels.
     pub show_date: bool,
+    /// What each alternative layout's Home shows: the Last Shot window's
+    /// arrangement engine with a setting of its own per layout (Classic's
+    /// Home is the cards and stays as it is).
+    pub cockpit_home: LastShotLayout,
+    pub canvas_home: LastShotLayout,
+    pub range_hud_home: LastShotLayout,
 }
 
 impl Default for HomePanelSettings {
@@ -2211,6 +2270,9 @@ impl Default for HomePanelsSettings {
             show_shot: true,
             show_result: true,
             show_date: false,
+            cockpit_home: LastShotLayout::cockpit_home(),
+            canvas_home: LastShotLayout::canvas_home(),
+            range_hud_home: LastShotLayout::range_hud_home(),
         }
     }
 }
@@ -2242,6 +2304,9 @@ impl Serialize for HomePanelsSettings {
             "ShowShot": self.show_shot,
             "ShowResult": self.show_result,
             "ShowDate": self.show_date,
+            "CockpitHome": self.cockpit_home,
+            "CanvasHome": self.canvas_home,
+            "RangeHudHome": self.range_hud_home,
         })
         .serialize(ser)
     }
@@ -2324,6 +2389,12 @@ impl HomePanelsSettings {
             show_shot: flag("ShowShot", default.show_shot),
             show_result: flag("ShowResult", default.show_result),
             show_date: flag("ShowDate", default.show_date),
+            cockpit_home: LastShotLayout::sanitize_over(get("CockpitHome"), &default.cockpit_home),
+            canvas_home: LastShotLayout::sanitize_over(get("CanvasHome"), &default.canvas_home),
+            range_hud_home: LastShotLayout::sanitize_over(
+                get("RangeHudHome"),
+                &default.range_hud_home,
+            ),
         }
     }
 }
@@ -3214,6 +3285,37 @@ pub(crate) mod distinctive {
                 crate::ui::shot_metrics::MetricId::Carry,
             ],
         };
+        // Each layout's Home arrangement, none at its default.
+        s.home_panels.cockpit_home = LastShotLayout {
+            arrangement: LastShotArrangement::Rows,
+            places: [
+                LastShotArea::DistributionGrid,
+                LastShotArea::BigStats,
+                LastShotArea::Values,
+                LastShotArea::Drawings,
+            ],
+            keep_missing: true,
+            splits: [0.4, 0.3],
+            values: vec![LastShotValuePick {
+                id: crate::ui::shot_metrics::MetricId::Carry,
+                big: true,
+            }],
+        };
+        s.home_panels.canvas_home = LastShotLayout {
+            arrangement: LastShotArrangement::Columns,
+            places: [
+                LastShotArea::Values,
+                LastShotArea::DistributionGrid,
+                LastShotArea::BigStats,
+                LastShotArea::Drawings,
+            ],
+            ..LastShotLayout::canvas_home()
+        };
+        s.home_panels.range_hud_home = LastShotLayout {
+            arrangement: LastShotArrangement::TwoByTwo,
+            splits: [0.3, 0.7],
+            ..LastShotLayout::range_hud_home()
+        };
         s.video.replay_stats = ReplayStatsSettings {
             size: ReplayStatsSize::Expanded,
             stats: vec![ReplayStat::Club, ReplayStat::Result],
@@ -3648,6 +3750,48 @@ mod tests {
     /// only that entry, repeats collapse, a bad arrangement, place or ratio
     /// falls back to its default, and a missing values list falls back to
     /// the default picks while an empty one stays empty.
+    /// Each layout's Home arrangement has its own default (Cockpit holds the
+    /// distribution grid, the Range HUD the big stats first), survives a
+    /// round trip with the new area kinds, and a damaged one falls back to
+    /// that layout's own default, not the Last Shot window's.
+    #[test]
+    fn home_layouts_have_their_own_defaults_and_roundtrip() {
+        let d = HomePanelsSettings::default();
+        assert!(d.cockpit_home.places.contains(&LastShotArea::DistributionGrid));
+        assert_eq!(d.range_hud_home.places[0], LastShotArea::BigStats);
+        assert_eq!(d.range_hud_home.arrangement, LastShotArrangement::LargeTop);
+        assert_ne!(d.cockpit_home, LastShotLayout::default());
+        assert_ne!(d.cockpit_home, d.canvas_home);
+        // The Last Shot window's own default is untouched: no new kinds.
+        assert_eq!(
+            LastShotLayout::default().places,
+            [
+                LastShotArea::Values,
+                LastShotArea::Drawings,
+                LastShotArea::Video,
+                LastShotArea::Optimizer
+            ]
+        );
+        let mut s = d.clone();
+        s.canvas_home.places = [
+            LastShotArea::DistributionGrid,
+            LastShotArea::BigStats,
+            LastShotArea::Values,
+            LastShotArea::Drawings,
+        ];
+        s.canvas_home.arrangement = LastShotArrangement::Rows;
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["CanvasHome"]["Places"][0], "DistributionGrid");
+        assert_eq!(json["CanvasHome"]["Places"][1], "BigStats");
+        assert_eq!(HomePanelsSettings::sanitize(json), s);
+        let damaged = HomePanelsSettings::sanitize(serde_json::json!({
+            "CockpitHome": { "Places": ["Values", "Values", "Video", 3], "Arrangement": "Bogus" },
+            "RangeHudHome": 7,
+        }));
+        assert_eq!(damaged.cockpit_home, d.cockpit_home);
+        assert_eq!(damaged.range_hud_home, d.range_hud_home);
+    }
+
     #[test]
     fn last_shot_layout_roundtrips_and_tolerates_damage() {
         use crate::ui::shot_metrics::MetricId;
@@ -5268,6 +5412,11 @@ mod tests {
             // Added after version 0: the Shot Data table's label columns —
             // the number and the result show, the date does not.
             "/HomePanels/ShowShot",
+            // Added after version 0: each alternative layout's Home
+            // arrangement (a file without the keys takes the defaults).
+            "/HomePanels/CockpitHome",
+            "/HomePanels/CanvasHome",
+            "/HomePanels/RangeHudHome",
             // Added after version 0: the Shot Data columns drawn in bold
             // (a file without the key takes the defaults).
             "/HomePanels/ShotsTable/Bold",

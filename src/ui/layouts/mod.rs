@@ -17,7 +17,11 @@ use eframe::egui;
 
 mod canvas;
 mod cockpit;
+mod home_areas;
 mod range_hud;
+
+#[cfg(test)]
+pub(super) use home_areas::last_home_areas;
 
 #[cfg(test)]
 pub(super) use cockpit::RAIL_TOGGLE;
@@ -37,6 +41,14 @@ pub(super) struct LayoutState {
     pub selected: Option<String>,
     /// The Range HUD's drawer.
     pub drawer: Drawer,
+    /// Whether the Home's Customize panel is open (not saved: a tool).
+    pub home_customize: bool,
+    /// The value row a reorder drag on the Home's panel holds.
+    pub home_reorder: Option<usize>,
+    /// The divider ratios a drag on the Home holds until release.
+    pub home_pending_splits: Option<[f32; 2]>,
+    /// What the Home's optimizer area compares.
+    pub optimizer_mode: crate::ui::last_shot_window::optimizer::Mode,
 }
 
 /// Draw the shell of a layout other than Classic: its bars, its Home page,
@@ -63,7 +75,7 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState, lay
 // ── Shots ───────────────────────────────────────────────────────────────
 
 /// One shot of the lists, newest first.
-pub(super) struct Entry<'a> {
+pub(in crate::ui) struct Entry<'a> {
     /// Stable identity: the store id, or the live shot's number.
     pub key: String,
     pub shot: &'a ShotRecord,
@@ -72,7 +84,7 @@ pub(super) struct Entry<'a> {
 }
 
 /// The shots to list: the stored ones, else the live session's.
-pub(super) fn entries(state: &UiState) -> Vec<Entry<'_>> {
+pub(in crate::ui) fn entries(state: &UiState) -> Vec<Entry<'_>> {
     if !state.shot_store.is_empty() {
         state
             .shot_store
@@ -97,7 +109,7 @@ pub(super) fn entries(state: &UiState) -> Vec<Entry<'_>> {
 }
 
 /// The index of the shot the layouts show: the picked one, else the newest.
-pub(super) fn selected_index(entries: &[Entry<'_>], picked: &Option<String>) -> Option<usize> {
+pub(in crate::ui) fn selected_index(entries: &[Entry<'_>], picked: &Option<String>) -> Option<usize> {
     if entries.is_empty() {
         return None;
     }
@@ -120,32 +132,6 @@ pub(super) fn monitor_bar(app: &AppShell, state: &UiState) -> MonitorBar {
 }
 
 // ── Frames and chrome ───────────────────────────────────────────────────
-
-/// A fixed-size card: the active style's card frame around `add`, never
-/// bigger or smaller than `size` whatever the content wants. The content is
-/// laid out top-down on its own: a child ui without a layout of its own
-/// inherits the caller's, and a caller laying cards side by side would then
-/// lay the card's own content beside its heading — whose minimum width then
-/// grows the surrounding scroll area past the window.
-pub(super) fn tile(ui: &mut egui::Ui, size: egui::Vec2, add: impl FnOnce(&mut egui::Ui)) {
-    let tokens = theme::StyleTokens::of(ui.ctx());
-    let palette = theme::Palette::of(ui.ctx());
-    let pad = theme::card_chrome(ui.ctx());
-    let inner = (size - egui::vec2(pad, pad)).max(egui::vec2(40.0, 40.0));
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let mut outer = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    outer.set_clip_rect(rect);
-    tokens.card_frame(&palette).show(&mut outer, |ui| {
-        ui.set_min_size(inner);
-        ui.set_max_size(inner);
-        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-        add(ui);
-    });
-}
 
 /// The frame of a top bar: the panel colour with the margin the frameless
 /// window's drag and buttons expect.
@@ -484,7 +470,7 @@ pub(super) fn embedded_page(app: &mut AppShell, ui: &mut egui::Ui, state: &UiSta
 
 /// How big the hero numbers are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HeroSize {
+pub(in crate::ui) enum HeroSize {
     /// The Cockpit's left column.
     Hero,
     /// A Canvas Bento tile.
@@ -516,7 +502,7 @@ fn headline(shot: &ShotRecord) -> Vec<(&'static str, String, &'static str)> {
 
 /// The shot's headline numbers at one of the sizes. Without a shot it says
 /// so, in the same space.
-pub(super) fn hero_telemetry(ui: &mut egui::Ui, shot: Option<&ShotRecord>, size: HeroSize) {
+pub(in crate::ui) fn hero_telemetry(ui: &mut egui::Ui, shot: Option<&ShotRecord>, size: HeroSize) {
     let palette = theme::Palette::of(ui.ctx());
     let width = ui.available_width();
     let (big, small, label) = match size {
@@ -578,7 +564,7 @@ pub(super) fn hero_telemetry(ui: &mut egui::Ui, shot: Option<&ShotRecord>, size:
 /// Measured values as small tiles, `cols` to a row, at most `max`; the
 /// headline numbers (Carry and Total) are not repeated. `value_size` is the
 /// number's size.
-pub(super) fn kpi_grid(
+pub(in crate::ui) fn kpi_grid(
     ui: &mut egui::Ui,
     shot: Option<&ShotRecord>,
     cols: usize,
@@ -728,7 +714,7 @@ pub(super) fn shot_ticker(
 
 /// One plotted shot: sideways and forward distance, yards.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct DispersionPoint {
+pub(in crate::ui) struct DispersionPoint {
     pub lateral: f32,
     pub carry: f32,
     /// Index into the entries it came from.
@@ -738,7 +724,7 @@ pub(super) struct DispersionPoint {
 /// The shots with a measured carry, as points. The sideways distance is the
 /// unit's own side carry; a shot without one is placed by its start line
 /// (the horizontal launch angle over its carry).
-pub(super) fn dispersion_points(entries: &[Entry<'_>], limit: usize) -> Vec<DispersionPoint> {
+pub(in crate::ui) fn dispersion_points(entries: &[Entry<'_>], limit: usize) -> Vec<DispersionPoint> {
     entries
         .iter()
         .take(limit)
@@ -765,7 +751,7 @@ fn round_up(v: f32, step: f32) -> f32 {
 
 /// The top view of where the shots landed: a grid, the centre line, the
 /// recent shots as dots, the picked one ringed and the newest in the accent.
-pub(super) fn dispersion_plot(
+pub(in crate::ui) fn dispersion_plot(
     ui: &mut egui::Ui,
     size: egui::Vec2,
     points: &[DispersionPoint],
@@ -852,72 +838,3 @@ pub(super) fn dispersion_plot(
     }
 }
 
-/// The side view of one shot's flight: the ground, the arc from the ball to
-/// where it landed, and the apex. The apex is the unit's own when it
-/// measured one, else the parabola the launch angle implies.
-pub(super) fn trajectory_arc(ui: &mut egui::Ui, size: egui::Vec2, shot: Option<&ShotRecord>) {
-    let palette = theme::Palette::of(ui.ctx());
-    let tokens = theme::StyleTokens::of(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(size.max(egui::vec2(60.0, 40.0)), egui::Sense::hover());
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, tokens.button_corner(), palette.surface);
-    painter.rect_stroke(
-        rect,
-        tokens.button_corner(),
-        tokens.card_stroke,
-        egui::StrokeKind::Inside,
-    );
-    let carry = shot.and_then(|s| s.carry).filter(|c| *c > 0.0);
-    let (Some(shot), Some(carry)) = (shot, carry) else {
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "No flight data",
-            egui::FontId::proportional(14.0),
-            palette.muted,
-        );
-        return;
-    };
-    let carry = carry as f32;
-    let apex = shot
-        .apex
-        .filter(|a| *a > 0.0)
-        .map(|a| a as f32)
-        .unwrap_or_else(|| (carry * (shot.vla as f32).to_radians().tan() / 4.0).max(1.0));
-    let plot = rect.shrink2(egui::vec2(28.0, 28.0));
-    let ground = plot.max.y;
-    let scale_x = plot.width() / carry;
-    let scale_y = plot.height() / apex;
-    // One scale both ways would flatten a low shot to a line: the arc is a
-    // picture of the shape, the labels carry the numbers.
-    let points: Vec<egui::Pos2> = (0..=48)
-        .map(|i| {
-            let t = i as f32 / 48.0;
-            egui::pos2(
-                plot.min.x + t * carry * scale_x,
-                ground - 4.0 * apex * t * (1.0 - t) * scale_y,
-            )
-        })
-        .collect();
-    painter.line_segment(
-        [egui::pos2(plot.min.x, ground), egui::pos2(plot.max.x, ground)],
-        egui::Stroke::new(1.5_f32, palette.border),
-    );
-    painter.add(egui::Shape::line(points, egui::Stroke::new(3.5_f32, palette.accent)));
-    painter.circle_filled(egui::pos2(plot.min.x, ground), 5.0, palette.strong);
-    painter.circle_filled(egui::pos2(plot.max.x, ground), 5.0, palette.strong);
-    painter.text(
-        egui::pos2(plot.center().x, plot.min.y - 6.0),
-        egui::Align2::CENTER_BOTTOM,
-        format!("Apex {apex:.0} yd"),
-        egui::FontId::proportional(13.0),
-        palette.muted,
-    );
-    painter.text(
-        egui::pos2(plot.max.x, ground + 6.0),
-        egui::Align2::RIGHT_TOP,
-        format!("Carry {carry:.0} yd"),
-        egui::FontId::proportional(13.0),
-        palette.muted,
-    );
-}

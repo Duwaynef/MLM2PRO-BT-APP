@@ -12,6 +12,81 @@ use eframe::egui;
 /// The panel's fixed width.
 pub const PANEL_W: f32 = 340.0;
 
+/// Which arrangement the panel edits: the Last Shot window's, or the Home of
+/// one of the alternative layouts (each has its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    LastShotWindow,
+    Home(crate::settings::UiLayout),
+}
+
+impl Target {
+    /// The layout in the settings.
+    pub fn read(self, s: &crate::settings::AppSettings) -> LastShotLayout {
+        match self {
+            Self::LastShotWindow => s.video.last_shot_layout.clone(),
+            Self::Home(layout) => Self::home_ref(&s.home_panels, layout).clone(),
+        }
+    }
+
+    fn home_ref(
+        h: &crate::settings::HomePanelsSettings,
+        layout: crate::settings::UiLayout,
+    ) -> &LastShotLayout {
+        use crate::settings::UiLayout;
+        match layout {
+            UiLayout::Canvas => &h.canvas_home,
+            UiLayout::RangeHud => &h.range_hud_home,
+            _ => &h.cockpit_home,
+        }
+    }
+
+    /// Store `layout`.
+    pub fn write(self, s: &mut crate::settings::AppSettings, layout: LastShotLayout) {
+        use crate::settings::UiLayout;
+        match self {
+            Self::LastShotWindow => s.video.last_shot_layout = layout,
+            Self::Home(UiLayout::Canvas) => s.home_panels.canvas_home = layout,
+            Self::Home(UiLayout::RangeHud) => s.home_panels.range_hud_home = layout,
+            Self::Home(_) => s.home_panels.cockpit_home = layout,
+        }
+    }
+
+    /// What "Reset to default" goes back to.
+    pub fn default_layout(self) -> LastShotLayout {
+        use crate::settings::UiLayout;
+        match self {
+            Self::LastShotWindow => LastShotLayout::default(),
+            Self::Home(UiLayout::Canvas) => LastShotLayout::canvas_home(),
+            Self::Home(UiLayout::RangeHud) => LastShotLayout::range_hud_home(),
+            Self::Home(_) => LastShotLayout::cockpit_home(),
+        }
+    }
+
+    /// The areas a place can hold. The Home has no video area: its videos
+    /// are the Shot Replays page's.
+    fn areas(self) -> &'static [LastShotArea] {
+        const ALL: [LastShotArea; 6] = [
+            LastShotArea::Values,
+            LastShotArea::Drawings,
+            LastShotArea::Video,
+            LastShotArea::Optimizer,
+            LastShotArea::DistributionGrid,
+            LastShotArea::BigStats,
+        ];
+        match self {
+            Self::LastShotWindow => &ALL,
+            Self::Home(_) => &[
+                LastShotArea::Values,
+                LastShotArea::Drawings,
+                LastShotArea::Optimizer,
+                LastShotArea::DistributionGrid,
+                LastShotArea::BigStats,
+            ],
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Each arrangement thumbnail's rect from the last Customize panel draw.
@@ -31,6 +106,8 @@ fn area_name(area: LastShotArea) -> &'static str {
         LastShotArea::Drawings => "Drawings",
         LastShotArea::Video => "Video",
         LastShotArea::Optimizer => "Optimizer",
+        LastShotArea::DistributionGrid => "Distribution grid",
+        LastShotArea::BigStats => "Big stats",
     }
 }
 
@@ -70,6 +147,8 @@ fn thumbnail(
             LastShotArea::Drawings => "D",
             LastShotArea::Video => "Vid",
             LastShotArea::Optimizer => "Opt",
+            LastShotArea::DistributionGrid => "Grid",
+            LastShotArea::BigStats => "Big",
         }
     };
     let bar = |slot: usize, r: egui::Rect| {
@@ -78,6 +157,8 @@ fn thumbnail(
             LastShotArea::Drawings => palette.accent.linear_multiply(0.20),
             LastShotArea::Video => palette.muted.linear_multiply(0.30),
             LastShotArea::Optimizer => palette.accent.linear_multiply(0.10),
+            LastShotArea::DistributionGrid => palette.muted.linear_multiply(0.20),
+            LastShotArea::BigStats => palette.accent.linear_multiply(0.30),
         };
         painter.rect_filled(r, egui::CornerRadius::same(2), fill);
         if r.width() >= 12.0 && r.height() >= 10.0 {
@@ -226,6 +307,7 @@ pub fn panel(
     layout: &LastShotLayout,
     reorder: &mut Option<usize>,
     resolved: LastShotArrangement,
+    target: Target,
 ) -> bool {
     let mut close = false;
     let mut changed: Option<LastShotLayout> = None;
@@ -318,25 +400,20 @@ pub fn panel(
                     egui::ComboBox::from_id_salt(("ls_place", slot))
                         .selected_text(current)
                         .show_ui(ui, |ui| {
-                            for area in [
-                                LastShotArea::Values,
-                                LastShotArea::Drawings,
-                                LastShotArea::Video,
-                                LastShotArea::Optimizer,
-                            ] {
+                            for &area in target.areas() {
                                 if ui
                                     .button(area_name(area))
                                     .clicked()
                                     && area != layout.places[slot]
                                 {
-                                    // Picking a place swaps the two areas.
+                                    // An area placed elsewhere swaps places with
+                                    // this one; one that is off takes the slot and
+                                    // the area that was there goes off.
                                     let mut updated = layout.clone();
-                                    let other = updated
-                                        .places
-                                        .iter()
-                                        .position(|p| *p == area)
-                                        .unwrap_or(slot);
-                                    updated.places.swap(slot, other);
+                                    match updated.places.iter().position(|p| *p == area) {
+                                        Some(other) => updated.places.swap(slot, other),
+                                        None => updated.places[slot] = area,
+                                    }
                                     changed = Some(updated);
                                 }
                             }
@@ -360,12 +437,12 @@ pub fn panel(
             ui.add_space(6.0);
             crate::ui::metric_picker::row(ui, |ui| {
                 if ui.button("Reset to default").clicked() {
-                    changed = Some(LastShotLayout::default());
+                    changed = Some(target.default_layout());
                 }
             });
         });
     if let Some(updated) = changed {
-        ctx.update_settings(|s| s.video.last_shot_layout = updated);
+        ctx.update_settings(|s| target.write(s, updated));
     }
     close
 }

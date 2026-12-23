@@ -3436,6 +3436,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/HomePanels/ShotsTable/Bold", R_PC),
     ("/HomePanels/ShowResult", R_PC),
     ("/HomePanels/ShowDate", R_PC),
+    // Each layout's Home arrangement is the desktop layouts' own.
+    ("/HomePanels/CockpitHome", R_PC),
+    ("/HomePanels/CanvasHome", R_PC),
+    ("/HomePanels/RangeHudHome", R_PC),
     // The Cockpit rail's collapsed state: the desktop's own navigation.
     ("/ApplicationSettings/CockpitRailCollapsed", R_PC),
     // The path and port each simulator choice remembers: written by the app
@@ -4156,7 +4160,10 @@ mod tests {
             // own list (the Shot Data bold columns), never a section.
             if covered.len() > 1 {
                 assert!(
-                    *reason == R_DRIVER || (*reason == R_PC && *prefix == "/HomePanels/ShotsTable/Bold"),
+                    *reason == R_DRIVER
+                        || (*reason == R_PC
+                            && (*prefix == "/HomePanels/ShotsTable/Bold"
+                                || prefix.ends_with("Home"))),
                     "{prefix} covers {} leaves but is not a window place",
                     covered.len()
                 );
