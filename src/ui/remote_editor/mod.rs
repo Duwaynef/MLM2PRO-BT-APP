@@ -35,41 +35,31 @@ pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("mlm2pro_remote_editor")
 }
 
-/// What the left list has selected: a built-in layout (template +
-/// simulator) or one of the user's own.
+/// What the left list has selected: a built-in layout (a template: one
+/// layout set serves every simulator) or one of the user's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
-    Builtin { template: Template, sim: &'static str },
+    Builtin { template: Template },
     Custom(String),
 }
 
 impl Selection {
-    /// The layout id the operations name: `<template>/<sim>` or the custom
-    /// id.
+    /// The layout id the operations name: the template id or the custom id.
     pub fn id(&self, _settings: &RemoteSettings) -> String {
         match self {
-            Selection::Builtin { template, sim } => {
-                RemoteSettings::builtin_id(*template, SimDef::by_id(sim).expect("a def"))
-            }
+            Selection::Builtin { template } => RemoteSettings::builtin_id(*template),
             Selection::Custom(id) => id.clone(),
-        }
-    }
-
-    /// The definition the layout resolves against.
-    pub fn def(&self, settings: &RemoteSettings) -> &'static SimDef {
-        match self {
-            Selection::Builtin { sim, .. } => SimDef::by_id(sim).expect("a def"),
-            Selection::Custom(id) => settings
-                .custom_layout(id)
-                .and_then(|l| l.from.rsplit('/').next())
-                .and_then(SimDef::by_id)
-                .unwrap_or_else(crate::remote::defs::generic),
         }
     }
 
     /// Whether the selection is the active layout.
     pub fn is_active(&self, settings: &RemoteSettings) -> bool {
-        settings.active_layout == self.id(settings)
+        // An older file stored `general/<simulator>`; it names the template.
+        let active = settings.active_layout.split('/').next().unwrap_or("");
+        match self {
+            Selection::Builtin { .. } => active == self.id(settings),
+            Selection::Custom(id) => settings.active_layout == *id,
+        }
     }
 
     /// Resolve the selected layout for one version — the layout the left list
@@ -135,7 +125,7 @@ pub struct RemoteEditor {
 impl Default for RemoteEditor {
     fn default() -> Self {
         Self {
-            selection: Selection::Builtin { template: Template::General, sim: "gspro" },
+            selection: Selection::Builtin { template: Template::General },
             slot: 0,
             card: None,
             picker: None,
@@ -202,7 +192,13 @@ pub fn render(
         .with_inner_size([1200.0, 780.0]);
     let settings = &ui_state.settings.remote;
     let selection = state.selection.clone();
-    let def = selection.def(settings);
+    // The keys shown are the connected simulator's (GSPro's with none).
+    let def = ui_state
+        .simulator
+        .as_ref()
+        .map(|t| SimDef::for_found(t.simulator))
+        .filter(|d| !d.is_generic())
+        .unwrap_or_else(crate::remote::defs::gspro);
     let slot = PREVIEW_SLOTS[state.slot.min(PREVIEW_SLOTS.len() - 1)].0;
     // Preview the selected layout, not the active one: the editor edits the
     // selection, so showing the active layout would preview the wrong cards.
@@ -221,7 +217,7 @@ pub fn render(
             .default_width(LEFT_W)
             .frame(rail)
             .show_inside(ui, |ui| {
-                left_panel(ctx, vp_ctx, ui, state, settings, &selection);
+                left_panel(ctx, vp_ctx, ui, state, settings, &selection, def);
             });
         egui::SidePanel::right("remote_editor_right")
             .resizable(false)
@@ -249,6 +245,7 @@ fn left_panel(
     state: &mut RemoteEditor,
     settings: &RemoteSettings,
     selection: &Selection,
+    def: &SimDef,
 ) {
     let palette = theme::Palette::of(ctx);
     egui::ScrollArea::vertical()
@@ -258,38 +255,17 @@ fn left_panel(
             ui.horizontal(|ui| {
                 ui.strong("Remote layouts");
             });
-            section_head(ui, "Simulators");
-            for def in crate::remote::defs::SIM_DEFS {
-                if def.id == crate::remote::defs::generic().id {
-                    // The fallback entry is not a simulator to pick.
-                    continue;
-                }
-                let marker = preview::builtin_marker(settings, def);
-                let selected = matches!(
-                    selection,
-                    Selection::Builtin { template: Template::General, sim } if *sim == def.id
-                );
-                list_row(ui, &palette, def.label, marker.label(), selected, || {
-                    state.selection = Selection::Builtin { template: Template::General, sim: def.id };
-                    state.card = None;
-                });
-            }
-            section_head(ui, "Templates");
+            ui.weak("One layout for every simulator: the keys come from the connected one.");
+            section_head(ui, "Layouts");
             for template in Template::ALL {
-                let sim: &'static str = match *selection {
-                    Selection::Builtin { sim, .. } => sim,
-                    Selection::Custom(ref id) => settings
-                        .custom_layout(id.as_str())
-                        .and_then(|l| SimDef::by_id(l.from.rsplit('/').next().unwrap_or("")))
-                        .map(|d| d.id)
-                        .unwrap_or("gspro"),
+                let selected = matches!(selection, Selection::Builtin { template: t } if *t == template);
+                let marker = if template == Template::General {
+                    preview::builtin_marker(settings, def).label()
+                } else {
+                    ""
                 };
-                // Only one row is ever highlighted: the simulator's own row
-                // carries the General built-in, so the General template row
-                // stays plain (the mockup highlights one).
-                let selected = matches!(selection, Selection::Builtin { template: t, .. } if *t == template && template != Template::General);
-                list_row(ui, &palette, template.label(), "", selected, || {
-                    state.selection = Selection::Builtin { template, sim };
+                list_row(ui, &palette, template.label(), marker, selected, || {
+                    state.selection = Selection::Builtin { template };
                     state.card = None;
                 });
             }
@@ -355,10 +331,6 @@ fn left_panel(
             let enabled = settings.enabled;
             if switch_row(ui, "Enabled", enabled, &palette) {
                 update_remote(shared, |s| s.enabled = !enabled);
-            }
-            let auto = settings.auto_select;
-            if switch_row(ui, "Auto-select layout", auto, &palette) {
-                update_remote(shared, |s| s.auto_select = !auto);
             }
             let front = settings.bring_to_front;
             if switch_row(ui, "Bring simulator to front", front, &palette) {
@@ -1076,18 +1048,21 @@ mod tests {
         // The rows and "Use as active layout" name the full built-in id;
         // after the pick, exactly that row is the active one.
         let mut settings = RemoteSettings::default();
-        let gspro = Selection::Builtin { template: Template::General, sim: "gspro" };
-        let maxbogey = Selection::Builtin { template: Template::General, sim: "maxbogey" };
-        assert!(!gspro.is_active(&settings), "nothing is active at first");
+        let general = Selection::Builtin { template: Template::General };
+        let putting = Selection::Builtin { template: Template::Putting };
+        assert!(!general.is_active(&settings), "nothing is active at first");
+        settings.active_layout = "general".to_string();
+        assert!(general.is_active(&settings));
+        assert!(!putting.is_active(&settings));
+        // An older file's `general/gspro` names the same template.
         settings.active_layout = "general/gspro".to_string();
-        assert!(gspro.is_active(&settings));
-        assert!(!maxbogey.is_active(&settings));
+        assert!(general.is_active(&settings));
         // A custom layout matches its own id.
         let custom = Selection::Custom("cl-x".to_string());
         assert!(!custom.is_active(&settings));
         settings.active_layout = "cl-x".to_string();
         assert!(custom.is_active(&settings));
-        assert!(!gspro.is_active(&settings));
+        assert!(!general.is_active(&settings));
     }
 
     #[test]
@@ -1157,7 +1132,7 @@ mod tests {
         // Hiding every aim action leaves no aim group at all.
         let mut settings = RemoteSettings::default();
         settings.overrides.insert(
-            "general/gspro".to_string(),
+            "general".to_string(),
             crate::remote::settings::BuiltinOverride {
                 hidden: vec![
                     "aim_left".to_string(),

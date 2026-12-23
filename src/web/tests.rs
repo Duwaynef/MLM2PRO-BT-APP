@@ -4505,7 +4505,7 @@ fn a_remote_release_lands_even_when_the_card_is_gone() {
     ctx.set_remote_for_test(ctrl);
     ctx.update_settings(|s| {
         s.remote.enabled = true;
-        s.remote.active_layout = "general/gspro".to_string();
+        s.remote.active_layout = "general".to_string();
     });
     ctx.set_simulator(Some(SimulatorTarget {
         simulator: FoundSimulator::GsPro,
@@ -4776,6 +4776,197 @@ fn the_remote_page_has_its_cards_with_no_simulator_connected() {
         "unexpected refusal: {}",
         refusal.message
     );
+}
+
+/// What the page draws of the Remote tab, with the keys and the hold they
+/// send left out (those are the simulator's): groups, cards, labels, icons,
+/// sizes, colours, the layout rows.
+fn remote_shape(remote: &super::dto::RemoteDto) -> Vec<String> {
+    let mut shape: Vec<String> = remote
+        .layouts
+        .iter()
+        .map(|l| format!("row {} {} {}", l.id, l.name, l.active))
+        .collect();
+    shape.push(format!("follow {}", remote.follow_id));
+    for view in &remote.views {
+        shape.push(format!("view {} {}", view.slot, view.aim));
+        for group in &view.groups {
+            shape.push(format!("group {} {} {}", group.id, group.label, group.is_aim));
+            for card in &group.cards {
+                shape.push(format!(
+                    "card {} {} {} {} {} {} {}",
+                    card.action, card.label, card.icon, card.size, card.color, card.show_label, card.changed
+                ));
+            }
+        }
+    }
+    shape
+}
+
+fn simulator_target(found: FoundSimulator) -> SimulatorTarget {
+    SimulatorTarget {
+        simulator: found,
+        label: "Simulator".to_string(),
+        addr: "127.0.0.1".to_string(),
+        port: 921,
+        owner_pid: 0,
+    }
+}
+
+/// H1: the simulator choice and the layout are separate. The page's Remote
+/// tab draws the same layout for every simulator (and for none): the same
+/// groups, cards, labels, icons and sizes; only the key of a card — and
+/// whether it is disabled — follows the connected simulator.
+#[test]
+fn the_remote_page_layout_is_the_same_for_every_simulator() {
+    let all = [
+        FoundSimulator::GsPro,
+        FoundSimulator::InfiniteTees,
+        FoundSimulator::MuniGolf,
+        FoundSimulator::MaxBogey,
+        FoundSimulator::PureplayConnect,
+        FoundSimulator::PureplayOpenConnect,
+        FoundSimulator::Generic,
+        FoundSimulator::Tester,
+    ];
+    let (ctx, _rx, _guard) = context("remote-same-layout");
+    ctx.update_settings(|s| s.remote.enabled = true);
+    let none = super::dto::snapshot(&ctx).remote;
+    let expected = remote_shape(&none);
+    assert!(expected.len() > 40, "the shared layout has its cards");
+    assert_eq!(none.follow_id, "general");
+    for found in all {
+        ctx.set_simulator(Some(simulator_target(found)));
+        let remote = super::dto::snapshot(&ctx).remote;
+        assert_eq!(remote_shape(&remote), expected, "{found:?}");
+    }
+    ctx.set_simulator(None);
+    assert_eq!(remote_shape(&super::dto::snapshot(&ctx).remote), expected);
+}
+
+/// H1: a card the connected simulator has no key for stays in its place,
+/// disabled, with the reason; the cards it has a key for are enabled.
+#[test]
+fn a_card_without_a_key_on_the_connected_simulator_is_disabled_not_hidden() {
+    let (ctx, _rx, _guard) = context("remote-disabled");
+    ctx.update_settings(|s| s.remote.enabled = true);
+    let card = |remote: &super::dto::RemoteDto, action: &str| {
+        let view = &remote.views[0];
+        view.groups
+            .iter()
+            .flat_map(|g| g.cards.iter())
+            .find(|c| c.action == action)
+            .unwrap_or_else(|| panic!("{action} is in the layout"))
+            .clone()
+    };
+    // Nothing connected: every card disabled, the reason says to connect.
+    let remote = super::dto::snapshot(&ctx).remote;
+    let club_up = card(&remote, "club_up");
+    assert!(!club_up.has_key);
+    assert!(club_up.disabled_reason.as_deref().unwrap().contains("Connect"));
+    // GSPro has a key for club up, MaxBogey has none (same card, disabled).
+    ctx.set_simulator(Some(simulator_target(FoundSimulator::GsPro)));
+    let remote = super::dto::snapshot(&ctx).remote;
+    let club_up = card(&remote, "club_up");
+    assert!(club_up.has_key && club_up.disabled_reason.is_none());
+    assert_eq!(club_up.key.as_deref(), Some("i"));
+    ctx.set_simulator(Some(simulator_target(FoundSimulator::MaxBogey)));
+    let remote = super::dto::snapshot(&ctx).remote;
+    let club_up = card(&remote, "club_up");
+    assert!(!club_up.has_key);
+    assert!(club_up.disabled_reason.as_deref().unwrap().contains("no keyboard shortcut"));
+    assert_eq!(card(&remote, "mulligan").key.as_deref(), Some("m"));
+    // Infinite Tees publishes none: every card is disabled and says so.
+    ctx.set_simulator(Some(simulator_target(FoundSimulator::InfiniteTees)));
+    let remote = super::dto::snapshot(&ctx).remote;
+    for view in &remote.views {
+        for card in view.groups.iter().flat_map(|g| g.cards.iter()) {
+            assert!(!card.has_key, "{}", card.action);
+            assert!(card.disabled_reason.as_deref().unwrap().contains("publishes no keyboard shortcuts"));
+        }
+    }
+}
+
+/// H1: what a press on the page sends is the connected simulator's key for
+/// the card's action — the page's click goes through `RemotePress`, exactly
+/// as the button's handler posts it. A card the simulator has no key for is
+/// refused, never sent as another key.
+#[test]
+fn a_press_on_the_page_sends_the_connected_simulators_key() {
+    use crate::remote::inject::KeyStep;
+    use crate::remote::keys::{KeyTok, Mod};
+    let table: &[(FoundSimulator, &str, &[KeyStep])] = &[
+        (FoundSimulator::GsPro, "mulligan", &[KeyStep::Mod(Mod::Control), KeyStep::Key(KeyTok::M)]),
+        (FoundSimulator::MaxBogey, "mulligan", &[KeyStep::Key(KeyTok::M)]),
+        (FoundSimulator::MuniGolf, "mulligan", &[KeyStep::Key(KeyTok::M)]),
+        (FoundSimulator::PureplayConnect, "mulligan", &[KeyStep::Mod(Mod::Control), KeyStep::Key(KeyTok::M)]),
+        (FoundSimulator::GsPro, "scorecard", &[KeyStep::Key(KeyTok::T)]),
+        (FoundSimulator::MuniGolf, "scorecard", &[KeyStep::Key(KeyTok::S)]),
+        (FoundSimulator::PureplayConnect, "scorecard", &[KeyStep::Key(KeyTok::T)]),
+        (FoundSimulator::MaxBogey, "hit_shot", &[KeyStep::Key(KeyTok::Space)]),
+        (FoundSimulator::MuniGolf, "aim_reset", &[KeyStep::Key(KeyTok::R)]),
+        (FoundSimulator::GsPro, "aim_reset", &[KeyStep::Key(KeyTok::A)]),
+    ];
+    let refused: &[(FoundSimulator, &str)] = &[
+        (FoundSimulator::MaxBogey, "club_up"),
+        (FoundSimulator::GsPro, "hit_shot"),
+        (FoundSimulator::InfiniteTees, "mulligan"),
+        (FoundSimulator::InfiniteTees, "club_up"),
+    ];
+    let run = |found: FoundSimulator, action: &str| {
+        let (ctx, _rx, _guard) = context("remote-keys");
+        let clock = crate::remote::inject::fakes::FakeClock::default();
+        let inj = crate::remote::inject::fakes::FakeInjector::new(clock);
+        let events = inj.events();
+        let ctrl = std::sync::Arc::new(
+            crate::remote::RemoteController::spawn(Box::new(inj)).expect("the fake backend"),
+        );
+        ctx.set_remote_for_test(ctrl);
+        ctx.update_settings(|s| s.remote.enabled = true);
+        ctx.set_simulator(Some(simulator_target(found)));
+        let result = crate::web::actions::apply(
+            &ctx,
+            Action::RemotePress {
+                card: action.to_string(),
+                slot: crate::remote::DeviceSlot::PhonePortrait,
+            },
+            false,
+        );
+        let sent: Vec<KeyStep> = events
+            .steps()
+            .iter()
+            .filter(|(_, up)| !up)
+            .map(|(step, _)| *step)
+            .collect();
+        (result, sent)
+    };
+    for (found, action, keys) in table {
+        let (result, sent) = run(*found, action);
+        result.unwrap_or_else(|e| panic!("{found:?} {action}: {}", e.message));
+        assert_eq!(sent, *keys, "{found:?} {action}");
+    }
+    for (found, action) in refused {
+        let (result, sent) = run(*found, action);
+        assert!(result.is_err(), "{found:?} {action} must be refused");
+        assert!(sent.is_empty(), "{found:?} {action} sent {sent:?}");
+    }
+}
+
+/// H1: a disabled card on the page is drawn disabled with its reason and
+/// shows it when tapped; it never starts a press.
+#[test]
+fn a_disabled_remote_card_shows_its_reason_and_starts_no_press() {
+    let js = include_str!("assets/app.js").replace("\r\n", "\n");
+    let start = js.find("function remoteCardButton(r, card, group)").expect("remoteCardButton");
+    let end = start + js[start..].find("function remoteGroup").expect("it ends");
+    let body = &js[start..end];
+    assert!(body.contains("card.disabled_reason"));
+    assert!(body.contains("aria-disabled"));
+    assert!(body.contains("btn.title = card.disabled_reason"));
+    let disabled_branch = body.find("else if (card.disabled_reason)").expect("a branch for it");
+    let press = body.find("remotePressStart(card, ev.pointerId)").expect("the press");
+    assert!(disabled_branch < press, "the disabled branch is taken before the press handler");
+    assert!(body[disabled_branch..press].contains("remoteShowNotice(card.disabled_reason)"));
 }
 
 /// W2: the top-left Back goes to the parent page and never calls the

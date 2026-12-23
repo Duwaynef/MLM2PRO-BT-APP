@@ -467,7 +467,7 @@ mod tests {
     #[test]
     fn every_definition_icon_has_a_glyph() {
         for def in crate::remote::defs::SIM_DEFS {
-            for group in def.groups {
+            for group in def.groups() {
                 for button in group.buttons {
                     assert!(has_glyph(button.icon), "{} has no glyph for {}", def.id, button.icon);
                 }

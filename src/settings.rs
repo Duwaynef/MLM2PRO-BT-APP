@@ -3411,11 +3411,10 @@ pub(crate) mod distinctive {
 
         // The remote: every field differs from the default.
         s.remote.enabled = true;
-        s.remote.auto_select = true;
         s.remote.bring_to_front = false;
         s.remote.active_layout = "putting".to_string();
         s.remote.overrides.insert(
-            "general/gspro".to_string(),
+            "general".to_string(),
             crate::remote::settings::BuiltinOverride {
                 hidden: vec!["scorecard".to_string()],
                 order: Vec::new(),

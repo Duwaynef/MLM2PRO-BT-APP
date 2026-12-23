@@ -422,7 +422,7 @@ pub(super) fn remote_card(
 ) -> Result<crate::remote::ResolvedCard, Refusal> {
     let settings = ctx.get_settings();
     let found = ctx.read_ui(|ui| ui.simulator.as_ref().map(|t| t.simulator));
-    if found.map(crate::remote::defs::SimDef::for_found).unwrap_or_else(crate::remote::defs::generic).groups.is_empty() {
+    if found.map(crate::remote::defs::SimDef::for_found).unwrap_or_else(crate::remote::defs::generic).is_generic() {
         return Err(Refusal::conflict(
             "No simulator with a remote is connected, so there is nothing to press.",
         ));

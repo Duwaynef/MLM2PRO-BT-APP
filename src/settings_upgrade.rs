@@ -12,7 +12,7 @@
 use serde_json::{Map, Value};
 
 pub const VERSION_KEY: &str = "SettingsVersion";
-pub const CURRENT_VERSION: u64 = 5;
+pub const CURRENT_VERSION: u64 = 6;
 
 type Document = Map<String, Value>;
 
@@ -45,6 +45,95 @@ pub fn upgrade(document: &mut Document) {
         replace_check_preview_updates(document);
         default_wait_for_both(document);
         default_shot_table_columns(document);
+    }
+    if version < 6 {
+        merge_remote_layouts(document);
+    }
+}
+
+/// The simulators in the order a merge falls back through when the user's
+/// own pick does not name a stored entry: GSPro first.
+const REMOTE_MERGE_ORDER: [&str; 5] = ["gspro", "pureplay", "maxbogey", "munigolf", "infinitetees"];
+
+/// The simulator id an `OpenConnect.Simulator` choice stands for.
+fn remote_sim_of_choice(choice: &str) -> Option<&'static str> {
+    Some(match choice {
+        "GsPro" => "gspro",
+        "InfiniteTees" => "infinitetees",
+        "MuniGolf" => "munigolf",
+        "MaxBogey" => "maxbogey",
+        "PureplayConnect" | "PureplayOpenConnect" => "pureplay",
+        _ => return None,
+    })
+}
+
+/// Version 6 made the hotkey remote's layouts one set for every simulator:
+/// a built-in is stored under its template (`general`), not `general/<sim>`,
+/// and the simulator only picks the keys. A file with changes stored for
+/// several simulators keeps ONE entry per template: the one of the simulator
+/// the user's last pick in the remote named (`ActiveLayout` = `<template>/<sim>`),
+/// else the simulator they chose in Settings, else GSPro, else the first
+/// stored one. The other simulators' entries are dropped (the upgrade's
+/// backup keeps them). Custom layouts are all kept; only their `From` loses
+/// its simulator part, and `ActiveLayout` its. `AutoSelect` no longer exists.
+fn merge_remote_layouts(document: &mut Document) {
+    let chosen_sim = document
+        .get("OpenConnect")
+        .and_then(|o| o.get("Simulator"))
+        .and_then(Value::as_str)
+        .and_then(remote_sim_of_choice);
+    let Some(Value::Object(remote)) = document.get_mut("Remote") else {
+        return;
+    };
+    remote.remove("AutoSelect");
+    let template_of = |id: &str| id.split('/').next().unwrap_or("").to_string();
+    let sim_of = |id: &str| id.split_once('/').map(|(_, sim)| sim.to_string());
+    let last_pick = remote
+        .get("ActiveLayout")
+        .and_then(Value::as_str)
+        .and_then(sim_of);
+    if let Some(Value::Object(overrides)) = remote.get_mut("Overrides") {
+        let old = std::mem::take(overrides);
+        let mut templates: Vec<String> = Vec::new();
+        for key in old.keys() {
+            let template = template_of(key);
+            if !templates.contains(&template) {
+                templates.push(template);
+            }
+        }
+        for template in templates {
+            let entry_of = |sim: &str| old.get(&format!("{template}/{sim}"));
+            let usable = |sim: &str| entry_of(sim).is_some_and(|v| v.is_object());
+            let pick = last_pick
+                .as_deref()
+                .into_iter()
+                .chain(chosen_sim)
+                .chain(REMOTE_MERGE_ORDER)
+                .find(|sim| usable(sim))
+                .map(str::to_string)
+                // An entry of no known simulator, or already merged.
+                .or_else(|| old.contains_key(&template).then(String::new));
+            let value = match pick.as_deref() {
+                Some("") => old.get(&template).cloned(),
+                Some(sim) => entry_of(sim).cloned(),
+                None => None,
+            };
+            if let Some(value) = value {
+                overrides.insert(template, value);
+            }
+        }
+    }
+    if let Some(Value::Array(layouts)) = remote.get_mut("CustomLayouts") {
+        for layout in layouts {
+            if let Some(Value::String(from)) = layout.get_mut("From") {
+                *from = template_of(from);
+            }
+        }
+    }
+    if let Some(Value::String(active)) = remote.get_mut("ActiveLayout") {
+        if active.contains('/') {
+            *active = template_of(active);
+        }
     }
 }
 
@@ -872,5 +961,65 @@ mod tests {
         assert_eq!(simulator, Simulator::MuniGolf);
         let (simulator, _, _) = choice(3, json!({ "GsProPort": 999, "Simulator": "Neon" }));
         assert_eq!(simulator, Simulator::Auto);
+    }
+
+    /// The merge (version 6): one entry per template, the user's last pick in
+    /// the remote first, then their Settings choice, then GSPro; custom
+    /// layouts all stay with a simulator-free `From`.
+    #[test]
+    fn remote_layouts_merge_into_one_set() {
+        use crate::settings_upgrade::{upgrade, Document, VERSION_KEY};
+        use serde_json::json;
+        let entry = |hidden: &str| json!({ "Hidden": [hidden], "Order": [], "Cards": [] });
+        let doc = |active: &str, choice: Option<&str>| {
+            let mut doc = json!({
+                "SettingsVersion": 5,
+                "Remote": {
+                    "AutoSelect": true,
+                    "ActiveLayout": active,
+                    "Overrides": {
+                        "general/gspro": entry("from_gspro"),
+                        "general/maxbogey": entry("from_maxbogey"),
+                        "putting/muni": entry("dropped_unknown_sim"),
+                        "putting/munigolf": entry("putting_muni"),
+                    },
+                    "CustomLayouts": [
+                        { "Id": "cl-a", "Name": "A", "From": "general/maxbogey", "Cards": [], "Versions": [] },
+                        { "Id": "cl-b", "Name": "B", "From": "putting/gspro", "Cards": [], "Versions": [] }
+                    ]
+                }
+            });
+            if let Some(choice) = choice {
+                doc["OpenConnect"] = json!({ "Simulator": choice });
+            }
+            doc.as_object().unwrap().clone()
+        };
+        let hidden_of = |doc: &Document, key: &str| -> String {
+            doc["Remote"]["Overrides"][key]["Hidden"][0].as_str().unwrap_or("").to_string()
+        };
+        // The last pick in the remote wins.
+        let mut d = doc("general/maxbogey", Some("GsPro"));
+        upgrade(&mut d);
+        assert_eq!(hidden_of(&d, "general"), "from_maxbogey");
+        assert_eq!(hidden_of(&d, "putting"), "putting_muni", "the only stored one");
+        assert_eq!(d["Remote"]["ActiveLayout"], "general");
+        assert!(d["Remote"].get("AutoSelect").is_none());
+        assert_eq!(d["Remote"]["CustomLayouts"].as_array().unwrap().len(), 2, "no custom layout lost");
+        assert_eq!(d["Remote"]["CustomLayouts"][0]["From"], "general");
+        assert_eq!(d["Remote"]["CustomLayouts"][1]["From"], "putting");
+        // No pick: the simulator chosen in Settings.
+        let mut d = doc("", Some("MaxBogey"));
+        upgrade(&mut d);
+        assert_eq!(hidden_of(&d, "general"), "from_maxbogey");
+        // Neither: GSPro's.
+        let mut d = doc("", None);
+        upgrade(&mut d);
+        assert_eq!(hidden_of(&d, "general"), "from_gspro");
+        // A file that is already merged is not touched by the step.
+        let mut again = d.clone();
+        again.insert(VERSION_KEY.to_string(), 6.into());
+        let before = again.clone();
+        upgrade(&mut again);
+        assert_eq!(again, before);
     }
 }

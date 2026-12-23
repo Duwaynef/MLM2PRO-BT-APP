@@ -437,6 +437,9 @@ pub struct RemoteCardDto {
     pub show_label: bool,
     pub changed: bool,
     pub has_key: bool,
+    /// Why the card cannot be pressed (the tooltip of its disabled look);
+    /// `None` when it can.
+    pub disabled_reason: Option<String>,
     /// The card's key spec, and the definition's default for "Use default".
     pub key: Option<String>,
     pub default_key: Option<String>,
@@ -455,14 +458,13 @@ pub struct RemoteCardDto {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RemoteDto {
     pub enabled: bool,
-    pub auto_select: bool,
     pub bring_to_front: bool,
     /// The connected simulator, for the selector's "auto" line; `None` while
     /// nothing is connected.
     pub simulator: Option<RemoteSimDto>,
-    /// The built-in id follow mode resolves to (`general/<connected sim>`):
-    /// the page edits against it while no layout is picked, instead of the
-    /// empty string the operations refuse.
+    /// The built-in id follow mode resolves to (`general`): the page edits
+    /// against it while no layout is picked, instead of the empty string the
+    /// operations refuse. One layout set serves every simulator.
     pub follow_id: String,
     /// The selector's rows: the connected simulator's three built-ins and
     /// the user's own layouts.
@@ -495,11 +497,11 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
     let active = settings.active_layout.trim();
     // Follow mode resolves to the connected simulator's General built-in;
     // the page edits against this id while nothing is picked.
-    let follow_id = RemoteSettings::builtin_id(Template::General, def);
+    let follow_id = RemoteSettings::builtin_id(Template::General);
     let mut layouts: Vec<RemoteLayoutRowDto> = Template::ALL
         .iter()
         .map(|t| {
-            let id = RemoteSettings::builtin_id(*t, def);
+            let id = RemoteSettings::builtin_id(*t);
             let row_active = active == id;
             RemoteLayoutRowDto {
                 name: t.label().to_string(),
@@ -517,16 +519,13 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
             active: active == layout.id,
         });
     }
-    // The unnamed fallback (nothing connected, the tester) has no buttons of
-    // its own: the page would draw an empty Remote tab. The layouts are one
-    // set for every simulator, so with nothing connected the page shows the
-    // same cards the desktop editor opens on (GSPro's); a press is refused
-    // until a simulator is connected (`actions.rs` `remote_card`).
-    let view_def = if def.groups.is_empty() {
-        crate::remote::defs::gspro()
-    } else {
-        def
-    };
+    // The layouts are one set for every simulator, so the page draws the same
+    // cards whatever is connected (or nothing); a card the connected
+    // simulator has no key for is shown disabled with its reason, and a press
+    // is refused until a simulator with keys is connected (`actions.rs`
+    // `remote_card`).
+    let view_def = def;
+    let connected_def = found.map(SimDef::for_found);
     let views: Vec<RemoteViewDto> = PREVIEW_SLOTS
         .iter()
         .map(|(slot, _)| {
@@ -566,6 +565,10 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
                                 show_label: card.show_label,
                                 changed: card.changed,
                                 has_key: card.key.is_some(),
+                                disabled_reason: crate::remote::preview::disabled_reason(
+                                    connected_def,
+                                    card,
+                                ),
                                 key: card.key.as_ref().map(|k| k.spec()),
                                 default_key: default_key(view_def, &card.action).map(|k| k.spec()),
                                 hold: match card.hold {
@@ -588,7 +591,6 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
         .collect();
     RemoteDto {
         enabled: settings.enabled,
-        auto_select: settings.auto_select,
         bring_to_front: settings.bring_to_front,
         simulator,
         follow_id,

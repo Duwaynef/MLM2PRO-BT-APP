@@ -4,10 +4,12 @@
 //! What lives here (part 1, the core the web "Remote" tab and the PC editor
 //! build on):
 //!
-//! - [`defs`]: one self-contained entry per simulator — id, label, how it is
-//!   detected, the source of its keys with the date read, groups and
-//!   buttons (action, label, icon, key + modifiers, hold default, default
-//!   size). Adding a simulator = one entry; the completeness tests fail when
+//! - [`defs`]: the one shared button catalogue (action, label, icon, hold
+//!   default, default size) and one entry per simulator — id, label, how it
+//!   is detected, the source of its keys with the date read and its key map
+//!   (action, key + modifiers, hold). The layout is the same for every
+//!   simulator; an action with no key on the connected one is shown
+//!   disabled. Adding a simulator = one entry; the completeness tests fail when
 //!   a mapping, an icon or a key is missing. Keys are never invented: GSPro,
 //!   Pureplay and MaxBogey come from their own documentation, Muni Golf from
 //!   a community list (marked unverified), and Infinite Tees publishes none
@@ -15,7 +17,7 @@
 //! - [`cards`]: the card behaviour model — tap, optional double-tap,
 //!   optional hold (keep down, or another key after a delay), sizes and
 //!   theme-token colours.
-//! - [`settings`]: the `Remote` section — enabled (off), AutoSelect,
+//! - [`settings`]: the `Remote` section — enabled (off),
 //!   BringToFront (on), ActiveLayout; per built-in only the overrides; up to
 //!   8 custom layouts cloned from a built-in, each with up to 4 versions
 //!   (phone/tablet × portrait/landscape) storing order and sizes, never
