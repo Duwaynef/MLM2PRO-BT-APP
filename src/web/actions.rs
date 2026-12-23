@@ -415,13 +415,18 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
 
 /// The card the page's press means: the active layout for this device's
 /// slot, resolved against the connected simulator's definition.
-fn remote_card(
+pub(super) fn remote_card(
     ctx: &SharedContext,
     slot: crate::remote::DeviceSlot,
     action: &str,
 ) -> Result<crate::remote::ResolvedCard, Refusal> {
     let settings = ctx.get_settings();
     let found = ctx.read_ui(|ui| ui.simulator.as_ref().map(|t| t.simulator));
+    if found.map(crate::remote::defs::SimDef::for_found).unwrap_or_else(crate::remote::defs::generic).groups.is_empty() {
+        return Err(Refusal::conflict(
+            "No simulator with a remote is connected, so there is nothing to press.",
+        ));
+    }
     let layout = crate::remote::resolve_active_layout(&settings.remote, found, slot);
     drop(settings);
     layout
