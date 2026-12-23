@@ -211,6 +211,37 @@ pub fn pick_rows(
         reorder,
         MetricId::ALL,
         &|id: &MetricId| metric_name(*id),
+        &mut |_, _| {},
+    );
+}
+
+/// [`pick_rows`] with a "Bold" box on every listed row, for the Shot Data
+/// table's Customize popup: `bold` holds the ids drawn in bold.
+pub fn pick_rows_bold(
+    ui: &mut egui::Ui,
+    values: &mut Vec<MetricId>,
+    bold: &mut Vec<MetricId>,
+    reorder: &mut Option<usize>,
+) {
+    pick_rows_generic(
+        ui,
+        values,
+        reorder,
+        MetricId::ALL,
+        &|id: &MetricId| metric_name(*id),
+        &mut |ui, id| {
+            let mut on = bold.contains(id);
+            if ui
+                .checkbox(&mut on, "Bold")
+                .on_hover_text("Draw this column's numbers in bold")
+                .changed()
+            {
+                bold.retain(|b| b != id);
+                if on {
+                    bold.push(*id);
+                }
+            }
+        },
     );
 }
 
@@ -224,6 +255,7 @@ pub fn pick_rows_generic<T>(
     reorder: &mut Option<usize>,
     all: &[T],
     name: &dyn Fn(&T) -> &'static str,
+    extra: &mut dyn FnMut(&mut egui::Ui, &T),
 ) where
     T: PartialEq + Clone,
 {
@@ -262,6 +294,7 @@ pub fn pick_rows_generic<T>(
                 if unchecked {
                     values.retain(|v| *v != id);
                 }
+                extra(ui, &id);
                 if up && index > 0 {
                     let mut order = pending_order.take().unwrap_or_else(|| values.clone());
                     let pos = order.iter().position(|v| *v == id).unwrap_or(index);

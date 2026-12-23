@@ -3429,6 +3429,8 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // The desktop Shot Data table's own columns and labels: the phone page
     // shows shots its own way and does not carry the table's toggles.
     ("/HomePanels/ShowShot", R_PC),
+    // Which Shot Data columns are bold: the desktop table's own look.
+    ("/HomePanels/ShotsTable/Bold", R_PC),
     ("/HomePanels/ShowResult", R_PC),
     ("/HomePanels/ShowDate", R_PC),
     // The Cockpit rail's collapsed state: the desktop's own navigation.
@@ -4135,9 +4137,11 @@ mod tests {
                 !covered.is_empty(),
                 "{prefix} excludes nothing the document has"
             );
+            // A prefix over several leaves is a window place, or the desktop's
+            // own list (the Shot Data bold columns), never a section.
             if covered.len() > 1 {
-                assert_eq!(
-                    *reason, R_DRIVER,
+                assert!(
+                    *reason == R_DRIVER || (*reason == R_PC && *prefix == "/HomePanels/ShotsTable/Bold"),
                     "{prefix} covers {} leaves but is not a window place",
                     covered.len()
                 );

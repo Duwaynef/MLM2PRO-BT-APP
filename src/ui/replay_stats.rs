@@ -874,6 +874,7 @@ pub fn show_customize_window(
                         &mut controls.reorder,
                         &all,
                         &|stat| stat_name(*stat),
+                        &mut |_, _| {},
                     );
                 });
             if values != stats.stats {

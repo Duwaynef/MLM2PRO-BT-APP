@@ -2440,6 +2440,7 @@ fn home_customize_popup(
             ui.add_space(6.0);
             ui.weak("Values — Drag a row or use the arrows to reorder");
             let mut values = snapshot(cx, state, which).values;
+            let mut bold = snapshot(cx, state, which).bold;
             let mut reorder = egui_ctx
                 .data(|d| d.get_temp::<Option<usize>>(egui::Id::new("home_reorder")))
                 .flatten();
@@ -2447,13 +2448,24 @@ fn home_customize_popup(
                 .id_salt(("home_customize_list", which))
                 .max_height(320.0)
                 .show(ui, |ui| {
-                    crate::ui::metric_picker::pick_rows(ui, &mut values, &mut reorder);
+                    if which == HomeCard::Table {
+                        // The table's columns each get a Bold box.
+                        crate::ui::metric_picker::pick_rows_bold(
+                            ui,
+                            &mut values,
+                            &mut bold,
+                            &mut reorder,
+                        );
+                    } else {
+                        crate::ui::metric_picker::pick_rows(ui, &mut values, &mut reorder);
+                    }
                 });
             egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("home_reorder"), reorder));
             let live = snapshot(cx, state, which);
-            if values != live.values {
+            if values != live.values || bold != live.bold {
                 let mut updated = live;
                 updated.values = values;
+                updated.bold = bold;
                 commit_home_panel(cx, which, &updated);
             }
             ui.add_space(6.0);
@@ -2675,6 +2687,7 @@ fn cell_centered<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> 
 
 fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, shown: &[usize]) {
     let scale = state.settings.home_panels.shots_table.density.scale();
+    let bold = &state.settings.home_panels.shots_table.bold;
     let header_height = 32.0 * scale;
     // Down to the bottom of the window, if that is not too little: at least
     // the header and three rows, whatever the density.
@@ -2778,7 +2791,7 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
                 let s = &stored.shot;
                 // One column per spec, in order.
                 for (_, _, kind) in &cols {
-                    let strong = matches!(kind, TableCol::Metric(crate::ui::shot_metrics::MetricId::BallSpeed));
+                    let strong = matches!(kind, TableCol::Metric(id) if bold.contains(id));
                     match kind {
                         TableCol::Shot => {
                             let label = labels[row.index()].clone();

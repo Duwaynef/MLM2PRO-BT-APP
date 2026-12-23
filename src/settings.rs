@@ -2133,7 +2133,18 @@ pub struct HomePanelSettings {
     pub values: Vec<crate::ui::shot_metrics::MetricId>,
     pub density: HomeDensity,
     pub level: Option<LastShotLevel>,
+    /// The Shot Data table's columns drawn in bold, in any order (the
+    /// `Bold` key): a column is bold when its id is listed. Only the table
+    /// reads it; the Last Shot panel keeps an empty list.
+    pub bold: Vec<crate::ui::shot_metrics::MetricId>,
 }
+
+/// The columns the Shot Data table draws in bold until the user changes it.
+pub const DEFAULT_BOLD_COLUMNS: [crate::ui::shot_metrics::MetricId; 3] = [
+    crate::ui::shot_metrics::MetricId::BallSpeed,
+    crate::ui::shot_metrics::MetricId::Carry,
+    crate::ui::shot_metrics::MetricId::Total,
+];
 
 /// The Home page's own settings: the Last Shot panel's and the Shot Data
 /// table's values and density, where the status cards live, and which shot
@@ -2159,6 +2170,7 @@ impl Default for HomePanelSettings {
             values: crate::ui::shot_metrics::TILE_ORDER.to_vec(),
             density: HomeDensity::Compact,
             level: None,
+            bold: Vec::new(),
         }
     }
 }
@@ -2170,11 +2182,13 @@ impl Default for HomePanelsSettings {
                 values: crate::ui::shot_metrics::TILE_ORDER.to_vec(),
                 density: HomeDensity::Compact,
                 level: None,
+                bold: Vec::new(),
             },
             shots_table: HomePanelSettings {
                 values: crate::ui::shot_metrics::TABLE_DEFAULT.to_vec(),
                 density: HomeDensity::Compact,
                 level: None,
+                bold: DEFAULT_BOLD_COLUMNS.to_vec(),
             },
             cards_state: HomeCardsState::Expanded,
             show_shot: true,
@@ -2186,7 +2200,7 @@ impl Default for HomePanelsSettings {
 
 impl Serialize for HomePanelsSettings {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-        let panel = |p: &HomePanelSettings| {
+        let panel = |p: &HomePanelSettings, table: bool| {
             let mut obj = serde_json::json!({
                 "Values": p.values.iter().map(|v| serde_json::to_value(v).unwrap()).collect::<Vec<_>>(),
                 "Density": p.density,
@@ -2194,11 +2208,19 @@ impl Serialize for HomePanelsSettings {
             if let Some(level) = p.level {
                 obj["Level"] = serde_json::json!(level);
             }
+            // Only the Shot Data table has bold columns.
+            if table {
+                obj["Bold"] = serde_json::json!(p
+                    .bold
+                    .iter()
+                    .map(|v| serde_json::to_value(v).unwrap())
+                    .collect::<Vec<_>>());
+            }
             obj
         };
         serde_json::json!({
-            "LastShotPanel": panel(&self.last_shot_panel),
-            "ShotsTable": panel(&self.shots_table),
+            "LastShotPanel": panel(&self.last_shot_panel, false),
+            "ShotsTable": panel(&self.shots_table, true),
             "CardsState": self.cards_state,
             "ShowShot": self.show_shot,
             "ShowResult": self.show_result,
@@ -2245,10 +2267,29 @@ impl HomePanelsSettings {
                 p.get("Level").cloned().unwrap_or(serde_json::Value::Null),
             )
             .ok();
+            // A file without the key takes the card's defaults; a list
+            // keeps only known, distinct ids.
+            let bold = match p.get("Bold") {
+                Some(serde_json::Value::Array(list)) => {
+                    let mut bold = Vec::new();
+                    for entry in list {
+                        if let Ok(id) = serde_json::from_value::<MetricId>(entry.clone()) {
+                            if !bold.contains(&id) {
+                                bold.push(id);
+                            }
+                        }
+                    }
+                    bold
+                }
+                _ => default.bold.clone(),
+            };
+            // The Last Shot panel never reads it.
+            let bold = if key == "ShotsTable" { bold } else { Vec::new() };
             HomePanelSettings {
                 values,
                 density,
                 level,
+                bold,
             }
         };
         let default = HomePanelsSettings::default();
@@ -3141,6 +3182,7 @@ pub(crate) mod distinctive {
             },
             density: HomeDensity::Comfortable,
             level: Some(LastShotLevel::Standard),
+            bold: Vec::new(),
         };
         s.home_panels.shots_table = HomePanelSettings {
             values: {
@@ -3150,6 +3192,10 @@ pub(crate) mod distinctive {
             },
             density: HomeDensity::Spacious,
             level: None,
+            bold: vec![
+                crate::ui::shot_metrics::MetricId::BackSpin,
+                crate::ui::shot_metrics::MetricId::Carry,
+            ],
         };
         s.video.replay_stats = ReplayStatsSettings {
             size: ReplayStatsSize::Expanded,
@@ -3485,6 +3531,36 @@ mod tests {
         assert_eq!(json["ShowResult"], false);
         assert_eq!(json["ShowDate"], true);
         assert_eq!(HomePanelsSettings::sanitize(json), s, "they survive a restart");
+    }
+
+    /// The Shot Data bold columns: Ball Speed, Carry and Total by default, a
+    /// file without the key takes them, an empty list stays empty (nothing
+    /// bold), damaged entries drop, and the list survives a restart.
+    #[test]
+    fn the_shot_data_bold_columns_default_and_round_trip() {
+        use crate::ui::shot_metrics::MetricId;
+        let d = HomePanelsSettings::default();
+        assert_eq!(
+            d.shots_table.bold,
+            vec![MetricId::BallSpeed, MetricId::Carry, MetricId::Total]
+        );
+        let old = HomePanelsSettings::sanitize(serde_json::json!({
+            "ShotsTable": { "Values": ["Carry"] }
+        }));
+        assert_eq!(old.shots_table.bold, d.shots_table.bold, "no key: the defaults");
+        let none = HomePanelsSettings::sanitize(serde_json::json!({
+            "ShotsTable": { "Bold": [] }
+        }));
+        assert!(none.shots_table.bold.is_empty(), "an empty list is kept");
+        let mut s = HomePanelsSettings::default();
+        s.shots_table.bold = vec![MetricId::Smash, MetricId::Total];
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["ShotsTable"]["Bold"], serde_json::json!(["Smash", "Total"]));
+        assert_eq!(HomePanelsSettings::sanitize(json), s);
+        let bad = HomePanelsSettings::sanitize(serde_json::json!({
+            "ShotsTable": { "Bold": ["Carry", "Carry", "Nope", 3] }
+        }));
+        assert_eq!(bad.shots_table.bold, vec![MetricId::Carry]);
     }
 
     /// The Home panels section reads tolerantly: unknown and repeated ids
@@ -4904,7 +4980,8 @@ mod tests {
                 },
                 "ShotsTable": {
                     "Values": ["Carry"],
-                    "Density": "Comfortable"
+                    "Density": "Comfortable",
+                    "Bold": ["BallSpeed"]
                 },
                 "CardsState": "TopBar"
             },
@@ -5144,6 +5221,9 @@ mod tests {
             // Added after version 0: the Shot Data table's label columns —
             // the number and the result show, the date does not.
             "/HomePanels/ShowShot",
+            // Added after version 0: the Shot Data columns drawn in bold
+            // (a file without the key takes the defaults).
+            "/HomePanels/ShotsTable/Bold",
             "/HomePanels/ShowResult",
             "/HomePanels/ShowDate",
         ];

@@ -6652,6 +6652,112 @@ fn the_shot_table_labels_follow_the_date_setting() {
     assert_eq!(dated, dated_ticker, "the table and the ticker disagree");
 }
 
+/// The Shot Data table's Customize popup carries a Bold box on every column:
+/// Ball Speed, Carry and Total are bold by default, a click on a box toggles
+/// that column's weight in the table behind it and lands in the settings,
+/// and Reset to default brings the defaults back.
+#[test]
+fn the_shot_table_customize_popup_bolds_any_column() {
+    use crate::ui::shot_metrics::MetricId;
+    let mut test = WindowTest::new("table-bold");
+    test.store_shots(&[("s2", "7I", "Good", 2), ("s1", "PT", "Short", 1)]);
+    test.resize(1280.0, 720.0);
+    test.scroll_to_shot_table();
+    assert_eq!(
+        test.ctx.snapshot().settings.home_panels.shots_table.bold,
+        vec![MetricId::BallSpeed, MetricId::Carry, MetricId::Total],
+        "the defaults"
+    );
+    // The first data cell under a header: bold text carries the strong
+    // colour, plain text keeps the label's own (none recorded).
+    let cell_is_bold = |test: &WindowTest, header: &str| -> bool {
+        let drawn = test.window(MAIN).1;
+        let head = drawn
+            .iter()
+            .filter(|d| d.text == header)
+            .max_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
+            .unwrap_or_else(|| panic!("header {header}"))
+            .rect;
+        let cell = drawn
+            .iter()
+            .filter(|d| {
+                d.rect.min.y > head.max.y && (d.rect.center().x - head.center().x).abs() < 25.0
+            })
+            .min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
+            .unwrap_or_else(|| panic!("a cell under {header}"));
+        cell.color.is_some()
+    };
+    assert!(cell_is_bold(&test, "Ball Speed"), "Ball Speed starts bold");
+    assert!(cell_is_bold(&test, "Carry"), "Carry starts bold");
+    assert!(!cell_is_bold(&test, "Smash"), "Smash starts plain");
+
+    let burger = crate::ui::home::SHOT_MENU_BUTTON
+        .with(|b| *b.borrow())
+        .expect("the hamburger button was drawn");
+    let customize = test
+        .window(MAIN)
+        .1
+        .iter()
+        .find(|d| {
+            d.text == "Customize"
+                && (d.rect.center().y - burger.center().y).abs() < 6.0
+                && d.rect.max.x <= burger.min.x
+        })
+        .expect("the table's Customize button")
+        .rect
+        .center();
+    click_in_windows(&mut test, customize);
+    test.frame(Vec::new());
+    // The Bold box of a listed column: on the row of its name, right of it.
+    let bold_box = |test: &WindowTest, name: &str| -> egui::Pos2 {
+        let drawn = test.window(MAIN).1;
+        let popup = drawn
+            .iter()
+            .find(|d| d.text == "Values — Drag a row or use the arrows to reorder")
+            .expect("the popup list")
+            .rect;
+        let row = drawn
+            .iter()
+            .find(|d| d.text == name && d.rect.min.y > popup.max.y && d.rect.min.x >= popup.min.x)
+            .unwrap_or_else(|| panic!("row {name}"))
+            .rect;
+        drawn
+            .iter()
+            .find(|d| {
+                d.text == "Bold"
+                    && (d.rect.center().y - row.center().y).abs() < 4.0
+                    && d.rect.min.x > row.max.x
+            })
+            .unwrap_or_else(|| panic!("the Bold box of {name}"))
+            .rect
+            .center()
+    };
+    // Smash on, Ball Speed off.
+    let at = bold_box(&test, "Smash");
+    click_in_windows(&mut test, at);
+    test.frame(Vec::new());
+    let at = bold_box(&test, "Ball Speed");
+    click_in_windows(&mut test, at);
+    test.frame(Vec::new());
+    let bold = test.ctx.snapshot().settings.home_panels.shots_table.bold.clone();
+    assert!(bold.contains(&MetricId::Smash) && !bold.contains(&MetricId::BallSpeed));
+    assert!(bold.contains(&MetricId::Carry) && bold.contains(&MetricId::Total));
+    assert!(cell_is_bold(&test, "Smash"), "Smash turned bold");
+    assert!(!cell_is_bold(&test, "Ball Speed"), "Ball Speed turned plain");
+
+    // Reset to default: back to Ball Speed, Carry and Total.
+    let reset = window_text_rect(&test, MAIN, "Reset to default")
+        .expect("Reset to default")
+        .center();
+    click_in_windows(&mut test, reset);
+    test.frame(Vec::new());
+    assert_eq!(
+        test.ctx.snapshot().settings.home_panels.shots_table.bold,
+        vec![MetricId::BallSpeed, MetricId::Carry, MetricId::Total]
+    );
+    assert!(cell_is_bold(&test, "Ball Speed") && !cell_is_bold(&test, "Smash"));
+}
+
 /// The Shot Data table's Customize popup hides and shows its Shot and
 /// Result columns, and the choices stay in the settings: the table behind
 /// the popup updates as the clicks land.
