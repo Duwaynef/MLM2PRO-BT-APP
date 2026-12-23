@@ -471,6 +471,11 @@ pub struct ApplicationSettings {
     /// How the pages are arranged.
     #[serde(default)]
     pub ui_layout: UiLayout,
+    /// The Cockpit layout's navigation rail is collapsed to icons (the
+    /// chevron on the rail toggles it). Expanded by default; a new key, so
+    /// no version bump.
+    #[serde(default)]
+    pub cockpit_rail_collapsed: bool,
     pub debug_console: bool,
     #[serde(default = "default_true")]
     pub rotate_log_on_startup: bool,
@@ -634,6 +639,7 @@ impl Default for ApplicationSettings {
             contrast_level: crate::ui::theme::ContrastLevel::default(),
             design_style: DesignStyle::default(),
             ui_layout: UiLayout::default(),
+            cockpit_rail_collapsed: false,
             debug_console: false,
             rotate_log_on_startup: true,
             backup_log_on_rotate: false,
@@ -3129,6 +3135,7 @@ pub(crate) mod distinctive {
         s.application_settings.contrast_level = crate::ui::theme::ContrastLevel::Enhanced;
         s.application_settings.design_style = DesignStyle::ObsidianGlass;
         s.application_settings.ui_layout = UiLayout::Cockpit;
+        s.application_settings.cockpit_rail_collapsed = true;
         // One custom slot, named and coloured; the others stay default.
         s.application_settings.custom_themes[0].name = "Distinctive Theme".to_string();
         s.application_settings.custom_themes[0].colors.background = "#101418".to_string();
@@ -5000,6 +5007,7 @@ mod tests {
             // The style and the layout arrived with the design system.
             "/ApplicationSettings/DesignStyle",
             "/ApplicationSettings/UiLayout",
+            "/ApplicationSettings/CockpitRailCollapsed",
             "/Video/Replay",
             "/Video/Popup",
             "/Video/OptimizerEnabled",
@@ -5149,6 +5157,7 @@ mod tests {
                 contrast_level: crate::ui::theme::ContrastLevel::High,
                 design_style: DesignStyle::default(),
                 ui_layout: UiLayout::default(),
+                cockpit_rail_collapsed: false,
                 debug_console: true,
                 rotate_log_on_startup: false,
                 backup_log_on_rotate: true,

@@ -3426,6 +3426,8 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     // its own layout and takes only the colours.
     ("/ApplicationSettings/DesignStyle", R_PC),
     ("/ApplicationSettings/UiLayout", R_PC),
+    // The Cockpit rail's collapsed state: the desktop's own navigation.
+    ("/ApplicationSettings/CockpitRailCollapsed", R_PC),
     // The path and port each simulator choice remembers: written by the app
     // when the choice changes (on the desktop or from the phone's own
     // simulator row), and the page never shows a program path — not the one

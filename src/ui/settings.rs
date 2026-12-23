@@ -4269,6 +4269,8 @@ mod tests {
         "ApplicationSettings.ContrastLevel",
         "ApplicationSettings.DesignStyle",
         "ApplicationSettings.UiLayout",
+        // The Cockpit rail's chevron saves the state at once.
+        "ApplicationSettings.CockpitRailCollapsed",
         // The welcome guide writes its own seen flag.
         "ApplicationSettings.OnboardedV2",
         "ApplicationSettings.DebugConsole",

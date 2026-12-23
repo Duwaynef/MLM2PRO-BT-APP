@@ -215,6 +215,37 @@ impl ReplaysWindow {
         self.open.then(|| self.state.selected_replay()).flatten()
     }
 
+    /// The shot the page shows, in the window or in the main window.
+    pub fn selected_anywhere(&self) -> Option<&str> {
+        self.state.selected_replay()
+    }
+
+    /// Point the page at `shot` without opening the window.
+    pub fn select(&mut self, shot: Option<&str>, autoplay: bool) {
+        self.state.select_replay(shot, autoplay);
+    }
+
+    /// Move the content into the window, on the shot it shows.
+    pub fn pop_out(&mut self, egui_ctx: &egui::Context) {
+        self.open = true;
+        theme::focus_window(egui_ctx, viewport_id());
+    }
+
+    /// Stop the decoders without touching the window.
+    pub fn stop_content(&mut self) {
+        self.state.stop_all();
+    }
+
+    /// The content inside the main window; it closes with a stop.
+    pub fn draw_embedded(
+        &mut self,
+        ctx: &SharedContext,
+        ui_state: &UiState,
+        ui: &mut egui::Ui,
+    ) {
+        draw_embedded(ctx, &mut self.state, ui_state, ui);
+    }
+
     /// Stop the decoders and close.
     pub fn close(&mut self) {
         self.open = false;
@@ -272,6 +303,11 @@ impl AlignmentWindowState {
         if autoplay {
             self.replay.autoplay();
         }
+    }
+
+    /// Stop the replay playback, keeping the shot the page shows.
+    pub fn stop_replay(&mut self) {
+        self.replay.stop();
     }
 
     /// The shot the Shot Replays page shows.
@@ -529,7 +565,7 @@ pub fn render(
             if let Some(memory) = body_state.memory.as_mut() {
                 save(memory.track(vp_ctx));
             }
-            render_inner(ctx, body_state, ui_state, vp_ctx, ui);
+            render_inner(ctx, body_state, ui_state, vp_ctx, ui, false);
         },
     );
     if !still_open {
@@ -539,17 +575,33 @@ pub fn render(
         state.memory = None;
     }
     if still_open {
-        // The Customize popup is its own opaque window over this one.
-        if let Some(stats) = crate::ui::replay_stats::show_customize_window(
-            egui_ctx,
-            egui::ViewportId::from_hash_of("mlm2pro_replay_stats_customize_alignment"),
-            &ui_state.settings.video.replay_stats,
-            state.replay.stats_controls_mut(),
-            scale_percent,
-        ) {
-            ctx.update_settings(|s| s.video.replay_stats = stats);
-        }
+        show_customize(ctx, state, ui_state, egui_ctx, scale_percent);
     }
+    take_outcome(state, still_open)
+}
+
+/// The Customize popup is its own opaque window over the one that shows the
+/// replays (this window, or the main window with the page inside it).
+fn show_customize(
+    ctx: &SharedContext,
+    state: &mut AlignmentWindowState,
+    ui_state: &UiState,
+    egui_ctx: &egui::Context,
+    scale_percent: u32,
+) {
+    if let Some(stats) = crate::ui::replay_stats::show_customize_window(
+        egui_ctx,
+        egui::ViewportId::from_hash_of("mlm2pro_replay_stats_customize_alignment"),
+        &ui_state.settings.video.replay_stats,
+        state.replay.stats_controls_mut(),
+        scale_percent,
+    ) {
+        ctx.update_settings(|s| s.video.replay_stats = stats);
+    }
+}
+
+/// What one frame of the content asked for, flags consumed.
+fn take_outcome(state: &mut AlignmentWindowState, still_open: bool) -> WindowOutcome {
     let close_requested = std::mem::take(&mut state.close_requested);
     if std::mem::take(&mut state.start_requested) {
         WindowOutcome::SessionStarted
@@ -560,12 +612,33 @@ pub fn render(
     }
 }
 
+/// Draw the window's content inside the main window's central area (`ui`):
+/// the same content as [`render`], without its viewport, its Close button
+/// and its tab pills (the main window's navigation switches pages). Unless
+/// the outcome is [`WindowOutcome::Open`] the caller must [`close`] it.
+pub fn draw_embedded(
+    ctx: &SharedContext,
+    state: &mut AlignmentWindowState,
+    ui_state: &UiState,
+    ui: &mut egui::Ui,
+) -> WindowOutcome {
+    let egui_ctx = ui.ctx().clone();
+    render_inner(ctx, state, ui_state, &egui_ctx, ui, true);
+    let scale_percent = ui_state
+        .settings
+        .application_settings
+        .clamped_ui_scale_percent();
+    show_customize(ctx, state, ui_state, &egui_ctx, scale_percent);
+    take_outcome(state, true)
+}
+
 fn render_inner(
     ctx: &SharedContext,
     state: &mut AlignmentWindowState,
     ui_state: &UiState,
     vp_ctx: &egui::Context,
     ui: &mut egui::Ui,
+    embedded: bool,
 ) {
     let connected = ui_state.mlm2pro().camera_link_connected();
 
@@ -608,10 +681,11 @@ fn render_inner(
         egui::vec2(ui.available_width(), theme::TOOLBAR_HEIGHT),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            if ui
-                .button("Close")
-                .on_hover_text("Close (stops all camera streams)")
-                .clicked()
+            if !embedded
+                && ui
+                    .button("Close")
+                    .on_hover_text("Close (stops all camera streams)")
+                    .clicked()
             {
                 vp_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -626,7 +700,8 @@ fn render_inner(
                     (VideoTab::Alignment, "Alignment"),
                 ];
                 for (tab, label) in tabs {
-                    if state.replays_only && tab == VideoTab::Alignment {
+                    // Inside the main window the navigation is the tabs.
+                    if embedded || (state.replays_only && tab == VideoTab::Alignment) {
                         continue;
                     }
                     let active = state.tab == tab;

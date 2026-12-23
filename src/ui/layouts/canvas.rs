@@ -32,6 +32,7 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
             top: 12,
             bottom: DOCK_ROOM,
         },
+        DOCK_ROOM,
         home,
     );
     dock(app, ctx, state);
@@ -53,7 +54,7 @@ fn dock(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 ui.set_max_width((ctx.screen_rect().width() - 24.0).max(240.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    nav_items(app, ctx, ui, state, false);
+                    nav_items(app, ctx, ui, state, NavStyle::Compact);
                     ui.separator();
                     let max_chips_w = (ctx.screen_rect().width() - 580.0).clamp(180.0, 560.0);
                     super::super::home::status_chips(

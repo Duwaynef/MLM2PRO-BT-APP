@@ -2,7 +2,7 @@
 //! shares. Whatever only one of them needs comes from its [`MonitorUiPanel`].
 
 use crate::launch_monitor::{
-    unit_is_up, MonitorCommand, LaunchMonitorKind, MonitorDescriptor, MonitorRegistry, MonitorUiContext,
+    unit_is_up, EmbeddedNav, EmbeddedPage, MonitorCommand, LaunchMonitorKind, MonitorDescriptor, MonitorRegistry, MonitorUiContext,
     MonitorUiPanel, SwitchPick,
 };
 use eframe::egui;
@@ -135,6 +135,37 @@ pub enum ActivePage {
     Home,
     Settings,
     Help,
+    /// Shot Replays inside the main window (Cockpit, Canvas, Range HUD).
+    Replays,
+    /// Alignment inside the main window (same layouts).
+    Alignment,
+    /// The putting camera inside the main window (same layouts).
+    Putting,
+}
+
+impl ActivePage {
+    /// The page that draws a driver's [`EmbeddedPage`].
+    fn of_embedded(page: EmbeddedPage) -> Self {
+        match page {
+            EmbeddedPage::Replays => Self::Replays,
+            EmbeddedPage::Alignment => Self::Alignment,
+        }
+    }
+
+    /// The driver page this page draws, if it is one.
+    fn embedded(self) -> Option<EmbeddedPage> {
+        match self {
+            Self::Replays => Some(EmbeddedPage::Replays),
+            Self::Alignment => Some(EmbeddedPage::Alignment),
+            _ => None,
+        }
+    }
+
+    /// Whether this page exists only inside the main window of the layouts
+    /// other than Classic.
+    fn is_inline_only(self) -> bool {
+        matches!(self, Self::Replays | Self::Alignment | Self::Putting)
+    }
 }
 
 /// The unsaved-text question, and what happens once its text is saved or
@@ -210,6 +241,17 @@ pub struct AppShell {
     /// asking every frame.
     putt_busy_reported: bool,
     show_putting_window: bool,
+    /// The layout draws the driver's pages and the putting camera inside the
+    /// main window (every layout but Classic); set every frame.
+    inline_layout: bool,
+    /// In such a layout: the putting content is in its own window, so the
+    /// page shows a placeholder (never two live previews).
+    putting_popped_out: bool,
+    /// The Putting page was on screen last frame (it starts the camera when
+    /// it is entered, as opening the window does).
+    putting_page_seen: bool,
+    /// The driver's content was drawn inside the main window this frame.
+    embedded_drawn: bool,
     /// What [`putting_follows_club`] said last.
     putting_follow: Option<bool>,
     putting_window_state: putting_window::PuttingWindowState,
@@ -350,6 +392,10 @@ impl AppShell {
             putting_tracker,
             putt_busy_reported,
             show_putting_window: false,
+            inline_layout: false,
+            putting_popped_out: false,
+            putting_page_seen: false,
+            embedded_drawn: false,
             putting_follow: None,
             putting_window_state,
             monitors,
@@ -411,6 +457,28 @@ impl AppShell {
                 }
                 about::render(self, ui, ui_state);
             }
+            ActivePage::Replays | ActivePage::Alignment | ActivePage::Putting => {
+                layouts::embedded_page(self, ui, ui_state)
+            }
+        }
+    }
+
+    /// Go where the driver's opener asked (a page of the main window, or
+    /// Home once a session was started).
+    fn apply_embedded_nav(&mut self, ui_state: &UiState) {
+        let Some(nav) = self.monitor_panel.take_embedded_nav() else {
+            return;
+        };
+        if !self.inline_layout {
+            return;
+        }
+        match nav {
+            EmbeddedNav::To(page) => self.goto_page(ActivePage::of_embedded(page), ui_state),
+            EmbeddedNav::Home => {
+                if self.page.embedded().is_some() {
+                    self.goto_page(ActivePage::Home, ui_state);
+                }
+            }
         }
     }
 
@@ -467,10 +535,33 @@ impl AppShell {
     /// Show the built-in Putting viewport and raise it (shared by the top-bar
     /// "Putting Cam" button and the Settings page "Open Putting Window").
     fn open_putting_window(&mut self, egui_ctx: &egui::Context) {
+        if self.inline_layout && !self.putting_popped_out {
+            // The page in the main window is the putting camera's place; the
+            // window is its pop-out only.
+            let state = self.ctx.snapshot();
+            self.goto_page(ActivePage::Putting, &state);
+            return;
+        }
         if !self.show_putting_window {
             self.show_putting();
         }
         theme::focus_window(egui_ctx, putting_window::putting_viewport_id());
+    }
+
+    /// The putting content leaves the main window for its own one (the
+    /// page's pop-out button). The camera keeps running as it is.
+    fn pop_out_putting(&mut self, egui_ctx: &egui::Context) {
+        if !self.show_putting_window {
+            self.show_putting();
+        }
+        self.putting_popped_out = true;
+        theme::focus_window(egui_ctx, putting_window::putting_viewport_id());
+    }
+
+    /// Whether the putting window is drawn this frame: always in Classic;
+    /// in the other layouts only while popped out.
+    fn putting_window_shown(&self) -> bool {
+        self.show_putting_window && (!self.inline_layout || self.putting_popped_out)
     }
 
     /// Open the Putting viewport with the camera running.
@@ -481,6 +572,7 @@ impl AppShell {
 
     fn close_putting(&mut self) {
         self.show_putting_window = false;
+        self.putting_popped_out = false;
         self.putting_tracker.stop_nonblocking();
         self.putting_window_state.camera_controls.close();
     }
@@ -585,6 +677,9 @@ impl AppShell {
                 .info("Shot Replays: the active launch monitor has no replay window");
             return;
         }
+        // The page may live in the main window: go there now, not a frame on.
+        let state = self.ctx.snapshot();
+        self.apply_embedded_nav(&state);
         if let (Some(previous), Some(shot)) = (previous, shot) {
             if previous != shot {
                 self.ctx.logger.info(format!(
@@ -1268,6 +1363,21 @@ impl eframe::App for AppShell {
         self.sync_monitor(egui_ctx, ui_state.active_monitor);
         self.monitor_panel
             .sync_draft(&mut self.settings_draft, &ui_state.settings);
+        // Every layout but Classic draws the driver's pages and the putting
+        // camera inside the main window; Classic keeps their own windows.
+        self.inline_layout =
+            ui_state.settings.application_settings.ui_layout != crate::settings::UiLayout::Classic;
+        self.monitor_panel.set_embedded(self.inline_layout);
+        let page_missing = self
+            .page
+            .embedded()
+            .is_some_and(|page| !self.monitor_panel.embedded_pages().contains(&page));
+        if page_missing || (!self.inline_layout && self.page.is_inline_only()) {
+            self.page = ActivePage::Home;
+        }
+        if self.page != ActivePage::Putting {
+            self.putting_page_seen = false;
+        }
         self.sync_putting_window(&ui_state);
         self.sync_chooser_window(egui_ctx, &ui_state);
         self.sync_shot_replay_prompt(egui_ctx, &ui_state);
@@ -1276,6 +1386,8 @@ impl eframe::App for AppShell {
             state: &ui_state,
         };
         self.monitor_panel.update(egui_ctx, &cx);
+        self.apply_embedded_nav(&ui_state);
+        self.embedded_drawn = false;
 
         if let Some((_, at)) = self.export_feedback {
             if at.elapsed().as_secs_f32() >= 2.0 {
@@ -1677,6 +1789,15 @@ impl eframe::App for AppShell {
         } else {
             layouts::show(self, egui_ctx, &ui_state, layout);
         }
+        if !self.embedded_drawn {
+            // None of the driver's pages was on screen: stop what only the
+            // page's content ran.
+            let cx = MonitorUiContext {
+                ctx: &self.ctx,
+                state: &ui_state,
+            };
+            self.monitor_panel.embedded_left(&cx);
+        }
 
         if self.show_debug_console {
             debug::render_debug_console(self, egui_ctx, scale_percent);
@@ -1709,7 +1830,7 @@ impl eframe::App for AppShell {
 
         self.render_replay_popup(&ui_state, egui_ctx);
 
-        if self.show_putting_window {
+        if self.putting_window_shown() {
             let still_open = putting_window::render(
                 &self.ctx,
                 &self.putting_tracker,
@@ -1718,7 +1839,13 @@ impl eframe::App for AppShell {
                 egui_ctx,
             );
             if !still_open {
-                self.close_putting();
+                if self.inline_layout {
+                    // Closing the pop-out brings the content back to its
+                    // page; the camera keeps running.
+                    self.putting_popped_out = false;
+                } else {
+                    self.close_putting();
+                }
             }
         }
 
@@ -1944,6 +2071,35 @@ pub(crate) fn nav_item(
         fg,
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The collapsed rail's nav entry: the icon alone in a square, the label on
+/// the hover. Same height, hover and selected states as [`nav_item`].
+pub(crate) fn nav_icon_item(
+    ui: &mut egui::Ui,
+    icon: NavIcon,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let palette = theme::Palette::of(ui.ctx());
+    let tokens = theme::StyleTokens::of(ui.ctx());
+    let (fg, fill) = if selected {
+        (palette.on_accent, palette.accent)
+    } else {
+        (palette.text, egui::Color32::TRANSPARENT)
+    };
+    let width = ui.available_width().max(36.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
+    let fill = if !selected && resp.hovered() {
+        palette.hover
+    } else {
+        fill
+    };
+    ui.painter().rect_filled(rect, tokens.button_corner(), fill);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+    draw_nav_icon(ui.painter(), icon_rect, icon, fg);
+    resp.on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Whether the active log level is Trace, which the top bar warns about.
@@ -5027,13 +5183,339 @@ mod tests {
         test.frame(vec![escape(true)]);
         test.frame(vec![escape(false)]);
         assert_eq!(test.app.layout.drawer, Drawer::Closed);
-        let pos = main_exact_rect(&test, "Settings").expect("Settings button").center();
+    }
+
+    /// Range HUD top strip: Settings opens the Settings page (never a menu or
+    /// popup), Help and Putting open their pages, the old Settings popup is
+    /// gone, and the layout options live on the Settings page's Layout row.
+    #[test]
+    fn the_range_hud_strip_opens_settings_help_and_putting_pages() {
+        use crate::settings::UiLayout;
+        let mut test = WindowTest::new("layouts-hud-strip");
+        set_layout(&mut test, UiLayout::RangeHud);
+        test.resize(1280.0, 720.0);
+        for (label, page) in [
+            ("Settings", ActivePage::Settings),
+            ("Help", ActivePage::Help),
+            ("Putting", ActivePage::Putting),
+        ] {
+            let pos = main_rightmost_rect(&test, label)
+                .unwrap_or_else(|| panic!("the strip has no {label}"))
+                .center();
+            click_at(&mut test, pos);
+            assert_eq!(test.app.page, page, "{label}");
+            assert_eq!(test.app.layout.drawer, super::layouts::Drawer::Closed, "{label}");
+            assert!(!main_has(&test, "Open Settings"), "no popup after {label}");
+            assert!(!main_has(&test, "Open Help"), "no popup after {label}");
+        }
+        // The Settings page carries the layout row the popup used to offer.
+        let pos = main_exact_rect(&test, "Settings").expect("Settings").center();
         click_at(&mut test, pos);
-        assert_eq!(test.app.layout.drawer, Drawer::Settings);
-        let jump = main_exact_rect(&test, "Open Settings").expect("jump").center();
-        click_at(&mut test, jump);
         assert_eq!(test.app.page, ActivePage::Settings);
-        assert_eq!(test.app.layout.drawer, Drawer::Closed);
+        assert!(
+            main_has(&test, "Layout:"),
+            "the Layout option is on the Settings page"
+        );
+    }
+
+    /// The right-most drawn text exactly `text` in the main window: a bar
+    /// button sits right of a status chip of the same name.
+    fn main_rightmost_rect(test: &WindowTest, text: &str) -> Option<egui::Rect> {
+        let screen = test.screen.borrow();
+        let (_, texts, _) = &screen.windows[MAIN];
+        texts
+            .iter()
+            .filter(|d| d.text == text)
+            .map(|d| d.rect)
+            .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+    }
+
+    /// The titles of the replay and putting windows the app asks for now.
+    fn open_window_titles(test: &mut WindowTest) -> Vec<String> {
+        test.draw()
+            .into_iter()
+            .flatten()
+            .filter(|t| t.contains("Replays") || t.contains("Putting"))
+            .collect()
+    }
+
+    /// The nav labels of one inline layout: (Replays, Alignment, Putting).
+    fn inline_labels(layout: crate::settings::UiLayout) -> (&'static str, &'static str, &'static str) {
+        match layout {
+            crate::settings::UiLayout::RangeHud => ("Replays", "Alignment", "Putting"),
+            _ => ("Shot Replays", "Alignment", "Putting Cam"),
+        }
+    }
+
+    /// Stores two shots with video clips (the replay opens only on those).
+    fn store_clip_shots(test: &mut WindowTest) {
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        for (id, number) in [("clip-a", 1), ("clip-b", 2)] {
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + number);
+            let record = crate::measurement::ShotRecord {
+                shot_number: number as i32,
+                result: "Good".into(),
+                club: "7I".into(),
+                ball_speed: 148.0,
+                ..Default::default()
+            };
+            let mut stored = StoredShot::new(id.into(), at, record);
+            stored.angle1 = Some("angle_1.mp4".into());
+            crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        }
+        test.ctx.load_shot_store();
+    }
+
+    /// Where the last frame drew the page's pop-out button.
+    fn pop_out_rect(test: &WindowTest) -> egui::Rect {
+        test.egui_ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(super::layouts::POP_OUT_BUTTON)))
+            .expect("the page draws its pop-out button")
+    }
+
+    /// Shot Replays, Alignment and Putting Cam are pages of the main window
+    /// in Cockpit, Canvas and Range HUD: each nav entry shows its page
+    /// inline, with no window of their own.
+    #[test]
+    fn replays_alignment_and_putting_open_inline_from_the_navigation() {
+        use crate::settings::UiLayout;
+        for layout in [UiLayout::Cockpit, UiLayout::Canvas, UiLayout::RangeHud] {
+            let mut test = WindowTest::new("inline-nav");
+            set_layout(&mut test, layout);
+            test.resize(1280.0, 720.0);
+            let (replays, alignment, putting) = inline_labels(layout);
+            for (label, page) in [
+                (replays, ActivePage::Replays),
+                (alignment, ActivePage::Alignment),
+                (putting, ActivePage::Putting),
+            ] {
+                let pos = main_rightmost_rect(&test, label)
+                    .unwrap_or_else(|| panic!("{layout:?} has no {label}"))
+                    .center();
+                click_at(&mut test, pos);
+                assert_eq!(test.app.page, page, "{layout:?} {label}");
+                test.resize(1280.0, 720.0);
+                assert!(
+                    open_window_titles(&mut test).is_empty(),
+                    "{layout:?} {label}: no window of its own"
+                );
+                // The page's own header carries its title and the pop-out.
+                assert!(main_has(&test, if page == ActivePage::Putting { "Putting Cam" } else { label }));
+                let _ = pop_out_rect(&test);
+            }
+            test.app.close_putting();
+        }
+    }
+
+    /// The pop-out button opens the same content in its window and the page
+    /// shows a placeholder; "Bring back" closes the window and shows the
+    /// content inline again — never both at once.
+    #[test]
+    fn the_pop_out_button_moves_a_page_to_its_window_and_bring_back_returns_it() {
+        use crate::settings::UiLayout;
+        for layout in [UiLayout::Cockpit, UiLayout::Canvas, UiLayout::RangeHud] {
+            for page in [ActivePage::Replays, ActivePage::Alignment, ActivePage::Putting] {
+                let mut test = WindowTest::new("pop-out");
+                set_layout(&mut test, layout);
+                test.resize(1280.0, 720.0);
+                let (replays, alignment, putting) = inline_labels(layout);
+                let label = match page {
+                    ActivePage::Replays => replays,
+                    ActivePage::Alignment => alignment,
+                    _ => putting,
+                };
+                let pos = main_rightmost_rect(&test, label).expect("nav entry").center();
+                click_at(&mut test, pos);
+                test.resize(1280.0, 720.0);
+                assert!(!main_shows(&test, "Bring back"), "{layout:?} {page:?}");
+
+                let at = pop_out_rect(&test).center();
+                click_at(&mut test, at);
+                let titles = open_window_titles(&mut test);
+                assert_eq!(titles.len(), 1, "{layout:?} {page:?}: {titles:?}");
+                test.resize(1280.0, 720.0);
+                assert!(
+                    main_shows(&test, "is open in its own window"),
+                    "{layout:?} {page:?}: placeholder"
+                );
+                let back = main_exact_rect(&test, "Bring back")
+                    .expect("the placeholder has Bring back")
+                    .center();
+                click_at(&mut test, back);
+                test.resize(1280.0, 720.0);
+                assert!(
+                    open_window_titles(&mut test).is_empty(),
+                    "{layout:?} {page:?}: the window is gone after Bring back"
+                );
+                assert!(!main_shows(&test, "Bring back"), "{layout:?} {page:?}: inline again");
+                assert_eq!(test.app.page, page);
+                test.app.close_putting();
+            }
+        }
+    }
+
+    /// An opener of replays (the Shot Data ">" row, after-shot path, a
+    /// layout's button) shows the inline Replays page on that shot, unless
+    /// the page is popped out: then it raises the window on that shot.
+    /// Classic still opens the window.
+    #[test]
+    fn replay_openers_show_the_inline_page_unless_popped_out() {
+        use crate::settings::UiLayout;
+        let mut test = WindowTest::new("inline-opener");
+        store_clip_shots(&mut test);
+        let shots = test.ctx.snapshot().shot_store.clone();
+        let (newest, older) = (shots[0].clone(), shots[1].clone());
+        set_layout(&mut test, UiLayout::Cockpit);
+        test.resize(1280.0, 720.0);
+
+        // The Shot Data row's call, from Home.
+        test.app.open_shot_replay(&older, &test.egui_ctx);
+        test.resize(1280.0, 720.0);
+        assert_eq!(test.app.page, ActivePage::Replays);
+        assert_eq!(test.app.monitor_panel.replays_shot(), Some(older.id.as_str()));
+        assert!(open_window_titles(&mut test).is_empty(), "inline, no window");
+
+        // The Cockpit's own button, from Home, on the picked shot.
+        test.app.goto_page(ActivePage::Home, &test.ctx.snapshot());
+        test.app.layout.selected = Some(newest.id.clone());
+        test.resize(1280.0, 720.0);
+        let button = main_exact_rect(&test, "Open Shot Replays").expect("button").center();
+        click_at(&mut test, button);
+        test.resize(1280.0, 720.0);
+        assert_eq!(test.app.page, ActivePage::Replays);
+        assert_eq!(test.app.monitor_panel.replays_shot(), Some(newest.id.as_str()));
+
+        // Popped out: the opener raises the window on that shot.
+        let at = pop_out_rect(&test).center();
+                click_at(&mut test, at);
+        assert_eq!(open_window_titles(&mut test).len(), 1);
+        test.app.goto_page(ActivePage::Home, &test.ctx.snapshot());
+        test.app.open_shot_replay(&older, &test.egui_ctx);
+        test.resize(1280.0, 720.0);
+        assert_eq!(open_window_titles(&mut test).len(), 1, "still the one window");
+        assert_eq!(test.app.monitor_panel.replays_shot(), Some(older.id.as_str()));
+        assert_eq!(test.app.page, ActivePage::Home, "the page did not move");
+
+        // Classic keeps its window.
+        let mut classic = WindowTest::new("inline-opener-classic");
+        store_clip_shots(&mut classic);
+        classic.resize(1280.0, 720.0);
+        let shot = classic.ctx.snapshot().shot_store[0].clone();
+        classic.app.open_shot_replay(&shot, &classic.egui_ctx);
+        assert_eq!(open_window_titles(&mut classic).len(), 1);
+        assert_eq!(classic.app.page, ActivePage::Home);
+    }
+
+    /// Settings, Help and the inline pages draw inside the window at the
+    /// smallest and the usual sizes in every layout, and nothing of them
+    /// reaches past the window's right edge.
+    #[test]
+    fn inline_pages_draw_inside_the_window_in_every_layout() {
+        use crate::settings::UiLayout;
+        for layout in [UiLayout::Cockpit, UiLayout::Canvas, UiLayout::RangeHud] {
+            let mut test = WindowTest::new("inline-sizes");
+            set_layout(&mut test, layout);
+            for (w, h) in [(960.0, 560.0), (1280.0, 720.0)] {
+                for page in [
+                    ActivePage::Settings,
+                    ActivePage::Help,
+                    ActivePage::Replays,
+                    ActivePage::Alignment,
+                    ActivePage::Putting,
+                ] {
+                    test.app.page = page;
+                    test.resize(w, h);
+                    let (_, texts) = test.window(MAIN);
+                    for t in &texts {
+                        assert!(
+                            t.rect.min.x < w && t.clip.max.x <= w + 1.0,
+                            "{layout:?} {page:?} {w}x{h}: {:?} reaches past the right edge ({:?}, {h})",
+                            t.text,
+                            t.rect
+                        );
+                    }
+                }
+            }
+            test.app.close_putting();
+        }
+    }
+
+    /// The Cockpit rail collapses to icons with the LM and SIM dots only; the
+    /// dots open the card popup; the state is a saved setting that survives
+    /// a round trip through the settings file.
+    #[test]
+    fn the_cockpit_rail_collapses_to_icons_and_the_two_status_dots() {
+        use crate::settings::UiLayout;
+        let mut test = WindowTest::new("rail-collapse");
+        set_layout(&mut test, UiLayout::Cockpit);
+        test.resize(1280.0, 720.0);
+        assert!(!test.ctx.snapshot().settings.application_settings.cockpit_rail_collapsed);
+        for label in ["Home", "Settings", "Help", "Putting Cam", "Putting"] {
+            assert!(main_has(&test, label) || main_shows(&test, label), "expanded shows {label}");
+        }
+
+        let toggle = test
+            .egui_ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(super::layouts::RAIL_TOGGLE)))
+            .expect("the rail draws its collapse chevron");
+        click_at(&mut test, toggle.center());
+        test.resize(1280.0, 720.0);
+        let settings = test.ctx.snapshot().settings.clone();
+        assert!(settings.application_settings.cockpit_rail_collapsed);
+        // Labels and the Putting chip are gone; the icons carry tooltips.
+        for label in ["Home", "Settings", "Help", "Shot Replays", "Putting Cam", "Putting"] {
+            assert!(!main_has(&test, label), "collapsed hides {label}");
+        }
+        let rail_right = main_texts(&test).len();
+        assert!(rail_right > 0);
+        let dot = |test: &WindowTest, i: usize| {
+            test.egui_ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("rail_status_dot", i))))
+                .unwrap_or_else(|| panic!("status dot {i}"))
+        };
+        assert!(
+            test.egui_ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("rail_status_dot", 2usize))))
+                .is_none(),
+            "only two dots: no Putting"
+        );
+        assert!(dot(&test, 0).width() < 70.0, "a narrow rail");
+
+        let popup = |test: &WindowTest| {
+            test.egui_ctx
+                .data(|d| d.get_temp::<Option<home::HomeChip>>(egui::Id::new("home_chip_popup")))
+                .flatten()
+        };
+        let at = dot(&test, 1).center();
+        click_at(&mut test, at);
+        assert_eq!(popup(&test), Some(home::HomeChip::Monitor), "LM dot opens its card");
+        let at = dot(&test, 0).center();
+        click_at(&mut test, at);
+        assert_eq!(popup(&test), Some(home::HomeChip::Simulator), "SIM dot opens its card");
+        let at = dot(&test, 0).center();
+        click_at(&mut test, at);
+        assert_eq!(popup(&test), None, "the dot again closes it");
+
+        // The settings file round trip.
+        let json = crate::settings::settings_document(&settings);
+        assert_eq!(json["ApplicationSettings"]["CockpitRailCollapsed"], true);
+        let back: crate::settings::ApplicationSettings =
+            serde_json::from_value(json["ApplicationSettings"].clone()).unwrap();
+        assert!(back.cockpit_rail_collapsed);
+        // A file without the key keeps the rail expanded.
+        let old: crate::settings::ApplicationSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.cockpit_rail_collapsed);
+
+        // The chevron expands it again.
+        let toggle = test
+            .egui_ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(super::layouts::RAIL_TOGGLE)))
+            .unwrap();
+        click_at(&mut test, toggle.center());
+        test.resize(1280.0, 720.0);
+        assert!(!test.ctx.snapshot().settings.application_settings.cockpit_rail_collapsed);
+        assert!(main_has(&test, "Home"));
     }
 
     /// An app whose windows are drawn by [`use_fake_windows`].

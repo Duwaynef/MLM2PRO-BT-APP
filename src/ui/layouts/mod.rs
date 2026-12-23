@@ -7,7 +7,7 @@
 //! theme apply to them as they do to Classic.
 
 use super::{nav_item, theme, window_chrome, ActivePage, AppShell, NavIcon};
-use crate::launch_monitor::MonitorUiContext;
+use crate::launch_monitor::{EmbeddedPage, MonitorUiContext};
 use crate::measurement::ShotRecord;
 use crate::settings::UiLayout;
 use crate::shot_store::StoredShot;
@@ -19,13 +19,15 @@ mod canvas;
 mod cockpit;
 mod range_hud;
 
+#[cfg(test)]
+pub(super) use cockpit::RAIL_TOGGLE;
+
 /// What the Range HUD's slide-over drawer shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Drawer {
     #[default]
     Closed,
     History,
-    Settings,
 }
 
 /// The state the layouts keep between frames: UI only, never a setting.
@@ -226,8 +228,24 @@ pub(super) fn central(
     ctx: &egui::Context,
     state: &UiState,
     margin: egui::Margin,
+    dock_room: i8,
     home: impl FnOnce(&mut AppShell, &mut egui::Ui, &UiState),
 ) {
+    // Settings and Help bring their own section list and page layout: they
+    // sit flush against the bar or rail, as Classic's pages do (the same
+    // 8 px under the bar), instead of floating inside Home's margin. Only
+    // the Canvas dock keeps its room at the bottom.
+    let flush = matches!(app.page, ActivePage::Settings | ActivePage::Help);
+    let margin = if flush {
+        egui::Margin {
+            left: 0,
+            right: 0,
+            top: 8,
+            bottom: dock_room,
+        }
+    } else {
+        margin
+    };
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
@@ -283,49 +301,182 @@ pub(super) fn open_replays(app: &mut AppShell, ctx: &egui::Context, state: &UiSt
 
 // ── Navigation ──────────────────────────────────────────────────────────
 
-/// Home, Putting Cam, Settings and Help as the shell's pages and windows;
-/// `driver` draws the launch monitor's own Shot Replays and Alignment
-/// buttons between Home and Putting Cam. Returns nothing: every click acts
+/// How the navigation entries are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NavStyle {
+    /// Icon and label, stretched over the row (the Cockpit rail).
+    Wide,
+    /// Icon and label at their own width (the Canvas dock).
+    Compact,
+    /// The icon alone, the label on the hover (the collapsed rail).
+    Icons,
+}
+
+/// Home, the driver's pages (Shot Replays, Alignment), Putting Cam,
+/// Settings and Help: every one a page of the main window. Every click acts
 /// through the shell's own methods.
 pub(super) fn nav_items(
     app: &mut AppShell,
-    ctx: &egui::Context,
+    _ctx: &egui::Context,
     ui: &mut egui::Ui,
     state: &UiState,
-    wide: bool,
+    style: NavStyle,
 ) {
-    if nav_item(ui, NavIcon::Home, "Home", app.page == ActivePage::Home, wide).clicked() {
+    let item = |ui: &mut egui::Ui, icon: NavIcon, label: &str, selected: bool| match style {
+        NavStyle::Icons => super::nav_icon_item(ui, icon, label, selected),
+        NavStyle::Wide => nav_item(ui, icon, label, selected, true),
+        NavStyle::Compact => nav_item(ui, icon, label, selected, false),
+    };
+    if item(ui, NavIcon::Home, "Home", app.page == ActivePage::Home).clicked() {
         app.goto_page(ActivePage::Home, state);
     }
-    let cx = MonitorUiContext {
-        ctx: &app.ctx,
-        state,
-    };
-    app.monitor_panel.nav_toolbar(ui, &cx, wide);
-    let putting = if app.show_putting_window {
-        "Putting Cam (open)"
-    } else {
-        "Putting Cam"
-    };
-    if nav_item(ui, NavIcon::Putting, putting, false, wide)
-        .on_hover_text("Open or focus the native Rust putting tracker window")
-        .clicked()
-    {
-        app.open_putting_window(ctx);
+    let pages = app.monitor_panel.embedded_pages();
+    if pages.is_empty() {
+        let cx = MonitorUiContext {
+            ctx: &app.ctx,
+            state,
+        };
+        app.monitor_panel
+            .nav_toolbar(ui, &cx, style == NavStyle::Wide);
     }
-    if nav_item(
-        ui,
-        NavIcon::Settings,
-        "Settings",
-        app.page == ActivePage::Settings,
-        wide,
-    )
-    .clicked()
-    {
+    // The driver's pages are pages of the main window here; each has its
+    // pop-out button on the page itself.
+    for &page in pages {
+        let target = ActivePage::of_embedded(page);
+        let icon = match page {
+            EmbeddedPage::Replays => NavIcon::Replay,
+            EmbeddedPage::Alignment => NavIcon::Alignment,
+        };
+        if item(ui, icon, page.label(), app.page == target).clicked() {
+            app.goto_page(target, state);
+        }
+    }
+    if item(ui, NavIcon::Putting, "Putting Cam", app.page == ActivePage::Putting).clicked() {
+        app.goto_page(ActivePage::Putting, state);
+    }
+    if item(ui, NavIcon::Settings, "Settings", app.page == ActivePage::Settings).clicked() {
         app.goto_page(ActivePage::Settings, state);
     }
-    if nav_item(ui, NavIcon::Help, "Help", app.page == ActivePage::Help, wide).clicked() {
+    if item(ui, NavIcon::Help, "Help", app.page == ActivePage::Help).clicked() {
         app.goto_page(ActivePage::Help, state);
+    }
+}
+
+// ── Pages inside the main window ────────────────────────────────────────
+
+/// Where the last frame drew the page's pop-out button (tests click it).
+pub(super) const POP_OUT_BUTTON: &str = "page_pop_out_button";
+
+/// The pop-out button: two windows and an arrow, drawn in the text colour,
+/// with the tooltip every layout shares.
+fn pop_out_button(ui: &mut egui::Ui) -> egui::Response {
+    let resp = ui.add(
+        theme::toolbar_button("", None).min_size(egui::vec2(32.0, theme::TOOLBAR_HEIGHT)),
+    );
+    let color = ui.ctx().style().visuals.strong_text_color();
+    let stroke = egui::Stroke::new(1.5_f32, color);
+    let c = resp.rect.center();
+    let back = egui::Rect::from_center_size(c + egui::vec2(-2.0, 2.0), egui::vec2(10.0, 9.0));
+    let front = egui::Rect::from_center_size(c + egui::vec2(2.0, -2.0), egui::vec2(10.0, 9.0));
+    let painter = ui.painter();
+    painter.rect_stroke(back, 1.5, stroke, egui::StrokeKind::Inside);
+    painter.rect_stroke(front, 1.5, stroke, egui::StrokeKind::Inside);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(POP_OUT_BUTTON), resp.rect));
+    resp.on_hover_text("Open in its own window")
+}
+
+/// What a page shows in the main window while its content is in a window of
+/// its own. `true` when "Bring back" was pressed.
+fn popped_out_placeholder(ui: &mut egui::Ui, what: &str) -> bool {
+    let mut back = false;
+    theme::card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.label(format!("{what} is open in its own window."));
+            ui.add_space(8.0);
+            if ui
+                .button("Bring back")
+                .on_hover_text("Close the window and show it here again")
+                .clicked()
+            {
+                back = true;
+            }
+            ui.add_space(24.0);
+        });
+    });
+    back
+}
+
+/// Shot Replays, Alignment and Putting Cam as pages of the main window:
+/// the page's header with the pop-out button, then the content (or the
+/// placeholder while the content is in its own window). One live instance:
+/// the content is drawn here or in the window, never both.
+pub(super) fn embedded_page(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let embedded = app.page.embedded();
+    let title = embedded.map_or("Putting Cam", EmbeddedPage::label);
+    let popped_out = |app: &AppShell| match embedded {
+        Some(page) => app.monitor_panel.embedded_popped_out(page),
+        None => app.putting_popped_out,
+    };
+    let mut pop_out = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).strong().size(18.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !popped_out(app) && pop_out_button(ui).clicked() {
+                pop_out = true;
+            }
+        });
+    });
+    ui.add_space(6.0);
+    if pop_out {
+        match embedded {
+            Some(page) => app.monitor_panel.embedded_pop_out(ui.ctx(), page),
+            None => app.pop_out_putting(ui.ctx()),
+        }
+    }
+    if popped_out(app) {
+        if popped_out_placeholder(ui, title) {
+            match embedded {
+                Some(_) => {
+                    let cx = MonitorUiContext {
+                        ctx: &app.ctx,
+                        state,
+                    };
+                    app.monitor_panel.embedded_bring_back(&cx);
+                }
+                None => app.putting_popped_out = false,
+            }
+        }
+        return;
+    }
+    match embedded {
+        Some(page) => {
+            app.embedded_drawn = true;
+            let cx = MonitorUiContext {
+                ctx: &app.ctx,
+                state,
+            };
+            app.monitor_panel.draw_embedded(ui, &cx, page);
+        }
+        None => {
+            // Entering the page starts the camera, as opening the window does.
+            if !app.putting_page_seen {
+                app.putting_page_seen = true;
+                if !app.show_putting_window {
+                    app.show_putting();
+                }
+            }
+            let egui_ctx = ui.ctx().clone();
+            super::putting_window::draw_content(
+                &app.ctx,
+                &app.putting_tracker,
+                &mut app.putting_window_state,
+                &egui_ctx,
+                ui,
+            );
+        }
     }
 }
 

@@ -10,7 +10,7 @@ mod usb_bridge_prompt;
 
 use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView};
 use crate::launch_monitor::{
-    ConnectionSlot, LaunchMonitorKind, MonitorAction, MonitorCommand, MonitorSettingsSection,
+    ConnectionSlot, EmbeddedNav, EmbeddedPage, LaunchMonitorKind, MonitorAction, MonitorCommand, MonitorSettingsSection,
     MonitorUiContext, MonitorUiPanel, SectionPlacement, SectionState,
 };
 use crate::settings::AppSettings;
@@ -81,9 +81,26 @@ pub struct Mlm2ProPanel {
     /// The connection mode the Settings page last showed, so the bridge
     /// window opens when the mode becomes USB, whichever way it got there.
     last_mode: Option<ConnectionMode>,
+    /// The shell draws the pages inside the main window (every layout but
+    /// Classic).
+    embedded: bool,
+    /// The tab drawn in the main window last frame, while it is.
+    inline_shown: Option<VideoTab>,
+    /// A page change an opener asked for, for the shell to take.
+    nav: Option<EmbeddedNav>,
 }
 
 impl Mlm2ProPanel {
+    /// Stop what the page inside the main window ran: the alignment's
+    /// camera streams, or the replay's playback.
+    fn leave_inline(&mut self, ctx: &SharedContext) {
+        match self.inline_shown.take() {
+            Some(VideoTab::Alignment) => alignment_window::close(ctx, &mut self.alignment, false),
+            Some(VideoTab::Replay) => self.alignment.stop_replay(),
+            None => {}
+        }
+    }
+
     /// Open the USB bridge choice when the mode becomes USB, whichever way it
     /// got there: the Settings menu or a confirmed switch.
     fn sync_usb_bridge_prompt(&mut self, ui: &mut egui::Ui, mode: ConnectionMode) {
@@ -218,8 +235,87 @@ impl MonitorUiPanel for Mlm2ProPanel {
             .sync_connection(cx.state.mlm2pro().camera_link_connected());
         if alignment_window::take_alignment_prompt(&mut self.last_alignment_prompt_seq, cx.state) {
             self.alignment.begin_alignment_prompt();
-            self.open_alignment(egui_ctx);
+            if self.embedded && !self.show_alignment {
+                self.inline_shown = None;
+                self.nav = Some(EmbeddedNav::To(EmbeddedPage::Alignment));
+            } else {
+                self.open_alignment(egui_ctx);
+            }
         }
+    }
+
+    fn embedded_pages(&self) -> &'static [EmbeddedPage] {
+        &[EmbeddedPage::Replays, EmbeddedPage::Alignment]
+    }
+
+    fn set_embedded(&mut self, on: bool) {
+        self.embedded = on;
+    }
+
+    fn embedded_popped_out(&self, _page: EmbeddedPage) -> bool {
+        // One window holds both tabs and one state: while it is open, both
+        // pages show the placeholder, never a second live instance.
+        self.show_alignment
+    }
+
+    fn embedded_pop_out(&mut self, egui_ctx: &egui::Context, page: EmbeddedPage) {
+        // The content (and its decoders) moves as it is: no stop, no restart.
+        self.inline_shown = None;
+        self.alignment.show_tab(match page {
+            EmbeddedPage::Replays => VideoTab::Replay,
+            EmbeddedPage::Alignment => VideoTab::Alignment,
+        });
+        self.open_alignment(egui_ctx);
+    }
+
+    fn embedded_bring_back(&mut self, cx: &MonitorUiContext<'_>) {
+        self.close_alignment(cx.ctx, false);
+    }
+
+    fn draw_embedded(
+        &mut self,
+        ui: &mut egui::Ui,
+        cx: &MonitorUiContext<'_>,
+        page: EmbeddedPage,
+    ) {
+        let tab = match page {
+            EmbeddedPage::Replays => VideoTab::Replay,
+            EmbeddedPage::Alignment => VideoTab::Alignment,
+        };
+        if self.inline_shown != Some(tab) {
+            // Another page of this driver was on screen (or none): stop what
+            // it ran, then start this one from a clean state.
+            self.leave_inline(cx.ctx);
+            self.alignment.show_tab(tab);
+            if tab == VideoTab::Replay {
+                let shot = self.alignment.selected_replay().map(str::to_string);
+                self.alignment.select_replay(shot.as_deref(), false);
+            }
+            self.inline_shown = Some(tab);
+        }
+        match alignment_window::draw_embedded(cx.ctx, &mut self.alignment, cx.state, ui) {
+            WindowOutcome::Open => {}
+            WindowOutcome::Closed => {
+                self.inline_shown = None;
+                self.close_alignment(cx.ctx, false);
+                self.nav = Some(EmbeddedNav::Home);
+            }
+            WindowOutcome::SessionStarted => {
+                self.inline_shown = None;
+                self.close_alignment(cx.ctx, true);
+                self.nav = Some(EmbeddedNav::Home);
+            }
+        }
+    }
+
+    fn embedded_left(&mut self, cx: &MonitorUiContext<'_>) {
+        if !self.show_alignment {
+            self.leave_inline(cx.ctx);
+        }
+    }
+
+    fn take_embedded_nav(&mut self) -> Option<EmbeddedNav> {
+        self.nav.take()
     }
 
     fn settings_side_effect(
@@ -250,16 +346,23 @@ impl MonitorUiPanel for Mlm2ProPanel {
         autoplay: bool,
     ) -> bool {
         self.alignment.select_replay(shot, autoplay);
+        if self.embedded && !self.show_alignment {
+            // The page is in the main window: show it there, on that shot.
+            self.nav = Some(EmbeddedNav::To(EmbeddedPage::Replays));
+            return true;
+        }
         self.open_alignment(egui_ctx);
         true
     }
 
     fn replays_open(&self) -> bool {
-        self.show_alignment && self.alignment.tab == VideoTab::Replay
+        let shown = self.show_alignment || self.inline_shown.is_some();
+        shown && self.alignment.tab == VideoTab::Replay
     }
 
     fn replays_shot(&self) -> Option<&str> {
-        let shown = self.show_alignment && self.alignment.tab == VideoTab::Replay;
+        let shown = self.show_alignment || self.inline_shown.is_some();
+        let shown = shown && self.alignment.tab == VideoTab::Replay;
         shown.then(|| self.alignment.selected_replay()).flatten()
     }
 
