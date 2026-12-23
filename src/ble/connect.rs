@@ -279,13 +279,18 @@ trait BleLink {
     fn preflight_diagnostic(&self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
         Box::pin(async { None })
     }
-    /// Windows only: the diagnostic line for a failed connect call.
+    /// Windows only: the diagnostic for a failed connect call.
     fn failure_diagnostic(
         &self,
         _what: &'static str,
         _elapsed_ms: u128,
-    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Option<super::win_diag::FailureReport>> + Send + '_>> {
         Box::pin(async { None })
+    }
+    /// Windows only: remove the system's pairing with the unit. `Ok(true)`
+    /// when one was removed.
+    fn remove_stale_pairing(&self) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
     }
 }
 
@@ -337,7 +342,7 @@ impl BleLink for BleLinkPeripheral<'_> {
         &self,
         what: &'static str,
         elapsed_ms: u128,
-    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Option<super::win_diag::FailureReport>> + Send + '_>> {
         Box::pin(async move {
             let mac = self.0.address().into_inner();
             let task = tokio::task::spawn_blocking(move || super::win_diag::probe_blocking(mac));
@@ -359,7 +364,23 @@ impl BleLink for BleLinkPeripheral<'_> {
                 },
             };
             probe.rssi = rssi;
-            Some(super::win_diag::failure_line(what, elapsed_ms, &probe))
+            Some(super::win_diag::FailureReport {
+                line: super::win_diag::failure_line(what, elapsed_ms, &probe),
+                paired: probe.is_paired,
+            })
+        })
+    }
+
+    #[cfg(windows)]
+    fn remove_stale_pairing(&self) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+        Box::pin(async move {
+            let mac = self.0.address().into_inner();
+            let task = tokio::task::spawn_blocking(move || super::bond::unpair_ble_device_blocking(mac));
+            match timeout(super::win_diag::UNPAIR_LIMIT, task).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(e)) => Err(format!("the unpair task ended unexpectedly: {e}")),
+                Err(_) => Err(format!("timed out after {} s", super::win_diag::UNPAIR_LIMIT.as_secs())),
+            }
         })
     }
 }
@@ -604,13 +625,29 @@ async fn connect_awaited<L: BleLink>(
                 "BLE: connect attempt {attempt}: {first} after {} ms - closing the link and trying once more",
                 start.elapsed().as_millis()
             ));
-            if let Some(line) = p
+            let mut paired = None;
+            if let Some(report) = p
                 .failure_diagnostic("first attempt", start.elapsed().as_millis())
                 .await
             {
-                logger.warn(line);
+                logger.warn(report.line);
+                paired = report.paired;
             }
             let _ = timeout(CALL_TIMEOUT, p.disconnect()).await;
+            // A stale Windows pairing makes the system refuse the link; remove
+            // it once, on the first call of a connect only, then retry.
+            let mut removed = false;
+            if attempt == 1 && super::win_diag::should_remove_pairing(super::bond_policy::policy(), paired) {
+                match p.remove_stale_pairing().await {
+                    Ok(true) => {
+                        removed = true;
+                        logger.warn("BLE: removed a stale Windows pairing for the unit, retrying");
+                        sleep(super::win_diag::AFTER_UNPAIR_DELAY).await;
+                    }
+                    Ok(false) => logger.debug("BLE: no Windows pairing to remove"),
+                    Err(e) => logger.warn(format!("BLE: could not remove the Windows pairing: {e}")),
+                }
+            }
             sleep(SETTLE_DELAY).await;
             match timeout(limit, p.connect()).await {
                 Ok(Ok(())) => {
@@ -621,11 +658,15 @@ async fn connect_awaited<L: BleLink>(
                     Ok(())
                 }
                 Ok(Err(second)) => {
-                    if let Some(line) = p
+                    if let Some(report) = p
                         .failure_diagnostic("retry", start.elapsed().as_millis())
                         .await
                     {
-                        logger.warn(line);
+                        logger.warn(report.line);
+                    }
+                    if removed {
+                        logger.warn(format!("BLE: the connect still failed after removing the pairing: {second}"));
+                        bail!("{}", super::win_diag::REFUSED_HINT);
                     }
                     Err(second).context(format!("could not connect (first attempt: {first})"))
                 }
@@ -895,6 +936,9 @@ mod tests {
         hang_flag_after: Option<Duration>,
         first_connect_at: StdMutex<Option<Instant>>,
         characteristics: StdMutex<Vec<Uuid>>,
+        /// What the fake Windows probe reports, and how often it was unpaired.
+        paired: Option<bool>,
+        unpairs: AtomicUsize,
     }
 
     impl FakeLink {
@@ -911,6 +955,8 @@ mod tests {
                 hang_flag_after: None,
                 first_connect_at: StdMutex::new(None),
                 characteristics: StdMutex::new(Vec::new()),
+                paired: None,
+                unpairs: AtomicUsize::new(0),
             }
         }
     }
@@ -924,6 +970,26 @@ mod tests {
     }
 
     impl BleLink for FakeLink {
+        fn failure_diagnostic(
+            &self,
+            _what: &'static str,
+            _elapsed_ms: u128,
+        ) -> Pin<Box<dyn Future<Output = Option<super::super::win_diag::FailureReport>> + Send + '_>> {
+            Box::pin(async move {
+                Some(super::super::win_diag::FailureReport {
+                    line: "fake diagnostic".to_string(),
+                    paired: self.paired,
+                })
+            })
+        }
+
+        fn remove_stale_pairing(&self) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+            Box::pin(async move {
+                self.unpairs.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            })
+        }
+
         fn connect(&self) -> Pin<Box<dyn Future<Output = btleplug::Result<()>> + Send + '_>> {
             Box::pin(async move {
                 if self.connects.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1028,6 +1094,42 @@ mod tests {
         let e = connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.unwrap_err();
         assert!(format!("{e:#}").contains("could not connect"), "{e:#}");
         assert_eq!(link.connects.load(Ordering::SeqCst), 2, "exactly one retry");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paired_unit_is_unpaired_once_before_the_retry() {
+        let (_guard, logger) = test_logger("ble-unpair");
+        let mut link = FakeLink::new(vec![ConnectStep::Err, ConnectStep::Ok], vec![]);
+        link.paired = Some(true);
+        connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.expect("retry succeeds");
+        assert_eq!(link.unpairs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_failure_after_unpairing_gives_the_hint_and_no_second_unpair() {
+        let (_guard, logger) = test_logger("ble-unpair-twice");
+        let mut link = FakeLink::new(vec![ConnectStep::Err], vec![]);
+        link.paired = Some(true);
+        let e = connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.unwrap_err();
+        assert!(format!("{e:#}").contains("Windows refused the Bluetooth connection"), "{e:#}");
+        assert_eq!(link.unpairs.load(Ordering::SeqCst), 1);
+        // A reconnect inside discovery (attempt > 1) never unpairs again.
+        let mut again = FakeLink::new(vec![ConnectStep::Err, ConnectStep::Ok], vec![]);
+        again.paired = Some(true);
+        connect_awaited(&again, &logger, 2, CONNECT_TIMEOUT).await.expect("retry");
+        assert_eq!(again.unpairs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unpaired_or_unknown_unit_is_never_unpaired() {
+        let (_guard, logger) = test_logger("ble-no-unpair");
+        for paired in [Some(false), None] {
+            let mut link = FakeLink::new(vec![ConnectStep::Err], vec![]);
+            link.paired = paired;
+            let e = connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.unwrap_err();
+            assert!(format!("{e:#}").contains("could not connect"), "{e:#}");
+            assert_eq!(link.unpairs.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

@@ -12,6 +12,30 @@ use std::time::Duration;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const PROBE_LIMIT: Duration = Duration::from_secs(3);
 
+/// How long removing the pairing may take.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const UNPAIR_LIMIT: Duration = Duration::from_secs(5);
+
+/// Pause after a removed pairing, before the retry.
+pub const AFTER_UNPAIR_DELAY: Duration = Duration::from_secs(1);
+
+/// The error shown when the connect still fails after the pairing was removed.
+pub const REFUSED_HINT: &str = "Windows refused the Bluetooth connection. Remove the MLM2 under Settings \u{2192} Bluetooth & devices, turn the unit off and on, and try again.";
+
+/// The line for the log plus what the probe learned about the pairing.
+pub struct FailureReport {
+    pub line: String,
+    pub paired: Option<bool>,
+}
+
+/// Whether a failed first connect call should remove the system's pairing.
+/// Only a unit the probe reported as paired qualifies. Every bond policy
+/// allows it: removing a bond never adds one (like `remove_for_stale_bond`
+/// on Linux); `NoBond` forbids starting a pairing, not ending one.
+pub fn should_remove_pairing(_policy: super::bond_policy::BondPolicy, paired: Option<bool>) -> bool {
+    paired == Some(true)
+}
+
 /// Everything the probe could read; `None` where a call failed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Probe {
@@ -201,6 +225,16 @@ mod tests {
             assert!(line.contains(part), "{part} in {line}");
         }
         assert!(!line.contains("protocol error"));
+    }
+
+    #[test]
+    fn only_a_paired_unit_loses_its_pairing_under_every_policy() {
+        use crate::ble::bond_policy::BondPolicy::*;
+        for policy in [Current, NoBond, NoTrust, UndoAfter] {
+            assert!(should_remove_pairing(policy, Some(true)), "{policy:?}");
+            assert!(!should_remove_pairing(policy, Some(false)), "{policy:?}");
+            assert!(!should_remove_pairing(policy, None), "{policy:?}");
+        }
     }
 
     #[test]
