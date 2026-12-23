@@ -124,6 +124,14 @@ pub fn camera_command_allowed(command: Command, camera_id: u8, armed: bool) -> b
     }
 }
 
+/// A camera start also needs the unit's session to be open (`StartSession`
+/// answered): an idle unit answers `StartCameraStream not allowed in current
+/// state (IdleTag)` (the 2026-12-23 logs, unit state 1 and 2), and only a
+/// session started by the arm made it work later. A stop needs nothing.
+pub fn camera_session_ready(command: Command, in_session: bool) -> bool {
+    command != Command::StartCameraStream || in_session
+}
+
 /// The unit's code for a command it could not open under the key used.
 const CODE_KEY_REJECTED: i32 = 14;
 
@@ -376,7 +384,10 @@ impl Session {
         let index = self
             .cameras
             .iter()
-            .position(|(command, id)| camera_command_allowed(*command, *id, self.armed))?;
+            .position(|(command, id)| {
+                camera_command_allowed(*command, *id, self.armed)
+                    && camera_session_ready(*command, self.in_session)
+            })?;
         let (command, id) = self.cameras.remove(index)?;
         Some((command, json!({ "CameraId": id })))
     }
@@ -702,7 +713,14 @@ impl Session {
             return rested.then_some((Command::Disarm, Value::Null));
         }
         let arming = desired.armed && !self.armed && !self.held;
-        if !(arming || self.in_session) {
+        // A camera start waiting for its arm state also needs the session
+        // open, which the arm normally opens: open it without arming.
+        let camera_wants_session = !self.held
+            && self.cameras.iter().any(|(command, id)| {
+                !camera_session_ready(*command, self.in_session)
+                    && camera_command_allowed(*command, *id, self.armed)
+            });
+        if !(arming || self.in_session || camera_wants_session) {
             return None;
         }
         let info = &desired.info;
@@ -714,7 +732,7 @@ impl Session {
         if self.info_sent.as_ref() != Some(&data) {
             return Some((Command::SetSessionInfo, data));
         }
-        if arming && !self.in_session {
+        if (arming || camera_wants_session) && !self.in_session {
             return Some((Command::StartSession, Value::Null));
         }
         if let Some(club) = &desired.club {
@@ -848,8 +866,9 @@ impl Session {
                 "{} failed: {} (code {code}) {}",
                 pending.command.name(),
                 protocol::error_text(code),
-                result.message.unwrap_or_default()
+                result.message.clone().unwrap_or_default()
             );
+            let unit_message = result.message.unwrap_or_default();
             out.push(Output::Log(text));
             if let Some(finished) = auth_finished {
                 out.push(finished);
@@ -869,7 +888,18 @@ impl Session {
                 let camera = camera_id_of(&pending.data).unwrap_or(CAMERA_ARMED);
                 out.push(Output::CameraFailed(
                     camera,
-                    format!("The camera did not start: {} (code {code})", protocol::error_text(code)),
+                    // The unit's own words stay in the text: the monitor
+                    // tells "not allowed in current state" (retried) from a
+                    // real refusal.
+                    if unit_message.trim().is_empty() {
+                        format!("The camera did not start: {} (code {code})", protocol::error_text(code))
+                    } else {
+                        format!(
+                            "The camera did not start: {} (code {code}) - {}",
+                            protocol::error_text(code),
+                            unit_message.trim()
+                        )
+                    },
                 ));
             }
         }
@@ -2779,9 +2809,16 @@ mod tests {
     fn camera_streams_follow_the_arm_state() {
         let mut talk = Talk::new(desired());
         assert!(talk.run().ends_with(&[10007]));
-        // Disarmed: Impact Vision starts at once.
+        // Disarmed: Impact Vision opens the session first (an idle unit
+        // refuses the start), then starts.
         talk.session.request_camera(true, CAMERA_DISARMED);
         assert_eq!(talk.session.camera_waits_for(), None);
+        let info = talk.sent().unwrap();
+        assert_eq!(info["CommandID"], 10008, "session info first");
+        talk.answer(&info, 0, Value::Null);
+        let open = talk.sent().unwrap();
+        assert_eq!(open["CommandID"], 10002, "StartSession, no arm");
+        talk.answer(&open, 0, Value::Null);
         let start = talk.sent().unwrap();
         assert_eq!(start["CommandID"], 10009);
         assert_eq!(start["Data"]["CameraId"], 1);
@@ -2792,6 +2829,12 @@ mod tests {
             json!({"CameraId": 1, "Url": "rtsp://0.0.0.0:1554/rapsodo/impact", "Width": 640, "Height": 480, "Fps": 30}),
         ));
         assert!(matches!(&started[..], [Output::CameraStarted(d)] if d["CameraId"] == 1), "{started:?}");
+        // The open session sends its settings (the club); no ARM goes out.
+        while let Some(next) = talk.sent() {
+            assert_ne!(next["CommandID"], 10004, "no ARM for a camera");
+            assert_ne!(next["CommandID"], 10009, "no second start");
+            talk.answer(&next, 0, Value::Null);
+        }
         // Disarmed: Shot Vision waits for the arm.
         talk.session.request_camera(true, CAMERA_ARMED);
         assert_eq!(talk.session.camera_waits_for(), Some(true));
