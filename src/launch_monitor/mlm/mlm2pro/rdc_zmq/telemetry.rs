@@ -232,6 +232,11 @@ impl RdcZmqClient {
         if let Some(state) = json_as_i64(data.get("State")) {
             if let Some(armed) = apply_device_state(chain, state) {
                 self.set_armed(armed);
+                if state == 5 {
+                    // `2006` says triggered: the shot processes exactly
+                    // like a `9043` would, until the next arm.
+                    self.ctx.set_native_processing(true);
+                }
                 // A `2006` State of 4 (armed) or 5 (triggered) proves the ARM
                 // took effect exactly like the `2007` ack: clear the
                 // unconfirmed-ARM warning a lost `2007` left up, so the banner

@@ -25,6 +25,10 @@ pub struct Mlm2ProState {
     /// Device ARM state per the FW 4.x RDC confirmations (2007 / 2008 /
     /// `DeviceParams.State`).
     pub native_armed: bool,
+    /// A shot is processing: triggered (`9043`/`9004`/`9044`/`9005`, or
+    /// `DeviceParams.State` 5) until the next arm. The FW 4.x unit tells
+    /// nothing about the ball, so only the readiness comes from here.
+    pub native_processing: bool,
     /// Set when a disarm was user-initiated; cleared on explicit arm or
     /// disconnect so automatic tilt-stream re-arm never fights user intent.
     pub user_disarmed: bool,
@@ -66,6 +70,7 @@ impl Mlm2ProState {
             native_rhost_connected: false,
             v3_lan_connected: false,
             native_armed: false,
+            native_processing: false,
             simulator_ready_dropped: false,
             user_disarmed: false,
             camera_streams: [None, None],
@@ -154,6 +159,10 @@ pub trait Mlm2ProContext {
     fn clear_user_disarmed(&self);
     /// Mirror FW 4.x RDC ARM bookkeeping (`2007`/`2008`/`DeviceParams.State`).
     fn set_native_armed(&self, armed: bool);
+    /// Mirror the FW 4.x shot processing state: a shot was triggered
+    /// (`9043`/`9004`/`9044`/`9005`, `DeviceParams.State` 5) and the unit
+    /// has not been armed again.
+    fn set_native_processing(&self, processing: bool);
     /// Set or clear the ARM-unconfirmed warning: the driver's ARM ack window
     /// expired without the unit answering. Both surfaces show it through the
     /// shared status table; it clears on any confirmation, on disarm, on
@@ -230,6 +239,7 @@ impl Mlm2ProContext for SharedContext {
                 state.tilt_updated_at = None;
                 state.ball_position = None;
                 state.native_armed = false;
+                state.native_processing = false;
                 state.user_disarmed = false;
                 ui.remote_arm_held = false;
                 ui.arm_unconfirmed = false;
@@ -250,6 +260,7 @@ impl Mlm2ProContext for SharedContext {
                 state.tilt_updated_at = None;
                 state.ball_position = None;
                 state.native_armed = false;
+                state.native_processing = false;
                 state.user_disarmed = false;
                 ui.remote_arm_held = false;
                 ui.arm_unconfirmed = false;
@@ -273,6 +284,10 @@ impl Mlm2ProContext for SharedContext {
                 state.user_disarmed = false;
             }
         });
+    }
+
+    fn set_native_processing(&self, processing: bool) {
+        self.update_ui(|ui| ui.mlm2pro_mut().native_processing = processing);
     }
 
     fn set_arm_unconfirmed(&self, unconfirmed: bool) {

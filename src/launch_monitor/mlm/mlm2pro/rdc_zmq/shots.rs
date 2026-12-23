@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::launch_monitor::mlm2pro::{file_transfer, riff, settings::BallType};
+use crate::launch_monitor::mlm2pro::{file_transfer, riff, settings::BallType, Mlm2ProContext};
 use crate::flight_path::FlightPath;
 use crate::logger::LogLevel;
 use crate::measurement::{round1, some_if_measured, M_TO_YD, MS_TO_MPH};
@@ -454,6 +454,9 @@ impl RdcZmqClient {
         chain.triggered = true;
         cancel_arm_retry(chain);
         self.set_armed(false);
+        // The shot processes until the next arm: the simulator hears
+        // "not ready", and the last ready state before it stays the shot's.
+        self.ctx.set_native_processing(true);
     }
 
     /// Trace the raw (redacted, untruncated) event, skipping serialization when

@@ -43,3 +43,23 @@ pub(crate) use super::file_transfer;
 pub use mode::{ConnectionMode, WifiMode};
 pub use monitor::{Mlm2ProCommand, DESCRIPTOR};
 pub use state::{Mlm2ProContext, Mlm2ProView, LM_STATUS_ALIGN_UNIT, LM_STATUS_CONNECTED};
+
+use crate::launch_monitor::{BallState, BallWait};
+
+/// The FW 4.x readiness: the unit's ARM confirmations (`2007`,
+/// `DeviceParams.State` 4) say armed, the shot trigger (`9043`/`9004`,
+/// `9044`/`9005`, `DeviceParams.State` 5) says processing until the next arm.
+/// The FW 4.x unit tells nothing about the ball on any transport: no
+/// `9045 BallAlignmentData` on Wi-Fi or USB (33 shots in the 2026-12-18
+/// garage runs, zero `9045`; `9053` carries the alignment overlay and tilt
+/// only), and no ball event over 3rd-party BLE (event codes 0/1/2/3/5 only).
+/// The ball state stays unknown, so the simulator's ball key is omitted, as
+/// before the OpenAPI status feature.
+pub(crate) fn fw4_ball_wait(armed: bool, processing: bool) -> BallWait {
+    BallWait {
+        armed,
+        processing,
+        ball: BallState::Unknown,
+        spot: None,
+    }
+}

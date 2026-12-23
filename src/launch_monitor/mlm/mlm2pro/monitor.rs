@@ -15,7 +15,7 @@ use crate::launch_monitor::mlm2pro::ui::Mlm2ProPanel;
 use crate::launch_monitor::mlm::v3::V3Takeover;
 use crate::launch_monitor::mlm::v3::{V3Identity, V3Monitor};
 use crate::launch_monitor::mlm2pro::{
-    ConnectionMode, Mlm2ProContext, Mlm2ProView, WifiMode, LM_STATUS_CONNECTED,
+    fw4_ball_wait, ConnectionMode, Mlm2ProContext, Mlm2ProView, WifiMode, LM_STATUS_CONNECTED,
 };
 use crate::launch_monitor::{
     ArmIntent, LaunchMonitor, LaunchMonitorKind, MonitorCapabilities, MonitorCommand,
@@ -148,6 +148,11 @@ pub struct Mlm2ProMonitor {
     v3_active: Arc<AtomicBool>,
     /// Shut down for good: the takeover watcher ends.
     retired: Arc<AtomicBool>,
+    /// The backend's event channel, for the V2 readiness reports.
+    event_tx: UnboundedSender<MonitorEvent>,
+    /// The status [`Self::publish_readiness`] sent last, so a change goes
+    /// out once and nothing is repeated.
+    last_status: Arc<Mutex<Option<MonitorStatus>>>,
 }
 
 /// Whether a session sync (`SetSessionInfo` 10008 and the club) is needed:
@@ -195,6 +200,8 @@ impl Mlm2ProMonitor {
             V3Identity::Mlm2Pro,
         );
         let v3_takeover = Arc::new(V3Takeover::default());
+        // The V2 readiness reports go to the backend on the same channel.
+        let status_tx = event_tx.clone();
         let manager_ctx = divert_shots(&ctx, event_tx);
         let mode = ctx.get_settings().monitors.mlm2pro.connection_mode;
         let wifi_mode = ctx.get_settings().monitors.mlm2pro.native_wifi.wifi_mode;
@@ -215,6 +222,8 @@ impl Mlm2ProMonitor {
             v3_takeover,
             v3_active: Arc::new(AtomicBool::new(false)),
             retired: Arc::new(AtomicBool::new(false)),
+            event_tx: status_tx,
+            last_status: Arc::new(Mutex::new(None)),
             ctx,
         }
     }
@@ -355,6 +364,74 @@ impl Mlm2ProMonitor {
             tokio::spawn(self.connect());
         }
     }
+
+    /// The V2 managers write their state to the shared UI only; this turns it
+    /// into the driver's status and readiness reports, the way the V3 engine's
+    /// `session_changed` does. The FW 4.x units have no session object to push
+    /// from, so the emitter polls the state the managers write; while the V3
+    /// engine drives, it reports for itself and this stays out.
+    fn spawn_readiness_emitter(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if this.retired.load(Ordering::SeqCst) {
+                    break;
+                }
+                this.publish_readiness();
+            }
+        });
+    }
+
+    /// The arm flags the V2 managers keep: armed per the unit's confirmations,
+    /// and processing a shot from its trigger until the next arm.
+    fn v2_readiness(&self) -> (bool, bool) {
+        match self.mode() {
+            ConnectionMode::ThirdPartyBle => {
+                (self.bluetooth.is_armed(), self.bluetooth.is_shot_processing())
+            }
+            ConnectionMode::NativeWifi | ConnectionMode::Usb => {
+                let state = self.ctx.snapshot();
+                let mlm = state.mlm2pro();
+                (mlm.native_armed, mlm.native_processing)
+            }
+        }
+    }
+
+    /// Report the V2 state once to the backend and the simulator: the ball
+    /// wait first, so a status change finds it in place (the V3 engine's
+    /// order), then the status when it changed. The ticker task runs it; the
+    /// tests call it directly.
+    fn publish_readiness(&self) {
+        if self.v3_active() {
+            return;
+        }
+        let (armed, processing) = self.v2_readiness();
+        // The FW 4.x unit tells nothing about the ball: unknown, key omitted.
+        self.ctx.set_ball_wait(fw4_ball_wait(armed, processing));
+        let status = self.status();
+        let changed = {
+            let mut last = self.last_status.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_ref() == Some(&status) {
+                false
+            } else {
+                *last = Some(status.clone());
+                true
+            }
+        };
+        if changed
+            && self
+                .event_tx
+                .send(MonitorEvent::StatusChanged(status))
+                .is_err()
+        {
+            self.ctx
+                .logger
+                .debug("MLM2PRO: status dropped - nobody listens for monitor events");
+        }
+    }
 }
 
 /// Context for the managers: the shots and shot clips they send to the
@@ -472,6 +549,7 @@ impl LaunchMonitor for Mlm2ProMonitor {
         // The V3 engine's reconnect loop idles in standby until a takeover.
         self.v3.start_background_tasks();
         self.spawn_takeover_watcher();
+        self.spawn_readiness_emitter();
     }
 
     fn connect(&self) -> MonitorFuture {

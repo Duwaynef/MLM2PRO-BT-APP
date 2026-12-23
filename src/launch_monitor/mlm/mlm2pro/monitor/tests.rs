@@ -89,6 +89,123 @@ async fn manager_shots_become_events_and_other_commands_reach_the_backend() {
     );
 }
 
+/// The emitter turns what the V2 managers wrote into the driver's
+/// reports: the ball wait (never a ball state on FW 4.x, so the ball key
+/// stays out) and a status change, once per change. The V3 engine reports
+/// for itself: while it drives, the emitter stays out.
+#[tokio::test]
+async fn the_emitter_reports_the_v2_readiness() {
+    use crate::launch_monitor::{simulator_fields, StatusFields};
+    let mut f = Fixture::new("readiness", ConnectionMode::NativeWifi);
+    // An owned clone: the driver does not borrow the fixture, so its event
+    // channel stays reachable.
+    let driver = f.driver().clone();
+    // Nothing connected: the first report says so, once.
+    driver.publish_readiness();
+    match recv(&mut f.events).await {
+        MonitorEvent::StatusChanged(status) => assert!(!status.armed),
+        other => panic!("expected StatusChanged, got {other:?}"),
+    }
+    driver.publish_readiness();
+    assert!(f.events.try_recv().is_err(), "nothing repeats");
+
+    // 2007: armed and ready; the ball key stays out in both modes.
+    f.ctx.set_native_armed(true);
+    f.ctx.set_native_processing(false);
+    driver.publish_readiness();
+    match recv(&mut f.events).await {
+        MonitorEvent::StatusChanged(status) => assert!(status.armed),
+        other => panic!("expected StatusChanged, got {other:?}"),
+    }
+    let wait = f.ctx.snapshot().ball_wait;
+    assert!(wait.waiting());
+    assert_eq!(
+        simulator_fields(&wait, StatusFields::ReadyAndBall),
+        (true, None)
+    );
+    assert_eq!(
+        simulator_fields(&wait, StatusFields::ReadyOnly),
+        (true, None)
+    );
+    assert!(
+        f.ctx.readiness_reported(),
+        "the report opens the status gate"
+    );
+
+    // 9043: the shot processes; not ready.
+    f.ctx.set_native_armed(false);
+    f.ctx.set_native_processing(true);
+    driver.publish_readiness();
+    match recv(&mut f.events).await {
+        MonitorEvent::StatusChanged(status) => assert!(!status.armed),
+        other => panic!("expected StatusChanged, got {other:?}"),
+    }
+    let wait = f.ctx.snapshot().ball_wait;
+    assert!(!wait.waiting());
+    assert_eq!(
+        simulator_fields(&wait, StatusFields::ReadyAndBall),
+        (false, None)
+    );
+
+    // The V3 engine drives: the emitter stays out entirely.
+    driver.v3_active.store(true, Ordering::SeqCst);
+    f.ctx.set_native_armed(true);
+    f.ctx.set_native_processing(false);
+    driver.publish_readiness();
+    assert!(f.events.try_recv().is_err(), "V3 reports its own");
+    assert!(
+        f.ctx.snapshot().ball_wait.processing,
+        "the V2 state stays untouched"
+    );
+}
+
+/// The BLE mode reports from the manager's arm and shot atoms, following the
+/// events of the 2026-12-16 run: `5/0` arm confirmed + `2` ready, `0` shot +
+/// `1` processing, `2` ready again. The ball key stays out.
+#[tokio::test]
+async fn the_emitter_reports_the_ble_readiness() {
+    use crate::launch_monitor::{simulator_fields, StatusFields};
+    let mut f = Fixture::new("readiness-ble", ConnectionMode::ThirdPartyBle);
+    let driver = f.driver().clone();
+    // 5/0 + 2: armed, ready for the next shot.
+    driver.bluetooth.set_link_state_for_test(true, false);
+    driver.publish_readiness();
+    match recv(&mut f.events).await {
+        MonitorEvent::StatusChanged(status) => assert!(status.armed),
+        other => panic!("expected StatusChanged, got {other:?}"),
+    }
+    let wait = f.ctx.snapshot().ball_wait;
+    assert!(wait.waiting());
+    assert_eq!(
+        simulator_fields(&wait, StatusFields::ReadyAndBall),
+        (true, None)
+    );
+    assert_eq!(
+        simulator_fields(&wait, StatusFields::ReadyOnly),
+        (true, None)
+    );
+
+    // 0 + 1: the shot processes; not ready.
+    driver.bluetooth.set_link_state_for_test(true, true);
+    driver.publish_readiness();
+    let wait = f.ctx.snapshot().ball_wait;
+    assert!(!wait.waiting());
+    assert_eq!(
+        simulator_fields(&wait, StatusFields::ReadyAndBall),
+        (false, None)
+    );
+
+    // 2 again: ready for the next shot.
+    driver.bluetooth.set_link_state_for_test(true, false);
+    driver.publish_readiness();
+    let wait = f.ctx.snapshot().ball_wait;
+    assert!(wait.waiting());
+    assert_eq!(
+        simulator_fields(&wait, StatusFields::ReadyAndBall),
+        (true, None)
+    );
+}
+
 #[tokio::test]
 async fn capabilities_gate_commands_by_mode() {
     let ble = Fixture::new("caps-ble", ConnectionMode::ThirdPartyBle);

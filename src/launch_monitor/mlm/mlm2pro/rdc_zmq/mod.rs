@@ -538,9 +538,14 @@ impl RdcZmqClient {
     /// Store the device ARM state and mirror it into `UiState` so the UI
     /// (alignment pane tilt-stream resumption, camera auto-arm) can react
     /// to `2007` / `2008` / `DeviceParams.State` confirmations.
+    ///
+    /// Every ARM-state write ends a shot processing: only the shot events
+    /// (`9043`/`9004`/`9044`/`9005`, `DeviceParams.State` 5) set the flag
+    /// again, right after their own `set_armed(false)`.
     pub(super) fn set_armed(&self, armed: bool) {
         self.armed.store(armed, Ordering::SeqCst);
         self.ctx.set_native_armed(armed);
+        self.ctx.set_native_processing(false);
     }
 
     /// Update ARM state only when `sid` is still the active session.

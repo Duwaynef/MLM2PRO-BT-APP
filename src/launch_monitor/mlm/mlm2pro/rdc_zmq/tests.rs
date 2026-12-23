@@ -1,4 +1,5 @@
-use crate::launch_monitor::mlm2pro::{Mlm2ProContext, Mlm2ProView};
+use crate::launch_monitor::mlm2pro::{fw4_ball_wait, Mlm2ProContext, Mlm2ProView};
+use crate::launch_monitor::{simulator_fields, StatusFields};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -2469,6 +2470,95 @@ fn replayed_earlier_session_events_wait_for_our_ready() {
     assert!(ids.is_empty());
     let snap = client.ctx.snapshot();
     assert!(!snap.mlm2pro().native_armed, "a live 2008 disarms");
+}
+
+/// The ARM and shot sequence recorded from the FW 4.1.19 unit (2026-12-18
+/// garage runs, Wi-Fi and USB: `2007` at 23:07:45, `9043` at 23:07:52,
+/// `2008` at 23:07:59, the auto re-arm `2007` at 23:08:00): the arm
+/// confirmations and the shot trigger drive the readiness the simulator
+/// sees, in both field modes. The FW 4.x unit says nothing about the ball
+/// (no `9045`, no ball fields in `9053`), so the ball key stays out.
+#[test]
+fn arm_and_shot_events_drive_the_readiness_reports() {
+    let (_guard, client, _cmd_rx) = test_client();
+    let mut chain = RdcChain::new();
+    client.start_chain(&mut chain);
+    let mut cameras = CameraState::default();
+    client.ctx.set_lm_status("CONNECTED");
+    chain.stage = ChainStage::Ready;
+
+    // The readiness the driver's emitter reports from these flags.
+    let fields = |mode| {
+        let snap = client.ctx.snapshot();
+        let mlm = snap.mlm2pro();
+        simulator_fields(
+            &fw4_ball_wait(mlm.native_armed, mlm.native_processing),
+            mode,
+        )
+    };
+
+    // 2007 DeviceArmed: ready, and never a ball key.
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2007, "EventName": "APIEvent::DeviceArmed" }),
+    );
+    let snap = client.ctx.snapshot();
+    assert!(snap.mlm2pro().native_armed, "the 2007 arms");
+    assert!(!snap.mlm2pro().native_processing);
+    assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
+    assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
+
+    // 9043 ShotTriggered: the shot processes, so not ready.
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 9043, "EventName": "APIEvent::ShotTriggered" }),
+    );
+    let snap = client.ctx.snapshot();
+    assert!(!snap.mlm2pro().native_armed, "the shot disarms");
+    assert!(snap.mlm2pro().native_processing, "until the next arm");
+    assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
+    assert_eq!(fields(StatusFields::ReadyOnly), (false, None));
+
+    // 2006 DeviceParams State 5 agrees: still processing.
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2006, "EventName": "APIEvent::DeviceParams",
+                "Data": { "State": 5 } }),
+    );
+    let snap = client.ctx.snapshot();
+    assert!(!snap.mlm2pro().native_armed);
+    assert!(snap.mlm2pro().native_processing);
+
+    // 2008 DeviceDisarmed: the cycle ends; not ready, not processing.
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2008, "EventName": "APIEvent::DeviceDisarmed" }),
+    );
+    let snap = client.ctx.snapshot();
+    assert!(!snap.mlm2pro().native_armed);
+    assert!(!snap.mlm2pro().native_processing);
+    assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
+
+    // The auto re-arm (2007 again): ready for the next shot.
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2007, "EventName": "APIEvent::DeviceArmed" }),
+    );
+    let snap = client.ctx.snapshot();
+    assert!(snap.mlm2pro().native_armed);
+    assert!(!snap.mlm2pro().native_processing);
+    assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
+    assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
 }
 
 /// The queued ARM behind a slow StartSession: its `2007` ack arrives while the

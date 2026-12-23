@@ -203,6 +203,10 @@ pub struct BluetoothManager {
     retired: Arc<AtomicBool>,
     setting_up: Arc<AtomicBool>,
     is_armed: Arc<AtomicBool>,
+    /// A shot is processing: EVENT 0 (shot happened) or 1 (processing) has
+    /// arrived and the unit has not answered EVENT 2 (ready for the next
+    /// shot) yet. The FW 4.x BLE unit tells nothing about the ball.
+    shot_processing: Arc<AtomicBool>,
     /// The handshake and CONFIG were accepted on this link: the session is
     /// usable. The bare "CONNECTED" status also shows before that, so the
     /// status text cannot tell.
@@ -248,6 +252,7 @@ impl BluetoothManager {
             retired: Arc::new(AtomicBool::new(false)),
             setting_up: Arc::new(AtomicBool::new(false)),
             is_armed: Arc::new(AtomicBool::new(false)),
+            shot_processing: Arc::new(AtomicBool::new(false)),
             session_ready: Arc::new(AtomicBool::new(false)),
             arm_ack_pending: Arc::new(AtomicBool::new(false)),
             connection_attempts: Arc::new(AtomicU8::new(0)),
@@ -1284,16 +1289,19 @@ impl BluetoothManager {
 
         match unscrambled[0] {
             0 => {
+                self.shot_processing.store(true, Ordering::SeqCst);
                 self.ctx.set_lm_status("CONNECTED, SHOT DETECTED");
                 self.ctx.logger.info("BluetoothManager: Shot happened!");
             }
             1 => {
+                self.shot_processing.store(true, Ordering::SeqCst);
                 self.ctx.set_lm_status("CONNECTED, PROCESSING SHOT");
                 self.ctx
                     .logger
                     .info("BluetoothManager: Device is processing shot!");
             }
             2 => {
+                self.shot_processing.store(false, Ordering::SeqCst);
                 self.ctx.set_lm_status("CONNECTED, READY");
                 self.ctx
                     .logger
@@ -1448,6 +1456,7 @@ impl BluetoothManager {
     fn clear_session_flags(&self) {
         self.session_ready.store(false, Ordering::SeqCst);
         self.arm_ack_pending.store(false, Ordering::SeqCst);
+        self.shot_processing.store(false, Ordering::SeqCst);
     }
 
     /// The handshake and CONFIG were accepted on the current link.
@@ -1471,8 +1480,22 @@ impl BluetoothManager {
         self.is_armed.load(Ordering::SeqCst)
     }
 
+    /// A shot is processing (EVENT 0/1 seen, EVENT 2 not yet).
+    pub fn is_shot_processing(&self) -> bool {
+        self.shot_processing.load(Ordering::SeqCst)
+    }
+
+    /// Test-only: the arm and shot state a live link's events would carry.
+    #[cfg(test)]
+    pub fn set_link_state_for_test(&self, armed: bool, shot_processing: bool) {
+        self.is_armed.store(armed, Ordering::SeqCst);
+        self.shot_processing.store(shot_processing, Ordering::SeqCst);
+    }
+
     pub async fn arm_device(&self) {
         if self.write_command(&CMD_ARM).await {
+            // A fresh ARM starts a fresh wait for the ball.
+            self.shot_processing.store(false, Ordering::SeqCst);
             // Only a change is awaited: arming an armed unit stays confirmed.
             if !self.is_armed.swap(true, Ordering::SeqCst) {
                 self.arm_ack_pending.store(true, Ordering::SeqCst);
@@ -1482,6 +1505,7 @@ impl BluetoothManager {
 
     pub async fn disarm_device(&self) {
         if self.write_command(&CMD_DISARM).await && self.is_armed.swap(false, Ordering::SeqCst) {
+            self.shot_processing.store(false, Ordering::SeqCst);
             self.arm_ack_pending.store(true, Ordering::SeqCst);
         }
     }
@@ -1926,6 +1950,54 @@ mod tests {
         assert!(mgr.arm_unconfirmed(), "5/0 is not the answer to a DISARM");
         mgr.handle_event_notification(&event(5, 1)).await;
         assert!(!mgr.arm_unconfirmed());
+    }
+
+    /// The event sequence recorded from the 3rd-party BLE link (2026-12-16
+    /// 20:20 garage run): `5/0` the unit confirms the ARM, `2` ready for the
+    /// next shot, `0` the shot happened, `1` processing, `2` ready again.
+    /// The readiness follows it in both field modes; the FW 4.x BLE unit
+    /// sends no ball event at all, so the ball key stays out.
+    #[tokio::test]
+    async fn ble_events_drive_the_readiness_reports() {
+        use crate::launch_monitor::mlm2pro::fw4_ball_wait;
+        use crate::launch_monitor::{simulator_fields, StatusFields};
+        let (_guard, mgr, _dir) = test_manager("readiness");
+        let event = |code: u8, value: u8| {
+            let mut plain = [0u8; 20];
+            (plain[0], plain[1]) = (code, value);
+            scramble(&plain, &APP_SEED).unwrap()
+        };
+        let fields = |mode| {
+            simulator_fields(
+                &fw4_ball_wait(mgr.is_armed(), mgr.is_shot_processing()),
+                mode,
+            )
+        };
+        // Nothing armed yet: not ready, no ball key.
+        assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
+
+        // The ARM was written (what sets `is_armed`), the unit confirms it
+        // with 5/0, then reports itself ready for the next shot.
+        mgr.is_armed.store(true, Ordering::SeqCst);
+        mgr.handle_event_notification(&event(5, 0)).await;
+        mgr.handle_event_notification(&event(2, 0)).await;
+        assert!(mgr.is_armed() && !mgr.is_shot_processing());
+        assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
+        assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
+
+        // The shot happened (0), then the processing (1): not ready.
+        mgr.handle_event_notification(&event(0, 0)).await;
+        assert!(mgr.is_shot_processing());
+        assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
+        mgr.handle_event_notification(&event(1, 0)).await;
+        assert!(mgr.is_shot_processing());
+        assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
+
+        // Ready for the next shot again (2).
+        mgr.handle_event_notification(&event(2, 0)).await;
+        assert!(!mgr.is_shot_processing());
+        assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
+        assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
     }
 
     /// Ready only after the handshake and CONFIG were accepted, and not any
