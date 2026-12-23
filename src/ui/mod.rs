@@ -12277,6 +12277,42 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         }
     }
 
+    /// The sections fill the window: at 1280x720 the cards span at least
+    /// ninety percent of it — no empty half beside a stack that hugs its
+    /// content (docs/GUI_ACCEPTANCE.md).
+    #[test]
+    fn the_details_sections_fill_the_window_width() {
+        let mut test = WindowTest::new("details-width");
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_050);
+        let shot = details_shot("details-shot", at);
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &shot).unwrap();
+        test.ctx.load_shot_store();
+        test.app.shot_details_window =
+            Some(shot_details_window::ShotDetailsWindow::new("details-shot".into()));
+        test.resize(1280.0, 720.0);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        let (size, _) = test.window("Shot details");
+        let rects = test
+            .app
+            .shot_details_window
+            .as_ref()
+            .expect("the window drew")
+            .section_rects
+            .clone();
+        assert!(!rects.is_empty(), "the sections drew");
+        let left = rects.iter().map(|r| r.min.x).fold(f32::MAX, f32::min);
+        let right = rects.iter().map(|r| r.max.x).fold(f32::MIN, f32::max);
+        let used = right - left;
+        assert!(
+            used >= size.x * 0.9,
+            "the sections use {used:.0} of {:.0} px: {rects:?}",
+            size.x
+        );
+    }
+
     /// The Auto Close toggle is a plain button like its neighbours: the
     /// state lives in its text, and its footprint — the cell it fills, the
     /// button's own rect — is the same in both states, at every contrast

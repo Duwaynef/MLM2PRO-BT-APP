@@ -41,6 +41,9 @@ pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("shot_details_window")
 }
 
+/// One section card's body: the record and the clip's stored rate.
+type SectionFn = fn(&mut egui::Ui, &ShotDetails, Option<u32>);
+
 /// What the window knows about the shot it shows. The shot itself is read
 /// from the store every frame (by id), so a changed shot updates; the
 /// clip's reading handle and the picture live here.
@@ -56,6 +59,9 @@ pub struct ShotDetailsWindow {
     /// The shown frame's texture, uploaded only when it changed.
     tex: Option<egui::TextureHandle>,
     tex_size: [usize; 2],
+    /// The section cards' rects, for the width test only.
+    #[cfg(test)]
+    pub(crate) section_rects: Vec<egui::Rect>,
 }
 
 impl ShotDetailsWindow {
@@ -67,6 +73,8 @@ impl ShotDetailsWindow {
             frame: 0,
             tex: None,
             tex_size: [0, 0],
+            #[cfg(test)]
+            section_rects: Vec::new(),
         }
     }
 
@@ -147,26 +155,44 @@ impl ShotDetailsWindow {
         egui::ScrollArea::vertical()
             .id_salt("shot_details_scroll")
             .show(ui, |ui| {
-                ui.group(|ui| {
-                    theme::section_title(ui, "Ball");
-                    ball_section(ui, details);
-                });
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    theme::section_title(ui, "Club");
-                    club_section(ui, details);
-                });
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    theme::section_title(ui, "Impact & timing");
-                    timing_section(ui, details);
-                });
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    theme::section_title(ui, "Quality");
-                    quality_section(ui, details);
-                });
-                ui.add_space(8.0);
+                #[cfg(test)]
+                self.section_rects.clear();
+                // The sections fill the window: two cards side by side while
+                // the width allows them, one when it does not — never a stack
+                // hugging its content with an empty half beside it.
+                let cols = if ui.available_width() >= 700.0 { 2 } else { 1 };
+                let sections: [(&str, SectionFn); 4] = [
+                    ("Ball", ball_section),
+                    ("Club", club_section),
+                    ("Impact & timing", timing_section),
+                    ("Quality", quality_section),
+                ];
+                let mut draw = |ui: &mut egui::Ui, title: &str, f: SectionFn| {
+                    let resp = ui.group(|ui| {
+                        // The card spans the column it is in, as the settings
+                        // cards do: the content takes the width, the frame
+                        // wraps it.
+                        let w = ui.available_width();
+                        ui.set_width(w);
+                        ui.set_max_width(w);
+                        theme::section_title(ui, title);
+                        f(ui, details, shot.angle2_clip_fps);
+                    });
+                    #[cfg(test)]
+                    self.section_rects.push(resp.response.rect);
+                    ui.add_space(8.0);
+                };
+                if cols == 2 {
+                    ui.columns(2, |col| {
+                        for (i, (title, f)) in sections.iter().enumerate() {
+                            draw(&mut col[i / 2], title, *f);
+                        }
+                    });
+                } else {
+                    for (title, f) in &sections {
+                        draw(ui, title, *f);
+                    }
+                }
                 self.scrubber(ui, shot, details, &palette);
             });
     }
@@ -393,7 +419,7 @@ fn yards(v: Option<f32>) -> String {
     opt_f32(v, |v| format!("{:.2} yd", v as f64 * M_TO_YD))
 }
 
-fn ball_section(ui: &mut egui::Ui, details: &ShotDetails) {
+fn ball_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>) {
     let grid = egui::Grid::new("details_ball").num_columns(2).spacing([16.0, 4.0]);
     grid.show(ui, |ui| {
         let b = details.ball.as_ref();
@@ -458,7 +484,7 @@ fn ball_section(ui: &mut egui::Ui, details: &ShotDetails) {
     });
 }
 
-fn club_section(ui: &mut egui::Ui, details: &ShotDetails) {
+fn club_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>) {
     let grid = egui::Grid::new("details_club").num_columns(2).spacing([16.0, 4.0]);
     grid.show(ui, |ui| {
         let dets: &[crate::shot_details::DetailsClubDetection] = details
@@ -492,7 +518,7 @@ fn club_section(ui: &mut egui::Ui, details: &ShotDetails) {
     });
 }
 
-fn timing_section(ui: &mut egui::Ui, details: &ShotDetails) {
+fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>) {
     let grid = egui::Grid::new("details_timing").num_columns(2).spacing([16.0, 4.0]);
     grid.show(ui, |ui| {
         let t = details.timing.as_ref();
@@ -575,7 +601,7 @@ fn timing_section(ui: &mut egui::Ui, details: &ShotDetails) {
     });
 }
 
-fn quality_section(ui: &mut egui::Ui, details: &ShotDetails) {
+fn quality_section(ui: &mut egui::Ui, details: &ShotDetails, _clip_fps: Option<u32>) {
     let grid = egui::Grid::new("details_quality").num_columns(2).spacing([16.0, 4.0]);
     grid.show(ui, |ui| {
         let q = details.quality.as_ref();
