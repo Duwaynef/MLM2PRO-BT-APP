@@ -55,7 +55,7 @@ impl PuttingWindowState {
             camera_scanning: false,
             calib_auto,
             calib: CalibState::new(),
-            settings_visible: true,
+            settings_visible: false,
             camera_controls: CameraControlsPanel::default(),
             ball_picker: BallPicker::default(),
             pick_ball: false,
@@ -649,4 +649,91 @@ fn state_badge(state: &TrackerState, running: bool) -> &'static str {
 /// Config fractions are stored as f32 in 0..=1; clamp defensively for drawing.
 fn cfg_frac(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, egui::Rect)>) {
+        for cs in shapes {
+            match &cs.shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(vs) => {
+                    for s in vs {
+                        if let egui::Shape::Text(t) = s {
+                            out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn putting_window_starts_with_settings_hidden_and_button_shows_it() {
+        let _guard = crate::testdirs::TempDirGuard::new("putting-win-hidden");
+        let dir = _guard.path().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let app_ctx = SharedContext::new_in_dir(dir, tx);
+        let tracker = Arc::new(NativePuttingTracker::new());
+        let mut state = PuttingWindowState::new(NativePuttingConfig::default());
+        assert!(!state.settings_visible, "settings panel defaults hidden");
+        // Avoid spawning a camera-scan thread inside the unit test.
+        state.cameras_loaded = true;
+
+        let egui_ctx = egui::Context::default();
+        let run = |state: &mut PuttingWindowState, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 720.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = egui_ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_inner(&app_ctx, &tracker, state, ctx, ui);
+                });
+            });
+            let mut texts = Vec::new();
+            collect_texts(&output.shapes, &mut texts);
+            texts
+        };
+
+        let texts = run(&mut state, Vec::new());
+        assert!(!state.settings_visible);
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Hide Settings >>"),
+            "settings panel must not be visible by default"
+        );
+        let show_pos = texts
+            .iter()
+            .find(|(t, _)| t == "<< Show Settings")
+            .map(|(_, r)| r.center())
+            .expect("Show Settings button is rendered");
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos: show_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = run(&mut state, vec![egui::Event::PointerMoved(show_pos)]);
+        let _ = run(&mut state, vec![button(true)]);
+        let _ = run(&mut state, vec![button(false)]);
+        assert!(state.settings_visible, "clicking Show Settings opens the panel");
+        // The release flips the flag mid-frame, so the frame after the click
+        // is the first that paints the open panel and the toggle's new label.
+        let texts = run(&mut state, Vec::new());
+        assert!(
+            texts.iter().any(|(t, _)| t == "Hide Settings >>"),
+            "panel toggle now reads Hide Settings >>"
+        );
+    }
 }

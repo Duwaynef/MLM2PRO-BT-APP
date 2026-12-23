@@ -3325,6 +3325,114 @@ mod tests {
         }
     }
 
+    /// Clicking each arrangement thumbnail in the Last Shot window's Customize
+    /// panel at the default 1000x700 window size saves the chosen arrangement
+    /// and draws that exact arrangement (never falling back to another one).
+    #[test]
+    fn clicking_each_arrangement_thumbnail_saves_and_draws_it() {
+        use crate::settings::LastShotArrangement;
+        let max = crate::measurement::ShotRecord {
+            shot_number: 15,
+            result: "Good".into(),
+            club: "Driver".into(),
+            smash_factor: 1.48,
+            club_speed: 115.2,
+            ball_speed: 170.5,
+            spin_axis: -2.5,
+            spin_rate: 2600.0,
+            hla: 1.2,
+            vla: 12.4,
+            back_spin: 2590.0,
+            side_spin: -150.0,
+            attack_angle: Some(2.5),
+            club_path: Some(-1.2),
+            carry: Some(265.0),
+            total: Some(285.4),
+            side_carry: Some(-8.2),
+            apex: Some(85.3),
+            descent_angle: Some(38.6),
+            face_angle: Some(0.5),
+            dynamic_loft: Some(11.8),
+            impact_horizontal: Some(0.42),
+            impact_vertical: Some(-0.31),
+            flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
+        };
+        let stored = crate::shot_store::StoredShot::new(
+            "shot-arr-click".into(),
+            std::time::UNIX_EPOCH,
+            max,
+        );
+        let mut test = WindowTest::new("ls-arr-click");
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        test.ctx.load_shot_store();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        // Default Last Shot window size (WindowMemory::open in last_shot_window/mod.rs).
+        test.resize(1000.0, 700.0);
+        let click_at = |test: &mut WindowTest, pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            // draw_with, not frame: the Last Shot window is a child viewport,
+            // and the fake window renderer only feeds a viewport from
+            // `screen.events` — frame() events reach the ROOT window alone.
+            test.draw_with(vec![egui::Event::PointerMoved(pos)]);
+            test.draw_with(vec![button(true)]);
+            test.draw_with(vec![button(false)]);
+            test.draw_with(Vec::new());
+        };
+        // Open the Customize panel.
+        let (_, drawn) = test.window("Last Shot ·");
+        let customize_pos = drawn
+            .iter()
+            .find(|d| d.text == "Customize")
+            .map(|d| d.rect.center())
+            .expect("the Last Shot window draws Customize");
+        click_at(&mut test, customize_pos);
+        // Click every non-Auto thumbnail first, then Auto last, asserting the
+        // setting updates and the drawn (resolved) arrangement matches.
+        for arrangement in [
+            LastShotArrangement::Columns,
+            LastShotArrangement::Rows,
+            LastShotArrangement::LargeLeft,
+            LastShotArrangement::LargeRight,
+            LastShotArrangement::LargeTop,
+            LastShotArrangement::LargeBottom,
+            LastShotArrangement::TwoByTwo,
+            LastShotArrangement::Auto,
+        ] {
+            let thumbs = crate::ui::last_shot_window::last_thumb_rects();
+            let rect = thumbs
+                .iter()
+                .find(|(a, _)| *a == arrangement)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("no thumbnail drawn for {arrangement:?}: {thumbs:?}"));
+            click_at(&mut test, rect.center());
+            assert_eq!(
+                test.ctx.get_settings().video.last_shot_layout.arrangement,
+                arrangement,
+                "clicking {arrangement:?} thumbnail did not save it"
+            );
+            // Draw one more frame so render_body reads the saved setting back.
+            test.frame(Vec::new());
+            let resolved = crate::ui::last_shot_window::last_resolved_arrangement()
+                .expect("render_body did not record the resolved arrangement");
+            if arrangement != LastShotArrangement::Auto {
+                assert_eq!(
+                    resolved, arrangement,
+                    "panel open at 1000x700: chose {arrangement:?} but resolved {resolved:?}"
+                );
+            }
+        }
+    }
+
     /// The gaps between the value cards are ten pixels both ways, at the
     /// window's own sizes: the row spacing used to fall back to egui's
     /// three-pixel default between chunks.
@@ -3778,10 +3886,8 @@ mod tests {
 
     /// The status cards' state and the Last Shot panel's own open state stay
     /// separate, in every combination: the top-bar cards button's three
-    /// states never move the panel, and the panel's chevron opens or closes
-    /// it in all three. The regression let the cards' Collapsed state mask
-    /// the panel's own flag, so the chevron did nothing and switching the
-    /// cards state closed the panel over the user's choice.
+    /// states never move the panel, and clicking the panel's title cycles
+    /// its level in all three (there is no chevron button).
     #[test]
     fn the_cards_button_and_the_last_shot_chevron_stay_separate() {
         let mut test = WindowTest::new("last-shot-chevron");
@@ -3799,26 +3905,16 @@ mod tests {
             test.frame(vec![button(false)]);
             test.frame(Vec::new());
         };
-        let texts = |test: &WindowTest| -> Vec<String> {
-            let screen = test.screen.borrow();
-            let (_, texts, _) = &screen.windows[MAIN];
-            texts.iter().map(|d| d.text.clone()).collect()
-        };
-        let chevron = |test: &WindowTest| -> egui::Pos2 {
+        let title_pos = |test: &WindowTest| -> egui::Pos2 {
             let screen = test.screen.borrow();
             let (_, drawn, _) = &screen.windows[MAIN];
             drawn
                 .iter()
-                .find(|d| d.text == "v" || d.text == "^" || d.text == "-")
+                .find(|d| d.text == "Last Shot")
                 .map(|d| d.rect.center())
-                .expect("the Last Shot panel draws its chevron")
+                .expect("the Last Shot panel draws its title")
         };
         use crate::settings::LastShotLevel;
-        let glyph = |level: LastShotLevel| match level {
-            LastShotLevel::Expanded => "v",
-            LastShotLevel::Standard => "-",
-            LastShotLevel::Compact => "^",
-        };
         for state in crate::settings::HomeCardsState::ALL {
             for start in LastShotLevel::ALL {
                 test.ctx.update_settings(|s| {
@@ -3826,35 +3922,25 @@ mod tests {
                     s.home_panels.last_shot_panel.level = Some(start);
                 });
                 test.resize(1280.0, 720.0);
-                let shown = texts(&test);
-                assert!(
-                    shown.iter().any(|t| t == glyph(start)),
-                    "cards state {state:?} level {start:?}: wrong chevron, got {shown:?}"
-                );
-                // The chevron cycles the level, in every cards state.
-                let pos = chevron(&test);
+                // The title cycles the level, in every cards state.
+                let pos = title_pos(&test);
                 click_at(&mut test, pos);
                 let next = start.next();
-                let shown = texts(&test);
-                assert!(
-                    shown.iter().any(|t| t == glyph(next)),
-                    "cards state {state:?}: the chevron does not cycle {start:?} -> {next:?}, got {shown:?}"
+                assert_eq!(
+                    test.ctx.get_settings().home_panels.last_shot_panel.level,
+                    Some(next),
+                    "cards state {state:?}: the title does not cycle {start:?} -> {next:?}"
                 );
                 // The cards button's three states never move it.
                 for other in crate::settings::HomeCardsState::ALL {
                     test.ctx.update_settings(|s| s.home_panels.cards_state = other);
                     test.resize(1280.0, 720.0);
-                    let shown = texts(&test);
-                    assert!(
-                        shown.iter().any(|t| t == glyph(next)),
+                    assert_eq!(
+                        test.ctx.get_settings().home_panels.last_shot_panel.level,
+                        Some(next),
                         "the cards state {other:?} moved the Last Shot panel (was {state:?})"
                     );
                 }
-                assert_eq!(
-                    test.ctx.get_settings().home_panels.last_shot_panel.level,
-                    Some(next),
-                    "the panel's level was overwritten"
-                );
             }
         }
     }
@@ -3906,9 +3992,9 @@ mod tests {
                 .filter(|d| d.rect.min.y < limit && labels.contains(&d.text.as_str()))
                 .map(|d| d.rect.max.y)
                 .fold(top, f32::max);
-            // Compact has no title and shares one row with Customize.
+            // Compact draws the clickable title and shares one row with Customize.
             if level == LastShotLevel::Compact {
-                assert!(title.is_none(), "Compact draws no \"Last Shot\" label");
+                assert!(title.is_some(), "Compact draws the \"Last Shot\" title");
                 let custom = drawn
                     .iter()
                     .filter(|d| d.rect.min.y < limit && d.text == "Customize")
@@ -4006,21 +4092,38 @@ mod tests {
             !has(&test, "Open in window"),
             "the panel's old button is gone"
         );
-        // The panel's title toggles it, like the chevron.
+        // The panel's title cycles through every level, with no chevron button.
+        let level_is = |test: &WindowTest| -> Option<crate::settings::LastShotLevel> {
+            test.ctx.get_settings().home_panels.last_shot_panel.level
+        };
         test.ctx
             .update_settings(|s| s.home_panels.last_shot_panel.level = Some(crate::settings::LastShotLevel::Expanded));
         test.resize(1280.0, 720.0);
-        assert!(has(&test, "v"), "starts Expanded");
+        assert!(!has(&test, "v") && !has(&test, "-") && !has(&test, "^"), "no chevron button");
+        assert!(has(&test, "Last Shot"), "Expanded has the title");
         let pos = at(&test, "Last Shot").center();
         click_at(&mut test, pos);
-        assert!(has(&test, "-"), "the title cycles the level to Standard");
-        let pos = at(&test, "-").center();
+        assert_eq!(
+            level_is(&test),
+            Some(crate::settings::LastShotLevel::Standard),
+            "the title cycles the level to Standard"
+        );
+        assert!(has(&test, "Last Shot"), "Standard has the title");
+        let pos = at(&test, "Last Shot").center();
         click_at(&mut test, pos);
-        assert!(has(&test, "^"), "the chevron cycles to Compact");
-        assert!(!has(&test, "Last Shot"), "Compact has no title");
-        let pos = at(&test, "^").center();
+        assert_eq!(
+            level_is(&test),
+            Some(crate::settings::LastShotLevel::Compact),
+            "the title cycles to Compact"
+        );
+        assert!(has(&test, "Last Shot"), "Compact has the title");
+        let pos = at(&test, "Last Shot").center();
         click_at(&mut test, pos);
-        assert!(has(&test, "v"), "the chevron cycles back to Expanded");
+        assert_eq!(
+            level_is(&test),
+            Some(crate::settings::LastShotLevel::Expanded),
+            "the title cycles back to Expanded"
+        );
         // Every page the other window buttons are on carries it too.
         { let pos = at(&test, "Settings").center(); click_at(&mut test, pos); }
         assert!(!has(&test, "Shot Window"), "the Settings page has none");
@@ -6254,9 +6357,12 @@ mod tests {
         // Speed" and "Spin Rate" are tile labels and "Launch Angle" is a
         // drawing card's title, so none of them proves a row here.
         let labels = ["Spin Loft", "Height"];
-        // (size, the optimizer gets a slot here?)
+        // (size, the optimizer gets a slot here?) A non-Auto arrangement that
+        // places the optimizer always draws its quadrant — shrunk, with the
+        // area's own notice, when five whole rows do not fit — so every size
+        // below has a slot; 640x480 used to be the dropped case.
         let sizes = [
-            (640.0, 480.0, false),
+            (640.0, 480.0, true),
             (900.0, 600.0, true),
             (960.0, 560.0, true),
             (1280.0, 720.0, true),
@@ -6446,7 +6552,9 @@ mod tests {
                 }
             }
         }
-        // Off — the default — the area shows nothing and paints no band.
+        // The legacy setting no longer hides the area: it shows whenever the
+        // Customize layout places it, on or off. (This test placed the
+        // Optimizer above, so turning the setting off must change nothing.)
         // ("Ball Speed" and "Spin Rate" are tile labels too, so the check
         // uses the strings only the optimizer area draws.)
         crate::ui::last_shot_window::optimizer::ROWS
@@ -6459,10 +6567,25 @@ mod tests {
         let only_optimizer = ["Shot Optimizer", "Spin Loft", "Height", "Last 5 average"];
         let shown: Vec<&str> =
             only_optimizer.iter().copied().filter(|l| texts.contains(l)).collect();
-        assert!(shown.is_empty(), "optimizer off but rows show: {shown:?}");
+        assert!(
+            shown.contains(&"Shot Optimizer"),
+            "the placed optimizer area vanished when the legacy setting went off: {shown:?}"
+        );
         let bands =
             crate::ui::last_shot_window::optimizer::ROWS.with(|rows| rows.borrow().clone());
-        assert!(bands.is_empty(), "optimizer off but bands painted");
+        // The placed area paints its rows where five fit whole and its own
+        // notice where they do not — either state proves the area draws.
+        // The legacy setting hiding it would paint neither. (At 1280x720
+        // TwoByTwo the priority splits give the quadrant the notice's room,
+        // not five rows'; the main loop above checks the rows at the sizes
+        // that have them.)
+        let notice = texts
+            .iter()
+            .any(|t| t.starts_with("Make the Last Shot window larger"));
+        assert!(
+            !bands.is_empty() || notice,
+            "the placed optimizer painted neither its rows nor its notice with the setting off"
+        );
     }
 
     /// The size and theme the user reported: frame 950x756 — client
@@ -8662,5 +8785,117 @@ mod tests {
             assert_eq!(shown(), (kind, kind));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn putting_card_hides_connect_disconnect_for_native_putting() {
+        fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, egui::Rect)>) {
+            for cs in shapes {
+                match &cs.shape {
+                    egui::Shape::Text(t) => {
+                        out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                    }
+                    egui::Shape::Vec(vs) => {
+                        for s in vs {
+                            if let egui::Shape::Text(t) = s {
+                                out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let _guard = crate::testdirs::TempDirGuard::new("putting-card-native");
+        let dir = _guard.path().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir, tx);
+        let egui_ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
+        ctx.update_settings(|s| {
+            s.application_settings.onboarded_v2 = true;
+            s.putting.use_native_putting = true;
+        });
+        let mut app = AppShell::new(&cc, ctx.clone());
+
+        let run = |app: &mut AppShell, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+            let state = app.ctx.snapshot();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = egui_ctx.run(input, |egui_ctx| {
+                egui::CentralPanel::default().show(egui_ctx, |ui| {
+                    home::putting_card(app, ui, &state, 360.0, true);
+                });
+            });
+            let mut texts = Vec::new();
+            collect_texts(&output.shapes, &mut texts);
+            texts
+        };
+
+        let texts = run(&mut app, Vec::new());
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Connect" || t == "Disconnect"),
+            "native putting hides Connect/Disconnect: {texts:?}"
+        );
+
+        ctx.update_settings(|s| s.putting.use_native_putting = false);
+        let texts = run(&mut app, Vec::new());
+        let connect_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Connect")
+            .map(|(_, r)| r.center())
+            .expect("external putting shows Connect");
+        assert!(
+            texts.iter().any(|(t, _)| t == "Disconnect"),
+            "external putting shows Disconnect"
+        );
+
+        while rx.try_recv().is_ok() {}
+        let button = |pressed| egui::Event::PointerButton {
+            pos: connect_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = run(&mut app, vec![egui::Event::PointerMoved(connect_pos)]);
+        let _ = run(&mut app, vec![button(true)]);
+        let _ = run(&mut app, vec![button(false)]);
+        let mut saw_enable = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, BackendCommand::PuttingEnable) {
+                saw_enable = true;
+            }
+        }
+        assert!(saw_enable, "clicking Connect sends BackendCommand::PuttingEnable");
+    }
+
+    #[test]
+    fn last_shot_optimizer_shows_whenever_placed_even_with_setting_off() {
+        let mut test = WindowTest::new("ls-opt-always");
+        test.store_shots(&[("ls-opt-1", "7I", "Good", 1)]);
+        test.ctx.update_settings(|s| {
+            s.video.optimizer_enabled = false;
+            s.video.last_shot_layout.places = [
+                crate::settings::LastShotArea::Values,
+                crate::settings::LastShotArea::Drawings,
+                crate::settings::LastShotArea::Optimizer,
+                crate::settings::LastShotArea::Video,
+            ];
+        });
+        test.app.open_last_shot_window(&test.egui_ctx);
+        test.resize(1280.0, 720.0);
+        let (_, texts) = test.window("Last Shot ·");
+        assert!(
+            texts.iter().any(|t| t.text == "Shot Optimizer"),
+            "optimizer area must draw when placed even if optimizer_enabled is false"
+        );
     }
 }

@@ -1113,7 +1113,7 @@ fn the_numbers_reach_their_goals_at_the_review_sizes() {
         area_big,
         &crate::settings::LastShotLayout::default(),
         true,
-        true,
+        3,
         false,
         crate::settings::LastShotLayout::default().splits,
     );
@@ -1126,7 +1126,7 @@ fn the_numbers_reach_their_goals_at_the_review_sizes() {
         area_small,
         &crate::settings::LastShotLayout::default(),
         true,
-        true,
+        3,
         false,
         crate::settings::LastShotLayout::default().splits,
     );

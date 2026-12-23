@@ -1491,10 +1491,10 @@ pub struct VideoSettings {
     /// centre line) over the video tiles. Toggled from the Video window's
     /// "Alignment overlay" checkbox; default on.
     pub alignment_overlay_enabled: bool,
-    /// The Shot Optimizer's rows in the Last Shot window's optimizer area.
-    /// Off by default: the window's default view stays exactly as it was.
-    /// The checkbox sits at the top of the window's Customize panel; the
-    /// area itself is picked among the four places there too.
+    /// Legacy/unused: Shot Optimizer visibility now follows whether the
+    /// Optimizer area is placed in `last_shot_layout`. Kept so existing
+    /// `Settings.json` files continue to deserialize cleanly.
+    #[allow(dead_code)]
     pub optimizer_enabled: bool,
     /// The estimated ball flight line in the Last Shot window's drawings: a
     /// dashed line from the ball along the launch direction, bending to the

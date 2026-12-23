@@ -357,15 +357,26 @@ pub fn render_area(ui: &mut egui::Ui, s: &ShotRecord, rect: egui::Rect, flight_s
     render_drawings(&mut child, s, rect, flight_line_shown(flight_setting));
 }
 
-fn render_drawings(ui: &mut egui::Ui, s: &ShotRecord, rect: egui::Rect, flight: bool) {
+/// How many pictures the shot holds: the side view with ball speed, the
+/// direction with ball speed, club path or face angle, the spin axis with
+/// spin. The layout reads this to scale the drawings area's minimum.
+pub fn drawing_count(s: &ShotRecord) -> usize {
     // The same "measured" gates the tiles use.
     let side = s.ball_speed > 0.0;
     let top = s.ball_speed > 0.0 || s.club_path.is_some() || s.face_angle.is_some();
     let spin = s.spin_rate > 0.0;
-    let count = usize::from(side) + usize::from(top) + usize::from(spin);
+    usize::from(side) + usize::from(top) + usize::from(spin)
+}
+
+fn render_drawings(ui: &mut egui::Ui, s: &ShotRecord, rect: egui::Rect, flight: bool) {
+    let count = drawing_count(s);
     if count == 0 {
         return;
     }
+    // The same "measured" gates the tiles use, per kind.
+    let side = s.ball_speed > 0.0;
+    let top = s.ball_speed > 0.0 || s.club_path.is_some() || s.face_angle.is_some();
+    let spin = s.spin_rate > 0.0;
     let plan = plan_for(rect.width(), rect.height(), count);
     // The useful few first, in priority order; a plan that holds fewer
     // cards than there are drawings shows the first few of them.
@@ -404,7 +415,10 @@ fn render_drawings(ui: &mut egui::Ui, s: &ShotRecord, rect: egui::Rect, flight: 
 }
 
 /// The smallest card that still shows its title, its value and a picture.
-const GRID_MIN: egui::Vec2 = egui::vec2(120.0, 130.0);
+/// The layout reads this as the per-picture floor of the drawings area: the
+/// area's minimum scales with the pictures it holds, never dropping one
+/// below a usable size.
+pub const GRID_MIN: egui::Vec2 = egui::vec2(120.0, 130.0);
 
 /// The cards of `n` drawings, `per_row` in a row, filling `area` exactly. A
 /// short last row stretches; three in two columns give the first (the

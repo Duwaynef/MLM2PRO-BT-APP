@@ -464,7 +464,9 @@ async fn run_with_registry(
         let ctx_shots = ctx.clone();
         let _ = tokio::task::spawn_blocking(move || ctx_shots.load_shot_store()).await;
 
-        if settings.putting.putting_enabled && settings.putting.auto_start_putting {
+        if settings.putting.use_native_putting
+            || (settings.putting.putting_enabled && settings.putting.auto_start_putting)
+        {
             let p = putting.clone();
             tokio::spawn(async move {
                 p.enable().await;

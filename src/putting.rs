@@ -142,15 +142,20 @@ impl PuttingManager {
         let next = PuttingChoice::current(&self.ctx);
         let last = std::mem::replace(&mut *applied, next);
         let was_on = self.wanted.load(Ordering::SeqCst);
-        let on = if next.enabled == last.enabled {
-            was_on
-        } else {
+        // Built-in putting has no Connect/Disconnect button on Home, so it is
+        // enabled whenever UseNativePutting is on. Switching away from built-in
+        // putting falls back to the explicit `putting_enabled` setting.
+        let on = if next.native {
+            true
+        } else if next.enabled != last.enabled || last.native {
             next.enabled
+        } else {
+            was_on
         };
         if was_on && (!on || next.native != last.native) {
             self.disable().await;
         }
-        if on && next != last {
+        if on && (next != last || (next.native && !was_on)) {
             self.enable().await;
         }
     }
@@ -939,12 +944,12 @@ mod tests {
         std::fs::write(&exe, "").unwrap();
         assert_eq!(save(true, false).await, (true, true), "external");
         assert_eq!(save(false, false).await, (false, false), "off");
-        assert_eq!(save(false, true).await, (false, false), "stays off");
+        assert_eq!(save(false, true).await, (true, false), "built-in auto-enables");
 
         // Turned on on the Home page: only a change of these settings matters.
         mgr.enable().await;
         assert_eq!(save(false, true).await, (true, false));
-        assert_eq!(save(false, false).await, (true, true), "changes tracker");
+        assert_eq!(save(false, false).await, (false, false), "leaving built-in follows setting");
         // And turned off there.
         assert_eq!(save(true, false).await, (true, true));
         mgr.disable().await;

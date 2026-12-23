@@ -32,6 +32,23 @@ use crate::ui::window_place::WindowMemory;
 use eframe::egui;
 use std::time::Instant;
 
+#[cfg(test)]
+thread_local! {
+    /// The resolved arrangement of the last render_body call, for UI tests.
+    static LAST_RESOLVED_ARRANGEMENT: std::cell::Cell<Option<crate::settings::LastShotArrangement>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn last_resolved_arrangement() -> Option<crate::settings::LastShotArrangement> {
+    LAST_RESOLVED_ARRANGEMENT.get()
+}
+
+#[cfg(test)]
+pub fn last_thumb_rects() -> Vec<(crate::settings::LastShotArrangement, egui::Rect)> {
+    customize::last_thumb_rects()
+}
+
 /// Everything the Last Shot window owns. Held by `AppShell`, never cloned.
 pub struct LastShotWindowState {
     player: ReplayPlayer,
@@ -224,10 +241,9 @@ fn render_body(
     // has no video, whose frame then reads "No video" — so the layout never
     // shifts when a clip arrives or a video-less shot is shown.
     let video_present = video_area_present(ui_state.settings.video.last_shot_show_videos);
-    let drawings_present = s.ball_speed > 0.0
-        || s.club_path.is_some()
-        || s.face_angle.is_some()
-        || s.spin_rate > 0.0;
+    // The pictures the shot holds: the layout's drawings minimum scales with
+    // this count, so no picture is squeezed below a usable size.
+    let drawings_count = drawings::drawing_count(s);
 
     let body_rect = ui.available_rect_before_wrap();
     let layout = ui_state.settings.video.last_shot_layout.clone();
@@ -250,49 +266,29 @@ fn render_body(
         (body_rect, None)
     };
 
-    // --- the three areas, in their slots ---
-    // The optimizer area holds its space whenever the Shot Optimizer is on;
-    // off (the default) it shows nothing and its place gives its space to
-    // the others, so the default view is exactly as before.
-    let optimizer_present = ui_state.settings.video.optimizer_enabled;
-    let mut resolved = layout::resolve(
+    // --- the areas, in their slots ---
+    // The optimizer area shows whenever the user placed it in the Customize
+    // layout, regardless of the legacy `optimizer_enabled` setting.
+    let optimizer_present = layout.places.contains(&LastShotArea::Optimizer);
+    let resolved = layout::resolve(
         main_rect,
         &layout,
         video_present,
-        drawings_present,
+        drawings_count,
         optimizer_present,
         splits,
     );
-    // On but no room for it in this window: say so in one small line at the
-    // bottom instead of showing nothing, and give the areas the room above.
-    let mut no_room = false;
-    if optimizer_present {
-        let placed = layout
+    #[cfg(test)]
+    LAST_RESOLVED_ARRANGEMENT.set(Some(resolved.arrangement));
+    // Every non-Auto arrangement now places all present slots (including the
+    // optimizer in slot 3) without switching arrangements or dropping cards.
+    // Only show the notice if a degenerate window left the optimizer unplaced.
+    let no_room = optimizer_present
+        && !layout
             .places
             .iter()
             .position(|p| *p == LastShotArea::Optimizer)
             .is_some_and(|slot| resolved.slots[slot].is_some());
-        if !placed {
-            no_room = true;
-            let shrunk = egui::Rect::from_min_max(
-                main_rect.min,
-                egui::pos2(main_rect.max.x, main_rect.max.y - 22.0),
-            );
-            // Give the areas the room above: resolve again with the optimizer
-            // dropped, so the three areas divide the window (and the one-line
-            // notice below takes the strip) instead of the whole thing collapsing
-            // to the values alone. Keeping the optimizer here made this retry a
-            // no-op — it failed to place it exactly the first time.
-            resolved = layout::resolve(
-                shrunk,
-                &layout,
-                video_present,
-                drawings_present,
-                false,
-                splits,
-            );
-        }
-    }
     for slot in 0..4 {
         // A rect that is not finite and positive is skipped, never drawn:
         // such a rect fails the paint backend's call and takes the whole
@@ -316,7 +312,7 @@ fn render_body(
                 }
             }
             LastShotArea::Drawings => {
-                if drawings_present {
+                if drawings_count > 0 {
                     drawings::render_area(
                         &mut child,
                         s,

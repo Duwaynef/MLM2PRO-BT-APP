@@ -3608,35 +3608,6 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &["/Video/LastShotShowVideos"],
         "",
     );
-    let (_, slot) = check_row(ui, |ui| {
-        if ui
-            .checkbox(
-                &mut app.settings_draft.video.optimizer_enabled,
-                "Shot Optimizer",
-            )
-            .on_hover_text(
-                "Show the optimizer's rows in the Last Shot window's optimizer \
-                 area: where each number sits against the references good \
-                 ball-strikers land in. Pick the area in the window's \
-                 Customize; off by default, the window shows what it showed \
-                 before.",
-            )
-            .changed()
-        {
-            app.settings_dirty = true;
-        }
-    });
-    restore_in(
-        ui,
-        slot,
-        &app.ctx,
-        &state.settings,
-        &mut app.settings_json,
-        &mut app.settings_draft,
-        &mut app.undo,
-        &["/Video/OptimizerEnabled"],
-        "",
-    );
     let views = ReplayAngle::ALL.map(|view| (view, view.setting_label()));
     let current = app.settings_draft.video.last_shot_video.setting_label();
     let (_, slot) = setting_row(ui, "Video:", |ui| {
@@ -4183,7 +4154,6 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.video.popup_linger_secs = draft.video.popup_linger_secs;
     target.video.last_shot_open_at_start = draft.video.last_shot_open_at_start;
     target.video.last_shot_show_videos = draft.video.last_shot_show_videos;
-    target.video.optimizer_enabled = draft.video.optimizer_enabled;
     target.video.last_shot_video = draft.video.last_shot_video;
     target.video.last_shot_loops = draft.video.last_shot_loops;
     target.video.show_quality_badge = draft.video.show_quality_badge;
@@ -4324,6 +4294,12 @@ mod tests {
         // Video: overlay toggled from the Video window, gate applied live.
         "Video.AlignmentGateEnabled",
         "Video.AlignmentOverlayEnabled",
+        // The Shot Optimizer's legacy switch: its Settings row and the
+        // Customize checkbox are gone and the area's visibility follows the
+        // Customize layout's places, so the page never edits it. The key
+        // stays for old files to deserialize, and a save keeps whatever the
+        // file holds (merge writes into the live settings).
+        "Video.OptimizerEnabled",
         // Replays: the places belong to the windows themselves; the choices
         // are saved with the rest of the page now.
         "Video.ReplayWindow",

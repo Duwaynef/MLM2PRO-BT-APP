@@ -652,11 +652,17 @@ pub fn putting_card(
                 #[cfg(test)]
                 let row_top = ui.cursor().min.y;
                 ui.columns(2, |cols| {
-                    if full_btn(&mut cols[0], "Connect").clicked() {
-                        app.ctx.send(BackendCommand::PuttingEnable);
-                    }
-                    if full_btn(&mut cols[1], "Disconnect").clicked() {
-                        app.ctx.send(BackendCommand::PuttingDisable);
+                    if state.settings.putting.use_native_putting {
+                        // Built-in putting needs no Connect/Disconnect; keep
+                        // the row height so the fixed 2x2 grid stays aligned.
+                        cols[0].add_space(36.0);
+                    } else {
+                        if full_btn(&mut cols[0], "Connect").clicked() {
+                            app.ctx.send(BackendCommand::PuttingEnable);
+                        }
+                        if full_btn(&mut cols[1], "Disconnect").clicked() {
+                            app.ctx.send(BackendCommand::PuttingDisable);
+                        }
                     }
                 });
                 #[cfg(test)]
@@ -726,36 +732,9 @@ fn render_hero_metrics(
         let hint = format!("{} — click for {}", level.label(), level.next().label());
         let compact = level == LastShotLevel::Compact;
         ui.horizontal(|ui| {
-            if ui
-                .small_button(match level {
-                    LastShotLevel::Expanded => "v",
-                    LastShotLevel::Standard => "-",
-                    LastShotLevel::Compact => "^",
-                })
-                .on_hover_text(&hint)
-                .clicked()
-            {
-                set_last_shot_level(&app.ctx, level.next());
-            }
-            if compact {
-                // Compact is one row: chevron, Customize and the slim tiles.
-                if ui
-                    .button("Customize")
-                    .on_hover_text(
-                        "Choose which values this panel shows, in which order, and how much room they get",
-                    )
-                    .clicked()
-                {
-                    toggle_home_customize(ui.ctx(), HomeCard::Panel);
-                }
-                render_collapsed_bar(ui, &app.ctx, state, latest_shot, level);
-                return;
-            }
-            // The title itself is the second way to open or close the panel,
-            // like the chevron: the same accent bar and the same text, and
-            // the pointer with a soft highlight under it so it reads
-            // clickable. The window opens from the top bar's Shot Window
-            // button instead, beside the other window buttons.
+            // The title itself opens or closes the panel in every level: the
+            // accent bar and the text, and the pointer with a soft highlight
+            // under it so it reads clickable.
             let (bar, _) =
                 ui.allocate_exact_size(egui::vec2(3.5, 18.0), egui::Sense::hover());
             ui.painter().rect_filled(
@@ -789,6 +768,11 @@ fn render_hero_metrics(
                 .clicked()
             {
                 toggle_home_customize(ui.ctx(), HomeCard::Panel);
+            }
+            if compact {
+                // Compact is one row: the clickable title, Customize and the slim tiles.
+                render_collapsed_bar(ui, &app.ctx, state, latest_shot, level);
+                return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak(match latest_shot {

@@ -12,6 +12,18 @@ use eframe::egui;
 /// The panel's fixed width.
 pub const PANEL_W: f32 = 340.0;
 
+#[cfg(test)]
+thread_local! {
+    /// Each arrangement thumbnail's rect from the last Customize panel draw.
+    static THUMB_RECTS: std::cell::RefCell<Vec<(LastShotArrangement, egui::Rect)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub fn last_thumb_rects() -> Vec<(LastShotArrangement, egui::Rect)> {
+    THUMB_RECTS.with(|r| r.borrow().clone())
+}
+
 
 fn area_name(area: LastShotArea) -> &'static str {
     match area {
@@ -32,6 +44,8 @@ fn thumbnail(
     selected: bool,
 ) -> bool {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(74.0, 48.0), egui::Sense::hover());
+    #[cfg(test)]
+    THUMB_RECTS.with(|r| r.borrow_mut().push((arrangement, rect)));
     let response = ui.interact(
         rect,
         egui::Id::new(("ls_thumb", arrangement)),
@@ -214,6 +228,8 @@ pub fn panel(
 ) -> bool {
     let mut close = false;
     let mut changed: Option<LastShotLayout> = None;
+    #[cfg(test)]
+    THUMB_RECTS.with(|r| r.borrow_mut().clear());
     // The frame around this has its own margin: PANEL_W here would push the
     // right column past the window's edge.
     ui.set_width(ui.available_width());
@@ -230,26 +246,8 @@ pub fn panel(
         .id_salt("ls_customize")
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            // The Shot Optimizer's switch, at the top: everything below is
-            // the arrangement it then sits in. The same setting is the
-            // Video settings page's "Shot Optimizer" row.
-            let mut optimizer = ctx.get_settings().video.optimizer_enabled;
-            crate::ui::metric_picker::row(ui, |ui| {
-                if ui
-                    .checkbox(&mut optimizer, "Shot Optimizer")
-                    .on_hover_text(
-                        "Show the optimizer's rows in the Last Shot window. Pick \
-                         the area they go in below; with it off the window shows \
-                         what it showed before.",
-                    )
-                    .changed()
-                {
-                    ctx.update_settings(|s| s.video.optimizer_enabled = optimizer);
-                }
-            });
-            ui.add_space(6.0);
-            // The estimated flight line's switch, beside it: the same
-            // setting is the phone page's row.
+            // The estimated flight line's switch: the same setting is the
+            // phone page's row.
             let mut flight_line = ctx.get_settings().video.last_shot_flight_line;
             crate::ui::metric_picker::row(ui, |ui| {
                 if ui
@@ -300,6 +298,9 @@ pub fn panel(
             }
             if let Some(arrangement) = picked {
                 let mut updated = layout.clone();
+                if arrangement != layout.arrangement {
+                    updated.splits = crate::settings::LAST_SHOT_DEFAULT_SPLITS;
+                }
                 updated.arrangement = arrangement;
                 changed = Some(updated);
             }

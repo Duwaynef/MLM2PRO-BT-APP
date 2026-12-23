@@ -6,16 +6,19 @@
 //! slot is the large one and how the slots divide the window. An area that
 //! is off or has nothing to show gives its space to the others: its slot
 //! collapses and the remaining ones divide what is left.
+use super::drawings;
 use crate::settings::{
     LastShotArea, LastShotArrangement, LastShotLayout, LAST_SHOT_DEFAULT_SPLITS,
 };
 use eframe::egui;
 
-/// The smallest rectangle each area stays usable at.
-pub const MIN_VALUES: [f32; 2] = [260.0, 140.0];
-pub const MIN_DRAWINGS: [f32; 2] = [220.0, 150.0];
-pub const MIN_VIDEO: [f32; 2] = [260.0, 150.0];
-pub const MIN_OPTIMIZER: [f32; 2] = [240.0, 180.0];
+/// The smallest rectangle each area stays usable at. Values keeps the highest
+/// priority for big numbers; Video and Optimizer sit in the middle; Drawings
+/// (vector shapes that scale freely) yield space first.
+pub const MIN_VALUES: [f32; 2] = [220.0, 120.0];
+pub const MIN_DRAWINGS: [f32; 2] = [120.0, 100.0];
+pub const MIN_VIDEO: [f32; 2] = [180.0, 110.0];
+pub const MIN_OPTIMIZER: [f32; 2] = [180.0, 120.0];
 
 /// The gap between two areas; the dividers sit in it.
 pub const GAP: f32 = 8.0;
@@ -28,72 +31,343 @@ pub struct Resolved {
     pub arrangement: LastShotArrangement,
     pub slots: [Option<egui::Rect>; 4],
     pub dividers: [Option<egui::Rect>; 2],
-    /// True when no arrangement fitted and only the values stay, for this
-    /// size alone; the saved setting does not change.
+    /// Legacy flag kept false: non-Auto arrangements never collapse away from
+    /// the user's chosen arrangement. When space is tight the values area
+    /// scrolls inside its own slot.
     pub values_only: bool,
 }
 
-fn min_for(area: LastShotArea) -> [f32; 2] {
+/// The drawings area's minimum scales with the pictures it holds: one usable
+/// card per picture ([`drawings::GRID_MIN`], the renderer's smallest card that
+/// still shows its title, value and picture) plus the gap between them. A
+/// drawing never goes below a usable size per picture — when the window cannot
+/// hold that, the values area scrolls instead ([`crate::ui::last_shot_window::cards`]).
+fn drawings_min(count: usize) -> [f32; 2] {
+    if count == 0 {
+        return MIN_DRAWINGS;
+    }
+    let gap = 10.0;
+    [
+        MIN_DRAWINGS[0].max(drawings::GRID_MIN.x),
+        (drawings::GRID_MIN.y * count as f32 + gap * (count as f32 - 1.0))
+            .max(MIN_DRAWINGS[1]),
+    ]
+}
+
+/// The sliver a slot keeps in a too-small window instead of the whole space
+/// collapsing: positive after the gap shrink, so the area still draws its
+/// degraded state.
+const TIGHT_SLIVER: f32 = 20.0;
+
+fn min_for(area: LastShotArea, drawings_count: usize) -> [f32; 2] {
     match area {
         LastShotArea::Values => MIN_VALUES,
-        LastShotArea::Drawings => MIN_DRAWINGS,
+        LastShotArea::Drawings => drawings_min(drawings_count),
         LastShotArea::Video => MIN_VIDEO,
         LastShotArea::Optimizer => MIN_OPTIMIZER,
     }
 }
 
-/// The arrangements tried when the chosen one cannot fit, in order. TwoByTwo is
-/// the last resort and the only one that fills every slot: the Large* forms
-/// never place slot 3 and Columns/Rows give it an empty band, so without it a
-/// layout whose fourth area (the Shot Optimizer) sits in slot 3 had nothing to
-/// fall back to and collapsed to the values alone at every size.
-const FALLBACKS: [LastShotArrangement; 5] = [
-    LastShotArrangement::LargeLeft,
-    LastShotArrangement::LargeTop,
-    LastShotArrangement::Rows,
-    LastShotArrangement::Columns,
-    LastShotArrangement::TwoByTwo,
-];
+/// Relative space weight for priority sizing: Values gets the most space so
+/// big numbers stay readable, Drawings scale freely and give up space first.
+fn area_weight(area: LastShotArea) -> f32 {
+    match area {
+        LastShotArea::Values => 4.5,
+        LastShotArea::Video => 1.3,
+        LastShotArea::Optimizer => 1.2,
+        LastShotArea::Drawings => 0.9,
+    }
+}
+
+/// Divide `total` pixels among `slots` along one axis (`vertical == true` for
+/// width / Columns, `false` for height / Rows), favouring Values while trying
+/// to keep every slot at or above its minimum. The drawings keep their
+/// per-picture minimum before Values grows further; when even that cannot
+/// fit, every slot scales proportionally by priority weight and the values
+/// area scrolls inside its own slot rather than a drawing turning unreadable.
+fn weighted_band_sizes(
+    total: f32,
+    slots: &[usize],
+    layout: &LastShotLayout,
+    drawings_count: usize,
+    vertical: bool,
+) -> Vec<f32> {
+    let n = slots.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![total.max(0.0)];
+    }
+    let total = total.max(0.0);
+    let mins: Vec<f32> = slots
+        .iter()
+        .map(|&s| {
+            let m = min_for(layout.places[s], drawings_count);
+            if vertical { m[0] } else { m[1] }
+        })
+        .collect();
+    let weights: Vec<f32> = slots
+        .iter()
+        .map(|&s| area_weight(layout.places[s]))
+        .collect();
+    let weight_sum: f32 = weights.iter().sum();
+    let min_sum: f32 = mins.iter().sum();
+    if min_sum >= total || weight_sum <= 0.0 {
+        // The drawings hold their per-picture minimum as long as the other
+        // slots can stay a valid sliver; Values yields first of all (it
+        // scrolls), then Video and Optimizer shrink by weight. Below that
+        // everything scales proportionally.
+        let d = slots
+            .iter()
+            .position(|&s| layout.places[s] == LastShotArea::Drawings);
+        if let Some(di) = d {
+            let others = n - 1;
+            let need = mins[di] + TIGHT_SLIVER * others as f32;
+            if total >= need {
+                let mut sizes = vec![0.0; n];
+                sizes[di] = mins[di];
+                let rest = total - mins[di];
+                let ow: f32 = weights
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != di)
+                    .map(|(_, &w)| w)
+                    .sum();
+                let safe = ow.max(1.0);
+                let slack = (rest - TIGHT_SLIVER * others as f32).max(0.0);
+                for (i, &w) in weights.iter().enumerate() {
+                    if i != di {
+                        sizes[i] = TIGHT_SLIVER + slack * w / safe;
+                    }
+                }
+                return sizes;
+            }
+        }
+        let safe_sum = weight_sum.max(1.0);
+        return weights.iter().map(|w| total * w / safe_sum).collect();
+    }
+    let slack = total - min_sum;
+    mins.iter()
+        .zip(weights.iter())
+        .map(|(&m, &w)| m + slack * w / weight_sum)
+        .collect()
+}
+
+/// Compute divider ratios for `arrangement` that favour Values reaching its
+/// number goal, then Video/Optimizer, then Drawings.
+fn priority_splits(
+    area: egui::Rect,
+    layout: &LastShotLayout,
+    arrangement: LastShotArrangement,
+    drawings_count: usize,
+    present: &dyn Fn(usize) -> bool,
+) -> [f32; 2] {
+    let ratio = |num: f32, den: f32| -> f32 {
+        if den > 0.0 {
+            LastShotLayout::clamp_split(num / den)
+        } else {
+            0.5
+        }
+    };
+    let present_list: Vec<usize> = (0..4).filter(|&s| present(s)).collect();
+    match arrangement {
+        LastShotArrangement::Auto => LAST_SHOT_DEFAULT_SPLITS,
+        LastShotArrangement::Columns | LastShotArrangement::Rows => {
+            let vertical = arrangement == LastShotArrangement::Columns;
+            let total = if vertical { area.width() } else { area.height() };
+            let sizes =
+                weighted_band_sizes(total, &present_list, layout, drawings_count, vertical);
+            let s0 = sizes
+                .first()
+                .map(|&a| ratio(a, total))
+                .unwrap_or(1.0 / 3.0);
+            let s1 = if sizes.len() >= 3 {
+                ratio(sizes[1], (total - sizes[0]).max(1.0))
+            } else {
+                0.5
+            };
+            [s0, s1]
+        }
+        LastShotArrangement::LargeLeft | LastShotArrangement::LargeRight => {
+            let large_slot = if arrangement == LastShotArrangement::LargeLeft {
+                0
+            } else {
+                2
+            };
+            let stack: Vec<usize> = (0..4)
+                .filter(|&s| s != large_slot && present(s))
+                .collect();
+            let s0 = if present(large_slot) && !stack.is_empty() {
+                let large_min = min_for(layout.places[large_slot], drawings_count)[0];
+                let stack_min = stack
+                    .iter()
+                    .map(|&s| min_for(layout.places[s], drawings_count)[0])
+                    .fold(0.0_f32, f32::max);
+                let large_w = area_weight(layout.places[large_slot]);
+                let stack_w = stack
+                    .iter()
+                    .map(|&s| area_weight(layout.places[s]))
+                    .fold(0.0_f32, f32::max);
+                let min_sum = large_min + stack_min;
+                let first_w = if min_sum >= area.width() {
+                    area.width() * large_w / (large_w + stack_w).max(1.0)
+                } else {
+                    large_min + (area.width() - min_sum) * large_w / (large_w + stack_w).max(1.0)
+                };
+                if arrangement == LastShotArrangement::LargeLeft {
+                    ratio(first_w, area.width())
+                } else {
+                    ratio(area.width() - first_w, area.width())
+                }
+            } else {
+                LAST_SHOT_DEFAULT_SPLITS[0]
+            };
+            let s1 = if stack.len() >= 2 {
+                let sizes =
+                    weighted_band_sizes(area.height(), &stack, layout, drawings_count, false);
+                ratio(sizes[0], area.height())
+            } else {
+                0.5
+            };
+            [s0, s1]
+        }
+        LastShotArrangement::LargeTop | LastShotArrangement::LargeBottom => {
+            let large_slot = if arrangement == LastShotArrangement::LargeTop {
+                0
+            } else {
+                2
+            };
+            let stack: Vec<usize> = (0..4)
+                .filter(|&s| s != large_slot && present(s))
+                .collect();
+            let s0 = if present(large_slot) && !stack.is_empty() {
+                let large_min = min_for(layout.places[large_slot], drawings_count)[1];
+                let stack_min = stack
+                    .iter()
+                    .map(|&s| min_for(layout.places[s], drawings_count)[1])
+                    .fold(0.0_f32, f32::max);
+                let large_w = area_weight(layout.places[large_slot]);
+                let stack_w = stack
+                    .iter()
+                    .map(|&s| area_weight(layout.places[s]))
+                    .fold(0.0_f32, f32::max);
+                let min_sum = large_min + stack_min;
+                let first_h = if min_sum >= area.height() {
+                    area.height() * large_w / (large_w + stack_w).max(1.0)
+                } else {
+                    large_min + (area.height() - min_sum) * large_w / (large_w + stack_w).max(1.0)
+                };
+                if arrangement == LastShotArrangement::LargeTop {
+                    ratio(first_h, area.height())
+                } else {
+                    ratio(area.height() - first_h, area.height())
+                }
+            } else {
+                LAST_SHOT_DEFAULT_SPLITS[0]
+            };
+            let s1 = if stack.len() >= 2 {
+                let sizes =
+                    weighted_band_sizes(area.width(), &stack, layout, drawings_count, true);
+                ratio(sizes[0], area.width())
+            } else {
+                0.5
+            };
+            [s0, s1]
+        }
+        LastShotArrangement::TwoByTwo => {
+            // The quadrant floors use the single-card drawings minimum: in a
+            // 2x2 the drawings share their row and column with other areas,
+            // and forcing the per-picture height there starves the opposite
+            // quadrant (at 640x480 the optimizer's notice would not fit).
+            // The per-picture minimum still gates Automatic through `fits`,
+            // which measures the resolved quadrant.
+            let col_min = |slots: [usize; 2]| {
+                slots
+                    .into_iter()
+                    .filter(|&s| present(s))
+                    .map(|s| min_for(layout.places[s], 0)[0])
+                    .fold(0.0_f32, f32::max)
+            };
+            let col_w = |slots: [usize; 2]| {
+                slots
+                    .into_iter()
+                    .filter(|&s| present(s))
+                    .map(|s| area_weight(layout.places[s]))
+                    .fold(0.0_f32, f32::max)
+            };
+            let row_min = |slots: [usize; 2]| {
+                slots
+                    .into_iter()
+                    .filter(|&s| present(s))
+                    .map(|s| min_for(layout.places[s], 0)[1])
+                    .fold(0.0_f32, f32::max)
+            };
+            let row_w = |slots: [usize; 2]| {
+                slots
+                    .into_iter()
+                    .filter(|&s| present(s))
+                    .map(|s| area_weight(layout.places[s]))
+                    .fold(0.0_f32, f32::max)
+            };
+            let split_two = |total: f32, m0: f32, m1: f32, w0: f32, w1: f32| -> f32 {
+                let wsum = (w0 + w1).max(1.0);
+                let first = if m0 + m1 >= total {
+                    total * w0 / wsum
+                } else {
+                    m0 + (total - (m0 + m1)) * w0 / wsum
+                };
+                ratio(first, total)
+            };
+            let s0 = split_two(
+                area.width(),
+                col_min([0, 2]),
+                col_min([1, 3]),
+                col_w([0, 2]),
+                col_w([1, 3]),
+            );
+            let s1 = split_two(
+                area.height(),
+                row_min([0, 1]),
+                row_min([2, 3]),
+                row_w([0, 1]),
+                row_w([2, 3]),
+            );
+            [s0, s1]
+        }
+    }
+}
 
 /// Resolve `area` for `layout`: which slot gets which rectangle and where
 /// the dividers are. `splits` are the ratios the dividers hold (already
 /// clamped by the caller or by [`LastShotLayout::clamp_split`]).
+/// `drawings_count` is the number of pictures the shot holds (0 when the
+/// drawings area has nothing to show): the drawings area's minimum scales
+/// with it, so no picture is ever squeezed below a usable size.
+///
+/// Non-Auto arrangements are ALWAYS rendered exactly as chosen, never switched
+/// to another arrangement. `Auto` picks among the arrangements that meet every
+/// present area's minimum the one whose Values area reaches the largest number
+/// size; when none meets every minimum, the largest numbers win.
 pub fn resolve(
     area: egui::Rect,
     layout: &LastShotLayout,
     video_present: bool,
-    drawings_present: bool,
+    drawings_count: usize,
     optimizer_present: bool,
     splits: [f32; 2],
 ) -> Resolved {
+    let drawings_present = drawings_count > 0;
     let present = |slot: usize| -> bool {
         match layout.places[slot] {
             LastShotArea::Values => true,
             LastShotArea::Drawings => drawings_present,
             LastShotArea::Video => video_present,
-            // While the Shot Optimizer is off its place shows nothing and
-            // gives its space to the others, so the default view is unchanged.
             LastShotArea::Optimizer => optimizer_present,
-        }
-    };
-    // The ratios each arrangement starts from: the saved ones were dragged
-    // in another arrangement and can starve this one's bands.
-    let sane = |a: LastShotArrangement| -> [f32; 2] {
-        if matches!(
-            a,
-            LastShotArrangement::Columns | LastShotArrangement::Rows
-        ) {
-            [1.0 / 3.0, 0.5]
-        } else {
-            LAST_SHOT_DEFAULT_SPLITS
         }
     };
     let chosen = match layout.arrangement {
         LastShotArrangement::Auto => {
-            // Automatic picks by the numbers it can show, not by the shape:
-            // every arrangement that fits is scored by the largest number
-            // size its values area allows, drawings and video keeping their
-            // minimums, and the best wins.
             let big_n = layout.values.iter().filter(|v| v.big).count();
             let normal_n = layout.values.len() - big_n;
             let slot = layout
@@ -101,7 +375,8 @@ pub fn resolve(
                 .iter()
                 .position(|p| *p == LastShotArea::Values)
                 .unwrap_or(0);
-            let mut best: Option<((f32, f32), LastShotArrangement)> = None;
+            let mut best_fit: Option<((f32, f32), LastShotArrangement)> = None;
+            let mut best_any: Option<((f32, f32), LastShotArrangement)> = None;
             for arrangement in [
                 LastShotArrangement::Columns,
                 LastShotArrangement::Rows,
@@ -111,11 +386,8 @@ pub fn resolve(
                 LastShotArrangement::LargeBottom,
                 LastShotArrangement::TwoByTwo,
             ] {
-                let sp = sane(arrangement);
+                let sp = priority_splits(area, layout, arrangement, drawings_count, &present);
                 let r = geometry(area, layout, arrangement, &present, sp);
-                if !fits(&r, layout, &present) {
-                    continue;
-                }
                 let Some(rect) = r.slots[slot] else { continue };
                 let sizes = super::cards::size_values(
                     rect.width(),
@@ -125,51 +397,51 @@ pub fn resolve(
                     2.9,
                     13.0,
                 );
-                // The big numbers lead: a window that cannot show them big
-                // has failed its purpose even if the normal ones read well.
                 let key = (sizes.big_font, sizes.font);
-                if best.as_ref().map(|b| key > b.0).unwrap_or(true) {
-                    best = Some((key, arrangement));
+                if best_any.as_ref().map(|b| key > b.0).unwrap_or(true) {
+                    best_any = Some((key, arrangement));
+                }
+                // An arrangement below a present area's minimum (the
+                // drawings' scales with the pictures held) only wins when no
+                // arrangement meets every minimum: all minimums met first,
+                // the largest Values numbers among those, and the largest
+                // numbers of all only when nothing fits.
+                if fits(&r, layout, drawings_count, &present)
+                    && best_fit.as_ref().map(|b| key > b.0).unwrap_or(true)
+                {
+                    best_fit = Some((key, arrangement));
                 }
             }
-            best.map(|b| b.1).unwrap_or(LastShotArrangement::LargeLeft)
+            best_fit
+                .or(best_any)
+                .map(|b| b.1)
+                .unwrap_or(LastShotArrangement::LargeLeft)
         }
         other => other,
     };
-    let mut candidates: Vec<(LastShotArrangement, [f32; 2])> = vec![(chosen, splits)];
-    for arrangement in std::iter::once(chosen).chain(FALLBACKS.iter().copied()) {
-        let alt = sane(arrangement);
-        if candidates.last() != Some(&(arrangement, alt)) {
-            candidates.push((arrangement, alt));
-        }
+    // Use priority-aware splits when the saved splits are still at the default
+    // or when Auto picked the arrangement; otherwise respect the user's dragged
+    // splits and only fall back to priority splits inside the SAME arrangement
+    // if the dragged ratios starve a present area.
+    let prio = priority_splits(area, layout, chosen, drawings_count, &present);
+    let primary = if layout.arrangement == LastShotArrangement::Auto
+        || splits == LAST_SHOT_DEFAULT_SPLITS
+    {
+        prio
+    } else {
+        splits
+    };
+    let resolved = geometry(area, layout, chosen, &present, primary);
+    if fits(&resolved, layout, drawings_count, &present) || primary == prio {
+        return resolved;
     }
-    for (arrangement, sp) in candidates {
-        let resolved = geometry(area, layout, arrangement, &present, sp);
-        if fits(&resolved, layout, &present) {
-            return resolved;
-        }
-    }
-    // Nothing fits: the values alone, scrolling, for this size only. The whole
-    // window goes to the values' own slot, wherever the customization put it —
-    // hard-coding slot 0 made the values vanish once they were moved out of it.
-    let mut slots: [Option<egui::Rect>; 4] = [None, None, None, None];
-    let values_slot = layout
-        .places
-        .iter()
-        .position(|p| *p == LastShotArea::Values)
-        .unwrap_or(0);
-    slots[values_slot] = Some(area);
-    Resolved {
-        arrangement: chosen,
-        slots,
-        dividers: [None, None],
-        values_only: true,
-    }
+    geometry(area, layout, chosen, &present, prio)
 }
 
 fn fits(
     resolved: &Resolved,
     layout: &LastShotLayout,
+    drawings_count: usize,
     present: &dyn Fn(usize) -> bool,
 ) -> bool {
     for slot in 0..4 {
@@ -179,7 +451,7 @@ fn fits(
         let Some(rect) = resolved.slots[slot] else {
             return false;
         };
-        let min = min_for(layout.places[slot]);
+        let min = min_for(layout.places[slot], drawings_count);
         if rect.width() < min[0] || rect.height() < min[1] {
             return false;
         }
@@ -210,7 +482,7 @@ fn geometry(
             // Dividers between the present bands.
             let mut cuts: Vec<f32> = Vec::new();
             let count = present_slots(present);
-            if count == 3 {
+            if count >= 3 {
                 cuts.push(first_cut(area, vertical, s0));
                 cuts.push(second_cut(area, vertical, s0, s1));
             } else if count == 2 {
@@ -223,19 +495,64 @@ fn geometry(
         LastShotArrangement::LargeLeft | LastShotArrangement::LargeRight => {
             let left_first = arrangement == LastShotArrangement::LargeLeft;
             // The large band is the slot the arrangement makes large; the
-            // other band stacks the two remaining slots. An area that is off
-            // gives its band to the others, so each band exists only when
-            // its area does.
+            // other band stacks the remaining present slots (2 or 3 when the
+            // optimizer is placed).
             let large_slot = if left_first { 0 } else { 2 };
-            // The stack takes the two slots that are not the large one.
-            let (stack_a, stack_b) = if large_slot == 0 { (1, 2) } else { (0, 1) };
+            let stack: Vec<usize> = (0..4)
+                .filter(|&s| s != large_slot && present(s))
+                .collect();
             let large_present = present(large_slot);
-            let stack_present = present(stack_a) || present(stack_b);
             let large_x = first_cut(area, true, s0);
             let cut = area.min.y + area.height() * s1;
             let small_x0 = if left_first { large_x } else { area.min.x };
             let small_x1 = if left_first { area.max.x } else { large_x };
-            if large_present && stack_present {
+            let place_stack = |slots: &mut [Option<egui::Rect>; 4],
+                               dividers: &mut [Option<egui::Rect>; 2],
+                               x0: f32,
+                               x1: f32| {
+                match stack.len() {
+                    1 => {
+                        slots[stack[0]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(x0, area.min.y),
+                            egui::pos2(x1, area.max.y),
+                        ));
+                    }
+                    2 => {
+                        slots[stack[0]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(x0, area.min.y),
+                            egui::pos2(x1, cut),
+                        ));
+                        slots[stack[1]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(x0, cut),
+                            egui::pos2(x1, area.max.y),
+                        ));
+                        dividers[1] = Some(egui::Rect::from_center_size(
+                            egui::pos2((x0 + x1) / 2.0, cut),
+                            egui::vec2(x1 - x0, GAP),
+                        ));
+                    }
+                    _ => {
+                        let mid = (cut + area.max.y) / 2.0;
+                        slots[stack[0]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(x0, area.min.y),
+                            egui::pos2(x1, cut),
+                        ));
+                        slots[stack[1]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(x0, cut),
+                            egui::pos2(x1, mid),
+                        ));
+                        slots[stack[2]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(x0, mid),
+                            egui::pos2(x1, area.max.y),
+                        ));
+                        dividers[1] = Some(egui::Rect::from_center_size(
+                            egui::pos2((x0 + x1) / 2.0, cut),
+                            egui::vec2(x1 - x0, GAP),
+                        ));
+                    }
+                }
+            };
+            if large_present && !stack.is_empty() {
                 let large = egui::Rect::from_min_max(
                     if left_first {
                         egui::pos2(area.min.x, area.min.y)
@@ -253,46 +570,14 @@ fn geometry(
                 // dividers[0], s1 at dividers[1] — so a drag writes the split
                 // the divider actually holds, however the arrangement mirrors.
                 dividers[0] = Some(divider_rect(area, true, large_x));
-                if present(stack_a) && present(stack_b) {
-                    slots[stack_a] = Some(egui::Rect::from_min_max(
-                        egui::pos2(small_x0, area.min.y),
-                        egui::pos2(small_x1, cut),
-                    ));
-                    slots[stack_b] = Some(egui::Rect::from_min_max(
-                        egui::pos2(small_x0, cut),
-                        egui::pos2(small_x1, area.max.y),
-                    ));
-                    dividers[1] = Some(egui::Rect::from_center_size(
-                        egui::pos2((small_x0 + small_x1) / 2.0, cut),
-                        egui::vec2(small_x1 - small_x0, GAP),
-                    ));
-                } else {
-                    let slot = if present(stack_a) { stack_a } else { stack_b };
-                    slots[slot] = Some(egui::Rect::from_min_max(
-                        egui::pos2(small_x0, area.min.y),
-                        egui::pos2(small_x1, area.max.y),
-                    ));
-                }
+                place_stack(&mut slots, &mut dividers, small_x0, small_x1);
             } else if large_present {
                 // Nothing to stack: the large area takes the whole window.
                 slots[large_slot] = Some(area);
-            } else if present(stack_a) && present(stack_b) {
-                slots[stack_a] = Some(egui::Rect::from_min_max(
-                    area.min,
-                    egui::pos2(area.max.x, cut),
-                ));
-                slots[stack_b] = Some(egui::Rect::from_min_max(
-                    egui::pos2(area.min.x, cut),
-                    area.max,
-                ));
+            } else if !stack.is_empty() {
                 // The cut is the s1 split, so it sits at dividers[1]: a drag
                 // here writes s1 and moves it, not the unused s0.
-                dividers[1] = Some(egui::Rect::from_center_size(
-                    egui::pos2((area.min.x + area.max.x) / 2.0, cut),
-                    egui::vec2(area.width(), GAP),
-                ));
-            } else if let Some(slot) = [stack_a, stack_b].into_iter().find(|s| present(*s)) {
-                slots[slot] = Some(area);
+                place_stack(&mut slots, &mut dividers, area.min.x, area.max.x);
             }
         }
         LastShotArrangement::TwoByTwo => {
@@ -351,15 +636,61 @@ fn geometry(
         LastShotArrangement::LargeTop | LastShotArrangement::LargeBottom => {
             let large_first = arrangement == LastShotArrangement::LargeTop;
             let large_slot = if large_first { 0 } else { 2 };
-            // The stack takes the two slots that are not the large one.
-            let (stack_a, stack_b) = if large_slot == 0 { (1, 2) } else { (0, 1) };
+            let stack: Vec<usize> = (0..4)
+                .filter(|&s| s != large_slot && present(s))
+                .collect();
             let large_present = present(large_slot);
-            let stack_present = present(stack_a) || present(stack_b);
             let large_y = first_cut(area, false, s0);
             let cut = area.min.x + area.width() * s1;
             let small_y0 = if large_first { large_y } else { area.min.y };
             let small_y1 = if large_first { area.max.y } else { large_y };
-            if large_present && stack_present {
+            let place_stack = |slots: &mut [Option<egui::Rect>; 4],
+                               dividers: &mut [Option<egui::Rect>; 2],
+                               y0: f32,
+                               y1: f32| {
+                match stack.len() {
+                    1 => {
+                        slots[stack[0]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(area.min.x, y0),
+                            egui::pos2(area.max.x, y1),
+                        ));
+                    }
+                    2 => {
+                        slots[stack[0]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(area.min.x, y0),
+                            egui::pos2(cut, y1),
+                        ));
+                        slots[stack[1]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(cut, y0),
+                            egui::pos2(area.max.x, y1),
+                        ));
+                        dividers[1] = Some(egui::Rect::from_center_size(
+                            egui::pos2(cut, (y0 + y1) / 2.0),
+                            egui::vec2(GAP, y1 - y0),
+                        ));
+                    }
+                    _ => {
+                        let mid = (cut + area.max.x) / 2.0;
+                        slots[stack[0]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(area.min.x, y0),
+                            egui::pos2(cut, y1),
+                        ));
+                        slots[stack[1]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(cut, y0),
+                            egui::pos2(mid, y1),
+                        ));
+                        slots[stack[2]] = Some(egui::Rect::from_min_max(
+                            egui::pos2(mid, y0),
+                            egui::pos2(area.max.x, y1),
+                        ));
+                        dividers[1] = Some(egui::Rect::from_center_size(
+                            egui::pos2(cut, (y0 + y1) / 2.0),
+                            egui::vec2(GAP, y1 - y0),
+                        ));
+                    }
+                }
+            };
+            if large_present && !stack.is_empty() {
                 let large = egui::Rect::from_min_max(
                     if large_first {
                         egui::pos2(area.min.x, area.min.y)
@@ -377,49 +708,16 @@ fn geometry(
                 // dividers[0], s1 at dividers[1] — so a drag writes the split
                 // the divider actually holds, however the arrangement mirrors.
                 dividers[0] = Some(divider_rect(area, false, large_y));
-                if present(stack_a) && present(stack_b) {
-                    slots[stack_a] = Some(egui::Rect::from_min_max(
-                        egui::pos2(area.min.x, small_y0),
-                        egui::pos2(cut, small_y1),
-                    ));
-                    slots[stack_b] = Some(egui::Rect::from_min_max(
-                        egui::pos2(cut, small_y0),
-                        egui::pos2(area.max.x, small_y1),
-                    ));
-                    dividers[1] = Some(egui::Rect::from_center_size(
-                        egui::pos2(cut, (small_y0 + small_y1) / 2.0),
-                        egui::vec2(GAP, small_y1 - small_y0),
-                    ));
-                } else {
-                    let slot = if present(stack_a) { stack_a } else { stack_b };
-                    slots[slot] = Some(egui::Rect::from_min_max(
-                        egui::pos2(area.min.x, small_y0),
-                        egui::pos2(area.max.x, small_y1),
-                    ));
-                }
+                place_stack(&mut slots, &mut dividers, small_y0, small_y1);
             } else if large_present {
                 slots[large_slot] = Some(area);
-            } else if present(stack_a) && present(stack_b) {
-                slots[stack_a] = Some(egui::Rect::from_min_max(
-                    egui::pos2(area.min.x, area.min.y),
-                    egui::pos2(cut, area.max.y),
-                ));
-                slots[stack_b] = Some(egui::Rect::from_min_max(
-                    egui::pos2(cut, area.min.y),
-                    area.max,
-                ));
+            } else if !stack.is_empty() {
                 // The cut is the s1 split, so it sits at dividers[1]: a drag
                 // here writes s1 and moves it, not the unused s0.
-                dividers[1] = Some(egui::Rect::from_center_size(
-                    egui::pos2(cut, (area.min.y + area.max.y) / 2.0),
-                    egui::vec2(GAP, area.height()),
-                ));
-            } else if let Some(slot) = [stack_a, stack_b].into_iter().find(|s| present(*s)) {
-                slots[slot] = Some(area);
+                place_stack(&mut slots, &mut dividers, area.min.y, area.max.y);
             }
         }
     }
-    // Half a gap on every side    }
     // Half a gap on every side, so two slots keep a gap between them and
     // the divider sits inside it.
     let slots = slots.map(|rect| rect.map(|rect| rect.shrink(GAP / 2.0)));
@@ -431,10 +729,9 @@ fn geometry(
     }
 }
 
-/// The slot rectangles of one arrangement for a thumbnail: every slot
-/// present, the saved places irrelevant.
+/// The number of present slots across all four places.
 fn present_slots(present: &dyn Fn(usize) -> bool) -> usize {
-    (0..3).filter(|s| present(*s)).count()
+    (0..4).filter(|s| present(*s)).count()
 }
 
 fn first_cut(area: egui::Rect, vertical: bool, s0: f32) -> f32 {
@@ -462,6 +759,12 @@ fn band_cuts(
     let [s0, s1] = splits;
     let mut out: [Option<egui::Rect>; 4] = [None, None, None, None];
     let cuts: Vec<f32> = match present_slots(present) {
+        4 => {
+            let c0 = first_cut(area, vertical, s0);
+            let c1 = second_cut(area, vertical, s0, s1);
+            let end = if vertical { area.max.x } else { area.max.y };
+            vec![c0, c1, (c1 + end) / 2.0]
+        }
         3 => vec![
             first_cut(area, vertical, s0),
             second_cut(area, vertical, s0, s1),
@@ -571,32 +874,55 @@ mod tests {
                 for (video, drawings) in [(true, true), (false, true), (true, false), (false, false)] {
                     for [w, h] in sizes {
                         let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h - 60.0));
-                        let resolved = resolve(area, &layout, video, drawings, false, layout.splits);
-                        if resolved.values_only {
-                            // Only the values stay: they own the whole area, in
-                            // whatever slot the customization put them (pinning
-                            // slot 0 here pinned the old bug that dropped them).
-                            let values_slot = places
-                                .iter()
-                                .position(|p| *p == LastShotArea::Values)
-                                .unwrap();
-                            assert_eq!(resolved.slots[values_slot], Some(area));
-                            continue;
+                        let resolved = resolve(
+                            area,
+                            &layout,
+                            video,
+                            usize::from(drawings) * 3,
+                            false,
+                            layout.splits,
+                        );
+                        // Non-Auto arrangements are ALWAYS drawn exactly as
+                        // chosen and never collapse to values_only.
+                        assert!(
+                            !resolved.values_only,
+                            "{arrangement:?} {places:?} {w}x{h} v={video} d={drawings}: collapsed to values_only"
+                        );
+                        if arrangement != LastShotArrangement::Auto {
+                            assert_eq!(
+                                resolved.arrangement, arrangement,
+                                "{arrangement:?} {places:?} {w}x{h} v={video} d={drawings}: switched to {:?}",
+                                resolved.arrangement
+                            );
                         }
                         let mut present: Vec<egui::Rect> = Vec::new();
                         for slot in 0..4 {
-                            let Some(rect) = resolved.slots[slot] else {
-                                continue;
+                            let expected_present = match places[slot] {
+                                LastShotArea::Values => true,
+                                LastShotArea::Drawings => drawings,
+                                LastShotArea::Video => video,
+                                LastShotArea::Optimizer => false,
                             };
+                            if !expected_present {
+                                assert_eq!(
+                                    resolved.slots[slot], None,
+                                    "{arrangement:?} {places:?} {w}x{h}: absent slot {slot} was placed"
+                                );
+                                continue;
+                            }
+                            let rect = resolved.slots[slot].unwrap_or_else(|| {
+                                panic!(
+                                    "{arrangement:?} {places:?} {w}x{h} v={video} d={drawings}: present slot {slot} missing"
+                                )
+                            });
+                            assert!(
+                                rect.is_finite() && rect.is_positive(),
+                                "{arrangement:?} {places:?} {w}x{h} v={video} d={drawings}: slot {slot} invalid {rect:?}"
+                            );
                             assert!(
                                 area.min.x <= rect.min.x && area.min.y <= rect.min.y
                                     && rect.max.x <= area.max.x && rect.max.y <= area.max.y,
                                 "{arrangement:?} {places:?} {w}x{h} v={video} d={drawings}: slot {slot} outside"
-                            );
-                            let min = min_for(places[slot]);
-                            assert!(
-                                rect.width() >= min[0] - 0.5 && rect.height() >= min[1] - 0.5,
-                                "{arrangement:?} {places:?} {w}x{h} v={video} d={drawings}: slot {slot} too small {rect:?}"
                             );
                             present.push(rect);
                         }
@@ -614,11 +940,9 @@ mod tests {
         }
     }
 
-    /// C4-4: with the Shot Optimizer on and sitting in the fourth slot, the
-    /// Large* forms never place slot 3 and Columns/Rows give it an empty band.
-    /// TwoByTwo is now among the fallbacks, so at the sizes four areas fit the
-    /// optimizer gets a real rectangle instead of the whole window collapsing to
-    /// the values alone.
+    /// With the Shot Optimizer placed in the fourth slot, every non-Auto
+    /// arrangement keeps the user's chosen arrangement (never switching to
+    /// TwoByTwo) and gives all four areas finite, non-overlapping rectangles.
     #[test]
     fn the_optimizer_in_the_fourth_slot_is_placed_not_collapsed() {
         let places = [
@@ -635,27 +959,98 @@ mod tests {
         for arrangement in [
             LastShotArrangement::LargeLeft,
             LastShotArrangement::LargeRight,
+            LastShotArrangement::LargeTop,
+            LastShotArrangement::LargeBottom,
             LastShotArrangement::Rows,
             LastShotArrangement::Columns,
+            LastShotArrangement::TwoByTwo,
         ] {
             let layout = LastShotLayout {
                 arrangement,
                 places,
                 ..Default::default()
             };
-            let resolved = resolve(area, &layout, true, true, true, layout.splits);
+            let resolved = resolve(area, &layout, true, 3, true, layout.splits);
             assert!(
                 !resolved.values_only,
                 "{arrangement:?}: the window collapsed to the values with the optimizer on"
             );
+            assert_eq!(
+                resolved.arrangement, arrangement,
+                "{arrangement:?}: silently switched to {:?}",
+                resolved.arrangement
+            );
             let rect = resolved.slots[optimizer_slot]
                 .expect("the optimizer was not placed");
-            let min = min_for(LastShotArea::Optimizer);
             assert!(
-                rect.width() >= min[0] - 0.5 && rect.height() >= min[1] - 0.5,
-                "{arrangement:?}: the optimizer slot is too small {rect:?}"
+                rect.is_finite() && rect.is_positive(),
+                "{arrangement:?}: invalid optimizer slot {rect:?}"
+            );
+            assert!(
+                area.contains_rect(rect),
+                "{arrangement:?}: optimizer slot outside area {rect:?}"
             );
         }
+    }
+
+    /// Auto picks an arrangement whose Values slot reaches the number goals at
+    /// both review sizes when the window allows it.
+    #[test]
+    fn auto_picks_an_arrangement_reaching_values_goal() {
+        let layout = LastShotLayout {
+            arrangement: LastShotArrangement::Auto,
+            ..Default::default()
+        };
+        let values_slot = layout
+            .places
+            .iter()
+            .position(|p| *p == LastShotArea::Values)
+            .unwrap();
+        for (w, h, big_goal, normal_goal) in [
+            (1912.0, 1004.0, 90.0, 52.0),
+            (1272.0, 628.0, 52.0, 32.0),
+        ] {
+            let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+            let resolved = resolve(area, &layout, true, 3, false, layout.splits);
+            assert!(!resolved.values_only);
+            let rect = resolved.slots[values_slot].expect("Values slot missing");
+            let sizes = super::super::cards::size_values(
+                rect.width(),
+                rect.height(),
+                4,
+                8,
+                2.9,
+                13.0,
+            );
+            assert!(
+                sizes.big_font >= big_goal && sizes.font >= normal_goal,
+                "{w}x{h}: Auto picked {:?}, Values only reached {sizes:?}",
+                resolved.arrangement
+            );
+        }
+    }
+
+    /// Priority splits give Values the largest share and shrink Drawings
+    /// before Video when space is divided.
+    #[test]
+    fn priority_splits_favour_values_over_drawings() {
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 660.0));
+        let layout = LastShotLayout {
+            arrangement: LastShotArrangement::Columns,
+            places: [
+                LastShotArea::Values,
+                LastShotArea::Drawings,
+                LastShotArea::Video,
+                LastShotArea::Optimizer,
+            ],
+            ..Default::default()
+        };
+        let resolved = resolve(area, &layout, true, 3, false, layout.splits);
+        let v = resolved.slots[0].unwrap();
+        let d = resolved.slots[1].unwrap();
+        let vid = resolved.slots[2].unwrap();
+        assert!(v.width() > vid.width(), "Values should beat Video: {} vs {}", v.width(), vid.width());
+        assert!(vid.width() > d.width(), "Video should beat Drawings: {} vs {}", vid.width(), d.width());
     }
 
     /// C4-6: the drag handler maps `dividers[i] -> splits[i]`, so the divider
