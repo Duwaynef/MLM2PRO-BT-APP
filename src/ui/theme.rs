@@ -1735,6 +1735,7 @@ pub fn show_window(
     } else {
         super::window_chrome::sub_window_hide_title_bar(parent_ctx, viewport_id, first)
     };
+    super::window_chrome::mark_sub_window_shown(parent_ctx, viewport_id);
     let builder =
         super::window_chrome::main_viewport(builder, hide_title_bar).with_transparent(false);
     if first {

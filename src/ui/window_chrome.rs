@@ -60,6 +60,58 @@ fn sub_window_hide_id(viewport_id: egui::ViewportId) -> egui::Id {
     viewport_id.0.with("chrome_hide_title_bar")
 }
 
+/// The latched sub-window viewports of this frame, in latch order.
+fn latched_ids_key() -> egui::Id {
+    egui::Id::new("chrome_hide_latched_ids")
+}
+
+/// The sub-window viewports shown in the current frame.
+fn shown_this_frame_key() -> egui::Id {
+    egui::Id::new("chrome_hide_shown_ids")
+}
+
+/// Record that a sub-window's viewport was shown this frame, so the
+/// end-of-frame sweep knows which latches are still alive.
+pub fn mark_sub_window_shown(parent_ctx: &egui::Context, viewport_id: egui::ViewportId) {
+    parent_ctx.data_mut(|d| {
+        let mut shown: Vec<egui::Id> = d.get_temp(shown_this_frame_key()).unwrap_or_default();
+        if !shown.contains(&viewport_id.0) {
+            shown.push(viewport_id.0);
+        }
+        d.insert_temp(shown_this_frame_key(), shown);
+    });
+}
+
+/// Forget a frame's start: the shown list is rebuilt while the frame draws.
+pub fn begin_hide_title_bar_sweep(parent_ctx: &egui::Context) {
+    parent_ctx
+        .data_mut(|d| d.remove::<Vec<egui::Id>>(shown_this_frame_key()));
+}
+
+/// Clear the hide-title-bar latch of every sub-window that was not shown in
+/// this frame. Every close path ends here — the window's own Close button, a
+/// programmatic state close, a crashed body — so a later reopen always picks
+/// up the current setting instead of a stale latch. Call once per frame,
+/// after the sub-windows have drawn.
+pub fn sweep_closed_sub_windows(parent_ctx: &egui::Context) {
+    let shown: Vec<egui::Id> = parent_ctx
+        .data(|d| d.get_temp(shown_this_frame_key()).unwrap_or_default());
+    let latched: Vec<egui::Id> = parent_ctx
+        .data(|d| d.get_temp(latched_ids_key()).unwrap_or_default());
+    let keep: Vec<egui::Id> = latched
+        .iter()
+        .filter(|id| shown.contains(id))
+        .cloned()
+        .collect();
+    parent_ctx.data_mut(|d| d.insert_temp(latched_ids_key(), keep));
+    for id in &latched {
+        if !shown.contains(id) {
+            parent_ctx
+                .data_mut(|d| d.remove::<bool>(sub_window_hide_id(egui::ViewportId(*id))));
+        }
+    }
+}
+
 /// Record the live "Hide the title bar" setting so newly opened sub-windows
 /// honour it immediately.
 pub fn set_hide_title_bar(ctx: &egui::Context, hide: bool) {
@@ -83,7 +135,14 @@ pub fn sub_window_hide_title_bar(
     let key = sub_window_hide_id(viewport_id);
     if first {
         let live = hide_title_bar_live(parent_ctx);
-        parent_ctx.data_mut(|d| d.insert_temp(key, live));
+        parent_ctx.data_mut(|d| {
+            d.insert_temp(key, live);
+            let mut latched: Vec<egui::Id> = d.get_temp(latched_ids_key()).unwrap_or_default();
+            if !latched.contains(&viewport_id.0) {
+                latched.push(viewport_id.0);
+            }
+            d.insert_temp(latched_ids_key(), latched);
+        });
         live
     } else {
         parent_ctx

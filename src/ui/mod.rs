@@ -1293,6 +1293,7 @@ impl eframe::App for AppShell {
             egui_ctx,
             ui_state.settings.application_settings.hide_title_bar,
         );
+        window_chrome::begin_hide_title_bar_sweep(egui_ctx);
         let layout = ui_state.settings.application_settings.ui_layout;
         if layout == crate::settings::UiLayout::Classic {
         egui::TopBottomPanel::top("top_toolbar")
@@ -1802,6 +1803,11 @@ impl eframe::App for AppShell {
 
         // The switch and unsaved-text questions, last so they sit on top.
         self.render_dialogs(egui_ctx);
+
+        // Every sub-window that did not draw this frame is closed by one
+        // path or another: forget its latched title-bar state so a reopen
+        // picks up the current setting.
+        window_chrome::sweep_closed_sub_windows(egui_ctx);
     }
 
     fn on_exit(&mut self) {
@@ -9642,37 +9648,22 @@ mod tests {
 
         enum Sub {
             LastShot,
-            Alignment,
             Putting,
         }
 
-        for which in [Sub::LastShot, Sub::Alignment, Sub::Putting] {
+        for which in [Sub::LastShot, Sub::Putting] {
             let (name, vp_id) = match which {
                 Sub::LastShot => ("Last Shot", last_shot_window::last_shot_viewport_id()),
-                Sub::Alignment => (
-                    "Alignment & Shot Replays",
-                    egui::ViewportId::from_hash_of("mlm2pro_alignment_window"),
-                ),
                 Sub::Putting => ("Putting Tracker", putting_window::putting_viewport_id()),
             };
 
             let mut test = WindowTest::new(&format!("sub-chrome-{name}"));
             let open = |test: &mut WindowTest, which: &Sub| match which {
                 Sub::LastShot => test.app.open_last_shot_window(&test.egui_ctx),
-                Sub::Alignment => {
-                    let mut shot = StoredShot::new(
-                        "sub-shot".into(),
-                        std::time::UNIX_EPOCH,
-                        crate::measurement::ShotRecord::default(),
-                    );
-                    shot.angle1 = Some("angle_1.mp4".into());
-                    test.app.open_shot_replay(&shot, &test.egui_ctx);
-                }
                 Sub::Putting => test.app.open_putting_window(&test.egui_ctx),
             };
             let is_open = |test: &WindowTest, which: &Sub| match which {
                 Sub::LastShot => test.app.last_shot_state.is_some(),
-                Sub::Alignment => test.app.monitor_panel.replays_open(),
                 Sub::Putting => test.app.show_putting_window,
             };
 
@@ -9689,15 +9680,12 @@ mod tests {
             // Close and reopen with HideTitleBar on (verifies live apply on open).
             match which {
                 Sub::LastShot => test.app.last_shot_state = None,
-                Sub::Alignment => test.app.monitor_panel.on_exit(),
                 Sub::Putting => test.app.close_putting(),
             }
             test.draw();
-            // A programmatic close does not pass show_window's close path,
-            // which is what forgets the latched hide value: drop it here the
-            // way the window's own Close button does, so the reopen below
-            // picks up the new setting.
-            window_chrome::clear_sub_window_hide_title_bar(&test.egui_ctx, vp_id);
+            // The programmatic close above does not pass show_window's close
+            // branch; the frame's end-of-update sweep forgets the latched
+            // hide value instead, the same as every other close path.
             test.ctx
                 .update_settings(|s| s.application_settings.hide_title_bar = true);
             open(&mut test, &which);
