@@ -595,21 +595,58 @@ pub(in crate::ui) fn hero_numbers(
 
 
 
-/// The big stats' tiles: `(label, value, unit)` items as cards, `cols` to a
-/// row, each row exactly `tile_h` tall so the caller can hand the area the
-/// height left after the heroes and fill it to the bottom. `value_size` is
-/// the number's size.
+/// The big stats' tiles: `(label, value, unit)` items as cards, one width for
+/// all of them — the widest item's content at the number's size — and as many
+/// equal tiles as the width holds, the rows sharing the height the caller
+/// left after the heroes (`remaining_h`) so the area fills to its bottom.
+/// `value_size` is the number's size. Returns the tiles' rectangles.
 pub(in crate::ui) fn kpi_tiles(
     ui: &mut egui::Ui,
     items: &[(&str, &str, &str)],
-    cols: usize,
     value_size: f32,
-    tile_h: f32,
+    remaining_h: f32,
 ) -> Vec<egui::Rect> {
     let palette = theme::Palette::of(ui.ctx());
     let gap = 8.0;
-    let cols = cols.max(1);
-    let width = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
+    // One width for all the tiles: the widest content, label or number row,
+    // inside the card's margins.
+    let width = ui
+        .fonts(|f| {
+            items
+                .iter()
+                .map(|(label, value, unit)| {
+                    let l = f
+                        .layout_no_wrap(
+                            (*label).to_string(),
+                            egui::FontId::proportional(12.0),
+                            palette.muted,
+                        )
+                        .size()
+                        .x;
+                    let v = f
+                        .layout_no_wrap(
+                            (*value).to_string(),
+                            egui::FontId::proportional(value_size),
+                            palette.muted,
+                        )
+                        .size()
+                        .x;
+                    let u = f
+                        .layout_no_wrap(
+                            (*unit).to_string(),
+                            egui::FontId::proportional(12.0),
+                            palette.muted,
+                        )
+                        .size()
+                        .x;
+                    l.max(v + 3.0 + u) + 20.0
+                })
+                .fold(0.0, f32::max)
+        })
+        .max(40.0);
+    let cols = (((ui.available_width() + gap) / (width + gap)).floor() as usize).clamp(1, 10);
+    let rows = items.len().div_ceil(cols);
+    let tile_h = (remaining_h / rows as f32).max(44.0);
     // One fixed rect per tile, and the card painted on that exact rect: a
     // frame drawn around content-sized minimums steps every tile of a row to
     // its own top and height (the content decides them), while these two make

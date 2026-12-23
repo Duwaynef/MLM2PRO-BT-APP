@@ -6813,6 +6813,7 @@ fn the_last_shot_tiles_size_sets_spacing_and_type_together() {
     struct Measured {
         per_row: usize,
         tile_h: f32,
+        tile_w: f32,
         gap_x: f32,
         gap_y: f32,
         pad_top: f32,
@@ -6856,10 +6857,20 @@ fn the_last_shot_tiles_size_sets_spacing_and_type_together() {
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
             .expect("the panel's rect");
         let right = row_sorted.last().unwrap().max.x;
+        // One width for every tile of the row, as the packing promises.
+        for r in row.iter() {
+            assert!(
+                (r.width() - row[0].width()).abs() < 1.0,
+                "tiles differ in width {:?} vs {:?}",
+                r.width(),
+                row[0].width()
+            );
+        }
         let palette = theme::Palette::of(&test.egui_ctx);
         Measured {
             per_row: row.len(),
             tile_h: ball.height(),
+            tile_w: row[0].width(),
             gap_x,
             gap_y,
             pad_top: label.rect.min.y - ball.min.y,
@@ -6923,10 +6934,10 @@ fn the_last_shot_tiles_size_sets_spacing_and_type_together() {
         // The value is the focus: the biggest text of the tile, near its font.
         assert!(m.value_h > m.label_h * 1.1, "{density:?} value {} vs label {}", m.value_h, m.label_h);
         assert!(m.value_h >= look.value * 0.7, "{density:?} value text {} for font {}", m.value_h, look.value);
-        // The tiles fill the row: at most one gap empty at its right.
-        let margin_left = 12.0;
+        // The leftover stays at the row's end: at most one tile's width plus
+        // its gap empty at the right, or another tile would have fit.
         assert!(
-            m.right_gap <= margin_left + look.gap + 1.5,
+            m.right_gap <= m.tile_w + look.gap + 1.5,
             "{density:?}: {} empty at the right of the first row",
             m.right_gap
         );
@@ -7087,12 +7098,12 @@ fn sample_metric(id: crate::ui::shot_metrics::MetricId) -> crate::ui::shot_metri
     }
 }
 
-/// The Home Last Shot tiles pack at their own content: as many as fit in the
-/// row, none wider than 1.3x its content, the leftover at the row's end —
-/// in both forms (the one-row slim bar and the open panel's rows) and at
-/// every width, with the "+N" counting what the row could not hold.
+/// The Home Last Shot tiles share one width — the widest content shown — in
+/// both forms (the one-row slim bar and the open panel's rows) and at every
+/// width: as many equal tiles as the row holds, the leftover at its end, and
+/// the "+N" counting what the row could not hold.
 #[test]
-fn the_home_tiles_pack_at_their_content_and_never_stretch_far() {
+fn the_home_tiles_share_one_width_from_the_widest_shown() {
     use crate::settings::HomeDensity;
     use crate::ui::last_shot_window::cards;
     use crate::ui::replay_stats::Sizing;
@@ -7111,11 +7122,26 @@ fn the_home_tiles_pack_at_their_content_and_never_stretch_far() {
                         crate::ui::replay_stats::metric_card(*id, Some(sample_metric(*id)))
                     })
                     .collect();
-                // The one-row form: as many as fit, at 2000 px at least the
-                // whole default set's head.
+                let gap = sizing.gap();
+                let widest = cards
+                    .iter()
+                    .map(|c| {
+                        crate::ui::replay_stats::card_content_width(ui, c, true, sizing)
+                            .max(crate::ui::replay_stats::TILE_MIN_W)
+                    })
+                    .fold(0.0, f32::max);
+                // The one-row form: every tile the widest content's width,
+                // as many as fit, the rest behind the "+N".
                 let (rows, _) =
                     crate::ui::replay_stats::pack(ui, &cards, true, 2000.0, true, sizing);
                 assert_eq!(rows.len(), 1);
+                let per_row = (((2000.0 + gap) / (widest + gap)).floor() as usize).max(1);
+                assert_eq!(
+                    rows[0].len(),
+                    per_row.min(cards.len()),
+                    "{density:?} at 2000: the row holds {}",
+                    rows[0].len()
+                );
                 if density == HomeDensity::Compact {
                     assert!(
                         rows[0].len() >= 8,
@@ -7123,61 +7149,50 @@ fn the_home_tiles_pack_at_their_content_and_never_stretch_far() {
                         rows[0].len()
                     );
                 }
-                for (i, w) in &rows[0] {
-                    let content =
-                        crate::ui::replay_stats::card_content_width(ui, &cards[*i], true, sizing);
+                for (_, w) in &rows[0] {
                     assert!(
-                        *w <= 1.3 * content + 0.5,
-                        "{density:?}: a tile is {:.0} px around {:.0} px of content",
-                        w,
-                        content
+                        (w - widest).abs() < 1.0,
+                        "{density:?}: a tile is {w} px, the widest shown is {widest}"
                     );
                 }
                 // The "+N" counts what the row could not hold.
                 let hidden =
                     crate::ui::replay_stats::overflow_cards(ui, &cards, 2000.0, true, sizing);
                 assert_eq!(hidden, cards.len() - rows[0].len());
-                // The open panel's rows: every row content-sized the same
-                // way, and narrower widths hold fewer, never clipped.
+                // The open panel's rows: one width everywhere, floor-fit rows
+                // that never overflow, and narrower widths hold fewer.
+                let widest_full = cards
+                    .iter()
+                    .map(|c| {
+                        crate::ui::replay_stats::card_content_width(ui, c, false, sizing)
+                            .max(crate::ui::replay_stats::TILE_MIN_W)
+                    })
+                    .fold(0.0, f32::max);
                 for width in [1920.0, 1280.0, 960.0] {
                     let (rows, _) =
                         crate::ui::replay_stats::pack(ui, &cards, false, width, false, sizing);
-                    let held: usize = rows.iter().map(|row| row.len()).sum();
-                    assert!(held >= rows[0].len(), "the rows hold {held} of {}", cards.len());
-                    for row in &rows {
-                        let used: f32 = row.iter().map(|(_, w)| *w).sum::<f32>()
-                            + (row.len() as f32 - 1.0).max(0.0) * cards::TileLook::of(density).gap;
-                        assert!(used <= width + 0.5, "{density:?} at {width}: the row overflows");
-                        for (i, w) in row {
-                            let content = crate::ui::replay_stats::card_content_width(
-                                ui,
-                                &cards[*i],
-                                false,
-                                sizing,
-                            );
+                    let per_row = (((width + gap) / (widest_full + gap)).floor() as usize).max(1);
+                    let mut held = 0;
+                    for (ri, row) in rows.iter().enumerate() {
+                        let want = per_row.min(cards.len() - held);
+                        assert_eq!(
+                            row.len(),
+                            want,
+                            "{density:?} at {width}: row {ri} holds {}",
+                            row.len()
+                        );
+                        for (_, w) in row {
                             assert!(
-                                *w <= 1.3 * content + 0.5,
-                                "{density:?} at {width}: a tile is {:.0} px around {:.0} px",
-                                w,
-                                content
+                                (w - widest_full).abs() < 1.0,
+                                "{density:?} at {width}: a tile is {w} px, the widest shown is {widest_full}"
                             );
                         }
+                        let used =
+                            row.len() as f32 * widest_full + (row.len() as f32 - 1.0).max(0.0) * gap;
+                        assert!(used <= width + 0.5, "{density:?} at {width}: the row overflows");
+                        held += row.len();
                     }
-                    if width < 1920.0 && density == HomeDensity::Compact {
-                        let one_row = crate::ui::replay_stats::pack(
-                            ui,
-                            &cards,
-                            true,
-                            width,
-                            true,
-                            sizing,
-                        )
-                        .0;
-                        assert!(
-                            one_row[0].len() < rows[0].len() || rows[0].len() == cards.len(),
-                            "{density:?} at {width}: the slim row holds more than the open one"
-                        );
-                    }
+                    assert_eq!(held, cards.len(), "{density:?} at {width}: every value drawn");
                 }
             });
         });
@@ -7205,10 +7220,23 @@ fn the_home_slim_row_draws_content_sized_tiles() {
         .map(|(c, _)| c)
         .collect();
     assert!(!rects.is_empty(), "the slim row draws tiles");
-    // The row: the tiles sharing the first line of tops.
+    // The row: the tiles sharing the first line of tops, all one width.
     let first_y = rects.iter().map(|r| r.min.y).fold(f32::MAX, f32::min);
-    let held = rects.iter().filter(|r| (r.min.y - first_y).abs() < 1.0).count();
-    assert!(held >= 8, "the slim row holds {held} of the default values");
+    let row: Vec<egui::Rect> = rects
+        .iter()
+        .copied()
+        .filter(|r| (r.min.y - first_y).abs() < 1.0)
+        .collect();
+    assert!(!row.is_empty(), "the slim row draws tiles");
+    for r in &row[1..] {
+        assert!(
+            (r.width() - row[0].width()).abs() < 1.0,
+            "the slim row's tiles differ in width {:?} vs {:?}",
+            r.width(),
+            row[0].width()
+        );
+    }
+    assert!(row.len() >= 6, "the slim row holds {row:?}");
 }
 
 /// The Customize popups' Done sits in the title row at the top right, right
@@ -7564,6 +7592,23 @@ fn the_cockpit_big_stats_fill_their_area_and_skip_unticked() {
             used > 0.85,
             "{w}x{h}: the big stats area is only {:.0}% used (rect {rect:?} cards={drawn_rects:?})",
             used * 100.0
+        );
+        // The tiles share one width, like the Home panel's: the first
+        // rectangle is the hero block, the rest the equal tiles.
+        let tiles = &drawn_rects[1..];
+        assert!(!tiles.is_empty(), "{w}x{h}: the tiles draw");
+        for t in &tiles[1..] {
+            assert!(
+                (t.width() - tiles[0].width()).abs() < 1.0,
+                "{w}x{h}: tiles differ in width {:?} vs {:?}",
+                t.width(),
+                tiles[0].width()
+            );
+        }
+        let row0 = tiles.iter().filter(|t| (t.min.y - tiles[0].min.y).abs() < 1.0).count();
+        assert!(
+            row0 as f32 * tiles[0].width() <= rect.width() + 0.5,
+            "{w}x{h}: the first row overflows"
         );
     }
 }

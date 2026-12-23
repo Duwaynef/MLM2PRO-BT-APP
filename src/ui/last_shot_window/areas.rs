@@ -76,21 +76,10 @@ pub fn big_stats(
     if rest.is_empty() {
         return;
     }
-    // The tiles fill the height left after the heroes: rows as tall as the
-    // room allows (never under the readable 44), and enough columns that the
-    // rows fit it — a wide area stays a few wide rows, a short one widens
-    // before it ever leaves an empty band or clips.
+    // The tiles fill the height left after the heroes; kpi_tiles picks the
+    // one equal width from the widest tile and the rows that follow from it.
     let remaining = (rect.height() - hero_h - 6.0).max(0.0);
-    let rows_fit = ((remaining / 44.0).floor() as usize).max(1);
-    let mut cols = ((width / 150.0).floor() as usize).clamp(2, 6);
-    if rest.len() > rows_fit * cols {
-        cols = rest.len().div_ceil(rows_fit).clamp(cols, 10);
-    }
-    let rows = rest.len().div_ceil(cols);
-    let tile_h = (remaining / rows as f32).max(44.0);
-    // The L2 Values rule: a roomier area takes a larger number, so the tall
-    // cards hold a readable figure instead of a small one adrift.
-    let value_size = (tile_h * 0.35).clamp(20.0, 56.0);
+    let value_size = if size == HeroSize::Giant { 30.0 } else { 20.0 };
     let items: Vec<(&str, String, String)> = rest
         .iter()
         .map(|id| {
@@ -105,7 +94,7 @@ pub fn big_stats(
         .iter()
         .map(|(l, v, u)| (*l, v.as_str(), u.as_str()))
         .collect();
-    let rects = layouts::kpi_tiles(ui, &borrowed, cols, value_size, tile_h);
+    let rects = layouts::kpi_tiles(ui, &borrowed, value_size, remaining);
     #[cfg(test)]
     BIG_STATS_RECTS.with(|r| r.borrow_mut().extend(rects));
     #[cfg(not(test))]

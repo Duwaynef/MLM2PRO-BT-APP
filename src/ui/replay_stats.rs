@@ -550,12 +550,8 @@ fn card_sizes(ui: &mut egui::Ui, card: &StatCard, slim: bool, sizing: Sizing) ->
     }
 }
 
-/// A Home tile never grows past this multiple of its own content width: the
-/// leftover of a row goes to more tiles, never into giant ones with empty
-/// interiors.
-const TILE_MAX_STRETCH: f32 = 1.3;
 /// The narrowest a Home tile gets, however little its content measures.
-const TILE_MIN_W: f32 = 96.0;
+pub(crate) const TILE_MIN_W: f32 = 96.0;
 
 /// What one Home tile's content measures at the size's fonts: the value the
 /// shot carries — or the widest value the stat can carry when the shot lacks
@@ -586,11 +582,11 @@ pub(crate) fn card_content_width(
 /// The replay band ([`Sizing::Scale`]) packs even columns stretched evenly
 /// over the width at the widest value each stat can carry, as it always has —
 /// its height and its "+N" never depend on the shot. The Home Last Shot tiles
-/// ([`Sizing::Tile`]) pack each tile at its own content width — the value it
-/// draws — as many as fit in the row, the row's leftover spread over them but
-/// never past [`TILE_MAX_STRETCH`] of a tile's content, and whatever is left
-/// over at the row's end: no tile is ever a wide frame around a small
-/// number, and the leftover goes to more tiles, not into wider ones.
+/// ([`Sizing::Tile`]) give every tile the SAME width — the widest content of
+/// the tiles shown, after the auto-hide — and pack as many of those equal
+/// tiles as the row holds; whatever the row leaves over stays at its end,
+/// never widening a tile past the widest value. Recomputed whenever the
+/// shown values change.
 ///
 /// The rows are (index, width) pairs; `one_row` keeps a single row — the
 /// cards that do not fit are what the "+N" counts; otherwise the cards fall
@@ -614,43 +610,21 @@ pub(crate) fn pack(
         })
         .collect();
     match sizing {
-        // The Home tiles: greedy rows of content-width tiles.
+        // The Home tiles: one width for all of them — the widest content
+        // shown — and as many equal tiles as the row holds, the leftover at
+        // the row's end.
         Sizing::Tile(_) => {
-            let widths: Vec<f32> = cards
+            let tile_w = cards
                 .iter()
                 .map(|card| card_content_width(ui, card, slim, sizing).max(TILE_MIN_W))
-                .collect();
+                .fold(0.0, f32::max);
+            let per_row = (((width + gap) / (tile_w + gap)).floor() as usize).max(1);
             let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
             let mut next = 0;
             while next < cards.len() {
-                let mut used = 0.0;
-                let mut take: Vec<(usize, f32)> = Vec::new();
-                while next < cards.len() {
-                    let need = if take.is_empty() {
-                        widths[next]
-                    } else {
-                        used + gap + widths[next]
-                    };
-                    if need > width + 0.01 {
-                        break;
-                    }
-                    used = need;
-                    take.push((next, widths[next]));
-                    next += 1;
-                }
-                if take.is_empty() {
-                    // One tile wider than the whole row: it takes the row.
-                    take.push((next, width));
-                    next += 1;
-                }
-                // The row's leftover, spread evenly but capped: a tile never
-                // grows past the stretch cap, and what is left stays at the
-                // row's end.
-                let share = (width - used).max(0.0) / take.len() as f32;
-                for (_, w) in take.iter_mut() {
-                    *w += share.min((TILE_MAX_STRETCH - 1.0) * *w);
-                }
-                rows.push(take);
+                let end = (next + per_row).min(cards.len());
+                rows.push((next..end).map(|index| (index, tile_w)).collect());
+                next = end;
                 if one_row {
                     break;
                 }
@@ -764,21 +738,15 @@ pub(crate) fn overflow_cards(
 ) -> usize {
     let gap = sizing.gap();
     match sizing {
-        // The Home tiles count the greedy content-width row their own
-        // [`pack`] makes, at the values the tiles draw.
+        // The Home tiles count the equal-width row their own [`pack`] makes:
+        // as many of the widest content's width as the row holds.
         Sizing::Tile(_) => {
-            let mut used = 0.0;
-            let mut held = 0;
-            for card in cards {
-                let w = card_content_width(ui, card, slim, sizing).max(TILE_MIN_W);
-                let need = if held == 0 { w } else { used + gap + w };
-                if need > width + 0.01 {
-                    break;
-                }
-                used = need;
-                held += 1;
-            }
-            cards.len().saturating_sub(held)
+            let tile_w = cards
+                .iter()
+                .map(|card| card_content_width(ui, card, slim, sizing).max(TILE_MIN_W))
+                .fold(0.0, f32::max);
+            let per_row = (((width + gap) / (tile_w + gap)).floor() as usize).max(1);
+            cards.len().saturating_sub(per_row.min(cards.len()))
         }
         Sizing::Scale(_) => {
             let min_need = cards
