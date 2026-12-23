@@ -59,7 +59,7 @@ use self::theme::brand::KOFI_BLUE;
 pub const MIN_MAIN_SIZE: [f32; 2] = [960.0, 560.0];
 
 /// The second video of a shot comes a few seconds after the first — the
-/// garage logs of 18 Dec 2026 show it 3, 3, 4, 8 and 8 s after the first.
+/// test logs of 18 Dec 2026 show it 3, 3, 4, 8 and 8 s after the first.
 /// Do not wait longer than this for one that may never come.
 const VIDEO_WAIT: Duration = Duration::from_secs(15);
 

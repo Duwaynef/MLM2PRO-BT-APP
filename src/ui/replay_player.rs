@@ -4314,7 +4314,7 @@ mod tests {
     /// CPU they take — with every window still, one playing and all three
     /// playing — and how much an impact-size encode slows down while the
     /// decoders run. Run with `MLM2PRO_MEASURE_DIR` pointing at a `shots/`
-    /// folder (a copy of the garage shots); ignored by default so the suite
+    /// folder (a copy of the test shots); ignored by default so the suite
     /// stays offline and hardware-free.
     #[test]
     #[ignore]

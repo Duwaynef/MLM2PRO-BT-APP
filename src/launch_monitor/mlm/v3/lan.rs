@@ -799,9 +799,9 @@ pub(crate) fn auth_commands(profile: Option<&LinkProfile>) -> Vec<AuthCommand> {
             });
         }
     }
-    // The factory null licence: the vendor app's built-in keys, encrypted
-    // under the licence's own comm key — and, for the firmware that wants
-    // the unencrypted form, the same keys as plain JSON.
+    // The factory null licence: the keys every unit accepts for first setup,
+    // encrypted under the licence's own comm key — and, for the firmware that
+    // wants the unencrypted form, the same keys as plain JSON.
     if let Ok(licence) = ids::factory_null_licence() {
         if let Some(key) = decode_key(&licence.comm_key) {
             commands.push(AuthCommand {

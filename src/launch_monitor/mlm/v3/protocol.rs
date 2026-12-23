@@ -594,7 +594,7 @@ fn text(data: &Value, key: &str) -> Option<String> {
 }
 
 /// A shot. Covers both known field sets: the 25 the vendor app reads and the
-/// 29 of its native library. Speeds are in m/s, angles in degrees, spin in
+/// 29 seen on the wire. Speeds are in m/s, angles in degrees, spin in
 /// RPM and distances in meters.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[allow(dead_code)] // Some are only logged.

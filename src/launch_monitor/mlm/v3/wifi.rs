@@ -63,7 +63,7 @@ pub enum JoinOutcome {
 }
 
 impl JoinOutcome {
-    /// The vendor app's names for the join error codes.
+    /// The advice shown for the join error codes.
     pub fn advice(code: i32) -> &'static str {
         match code {
             14 => "The unit rejected the encryption key it was sent. It may have been re-keyed \

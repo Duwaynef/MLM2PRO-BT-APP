@@ -4,8 +4,7 @@
 //! (`2207:0019 "rk3xxx"`): the MLM2PRO is the DHCP server and gateway of its
 //! own `192.168.36.0/24` link at [`USB_DEVICE_IP`], and serves the same
 //! FW 4.x data-plane ports as Wi-Fi mode (`:53560` CurveZMQ seed, `:32501`
-//! RDC, `:64646`/`:64660` file transfer). See the `mlm2pro-usb` research
-//! skill (`research/.agents/mlm2pro_usb/`) for the full forensic write-up.
+//! RDC, `:64646`/`:64660` file transfer).
 //!
 //! Detection is address-based: when this computer holds an IPv4 inside the
 //! unit's subnet, the USB link is up and the unit is at [`USB_DEVICE_IP`].

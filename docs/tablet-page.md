@@ -179,7 +179,7 @@ tiles and shot rows follow it live. The computer's own lists — the Last Shot
 window's values, the two Home cards' values and size — stay in the sections
 above, keep editing the computer, and say "On the computer" in their notes.
 Measured data and monitor-driven state stay shared; only the display is
-each device's own. Pictures in `research/design-mockups/phone-layout/`.
+each device's own.
 
 ## Choosing How The Home Cards Are Shown
 

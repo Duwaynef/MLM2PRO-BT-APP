@@ -344,7 +344,7 @@ pub fn lock_for_tests() -> std::sync::MutexGuard<'static, ()> {
 
 /// The hardware decoder this platform names explicitly, so `ffmpeg` never
 /// has to probe for one. `-hwaccel auto` walks every decoder it can find and
-/// costs about 1.7 s of start-up per process on the garage PC (impact clip
+/// costs about 1.7 s of start-up per process on a Windows test machine (impact clip
 /// first frame 44 ms software against 1774 ms with `auto`, swing 276 against
 /// 1729 ms), where the explicit `d3d11va` comes up in about 74 ms. macOS
 /// names `videotoolbox` the same way. On Linux the measured fastest reliable

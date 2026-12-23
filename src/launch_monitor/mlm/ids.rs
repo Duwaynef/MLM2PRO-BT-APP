@@ -86,7 +86,7 @@ pub fn default_web_api_url() -> &'static str {
 // The factory null licence (MLM2XPRO)
 // ---------------------------------------------------------------------------
 
-/// The factory null licence: the built-in keys every unit accepts for first setup,
+/// The factory null licence: the keys every unit accepts for first setup,
 /// before any cloud licence. All five values are stored scrambled (hex
 /// encoded) like every embedded value here; [`factory_null_licence`] is the
 /// only way to materialise them and nothing ever logs them.

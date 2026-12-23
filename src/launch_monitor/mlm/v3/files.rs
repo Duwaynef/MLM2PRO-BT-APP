@@ -3,7 +3,7 @@
 //! download with the MLM2PRO's chunk code -> shot clips.
 //!
 //! The unit announces a file with `{FileType, DeviceFilePath, ShotNumber,
-//! Data: {Fps, ShotFrame}}`. File types are the vendor app's: 1 = RIF, 2 =
+//! Data: {Fps, ShotFrame}}`. File types: 1 = RIF, 2 =
 //! swing video (Shot Vision), 3 = impact video (Impact Vision). Swing and
 //! impact videos become shot clips through the same
 //! [`ShotClipSource`](crate::video::ShotClipSource) the MLM2PRO uses, so they

@@ -521,8 +521,8 @@ pub(crate) mod tests {
         server.await.unwrap();
     }
 
-    /// A unit that answers with only the 41-byte key stride, as the vendor
-    /// library's `getServerKey` reads it.
+    /// A unit that answers with only the 41-byte key stride, as the unit's
+    /// key fetch reads it.
     #[tokio::test]
     async fn the_v3_fetch_accepts_a_41_byte_reply() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

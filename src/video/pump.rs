@@ -1656,7 +1656,7 @@ mod tests {
     /// branch without the quiet child). The Windows child is a 31 s
     /// `Start-Sleep` in powershell — quiet on stdout, piped like before;
     /// `cmd` is forbidden by the external-open scan and `sleep` is quiet by
-    /// itself. The Windows-native check is the garage PC's `cargo test`;
+    /// itself. The Windows-native check is a Windows test machine's `cargo test`;
     /// this test passed there and in repeated local runs after the change.
     ///
     /// Nothing is waited for on the wall clock: the launch is gated by the
