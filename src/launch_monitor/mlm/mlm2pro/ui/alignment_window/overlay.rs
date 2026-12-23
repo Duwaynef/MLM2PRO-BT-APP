@@ -384,6 +384,8 @@ mod tests {
         let sample = BallPositionSample {
             x1,
             x2,
+            align_x: None,
+            align_y: None,
             rs: [(832, 500), (1168, 500), (1168, 900), (832, 900)],
             rs_present: true,
             rs_narrow: Some([(700, 560), (836, 560), (836, 840), (700, 840)]),

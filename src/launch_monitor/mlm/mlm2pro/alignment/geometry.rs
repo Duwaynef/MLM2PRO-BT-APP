@@ -51,6 +51,11 @@ pub struct BallPositionSample {
     pub x1: i32,
     /// `x2` — RS player-pan line edge, sensor units.
     pub x2: i32,
+    /// FW 6 `alignX1`/`alignX2`: the Impact camera's own x line, in GS
+    /// (480×640) space. Kept as the unit sent it; never used for the Shot pan.
+    pub align_x: Option<(i32, i32)>,
+    /// FW 6 `alignY1`/`alignY2` (GS space), as sent.
+    pub align_y: Option<(i32, i32)>,
     /// `(rx1,ry1) … (rx4,ry4)` in wire order, sensor units (0..1536, 0..1440)
     /// for the RS Ball Data ring.
     pub rs: [(i32, i32); 4],
@@ -75,6 +80,14 @@ pub struct BallPositionSample {
     /// `9045 BallAlignmentData.zeroDirectionAngle`.
     pub zero_direction_angle: Option<f64>,
 }
+
+/// Width of the decoded Shot Vision stream (`768x720`). FW 6 sends the RS
+/// quads (`rx/ry`, `narrowrx/ry`) in that stream's pixel space, FW 4 in the
+/// 1536×1440 sensor space: FW 6 values are scaled by
+/// `RS_SENSOR_W / FW6_RS_STREAM_W` so the drawing code sees one space.
+/// Evidence: same unit and placement, FW 4 `rx3/rx4` 923/1010 and FW 6
+/// 463/504; the tester's FW 6 unit reports a 768x720 Shot stream.
+pub const FW6_RS_STREAM_W: i32 = 768;
 
 const RS_QUAD_KEYS: [(&str, &str); 4] = [
     ("rx1", "ry1"),
@@ -135,13 +148,42 @@ pub fn parse_ball_position_sample(value: &Value) -> Option<BallPositionSample> {
     };
     let x1 = parse_i32_field(data, "x1");
     let x2 = parse_i32_field(data, "x2");
+    let (ax1, ax2) = (
+        parse_i32_field(data, "alignX1"),
+        parse_i32_field(data, "alignX2"),
+    );
+    let (ay1, ay2) = (
+        parse_i32_field(data, "alignY1"),
+        parse_i32_field(data, "alignY2"),
+    );
+    // FW 6 style: `alignX/Y` instead of `x1/x2/y1/y2`.
+    let fw6 = x1.is_none() && x2.is_none() && (ax1.is_some() || ax2.is_some());
+    let mut rs = rs;
+    let mut rs_narrow = quad_keys(data, &RS_NARROW_QUAD_KEYS);
+    let (mut x1, mut x2) = (x1, x2);
+    if fw6 {
+        let k = RS_SENSOR_W / FW6_RS_STREAM_W;
+        let up = |q: &mut [(i32, i32); 4]| q.iter_mut().for_each(|p| *p = (p.0 * k, p.1 * k));
+        if rs_present {
+            up(&mut rs);
+            // The Shot pan follows the quad's bottom midpoint (the centre line).
+            let mid = rs_center_line_x_of(&rs);
+            x1 = Some(mid);
+            x2 = Some(mid);
+        }
+        if let Some(q) = rs_narrow.as_mut() {
+            up(q);
+        }
+    }
     let tilt = extract_raw_tilt_fields(data);
     let sample = BallPositionSample {
         x1: x1.unwrap_or(0),
         x2: x2.unwrap_or(0),
+        align_x: ax1.zip(ax2),
+        align_y: ay1.zip(ay2),
         rs,
         rs_present,
-        rs_narrow: quad_keys(data, &RS_NARROW_QUAD_KEYS),
+        rs_narrow,
         gs: quad_keys(data, &GS_QUAD_KEYS),
         gs_narrow: quad_keys(data, &GS_NARROW_QUAD_KEYS),
         tilt_angle_status: tilt.status_raw,
@@ -158,7 +200,9 @@ pub fn parse_ball_position_sample(value: &Value) -> Option<BallPositionSample> {
         || sample.tilt_angle_status_score.is_some()
         || sample.is_device_placed.is_some()
         || x1.is_some()
-        || x2.is_some();
+        || x2.is_some()
+        || ax1.is_some()
+        || ax2.is_some();
     meaningful.then_some(sample)
 }
 
@@ -168,7 +212,11 @@ pub type SensorSegment = ((i32, i32), (i32, i32));
 /// RS centre line x (sensor units): `(rx4 + rx3) / 2` with integer division
 /// (truncation toward zero). Points 3+4 are the ring's x-anchors.
 pub fn rs_center_line_x(sample: &BallPositionSample) -> i32 {
-    ((i64::from(sample.rs[3].0) + i64::from(sample.rs[2].0)) / 2) as i32
+    rs_center_line_x_of(&sample.rs)
+}
+
+fn rs_center_line_x_of(rs: &[(i32, i32); 4]) -> i32 {
+    ((i64::from(rs[3].0) + i64::from(rs[2].0)) / 2) as i32
 }
 
 /// GS centre line x (sensor units): requires both `gsrx1` and `gsrx2` present,
