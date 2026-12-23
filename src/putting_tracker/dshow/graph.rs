@@ -34,9 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
-use windows::core::{
-    w, implement, interface, IUnknown, IUnknown_Vtbl, BOOL, GUID, HRESULT, Interface,
-};
+use windows::core::{w, implement, interface, IUnknown, IUnknown_Vtbl, GUID, HRESULT, Interface};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, E_NOTIMPL};
 use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows::Win32::Media::DirectShow::{
@@ -66,11 +64,13 @@ const CLSID_NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_0060
 const MEDIASUBTYPE_Y800: GUID = GUID::from_u128(0x30303859_0000_0010_800000aa00389b71);
 
 /// The qedit Sample Grabber's `ISampleGrabber` (qedit.h): IUnknown, then the
-/// seven methods below.
+/// seven methods below. The `BOOL` parameters are C ints, declared as `i32` —
+/// the windows crate's `BOOL` is a newtype, and the two are the same in the
+/// ABI either way.
 #[interface("6b652fff-11fe-4fce-92ad-0266b5d7c78f")]
 pub unsafe trait ISampleGrabber: IUnknown {
     /// `TRUE` stops the graph after the first sample; `FALSE` keeps it running.
-    unsafe fn SetOneShot(&self, ones_shot: BOOL) -> HRESULT;
+    unsafe fn SetOneShot(&self, ones_shot: i32) -> HRESULT;
     /// The media type the grabber prefers. A null format block asks for the
     /// subtype alone and lets the graph negotiate the rest.
     unsafe fn SetMediaType(&self, pmt: *const AM_MEDIA_TYPE) -> HRESULT;
@@ -78,7 +78,7 @@ pub unsafe trait ISampleGrabber: IUnknown {
     /// [`delete_media_type`].
     unsafe fn GetConnectedMediaType(&self, ppmt: *mut *mut AM_MEDIA_TYPE) -> HRESULT;
     /// `TRUE` hands the callback whole sample buffers instead of samples.
-    unsafe fn SetBufferSamples(&self, buffer_them: BOOL) -> HRESULT;
+    unsafe fn SetBufferSamples(&self, buffer_them: i32) -> HRESULT;
     unsafe fn GetCurrentBuffer(&self, pbuffersize: *mut i32, pbbuffer: *mut u8) -> HRESULT;
     unsafe fn GetCurrentSample(&self, ppsample: *mut *mut c_void) -> HRESULT;
     /// Registers the callback; `1` selects `BufferCB`. The grabber keeps the
@@ -160,9 +160,10 @@ pub fn enumerate() -> Result<Vec<DshowDevice>, String> {
     }
     .map_err(|e| format!("the system device enumerator is unavailable: {e}"))?;
     let mut monikers: Option<IEnumMoniker> = None;
-    enum_dev
-        .CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut monikers, 0)
-        .map_err(|e| format!("the video input device category cannot be enumerated: {e}"))?;
+    unsafe {
+        enum_dev.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut monikers, 0)
+    }
+    .map_err(|e| format!("the video input device category cannot be enumerated: {e}"))?;
     // An empty category comes back as no enumerator at all: no cameras.
     let Some(monikers) = monikers else {
         return Ok(Vec::new());
@@ -186,9 +187,10 @@ pub fn enumerate() -> Result<Vec<DshowDevice>, String> {
 
 /// The `FriendlyName` and `DevicePath` of a device moniker.
 fn properties_of(moniker: &IMoniker) -> Result<(String, String), String> {
-    let props: IPropertyBag = moniker
-        .BindToStorage::<Option<&IBindCtx>, Option<&IMoniker>, IPropertyBag>(None, None)
-        .map_err(|e| format!("a video input device's properties cannot be read: {e}"))?;
+    let props: IPropertyBag = unsafe {
+        moniker.BindToStorage::<Option<&IBindCtx>, Option<&IMoniker>, IPropertyBag>(None, None)
+    }
+    .map_err(|e| format!("a video input device's properties cannot be read: {e}"))?;
     let name = read_string(&props, "FriendlyName")?;
     // Some filters do not report a DevicePath; an empty one is fine.
     let path = read_string(&props, "DevicePath").unwrap_or_default();
@@ -228,9 +230,10 @@ fn bind_source(device: &DshowDevice) -> Result<IBaseFilter, String> {
     }
     .map_err(|e| format!("the system device enumerator is unavailable: {e}"))?;
     let mut monikers: Option<IEnumMoniker> = None;
-    enum_dev
-        .CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut monikers, 0)
-        .map_err(|e| format!("the video input devices cannot be enumerated: {e}"))?;
+    unsafe {
+        enum_dev.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut monikers, 0)
+    }
+    .map_err(|e| format!("the video input devices cannot be enumerated: {e}"))?;
     let Some(monikers) = monikers else {
         return Err(format!("{} is no longer connected", device.name));
     };
@@ -247,9 +250,10 @@ fn bind_source(device: &DshowDevice) -> Result<IBaseFilter, String> {
         if !same_device(&name, &path, device) {
             continue;
         }
-        return moniker
-            .BindToObject::<Option<&IBindCtx>, Option<&IMoniker>, IBaseFilter>(None, None)
-            .map_err(|e| format!("{} cannot be opened: {e}", device.name));
+        return unsafe {
+            moniker.BindToObject::<Option<&IBindCtx>, Option<&IMoniker>, IBaseFilter>(None, None)
+        }
+        .map_err(|e| format!("{} cannot be opened: {e}", device.name));
     }
     Err(format!("{} is no longer connected", device.name))
 }
@@ -309,7 +313,7 @@ impl ISampleGrabberCB_Impl for FrameSink_Impl {
             return HRESULT(0); // A damaged frame is dropped, like a full queue.
         }
         let size = Resolution::new(self.layout.width, self.layout.height.unsigned_abs());
-        let buffer = Buffer::new(size, rgb, FrameFormat::RAWRGB);
+        let buffer = Buffer::new(size, &rgb, FrameFormat::RAWRGB);
         let _ = self.tx.try_send(buffer);
         HRESULT(0)
     }
@@ -346,7 +350,9 @@ impl Drop for DshowCamera {
         self.alive.store(false, Ordering::Release);
         // Stop unblocks Run on the graph thread. Joining before the COM objects
         // go means no callback can be in flight when they are released.
-        let _ = self.control.Stop();
+        unsafe {
+            let _ = self.control.Stop();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -370,11 +376,9 @@ impl DshowCamera {
             CoCreateInstance(&CLSID_CaptureGraphBuilder2, None, CLSCTX_INPROC_SERVER)
         }
         .map_err(|e| format!("the capture graph builder cannot be created: {e}"))?;
-        builder
-            .SetFiltergraph(&graph)
+        unsafe { builder.SetFiltergraph(&graph) }
             .map_err(|e| format!("the graph cannot take the builder: {e}"))?;
-        graph
-            .AddFilter(&source, w!("capture source"))
+        unsafe { graph.AddFilter(&source, w!("capture source")) }
             .map_err(|e| format!("the camera cannot join the graph: {e}"))?;
 
         let config = find_stream_config(&source)?;
@@ -415,29 +419,31 @@ impl DshowCamera {
         .map_err(|e| {
             format!("the null renderer cannot be created (is qedit.dll available?): {e}")
         })?;
-        graph
-            .AddFilter(&null_renderer, w!("null renderer"))
+        unsafe { graph.AddFilter(&null_renderer, w!("null renderer")) }
             .map_err(|e| format!("the null renderer cannot join the graph: {e}"))?;
 
         // Capture pin -> grabber -> null renderer. Some cameras keep the
         // streaming pin in the preview category.
-        let rendered = builder.RenderStream(
-            Some(&PIN_CATEGORY_CAPTURE),
-            &MEDIATYPE_Video,
-            &source,
-            &grabber_filter,
-            &null_renderer,
-        );
+        let rendered = unsafe {
+            builder.RenderStream(
+                Some(&PIN_CATEGORY_CAPTURE),
+                &MEDIATYPE_Video,
+                &source,
+                &grabber_filter,
+                &null_renderer,
+            )
+        };
         if rendered.is_err() {
-            builder
-                .RenderStream(
+            unsafe {
+                builder.RenderStream(
                     Some(&PIN_CATEGORY_PREVIEW),
                     &MEDIATYPE_Video,
                     &source,
                     &grabber_filter,
                     &null_renderer,
                 )
-                .map_err(|e| format!("the graph cannot be connected: {e}"))?;
+            }
+            .map_err(|e| format!("the graph cannot be connected: {e}"))?;
         }
 
         // What the graph connected decides the conversion: the grabber knows
@@ -468,7 +474,9 @@ impl DshowCamera {
                 let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 // Blocks until Stop. A failed Run ends the session: frame()
                 // then reports the channel closed and the camera reopens.
-                let _ = thread_control.Run();
+                unsafe {
+                    let _ = thread_control.Run();
+                }
                 if hr.is_ok() {
                     unsafe { CoUninitialize() };
                 }
@@ -606,8 +614,7 @@ fn find_stream_config(source: &IBaseFilter) -> Result<IAMStreamConfig, String> {
     if let Ok(config) = source.cast::<IAMStreamConfig>() {
         return Ok(config);
     }
-    let pins = source
-        .EnumPins()
+    let pins = unsafe { source.EnumPins() }
         .map_err(|e| format!("the camera's pins cannot be enumerated: {e}"))?;
     loop {
         let mut pin: Option<IPin> = None;
@@ -627,8 +634,7 @@ fn find_stream_config(source: &IBaseFilter) -> Result<IAMStreamConfig, String> {
 fn stream_modes(config: &IAMStreamConfig) -> Result<Vec<Mode>, String> {
     let mut count = 0;
     let mut size = 0;
-    config
-        .GetNumberOfCapabilities(&mut count, &mut size)
+    unsafe { config.GetNumberOfCapabilities(&mut count, &mut size) }
         .map_err(|e| format!("the camera's stream capabilities cannot be read: {e}"))?;
     if count <= 0 {
         return Err("the camera reports no stream capabilities".to_string());
@@ -644,9 +650,7 @@ fn stream_modes(config: &IAMStreamConfig) -> Result<Vec<Mode>, String> {
     for index in 0..count {
         let mut media: *mut AM_MEDIA_TYPE = ptr::null_mut();
         // One bad capability does not sink the list.
-        if config
-            .GetStreamCaps(index, &mut media, caps.as_mut_ptr())
-            .is_err()
+        if unsafe { config.GetStreamCaps(index, &mut media, caps.as_mut_ptr()) }.is_err()
             || media.is_null()
         {
             continue;
@@ -749,7 +753,7 @@ fn set_mode(config: &IAMStreamConfig, mode: Mode) -> Result<Mode, String> {
     // SAFETY: CoTaskMemAlloc returned `size` writable bytes.
     unsafe { format.write(header) };
     media.pbFormat = format.cast::<u8>();
-    let set = config.SetFormat(&media);
+    let set = unsafe { config.SetFormat(&media) };
     unsafe { CoTaskMemFree(Some(format as *const c_void)) };
     set.map_err(|e| {
         format!(
@@ -759,8 +763,7 @@ fn set_mode(config: &IAMStreamConfig, mode: Mode) -> Result<Mode, String> {
     })?;
 
     // The rate the camera settled on.
-    let actual = config
-        .GetFormat()
+    let actual = unsafe { config.GetFormat() }
         .map_err(|e| format!("the camera's format cannot be read back: {e}"))?;
     // SAFETY: GetFormat allocated the media type.
     let settled = unsafe { mode_of(actual) }.unwrap_or(mode);
@@ -768,7 +771,7 @@ fn set_mode(config: &IAMStreamConfig, mode: Mode) -> Result<Mode, String> {
     Ok(settled)
 }
 
-fn bits_per_pixel(subtype: Subtype) -> u32 {
+fn bits_per_pixel(subtype: Subtype) -> u16 {
     match subtype {
         Subtype::Rgb24 | Subtype::Mjpg => 24,
         Subtype::Grey => 8,
