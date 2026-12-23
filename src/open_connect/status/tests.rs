@@ -15,6 +15,8 @@ fn inputs<'a>(wait: &'a BallWait, pureplay: bool) -> StatusInputs<'a> {
         pretend_sgo: false,
         tournament: false,
         pureplay,
+        // The mapping tests pin the fields, not the gate: the driver reports.
+        readiness_reported: true,
         wait,
     }
 }
@@ -39,6 +41,30 @@ fn shot() -> OpenConnectApiMessage {
         None,
         false,
     )
+}
+
+/// The pre-feature rule for a driver that cannot report readiness (no
+/// status change, no ball wait): no status messages at all — not a
+/// `Ready=false` — and its shots keep `Ready=true`, the ball key out.
+#[test]
+fn a_driver_without_a_readiness_source_sends_no_status_and_shots_keep_true() {
+    // A state that would be ready and silent about the ball if it were
+    // reported: the gate, not the state, decides.
+    let state = wait(true, false, BallState::Unknown);
+    let mut input = inputs(&state, false);
+    input.readiness_reported = false;
+    assert!(plan(&input).is_none(), "no status message without a report");
+    // The pretend-SquareGolf keepalive caller falls back to its fixed
+    // message when the plan is none, exactly as before the feature.
+    input.pretend_sgo = true;
+    assert!(plan(&input).is_none());
+    // The shot carries true as always, byte for byte the old message.
+    let before = shot().build_payload(false).unwrap();
+    let mut silent = shot();
+    apply_to_shot(&mut silent, true, true, false, None);
+    assert_eq!(silent.build_payload(false).unwrap(), before);
+    assert!(before.contains("\"LaunchMonitorIsReady\":true"));
+    assert!(!before.contains("LaunchMonitorBallDetected"));
 }
 
 /// One test per row of the mapping table, through the real message.

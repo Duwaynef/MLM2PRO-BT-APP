@@ -10881,6 +10881,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 pretend_sgo: false,
                 tournament: false,
                 pureplay: false,
+                // The settings shape, not the gate: the driver reports.
+                readiness_reported: true,
                 wait: &wait,
             })
             .expect("status is on");

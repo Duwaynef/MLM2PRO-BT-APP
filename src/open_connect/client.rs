@@ -463,7 +463,9 @@ fn spawn_spoof_keepalive(
             }
             paused_logged = false;
             // OpenAPI status: the keepalive carries the unit's real readiness
-            // (the same fields as every other message), or the fixed one.
+            // (the same fields as every other message), or the fixed one. A
+            // driver that never reports readiness keeps the fixed one, as
+            // before the feature.
             let keepalive: String = {
                 let settings = ctx_spoof.get_settings();
                 let plan = status::plan(&status::StatusInputs {
@@ -472,6 +474,7 @@ fn spawn_spoof_keepalive(
                     pretend_sgo: true,
                     tournament: false,
                     pureplay: ctx_spoof.pureplay_simulator_active(),
+                    readiness_reported: ctx_spoof.readiness_reported(),
                     wait: &ctx_spoof.simulator_readiness(),
                 });
                 match plan {
@@ -1736,6 +1739,9 @@ impl OpenConnectManager {
             pretend_sgo: settings.open_connect.pretend_sgo,
             tournament: self.ctx.tournament_active(),
             pureplay: self.ctx.pureplay_simulator_active(),
+            // A driver that never reports readiness gets no status messages:
+            // the simulator keeps the pre-feature behaviour.
+            readiness_reported: self.ctx.readiness_reported(),
             wait: &wait,
         }) else {
             self.status.reset();

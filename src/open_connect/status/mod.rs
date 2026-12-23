@@ -22,6 +22,11 @@ pub struct StatusInputs<'a> {
     pub tournament: bool,
     /// `UiState::pureplay_simulator_active()`.
     pub pureplay: bool,
+    /// The active driver has reported its readiness at least once (a status
+    /// change or a ball wait). A driver that never reports gets no messages
+    /// at all: the simulator keeps the pre-feature behaviour, and the shots
+    /// carry `Ready=true` ([`apply_to_shot`] with `None`).
+    pub readiness_reported: bool,
     pub wait: &'a BallWait,
 }
 
@@ -36,7 +41,7 @@ pub struct StatusMessage {
 /// setting is off, a Pureplay simulator is active, or the made-up
 /// pretend-SquareGolf format is paused by Tournament Mode.
 pub fn plan(inputs: &StatusInputs<'_>) -> Option<StatusMessage> {
-    if !inputs.open_api_status || inputs.pureplay {
+    if !inputs.open_api_status || inputs.pureplay || !inputs.readiness_reported {
         return None;
     }
     let fields = simulator_fields(inputs.wait, StatusFields::from_setting(inputs.include_ball_detected));

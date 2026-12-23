@@ -187,7 +187,7 @@ async fn handle_monitor_event(
         MonitorEvent::ShotClipReady(clip) => handle_shot_clip_ready(ctx, clip),
         MonitorEvent::StatusChanged(status) => {
             ctx.update_ui(|ui| {
-                ui.lm_armed = status.armed && status.link != MonitorLinkState::Disconnected;
+                ui.lm_armed = Some(status.armed && status.link != MonitorLinkState::Disconnected);
             });
             ctx.set_lm_status(status.text);
             ctx.update_ui(|ui| {
@@ -2011,6 +2011,53 @@ mod tests {
             read_app_log(&dir).contains("LM charging: unknown"),
             "the clearing is logged too"
         );
+    }
+
+    /// The OpenAPI status gate: nothing counts as reported until a driver
+    /// says something; a status change is the first report, and a ball wait
+    /// alone is one too. Until then the shots keep `Ready=true` (no settled
+    /// readiness), and the status messages stay out (`StatusInputs`).
+    #[tokio::test]
+    async fn readiness_is_reported_only_once_a_driver_says_something() {
+        let (_guard, dir) = temp_test_dir("readiness-reported");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let mut open_connect = OpenConnectManager::new(ctx.clone());
+        assert!(!ctx.readiness_reported(), "a silent driver reports nothing");
+        assert!(!ctx.simulator_readiness().armed);
+        assert!(ctx.shot_readiness().is_none(), "shots keep true");
+
+        // A driver that only pushes a ball wait reports its readiness too.
+        ctx.set_ball_wait(crate::launch_monitor::BallWait {
+            armed: true,
+            ..Default::default()
+        });
+        assert!(ctx.readiness_reported());
+        assert!(ctx.simulator_readiness().waiting());
+
+        // A status change carries the armed state, disconnected included.
+        handle_monitor_event(
+            &ctx,
+            &mut open_connect,
+            MonitorEvent::StatusChanged(MonitorStatus {
+                text: "CONNECTED, READY".into(),
+                armed: true,
+                link: MonitorLinkState::Connected,
+                ..MonitorStatus::default()
+            }),
+        )
+        .await;
+        assert_eq!(ctx.snapshot().lm_armed, Some(true));
+        handle_monitor_event(
+            &ctx,
+            &mut open_connect,
+            MonitorEvent::StatusChanged(MonitorStatus {
+                text: "DISCONNECTED".into(),
+                ..MonitorStatus::default()
+            }),
+        )
+        .await;
+        assert_eq!(ctx.snapshot().lm_armed, Some(false));
     }
 
     /// `AlignmentRequired` does all a driver needs to get its alignment window

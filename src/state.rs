@@ -409,7 +409,10 @@ pub struct UiState {
     pub ball_wait: crate::launch_monitor::BallWait,
     /// The active monitor's status says it is connected and armed, whichever
     /// driver it is (written by the backend from every status change).
-    pub lm_armed: bool,
+    /// `None` until a driver has reported anything at all: a driver that
+    /// never reports readiness gets no status messages, and its shots keep
+    /// `Ready=true` as before the feature.
+    pub lm_armed: Option<bool>,
     /// The last readiness a driver reported while NOT processing: what the
     /// unit was just before a shot. `None`: no driver reports readiness.
     pub ball_wait_settled: Option<crate::launch_monitor::BallWait>,
@@ -526,7 +529,7 @@ impl UiState {
             replay_prompt_shot: None,
             monitor_state: MonitorStateSlot::default(),
             ball_wait: crate::launch_monitor::BallWait::default(),
-            lm_armed: false,
+            lm_armed: None,
             ball_wait_settled: None,
             shot_gate: Default::default(),
             shot_store: Arc::new(Vec::new()),
@@ -1002,7 +1005,7 @@ impl SharedContext {
             ui.alignment_prompt_seq = 0;
             ui.monitor_state = MonitorStateSlot::default();
             ui.ball_wait = crate::launch_monitor::BallWait::default();
-            ui.lm_armed = false;
+            ui.lm_armed = None;
             ui.ball_wait_settled = None;
         });
     }
@@ -1282,6 +1285,11 @@ impl SharedContext {
                 guard.ball_wait_settled = Some(wait);
             }
             guard.ball_wait = wait;
+            // A driver pushing a ball wait reports its readiness too, so the
+            // status messages are allowed even before a status change lands.
+            if guard.lm_armed.is_none() {
+                guard.lm_armed = Some(wait.armed);
+            }
             changed
         };
         if changed {
@@ -1290,13 +1298,22 @@ impl SharedContext {
         changed
     }
 
+    /// Whether the active driver has reported its readiness at least once. A
+    /// driver that never reports anything (no status change, no ball wait)
+    /// gets no OpenAPI status messages at all: the simulator keeps the
+    /// pre-feature behaviour, and its shots carry `Ready=true` (see
+    /// [`Self::shot_readiness`]).
+    pub fn readiness_reported(&self) -> bool {
+        self.lock_ui().lm_armed.is_some()
+    }
+
     /// The unit's readiness for the simulator, from whichever driver is
     /// active: armed from its status, the shot busy flag and ball state from
     /// the drivers that have them (the others leave the ball unknown).
     pub fn simulator_readiness(&self) -> crate::launch_monitor::BallWait {
         let guard = self.lock_ui();
         crate::launch_monitor::BallWait {
-            armed: guard.lm_armed,
+            armed: guard.lm_armed.unwrap_or(false),
             ..guard.ball_wait
         }
     }
