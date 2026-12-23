@@ -20,9 +20,11 @@
 //! controls moving both, lined up at their impacts as closely as the saved
 //! data allows (see [`impact_secs`]: the swing video lines up at the frame
 //! the unit announced for it when the shot stores one, the middle frame for
-//! the shots that have none, and the nudge buttons shift shot B off it).
-//! Both is off while comparing; the stats band shows both shots' values and
-//! their difference.
+//! the shots that have none; the Impact Vision clip lines up at the unit's
+//! own impact frame on the burst when the shot's details record carries it,
+//! the standing frame-9 assumption for the shots that have none; and the
+//! nudge buttons shift shot B off either). Both is off while comparing; the
+//! stats band shows both shots' values and their difference.
 //!
 //! The standalone replay window and [`crate::ui::replay_browser`] share it, so
 //! playback, dual-angle sync, paused stepping, click-seeking, and EOF restart
@@ -132,13 +134,16 @@ impl ReplayAngle {
 /// Length of the seek bar until the clip's own is known.
 pub const NOMINAL_CLIP_SECS: f64 = shot_store::DEFAULT_CLIP_SECS;
 
-/// The frame the Impact Vision clip's impact is assumed at: the GS camera's
-/// 30-frame burst puts it at frames 7 to 12 on the saved clips (measured on
-/// the bright spike of the struck ball), and frame 9 stands for all of them.
-/// The swing video does not need an assumption: the unit announces the frame
-/// its impact is on, and the shot stores it ([`StoredShot::swing_impact_frame`])
-/// when the clip arrives with one — the middle frame is the estimate for the
-/// shots that have none, and the nudge buttons shift shot B off either.
+/// The frame the Impact Vision clip's impact is assumed at, for the shots
+/// whose record does not carry the unit's own: the GS camera's 30-frame
+/// burst puts the impact at frames 7 to 12 on the saved clips (measured on
+/// the bright spike of the struck ball), and frame 9 stands for all of
+/// them. The unit's own sub-frame estimate (`gsImpactFrame`, stored in the
+/// shot's details record) wins whenever the shot has one. The swing video
+/// does not need an assumption: the unit announces the frame its impact is
+/// on, and the shot stores it ([`StoredShot::swing_impact_frame`]) when the
+/// clip arrives with one — the middle frame is the estimate for the shots
+/// that have none, and the nudge buttons shift shot B off either.
 pub const IMPACT_VISION_IMPACT_FRAME: f64 = 9.0;
 
 /// Seconds from the start of a clip of this slot to its impact: the swing
@@ -146,15 +151,27 @@ pub const IMPACT_VISION_IMPACT_FRAME: f64 = 9.0;
 /// a 0-based index into the stored clip's own frames (the stored clip is the
 /// announced file, copied verbatim; checked on 49 stored clips, the announced
 /// frame is always inside the clip and within a few frames of its middle) —
-/// else at the clip's middle frame; the Impact Vision clip at
-/// [`IMPACT_VISION_IMPACT_FRAME`]; never past the clip's own end.
-fn impact_secs(slot: u8, fps: f64, duration: f64, impact_frame: Option<u32>) -> f64 {
+/// else at the clip's middle frame; the Impact Vision clip at the unit's own
+/// impact frame on the burst ([`gs_impact_frame`], a frame index on the
+/// 240 fps scale the clip's 30 frames come from — the very index the clip
+/// plays) and [`IMPACT_VISION_IMPACT_FRAME`] for the shots whose record
+/// carries none; never past the clip's own end.
+fn impact_secs(
+    slot: u8,
+    fps: f64,
+    duration: f64,
+    impact_frame: Option<u32>,
+    gs_impact_frame: Option<f32>,
+) -> f64 {
     match slot {
         1 => match impact_frame {
             Some(frame) => ((frame as f64) / fps.max(1.0)).min(duration),
             None => duration / 2.0,
         },
-        _ => (IMPACT_VISION_IMPACT_FRAME / fps.max(1.0)).min(duration),
+        _ => {
+            let frame = gs_impact_frame.map_or(IMPACT_VISION_IMPACT_FRAME, |f| f as f64);
+            (frame / fps.max(1.0)).min(duration)
+        }
     }
 }
 
@@ -402,6 +419,11 @@ pub(crate) struct ReplayPlayer {
     /// [`Self::open_clips`], which runs with the shot every frame. `None`
     /// while the shot has none: the middle frame stands in.
     impact_frame_a: Option<u32>,
+    /// The unit's own impact frame on the GS burst that shot A's details
+    /// record carries, for the compare alignment; kept up to date by
+    /// [`Self::open_clips`]. `None` while the shot has no details record:
+    /// the standing frame-9 assumption stands in.
+    gs_impact_frame_a: Option<f32>,
     /// The aligned start is to be sought as soon as the clips are measured:
     /// set when the comparing starts, shot B changes or shot A changes.
     compare_start_pending: bool,
@@ -482,6 +504,7 @@ impl ReplayPlayer {
             clips_of: None,
             compare: None,
             impact_frame_a: None,
+            gs_impact_frame_a: None,
             compare_start_pending: false,
             tile_empty: [false, false],
             still_wanted: false,
@@ -754,19 +777,26 @@ impl ReplayPlayer {
 
     /// Where each side's impact sits in its clip, in seconds, for the slot
     /// both shots show — [`impact_secs`] at each side's announced swing
-    /// frame, or the middle-frame estimate for the side that has none.
-    /// `None` while a clip is not probed yet.
+    /// frame and the unit's own impact frame on the burst, or the standing
+    /// estimates for the side that has neither. `None` while a clip is not
+    /// probed yet.
     fn compare_impacts(&self, slot: u8) -> (Option<f64>, Option<f64>) {
         let frame_b = self.compare.as_ref().and_then(|c| c.shot.swing_impact_frame);
-        let side = |clip: &Option<ClipFrames>, frame: Option<u32>| {
+        let gs_b = self
+            .compare
+            .as_ref()
+            .and_then(|c| c.shot.details.as_ref())
+            .and_then(|d| d.timing.as_ref())
+            .and_then(|t| t.gs_impact_frame);
+        let side = |clip: &Option<ClipFrames>, frame: Option<u32>, gs: Option<f32>| {
             let clip = clip.as_ref()?;
             let info = clip.info()?;
             let duration = clip.duration()?;
-            Some(impact_secs(slot, info.fps as f64, duration, frame))
+            Some(impact_secs(slot, info.fps as f64, duration, frame, gs))
         };
         (
-            side(&self.clip_a, self.impact_frame_a),
-            side(&self.clip_b, frame_b),
+            side(&self.clip_a, self.impact_frame_a, self.gs_impact_frame_a),
+            side(&self.clip_b, frame_b, gs_b),
         )
     }
 
@@ -1349,10 +1379,16 @@ impl ReplayPlayer {
     /// same slot of both shots with the one choice, so both shots are held
     /// the same way.
     fn open_clips(&mut self, shot: &StoredShot, shots_dir: &Path, ctx: Option<&egui::Context>) {
-        // The shot's announced swing impact frame, for the compare alignment
-        // (shot B's rides in its own record). Set before the early return:
-        // it is the current shot's, whether or not anything below changes.
+        // The shot's announced swing impact frame and the unit's own impact
+        // frame on the burst, for the compare alignment (shot B's ride in
+        // its own record). Set before the early return: they are the current
+        // shot's, whether or not anything below changes.
         self.impact_frame_a = shot.swing_impact_frame;
+        self.gs_impact_frame_a = shot
+            .details
+            .as_ref()
+            .and_then(|d| d.timing.as_ref())
+            .and_then(|t| t.gs_impact_frame);
         let targets = self.clip_targets(shot, shots_dir);
         // A slot counts only while its file is really there, as before: a
         // lost file shows as a missing picture, not as an open clip.
@@ -4844,18 +4880,18 @@ mod tests {
 
     /// The impact assumptions: the swing video's impact at the clip's middle
     /// frame — the unit's announced impact frame sits within a few frames of
-    /// it on the saved clips — and the Impact Vision burst's at frame 9,
-    /// never past the clip's own end.
+    /// it on the saved clips — and the Impact Vision burst's at frame 9 when
+    /// the shot's record carries no better, never past the clip's own end.
     #[test]
     fn the_impact_assumptions_put_the_swing_at_its_middle_and_the_burst_at_frame_nine() {
         // 6.2 s of swing without an announced frame: impact at the middle,
         // 3.1 s in.
-        assert!((impact_secs(1, 40.0, 6.2, None) - 3.1).abs() < 1e-9);
+        assert!((impact_secs(1, 40.0, 6.2, None, None) - 3.1).abs() < 1e-9);
         // The 30-frame Impact Vision burst at 3 fps: frame 9, 3.0 s in.
-        assert!((impact_secs(2, 3.0, 10.0, None) - 3.0).abs() < 1e-9);
+        assert!((impact_secs(2, 3.0, 10.0, None, None) - 3.0).abs() < 1e-9);
         // Never past the clip's own end.
-        assert!((impact_secs(2, 3.0, 2.0, None) - 2.0).abs() < 1e-9);
-        assert!((impact_secs(1, 40.0, 0.0, None)).abs() < 1e-9);
+        assert!((impact_secs(2, 3.0, 2.0, None, None) - 2.0).abs() < 1e-9);
+        assert!((impact_secs(1, 40.0, 0.0, None, None)).abs() < 1e-9);
     }
 
     /// The swing video's announced impact frame: a 0-based index into the
@@ -4865,16 +4901,38 @@ mod tests {
     fn the_announced_swing_frame_beats_the_middle_estimate() {
         // Frame 121 of a 40 fps clip: 3.025 s in — a frame short of the
         // middle of the 6.1 s clip the unit announced it on.
-        assert!((impact_secs(1, 40.0, 6.1, Some(121)) - 3.025).abs() < 1e-9);
+        assert!((impact_secs(1, 40.0, 6.1, Some(121), None) - 3.025).abs() < 1e-9);
         // Frame 0 is the clip's first frame.
-        assert!((impact_secs(1, 40.0, 6.1, Some(0))).abs() < 1e-9);
+        assert!((impact_secs(1, 40.0, 6.1, Some(0), None)).abs() < 1e-9);
         // Never past the clip's own end, whatever the frame says.
-        assert!((impact_secs(1, 40.0, 2.0, Some(500)) - 2.0).abs() < 1e-9);
+        assert!((impact_secs(1, 40.0, 2.0, Some(500), None) - 2.0).abs() < 1e-9);
         // A zero-rate clip cannot divide by zero.
-        assert!((impact_secs(1, 0.0, 2.0, Some(80)) - 2.0).abs() < 1e-9);
+        assert!((impact_secs(1, 0.0, 2.0, Some(80), None) - 2.0).abs() < 1e-9);
         // The Impact Vision slot keeps its own frame-9 assumption, announced
         // frame or not.
-        assert!((impact_secs(2, 3.0, 10.0, Some(121)) - 3.0).abs() < 1e-9);
+        assert!((impact_secs(2, 3.0, 10.0, Some(121), None) - 3.0).abs() < 1e-9);
+    }
+
+    /// The unit's own impact frame on the burst — the zip's `gsImpactFrame`,
+    /// a frame index on the 240 fps scale the clip's 30 frames come from —
+    /// puts the Impact Vision clip's impact where the unit measured it, and
+    /// wins over the standing frame-9 assumption; the swing slot ignores it.
+    #[test]
+    fn the_unit_own_impact_frame_puts_the_burst_where_it_saw_the_impact() {
+        // Frame 7.5 of the burst: 2.5 s into the 3 fps clip.
+        assert!((impact_secs(2, 3.0, 10.0, None, Some(7.5)) - 2.5).abs() < 1e-9);
+        // The observed extremes of the 33-shot dataset: 4.00 and 11.03.
+        assert!((impact_secs(2, 3.0, 10.0, None, Some(4.0)) - 4.0 / 3.0).abs() < 1e-9);
+        // 11.03 through the record's f32, then over the rate.
+        assert!(
+            (impact_secs(2, 3.0, 10.0, None, Some(11.03)) - (11.03f32 as f64) / 3.0).abs() < 1e-9
+        );
+        // Never past the clip's own end, whatever the frame says.
+        assert!((impact_secs(2, 3.0, 2.0, None, Some(9.0)) - 2.0).abs() < 1e-9);
+        // The swing slot keeps its own frame: the burst's frame is not it.
+        assert!((impact_secs(1, 40.0, 6.1, Some(121), Some(7.5)) - 3.025).abs() < 1e-9);
+        // Without one, the standing assumption stands.
+        assert!((impact_secs(2, 3.0, 10.0, None, None) - 3.0).abs() < 1e-9);
     }
 
     /// A shot without the compared slot's clip leaves that side empty: its
