@@ -102,7 +102,7 @@ pub(super) mod windows_pair {
     const POLL: Duration = Duration::from_millis(50);
 
     /// Wait for `op` until `deadline`, cancelling it when the time is up.
-    pub(super) fn wait<T>(op: IAsyncOperation<T>, deadline: Instant, what: &str) -> Result<T, String>
+    pub(in crate::ble) fn wait<T>(op: IAsyncOperation<T>, deadline: Instant, what: &str) -> Result<T, String>
     where
         T: windows::core::RuntimeType + 'static,
     {
