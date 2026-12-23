@@ -7,7 +7,7 @@
 //! Every colour comes from the theme palette and every shape from the style
 //! tokens.
 
-use super::settings::Section;
+use super::settings::Page;
 use super::{theme, ActivePage, AppShell};
 use crate::settings::{AfterEachShot, AppTheme, DesignStyle, UiLayout};
 use crate::launch_monitor::mlm2xpro::mode::ConnectionMode as Mlm2xProMode;
@@ -60,7 +60,7 @@ pub(super) enum Action {
     /// Close it: the close button, Escape or "Get Started".
     Close,
     /// Close it and show this Settings section.
-    Jump(Section),
+    Jump(Page),
     /// Show this tab; the window stays open.
     Tab(Tab),
     /// Look & Feel choices: applied live, the window stays open.
@@ -98,26 +98,26 @@ pub(super) const FEATURES: [Feature; 4] = [
         text: "Pick from 6 visual styles, Dark or Light themes, and 4 layouts: \
                Classic, Cockpit, Canvas and Range HUD.",
         button: "Appearance Settings",
-        action: Action::Jump(Section::Application),
+        action: Action::Jump(Page::Appearance),
     },
     Feature {
         title: "Shot Replays & Video Storage",
         text: "Watch your shot videos right in the app, and let it clean up \
                old videos for you if you like.",
         button: "Video Settings",
-        action: Action::Jump(Section::Video),
+        action: Action::Jump(Page::Replay),
     },
     Feature {
         title: "Phone & Tablet Companion",
         text: "See your shots and control your simulator from your phone or iPad.",
         button: "Phone & Tablet",
-        action: Action::Jump(Section::Tablet),
+        action: Action::Jump(Page::Phone),
     },
     Feature {
         title: "System Tray & More",
         text: "Optionally minimize or close to the tray, with a quick menu to connect.",
         button: "System Tray",
-        action: Action::Jump(Section::Application),
+        action: Action::Jump(Page::General),
     },
 ];
 
@@ -184,7 +184,7 @@ pub(super) fn apply(app: &mut AppShell, egui_ctx: &egui::Context, action: Action
         let state = app.ctx.snapshot();
         app.goto_page(ActivePage::Settings, &state);
         if app.page == ActivePage::Settings {
-            super::settings::show_section(app, egui_ctx, &section);
+            super::settings::show_page(egui_ctx, section);
         }
     }
 }
@@ -888,10 +888,10 @@ mod tests {
         assert_eq!(
             actions,
             [
-                Action::Jump(Section::Application),
-                Action::Jump(Section::Video),
-                Action::Jump(Section::Tablet),
-                Action::Jump(Section::Application),
+                Action::Jump(Page::Appearance),
+                Action::Jump(Page::Replay),
+                Action::Jump(Page::Phone),
+                Action::Jump(Page::General),
             ]
         );
         assert_eq!(FEATURES[3].button, "System Tray");

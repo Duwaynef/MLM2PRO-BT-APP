@@ -23,7 +23,7 @@ pub const ROW_HEIGHT: f32 = 32.0;
 /// moving anything and all buttons sit in one line.
 pub const RESTORE_SLOT: f32 = 26.0;
 /// The width of every menu on the Settings page, when it fits.
-pub const MENU_WIDTH: f32 = 240.0;
+pub const MENU_WIDTH: f32 = 280.0;
 /// The same in narrow columns, where the labels leave less space.
 const NARROW_MENU_WIDTH: f32 = 180.0;
 /// The width of every number box on the Settings page, enough for the
@@ -50,7 +50,20 @@ pub fn two_columns<P, R>(
     add_left: impl FnOnce(&mut egui::Ui, &mut P) -> R,
     add_right: impl FnOnce(&mut egui::Ui, &mut P) -> R,
 ) -> (R, R) {
-    if ui.available_width() < 2.0 * MIN_COLUMN + COLUMN_GAP {
+    columns(ui, payload, MIN_COLUMN, COLUMN_GAP, add_left, add_right)
+}
+
+/// [`two_columns`] with its own minimum column width and gap: the Settings
+/// pages put whole cards in the columns.
+pub fn columns<P, R>(
+    ui: &mut egui::Ui,
+    payload: &mut P,
+    min_column: f32,
+    gap: f32,
+    add_left: impl FnOnce(&mut egui::Ui, &mut P) -> R,
+    add_right: impl FnOnce(&mut egui::Ui, &mut P) -> R,
+) -> (R, R) {
+    if ui.available_width() < 2.0 * min_column + gap {
         let left = add_left(ui, payload);
         ui.add_space(6.0);
         let right = add_right(ui, payload);
@@ -60,7 +73,7 @@ pub fn two_columns<P, R>(
     // parent to the sum of the columns' smallest widths, which pushed the
     // card past the window edge; a child keeps that inside the column.
     let avail = ui.available_width();
-    let col_w = (avail - COLUMN_GAP) / 2.0;
+    let col_w = (avail - gap) / 2.0;
     let y0 = ui.cursor().min.y;
     let bottom = ui.max_rect().max.y;
     let item_x = ui.spacing().item_spacing.x;
@@ -80,7 +93,7 @@ pub fn two_columns<P, R>(
     let left_h = left_ui.min_rect().max.y - y0;
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(layout(ui.cursor().min.x + col_w + COLUMN_GAP))
+            .max_rect(layout(ui.cursor().min.x + col_w + gap))
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
     );
     right_ui.spacing_mut().item_spacing.x = item_x;
@@ -538,8 +551,15 @@ impl TextEdits {
     /// their texts: their rows are gone (another mode is on), so no question
     /// may ask about a text nobody can see or save.
     pub fn prune_undrawn(&mut self) {
+        self.prune_undrawn_except(|_| false);
+    }
+
+    /// [`Self::prune_undrawn`], except the fields of the sections `kept`
+    /// names: the Settings pages not on screen draw nothing, and their texts
+    /// stay until their page is shown again.
+    pub fn prune_undrawn_except(&mut self, kept: impl Fn(TextSection) -> bool) {
         self.fields
-            .retain(|id, _| self.drawn.contains(id));
+            .retain(|id, field| self.drawn.contains(id) || kept(field.section));
         self.edits
             .retain(|id, _| self.fields.contains_key(id));
         self.saved
@@ -1718,12 +1738,16 @@ mod tests {
     fn restore_hover_shows_the_label_the_control_shows() {
         use crate::launch_monitor::MonitorRegistry;
         use crate::ui::settings::{
-            APPLICATION_RESTORE, DEBUG_RESTORE, LAUNCH_MONITOR_RESTORE, PUTTING_RESTORE,
-            SIMULATOR_RESTORE, VIDEO_RESTORE,
+            APPEARANCE_RESTORE, DEBUG_RESTORE, GENERAL_RESTORE, LAST_SHOT_RESTORE,
+            LAUNCH_MONITOR_RESTORE, PUTTING_RESTORE, SIMULATOR_RESTORE, STORAGE_RESTORE,
+            VIDEO_RESTORE,
         };
         let defaults = SettingsJsonCache::defaults();
-        let mut paths: Vec<&'static str> = APPLICATION_RESTORE
+        let mut paths: Vec<&'static str> = APPEARANCE_RESTORE
             .iter()
+            .chain(GENERAL_RESTORE)
+            .chain(STORAGE_RESTORE)
+            .chain(LAST_SHOT_RESTORE)
             .chain(SIMULATOR_RESTORE)
             .chain(LAUNCH_MONITOR_RESTORE)
             .chain(PUTTING_RESTORE)
