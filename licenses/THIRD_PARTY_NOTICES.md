@@ -44,6 +44,13 @@ to the phone and tablet page on your home network.
   own **FFmpeg-COPYING.txt** ships with it inside the macOS app.
 - The application icon is a golf icon by Icons8 (https://icons8.com), used
   under the Icons8 free licence, which requires this credit.
+- **Ubuntu Bold** (Ubuntu Font Family, https://font.ubuntu.com, © 2011
+  Canonical Ltd / Dalton Maag) ships in `assets/fonts/Ubuntu-Bold.ttf` and is
+  the app's bold weight; the file is from the Ubuntu family in the Google
+  Fonts repository (https://github.com/google/fonts, `ufl/ubuntu`). It is
+  licensed under the **Ubuntu Font Licence 1.0**, whose full text is in
+  **assets/fonts/UFL.txt**. The proportional font the app draws with is
+  Ubuntu-Light, bundled with egui under the same licence.
 - The **Support on Ko-fi** button in the About window uses Ko-fi's own button
   image, provided by Ko-fi for supporters' links.
 

@@ -1041,6 +1041,52 @@ pub fn app_icon() -> Option<Arc<egui::IconData>> {
     .clone()
 }
 
+/// The family the real bold face is registered under, for [`bold_font`].
+pub const BOLD_FAMILY: &str = "Bold";
+
+/// The font definitions the app draws with: egui's defaults — the bundled
+/// Ubuntu-Light proportional face and its emoji fallbacks — plus a real bold
+/// weight.
+///
+/// egui's `.strong()` only picks the strong colour: none of the bundled fonts
+/// is bold. The Shot Data table's bold columns therefore register Ubuntu
+/// Bold, the matching face of Ubuntu-Light (same family, same Ubuntu Font
+/// Licence 1.0 — see `assets/fonts/UFL.txt`), under [`BOLD_FAMILY`]. Its
+/// fallbacks are Proportional's, so a character the bold face lacks still
+/// finds the emoji fonts.
+pub fn font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "Ubuntu-Bold".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/Ubuntu-Bold.ttf"
+        ))),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name(BOLD_FAMILY.into()),
+        vec![
+            "Ubuntu-Bold".to_owned(),
+            "NotoEmoji-Regular".to_owned(),
+            "emoji-icon-font".to_owned(),
+        ],
+    );
+    fonts
+}
+
+/// Give `ctx` the app's fonts: the defaults plus the bold family. Called once
+/// per egui context when it is created; every window shares its context, so
+/// one call covers them all.
+pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+}
+
+/// The real bold face at `size`: the [`BOLD_FAMILY`] family [`install_fonts`]
+/// registers. For text that must read as bold — `.strong()` alone only
+/// changes the colour.
+pub fn bold_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(BOLD_FAMILY.into()))
+}
+
 /// Wayland `app_id` / X11 `WM_CLASS`. Must match the name of the `.desktop`
 /// file and its `StartupWMClass`, or the desktop shows a generic icon.
 pub const APP_ID: &str = "mlm2pro-bt-app";
@@ -2778,5 +2824,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The app's font definitions carry the real bold face under [`BOLD_FAMILY`],
+    /// with the same fallbacks as the proportional family, and a context that
+    /// takes them knows the family and can lay text out with it.
+    #[test]
+    fn the_bold_family_is_registered_with_a_real_bold_face() {
+        let defs = font_definitions();
+        assert!(
+            defs.font_data.contains_key("Ubuntu-Bold"),
+            "the bold face is bundled"
+        );
+        let bold = egui::FontFamily::Name(BOLD_FAMILY.into());
+        let family = defs
+            .families
+            .get(&bold)
+            .expect("the Bold family is registered");
+        assert_eq!(family.first().map(String::as_str), Some("Ubuntu-Bold"));
+        let proportional = &defs.families[&egui::FontFamily::Proportional];
+        assert_eq!(
+            &family[1..],
+            &proportional[1..],
+            "the bold family keeps the proportional fallbacks"
+        );
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        // One empty frame builds the font cache from the definitions; only
+        // then does the context know its families.
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        assert!(
+            ctx.fonts(|f| f.families()).contains(&bold),
+            "the context knows the Bold family"
+        );
+        ctx.fonts(|f| {
+            let bold_id = bold_font(14.0);
+            assert!(f.has_glyph(&bold_id, 'A'), "the face has a capital A");
+            assert_ne!(
+                f.glyph_width(&bold_id, 'A'),
+                f.glyph_width(&egui::FontId::proportional(14.0), 'A'),
+                "the bold face is not the proportional one"
+            );
+        });
     }
 }

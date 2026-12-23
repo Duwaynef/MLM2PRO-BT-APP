@@ -2926,7 +2926,14 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
                             row.col(|ui| {
                                 cell_centered(ui, |ui| {
                                     let text = egui::RichText::new(table_cell(*id, s)).size(base * scale);
-                                    ui.label(if strong { text.strong() } else { text });
+                                    // A bold column wears the real bold face
+                                    // (the bundled proportional font has none)
+                                    // and keeps the strong colour on top.
+                                    ui.label(if strong {
+                                        text.font(theme::bold_font(base * scale)).strong()
+                                    } else {
+                                        text
+                                    });
                                 });
                             });
                         }

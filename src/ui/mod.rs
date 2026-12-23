@@ -325,6 +325,9 @@ pub struct AppShell {
 impl AppShell {
     pub fn new(cc: &eframe::CreationContext<'_>, ctx: SharedContext) -> Self {
         ctx.set_repaint_ctx(cc.egui_ctx.clone());
+        // The app's fonts — the defaults plus the bold face — before anything
+        // draws: every window shares this context.
+        theme::install_fonts(&cc.egui_ctx);
         let initial_settings = ctx.get_settings();
         let putting_window_state = putting_window::PuttingWindowState::new(
             initial_settings.putting.native_putting.clone(),
@@ -3267,6 +3270,9 @@ mod tests {
         /// The colour the text is painted with when it carries none of its
         /// own: what `painter.galley(.., colour)` was given.
         paint: egui::Color32,
+        /// The font family the galley was laid out with — the first section's
+        /// — so a test can tell a real bold face from the proportional one.
+        font_family: egui::FontFamily,
     }
 
     /// A drawn rectangle (a card, a field, a scroll area's content) and the
@@ -3324,6 +3330,13 @@ mod tests {
                             clip,
                             color,
                             paint: text.fallback_color,
+                            font_family: text
+                                .galley
+                                .job
+                                .sections
+                                .first()
+                                .map(|s| s.format.font_id.family.clone())
+                                .unwrap_or(egui::FontFamily::Proportional),
                         })
                     }
                     _ => {}
@@ -6887,9 +6900,8 @@ fn the_shot_table_customize_popup_bolds_any_column() {
         vec![MetricId::BallSpeed, MetricId::Carry, MetricId::Total],
         "the defaults"
     );
-    // The first data cell under a header: bold text carries the strong
-    // colour, plain text keeps the label's own (none recorded).
-    let cell_is_bold = |test: &WindowTest, header: &str| -> bool {
+    // The first data cell under a header, as it was drawn.
+    let cell = |test: &WindowTest, header: &str| -> Drawn {
         let drawn = test.window(MAIN).1;
         let head = drawn
             .iter()
@@ -6897,18 +6909,36 @@ fn the_shot_table_customize_popup_bolds_any_column() {
             .max_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
             .unwrap_or_else(|| panic!("header {header}"))
             .rect;
-        let cell = drawn
+        drawn
             .iter()
             .filter(|d| {
                 d.rect.min.y > head.max.y && (d.rect.center().x - head.center().x).abs() < 25.0
             })
             .min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
-            .unwrap_or_else(|| panic!("a cell under {header}"));
-        cell.color.is_some()
+            .unwrap_or_else(|| panic!("a cell under {header}"))
+            .clone()
+    };
+    // Bold text carries the strong colour, plain text keeps the label's own
+    // (none recorded) — and a bold column is laid out with the real bold
+    // face, not the proportional one.
+    let cell_is_bold = |test: &WindowTest, header: &str| -> bool {
+        cell(test, header).color.is_some()
+    };
+    let bold_family = egui::FontFamily::Name(crate::ui::theme::BOLD_FAMILY.into());
+    let cell_is_bold_font = |test: &WindowTest, header: &str| -> bool {
+        cell(test, header).font_family == bold_family
     };
     assert!(cell_is_bold(&test, "Ball Speed"), "Ball Speed starts bold");
     assert!(cell_is_bold(&test, "Carry"), "Carry starts bold");
     assert!(!cell_is_bold(&test, "Smash"), "Smash starts plain");
+    assert!(
+        cell_is_bold_font(&test, "Ball Speed") && cell_is_bold_font(&test, "Carry"),
+        "the bold columns are laid out with the bold face"
+    );
+    assert!(
+        !cell_is_bold_font(&test, "Smash"),
+        "a plain column keeps the proportional face"
+    );
 
     let burger = crate::ui::home::SHOT_MENU_BUTTON
         .with(|b| *b.borrow())
@@ -6963,6 +6993,10 @@ fn the_shot_table_customize_popup_bolds_any_column() {
     assert!(bold.contains(&MetricId::Carry) && bold.contains(&MetricId::Total));
     assert!(cell_is_bold(&test, "Smash"), "Smash turned bold");
     assert!(!cell_is_bold(&test, "Ball Speed"), "Ball Speed turned plain");
+    assert!(
+        cell_is_bold_font(&test, "Smash") && !cell_is_bold_font(&test, "Ball Speed"),
+        "the bold face follows the toggles"
+    );
 
     // Reset to default: back to Ball Speed, Carry and Total.
     let reset = window_text_rect(&test, MAIN, "Reset to default")
