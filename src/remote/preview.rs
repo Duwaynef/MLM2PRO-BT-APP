@@ -7,8 +7,10 @@
 //!
 //! - upright (portrait): the aim pad is a strip across the bottom;
 //! - sideways (landscape): the aim pad is the right half;
-//! - the cards fill their area (the surfaces scale, they never scroll a
-//!   fixed row height);
+//! - the cards fill their area while that keeps them readable; below the
+//!   minimum readable row height a surface scrolls vertically instead of
+//!   squeezing the cards (the row height floors, it never compresses a
+//!   label away);
 //! - theme colours only, icons tinted by the theme (the surfaces paint, the
 //!   core only says which token a card carries).
 

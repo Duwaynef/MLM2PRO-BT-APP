@@ -1790,7 +1790,10 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
 /* position: relative makes the sheet (absolute, inset 0) fill THIS page —
    below the safe-area padding, above the tab bar. Without it the sheet
    covered the whole viewport and its Back/Done bar sat under the notch. */
-#page-remote { position: relative; overflow: hidden; display: flex; flex-direction: column; padding: 0; }
+/* The remote page scrolls like every other tab once the cards cannot stay
+   readable in the space left: the rows keep their minimum size and the
+   column grows past the viewport instead of squeezing them. */
+#page-remote { position: relative; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; padding: 0; }
 .remote-top {
   /* The body already carries the safe areas and the tab bar: adding them
      here again doubled the insets and pushed the cards off the screen. */
@@ -1815,26 +1818,33 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   border-radius: 10px; padding: 7px 10px; flex: none;
 }
 .remote-body {
-  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+  /* Grows with its content: when the cards sit at their minimum size the
+     body is taller than the viewport and the page scrolls, never shorter. */
+  flex: 1 0 auto; display: flex; flex-direction: column;
   padding: 0 14px 8px 14px;
-  overflow: hidden; position: relative;
+  overflow: visible; position: relative;
 }
 .remote-off { margin: auto; text-align: center; color: var(--muted); font-size: calc(14px * var(--font-scale)); padding: 20px; }
-/* Upright: the groups fill the column; the aim pad sits last and taller. */
-.remote-fit { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.remote-g { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.remote-g.aim { flex: 3.1; }
+/* Upright: the groups fill the column; the aim pad sits last and taller.
+   None of them shrinks below their content: a short surface scrolls. */
+.remote-fit { flex: 1 0 auto; display: flex; flex-direction: column; }
+.remote-g { flex: 1 0 auto; display: flex; flex-direction: column; }
+.remote-g.aim { flex: 3.1 0 auto; }
 .remote-head {
   font-size: calc(12px * var(--font-scale)); color: var(--muted); text-transform: uppercase;
   letter-spacing: .5px; margin: 6px 2px 4px; flex: none;
 }
+/* A row never goes below the size that keeps its icon and its whole label
+   readable: below that the column grows and the page scrolls. The label
+   wraps to a second line rather than ellipsizing: a half word is not a
+   readable label. */
 .remote-grid {
   display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
-  grid-auto-rows: minmax(0, 1fr); flex: 1; min-height: 0;
+  grid-auto-rows: minmax(64px, 1fr); flex: 1 0 auto;
 }
 .remote-dpad {
   display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
-  grid-auto-rows: minmax(0, 1fr); flex: 1; min-height: 0;
+  grid-auto-rows: minmax(64px, 1fr); flex: 1 0 auto;
 }
 .remote-dpad .rcard:nth-child(1) { grid-column: 2; }
 .remote-dpad .rcard:nth-child(2) { grid-column: 1; grid-row: 2; }
@@ -1854,7 +1864,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   width: 26px; height: 26px; fill: none; stroke: currentColor;
   stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex: none;
 }
-.rcard .rc-lbl { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; }
+.rcard .rc-lbl { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: normal; line-height: 1.15; padding: 0 6px; }
 .rcard.acc svg { color: var(--accent); }
 .rcard.ok svg { color: var(--ok); }
 .rcard.warn svg { color: var(--warn); }
@@ -1866,10 +1876,16 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
   content: ""; position: absolute; left: 8px; top: 8px; width: 9px; height: 9px;
   border-radius: 50%; background: var(--warn);
 }
-/* Sideways: the flow fills the left half, the aim pad the right. */
+/* The narrowest phones: a hair smaller label type, so the longest single
+   word still fits a column whole instead of losing its last glyph. */
+@media (max-width: 420px) {
+  .rcard { font-size: calc(11px * var(--font-scale)); }
+}
+/* Sideways: the flow fills the left half, the aim pad the right. The rows
+   size to their content so a short surface scrolls with the page. */
 .remote-land {
-  flex: 1; min-height: 0; display: grid;
-  grid-template-columns: 1fr 1fr; grid-template-rows: minmax(0, 1fr); gap: 16px;
+  flex: 1 0 auto; display: grid;
+  grid-template-columns: 1fr 1fr; grid-template-rows: auto; gap: 16px;
 }
 /* Edit mode: dashed outlines and the corner the resize drag starts from. */
 .remote-edit .rcard { outline: 1.5px dashed var(--muted); outline-offset: -1px; }
@@ -1882,7 +1898,7 @@ html[data-level="high"] .set-icon { box-shadow: inset 0 0 0 1px var(--strong); }
    at 390 px of height the rows are a few pixels deep, so the icons and the
    labels shrink to what fits without clipping. */
 @media (max-height: 500px) {
-  .remote-grid, .remote-dpad { gap: 4px; }
+  .remote-grid, .remote-dpad { gap: 4px; grid-auto-rows: minmax(34px, 1fr); }
   /* Compact cards sit side by side — icon left of the label, centred with
      padding — never a column crammed at the card bottom. */
   .rcard {

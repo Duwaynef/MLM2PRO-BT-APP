@@ -111,6 +111,10 @@ pub struct RemoteEditor {
     pub selection: Selection,
     /// The previewed version: an index into [`PREVIEW_SLOTS`].
     pub slot: usize,
+    /// How far the flow content is scrolled up inside the frame: 0 while
+    /// everything fits, up to [`PreviewBoxes::flow_overflow`] on a short
+    /// surface, where the preview scrolls instead of squeezing the cards.
+    pub preview_scroll: f32,
     /// The card the inspector edits.
     pub card: Option<String>,
     pub picker: Option<Picker>,
@@ -127,6 +131,7 @@ impl Default for RemoteEditor {
         Self {
             selection: Selection::Builtin { template: Template::General },
             slot: 0,
+            preview_scroll: 0.0,
             card: None,
             picker: None,
             help_open: false,
@@ -440,20 +445,50 @@ fn center_panel(
     let (aw, ah) = frame_aspect(slot);
     let hint_h = 24.0;
     let scale = (available.x / aw).min(((available.y - hint_h).max(0.0)) / ah).min(1.6);
+    // A preview needs a minimum of room: in a narrower window the side
+    // panels leave the middle with garbage geometry (or none), so say so
+    // instead of laying cards out around (or outside) the frame.
+    let usable = available.x >= 240.0
+        && available.y >= 240.0
+        && scale.is_finite()
+        && scale > 0.0
+        && aw * scale >= 60.0
+        && ah * scale >= 80.0;
+    if !usable {
+        ui.add_space(8.0);
+        ui.label("The editor is too small to preview the device.");
+        return;
+    }
     let frame = Rect::from_center_size(
         Pos2::new(avail_rect.center().x, avail_rect.min.y + (avail_rect.height() - hint_h) / 2.0),
         Vec2::new(aw * scale, ah * scale),
     );
     let boxes = layout_preview(preview, frame);
+    // A short surface scrolls the flow content instead of squeezing the
+    // cards below their readable size: the row height floors at
+    // [`MIN_ROW_H`] and the overflow is what this state moves.
+    let overflow = boxes.flow_overflow.max(0.0);
+    state.preview_scroll = state.preview_scroll.clamp(0.0, overflow);
+    let over_frame = ui
+        .interact(frame, ui.id().with("preview_scroll"), egui::Sense::hover())
+        .hovered();
+    if over_frame {
+        let wheel = ui.input(|i| i.raw_scroll_delta.y);
+        state.preview_scroll = (state.preview_scroll - wheel).clamp(0.0, overflow);
+    }
+    let off = Vec2::new(0.0, state.preview_scroll);
+    let shift = |r: &Rect| Rect::from_min_max(r.min - off, r.max - off);
     let painter = ui.painter();
     let palette = theme::Palette::of(ctx);
     // The device frame.
     painter.add(egui::Shape::rect_stroke(frame, 18.0, egui::Stroke::new(3.0_f32, palette.border), egui::StrokeKind::Middle));
-    // The group headers.
+    // The flow content, clipped to its area and lifted by the scroll.
+    let flow_painter = ui.painter().with_clip_rect(boxes.flow_area);
     for band in &boxes.bands {
         let group = &preview.groups[band.group];
-        painter.text(
-            Pos2::new(band.rect.left() + 2.0, band.rect.top()),
+        let rect = shift(&band.rect);
+        flow_painter.text(
+            Pos2::new(rect.left() + 2.0, rect.top()),
             egui::Align2::LEFT_TOP,
             group.label.to_uppercase(),
             egui::FontId::proportional(10.0),
@@ -462,15 +497,31 @@ fn center_panel(
     }
     // The cards, then the hit handling over them.
     let mut placed: Vec<(String, Rect)> = Vec::new();
-    for card in boxes.flow_cards.iter().chain(boxes.aim_cells.iter()) {
+    for card in boxes.flow_cards.iter() {
+        let rect = shift(&card.rect);
+        placed.push((card.action.clone(), rect));
+        draw_card(
+            ui,
+            &flow_painter,
+            &palette,
+            rect,
+            &card.card,
+            state.card.as_deref() == Some(card.action.as_str()),
+        );
+    }
+    for card in boxes.aim_cells.iter() {
         placed.push((card.action.clone(), card.rect));
         draw_card(
             ui,
+            painter,
             &palette,
             card.rect,
             &card.card,
             state.card.as_deref() == Some(card.action.as_str()),
         );
+    }
+    if overflow > 0.0 {
+        draw_scrollbar(&flow_painter, boxes.flow_area, overflow, state.preview_scroll, &palette);
     }
     // The hint sits below the frame, centred like the mockup, never over it.
     painter.text(
@@ -480,7 +531,50 @@ fn center_panel(
         egui::FontId::proportional(11.0),
         palette.muted,
     );
-    handle_drags(ui, state, &boxes, preview, selection, settings, slot);
+    let space = PreviewSpace {
+        boxes: &boxes,
+        scroll: state.preview_scroll,
+    };
+    handle_drags(
+        ui,
+        state,
+        &space,
+        preview,
+        selection,
+        settings,
+        slot,
+    );
+}
+
+/// The preview's drawn geometry and how far its flow content is scrolled:
+/// what the drag handling needs to map the pointer onto the cards.
+pub struct PreviewSpace<'a> {
+    pub boxes: &'a PreviewBoxes,
+    pub scroll: f32,
+}
+
+/// The flow area's own scrollbar while its content is taller than it: the
+/// thumb's size is the visible fraction, its place the scroll's.
+fn draw_scrollbar(
+    painter: &egui::Painter,
+    area: Rect,
+    overflow: f32,
+    scroll: f32,
+    palette: &theme::Palette,
+) {
+    let track = Rect::from_min_max(
+        Pos2::new(area.max.x - 7.0, area.min.y + 2.0),
+        Pos2::new(area.max.x - 3.0, area.max.y - 2.0),
+    );
+    painter.add(egui::Shape::rect_filled(track, 2.0, palette.border));
+    let view = area.height();
+    let thumb_h = (track.height() * (view / (view + overflow))).max(20.0).min(track.height());
+    let y = track.min.y + (track.height() - thumb_h) * (scroll / overflow);
+    painter.add(egui::Shape::rect_filled(
+        Rect::from_min_size(Pos2::new(track.min.x, y), Vec2::new(track.width(), thumb_h)),
+        2.0,
+        palette.muted,
+    ));
 }
 
 /// The device's proportions in points, for the frame.
@@ -511,10 +605,22 @@ pub struct PreviewBoxes {
     pub bands: Vec<Band>,
     pub flow_cards: Vec<PlacedCard>,
     pub aim_cells: Vec<PlacedCard>,
+    /// The area the flow groups lay out in: the clip the surface scrolls
+    /// inside when the content is taller than it.
+    pub flow_area: Rect,
+    /// How far the flow content is taller than [`Self::flow_area`]: 0 while
+    /// the rows scale to fit, the overflow to scroll on a short surface.
+    pub flow_overflow: f32,
 }
 
 /// The columns of the card grid.
 pub const COLS: usize = 4;
+
+/// The smallest a card row may get before the surface scrolls instead of
+/// squeezing: below this the icon and the label run into each other, so
+/// the row height floors here and the flow content grows taller than the
+/// frame instead of the cards shrinking unreadably.
+pub const MIN_ROW_H: f32 = 44.0;
 
 /// The columns a size spans.
 pub fn col_span(size: CardSize) -> usize {
@@ -625,7 +731,11 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
     let gap = 6.0;
     let head_h = 14.0;
     let avail_h = (flow_area.height() - gap * flow_groups.len().max(1) as f32 - head_h * flow_groups.len() as f32).max(0.0);
-    let row_h = if total_rows == 0 { 0.0 } else { (avail_h / total_rows as f32).max(24.0) };
+    let row_h = if total_rows == 0 {
+        0.0
+    } else {
+        (avail_h / total_rows as f32).max(MIN_ROW_H)
+    };
     let col_w = flow_area.width() / COLS as f32;
     let mut y = flow_area.top();
     for (bi, &g) in flow_groups.iter().enumerate() {
@@ -701,7 +811,22 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
         }
     }
 
-    PreviewBoxes { bands, flow_cards, aim_cells }
+    // The flow content's own bottom: where the last band ended, before the
+    // gap and header the loop moved past it.
+    let flow_bottom = if flow_groups.is_empty() {
+        flow_area.top()
+    } else {
+        y - gap - head_h
+    };
+    let flow_overflow = (flow_bottom - flow_area.top() - flow_area.height()).max(0.0);
+
+    PreviewBoxes {
+        bands,
+        flow_cards,
+        aim_cells,
+        flow_area,
+        flow_overflow,
+    }
 }
 
 /// One settings row in the mockup's style: label at the left, an
@@ -744,12 +869,12 @@ pub fn switch_row(
 /// tags and the marks.
 fn draw_card(
     ui: &egui::Ui,
+    painter: &egui::Painter,
     palette: &theme::Palette,
     rect: Rect,
     card: &ResolvedCard,
     selected: bool,
 ) {
-    let painter = ui.painter();
     let fill = if selected { palette.hover } else { palette.card };
     painter.add(egui::Shape::rect_filled(rect, 10.0, fill));
     let stroke = if selected {
@@ -785,7 +910,7 @@ fn draw_card(
                     ),
                     egui::TextureOptions::LINEAR,
                 );
-                ui.painter().image(
+                painter.image(
                     texture.id(),
                     glyph_rect,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -796,10 +921,29 @@ fn draw_card(
         },
     }
     if card.show_label {
+        // The label never runs past its card: at preview scales the card can
+        // be narrower than the word, and the galley is truncated to the
+        // card with an ellipsis rather than painted over the neighbour.
+        let mut label = card.label.clone();
+        let mut g = ui
+            .painter()
+            .layout_no_wrap(label.clone(), egui::FontId::proportional(10.0), theme::measure_text());
+        let max_w = (rect.width() - 4.0).max(8.0);
+        while g.size().x > max_w && label.chars().count() > 1 {
+            label.pop();
+            g = ui.painter().layout_no_wrap(
+                format!("{label}…"),
+                egui::FontId::proportional(10.0),
+                theme::measure_text(),
+            );
+        }
+        if g.size().x > max_w {
+            label = format!("{}…", label.chars().next().unwrap_or(' '));
+        }
         painter.text(
             Pos2::new(rect.center().x, rect.bottom() - 9.0),
             egui::Align2::CENTER_CENTER,
-            card.label.clone(),
+            label,
             egui::FontId::proportional(10.0),
             palette.strong,
         );
@@ -844,17 +988,20 @@ fn draw_card(
     }
 }
 
-/// Clicks select, drags reorder, corner drags resize.
+/// Clicks select, drags reorder, corner drags resize. `flow_scroll` is how
+/// far the flow content is lifted: the pointer and the flow cards' drawn
+/// rects live in different spaces, the cards' in the content's.
 fn handle_drags(
     ui: &egui::Ui,
     state: &mut RemoteEditor,
-    boxes: &PreviewBoxes,
+    space: &PreviewSpace,
     preview: &PreviewLayout,
     selection: &Selection,
     settings: &RemoteSettings,
     slot: DeviceSlot,
 ) {
-    let pointer = ui.ctx().pointer_interact_pos().unwrap_or(Pos2::ZERO);
+    let pointer = ui.ctx().pointer_interact_pos().unwrap_or(Pos2::ZERO)
+        + Vec2::new(0.0, space.scroll);
     let released = ui.input(|i| i.pointer.primary_released());
     if let Some(Drag::Move { pos, .. }) = &mut state.drag {
         *pos = pointer;
@@ -862,11 +1009,18 @@ fn handle_drags(
     if let Some(Drag::Resize { current, .. }) = &mut state.drag {
         *current = pointer;
     }
-    let placed: Vec<(String, Rect)> = boxes
+    let off = Vec2::new(0.0, space.scroll);
+    let placed: Vec<(String, Rect)> = space
+        .boxes
         .flow_cards
         .iter()
-        .chain(boxes.aim_cells.iter())
-        .map(|c| (c.action.clone(), c.rect))
+        .map(|c| {
+            (
+                c.action.clone(),
+                Rect::from_min_max(c.rect.min - off, c.rect.max - off),
+            )
+        })
+        .chain(space.boxes.aim_cells.iter().map(|c| (c.action.clone(), c.rect)))
         .collect();
     for (action, rect) in placed {
         let id = egui::Id::new("remote_card").with(action.as_str());
@@ -904,7 +1058,7 @@ fn handle_drags(
     let version_slot = if custom { Some(slot) } else { None };
     match drag {
         Drag::Move { action, .. } => {
-            if let Some(to) = drop_target(boxes, preview, pointer) {
+            if let Some(to) = drop_target(space.boxes, preview, pointer) {
                 state.push_op(RemoteOp::MoveCard {
                     layout,
                     slot: version_slot,
@@ -1005,6 +1159,38 @@ mod tests {
         // Upright is taller than wide, sideways wider than tall.
         assert!(frame_aspect(DeviceSlot::PhonePortrait).1 > frame_aspect(DeviceSlot::PhonePortrait).0);
         assert!(frame_aspect(DeviceSlot::PhoneLandscape).0 > frame_aspect(DeviceSlot::PhoneLandscape).1);
+    }
+
+    #[test]
+    fn a_short_surface_keeps_readable_rows_and_offers_scroll() {
+        // The built-in layout's cards in a frame too short for them.
+        let settings = RemoteSettings::default();
+        let def = crate::remote::defs::gspro();
+        let slot = DeviceSlot::PhonePortrait;
+        let preview =
+            PreviewLayout::from_resolved(settings.resolve_active(def, slot), def, slot);
+        let (aw, ah) = frame_aspect(slot);
+        let boxes = layout_preview(&preview, Rect::from_center_size(Pos2::ZERO, Vec2::new(aw, 300.0)));
+        assert!(
+            boxes.flow_overflow > 0.0,
+            "a short surface must offer scroll, not squeeze"
+        );
+        for card in &boxes.flow_cards {
+            assert!(
+                card.rect.height() >= MIN_ROW_H - 2.5,
+                "the card row squeezed below the readable floor: {}",
+                card.rect.height()
+            );
+        }
+        // A tall frame scales the rows to fit and offers nothing to scroll.
+        let boxes = layout_preview(
+            &preview,
+            Rect::from_center_size(Pos2::ZERO, Vec2::new(aw, ah * 2.5)),
+        );
+        assert_eq!(boxes.flow_overflow, 0.0, "a fitting surface keeps scaling");
+        for card in &boxes.flow_cards {
+            assert!(card.rect.height() > MIN_ROW_H - 2.5);
+        }
     }
 
     #[test]
@@ -1109,6 +1295,11 @@ mod tests {
         for cell in &boxes.aim_cells {
             assert!(cell.rect.bottom() > frame.center().y, "upright aim sits at the bottom");
         }
+        // At the phone's own size the built-in's rows floor at the readable
+        // height: the flow scrolls instead of squeezing above the aim pad.
+        assert!(boxes.flow_overflow > 0.0, "the phone's own frame scrolls");
+        let tall = Rect::from_center_size(Pos2::new(200.0, 800.0), Vec2::new(390.0, 1600.0));
+        let boxes = layout_preview(&upright, tall);
         for band in &boxes.bands {
             assert!(band.rect.bottom() <= boxes.aim_cells[0].rect.top() + 6.0);
         }
