@@ -44,6 +44,7 @@ The details are in `.agents/skills/`. **Before reading or changing an area below
 - **Theme ownership (see `ui-design-rules`):** app themes control 100% of GUI colors on desktop AND the phone/tablet page; desktop and mobile have separate theme settings except when the device is set to "Follow PC"; no hardcoded RGB/hex colors in UI views — every color comes from a semantic theme token.
 
 ## GUI rules
+- **`docs/GUI_ACCEPTANCE.md` is the user's acceptance checklist for the desktop app and the phone/tablet page.** Every UI change is checked against the items it touches, in the running app and with a test that clicks the control, before it is called done. New rules from the user go into that file.
 - The Home cards (Simulator, launch monitor, Putting) have **never more than 2 rows of controls** under the status banner, in every state and at every window size. A new control takes a free cell; it never adds a row or a column.
 - Fixed control grids (rows x columns), in every state and for every launch monitor: **Simulator 2x2, launch monitor 2x3, Putting 2x2**. A cell with nothing to show stays empty. Status text never takes a cell of its own (the connected simulator's name is shown in the simulator menu).
 - Advanced Test Shot has no button of its own: it opens by holding the test shot button for 5 seconds.
