@@ -158,6 +158,11 @@ windows = { version = "0.61", features = [
 # The WinRT async operation types the pairing request returns; btleplug
 # already links this version on Windows.
 windows-future = { version = "0.2", default-features = false }
+# The `#[interface]`/`#[implement]` macros the DirectShow camera fallback
+# (`src/putting_tracker/dshow/graph.rs`) uses to declare qedit's ISampleGrabber
+# expand to `::windows_core` paths, so the crate must be a direct dependency.
+# Same version the windows crate above resolves to.
+windows-core = "0.61"
 
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
 # randr: the listener search; xtest: the hotkey remote's X11 key injection.

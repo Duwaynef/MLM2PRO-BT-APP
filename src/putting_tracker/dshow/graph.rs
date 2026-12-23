@@ -34,7 +34,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
-use windows::core::{w, implement, interface, IUnknown, BOOL, GUID, HRESULT, Interface};
+use windows::core::{
+    w, implement, interface, IUnknown, IUnknown_Vtbl, BOOL, GUID, HRESULT, Interface,
+};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, E_NOTIMPL};
 use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows::Win32::Media::DirectShow::{
@@ -44,8 +46,8 @@ use windows::Win32::Media::DirectShow::{
 use windows::Win32::Media::MediaFoundation::{
     AM_MEDIA_TYPE, CLSID_CaptureGraphBuilder2, CLSID_FilterGraph, CLSID_SystemDeviceEnum,
     CLSID_VideoInputDeviceCategory, FORMAT_VideoInfo, FORMAT_VideoInfo2, MEDIATYPE_Video,
-    MEDIASUBTYPE_MJPG, MEDIASUBTYPE_RGB24, MEDIASUBTYPE_Y800, MEDIASUBTYPE_YUY2,
-    PIN_CATEGORY_CAPTURE, PIN_CATEGORY_PREVIEW, VIDEOINFOHEADER, VIDEOINFOHEADER2,
+    MEDIASUBTYPE_MJPG, MEDIASUBTYPE_RGB24, MEDIASUBTYPE_YUY2, PIN_CATEGORY_CAPTURE,
+    PIN_CATEGORY_PREVIEW, VIDEOINFOHEADER, VIDEOINFOHEADER2,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, IBindCtx,
@@ -59,6 +61,9 @@ use windows::Win32::System::Variant::{VariantClear, VariantInit, VT_BSTR};
 /// DirectShow path uses).
 const CLSID_SAMPLE_GRABBER: GUID = GUID::from_u128(0xc1f400a0_3f08_11d3_9f0b_006008039e37);
 const CLSID_NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_006008039e37);
+/// `MEDIASUBTYPE_Y800`, which the windows-rs metadata does not carry: the
+/// 'Y800' FourCC with the video subtypes' `00AA00389B71` suffix.
+const MEDIASUBTYPE_Y800: GUID = GUID::from_u128(0x30303859_0000_0010_800000aa00389b71);
 
 /// The qedit Sample Grabber's `ISampleGrabber` (qedit.h): IUnknown, then the
 /// seven methods below.

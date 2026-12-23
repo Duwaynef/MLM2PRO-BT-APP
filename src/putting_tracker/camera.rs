@@ -1,7 +1,10 @@
 //! Background camera capture thread, format negotiation, and lock-minimal
 //! preview snapshot management.
 
-use super::capture::{decode_at_least, init_backend, shrink_rgb, CameraMode, OpenCamera};
+use super::capture::{decode_at_least, shrink_rgb, CameraMode, OpenCamera};
+// The Windows camera list initialises the backend inside the merged list.
+#[cfg(not(target_os = "windows"))]
+use super::capture::init_backend;
 use super::replay::{
     effective_fps, encode_putt_replay_mp4, BufferedFrame, FrameRingBuffer, PuttReplayMeta,
 };
