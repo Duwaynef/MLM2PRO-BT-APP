@@ -12,8 +12,8 @@ use crate::settings::{
 };
 use crate::state::{RelayStatus, UiState};
 use crate::ui::form::{
-    self, changed_count, check_row, combo, note, record_undo, restore_in, setting_row,
-    sub_heading, two_columns, u64_drag, i32_drag, valid_address, valid_any, valid_port, TextSection,
+    self, check_row, combo, note, record_undo, restore_in, setting_row, sub_heading, two_columns,
+    u64_drag, i32_drag, valid_address, valid_any, valid_port, TextSection,
 };
 use crate::ui::log_export_window;
 use crate::ui::replay_player::ReplayAngle;
@@ -690,13 +690,12 @@ fn monitor_cards(
 }
 
 /// One entry of the sidebar: neutral fill while selected, an accent bar at
-/// the left edge, the page's changed count at the right and a dot while text
-/// is still being typed on it.
+/// the left edge and a dot while text is still being typed on it. The
+/// changed settings live in the one count on the General page, never here.
 fn sidebar_entry(
     ui: &mut egui::Ui,
     page: Page,
     selected: bool,
-    changed: usize,
     unsaved: bool,
 ) -> egui::Response {
     let palette = theme::Palette::of(ui.ctx());
@@ -719,7 +718,10 @@ fn sidebar_entry(
         ui.painter().rect_filled(bar, 2.0, palette.accent);
     }
     let text_color = if selected { palette.strong } else { palette.text };
-    let right_pad = if changed > 0 || unsaved { 34.0 } else { 8.0 };
+    // The unsaved-text dot is the entry's only mark: a per-page count of
+    // changed settings confused more than it told, and the one count of the
+    // whole app lives next to Restore Default Settings on the General page.
+    let right_pad = if unsaved { 34.0 } else { 8.0 };
     let label = form::truncate_to_width(ui, page.title(), rect.width() - 16.0 - right_pad);
     ui.painter().text(
         egui::pos2(rect.min.x + 14.0, rect.center().y),
@@ -728,20 +730,13 @@ fn sidebar_entry(
         egui::TextStyle::Body.resolve(ui.style()),
         text_color,
     );
-    let mut x = rect.max.x - 12.0;
     if unsaved {
         ui.painter()
-            .circle_filled(egui::pos2(x, rect.center().y), 3.5, palette.accent);
-        x -= 12.0;
-    }
-    if changed > 0 {
-        ui.painter().text(
-            egui::pos2(x, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            changed.to_string(),
-            egui::FontId::proportional(12.0),
-            palette.muted,
-        );
+            .circle_filled(
+                egui::pos2(rect.max.x - 12.0, rect.center().y),
+                3.5,
+                palette.accent,
+            );
     }
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, true, page.title())
@@ -805,17 +800,11 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                                                 );
                                                 ui.add_space(2.0);
                                             }
-                                            let paths = page.restore_paths(app);
-                                            let changed = changed_count(
-                                                &mut app.settings_json,
-                                                &state.settings,
-                                                &paths,
-                                            );
                                             let live = app.settings_json.live(&state.settings);
                                             let unsaved = app
                                                 .text_edits
                                                 .unsaved_in(live, |s| page.owns_text(s));
-                                            if sidebar_entry(ui, *page, active == i, changed, unsaved)
+                                            if sidebar_entry(ui, *page, active == i, unsaved)
                                                 .clicked()
                                             {
                                                 active = i;
@@ -836,10 +825,9 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
 
             // ── The active page ──────────────────────────────────────────
             let page = Page::ALL[active];
-            let changed = {
-                let paths = page.restore_paths(app);
-                changed_count(&mut app.settings_json, &state.settings, &paths)
-            };
+            // No count in the header: every changed setting already carries
+            // its own revert icon, and the one count of the whole app lives
+            // next to Restore Default Settings on the General page.
             egui::TopBottomPanel::top("settings_page_header")
                 .frame(egui::Frame::new().inner_margin(egui::Margin {
                     left: 20,
@@ -850,10 +838,6 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 .show_inside(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         theme::section_title(ui, page.title());
-                        if changed > 0 {
-                            ui.add_space(8.0);
-                            ui.weak(format!("{changed} changed"));
-                        }
                     });
                 });
             egui::ScrollArea::vertical()
@@ -1268,7 +1252,7 @@ fn render_tray_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     );
 }
 
-fn render_settings_file_card(app: &mut AppShell, ui: &mut egui::Ui, _state: &UiState) {
+fn render_settings_file_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // A tidy block of buttons, ui-aligned like the rows above.
     setting_row(ui, "", |ui| {
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1278,8 +1262,156 @@ fn render_settings_file_card(app: &mut AppShell, ui: &mut egui::Ui, _state: &UiS
     setting_row(ui, "", |ui| {
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             render_restore_defaults(app, ui);
+            // The one count of the whole app, and its list.
+            render_changed_summary(app, ui, state);
         });
     });
+}
+
+/// "N changed from default", next to Restore Default Settings: the one count
+/// of the whole app. Hidden at zero; its click opens the list of every
+/// changed setting, grouped by the page that draws it — label, current
+/// value, default value — each row carrying its own Reset on the very path
+/// the rows' revert icons take, so the Undo bar works from here too.
+fn render_changed_summary(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    // Every changed setting, grouped by the page that draws it. A path two
+    // pages share belongs to the first: the list names each setting once.
+    let mut groups: Vec<(&'static str, Vec<form::ChangedSetting>)> = Vec::new();
+    let mut seen: Vec<&'static str> = Vec::new();
+    for page in Page::ALL {
+        let paths = page.restore_paths(app);
+        let changed: Vec<form::ChangedSetting> = form::changed_in(
+            &mut app.settings_json,
+            &state.settings,
+            &paths,
+        )
+        .into_iter()
+        .filter(|setting| !seen.contains(&setting.path))
+        .collect();
+        seen.extend(changed.iter().map(|setting| setting.path));
+        if !changed.is_empty() {
+            groups.push((page.title(), changed));
+        }
+    }
+    let total: usize = groups.iter().map(|(_, changed)| changed.len()).sum();
+    let open_id = egui::Id::new("settings_changed_popup_open");
+    if total == 0 {
+        // Nothing to show: no button, and a list that emptied itself closes.
+        ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+        return;
+    }
+    let palette = theme::Palette::of(ui.ctx());
+    let btn = ui
+        .add(
+            egui::Button::new(
+                egui::RichText::new(format!("{total} changed from default"))
+                    .color(palette.accent)
+                    .strong(),
+            )
+            .frame(false),
+        )
+        .on_hover_text(
+            "See what changed from the defaults, and restore them one by one.",
+        );
+    // The rect the tests click.
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new("settings_changed_button"), btn.rect));
+    if btn.clicked() {
+        let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(open_id, !was_open));
+    }
+    if !ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) {
+        return;
+    }
+
+    let mut close_popup = false;
+    let popup_w = 430.0;
+    let screen = ui.ctx().screen_rect();
+    // Anchored under the button, clamped to stay on screen.
+    let anchor_x = btn.rect.min.x.clamp(
+        screen.min.x + 8.0,
+        (screen.max.x - popup_w - 8.0).max(screen.min.x + 8.0),
+    );
+    let win = egui::Window::new("Changed from default")
+        .id(egui::Id::new("settings_changed_popup"))
+        .anchor(
+            egui::Align2::LEFT_TOP,
+            egui::vec2(anchor_x, btn.rect.max.y + 6.0),
+        )
+        .resizable(false)
+        .collapsible(false)
+        .title_bar(false)
+        .max_height(460.0)
+        .show(ui.ctx(), |ui| {
+            ui.set_width(popup_w - 24.0);
+            let muted = theme::Palette::of(ui.ctx()).muted;
+            egui::ScrollArea::vertical()
+                .id_salt("settings_changed_scroll")
+                .show(ui, |ui| {
+                    for (title, changed) in &groups {
+                        ui.add_space(4.0);
+                        ui.strong(*title);
+                        ui.add_space(2.0);
+                        for setting in changed {
+                            // The label gets the row's whole width and wraps;
+                            // the values and the Reset sit under it, right.
+                            ui.add_space(2.0);
+                            ui.label(crate::settings::setting_label(setting.path));
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("Reset")
+                                            .on_hover_text(format!(
+                                                "Restore the default: {}",
+                                                setting.default
+                                            ))
+                                            .clicked()
+                                        {
+                                            // The rows' own restore path:
+                                            // settings, draft and Undo bar
+                                            // together.
+                                            form::restore_now(
+                                                &app.ctx,
+                                                &state.settings,
+                                                &mut app.settings_json,
+                                                &mut app.settings_draft,
+                                                &mut app.undo,
+                                                &[setting.path],
+                                            );
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}  →  {}",
+                                                setting.current, setting.default
+                                            ))
+                                            .color(muted),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                    }
+                });
+        });
+
+    // Close on any press outside the popup (and outside the trigger button).
+    let popup_rect = win.as_ref().map(|ir| ir.response.rect);
+    if ui.ctx().input(|i| i.pointer.any_pressed()) {
+        let ptr = ui
+            .ctx()
+            .pointer_interact_pos()
+            .unwrap_or_else(|| egui::pos2(f32::NEG_INFINITY, 0.0));
+        let inside_popup = popup_rect.is_some_and(|r| r.contains(ptr));
+        if !inside_popup && !btn.rect.contains(ptr) {
+            close_popup = true;
+        }
+    }
+    if close_popup {
+        ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+    }
 }
 
 fn render_remote_card(app: &mut AppShell, ui: &mut egui::Ui, _state: &UiState) {

@@ -8819,6 +8819,187 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         assert!(missing.is_empty(), "not reachable: {missing:#?}");
     }
 
+    /// The one count of the whole app: "N changed from default" next to
+    /// Restore Default Settings on the General page. The sidebar and the
+    /// page headers carry no numbers, the list groups every changed setting
+    /// by the page that draws it, and each row's Reset rides the rows' own
+    /// restore path — the Undo bar brings a reset back.
+    #[test]
+    fn the_changed_from_default_count_and_list() {
+        let mut test = WindowTest::new("changed-count");
+        test.app.page = ActivePage::Settings;
+        // Two changes on two pages: Simulator and Replay & Videos.
+        test.ctx
+            .update_settings(|s| s.open_connect.split_packets = false);
+        test.ctx
+            .update_settings(|s| s.video.auto_download_shot_videos = false);
+        test.app.settings_draft = test.ctx.get_settings();
+        settings::show_page(&test.egui_ctx, settings::Page::General);
+        test.resize(1280.0, 3000.0);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+
+        // The button sits next to Restore Default Settings and counts both.
+        let btn = test
+            .egui_ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_changed_button")))
+            .expect("the count button is drawn");
+        assert!(main_has(&test, "2 changed from default"));
+        let restore = main_exact_rect(&test, "Restore Default Settings").expect("the restore button");
+        assert!(
+            btn.min.x > restore.max.x,
+            "the count sits next to Restore Default Settings ({btn:?} vs {restore:?})"
+        );
+
+        // The click opens the list, grouped by page. The list is a window
+        // over the page itself, so its rows are drawn in the main window's
+        // output, in the content area (the sidebar's own page titles sit
+        // left of it).
+        click_at(&mut test, btn.center());
+        test.frame(Vec::new());
+        let content = |test: &WindowTest| -> Vec<Drawn> {
+            let (_, drawn) = test.window(MAIN);
+            drawn
+                .into_iter()
+                .filter(|d| d.rect.min.x >= 220.0)
+                .collect()
+        };
+        let drawn = content(&test);
+        let texts: Vec<&str> = drawn.iter().map(|d| d.text.as_str()).collect();
+        assert!(
+            texts.contains(&"Simulator"),
+            "the Simulator group: {texts:?}"
+        );
+        assert!(
+            texts.contains(&"Replay & Videos"),
+            "the Replay group: {texts:?}"
+        );
+        assert!(texts.contains(&"OpenConnect Split Packets"));
+        assert!(texts.contains(&"Automatically Download Shot Videos"));
+        assert!(
+            texts.iter().filter(|t| **t == "Off  →  On").count() == 2,
+            "current → default per row: {texts:?}"
+        );
+        let resets = texts.iter().filter(|t| **t == "Reset").count();
+        assert_eq!(resets, 2, "one Reset per changed setting: {texts:?}");
+
+        // A row's Reset restores that one setting and the count drops; the
+        // Undo bar brings it back.
+        let reset = drawn
+            .iter()
+            .find(|d| d.text == "Reset")
+            .expect("a Reset button")
+            .rect;
+        click_at(&mut test, reset.center());
+        test.frame(Vec::new());
+        assert!(
+            test.ctx.get_settings().open_connect.split_packets,
+            "the Reset restored the setting"
+        );
+        assert!(!test.ctx.get_settings().video.auto_download_shot_videos);
+        assert!(main_has(&test, "1 changed from default"), "the count dropped");
+        let (_, drawn) = test.window(MAIN);
+        let undo = drawn
+            .iter()
+            .find(|d| d.text == "Undo")
+            .map(|d| d.rect)
+            .expect("the Undo bar shows after a reset");
+        click_at(&mut test, undo.center());
+        test.frame(Vec::new());
+        assert!(
+            !test.ctx.get_settings().open_connect.split_packets,
+            "Undo brought the change back"
+        );
+        assert!(main_has(&test, "2 changed from default"));
+    }
+
+    /// No numbers on the sidebar and no count in the page headers: the old
+    /// per-page "N changed" is gone from every page, whatever is changed.
+    #[test]
+    fn the_sidebar_and_page_headers_carry_no_counts() {
+        let mut test = WindowTest::new("no-counts");
+        test.app.page = ActivePage::Settings;
+        test.ctx
+            .update_settings(|s| s.open_connect.split_packets = false);
+        test.ctx
+            .update_settings(|s| s.video.auto_download_shot_videos = false);
+        test.app.settings_draft = test.ctx.get_settings();
+        for page in settings::Page::ALL {
+            settings::show_page(&test.egui_ctx, page);
+            test.resize(1280.0, 3000.0);
+            test.frame(Vec::new());
+            test.frame(Vec::new());
+            let (_, drawn) = test.window(MAIN);
+            // The old per-page header count read exactly "N changed".
+            for text in drawn.iter() {
+                assert!(
+                    !(text.text.ends_with(" changed") && !text.text.contains("from default")),
+                    "{}: the old header count is back: {:?}",
+                    page.title(),
+                    text.text
+                );
+            }
+            // The sidebar (left of the content) draws no bare number.
+            for text in drawn
+                .iter()
+                .filter(|d| d.rect.min.x < 220.0)
+            {
+                assert!(
+                    text.text.parse::<usize>().is_err(),
+                    "{}: the sidebar draws a count: {:?}",
+                    page.title(),
+                    text.text
+                );
+            }
+        }
+        // The one count lives on the General page only.
+        settings::show_page(&test.egui_ctx, settings::Page::General);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        assert!(main_has(&test, "2 changed from default"));
+    }
+
+    /// Restore Default Settings on the General page resets the whole app:
+    /// settings changed on several pages all go back to their defaults, and
+    /// the count is gone with them.
+    #[test]
+    fn restore_default_settings_resets_every_page() {
+        let mut test = WindowTest::new("restore-defaults");
+        test.app.page = ActivePage::Settings;
+        test.ctx
+            .update_settings(|s| s.open_connect.split_packets = false);
+        test.ctx
+            .update_settings(|s| s.video.auto_download_shot_videos = false);
+        test.ctx
+            .update_settings(|s| s.putting.only_launch_when_putting = false);
+        test.app.settings_draft = test.ctx.get_settings();
+        settings::show_page(&test.egui_ctx, settings::Page::General);
+        test.resize(1280.0, 3000.0);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        // The first click asks, the second restores.
+        let first =
+            main_exact_rect(&test, "Restore Default Settings").expect("the restore button");
+        click_at(&mut test, first.center());
+        test.frame(Vec::new());
+        let confirm =
+            main_exact_rect(&test, "Confirm Restore Defaults").expect("the confirm click");
+        click_at(&mut test, confirm.center());
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        let settings = test.ctx.get_settings();
+        assert!(settings.open_connect.split_packets, "Simulator page reset");
+        assert!(
+            settings.video.auto_download_shot_videos,
+            "Replay page reset"
+        );
+        assert!(settings.putting.only_launch_when_putting, "Putting page reset");
+        assert!(
+            !main_shows(&test, "changed from default"),
+            "the count is gone with the changes"
+        );
+    }
+
     /// A click on each sidebar entry shows that page's cards.
     #[test]
     fn each_sidebar_page_shows_its_cards() {

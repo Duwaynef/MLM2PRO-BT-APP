@@ -908,6 +908,105 @@ pub fn restore(
     restore_in(ui, rect, ctx, settings, json, draft, undo, paths, unit)
 }
 
+/// A setting that differs from its default, with both values readable: one
+/// row of the "changed from default" list.
+pub struct ChangedSetting {
+    /// The JSON pointer of the setting.
+    pub path: &'static str,
+    /// The live value, as the row's control shows it.
+    pub current: String,
+    /// The default value, as the row's Restore hover shows it.
+    pub default: String,
+}
+
+/// The unit a setting's row shows its value in, for the readable values of
+/// the "changed from default" list: the one row that carries a unit today.
+fn unit_of(path: &str) -> &'static str {
+    match path {
+        "/ApplicationSettings/UiScalePercent" => "%",
+        _ => "",
+    }
+}
+
+/// Every path in `paths` whose live value differs from its default, in the
+/// order given, with both values readable. The same rule the rows' restore
+/// buttons follow: a path the default document does not carry is never
+/// "changed".
+pub fn changed_in(
+    json: &mut SettingsJsonCache,
+    settings: &Arc<AppSettings>,
+    paths: &[&'static str],
+) -> Vec<ChangedSetting> {
+    let live = json.live(settings);
+    let defaults = SettingsJsonCache::defaults();
+    paths
+        .iter()
+        .filter_map(|path| {
+            let live = crate::settings::read_path(live, path)?;
+            let default = default_of(defaults, path)?;
+            (live != default).then(|| ChangedSetting {
+                path,
+                current: readable_value(path, live, unit_of(path)),
+                default: readable_value(path, default, unit_of(path)),
+            })
+        })
+        .collect()
+}
+
+/// The click half of [`restore_in`], for a Reset button anywhere: restores
+/// `paths` to their defaults on the live settings, the draft and the Undo
+/// record, and returns whether anything changed. A driver write (link cache,
+/// known devices) in between stays, exactly as the rows' revert icon does.
+pub fn restore_now(
+    ctx: &SharedContext,
+    settings: &Arc<AppSettings>,
+    json: &mut SettingsJsonCache,
+    draft: &mut AppSettings,
+    undo: &mut Option<UndoRecord>,
+    paths: &[&'static str],
+) -> bool {
+    let live = json.live(settings);
+    let defaults = SettingsJsonCache::defaults();
+    let diffs: Vec<(&'static str, &Value, &Value)> = paths
+        .iter()
+        .filter_map(|path| {
+            let (live, default) = (
+                crate::settings::read_path(live, path)?,
+                default_of(defaults, path)?,
+            );
+            (live != default).then_some((*path, live, default))
+        })
+        .collect();
+    if diffs.is_empty() {
+        return false;
+    }
+    let before = ctx.get_settings();
+    // The Undo bar remembers exactly these paths: computed from a copy,
+    // so a driver write in between is not undone by accident.
+    let mut recorded = before.clone();
+    for (path, _, default) in &diffs {
+        if let Some(updated) = write_path(&recorded, path, default) {
+            recorded = updated;
+        }
+    }
+    // On the current settings: a driver write (link cache, known
+    // devices) in between stays.
+    ctx.update_settings(|s| {
+        for (path, _, default) in &diffs {
+            if let Some(updated) = write_path(s, path, default) {
+                *s = updated;
+            }
+        }
+    });
+    for (path, _, default) in &diffs {
+        if let Some(updated) = write_path(draft, path, default) {
+            *draft = updated;
+        }
+    }
+    record_undo(undo, &before, &recorded);
+    true
+}
+
 /// The restore button in `rect` (the row's reserved slot), with the hover and
 /// the click handling [`restore`] has.
 #[allow(clippy::too_many_arguments)]
@@ -922,26 +1021,28 @@ pub fn restore_in(
     paths: &[&'static str],
     unit: &str,
 ) -> Option<egui::Response> {
-    let live = json.live(settings);
-    let defaults = SettingsJsonCache::defaults();
-    let diffs: Vec<(&'static str, &Value, &Value)> = paths
-        .iter()
-        .filter_map(|path| {
-            let (live, default) = (
-                crate::settings::read_path(live, path)?,
-                default_of(defaults, path)?,
-            );
-            (live != default).then_some((*path, live, default))
-        })
-        .collect();
-    if diffs.is_empty() {
-        return None;
-    }
-    let readable = diffs
-        .iter()
-        .map(|(path, _, default)| readable_value(path, default, unit))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let readable = {
+        let live = json.live(settings);
+        let defaults = SettingsJsonCache::defaults();
+        let diffs: Vec<(&'static str, &Value, &Value)> = paths
+            .iter()
+            .filter_map(|path| {
+                let (live, default) = (
+                    crate::settings::read_path(live, path)?,
+                    default_of(defaults, path)?,
+                );
+                (live != default).then_some((*path, live, default))
+            })
+            .collect();
+        if diffs.is_empty() {
+            return None;
+        }
+        diffs
+            .iter()
+            .map(|(path, _, default)| readable_value(path, default, unit))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let response = ui
         .interact(
             rect,
@@ -961,30 +1062,9 @@ pub fn restore_in(
         palette.readable(theme::MUTED),
     );
     if response.clicked() {
-        let before = ctx.get_settings();
-        // The Undo bar remembers exactly these paths: computed from a copy,
-        // so a driver write in between is not undone by accident.
-        let mut recorded = before.clone();
-        for (path, _, default) in &diffs {
-            if let Some(updated) = write_path(&recorded, path, default) {
-                recorded = updated;
-            }
-        }
-        // On the current settings: a driver write (link cache, known
-        // devices) in between stays.
-        ctx.update_settings(|s| {
-            for (path, _, default) in &diffs {
-                if let Some(updated) = write_path(s, path, default) {
-                    *s = updated;
-                }
-            }
-        });
-        for (path, _, default) in &diffs {
-            if let Some(updated) = write_path(draft, path, default) {
-                *draft = updated;
-            }
-        }
-        record_undo(undo, &before, &recorded);
+        // The very path the rows' revert icon takes, so the Undo bar and the
+        // driver-write rule stay the one set.
+        restore_now(ctx, settings, json, draft, undo, paths);
     }
     Some(response)
 }
@@ -1012,21 +1092,6 @@ pub fn restore_with_action_in(
         action();
     }
     response
-}
-
-/// How many of `paths` differ from the defaults: the "N changed" of a section
-/// title.
-pub fn changed_count(
-    json: &mut SettingsJsonCache,
-    settings: &Arc<AppSettings>,
-    paths: &[&'static str],
-) -> usize {
-    let live = json.live(settings);
-    let defaults = SettingsJsonCache::defaults();
-    paths
-        .iter()
-        .filter(|path| live.pointer(path) != defaults.pointer(path))
-        .count()
 }
 
 /// The default value as the restore hover shows it: the text the control
@@ -1472,9 +1537,10 @@ mod tests {
         );
     }
 
-    /// The "N changed" count counts exactly the paths that differ.
+    /// The changed list holds exactly the paths that differ, with both
+    /// values readable.
     #[test]
-    fn changed_count_counts_only_what_differs() {
+    fn changed_in_lists_only_what_differs() {
         let mut h = Harness::new("count");
         let paths = [
             "/OpenConnect/AutoStartGsPro",
@@ -1482,18 +1548,22 @@ mod tests {
             "/OpenConnect/SplitPackets",
         ];
         let live = h.live();
-        assert_eq!(changed_count(&mut h.cache, &live, &paths), 0);
+        assert!(changed_in(&mut h.cache, &live, &paths).is_empty());
         h.ctx
             .update_settings(|s| s.open_connect.skip_gs_pro_launcher = true);
         let live = h.live();
-        assert_eq!(changed_count(&mut h.cache, &live, &paths), 1);
+        let changed = changed_in(&mut h.cache, &live, &paths);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].path, "/OpenConnect/SkipGsProLauncher");
+        assert_eq!(changed[0].current, "On");
+        assert_eq!(changed[0].default, "Off");
         h.ctx
             .update_settings(|s| s.open_connect.split_packets = false);
         let live = h.live();
-        assert_eq!(changed_count(&mut h.cache, &live, &paths), 2);
+        assert_eq!(changed_in(&mut h.cache, &live, &paths).len(), 2);
         // The defaults never count, whatever they are.
         let defaults = Arc::new(AppSettings::default());
-        assert_eq!(changed_count(&mut h.cache, &defaults, &paths), 0);
+        assert!(changed_in(&mut h.cache, &defaults, &paths).is_empty());
     }
 
     /// Typing changes nothing until Enter or Save; a pair saves together; an

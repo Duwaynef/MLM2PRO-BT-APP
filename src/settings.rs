@@ -2912,6 +2912,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/Web/Enabled" => "Enable Phone & Tablet Page",
         "/Web/Port" => "Phone & Tablet Page Port",
         "/Web/Tls" => "Phone & Tablet Page Connection",
+        "/Web/StatusApi" => "Status API (no login)",
         _ => {
             // Fall back to the last key, spaced out: "BallWindow" -> "Ball Window".
             let key = pointer.rsplit('/').next().unwrap_or(pointer);
