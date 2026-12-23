@@ -2567,12 +2567,16 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
                                 cell_centered(ui, |ui| {
                                     // Per-shot replay: opens that shot in a
                                     // dedicated OS window (metrics + both angles
-                                    // + scrub + speed).
+                                    // + scrub + speed). A shot without clips has
+                                    // nothing to replay: its arrow is disabled
+                                    // (greyed, same size so the column stays in
+                                    // line) and a click on it does nothing.
                                     let videos = stored.video_count();
                                     // Less vertical padding, so the button fits
                                     // the row.
                                     ui.spacing_mut().button_padding.y = 3.0;
-                                    let btn = ui.add(
+                                    let btn = ui.add_enabled(
+                                        videos > 0,
                                         // ASCII-only glyph: the bundled egui font
                                         // has no U+25B6 (renders as a tofu box).
                                         egui::Button::new(
@@ -2583,8 +2587,7 @@ fn render_shot_table(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, sho
                                     let hover = if videos > 0 {
                                         format!("Replay this shot in the Shot Replays window ({videos} clip(s))")
                                     } else {
-                                        "Replay this shot in the Shot Replays window (no video clips stored)"
-                                            .to_string()
+                                        "No video stored for this shot".to_string()
                                     };
                                     if btn.on_hover_text(hover).clicked() {
                                         replay_row = Some(idx);

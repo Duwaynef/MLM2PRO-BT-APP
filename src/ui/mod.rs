@@ -553,6 +553,17 @@ impl AppShell {
     /// replays goes through here: the Shot Data row, a layout's Replays
     /// button, the after-shot choice and the toolbar.
     pub fn open_shot_replay(&mut self, shot: &StoredShot, egui_ctx: &egui::Context) {
+        // A shot without clips has nothing to replay, and the browser skips
+        // clip-less shots: opening "it" would land on another shot. The
+        // request is logged and nothing opens or switches; "open on the
+        // newest" ([`Self::open_last_shot_replay`]) keeps its fallback.
+        if shot.video_count() == 0 {
+            self.ctx.logger.info(format!(
+                "Shot Replays: {} has no video clips; the window stays as it was",
+                shot.id
+            ));
+            return;
+        }
         self.open_replays_on(Some(shot.id.as_str()), false, egui_ctx);
     }
 
@@ -2901,7 +2912,17 @@ mod tests {
             "{logged}"
         );
 
-        // The replay window logs the switch, with the ids.
+        // The replay window logs the switch, with the ids. It opens only on
+        // shots with clips, so both carry one here.
+        ctx.update_ui(|ui| {
+            let mut shots = ui.shot_store.as_ref().clone();
+            for shot in shots.iter_mut() {
+                if shot.angle1.is_none() {
+                    shot.angle1 = Some("angle_1.mp4".to_string());
+                }
+            }
+            ui.shot_store = std::sync::Arc::new(shots);
+        });
         let store = ctx.snapshot();
         let shot_a = store.shot_store.iter().find(|s| s.id == first).cloned().unwrap();
         let shot_b = store.shot_store.iter().find(|s| s.id == second).cloned().unwrap();
@@ -5079,7 +5100,7 @@ mod tests {
         }
 
         fn open_all(&mut self) {
-            let shot = StoredShot::new(
+            let mut shot = StoredShot::new(
                 "shot-1".into(),
                 std::time::UNIX_EPOCH,
                 crate::measurement::ShotRecord {
@@ -5100,6 +5121,8 @@ mod tests {
                     ..Default::default()
                 },
             );
+            // The replay window opens only on shots with clips.
+            shot.angle1 = Some("angle_1.mp4".to_string());
             // The Wi-Fi setup, as nothing is configured.
             self.ctx.update_settings(|s| {
                 s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
@@ -5457,6 +5480,76 @@ mod tests {
         let titles3 = replay_titles(test.draw());
         assert_eq!(titles3, titles, "the button opens the same window");
         assert!(test.app.monitor_panel.replays_open());
+    }
+
+    /// The clip-less row's replay arrow is inert: clicking it opens no window
+    /// and changes no selection, and a direct clip-less request is refused;
+    /// the clipped row's arrow opens that shot. (The disabled arrow is drawn
+    /// greyed at the same size, so the column stays in line.)
+    #[test]
+    fn the_replay_arrow_is_inert_for_a_shot_without_video() {
+        let mut test = WindowTest::new("clipless-arrow");
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        for (id, number, clips) in [("clip-a", 1usize, 1usize), ("clip-b", 2, 0)] {
+            let at = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_700_000_000 + number as u64);
+            let record = crate::measurement::ShotRecord {
+                shot_number: number as i32,
+                result: "Good".into(),
+                club: "7I".into(),
+                ball_speed: 148.0,
+                ..Default::default()
+            };
+            let mut stored = crate::shot_store::StoredShot::new(id.into(), at, record);
+            if clips > 0 {
+                stored.angle1 = Some("angle_1.mp4".into());
+            }
+            crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        }
+        test.ctx.load_shot_store();
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic
+        });
+        test.resize(1280.0, 900.0);
+        test.scroll_to_shot_table();
+        let arrows = |test: &WindowTest| -> Vec<egui::Rect> {
+            let screen = test.screen.borrow();
+            let (_, texts, _) = &screen.windows[MAIN];
+            let mut found: Vec<egui::Rect> = texts
+                .iter()
+                .filter(|d| d.text == ">")
+                .map(|d| d.rect)
+                .collect();
+            found.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+            found
+        };
+        let rows = arrows(&test);
+        assert_eq!(rows.len(), 2, "one \">\" per shot, the disabled one drawn too");
+        // Newest first: clip-b (no clips) on top, clip-a below.
+        click_at(&mut test, rows[0].center());
+        test.draw();
+        assert!(
+            !test.app.monitor_panel.replays_open(),
+            "the disabled arrow opened the window"
+        );
+        assert!(test.app.monitor_panel.replays_shot().is_none());
+        // The guard also refuses a direct clip-less request.
+        let clipless = test
+            .ctx
+            .read_ui(|ui| ui.shot_store.iter().find(|s| s.id == "clip-b").cloned())
+            .expect("clip-b");
+        test.app.open_shot_replay(&clipless, &test.egui_ctx);
+        test.draw();
+        assert!(
+            !test.app.monitor_panel.replays_open(),
+            "open_shot_replay on a clip-less shot opened the window"
+        );
+        // The clipped row's arrow opens that shot.
+        click_at(&mut test, rows[1].center());
+        test.draw();
+        assert!(test.app.monitor_panel.replays_open());
+        assert_eq!(test.app.monitor_panel.replays_shot(), Some("clip-a"));
     }
 
     /// A full click at `pos` in the child windows (events reach them through
