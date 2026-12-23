@@ -1436,4 +1436,84 @@ mod tests {
             eprintln!("details record written to {out}");
         }
     }
+
+    /// The three fixture zips: real shots' JSON files — the three the
+    /// details parser reads — with the device's `deviceId` and
+    /// `deviceSerial` stripped, so the repository carries no identifier
+    /// and the tests run without the research folder.
+    const FIXTURES: [(&str, &[u8]); 3] = [
+        (
+            "details_fixture_1.zip",
+            include_bytes!("riff_fixtures/details_fixture_1.zip"),
+        ),
+        (
+            "details_fixture_2.zip",
+            include_bytes!("riff_fixtures/details_fixture_2.zip"),
+        ),
+        (
+            "details_fixture_3.zip",
+            include_bytes!("riff_fixtures/details_fixture_3.zip"),
+        ),
+    ];
+
+    /// Every fixture parses into a full record: the exit velocity
+    /// components, the unit's own impact frame within the dataset's
+    /// observed range, and ball detections to draw.
+    #[test]
+    fn the_details_fixtures_parse_into_full_records() {
+        for (name, bytes) in FIXTURES {
+            let (_guard, dir) = temp_dir(&format!("fixture-{name}"));
+            let zip = dir.join(name);
+            std::fs::write(&zip, bytes).expect("write the fixture");
+            let d = parse_riff_details(&zip)
+                .unwrap_or_else(|e| panic!("{name} parses: {e}"));
+            assert!(!d.is_empty(), "{name} carries details");
+            let ball = d.ball.as_ref().unwrap_or_else(|| panic!("{name} has a ball"));
+            assert!(ball.vx.is_some() && ball.vy.is_some() && ball.vz.is_some(), "{name}: {ball:?}");
+            let timing = d.timing.as_ref().unwrap_or_else(|| panic!("{name} has timing"));
+            let gs = timing
+                .gs_impact_frame
+                .unwrap_or_else(|| panic!("{name} has an impact frame"));
+            // The 33-shot dataset's range is 4.00-11.03; a little slack
+            // for the unit's own jitter.
+            assert!((3.0..=13.0).contains(&gs), "{name}: impact frame {gs}");
+            let quality = d
+                .quality
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has quality"));
+            assert!(!quality.gs_detections.is_empty(), "{name}: detections");
+        }
+    }
+
+    /// Hygiene, pinned: the fixtures themselves carry no identifier — no
+    /// `deviceId` or `deviceSerial` in any entry, however the keys are
+    /// spelled — and neither does the record parsed out of them, in any
+    /// spelling.
+    #[test]
+    fn the_details_fixtures_carry_no_identifiers() {
+        for (name, bytes) in FIXTURES {
+            let entries = read_central_directory(bytes).expect("the fixture is a zip");
+            assert!(!entries.is_empty(), "{name} is not empty");
+            for entry in &entries {
+                assert!(
+                    entry.name.ends_with(".json"),
+                    "{name}: {} is not a JSON file",
+                    entry.name
+                );
+                let payload = read_entry_data(bytes, entry).expect("read the entry");
+                let text = String::from_utf8_lossy(&payload).to_lowercase();
+                assert!(
+                    !text.contains("deviceid") && !text.contains("deviceserial"),
+                    "{name}/{} carries an identifier",
+                    entry.name
+                );
+            }
+            let (_guard, dir) = temp_dir(&format!("fixture-{name}"));
+            let zip = dir.join(name);
+            std::fs::write(&zip, bytes).expect("write the fixture");
+            let d = parse_riff_details(&zip).expect("parses");
+            let json = serde_json::to_string(&d).unwrap().to_lowercase();
+            assert!(!json.contains("deviceid") && !json.contains("deviceserial"), "{name}");
+        }
+    }
 }
