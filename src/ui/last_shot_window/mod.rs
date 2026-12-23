@@ -106,6 +106,14 @@ impl LastShotWindowState {
     pub fn video_tiles_for_tests(&self) -> (Vec<egui::Rect>, Vec<(usize, egui::Rect)>) {
         self.player.tiles_and_labels_for_tests()
     }
+
+    /// Test hook: browse `id` with a newer shot the player has not shown,
+    /// the state the "New shot" pill reads.
+    #[cfg(test)]
+    pub fn browse_with_unseen_newer_for_test(&mut self, id: &str) {
+        self.picked = Some(id.to_string());
+        self.latest_seen = Some(id.to_string());
+    }
 }
 
 /// The window title before the first shot arrives.
@@ -195,6 +203,51 @@ pub fn render(
     still_open
 }
 
+/// The width the header's fixed pieces take: the nav buttons, the "New shot"
+/// pill when it shows, the right-hand buttons and the gaps between them, so
+/// the shot label and result can give up exactly that much and the pill
+/// always stays fully inside the window. Measured from the same galleys and
+/// spacing the widgets use, plus a little slack: an overestimate only
+/// ellipsizes the label a few points early.
+fn header_reserve(ui: &egui::Ui, browsing: bool, new_shot_arrived: bool, fullscreen: bool) -> f32 {
+    let body = egui::TextStyle::Body.resolve(ui.style()).size;
+    let text_w = |ui: &egui::Ui, text: &str, size: f32| -> f32 {
+        ui.fonts(|f| {
+            f.layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), egui::Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    let button = |ui: &egui::Ui, text: &str| -> f32 {
+        text_w(ui, text, body) + 2.0 * ui.spacing().button_padding.x + 3.0
+    };
+    // The pill: the badge frame's 9-point side margins, no stroke.
+    let pill = |ui: &egui::Ui, text: &str| -> f32 { text_w(ui, text, 14.5) + 18.0 };
+    let gap = ui.spacing().item_spacing.x;
+    // The space before the nav buttons, then the buttons themselves.
+    let mut w = 8.0 + button(ui, "Previous") + button(ui, "Next");
+    // Gaps between the row's pieces: pill|label, label|space, space|Previous,
+    // Previous|Next, then one per piece the right group follows.
+    let mut gaps = 4.0;
+    if browsing {
+        w += button(ui, "Latest");
+        gaps += 1.0;
+        if new_shot_arrived {
+            w += pill(ui, "New shot");
+            gaps += 1.0;
+        }
+        gaps += 1.0;
+    } else {
+        gaps += 1.0;
+    }
+    // The right group: Close, Full Screen / Windowed, Customize.
+    w += button(ui, "Close")
+        + button(ui, if fullscreen { "Windowed" } else { "Full Screen" })
+        + button(ui, "Customize");
+    // +2 for the gaps inside the right group, +6 slack.
+    w + gap * (gaps + 2.0) + 6.0
+}
+
 fn render_body(
     ctx: &SharedContext,
     state: &mut LastShotWindowState,
@@ -243,23 +296,41 @@ fn render_body(
     // --- one slim header line: club chip, shot number, result, nav, buttons --
     let palette = theme::Palette::of(ui.ctx());
     let labels = &ui_state.settings.home_panels;
-    ui.horizontal(|ui| {
-        theme::pill(ui, &s.club, palette.accent);
-        // The shot's own label and result: hideable in the Last Shot
-        // panel's Customize popup; the number alone by default, the
-        // created date with the date setting on.
-        if labels.show_shot {
-            let mut title = format!("Shot {}", s.shot_number);
-            if labels.show_date {
-                if let Some(at) = chrono::DateTime::from_timestamp(shot.created_at, 0) {
-                    title = format!("{title} · {}", at.format("%b %d %H:%M"));
-                }
+    let mut title = String::new();
+    if labels.show_shot {
+        title = format!("Shot {}", s.shot_number);
+        if labels.show_date {
+            if let Some(at) = chrono::DateTime::from_timestamp(shot.created_at, 0) {
+                title = format!("{title} · {}", at.format("%b %d %H:%M"));
             }
-            ui.label(egui::RichText::new(title).strong());
         }
-        if labels.show_result {
-            ui.weak(&s.result);
-        }
+    }
+    // Wrapped, so a window too narrow for the fixed pieces keeps every one
+    // of them inside: the right-hand buttons go to a second row instead of
+    // pushing the pill off the edge.
+    ui.horizontal_wrapped(|ui| {
+        theme::pill(ui, &s.club, palette.accent);
+        // The shot's own label and result are the row's slack: in a narrow
+        // window they ellipsize — the result first — so the "New shot" pill
+        // and the buttons keep their width and stay inside the window.
+        let rest = ui.available_width();
+        let reserve = header_reserve(ui, browsing, new_shot_arrived, state.fullscreen);
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                ui.cursor().min,
+                egui::vec2((rest - reserve).max(0.0), ui.available_height()),
+            )),
+            |ui| {
+                ui.horizontal(|ui| {
+                    if !title.is_empty() {
+                        ui.add(egui::Label::new(egui::RichText::new(&title).strong()).truncate());
+                    }
+                    if labels.show_result {
+                        ui.add(egui::Label::new(egui::RichText::new(&s.result).weak()).truncate());
+                    }
+                });
+            },
+        );
         ui.add_space(8.0);
         if ui
             .add_enabled(has_prev, egui::Button::new("Previous"))
@@ -855,6 +926,102 @@ mod tests {
         setup_for_new_shot(&mut state, &next, &VideoSettings::default(), std::path::Path::new("/no-shots-here"));
         assert_eq!(state.plays_left, Some(0), "the default is one play");
         assert_eq!(state.shown.as_deref(), Some("shot-10"));
+    }
+
+    /// The "New shot" pill stays fully inside the window and unoverlapped at
+    /// the small sizes: the shot label and result give up their width first,
+    /// and a window too narrow for the fixed pieces wraps the right-hand
+    /// buttons instead of pushing the pill off the edge.
+    #[test]
+    fn the_header_keeps_the_new_shot_pill_inside_the_window() {
+        for (w, h) in [(640.0, 480.0), (800.0, 600.0), (1000.0, 700.0)] {
+            let guard = crate::testdirs::TempDirGuard::new("lastshot-pill-header");
+            let dir = guard.path().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+            ctx.update_settings(|s| s.video.auto_load_shot_history = true);
+            for (id, club, result, number) in
+                [("pill-new", "7I", "Good", 2), ("pill-old", "PT", "Short", 1)]
+            {
+                let at = std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_700_000_000 + number);
+                let shot = crate::measurement::ShotRecord {
+                    shot_number: number as i32,
+                    result: result.into(),
+                    club: club.into(),
+                    ball_speed: 148.0,
+                    ..Default::default()
+                };
+                crate::shot_store::save_shot(
+                    &ctx.shots_dir(),
+                    &crate::shot_store::StoredShot::new(id.into(), at, shot),
+                )
+                .unwrap();
+            }
+            ctx.load_shot_store();
+            let ids: Vec<String> = ctx
+                .snapshot()
+                .shot_store
+                .iter()
+                .map(|s| s.id.clone())
+                .collect();
+            assert_eq!(ids.len(), 2);
+            let ui_state = ctx.snapshot();
+            let mut state = LastShotWindowState::new();
+            // Browse the older shot with a newer one unseen: the pill shows.
+            state.browse_with_unseen_newer_for_test(&ids[1]);
+
+            let egui_ctx = egui::Context::default();
+            let mut texts = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let output = egui_ctx.run(input, |run_ctx| {
+                egui::CentralPanel::default().show(run_ctx, |ui| {
+                    render_body(&ctx, &mut state, &ui_state, run_ctx, ui);
+                });
+            });
+            let mut collect = |shapes: &[egui::epaint::ClippedShape]| {
+                for cs in shapes {
+                    match &cs.shape {
+                        egui::Shape::Text(t) => {
+                            texts.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                        }
+                        egui::Shape::Vec(vs) => {
+                            for s in vs {
+                                if let egui::Shape::Text(t) = s {
+                                    texts.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            collect(&output.shapes);
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            let pill = texts
+                .iter()
+                .find(|(t, _)| t == "New shot")
+                .unwrap_or_else(|| panic!("{w}x{h}: the pill is drawn"))
+                .1;
+            assert!(
+                window.contains_rect(pill),
+                "{w}x{h}: the pill {pill:?} leaves the window"
+            );
+            for (text, rect) in texts.iter().filter(|(t, _)| t != "New shot") {
+                assert!(
+                    !pill.intersects(*rect),
+                    "{w}x{h}: the pill overlaps {text:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A new shot is the one the player has not shown yet.
