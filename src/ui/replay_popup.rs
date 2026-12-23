@@ -245,7 +245,8 @@ impl ReplayPopup {
             let area = vp_ctx.screen_rect();
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
             ui.set_clip_rect(area);
-            ui.painter().rect_filled(area, 0.0, egui::Color32::BLACK);
+            ui.painter()
+                .rect_filled(area, 0.0, theme::video_bg(&theme::Palette::of(vp_ctx)));
             if let Some(shot) = &shot {
                 let dir = ctx.shots_dir();
                 // The popup carries neither borders nor labels: the video
@@ -383,9 +384,9 @@ impl ReplayPopup {
         );
         let close = ui.interact(corner, ui.id().with("close"), egui::Sense::click());
         let painter = ui.painter();
-        painter.rect_filled(corner, 6.0, egui::Color32::from_black_alpha(170));
+        painter.rect_filled(corner, 6.0, theme::video_scrim(170));
         let cross = corner.shrink(8.0);
-        let stroke = egui::Stroke::new(2.0_f32, egui::Color32::WHITE);
+        let stroke = egui::Stroke::new(2.0_f32, theme::video_text());
         painter.line_segment([cross.left_top(), cross.right_bottom()], stroke);
         painter.line_segment([cross.right_top(), cross.left_bottom()], stroke);
         close.clicked()
@@ -428,7 +429,7 @@ impl ReplayPopup {
             }
         }
 
-        let stroke = egui::Stroke::new(2.0_f32, egui::Color32::WHITE);
+        let stroke = egui::Stroke::new(2.0_f32, theme::video_text());
         let painter = ui.painter();
         painter.rect_stroke(area, 0.0, stroke, egui::StrokeKind::Inside);
         for step in [8.0, 14.0, 20.0] {
@@ -443,12 +444,12 @@ impl ReplayPopup {
                 .layout(egui::Layout::top_down(egui::Align::Center)),
         );
         ui.painter()
-            .rect_filled(panel, 8.0, egui::Color32::from_black_alpha(190));
+            .rect_filled(panel, 8.0, theme::video_scrim(190));
         ui.add_space(6.0);
         ui.add(
             egui::Label::new(
                 egui::RichText::new("Drag to move, drag an edge or corner to resize")
-                    .color(egui::Color32::WHITE)
+                    .color(theme::video_text())
                     .size(13.0),
             )
             .truncate(),

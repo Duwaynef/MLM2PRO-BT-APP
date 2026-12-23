@@ -100,7 +100,7 @@ pub(super) fn show(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
             // bottom-up child ui here collapsed to its content and laid the
             // two pills on top of each other.
             egui::TopBottomPanel::bottom("cockpit_rail_bottom")
-                .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
+                .frame(egui::Frame::new().fill(theme::transparent()))
                 .show_inside(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     let placement = if collapsed {

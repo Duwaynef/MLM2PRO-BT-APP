@@ -442,7 +442,7 @@ fn apply_main_caption_action(app: &mut AppShell, ctx: &egui::Context, action: Ca
 fn title_fitting(ctx: &egui::Context, title: &str, font: egui::FontId, max_width: f32) -> String {
     let width = |text: &str| {
         ctx.fonts(|f| {
-            f.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
+            f.layout_no_wrap(text.to_owned(), font.clone(), theme::measure_text())
                 .size()
                 .x
         })

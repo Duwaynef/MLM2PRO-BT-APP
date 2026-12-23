@@ -11,6 +11,7 @@ use crate::launch_monitor::mlm2pro::alignment::{
     RS_BOX_COLOR_BALL, RS_BOX_COLOR_CLUB, RS_BOX_DASH_OFF, RS_BOX_DASH_ON, RS_BOX_DASH_PHASE,
     RS_BOX_STROKE_DP, RS_CENTER_STROKE_DP, RS_SENSOR_H, RS_SENSOR_W,
 };
+use crate::ui::theme;
 use eframe::egui;
 
 /// Legend bar height in points.
@@ -43,11 +44,11 @@ struct DashStyle {
 }
 
 pub(super) fn rgb(c: [u8; 3]) -> egui::Color32 {
-    egui::Color32::from_rgb(c[0], c[1], c[2])
+    theme::from_rgb_bytes(c)
 }
 
 pub(super) fn rgba(c: [u8; 3], a: u8) -> egui::Color32 {
-    egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
+    theme::from_rgba_bytes(c, a)
 }
 
 /// Sensor -> view mapping: linear scale from sensor coordinates (RS 1536×1440
@@ -189,15 +190,13 @@ pub(super) fn paint_legend_bar(ui: &egui::Ui, video: egui::Rect) {
     ui.painter().rect_filled(
         bar,
         0.0,
-        egui::Color32::from_rgba_unmultiplied(
-            LEGEND_BAR_BG[0],
-            LEGEND_BAR_BG[1],
-            LEGEND_BAR_BG[2],
+        theme::from_rgba_bytes(
+            [LEGEND_BAR_BG[0], LEGEND_BAR_BG[1], LEGEND_BAR_BG[2]],
             LEGEND_BAR_BG[3],
         ),
     );
     let font = egui::FontId::proportional(13.0);
-    let white = egui::Color32::WHITE;
+    let white = theme::video_text();
     let (galley_ball, galley_club) = ui.ctx().fonts(|fonts| {
         (
             fonts.layout_no_wrap(LEGEND_BALL_DATA.to_string(), font.clone(), white),
@@ -253,7 +252,7 @@ pub(super) fn paint_data_toggles(
             rgb([0x40, 0x40, 0x40])
         };
         ui.painter().circle_filled(center, r, fill);
-        let white = egui::Color32::WHITE;
+        let white = theme::video_text();
         if which == "ball" {
             paint_ball_glyph(ui.painter(), center, white);
         } else {

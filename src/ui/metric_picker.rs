@@ -101,14 +101,14 @@ pub fn value_rows(
                 let mut label = metric_name(*id).to_string();
                 let mut g = ui
                     .painter()
-                    .layout_no_wrap(label.clone(), name_font.clone(), egui::Color32::WHITE);
+                    .layout_no_wrap(label.clone(), name_font.clone(), theme::measure_text());
                 let room = (ui.available_width() - reserve).max(20.0);
                 while g.size().x > room {
                     label.pop();
                     g = ui.painter().layout_no_wrap(
                         format!("{label}…"),
                         name_font.clone(),
-                        egui::Color32::WHITE,
+                        theme::measure_text(),
                     );
                 }
                 let mut on = true;

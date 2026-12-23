@@ -162,7 +162,11 @@ impl PuttingPopup {
                 let area = vp_ctx.screen_rect();
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
                 ui.set_clip_rect(area);
-                ui.painter().rect_filled(area, 0.0, egui::Color32::BLACK);
+                ui.painter().rect_filled(
+                    area,
+                    0.0,
+                    theme::video_bg(&theme::Palette::of(vp_ctx)),
+                );
                 let mut snap = tracker.snapshot();
                 snap.running |= tracker.is_running();
                 draw_camera_view(app_ctx, state, vp_ctx, &mut ui, &snap, false);
@@ -525,11 +529,11 @@ fn draw_camera_view(
         let text = ui.painter().layout(
             msg.to_string(),
             egui::FontId::proportional(20.0),
-            egui::Color32::GRAY,
+            theme::video_dim_text(),
             (rect.width() - 40.0).max(100.0),
         );
         let at = rect.center() - text.size() / 2.0;
-        ui.painter_at(rect).galley(at, text, egui::Color32::GRAY);
+        ui.painter_at(rect).galley(at, text, theme::video_dim_text());
     } else {
         // Upload to GPU only when a new frame sequence or dimension arrives.
         let needs_upload = state.texture.is_none()
@@ -570,7 +574,7 @@ fn draw_camera_view(
                 tex.id(),
                 egui::Rect::from_min_size(to_disp, egui::vec2(disp_w, disp_h)),
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
+                theme::image_tint(),
             );
 
             // Overlays
@@ -592,8 +596,8 @@ fn draw_camera_view(
             painter.rect_filled(
                 egui::Rect::from_two_pos(egui::pos2(sz_x0, roi_y0), egui::pos2(sz_x1, roi_y1)),
                 0.0,
-                // CONTENT_COLOR: the tracking region tint over the camera picture.
-                egui::Color32::from_rgba_unmultiplied(60, 220, 60, 28),
+                // The start zone's own tint over the camera picture.
+                theme::putting_start_zone_fill(),
             );
             painter.rect_stroke(
                 egui::Rect::from_two_pos(egui::pos2(sz_x0, roi_y0), egui::pos2(sz_x1, roi_y1)),
@@ -611,7 +615,7 @@ fn draw_camera_view(
                     .collect();
                 painter.add(egui::Shape::dashed_line(
                     &pts,
-                    egui::Stroke::new(2.0_f32, egui::Color32::YELLOW),
+                    egui::Stroke::new(2.0_f32, theme::PUTTING_TRAIL),
                     6.0_f32,
                     4.0_f32,
                 ));
@@ -623,16 +627,16 @@ fn draw_camera_view(
                 painter.circle_stroke(
                     c,
                     (ball.radius_px * tracked).max(4.0),
-                    egui::Stroke::new(2.0_f32, egui::Color32::GREEN),
+                    egui::Stroke::new(2.0_f32, theme::PUTTING_BALL_RING),
                 );
                 let r = (ball.radius_px * tracked).max(6.0) + 3.0;
                 painter.line_segment(
                     [egui::pos2(c.x - r, c.y), egui::pos2(c.x + r, c.y)],
-                    egui::Stroke::new(1.0_f32, egui::Color32::RED),
+                    egui::Stroke::new(1.0_f32, theme::PUTTING_BALL_CROSS),
                 );
                 painter.line_segment(
                     [egui::pos2(c.x, c.y - r), egui::pos2(c.x, c.y + r)],
-                    egui::Stroke::new(1.0_f32, egui::Color32::RED),
+                    egui::Stroke::new(1.0_f32, theme::PUTTING_BALL_CROSS),
                 );
             }
 
@@ -651,7 +655,7 @@ fn draw_camera_view(
                     .max(to_disp.x + 8.0);
                 let at = egui::pos2(x, c.y + r + 6.0);
                 let back = egui::Rect::from_min_size(at, text.size()).expand(4.0);
-                painter.rect_filled(back, 4.0, egui::Color32::from_black_alpha(190));
+                painter.rect_filled(back, 4.0, theme::video_scrim(190));
                 painter.galley(at, text, IGNORED);
             }
 
@@ -670,21 +674,21 @@ fn draw_camera_view(
                 let text = painter.layout(
                     "Click directly on the ball in the camera view".to_string(),
                     egui::FontId::proportional(16.0),
-                    egui::Color32::WHITE,
+                    theme::video_text(),
                     (disp_w - 24.0).max(120.0),
                 );
                 let at = egui::pos2(to_disp.x + (disp_w - text.size().x) / 2.0, to_disp.y + 8.0);
                 let back = egui::Rect::from_min_size(at, text.size()).expand(5.0);
-                painter.rect_filled(back, 4.0, egui::Color32::from_black_alpha(190));
-                painter.galley(at, text, egui::Color32::WHITE);
+                painter.rect_filled(back, 4.0, theme::video_scrim(190));
+                painter.galley(at, text, theme::video_text());
             }
 
             // Guided calibration: the marks, the line between them and its
             // pixel distance, and what to do next. The marks live in the
             // tracking picture; map_tracked puts them on screen.
             if calibrating {
-                // CONTENT_COLOR: calibration marks over the camera picture.
-                const CALIB: egui::Color32 = egui::Color32::from_rgb(255, 105, 180);
+                // The guided-calibration marks: the theme owns them.
+                const CALIB: egui::Color32 = theme::PUTTING_CALIB_MARKS;
                 if let Some(a) = state.calib.mark_a {
                     let ca = map_tracked(a.0, a.1);
                     painter.circle_stroke(ca, 8.0, egui::Stroke::new(2.0_f32, CALIB));
@@ -710,7 +714,7 @@ fn draw_camera_view(
                         );
                         let at = mid - text.size() / 2.0;
                         let back = egui::Rect::from_min_size(at, text.size()).expand(3.0);
-                        painter.rect_filled(back, 3.0, egui::Color32::from_black_alpha(190));
+                        painter.rect_filled(back, 3.0, theme::video_scrim(190));
                         painter.galley(at, text, CALIB);
                     }
                 }
@@ -726,14 +730,14 @@ fn draw_camera_view(
                     let text = painter.layout(
                         hint.to_string(),
                         egui::FontId::proportional(16.0),
-                        egui::Color32::WHITE,
+                        theme::video_text(),
                         (disp_w - 24.0).max(120.0),
                     );
                     let at =
                         egui::pos2(to_disp.x + (disp_w - text.size().x) / 2.0, to_disp.y + 8.0);
                     let back = egui::Rect::from_min_size(at, text.size()).expand(5.0);
-                    painter.rect_filled(back, 4.0, egui::Color32::from_black_alpha(190));
-                    painter.galley(at, text, egui::Color32::WHITE);
+                    painter.rect_filled(back, 4.0, theme::video_scrim(190));
+                    painter.galley(at, text, theme::video_text());
                 }
             }
         }
@@ -792,8 +796,8 @@ fn pick_ball_at(
 }
 
 /// Color of a blob that does not count as ball.
-// CONTENT_COLOR: ignored-area marks over the camera picture.
-const IGNORED: egui::Color32 = egui::Color32::from_rgb(255, 190, 70);
+// The theme owns the ignored-ball colour.
+const IGNORED: egui::Color32 = theme::PUTTING_IGNORED_BALL;
 
 fn tex_tuning() -> egui::TextureOptions {
     egui::TextureOptions::LINEAR

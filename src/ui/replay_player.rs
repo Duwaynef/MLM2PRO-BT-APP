@@ -984,7 +984,7 @@ impl ReplayPlayer {
             let [w, h] = tex.size();
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
             let rect = fit_aspect_inside(video_rect, w as f32 / h.max(1) as f32);
-            ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
+            ui.painter().image(tex.id(), rect, uv, theme::image_tint());
             // The quality badge over the first tile's pane: painted over the
             // picture, never laid out, so it moves nothing; only once the
             // tile carries a picture, and only with lines the shot carries.
@@ -2766,7 +2766,7 @@ fn segment_button(
         } else if response.hovered() {
             palette.hover
         } else {
-            egui::Color32::TRANSPARENT
+            theme::transparent()
         };
         ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
         ui.painter()

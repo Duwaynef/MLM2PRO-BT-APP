@@ -2015,6 +2015,103 @@ pub fn video_bg(palette: &Palette) -> egui::Color32 {
     }
 }
 
+/// A black scrim over video footage at the given alpha (0..=255): the
+/// overlays' label plates and the replay popup's panes sit on it.
+pub fn video_scrim(alpha: u8) -> egui::Color32 {
+    egui::Color32::from_black_alpha(alpha)
+}
+
+/// Text and strokes over video footage: light whatever the theme, so they
+/// read on any picture the camera or the replay delivers.
+pub fn video_text() -> egui::Color32 {
+    egui::Color32::WHITE
+}
+
+/// The tint of a painted camera or replay picture: white multiplies nothing,
+/// the picture's own colours come through.
+pub fn image_tint() -> egui::Color32 {
+    egui::Color32::WHITE
+}
+
+// CONTENT_COLOR: the marks the putting tracker paints over the camera
+// picture. They belong to the app like every other colour, so they live
+// here and nowhere else.
+
+/// A ball the tracker ignores on purpose: the amber of its ring and label.
+pub const PUTTING_IGNORED_BALL: egui::Color32 = egui::Color32::from_rgb(255, 190, 70);
+
+/// The guided-calibration marks over the picture.
+pub const PUTTING_CALIB_MARKS: egui::Color32 = egui::Color32::from_rgb(255, 105, 180);
+
+/// The putting start zone and tracking zone outlines.
+pub const PUTTING_START_ZONE: egui::Color32 = egui::Color32::from_rgb(60, 220, 60);
+pub const PUTTING_TRACK_ZONE: egui::Color32 = egui::Color32::from_rgb(0, 190, 220);
+
+/// The fill of the start zone: its outline colour at a low alpha.
+pub fn putting_start_zone_fill() -> egui::Color32 {
+    let c = PUTTING_START_ZONE;
+    egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28)
+}
+
+/// The trail the tracker draws behind the ball: yellow over the picture.
+pub const PUTTING_TRAIL: egui::Color32 = egui::Color32::YELLOW;
+
+/// The ring around the detected ball, and the crosshair through its centre.
+pub const PUTTING_BALL_RING: egui::Color32 = egui::Color32::GREEN;
+pub const PUTTING_BALL_CROSS: egui::Color32 = egui::Color32::RED;
+
+/// Dim status text over the video window ("Camera stopped", a pump's
+/// status): grey, so it sits behind the picture's own colours.
+pub fn video_dim_text() -> egui::Color32 {
+    egui::Color32::GRAY
+}
+
+/// Text on the always-dark snackbar toast: the palette's own `snackbar`
+/// doc says "always dark, for white text", in every theme.
+pub fn snackbar_text() -> egui::Color32 {
+    egui::Color32::WHITE
+}
+
+/// The colour of a galley used only for measuring text width: the width
+/// does not depend on the colour, and painted text always uses its own
+/// semantic token.
+pub fn measure_text() -> egui::Color32 {
+    egui::Color32::WHITE
+}
+
+/// "No fill": the transparent sentinel, for the places that compare a
+/// rect's fill or leave one unset.
+pub fn transparent() -> egui::Color32 {
+    egui::Color32::TRANSPARENT
+}
+
+/// The QR code's two colours: a machine reads the code, so high-contrast
+/// black on white in every theme, never the page colours.
+pub const QR_BACKGROUND: egui::Color32 = egui::Color32::WHITE;
+pub const QR_MODULE: egui::Color32 = egui::Color32::BLACK;
+
+/// The optimizer marker's core: pure white on a dark card, pure black on
+/// a light one, so the marker reads on the band and the track in every
+/// theme.
+pub fn marker_core(p: &Palette) -> egui::Color32 {
+    if p.dark {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::BLACK
+    }
+}
+
+/// Pass-throughs for the driver's protocol colour constants, which are
+/// stored as raw bytes next to the protocol they come from: they build a
+/// `Color32` without inventing a theme colour of their own.
+pub fn from_rgb_bytes(c: [u8; 3]) -> egui::Color32 {
+    egui::Color32::from_rgb(c[0], c[1], c[2])
+}
+
+pub fn from_rgba_bytes(c: [u8; 3], a: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
+}
+
 /// The accent of a Ball, Club or Flight value card: mid hues that read on
 /// both the dark and the light card; the label always names the value, so
 /// the colour is never the only cue.
@@ -2867,5 +2964,196 @@ mod tests {
                 "the bold face is not the proportional one"
             );
         });
+    }
+
+    /// Every `Color32::` literal outside this file must live in a theme
+    /// token: scan every UI file — the desktop `src/ui` and every driver
+    /// `ui/` folder under `src/launch_monitor` — and fail on a literal in
+    /// production code. Test code (`#[cfg(test)]` items, brace-matched)
+    /// and files named `tests.rs` are excluded.
+    #[test]
+    fn colour_literals_live_only_in_theme_rs() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut roots = vec![src.join("ui")];
+        find_ui_dirs(&src.join("launch_monitor"), &mut roots);
+        let mut files = Vec::new();
+        for root in &roots {
+            collect_ui_sources(root, &mut files);
+        }
+        files.sort();
+        let mut bad = Vec::new();
+        for file in &files {
+            if file.file_name().and_then(|s| s.to_str()) == Some("theme.rs") {
+                continue; // the one home colours are allowed to have
+            }
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            let kept = strip_cfg_test_items(&text);
+            for (n, line) in &kept {
+                if line.contains("Color32::") {
+                    bad.push(format!("{}:{}: {}", file.display(), n, line.trim()));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "hardcoded colours outside src/ui/theme.rs — give them a theme token:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// Every directory named `ui` under `dir`.
+    fn find_ui_dirs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if !p.is_dir() {
+                continue;
+            }
+            if p.file_name().and_then(|s| s.to_str()) == Some("ui") {
+                out.push(p);
+            } else {
+                find_ui_dirs(&p, out);
+            }
+        }
+    }
+
+    /// Every `.rs` file under `dir` except ones named `tests.rs`.
+    fn collect_ui_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                collect_ui_sources(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rs")
+                && p.file_name().and_then(|s| s.to_str()) != Some("tests.rs")
+            {
+                out.push(p);
+            }
+        }
+    }
+
+    /// The file's lines with every `#[cfg(test)]` item removed: the item
+    /// (mod, fn, …) is brace-matched; a bare `#[cfg(test)] use …;` loses
+    /// only its line. Braces inside strings and line comments do not count.
+    fn strip_cfg_test_items(text: &str) -> Vec<(usize, String)> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out: Vec<(usize, String)> = Vec::with_capacity(lines.len());
+        let mut skip = 0;
+        let mut i = 0;
+        while i < lines.len() {
+            if skip > 0 {
+                skip += code_scan(lines[i]).0;
+                i += 1;
+                continue;
+            }
+            let trimmed = lines[i].trim_start();
+            if let Some(rest) = trimmed.strip_prefix("#[cfg(test)]") {
+                let rest = rest.trim_start();
+                let item_line = if rest.is_empty() {
+                    // The item starts on a later line: skip attributes/blanks.
+                    let mut j = i + 1;
+                    while j < lines.len() {
+                        let t = lines[j].trim_start();
+                        if t.is_empty() || t.starts_with("#[") {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    j
+                } else {
+                    i // `#[cfg(test)] mod tests {` on one line
+                };
+                // The item's body brace: the first '{' at or after item_line.
+                let mut b = item_line;
+                while b < lines.len() && !code_scan(lines[b]).1 {
+                    b += 1;
+                }
+                if b < lines.len() && code_scan(lines[b]).1 {
+                    skip = code_scan(lines[b]).0;
+                    i = b + 1;
+                    continue;
+                }
+                // No body: an attribute-only item (`use`, `const`, …); drop
+                // up to and including its terminating ';'.
+                let mut j = item_line;
+                while j < lines.len() && !lines[j].contains(';') {
+                    j += 1;
+                }
+                i = (j + 1).min(lines.len());
+                continue;
+            }
+            out.push((i + 1, lines[i].to_string()));
+            i += 1;
+        }
+        out
+    }
+
+    /// `(braces { minus }, whether a brace appears)` for one line of code,
+    /// ignoring line comments, string literals, char literals and lifetimes.
+    fn code_scan(line: &str) -> (i32, bool) {
+        let mut depth = 0;
+        let mut seen = false;
+        let mut in_str: Option<char> = None;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match in_str {
+                Some(q) => {
+                    if c == '\\' {
+                        chars.next();
+                    } else if c == q {
+                        in_str = None;
+                    }
+                }
+                None => {
+                    if c == '/' && chars.peek() == Some(&'/') {
+                        break;
+                    } else if c == '"' {
+                        in_str = Some(c);
+                    } else if c == '\'' {
+                        // A char literal or a lifetime: skip it without
+                        // treating its contents as code.
+                        match chars.peek() {
+                            Some('\\') => {
+                                chars.next();
+                                chars.next();
+                                chars.next();
+                            }
+                            Some(n) if n.is_alphanumeric() || *n == '_' => {
+                                while let Some(n) = chars.peek() {
+                                    if n.is_alphanumeric() || *n == '_' {
+                                        chars.next();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if chars.peek() == Some(&'\'') {
+                                    chars.next();
+                                }
+                            }
+                            _ => {
+                                chars.next();
+                                if chars.peek() == Some(&'\'') {
+                                    chars.next();
+                                }
+                            }
+                        }
+                    } else if c == '{' {
+                        depth += 1;
+                        seen = true;
+                    } else if c == '}' {
+                        depth -= 1;
+                        seen = true;
+                    }
+                }
+            }
+        }
+        (depth, seen)
     }
 }

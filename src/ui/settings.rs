@@ -2256,7 +2256,7 @@ fn tablet_qr<'a>(
         let scale = 4_usize;
         let quiet = 4_usize;
         let size = (code.width() + quiet * 2) * scale;
-        let mut pixels = vec![egui::Color32::WHITE; size * size];
+        let mut pixels = vec![theme::QR_BACKGROUND; size * size];
         for y in 0..code.width() {
             for x in 0..code.width() {
                 if code[(x, y)] == qrcode::Color::Dark {
@@ -2264,7 +2264,7 @@ fn tablet_qr<'a>(
                         for dx in 0..scale {
                             let px = (x + quiet) * scale + dx;
                             let py = (y + quiet) * scale + dy;
-                            pixels[py * size + px] = egui::Color32::BLACK;
+                            pixels[py * size + px] = theme::QR_MODULE;
                         }
                     }
                 }

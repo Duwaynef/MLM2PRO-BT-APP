@@ -219,7 +219,7 @@ pub fn paint_tile(
                 t.id(),
                 ir,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
+                theme::image_tint(),
             );
             return response;
         }

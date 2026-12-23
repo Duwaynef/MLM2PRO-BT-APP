@@ -177,7 +177,7 @@ fn video_tile(
                         egui::Align2::CENTER_CENTER,
                         pump.status().label(),
                         egui::FontId::proportional(15.0),
-                        egui::Color32::GRAY,
+                        crate::ui::theme::video_dim_text(),
                     );
                     return;
                 };
@@ -186,7 +186,7 @@ fn video_tile(
                     tex.id(),
                     img,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
+                    crate::ui::theme::image_tint(),
                 );
                 let Some(ov) = overlay else { return };
                 let visible = img.intersect(stage);

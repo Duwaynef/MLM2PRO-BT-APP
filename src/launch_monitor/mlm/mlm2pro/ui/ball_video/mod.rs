@@ -205,7 +205,7 @@ impl BallVideo {
                         tex.id(),
                         stage,
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
+                        theme::image_tint(),
                     );
                     if let Some(sample) = sample.as_ref() {
                         paint_overlay(&ui.painter().with_clip_rect(stage), stage, sample, &plan, &palette);

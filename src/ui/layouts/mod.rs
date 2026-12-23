@@ -693,7 +693,7 @@ pub(super) fn shot_ticker(
         } else if i % 2 == 0 {
             (palette.stripe, palette.text)
         } else {
-            (egui::Color32::TRANSPARENT, palette.text)
+            (theme::transparent(), palette.text)
         };
         ui.painter().rect_filled(rect, tokens.button_corner(), fill);
         let clipped = ui.painter().with_clip_rect(rect);

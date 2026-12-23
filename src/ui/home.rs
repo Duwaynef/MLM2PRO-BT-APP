@@ -207,10 +207,12 @@ pub fn simulator_card(
             "simulator",
             |ui| {
                 card_header_row(ui, "Simulator", HomeChip::Simulator, !cards_open, |ui| {
-                    theme::pill(ui, &state.gspro_handed, egui::Color32::DARK_GREEN);
+                    // The selected handedness and club ride on the theme's
+                    // good green, like every other "set and ready" value.
+                    theme::pill(ui, &state.gspro_handed, theme::good(ui.ctx()));
                     ui.strong("HAND:");
                     ui.add_space(8.0);
-                    theme::pill(ui, &state.gspro_club, egui::Color32::DARK_GREEN);
+                    theme::pill(ui, &state.gspro_club, theme::good(ui.ctx()));
                     ui.strong("CLUB:");
                 });
                 ui.add_space(6.0);
@@ -1201,7 +1203,7 @@ fn filter_row_fits_inline(
     let text_w = |text: &str, size: f32| -> f32 {
         let text = text.to_owned();
         ui.fonts(|f| {
-            f.layout_no_wrap(text, egui::FontId::proportional(size), egui::Color32::WHITE)
+            f.layout_no_wrap(text, egui::FontId::proportional(size), theme::measure_text())
                 .size()
                 .x
         })
@@ -1711,7 +1713,7 @@ pub fn kofi_saving(ui: &egui::Ui) -> f32 {
         .layout_no_wrap(
             "Buy me a coffee".to_owned(),
             font,
-            egui::Color32::WHITE,
+            theme::measure_text(),
         )
         .size()
         .x;
@@ -2738,7 +2740,7 @@ fn smallest_for<'a>(
     let font = egui::TextStyle::Body.resolve(ui.style());
     let width = |text: &str| {
         let text = text.to_owned();
-        ui.fonts(|f| f.layout_no_wrap(text, font.clone(), egui::Color32::WHITE))
+        ui.fonts(|f| f.layout_no_wrap(text, font.clone(), theme::measure_text()))
             .size()
             .x
     };
@@ -3129,7 +3131,7 @@ fn button_font(ui: &mut egui::Ui, label: &str, max_width: f32) -> f32 {
     ui.fonts(|fonts| {
         let text_width = |font: &egui::FontId| {
             fonts
-                .layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::WHITE)
+                .layout_no_wrap(label.to_owned(), font.clone(), theme::measure_text())
                 .size()
                 .x
         };

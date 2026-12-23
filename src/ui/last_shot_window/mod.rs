@@ -214,7 +214,7 @@ fn header_reserve(ui: &egui::Ui, browsing: bool, new_shot_arrived: bool, fullscr
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
     let text_w = |ui: &egui::Ui, text: &str, size: f32| -> f32 {
         ui.fonts(|f| {
-            f.layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), egui::Color32::WHITE)
+            f.layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), theme::measure_text())
                 .size()
                 .x
         })
@@ -258,7 +258,7 @@ fn header_right_group_width(ui: &egui::Ui, fullscreen_label: &str) -> f32 {
             f.layout_no_wrap(
                 text.to_owned(),
                 egui::FontId::proportional(body),
-                egui::Color32::WHITE,
+                theme::measure_text(),
             )
             .size()
             .x

@@ -1042,7 +1042,7 @@ fn spin_picture(ui: &egui::Ui, picture: egui::Rect, s: &ShotRecord, value_size: 
     ui.painter().circle(
         g.center,
         g.radius,
-        egui::Color32::TRANSPARENT,
+        theme::transparent(),
         egui::Stroke::new(2.0_f32, palette.muted),
     );
     ui.painter()

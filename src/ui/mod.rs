@@ -1957,7 +1957,7 @@ impl eframe::App for AppShell {
                             .show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(msg)
-                                        .color(egui::Color32::WHITE)
+                                        .color(theme::snackbar_text())
                                         .size(16.5),
                                 );
                             });
@@ -2100,7 +2100,7 @@ pub(crate) fn nav_item(
     let (fg, fill) = if selected {
         (palette.on_accent, palette.accent)
     } else {
-        (palette.text, egui::Color32::TRANSPARENT)
+        (palette.text, theme::transparent())
     };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
     let width = if wide {
@@ -2140,7 +2140,7 @@ pub(crate) fn nav_icon_item(
     let (fg, fill) = if selected {
         (palette.on_accent, palette.accent)
     } else {
-        (palette.text, egui::Color32::TRANSPARENT)
+        (palette.text, theme::transparent())
     };
     let width = ui.available_width().max(36.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());

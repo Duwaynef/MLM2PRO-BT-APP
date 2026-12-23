@@ -224,13 +224,10 @@ fn off_color(p: &theme::Palette) -> egui::Color32 {
 /// The marker's outline ring and core, chosen so the marker reads on the
 /// track, on the band and off both in either theme.
 fn marker_colors(p: &theme::Palette) -> (egui::Color32, egui::Color32) {
-    // Ring on the card's own colour, core pure white or black by the card's
-    // form, so the marker reads on the band and the track in every theme.
-    let core = if p.dark {
-        egui::Color32::WHITE
-    } else {
-        egui::Color32::BLACK
-    };
+    // Ring on the card's own colour, core the theme's marker core (pure
+    // white or black by the card's form), so the marker reads on the band
+    // and the track in every theme.
+    let core = theme::marker_core(p);
     (p.card, core)
 }
 
@@ -450,7 +447,7 @@ fn segment(ui: &mut egui::Ui, text: &str, on: bool, palette: &theme::Palette) ->
             .size(12.5)
             .color(if on { palette.on_accent } else { palette.muted }),
     )
-    .fill(if on { palette.accent } else { egui::Color32::TRANSPARENT })
+    .fill(if on { palette.accent } else { theme::transparent() })
     .corner_radius(egui::CornerRadius::same(6))
     .min_size(egui::vec2(0.0, 24.0));
     ui.add(button)
