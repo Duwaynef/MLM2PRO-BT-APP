@@ -12,6 +12,7 @@ mod capture;
 pub mod calib;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod controls;
+mod dshow;
 pub mod eval;
 pub mod record;
 mod replay;

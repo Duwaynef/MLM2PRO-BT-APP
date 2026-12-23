@@ -1,7 +1,10 @@
 //! Background camera capture thread, format negotiation, and lock-minimal
 //! preview snapshot management.
 
-use super::capture::{decode_at_least, init_backend, shrink_rgb, CameraMode, OpenCamera};
+use super::capture::{decode_at_least, shrink_rgb, CameraMode, OpenCamera};
+// The Windows camera list initialises the backend inside the merged list.
+#[cfg(not(target_os = "windows"))]
+use super::capture::init_backend;
 use super::replay::{
     effective_fps, encode_putt_replay_mp4, BufferedFrame, FrameRingBuffer, PuttReplayMeta,
 };
@@ -271,17 +274,31 @@ impl NativePuttingTracker {
         self
     }
 
-    /// Enumerates cameras via nokhwa with a safe empty fallback on error.
+    /// Enumerates cameras with a safe empty fallback on error. On Windows the
+    /// list is the merged one: the Media Foundation cameras plus the ones only
+    /// DirectShow sees (an SV305 Pro astro camera, for one), so the indices
+    /// match what [`super::capture::OpenCamera::open`] opens.
     pub fn list_cameras() -> Vec<(u32, String)> {
-        use nokhwa::utils::ApiBackend;
-        init_backend();
-        match nokhwa::query(ApiBackend::Auto) {
-            Ok(list) => list
+        #[cfg(target_os = "windows")]
+        {
+            super::capture::merged_camera_list()
                 .iter()
                 .enumerate()
-                .map(|(i, info)| (i as u32, info.human_name()))
-                .collect(),
-            Err(_) => Vec::new(),
+                .map(|(i, camera)| (i as u32, camera.name.clone()))
+                .collect()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            use nokhwa::utils::ApiBackend;
+            init_backend();
+            match nokhwa::query(ApiBackend::Auto) {
+                Ok(list) => list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, info)| (i as u32, info.human_name()))
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
         }
     }
 
