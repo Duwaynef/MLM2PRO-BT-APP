@@ -19,6 +19,9 @@ const MAX_HLA_DEG: f32 = 40.0;
 /// Simulators want the speed off the putter, but the mat slows the ball down. So
 /// only the start of the putt counts, as long as in cam-putting-py.
 const SPEED_TIME_SECS: f32 = 0.5;
+/// While armed, a ball this close to where it came to rest still counts as
+/// resting for its size; detection noise on a still ball stays well below it.
+const REST_RADIUS_MOVE_PX: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackerState {
@@ -130,6 +133,88 @@ fn trajectory_line(
 
 /// Computes final putt speed (mph) from total path distance.
 /// Returns `0.0` if calibration, distance, delta time, or multiplier is invalid.
+/// Fewer samples than this give the slowing-down fit too little to go on.
+const LAUNCH_FIT_MIN_SAMPLES: usize = 5;
+/// No mat slows a ball harder than this (m/s² as px/s² once scaled); a fit
+/// that claims more is noise, and the plain average is used.
+const LAUNCH_FIT_MAX_DECEL_MPS2: f32 = 3.0;
+
+/// Path length the ball would have covered in `measured`'s time span at its
+/// speed off the putter, in pixels.
+///
+/// The mat slows the ball down while it is measured, so the average over the
+/// window is below the speed off the putter (~7% for a 4 mph putt on a mat
+/// that takes 0.55 m/s² off it). A least-squares fit of the travelled path
+/// `s(t) = s0 + v0·t + q·t²` gives `v0` at the first sample. The fit is used
+/// only when the ball slows down by a plausible amount; otherwise (a ball
+/// that does not slow, too few samples, noise) the plain path length counts.
+fn launch_distance_px(measured: &[ShotSample], pixels_per_meter: f32) -> f32 {
+    let distance: f32 = measured
+        .windows(2)
+        .map(|s| (s[1].x - s[0].x).hypot(s[1].y - s[0].y))
+        .sum();
+    let (Some(first), Some(last)) = (measured.first(), measured.last()) else {
+        return distance;
+    };
+    let dt = (last.t_secs - first.t_secs) as f64;
+    if measured.len() < LAUNCH_FIT_MIN_SAMPLES || dt <= 1e-4 {
+        return distance;
+    }
+    // Normal equations of s = c + v t + q t², t from the first sample.
+    let (mut s_acc, mut t_acc) = (0.0f64, [0.0f64; 5]);
+    let mut st = [0.0f64; 3];
+    let mut prev = first;
+    for sample in measured {
+        s_acc += ((sample.x - prev.x) as f64).hypot((sample.y - prev.y) as f64);
+        prev = sample;
+        let t = (sample.t_secs - first.t_secs) as f64;
+        let mut tp = 1.0;
+        for (k, acc) in t_acc.iter_mut().enumerate() {
+            *acc += tp;
+            if let Some(sum) = st.get_mut(k) {
+                *sum += s_acc * tp;
+            }
+            tp *= t;
+        }
+    }
+    let m = [
+        [t_acc[0], t_acc[1], t_acc[2]],
+        [t_acc[1], t_acc[2], t_acc[3]],
+        [t_acc[2], t_acc[3], t_acc[4]],
+    ];
+    let det3 = |m: &[[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let det = det3(&m);
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return distance;
+    }
+    let with_column = |col: usize| {
+        let mut r = m;
+        for (row, value) in r.iter_mut().zip(st) {
+            row[col] = value;
+        }
+        det3(&r) / det
+    };
+    let (v0, q) = (with_column(1), with_column(2));
+    let mean = distance as f64 / dt;
+    let decel = -2.0 * q;
+    let max_decel = if pixels_per_meter > 0.0 {
+        (LAUNCH_FIT_MAX_DECEL_MPS2 * pixels_per_meter) as f64
+    } else {
+        f64::INFINITY
+    };
+    // Slows down, by a plausible amount, and starts no slower than its average.
+    let plausible = v0.is_finite() && decel > 0.0 && decel <= max_decel && v0 >= mean;
+    if plausible {
+        (v0 * dt) as f32
+    } else {
+        distance
+    }
+}
+
 fn compute_ball_speed(
     total_dist_px: f32,
     dt_secs: f32,
@@ -419,7 +504,11 @@ impl PuttTrackerState {
             }
             TrackerState::Armed => {
                 self.last_seen_at = Some(now);
-                if !ball.blurred {
+                // Only a ball still at rest tells its size: the frame it starts
+                // to move in is a short streak whose fitted radius is half the
+                // streak, not the ball, and the speed scales with this radius.
+                let at_rest = (x - self.rest_pos.0).hypot(y - self.rest_pos.1) < REST_RADIUS_MOVE_PX;
+                if !ball.blurred && at_rest {
                     self.radius_sum += ball.radius_px;
                     self.radius_count += 1;
                 }
@@ -503,10 +592,6 @@ impl PuttTrackerState {
         let measured = self.samples.iter().filter(|s| s.t_secs <= until).count();
         let measured = &self.samples[..measured.max(2)];
         let dt = measured[measured.len() - 1].t_secs - first.t_secs;
-        let steps = measured.windows(2);
-        let distance: f32 = steps
-            .map(|s| (s[1].x - s[0].x).hypot(s[1].y - s[0].y))
-            .sum();
         let (_, _, slope) = fit_line(&self.samples);
 
         let radius = if self.radius_count > 0 {
@@ -521,6 +606,8 @@ impl PuttTrackerState {
         } else {
             0.0
         };
+        // The speed off the putter, not the average while the mat slows it.
+        let distance = launch_distance_px(measured, ppm);
 
         let min_travel = 12.0f32.max(radius * 0.8);
         if travel < min_travel {
@@ -586,6 +673,60 @@ impl PuttTrackerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path(v0: f32, decel: f32, fps: f32, n: usize, noise: &[f32]) -> Vec<ShotSample> {
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / fps;
+                let wobble = noise.get(i % noise.len().max(1)).copied().unwrap_or(0.0);
+                ShotSample {
+                    x: 100.0 + v0 * t - decel * t * t / 2.0 + wobble,
+                    y: 50.0,
+                    t_secs: t,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_slowing_ball_is_measured_at_its_speed_off_the_putter() {
+        // 4 mph on a mat taking 0.55 m/s² off it, 20 px ball, 30 fps, 0.5 s.
+        let ppm = 40.0 / GOLF_BALL_DIAMETER_M;
+        let v0 = 4.0 / MPS_TO_MPH * ppm;
+        let samples = path(v0, 0.55 * ppm, 30.0, 16, &[]);
+        let dt = samples.last().unwrap().t_secs;
+        let speed = launch_distance_px(&samples, ppm) / dt;
+        assert!((speed - v0).abs() / v0 < 0.005, "{speed} vs {v0}");
+    }
+
+    #[test]
+    fn a_ball_that_does_not_slow_keeps_the_plain_average() {
+        let ppm = 900.0;
+        let samples = path(600.0, 0.0, 60.0, 30, &[0.0, 0.3, -0.2, 0.1]);
+        let plain: f32 = samples
+            .windows(2)
+            .map(|s| (s[1].x - s[0].x).hypot(s[1].y - s[0].y))
+            .sum();
+        let fitted = launch_distance_px(&samples, ppm);
+        // Either the plain path or a fit within the noise of it.
+        assert!((fitted - plain).abs() / plain < 0.02, "{fitted} vs {plain}");
+    }
+
+    #[test]
+    fn too_few_samples_or_an_implausible_fit_keep_the_plain_average() {
+        let ppm = 900.0;
+        let few = path(600.0, 400.0, 30.0, 4, &[]);
+        let plain = |s: &[ShotSample]| -> f32 {
+            s.windows(2).map(|w| (w[1].x - w[0].x).abs()).sum()
+        };
+        assert_eq!(launch_distance_px(&few, ppm), plain(&few));
+        // Slowing harder than any mat (10 m/s²): noise, not a putt.
+        let hard = path(1200.0, 10.0 * ppm, 60.0, 20, &[]);
+        assert_eq!(launch_distance_px(&hard, ppm), plain(&hard));
+        // Speeding up: the putter still pushing, not a slowing ball.
+        let faster = path(600.0, -300.0, 60.0, 20, &[]);
+        assert_eq!(launch_distance_px(&faster, ppm), plain(&faster));
+    }
 
     fn arm_ball(
         machine: &mut PuttTrackerState,
