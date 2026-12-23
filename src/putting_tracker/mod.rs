@@ -16,6 +16,7 @@ mod dshow;
 pub mod eval;
 pub mod record;
 mod replay;
+pub mod replay_frames;
 #[cfg(test)]
 mod simulated_putts;
 mod state_machine;

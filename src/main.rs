@@ -99,6 +99,10 @@ struct CliOptions {
     putting_record_dir: Option<PathBuf>,
     /// `--frames <n>` for `--putting-record`.
     putting_record_frames: Option<usize>,
+    /// `--seconds <s>` for `--putting-record`: record at the camera's full rate.
+    putting_record_seconds: Option<u32>,
+    /// `--putting-replay <dir>`: replay recorded frames through the tracker.
+    putting_replay_dir: Option<PathBuf>,
 }
 
 const USAGE: &str = "\
@@ -150,8 +154,14 @@ Headless flags:
                          balls.txt there (lines: <name> <x> <y>, frame pixels)
                          also measures each ball as if clicked
   --putting-record <dir> Save what the putting tracker sees (the saved camera,
-                         mode and camera profile; tracking size) as PNGs
+                         mode and camera profile): --frames as PNGs at the
+                         tracker's size, or --seconds every raw frame at the
+                         camera's own rate
   --frames <n>           Frames for --putting-record (default 60)
+  --seconds <s>          Record at the camera's full rate for s seconds
+                         (1 to 120; with --putting-record, not with --frames)
+  --putting-replay <dir> Replay recorded frames through the putting tracker
+                         offline: detections, coverage, missed runs, putts
   -h, --help             Print this help and exit
 
 Headless runs skip the alignment window. On FW 4.x Native Wi-Fi the device is
@@ -199,6 +209,8 @@ where
         putting_eval_dir: None,
         putting_record_dir: None,
         putting_record_frames: None,
+        putting_record_seconds: None,
+        putting_replay_dir: None,
     };
     let mut timeout_specified = false;
     // After `--remote-test`, every argument that is not another flag is a
@@ -322,6 +334,25 @@ where
                 }
                 opts.putting_record_frames = Some(n);
             }
+            "--seconds" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--seconds requires a number".to_string())?;
+                let n: u32 = value
+                    .as_ref()
+                    .parse()
+                    .map_err(|_| "--seconds must be a number from 1 to 120".to_string())?;
+                if !(1..=120).contains(&n) {
+                    return Err("--seconds must be a number from 1 to 120".to_string());
+                }
+                opts.putting_record_seconds = Some(n);
+            }
+            "--putting-replay" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--putting-replay requires a frames folder".to_string())?;
+                opts.putting_replay_dir = Some(PathBuf::from(value.as_ref()));
+            }
             "--remote-test" => {
                 collecting_keys = true;
                 opts.remote_test.get_or_insert_with(remote::RemoteTestOpts::default);
@@ -402,7 +433,24 @@ where
     if opts.putting_record_frames.is_some() && opts.putting_record_dir.is_none() {
         return Err("--frames requires --putting-record".to_string());
     }
-    if (opts.putting_eval_dir.is_some() || opts.putting_record_dir.is_some())
+    if opts.putting_record_seconds.is_some() && opts.putting_record_dir.is_none() {
+        return Err("--seconds requires --putting-record".to_string());
+    }
+    if opts.putting_record_frames.is_some() && opts.putting_record_seconds.is_some() {
+        return Err("--frames and --seconds are alternatives for --putting-record".to_string());
+    }
+    let putting_standalone = opts.putting_eval_dir.is_some()
+        || opts.putting_record_dir.is_some()
+        || opts.putting_replay_dir.is_some();
+    let putting_combined = [
+        opts.putting_eval_dir.is_some() as usize,
+        opts.putting_record_dir.is_some() as usize,
+        opts.putting_replay_dir.is_some() as usize,
+    ]
+    .into_iter()
+    .sum::<usize>()
+        > 1;
+    if putting_standalone
         && (opts.headless
             || opts.arm
             || opts.disarm
@@ -413,9 +461,9 @@ where
             || opts.list_remote_keys
             || opts.disconnect_only
             || opts.openapi_scenario.is_some()
-            || (opts.putting_eval_dir.is_some() && opts.putting_record_dir.is_some()))
+            || putting_combined)
     {
-        return Err("--putting-eval and --putting-record are standalone commands; they do not combine with the other flags".to_string());
+        return Err("--putting-eval, --putting-record and --putting-replay are standalone commands; they do not combine with the other flags".to_string());
     }
 
     Ok(Some(opts))
@@ -636,11 +684,21 @@ fn main() -> eframe::Result<()> {
     if let Some(dir) = &opts.putting_eval_dir {
         std::process::exit(putting_tracker::eval::run_folder_cli(dir));
     }
+    if let Some(dir) = &opts.putting_replay_dir {
+        std::process::exit(putting_tracker::replay_frames::run_cli(dir));
+    }
     if let Some(dir) = &opts.putting_record_dir {
         let path = settings::resolve_data_dir().join("Settings.json");
         let cfg = settings::load_settings(&path).putting.native_putting;
-        let count = opts.putting_record_frames.unwrap_or(60);
-        std::process::exit(putting_tracker::record::run_record_cli(dir, count, &cfg));
+        match opts.putting_record_seconds {
+            Some(seconds) => {
+                std::process::exit(putting_tracker::record::run_seconds_cli(dir, seconds, &cfg));
+            }
+            None => {
+                let count = opts.putting_record_frames.unwrap_or(60);
+                std::process::exit(putting_tracker::record::run_record_cli(dir, count, &cfg));
+            }
+        }
     }
 
     // Started by the built-in update: leave a note before anything can fail
@@ -809,6 +867,44 @@ mod tests {
         assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--frames", "601"]).is_err());
         assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--headless"]).is_err());
         assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--putting-eval", "/tmp/y"]).is_err());
+    }
+
+    /// `--seconds <s>` records at the camera's full rate: 1 to 120 seconds,
+    /// only with `--putting-record`, and never together with `--frames`.
+    #[test]
+    fn seconds_records_at_full_rate_and_excludes_frames() {
+        let opts = parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds", "5"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.putting_record_dir, Some(PathBuf::from("/tmp/x")));
+        assert_eq!(opts.putting_record_seconds, Some(5));
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds", "1"]).is_ok());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds", "120"]).is_ok());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds", "0"]).is_err());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds", "121"]).is_err());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds"]).is_err());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds", "x"]).is_err());
+        assert!(parse_cli_args_from(["--seconds", "5"]).is_err());
+        assert!(parse_cli_args_from([
+            "--putting-record", "/tmp/x", "--seconds", "5", "--frames", "30"
+        ])
+        .is_err());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--seconds", "5", "--headless"]).is_err());
+        assert!(USAGE.contains("--seconds") && USAGE.contains("--putting-replay"));
+    }
+
+    /// `--putting-replay <dir>` stands alone, like the eval and record flags.
+    #[test]
+    fn putting_replay_is_standalone() {
+        let opts = parse_cli_args_from(["--putting-replay", "/tmp/x"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.putting_replay_dir, Some(PathBuf::from("/tmp/x")));
+        assert!(parse_cli_args_from(["--putting-replay"]).is_err());
+        assert!(parse_cli_args_from(["--putting-replay", "/tmp/x", "--headless"]).is_err());
+        assert!(parse_cli_args_from(["--putting-replay", "/tmp/x", "--putting-record", "/tmp/y"]).is_err());
+        assert!(parse_cli_args_from(["--putting-replay", "/tmp/x", "--putting-eval", "/tmp/y"]).is_err());
+        assert!(parse_cli_args_from(["--putting-replay", "/tmp/x", "--frames", "30"]).is_err());
     }
 
     #[test]
