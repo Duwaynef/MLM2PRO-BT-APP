@@ -12,9 +12,9 @@ use super::state::{ConnectedUnit, SgoState};
 use super::ui::SgoPanel;
 use crate::ble::{close_link, open_link, BleCentral, FoundDevice};
 use crate::launch_monitor::{
-    ArmIntent, LaunchMonitor, LaunchMonitorKind, MonitorCapabilities, MonitorDescriptor,
-    MonitorError, MonitorEvent, MonitorExtension, MonitorFuture, MonitorLinkState, MonitorServices,
-    MonitorStatus, TransportKind,
+    ArmIntent, BallState, BallWait, LaunchMonitor, LaunchMonitorKind, MonitorCapabilities,
+    MonitorDescriptor, MonitorError, MonitorEvent, MonitorExtension, MonitorFuture,
+    MonitorLinkState, MonitorServices, MonitorStatus, TransportKind,
 };
 use crate::settings::AppSettings;
 use crate::state::SharedContext;
@@ -168,6 +168,9 @@ impl Shared {
     }
 
     pub fn session_changed(&self, session: &Session) {
+        // The ball state first, so a status change finds it in place (the
+        // V3 engine's order).
+        self.ctx.set_ball_wait(ball_wait_of(session));
         self.set_status(|status| {
             status.link = MonitorLinkState::Connected;
             status.armed = session.is_armed();
@@ -191,6 +194,11 @@ impl Shared {
     pub fn link_closed(&self) {
         self.lock().commands = None;
         self.set_unit(None);
+        // Not ready and no ball, for a unit that has a ball state.
+        self.ctx.set_ball_wait(BallWait {
+            ball: BallState::Missing,
+            ..BallWait::default()
+        });
         self.set_status(|status| {
             *status = MonitorStatus {
                 text: "DISCONNECTED".to_string(),
@@ -353,6 +361,23 @@ fn status_text(session: &Session) -> &'static str {
         (BallStatus::Ready, _) | (_, DeviceState::Ready) => "CONNECTED, READY",
         (BallStatus::Found, _) => "CONNECTED, BALL FOUND",
         (BallStatus::Missing, _) => "CONNECTED, PLACE BALL",
+    }
+}
+
+/// The session's readiness and ball state for the generic app: the unit's
+/// own ball report (`0x11/0x01`) says whether it sees a ball and whether it
+/// is locked on one in the hitting area. The same mapping every sender takes
+/// its values from ([`simulator_fields`]).
+fn ball_wait_of(session: &Session) -> BallWait {
+    BallWait {
+        armed: session.is_armed(),
+        processing: session.is_processing_shot(),
+        ball: match session.ball() {
+            BallStatus::Missing => BallState::Missing,
+            BallStatus::Found => BallState::Found,
+            BallStatus::Ready => BallState::Locked,
+        },
+        spot: None,
     }
 }
 
@@ -808,6 +833,68 @@ mod tests {
         let mut misread = fixtures::shot(1);
         misread[2] = 0;
         assert!(f.shot(&misread).is_none());
+    }
+
+    /// The sequence recorded from a Home before its shots (2026-12-18 garage
+    /// run, shots #8-10): the ball reports the unit sends while armed drive
+    /// the simulator's ready/ball fields, in both field modes. The frames
+    /// are the ones off the wire (`11 01 <n> <ready> <found> <x> <y> ...`);
+    /// the shot is held for its club data, so it processes.
+    #[test]
+    fn the_home_ball_reports_drive_the_simulator_fields() {
+        use crate::launch_monitor::{simulator_fields, StatusFields};
+        let f = Fixture::new();
+        let shared = &f.monitor.shared;
+        let now = Instant::now();
+        let mut session = Session::new(
+            Model::Home,
+            Some(protocol::Version(1, 10, 29)),
+            Desired {
+                armed: true,
+                aligning: false,
+                arm_requests: 1,
+                club: Some(Club::Iron(7)),
+                handed: Handed::Right,
+                spin: SpinMode::Measured,
+                wait_for_club: true,
+            },
+            now,
+        );
+        assert!(session.is_armed(), "the ARM went out");
+        let fields = |mode| {
+            let wait = f.ctx.snapshot().ball_wait;
+            simulator_fields(&wait, mode)
+        };
+        let report = |session: &mut Session, frame: &str| {
+            let frame = hex::decode(frame).unwrap();
+            session.on_notification(&frame, now);
+            shared.session_changed(session);
+        };
+
+        // No ball yet: ready, ball not detected.
+        report(&mut session, "1101060000000000000000000000000000");
+        assert_eq!(fields(StatusFields::ReadyAndBall), (true, Some(false)));
+        assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
+
+        // A ball found, but out of the hitting area.
+        report(&mut session, "1101070001601400009f0300003eddffff");
+        assert_eq!(fields(StatusFields::ReadyAndBall), (true, Some(false)));
+
+        // Locked on it: ready and ball detected.
+        report(&mut session, "110108010161150000800200000cddffff");
+        assert_eq!(fields(StatusFields::ReadyAndBall), (true, Some(true)));
+        assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
+
+        // The shot: held for its club data, so processing; not ready.
+        report(&mut session, "1102379e053e07d8ffef011a0e90012401");
+        assert!(session.is_processing_shot());
+        assert_eq!(fields(StatusFields::ReadyAndBall), (false, Some(false)));
+        assert_eq!(fields(StatusFields::ReadyOnly), (false, None));
+
+        // The link goes down: not ready, no ball.
+        shared.link_closed();
+        assert_eq!(fields(StatusFields::ReadyAndBall), (false, Some(false)));
+        assert_eq!(fields(StatusFields::ReadyOnly), (false, None));
     }
 
     /// No club wait (the default) and no split packets: the shot goes out at
