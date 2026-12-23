@@ -118,16 +118,27 @@ pub fn file_type_name(file_type: i32) -> &'static str {
     }
 }
 
-/// The moment the announced file's shot name marks, `None` when the path
-/// carries no unit shot name or the name's time cannot be read.
+/// The two readings of the moment an announced file's shot name marks.
 ///
-/// The V3 unit names a shot's files `<model>_<yymmdd>_<hhmmss>` — the RIF
-/// zip of shot `M2X_261222_161526` and the videos of the same stem — so the
-/// name ties every file of one shot together, whatever order the downloads
-/// land in. The two six-digit groups are the unit's local shot date and
-/// time; the app sets the unit's clock on connect, so they sit within a
-/// couple of seconds of the stored shot's record time.
-fn announced_shot_at(device_path: &str) -> Option<std::time::SystemTime> {
+/// The app sets the unit's clock with a UTC epoch (`SetDeviceTime`), so the
+/// unit names a shot's files `<model>_<yymmdd>_<hhmmss>` in UTC (an MLM2XPRO
+/// log at UTC-6 showed `191258` for a shot hit at 13:12:58 local). A unit
+/// whose clock was never set may still show local time, so both readings are
+/// kept and the stored shot decides which one fits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShotMoments {
+    utc: std::time::SystemTime,
+    local: std::time::SystemTime,
+}
+
+/// `None` when the path carries no unit shot name or its time cannot be read.
+fn announced_moments(device_path: &str) -> Option<ShotMoments> {
+    announced_moments_in(device_path, &chrono::Local)
+}
+
+/// [`announced_moments`] with the local zone given (a test injects a fixed
+/// offset instead of relying on the process's `TZ`).
+fn announced_moments_in<Tz: chrono::TimeZone>(device_path: &str, local: &Tz) -> Option<ShotMoments> {
     let name = announced_shot_name(device_path)?;
     let parts: Vec<&str> = name.split('_').collect();
     let date = *parts.get(1)?;
@@ -140,8 +151,114 @@ fn announced_shot_at(device_path: &str) -> Option<std::time::SystemTime> {
     let minute = num(&time[2..4])?;
     let second = num(&time[4..6])?;
     let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, minute, second)?;
-    let local = naive.and_local_timezone(chrono::Local).single()?;
-    Some(std::time::SystemTime::from(local))
+    let utc = std::time::SystemTime::from(naive.and_utc());
+    let local = std::time::SystemTime::from(naive.and_local_timezone(local.clone()).single()?);
+    Some(ShotMoments { utc, local })
+}
+
+/// How a file was tied to a stored shot, for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchedBy {
+    /// The name's time, read as UTC, sits within the window of the shot.
+    Utc,
+    /// The name's time, read as local time, does.
+    Local,
+    /// The unit's shot number, mapped to the app's shot number.
+    Number,
+    /// A sibling file of the same unit shot was matched seconds ago.
+    Sibling,
+}
+
+impl MatchedBy {
+    fn word(self) -> &'static str {
+        match self {
+            MatchedBy::Utc => "the name's time as UTC",
+            MatchedBy::Local => "the name's time as local time",
+            MatchedBy::Number => "the unit's shot number",
+            MatchedBy::Sibling => "a sibling file's shot",
+        }
+    }
+}
+
+/// What the last matches of one session taught: the offset between the
+/// unit's shot numbers and the app's (`unit - app`; the unit counts over its
+/// whole life, the app per run), and the shot the last file went to.
+#[derive(Clone, Debug)]
+struct Learned {
+    session: String,
+    offset: Option<i64>,
+    last: Option<(u32, String, Instant)>,
+}
+
+static LEARNED: std::sync::Mutex<Vec<Learned>> = std::sync::Mutex::new(Vec::new());
+
+/// A file arriving this soon after a sibling of the same unit shot belongs
+/// to the same shot, whatever its name says.
+const SIBLING_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Tie an announced file to a stored shot of this session, in order: the
+/// name's time (UTC and local reading, the closer one wins), the unit's shot
+/// number, a sibling file matched seconds ago. `Err` carries the signed
+/// seconds from the name's UTC reading to the closest shot, for the log.
+fn resolve_shot(
+    ctx: &SharedContext,
+    moments: Option<ShotMoments>,
+    unit_number: Option<u32>,
+) -> Result<(String, MatchedBy), Option<i64>> {
+    let mut found: Option<(String, MatchedBy)> = None;
+    if let Some(m) = moments {
+        let utc = ctx.find_shot_near_gap(m.utc);
+        let local = ctx.find_shot_near_gap(m.local);
+        found = match (utc, local) {
+            (Some((u, ug)), Some((_, lg))) if ug <= lg => Some((u, MatchedBy::Utc)),
+            (Some(_), Some((l, _))) => Some((l, MatchedBy::Local)),
+            (Some((u, _)), None) => Some((u, MatchedBy::Utc)),
+            (None, Some((l, _))) => Some((l, MatchedBy::Local)),
+            (None, None) => None,
+        };
+    }
+    let mut learned_all = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
+    let session = ctx.session_key();
+    let idx = match learned_all.iter().position(|l| l.session == session) {
+        Some(i) => i,
+        None => {
+            if learned_all.len() >= 8 {
+                learned_all.remove(0);
+            }
+            learned_all.push(Learned { session, offset: None, last: None });
+            learned_all.len() - 1
+        }
+    };
+    let learned = &mut learned_all[idx];
+    if found.is_none() {
+        if let Some(n) = unit_number {
+            let by_offset = learned
+                .offset
+                .and_then(|o| i32::try_from(n as i64 - o).ok())
+                .and_then(|app| ctx.find_shot_by_number(app));
+            let direct = i32::try_from(n).ok().and_then(|app| ctx.find_shot_by_number(app));
+            found = by_offset.or(direct).map(|id| (id, MatchedBy::Number));
+        }
+    }
+    if found.is_none() {
+        if let (Some(n), Some((last_n, id, at))) = (unit_number, learned.last.clone()) {
+            if n == last_n && at.elapsed() <= SIBLING_WINDOW {
+                found = Some((id, MatchedBy::Sibling));
+            }
+        }
+    }
+    match found {
+        Some((id, how)) => {
+            if let (Some(n), Some(app)) = (unit_number, ctx.shot_number_of(&id)) {
+                if matches!(how, MatchedBy::Utc | MatchedBy::Local) {
+                    learned.offset = Some(n as i64 - app as i64);
+                }
+                learned.last = Some((n, id.clone(), Instant::now()));
+            }
+            Ok((id, how))
+        }
+        None => Err(moments.and_then(|m| ctx.nearest_shot_offset_secs(m.utc))),
+    }
 }
 
 /// The unit's shot name in an announced device path, if it carries one: the
@@ -210,7 +327,7 @@ struct DownloadJob {
     /// style names carry the unit's shot time). Resolved to the stored shot
     /// when the download lands, so a zip that arrives after a later shot
     /// still attaches to the shot its own name marks — never the newest one.
-    shot_at: Option<std::time::SystemTime>,
+    shot_at: Option<ShotMoments>,
     /// Whose unit announced it: names the temporary clip.
     identity: V3Identity,
     /// Optional hook called on each chunk receive timeout.
@@ -430,7 +547,7 @@ pub fn handle_file_ready(
     // marks. Resolved to the stored shot when the download lands — a zip or
     // video announced for an earlier shot must not attach to a shot that was
     // hit in the meantime, so nothing here guesses the newest one.
-    let shot_at = announced_shot_at(&file.device_path);
+    let shot_at = announced_moments(&file.device_path);
     download(
         ctx,
         identity,
@@ -453,7 +570,7 @@ fn download(
     file: &AnnouncedFile,
     ports: TransferPorts,
     number: u64,
-    shot_at: Option<std::time::SystemTime>,
+    shot_at: Option<ShotMoments>,
     on_chunk_timeout: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 ) {
     // The download runs through the shared MLM2PRO chunk code. Its own lines
@@ -541,10 +658,38 @@ async fn run_download(job: DownloadJob) {
                 "{} bytes in {elapsed} ms ({kbps:.1} KB/s), checksum verified",
                 download.bytes
             ));
-            // The identity of this very announcement — its shot name's moment
-            // — resolved to the stored shot now, not guessed from whichever
-            // shot is newest when the download lands.
-            let shot_id = shot_at.and_then(|at| ctx.find_shot_near(at));
+            // The identity of this very announcement - its shot name's
+            // moment, else the unit's shot number - resolved to the stored
+            // shot now, not guessed from whichever shot is newest.
+            let kind = file_type_name(file.file_type);
+            let shot_id = match resolve_shot(&ctx, shot_at, file.shot_number) {
+                Ok((id, how)) => {
+                    trace.log(
+                        crate::logger::LogLevel::Info,
+                        &format!("file {number} ({kind}) matched shot {id} by {}", how.word()),
+                    );
+                    Some(id)
+                }
+                Err(offset) => {
+                    let near = match offset {
+                        Some(s) => format!(
+                            "the closest shot is {s} s from the name's time read as UTC \
+                             (window 90 s)"
+                        ),
+                        None => "no shot of this session to compare with".to_string(),
+                    };
+                    let outcome = if is_rif {
+                        "the zip is dropped"
+                    } else {
+                        "the clip goes to the newest shot"
+                    };
+                    trace.log(
+                        crate::logger::LogLevel::Warning,
+                        &format!("file {number} ({kind}) matched no shot: {near}; {outcome}"),
+                    );
+                    None
+                }
+            };
             if is_rif {
                 // A zip with no shot to attach to is never attached to the
                 // newest one: the backend logs it and deletes the temp file.
@@ -725,48 +870,146 @@ mod tests {
         );
     }
 
+    fn utc_moment(y: i32, mo: u32, d: u32, h: u32, mi: u32, sec: u32) -> std::time::SystemTime {
+        std::time::SystemTime::from(
+            chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, sec)
+                .unwrap()
+                .and_utc(),
+        )
+    }
+
     /// The unit's shot name in an announced path, and the moment it marks.
     #[test]
     fn the_announced_shot_name_maps_to_its_moment() {
-        let moment = |y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32| {
-            let naive = chrono::NaiveDate::from_ymd_opt(y, mo, d)
-                .unwrap()
-                .and_hms_opt(h, mi, s)
-                .unwrap();
-            std::time::SystemTime::from(
-                naive
-                    .and_local_timezone(chrono::Local)
-                    .single()
-                    .unwrap(),
-            )
-        };
-        // The RIF zip of a shot: the name is the file stem.
+        // A zone six hours behind UTC, injected: the test never depends on
+        // the process's TZ.
+        let west = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
+        let at = |p: &str| announced_moments_in(p, &west);
+        let utc_of = |p: &str| at(p).map(|m| m.utc);
+        let want = Some(utc_moment(2026, 12, 22, 16, 15, 26));
+        // The RIF zip of a shot: the name is the file stem, read as UTC...
+        assert_eq!(utc_of("/userdata/riff/M2X_261222_161526.zip"), want);
+        // ...and the local reading is six hours later in absolute time.
         assert_eq!(
-            announced_shot_at("/userdata/riff/M2X_261222_161526.zip"),
-            Some(moment(2026, 12, 22, 16, 15, 26))
+            at("/userdata/riff/M2X_261222_161526.zip").unwrap().local,
+            utc_moment(2026, 12, 22, 22, 15, 26)
         );
         // The same shot's video carries the name as a prefix.
-        assert_eq!(
-            announced_shot_at("/userdata/riff/M2P_261222_161526_swing.mp4"),
-            Some(moment(2026, 12, 22, 16, 15, 26))
-        );
+        assert_eq!(utc_of("/userdata/riff/M2P_261222_161526_swing.mp4"), want);
         // A shot folder names its files too.
+        assert_eq!(utc_of("/userdata/shots/M2X_261222_161526/impact.mp4"), want);
+        // The real file names of an MLM2XPRO.
         assert_eq!(
-            announced_shot_at("/userdata/shots/M2X_261222_161526/impact.mp4"),
-            Some(moment(2026, 12, 22, 16, 15, 26))
+            utc_of("/userdata/riff/M2X_261223_191258_03_00000000_000000A0.zip"),
+            Some(utc_moment(2026, 12, 23, 19, 12, 58))
         );
         // V2's RIFF stems and plain unit names carry no shot time.
-        assert_eq!(
-            announced_shot_at("/userdata/riff/RIFF_18_12_2026_23_10_31.zip"),
-            None
-        );
-        assert_eq!(
-            announced_shot_at("/userdata/videos/MLM2-M2X00E2ETEST01_swing.mp4"),
-            None
-        );
-        assert_eq!(announced_shot_at("/userdata/riff/riff.zip"), None);
+        assert_eq!(utc_of("/userdata/riff/RIFF_18_12_2026_23_10_31.zip"), None);
+        assert_eq!(utc_of("/userdata/videos/MLM2-M2X00E2ETEST01_swing.mp4"), None);
+        assert_eq!(utc_of("/userdata/riff/riff.zip"), None);
         // A name whose time cannot be read marks nothing: month 13, hour 25.
-        assert_eq!(announced_shot_at("/userdata/riff/M2X_261322_161526.zip"), None);
-        assert_eq!(announced_shot_at("/userdata/riff/M2X_261222_251526.zip"), None);
+        assert_eq!(utc_of("/userdata/riff/M2X_261322_161526.zip"), None);
+        assert_eq!(utc_of("/userdata/riff/M2X_261222_251526.zip"), None);
+    }
+
+    fn record(number: i32) -> crate::measurement::ShotRecord {
+        crate::measurement::ShotRecord {
+            shot_number: number,
+            result: "Good".into(),
+            club: "7I".into(),
+            ball_speed: 100.0,
+            ..Default::default()
+        }
+    }
+
+    fn ctx_with_shots(
+        tag: &str,
+        shots: &[i32],
+    ) -> (crate::testdirs::TempDirGuard, SharedContext, Vec<String>) {
+        let guard = crate::testdirs::TempDirGuard::new(&format!("v3-files-{tag}"));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(guard.path().to_path_buf(), tx);
+        let mut ids = Vec::new();
+        for n in shots {
+            ctx.record_shot(record(*n));
+            ctx.drain_shot_store();
+            ids.push(ctx.latest_shot_id().expect("recorded"));
+        }
+        (guard, ctx, ids)
+    }
+
+    fn name_now(offset: chrono::FixedOffset, shift_secs: i64) -> String {
+        let at = chrono::Utc::now() + chrono::Duration::seconds(shift_secs);
+        format!(
+            "/userdata/riff/M2X_{}_03_00000000_0000000A.zip",
+            at.with_timezone(&offset).format("%y%m%d_%H%M%S")
+        )
+    }
+
+    /// At UTC-6 the unit's UTC file name is six hours away from the shot as a
+    /// local reading, but exact as a UTC one: the file lands on its shot,
+    /// whichever zone the PC is in.
+    #[test]
+    fn a_utc_name_matches_the_shot_in_a_non_utc_zone() {
+        let (_g, ctx, ids) = ctx_with_shots("utc", &[1]);
+        let west = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        let m = announced_moments_in(&name_now(utc, 0), &west);
+        assert_eq!(resolve_shot(&ctx, m, Some(81)), Ok((ids[0].clone(), MatchedBy::Utc)));
+    }
+
+    /// A unit whose clock shows local time still matches, by the local reading.
+    #[test]
+    fn a_local_name_still_matches() {
+        let (_g, ctx, ids) = ctx_with_shots("local", &[1]);
+        let west = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
+        let m = announced_moments_in(&name_now(west, 0), &west);
+        assert_eq!(resolve_shot(&ctx, m, Some(5)), Ok((ids[0].clone(), MatchedBy::Local)));
+    }
+
+    /// Nothing near in time: the unit's shot number, learned from an earlier
+    /// match (unit 81 was app shot 1), finds the shot; an unknown one stays
+    /// unmatched and reports the offset.
+    #[test]
+    fn the_shot_number_is_the_fallback_and_unknown_is_dropped() {
+        let (_g, ctx, ids) = ctx_with_shots("number", &[1, 2]);
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        // Shot 2 matches by time and teaches: unit number 82 = app number 2.
+        let m = announced_moments_in(&name_now(utc, -1), &utc);
+        assert!(resolve_shot(&ctx, m, Some(82)).is_ok());
+        // A name an hour away marks no shot, but unit shot 81 is app shot 1.
+        let far = announced_moments_in(&name_now(utc, 3600), &utc);
+        assert_eq!(
+            resolve_shot(&ctx, far, Some(81)),
+            Ok((ids[0].clone(), MatchedBy::Number))
+        );
+        // Unit shot 90 maps to app shot 10: none. No sibling (other number),
+        // so nothing matches and the offset to the closest shot is reported.
+        let secs = resolve_shot(&ctx, far, Some(90))
+            .unwrap_err()
+            .expect("a shot to compare with");
+        assert!((3590..=3610).contains(&secs.abs()), "about an hour off, got {secs}");
+    }
+
+    /// A file of the same unit shot arriving seconds after its sibling goes
+    /// to the sibling's shot, even when its own name matches nothing.
+    #[test]
+    fn a_file_right_after_its_sibling_follows_it() {
+        let (_g, ctx, ids) = ctx_with_shots("sibling", &[7]);
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        let m = announced_moments_in(&name_now(utc, 0), &utc);
+        assert!(resolve_shot(&ctx, m, Some(333)).is_ok());
+        // Forget the learned number offset: only the sibling is left.
+        let key = ctx.session_key();
+        for l in LEARNED.lock().unwrap().iter_mut().filter(|l| l.session == key) {
+            l.offset = None;
+        }
+        let far = announced_moments_in(&name_now(utc, 7200), &utc);
+        assert_eq!(
+            resolve_shot(&ctx, far, Some(333)),
+            Ok((ids[0].clone(), MatchedBy::Sibling))
+        );
     }
 }
