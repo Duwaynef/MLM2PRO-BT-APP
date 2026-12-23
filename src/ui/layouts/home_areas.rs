@@ -185,7 +185,13 @@ pub(super) fn show(
             LastShotArea::DistributionGrid => {
                 areas::distribution(&mut child, state, key.as_deref(), inner);
             }
-            LastShotArea::BigStats => areas::big_stats(&mut child, shot, inner),
+            LastShotArea::BigStats => areas::big_stats(
+                &mut child,
+                shot,
+                inner,
+                &cfg,
+                state.settings.home_panels.auto_hide_empty,
+            ),
             // The Home has no video area: a place left holding one is empty.
             LastShotArea::Video => {}
         }

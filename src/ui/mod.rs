@@ -7424,6 +7424,150 @@ fn the_last_shot_panel_hides_the_tiles_the_shot_lacks() {
     );
 }
 
+/// The big stats' groups follow the layout's Values list: the marked
+/// values are the heroes in list order and the rest the tiles; toggling
+/// a mark moves the hero; with none marked the first two of the list
+/// stand in; unticked values never appear; a value the shot lacks hides
+/// while the auto-hide-empty option is on and stays (as a dash) when it
+/// is off.
+#[test]
+fn the_big_stats_groups_follow_the_values_list() {
+    use crate::settings::LastShotValuePick;
+    use crate::ui::shot_metrics::{tiles, MetricId};
+    let shot = crate::measurement::ShotRecord {
+        shot_number: 19,
+        club: "7I".into(),
+        result: "Success".into(),
+        ball_speed: 45.0,
+        carry: Some(33.0),
+        total: Some(47.0),
+        ..Default::default()
+    };
+    let t = tiles(&shot);
+    let mut layout = crate::settings::LastShotLayout::cockpit_home();
+    layout.values = vec![
+        LastShotValuePick {
+            id: MetricId::BallSpeed,
+            big: true,
+        },
+        LastShotValuePick {
+            id: MetricId::Carry,
+            big: false,
+        },
+        LastShotValuePick {
+            id: MetricId::Total,
+            big: false,
+        },
+    ];
+    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+    assert_eq!(heroes, vec![MetricId::BallSpeed], "the marked one is the hero");
+    assert_eq!(rest, vec![MetricId::Carry, MetricId::Total], "list order");
+    layout.values[1].big = true;
+    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+    assert_eq!(heroes, vec![MetricId::BallSpeed, MetricId::Carry]);
+    assert_eq!(rest, vec![MetricId::Total]);
+    for v in layout.values.iter_mut() {
+        v.big = false;
+    }
+    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+    assert_eq!(
+        heroes,
+        vec![MetricId::BallSpeed, MetricId::Carry],
+        "none marked: the first two stand in"
+    );
+    assert_eq!(rest, vec![MetricId::Total]);
+    layout.values.retain(|v| v.id != MetricId::Total);
+    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+    assert!(!heroes.contains(&MetricId::Total) && !rest.contains(&MetricId::Total));
+    layout.values = vec![
+        LastShotValuePick {
+            id: MetricId::Carry,
+            big: true,
+        },
+        LastShotValuePick {
+            id: MetricId::Apex,
+            big: false,
+        },
+    ];
+    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+    assert_eq!(heroes, vec![MetricId::Carry]);
+    assert!(rest.is_empty(), "the value the shot lacks hides");
+    let (_heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, false);
+    assert_eq!(rest, vec![MetricId::Apex], "off keeps it as a dash");
+}
+
+/// Cockpit Home's Big stats draws from the layout's Values list — the
+/// hero the marked (or, with none, the first two) values and the rest as
+/// tiles — unticked values nowhere in the area, and the area filled to
+/// its bottom at 1920x1080 and 1280x720.
+#[test]
+fn the_cockpit_big_stats_fill_their_area_and_skip_unticked() {
+    use crate::settings::{LastShotArea, LastShotValuePick, UiLayout};
+    use crate::ui::shot_metrics::MetricId;
+    let mut test = WindowTest::new("bigstats-cockpit");
+    store_shots_with_carry(&mut test);
+    test.ctx.update_settings(|s| {
+        s.application_settings.ui_layout = UiLayout::Cockpit;
+        // The user's shape of the list: two marked, six plain, and
+        // Apex left unticked altogether.
+        s.home_panels.cockpit_home.values = [
+            (MetricId::Carry, true),
+            (MetricId::Total, true),
+            (MetricId::BallSpeed, false),
+            (MetricId::ClubSpeed, false),
+            (MetricId::Smash, false),
+            (MetricId::SpinRate, false),
+            (MetricId::LaunchH, false),
+            (MetricId::LaunchV, false),
+        ]
+        .into_iter()
+        .map(|(id, big)| LastShotValuePick { id, big })
+        .collect();
+    });
+    for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
+        test.resize(w, h);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        let areas = crate::ui::layouts::last_home_areas();
+        let (_, rect) = areas
+            .iter()
+            .find(|(a, _)| *a == LastShotArea::BigStats)
+            .cloned()
+            .unwrap_or_else(|| panic!("{w}x{h}: the Cockpit Home places Big stats"));
+        let drawn = test.window(MAIN).1;
+        let inside: Vec<&Drawn> = drawn
+            .iter()
+            .filter(|d| rect.contains(d.rect.center()))
+            .collect();
+        assert!(
+            inside.iter().any(|d| d.text.contains("Carry (LM)")),
+            "{w}x{h}: a marked value is a hero"
+        );
+        assert!(
+            !inside.iter().any(|d| d.text.contains("Apex")),
+            "{w}x{h}: the unticked value draws nowhere"
+        );
+        // The area is filled by the cards it draws, not by their text: the
+        // hero block and every tile, from the top to the bottom.
+        let drawn_rects = crate::ui::last_shot_window::areas::last_big_stats_rects();
+        assert!(!drawn_rects.is_empty(), "{w}x{h}: the big stats draw cards");
+        let top = drawn_rects
+            .iter()
+            .map(|r| r.min.y)
+            .fold(f32::MAX, f32::min);
+        let bottom = drawn_rects
+            .iter()
+            .map(|r| r.max.y)
+            .fold(0.0, f32::max);
+        let used = (bottom - top) / rect.height();
+        assert!(
+            used > 0.85,
+            "{w}x{h}: the big stats area is only {:.0}% used (rect {rect:?} cards={drawn_rects:?})",
+            used * 100.0
+        );
+    }
+}
+
 /// The Shot Data table's Customize popup carries a Bold box on every column:
 /// Ball Speed, Carry and Total are bold by default, a click on a box toggles
 /// that column's weight in the table behind it and lands in the settings,
@@ -9604,9 +9748,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             let grid = rects.iter().find(|(slot, _)| *slot == 1).unwrap().1;
             assert!(big.max.x <= size.x && grid.max.x <= size.x, "{w}x{h}: inside");
             assert!(!big.intersects(grid), "{w}x{h}: the two areas overlap");
-            // The big card shows the headline: Carry in its rectangle.
+            // The big card shows the picked headline: Carry in its
+            // rectangle, under the label the Values list gives it.
             assert!(
-                drawn.iter().any(|d| d.text == "Carry" && big.contains_rect(d.rect)),
+                drawn.iter().any(|d| d.text == "Carry (LM)" && big.contains_rect(d.rect)),
                 "{w}x{h}: Carry in the big stats {big:?}"
             );
             // The grid draws inside its rectangle (axis labels or dots).
@@ -9659,7 +9804,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 // The headline is drawn inside the big card.
                 let big = areas.iter().find(|(k, _)| *k == LastShotArea::BigStats).unwrap().1;
                 assert!(
-                    texts.iter().any(|d| d.text == "Carry" && big.contains_rect(d.rect)),
+                    texts.iter().any(|d| d.text == "Carry (LM)" && big.contains_rect(d.rect)),
                     "{layout:?} {w}x{h}: Carry in the big card"
                 );
             }

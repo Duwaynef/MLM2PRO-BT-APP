@@ -10,11 +10,38 @@ use crate::ui::layouts::{self, HeroSize};
 use crate::ui::theme;
 use eframe::egui;
 
-/// The big carry / total numbers with the other values as tiles. The numbers
-/// grow with the rectangle (the hero at a column's width, the giant at a
-/// stage's) and the tiles take as many columns as the width holds; what does
-/// not fit scrolls, so no number shrinks below readable.
-pub fn big_stats(ui: &mut egui::Ui, shot: Option<&ShotRecord>, rect: egui::Rect) {
+#[cfg(test)]
+thread_local! {
+    /// cfg(test): the rectangles the last big stats draw allocated — the
+    /// hero block and every tile — so the fill tests can measure them.
+    static BIG_STATS_RECTS: std::cell::RefCell<Vec<egui::Rect>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// cfg(test): the rectangles of the last big stats draw.
+#[cfg(test)]
+pub(in crate::ui) fn last_big_stats_rects() -> Vec<egui::Rect> {
+    BIG_STATS_RECTS.with(|r| r.borrow().clone())
+}
+
+/// The big stats area, drawn from the layout's own Values list — the very
+/// list the Values area next to it picks: the "Big"-marked values as the
+/// hero numbers on top (with none marked, the first two of the list stand
+/// in) and the rest as tiles below. The numbers grow with the rectangle (the
+/// hero at a column's width, the giant at a stage's); the tiles take as many
+/// columns as the width holds and share the height left after the heroes, so
+/// the area is filled to its bottom instead of leaving an empty band. A value
+/// the shot lacks is left out while the auto-hide-empty option is on and
+/// stays as a dash when it is off; unticked values never draw.
+pub fn big_stats(
+    ui: &mut egui::Ui,
+    shot: Option<&ShotRecord>,
+    rect: egui::Rect,
+    layout: &crate::settings::LastShotLayout,
+    hide_empty: bool,
+) {
+    use crate::ui::shot_metrics::{label_of, tiles};
+    let tiles = shot.map(tiles).unwrap_or_default();
     let width = rect.width();
     let size = if width >= 700.0 && rect.height() >= 300.0 {
         HeroSize::Giant
@@ -23,17 +50,66 @@ pub fn big_stats(ui: &mut egui::Ui, shot: Option<&ShotRecord>, rect: egui::Rect)
     } else {
         HeroSize::Tile
     };
-    let cols = ((width / 150.0).floor() as usize).clamp(2, 6);
-    let value_size = if size == HeroSize::Giant { 30.0 } else { 20.0 };
-    egui::ScrollArea::vertical()
-        .id_salt("ls_big_stats")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_width((width - 12.0).max(40.0));
-            layouts::hero_telemetry(ui, shot, size);
-            ui.add_space(6.0);
-            layouts::kpi_grid(ui, shot, cols, 9, value_size);
-        });
+    let (heroes, rest) = layouts::big_stats_groups(layout, &tiles, hide_empty);
+    let Some(shot) = shot else {
+        ui.weak("No shots yet -- connect and swing!");
+        return;
+    };
+    let hero_h = match size {
+        HeroSize::Giant => 230.0,
+        HeroSize::Hero => 120.0,
+        HeroSize::Tile => 100.0,
+    };
+    let inner_w = (width - 12.0).max(40.0);
+    let (hero_rect, _) =
+        ui.allocate_exact_size(egui::vec2(inner_w, hero_h), egui::Sense::hover());
+    let mut hero_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(hero_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    layouts::hero_numbers(&mut hero_ui, shot, &heroes, &tiles, size);
+    #[cfg(test)]
+    BIG_STATS_RECTS.with(|r| r.borrow_mut().clear());
+    #[cfg(test)]
+    BIG_STATS_RECTS.with(|r| r.borrow_mut().push(hero_rect));
+    if rest.is_empty() {
+        return;
+    }
+    // The tiles fill the height left after the heroes: rows as tall as the
+    // room allows (never under the readable 44), and enough columns that the
+    // rows fit it — a wide area stays a few wide rows, a short one widens
+    // before it ever leaves an empty band or clips.
+    let remaining = (rect.height() - hero_h - 6.0).max(0.0);
+    let rows_fit = ((remaining / 44.0).floor() as usize).max(1);
+    let mut cols = ((width / 150.0).floor() as usize).clamp(2, 6);
+    if rest.len() > rows_fit * cols {
+        cols = rest.len().div_ceil(rows_fit).clamp(cols, 10);
+    }
+    let rows = rest.len().div_ceil(cols);
+    let tile_h = (remaining / rows as f32).max(44.0);
+    // The L2 Values rule: a roomier area takes a larger number, so the tall
+    // cards hold a readable figure instead of a small one adrift.
+    let value_size = (tile_h * 0.35).clamp(20.0, 56.0);
+    let items: Vec<(&str, String, String)> = rest
+        .iter()
+        .map(|id| {
+            tiles
+                .iter()
+                .find(|t| t.id == Some(*id))
+                .map(|m| (label_of(*id), m.value.clone(), m.unit.to_string()))
+                .unwrap_or_else(|| (label_of(*id), "--".into(), String::new()))
+        })
+        .collect();
+    let borrowed: Vec<(&str, &str, &str)> = items
+        .iter()
+        .map(|(l, v, u)| (*l, v.as_str(), u.as_str()))
+        .collect();
+    let rects = layouts::kpi_tiles(ui, &borrowed, cols, value_size, tile_h);
+    #[cfg(test)]
+    BIG_STATS_RECTS.with(|r| r.borrow_mut().extend(rects));
+    #[cfg(not(test))]
+    drop(rects);
 }
 
 /// The shots' landing grid: the recent shots as dots, the shown one ringed.

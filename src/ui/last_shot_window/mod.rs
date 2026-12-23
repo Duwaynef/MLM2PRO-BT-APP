@@ -591,7 +591,13 @@ fn render_body(
             LastShotArea::DistributionGrid => {
                 areas::distribution(&mut child, ui_state, Some(shot.id.as_str()), rect);
             }
-            LastShotArea::BigStats => areas::big_stats(&mut child, Some(s), rect),
+            LastShotArea::BigStats => areas::big_stats(
+                &mut child,
+                Some(s),
+                rect,
+                &layout,
+                ui_state.settings.home_panels.auto_hide_empty,
+            ),
             LastShotArea::Video => {
                 if video_present && !ffmpeg_missing {
                     // Automatic, as everywhere else: the packer picks the

@@ -479,45 +479,9 @@ pub(in crate::ui) enum HeroSize {
     Giant,
 }
 
-/// The two headline numbers of a shot: Carry and Total, or, for a shot the
-/// unit measured without distances, Ball Speed and Club Speed. Only measured
-/// values appear.
-fn headline(shot: &ShotRecord) -> Vec<(&'static str, String, &'static str)> {
-    let mut out = Vec::new();
-    if let Some(c) = shot.carry.filter(|v| *v > 0.0) {
-        out.push(("Carry", format!("{c:.0}"), "yd"));
-        if let Some(t) = shot.total.filter(|v| *v > 0.0) {
-            out.push(("Total", format!("{t:.0}"), "yd"));
-        }
-    } else {
-        if shot.ball_speed > 0.0 {
-            out.push(("Ball Speed", format!("{:.1}", shot.ball_speed), "mph"));
-        }
-        if shot.club_speed > 0.0 {
-            out.push(("Club Speed", format!("{:.1}", shot.club_speed), "mph"));
-        }
-    }
-    out
-}
-
-/// The shot's headline numbers at one of the sizes. Without a shot it says
-/// so, in the same space.
-pub(in crate::ui) fn hero_telemetry(ui: &mut egui::Ui, shot: Option<&ShotRecord>, size: HeroSize) {
-    let palette = theme::Palette::of(ui.ctx());
-    let width = ui.available_width();
-    let (big, small, label) = match size {
-        HeroSize::Hero => ((width / 6.0).clamp(36.0, 64.0), 18.0, 14.0),
-        HeroSize::Tile => ((width / 7.0).clamp(30.0, 52.0), 16.0, 13.0),
-        HeroSize::Giant => ((width / 7.5).clamp(60.0, 170.0), 34.0, 22.0),
-    };
-    let Some(shot) = shot else {
-        ui.label(
-            egui::RichText::new("No shots yet -- connect and swing!")
-                .color(palette.muted)
-                .size(label + 2.0),
-        );
-        return;
-    };
+/// The shot's one-line heading: club, number and result, as the hero numbers
+/// carry it above them.
+fn shot_title(shot: &ShotRecord) -> String {
     let mut title = String::new();
     if !shot.club.is_empty() {
         title.push_str(&shot.club);
@@ -534,13 +498,79 @@ pub(in crate::ui) fn hero_telemetry(ui: &mut egui::Ui, shot: Option<&ShotRecord>
         }
         title.push_str(&shot.result);
     }
+    title
+}
+
+/// Which values the big stats area draws as its hero numbers and which as
+/// tiles: the picked values in their list order, the "Big"-marked ones as
+/// heroes; with none marked, the first two of the list stand in. A value the
+/// shot lacks is left out while the auto-hide-empty option is on, and stays
+/// (as a dash) when it is off. Unticked values never appear in either group.
+pub(in crate::ui) fn big_stats_groups(
+    layout: &crate::settings::LastShotLayout,
+    tiles: &[crate::ui::shot_metrics::ShotMetric],
+    hide_empty: bool,
+) -> (Vec<crate::ui::shot_metrics::MetricId>, Vec<crate::ui::shot_metrics::MetricId>) {
+    use crate::ui::shot_metrics::MetricId;
+    let shown = |id: MetricId| tiles.iter().any(|t| t.id == Some(id)) || !hide_empty;
+    let visible: Vec<MetricId> = layout
+        .values
+        .iter()
+        .map(|v| v.id)
+        .filter(|id| shown(*id))
+        .collect();
+    let mut heroes: Vec<MetricId> = layout
+        .values
+        .iter()
+        .filter(|v| v.big)
+        .map(|v| v.id)
+        .filter(|id| shown(*id))
+        .collect();
+    if heroes.is_empty() {
+        heroes = visible.iter().copied().take(2).collect();
+    }
+    let rest: Vec<MetricId> = visible
+        .into_iter()
+        .filter(|id| !heroes.contains(id))
+        .collect();
+    (heroes, rest)
+}
+
+/// The picked values as the hero numbers: the shot's heading above, then the
+/// numbers side by side at one of the sizes, the first in the accent. A value
+/// the shot lacks draws its label over a dash, when the option lets it show.
+pub(in crate::ui) fn hero_numbers(
+    ui: &mut egui::Ui,
+    shot: &ShotRecord,
+    picks: &[crate::ui::shot_metrics::MetricId],
+    tiles: &[crate::ui::shot_metrics::ShotMetric],
+    size: HeroSize,
+) {
+    use crate::ui::shot_metrics::label_of;
+    let palette = theme::Palette::of(ui.ctx());
+    let width = ui.available_width();
+    let (big, small, label) = match size {
+        HeroSize::Hero => ((width / 6.0).clamp(36.0, 64.0), 18.0, 14.0),
+        HeroSize::Tile => ((width / 7.0).clamp(30.0, 52.0), 16.0, 13.0),
+        HeroSize::Giant => ((width / 7.5).clamp(60.0, 170.0), 34.0, 22.0),
+    };
+    let title = shot_title(shot);
     if !title.is_empty() {
         ui.add(
             egui::Label::new(egui::RichText::new(title).color(palette.muted).size(label))
                 .truncate(),
         );
     }
-    let numbers = headline(shot);
+    let numbers: Vec<(String, String, String)> = picks
+        .iter()
+        .map(|id| {
+            tiles
+                .iter()
+                .find(|t| t.id == Some(*id))
+                .map(|m| (label_of(*id).to_string(), m.value.clone(), m.unit.to_string()))
+                .unwrap_or_else(|| (label_of(*id).to_string(), "--".into(), String::new()))
+        })
+        .collect();
     if numbers.is_empty() {
         ui.label(egui::RichText::new("--").size(big).color(palette.muted));
         return;
@@ -549,40 +579,33 @@ pub(in crate::ui) fn hero_telemetry(ui: &mut egui::Ui, shot: Option<&ShotRecord>
         ui.spacing_mut().item_spacing.x = big * 0.5;
         for (i, (name, value, unit)) in numbers.iter().enumerate() {
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new(*name).color(palette.muted).size(label));
+                ui.label(egui::RichText::new(name.as_str()).color(palette.muted).size(label));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let color = if i == 0 { palette.accent } else { palette.strong };
-                    ui.label(egui::RichText::new(value).size(big).strong().color(color));
-                    ui.label(egui::RichText::new(*unit).size(small).color(palette.muted));
+                    ui.label(egui::RichText::new(value.as_str()).size(big).strong().color(color));
+                    ui.label(
+                        egui::RichText::new(unit.as_str()).size(small).color(palette.muted),
+                    );
                 });
             });
         }
     });
 }
 
-/// Measured values as small tiles, `cols` to a row, at most `max`; the
-/// headline numbers (Carry and Total) are not repeated. `value_size` is the
-/// number's size.
-pub(in crate::ui) fn kpi_grid(
+
+
+/// The big stats' tiles: `(label, value, unit)` items as cards, `cols` to a
+/// row, each row exactly `tile_h` tall so the caller can hand the area the
+/// height left after the heroes and fill it to the bottom. `value_size` is
+/// the number's size.
+pub(in crate::ui) fn kpi_tiles(
     ui: &mut egui::Ui,
-    shot: Option<&ShotRecord>,
+    items: &[(&str, &str, &str)],
     cols: usize,
-    max: usize,
     value_size: f32,
-) {
-    use crate::ui::shot_metrics::{tiles, MetricId};
-    let Some(shot) = shot else { return };
-    let headline_ids = if shot.carry.filter(|v| *v > 0.0).is_some() {
-        [Some(MetricId::Carry), Some(MetricId::Total)]
-    } else {
-        [Some(MetricId::BallSpeed), Some(MetricId::ClubSpeed)]
-    };
-    let metrics: Vec<_> = tiles(shot)
-        .into_iter()
-        .filter(|m| !headline_ids.contains(&m.id))
-        .take(max)
-        .collect();
+    tile_h: f32,
+) -> Vec<egui::Rect> {
     let palette = theme::Palette::of(ui.ctx());
     let gap = 8.0;
     let cols = cols.max(1);
@@ -590,51 +613,44 @@ pub(in crate::ui) fn kpi_grid(
     // One fixed rect per tile, and the card painted on that exact rect: a
     // frame drawn around content-sized minimums steps every tile of a row to
     // its own top and height (the content decides them), while these two make
-    // a row a grid — same top, same height, at every window size. The height
-    // leaves room for the label and the number's full galley, descenders
-    // included, inside the card's margin.
-    let height = value_size + 40.0;
+    // a row a grid — same top, same height, at every window size. The label
+    // and the number sit centred, so a roomy card holds its figure in the
+    // middle instead of adrift at the top.
     let frame = theme::card(ui).inner_margin(egui::Margin::symmetric(8, 5));
-    for row in metrics.chunks(cols) {
+    let mut rects = Vec::new();
+    for row in items.chunks(cols) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for metric in row {
+            for (label, value, unit) in row {
                 let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(width, tile_h), egui::Sense::hover());
+                rects.push(rect);
                 let inner = rect.shrink2(egui::vec2(8.0, 5.0));
                 ui.painter().add(frame.paint(inner));
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(inner)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
                 );
                 child.set_clip_rect(inner);
                 child.add(
                     egui::Label::new(
-                        egui::RichText::new(metric.label)
-                            .color(palette.muted)
-                            .size(12.0),
+                        egui::RichText::new(*label).color(palette.muted).size(12.0),
                     )
                     .truncate(),
                 );
                 child.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     ui.label(
-                        egui::RichText::new(&metric.value)
-                            .strong()
-                            .size(value_size)
-                            .color(palette.strong),
+                        egui::RichText::new(*value).strong().size(value_size).color(palette.strong),
                     );
-                    ui.label(
-                        egui::RichText::new(metric.unit)
-                            .color(palette.muted)
-                            .size(12.0),
-                    );
+                    ui.label(egui::RichText::new(*unit).color(palette.muted).size(12.0));
                 });
             }
         });
         ui.add_space(gap);
     }
+    rects
 }
 
 // ── Shot ticker ─────────────────────────────────────────────────────────
