@@ -95,6 +95,10 @@ struct CliOptions {
     scenario_out: Option<PathBuf>,
     /// `--putting-eval <dir>`: offline putting ball auto-calibration harness.
     putting_eval_dir: Option<PathBuf>,
+    /// `--putting-record <dir>`: save what the putting tracker sees.
+    putting_record_dir: Option<PathBuf>,
+    /// `--frames <n>` for `--putting-record`.
+    putting_record_frames: Option<usize>,
 }
 
 const USAGE: &str = "\
@@ -142,7 +146,12 @@ Headless flags:
                          no-202, status-200-off, ball-field-off
   --out <dir>            Output folder for --openapi-scenario
   --putting-eval <dir>   Run offline putting ball auto-calibration evaluation
-                         on a folder of PNG/JPG frames and exit
+                         on a folder of PNG/JPG frames and exit. An optional
+                         balls.txt there (lines: <name> <x> <y>, frame pixels)
+                         also measures each ball as if clicked
+  --putting-record <dir> Save what the putting tracker sees (the saved camera,
+                         mode and camera profile; tracking size) as PNGs
+  --frames <n>           Frames for --putting-record (default 60)
   -h, --help             Print this help and exit
 
 Headless runs skip the alignment window. On FW 4.x Native Wi-Fi the device is
@@ -188,6 +197,8 @@ where
         openapi_scenario: None,
         scenario_out: None,
         putting_eval_dir: None,
+        putting_record_dir: None,
+        putting_record_frames: None,
     };
     let mut timeout_specified = false;
     // After `--remote-test`, every argument that is not another flag is a
@@ -292,6 +303,25 @@ where
                     .ok_or_else(|| "--putting-eval requires a frames folder".to_string())?;
                 opts.putting_eval_dir = Some(PathBuf::from(value.as_ref()));
             }
+            "--putting-record" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--putting-record requires a folder".to_string())?;
+                opts.putting_record_dir = Some(PathBuf::from(value.as_ref()));
+            }
+            "--frames" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--frames requires a number".to_string())?;
+                let n: usize = value
+                    .as_ref()
+                    .parse()
+                    .map_err(|_| "--frames must be a number from 1 to 600".to_string())?;
+                if !(1..=600).contains(&n) {
+                    return Err("--frames must be a number from 1 to 600".to_string());
+                }
+                opts.putting_record_frames = Some(n);
+            }
             "--remote-test" => {
                 collecting_keys = true;
                 opts.remote_test.get_or_insert_with(remote::RemoteTestOpts::default);
@@ -369,7 +399,10 @@ where
     if opts.scenario_out.is_some() && opts.openapi_scenario.is_none() {
         return Err("--out requires --openapi-scenario".to_string());
     }
-    if opts.putting_eval_dir.is_some()
+    if opts.putting_record_frames.is_some() && opts.putting_record_dir.is_none() {
+        return Err("--frames requires --putting-record".to_string());
+    }
+    if (opts.putting_eval_dir.is_some() || opts.putting_record_dir.is_some())
         && (opts.headless
             || opts.arm
             || opts.disarm
@@ -379,9 +412,10 @@ where
             || opts.remote_test.is_some()
             || opts.list_remote_keys
             || opts.disconnect_only
-            || opts.openapi_scenario.is_some())
+            || opts.openapi_scenario.is_some()
+            || (opts.putting_eval_dir.is_some() && opts.putting_record_dir.is_some()))
     {
-        return Err("--putting-eval is a standalone command; it does not combine with the other flags".to_string());
+        return Err("--putting-eval and --putting-record are standalone commands; they do not combine with the other flags".to_string());
     }
 
     Ok(Some(opts))
@@ -602,6 +636,12 @@ fn main() -> eframe::Result<()> {
     if let Some(dir) = &opts.putting_eval_dir {
         std::process::exit(putting_tracker::eval::run_folder_cli(dir));
     }
+    if let Some(dir) = &opts.putting_record_dir {
+        let path = settings::resolve_data_dir().join("Settings.json");
+        let cfg = settings::load_settings(&path).putting.native_putting;
+        let count = opts.putting_record_frames.unwrap_or(60);
+        std::process::exit(putting_tracker::record::run_record_cli(dir, count, &cfg));
+    }
 
     // Started by the built-in update: leave a note before anything can fail
     // (a panic or a busy lock otherwise leaves no trace at all).
@@ -755,6 +795,21 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn putting_record_takes_a_folder_and_a_frame_count_and_stands_alone() {
+        let opts = parse_cli_args_from(["--putting-record", "/tmp/x", "--frames", "30"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.putting_record_dir, Some(PathBuf::from("/tmp/x")));
+        assert_eq!(opts.putting_record_frames, Some(30));
+        assert!(parse_cli_args_from(["--putting-record"]).is_err());
+        assert!(parse_cli_args_from(["--frames", "30"]).is_err());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--frames", "0"]).is_err());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--frames", "601"]).is_err());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--headless"]).is_err());
+        assert!(parse_cli_args_from(["--putting-record", "/tmp/x", "--putting-eval", "/tmp/y"]).is_err());
+    }
 
     #[test]
     fn the_test_options_parse_and_bad_values_are_refused() {

@@ -297,15 +297,32 @@ pub(crate) fn morphological_open_scaled(
     h: usize,
     radius_px: f32,
 ) {
+    erode_3x3(mask, tmp, eroded, w, h);
     if radius_px >= 16.0 {
-        erode_3x3(mask, tmp, eroded, w, h);
         erode_3x3(eroded, tmp, mask, w, h);
         dilate_3x3(mask, tmp, eroded, w, h);
-        dilate_3x3(eroded, tmp, mask, w, h);
-    } else {
-        erode_3x3(mask, tmp, eroded, w, h);
-        dilate_3x3(eroded, tmp, mask, w, h);
     }
+    dilate_3x3(eroded, tmp, mask, w, h);
+}
+
+/// [`morphological_open_scaled`], then a 3×3 closing, for a ball's colour
+/// mask. The closing fills the one-pixel notches dimples, a logo and a rim
+/// mixing with the floor leave in a ball's outline (which made round balls
+/// read 0.75–0.82 round on real frames), without growing a round blob or
+/// bridging blobs more than a pixel apart. Not for a difference-to-background
+/// mask: there a ball's own shadow is foreground too, and the closing joins
+/// them.
+pub(crate) fn morphological_smooth(
+    mask: &mut [u8],
+    tmp: &mut [u8],
+    eroded: &mut [u8],
+    w: usize,
+    h: usize,
+    radius_px: f32,
+) {
+    morphological_open_scaled(mask, tmp, eroded, w, h, radius_px);
+    dilate_3x3(mask, tmp, eroded, w, h);
+    erode_3x3(eroded, tmp, mask, w, h);
 }
 
 /// Fill interior 0-holes inside a local binary mask (`bw * bh`) using
@@ -916,7 +933,7 @@ pub(crate) fn detect_ball_with_scratch(
         }
     }
 
-    morphological_open_scaled(
+    morphological_smooth(
         &mut scratch.mask,
         &mut scratch.morph_tmp,
         &mut scratch.morph_eroded,

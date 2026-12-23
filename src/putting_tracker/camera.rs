@@ -493,9 +493,9 @@ fn emit_shot(gate: &SessionGate, on_shot: &ShotCallback, putt: PuttShot) -> bool
 
 /// Height that frames are tracked in, whatever the camera's resolution. The
 /// radius limits and the manual scale are set for it.
-const TRACKING_HEIGHT: u32 = 480;
+pub(super) const TRACKING_HEIGHT: u32 = 480;
 /// Least height of the preview, if the camera has that much.
-const PREVIEW_HEIGHT: u32 = 720;
+pub(super) const PREVIEW_HEIGHT: u32 = 720;
 /// The preview needs no more frames than a screen shows.
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(15);
 

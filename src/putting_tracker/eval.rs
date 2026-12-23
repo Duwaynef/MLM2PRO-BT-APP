@@ -11,7 +11,7 @@
 //! Run from the command line via:
 //! `cargo run -- --putting-eval <frames-dir>`
 
-use super::ball_match::auto_calibrate_sequence;
+use super::ball_match::{auto_calibrate_sequence, auto_match_ball};
 use super::vision::{
     compute_blob_metrics, detect_ball_with_scratch, fill_holes_in_local_mask, VisionScratch,
     ZoneColumns,
@@ -29,6 +29,9 @@ pub struct EvalMetrics {
     pub mean_enclosing_fill: f32,
     pub mean_radius_px: f32,
     pub radius_error_pct: Option<f32>,
+    /// (largest − smallest) / mean detected radius, in percent: on real
+    /// frames without a known radius, how steady the size reads.
+    pub radius_spread_pct: f32,
     pub mean_cx: f32,
     pub mean_cy: f32,
     pub center_jitter_rms_px: f32,
@@ -49,7 +52,7 @@ impl std::fmt::Display for EvalMetrics {
         };
         write!(
             f,
-            "frames={}/{} ({:.0}%)  circ={:.3}  enc_fill={:.3}  r={:.2}px (err={r_err})  \
+            "frames={}/{} ({:.0}%)  circ={:.3}  enc_fill={:.3}  r={:.2}px (err={r_err} spread={:.1}%)  \
              center=({:.2},{:.2}) jitter_rms={:.2}px max={:.2}px  fp/frame={:.3} (total={})  \
              hsv={:?}..{:?} white={} candidates={}",
             self.detected_frames,
@@ -58,6 +61,7 @@ impl std::fmt::Display for EvalMetrics {
             self.mean_circularity,
             self.mean_enclosing_fill,
             self.mean_radius_px,
+            self.radius_spread_pct,
             self.mean_cx,
             self.mean_cy,
             self.center_jitter_rms_px,
@@ -244,6 +248,7 @@ pub fn evaluate_frames(
     let mut sum_r = 0.0f32;
     let mut centers: Vec<(f32, f32)> = Vec::new();
     let mut total_fp = 0usize;
+    let mut radii: Vec<f32> = Vec::new();
 
     for rgba in frames_rgba {
         let rgb = rgba_to_rgb(rgba);
@@ -262,6 +267,7 @@ pub fn evaluate_frames(
             detected_frames += 1;
             centers.push((ball.cx, ball.cy));
             sum_r += ball.radius_px;
+            radii.push(ball.radius_px);
 
             // Match the blob corresponding to the detected ball.
             let target_idx = blobs
@@ -351,6 +357,7 @@ pub fn evaluate_frames(
         },
         mean_radius_px,
         radius_error_pct,
+        radius_spread_pct: radius_spread_pct(&radii),
         mean_cx,
         mean_cy,
         center_jitter_rms_px: jitter_rms,
@@ -362,6 +369,85 @@ pub fn evaluate_frames(
         white,
         candidates_seen,
     }
+}
+
+fn radius_spread_pct(radii: &[f32]) -> f32 {
+    let mean = radii.iter().sum::<f32>() / radii.len().max(1) as f32;
+    let (lo, hi) = radii
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &r| (lo.min(r), hi.max(r)));
+    if radii.is_empty() || mean <= 0.0 {
+        0.0
+    } else {
+        (hi - lo) / mean * 100.0
+    }
+}
+
+/// One line of `balls.txt`: `<name> <x> <y> [radius]`, in frame pixels; `#`
+/// starts a comment. The radius, when known (measured by hand), gives the
+/// radius error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BallClick {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub radius: Option<f32>,
+}
+
+pub fn parse_ball_clicks(text: &str) -> Result<Vec<BallClick>, String> {
+    let mut clicks = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let number = |i: usize| -> Result<f32, String> {
+            parts[i]
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("balls.txt line {}: {:?} is not a number", n + 1, parts[i]))
+        };
+        if !(3..=4).contains(&parts.len()) {
+            return Err(format!("balls.txt line {}: want <name> <x> <y> [radius]", n + 1));
+        }
+        clicks.push(BallClick {
+            name: parts[0].to_string(),
+            x: number(1)?,
+            y: number(2)?,
+            radius: if parts.len() == 4 { Some(number(3)?) } else { None },
+        });
+    }
+    Ok(clicks)
+}
+
+/// Each clicked ball: calibrated from the first frame as the app's targeted
+/// click does, then measured across all frames.
+pub fn evaluate_clicks(
+    frames: &[&[u8]],
+    w: usize,
+    h: usize,
+    base: &NativePuttingConfig,
+    clicks: &[BallClick],
+) -> Vec<(String, Option<EvalMetrics>)> {
+    clicks
+        .iter()
+        .map(|click| {
+            let metrics = frames.first().and_then(|first| {
+                let ball = auto_match_ball(first, w, h, click.x, click.y, base)?;
+                let mut tuned = base.clone();
+                ball.apply(&mut tuned, 1.0);
+                let truth = click.radius.map(|radius_px| GroundTruth {
+                    cx: click.x,
+                    cy: click.y,
+                    radius_px,
+                });
+                Some(evaluate_frames(frames, w, h, &tuned, truth, ball.white, clicks.len()))
+            });
+            (click.name.clone(), metrics)
+        })
+        .collect()
 }
 
 /// CLI entry point for `--putting-eval <frames-dir>`.
@@ -427,6 +513,26 @@ pub fn run_folder_cli(dir: &Path) -> i32 {
     };
     let refs: Vec<&[u8]> = loaded.iter().map(|v| v.as_slice()).collect();
     let base_cfg = NativePuttingConfig::default();
+    println!("putting-eval: {} ({} frames, {w}x{h})", dir.display(), refs.len());
+    let clicks_path = dir.join("balls.txt");
+    if clicks_path.is_file() {
+        let clicks = match std::fs::read_to_string(&clicks_path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| parse_ball_clicks(&t))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        };
+        for (name, metrics) in evaluate_clicks(&refs, w, h, &base_cfg, &clicks) {
+            match metrics {
+                Some(m) => println!("ball {name}: {m}"),
+                None => println!("ball {name}: no ball under the click"),
+            }
+        }
+    }
     let Some(calib) = auto_calibrate_sequence(&refs, w, h, &base_cfg) else {
         eprintln!(
             "result: auto-calibration found no ball across {} frames ({w}x{h})",
@@ -446,8 +552,11 @@ pub fn run_folder_cli(dir: &Path) -> i32 {
         calib.ball.white,
         calib.candidates_seen,
     );
-    println!("putting-eval: {} ({} frames, {w}x{h})", dir.display(), refs.len());
-    println!("{metrics}");
+    println!(
+        "auto (no input): picked ({:.1},{:.1}) circ={:.3} score={:.2}",
+        calib.cx, calib.cy, calib.circularity, calib.score
+    );
+    println!("auto: {metrics}");
     0
 }
 
@@ -571,7 +680,6 @@ pub fn make_synthetic_sequence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::putting_tracker::ball_match::auto_match_ball;
 
     const W: usize = 480;
     const H: usize = 270;
@@ -705,6 +813,18 @@ mod tests {
         assert_eq!(m.total_false_positives, 0, "all4 false positives: {m}");
     }
 
+    #[test]
+    fn ball_clicks_read_names_points_and_an_optional_radius() {
+        let clicks = parse_ball_clicks("# comment\nwhite 10 20\n\norange 1.5 2.5 22 # measured\n")
+            .unwrap();
+        assert_eq!(clicks.len(), 2);
+        assert_eq!(clicks[0], BallClick { name: "white".into(), x: 10.0, y: 20.0, radius: None });
+        assert_eq!(clicks[1].radius, Some(22.0));
+        assert!(parse_ball_clicks("white 10").is_err());
+        assert!(parse_ball_clicks("white 10 y").is_err());
+        assert!(parse_ball_clicks("white 10 20 inf").is_err());
+    }
+
     /// The size gate only drops what the detector drops: a second ball of
     /// the same colour and size still counts, every frame; a speck of that
     /// colour below the radius limit does not.
@@ -769,5 +889,89 @@ mod tests {
             assert!(m.radius_error_pct.unwrap() <= 5.0, "{name}: radius error > 5%: {m}");
             assert_eq!(m.total_false_positives, 0, "{name}: false positives: {m}");
         }
+    }
+}
+
+/// Real webcam frames: four balls (light yellow, orange, white, deep yellow)
+/// on a grey-brown carpet, Razer Kiyo Pro Ultra at the tracking size (853x480),
+/// cropped to the balls (230x230 from x 320, y 120), every 5th of 60 frames
+/// recorded with `--putting-record`. On all 60 frames the per-ball click
+/// calibration reads 0.906–0.945 round with no false positive (the full log is
+/// kept in research/tests/putting-ball-colors-2026-12-23/); the gate below
+/// leaves room for the 12-frame subset's noise.
+#[cfg(test)]
+mod real_frames {
+    use super::*;
+
+    const BALLS: [(&str, f32, f32); 4] = [
+        ("light_yellow", 68.0, 63.0),
+        ("orange", 136.0, 68.0),
+        ("white", 73.0, 172.0),
+        ("deep_yellow", 161.0, 167.0),
+    ];
+
+    fn frames() -> (Vec<Vec<u8>>, usize, usize) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/putting_tracker/ball_fixtures");
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("ball fixtures")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "png"))
+            .collect();
+        paths.sort();
+        assert_eq!(paths.len(), 12, "fixture frames");
+        let mut size = (0, 0);
+        let frames = paths
+            .iter()
+            .map(|p| {
+                let (rgba, w, h) = load_frame_rgba(p).expect("fixture frame");
+                size = (w, h);
+                rgba
+            })
+            .collect();
+        (frames, size.0, size.1)
+    }
+
+    fn assert_good(name: &str, m: &EvalMetrics, n: usize) {
+        assert_eq!(m.detected_frames, n, "{name}: {m}");
+        assert!(m.mean_circularity >= 0.88, "{name}: not round: {m}");
+        assert_eq!(m.total_false_positives, 0, "{name}: {m}");
+        assert!(m.center_jitter_rms_px < 1.0, "{name}: jitter: {m}");
+        assert!(m.radius_spread_pct < 5.0, "{name}: radius spread: {m}");
+    }
+
+    /// A click on each ball locks onto that ball alone: round, steady, and
+    /// none of the other three balls (nor the carpet) passes its colour box.
+    #[test]
+    fn each_clicked_ball_is_round_and_alone() {
+        let (frames, w, h) = frames();
+        let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let clicks: Vec<BallClick> = BALLS
+            .iter()
+            .map(|&(name, x, y)| BallClick { name: name.into(), x, y, radius: None })
+            .collect();
+        for (name, metrics) in evaluate_clicks(&refs, w, h, &NativePuttingConfig::default(), &clicks) {
+            let m = metrics.unwrap_or_else(|| panic!("{name}: no ball under the click"));
+            assert_good(&name, &m, refs.len());
+            let (x, y) = BALLS.iter().find(|b| b.0 == name).map(|b| (b.1, b.2)).unwrap();
+            assert!((m.mean_cx - x).hypot(m.mean_cy - y) < 4.0, "{name}: off the ball: {m}");
+        }
+    }
+
+    /// With no input, calibration picks one of the four balls by itself and
+    /// that ball alone is found.
+    #[test]
+    fn zero_input_auto_locks_onto_one_ball() {
+        let (frames, w, h) = frames();
+        let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let base = NativePuttingConfig::default();
+        let calib = auto_calibrate_sequence(&refs, w, h, &base).expect("auto found no ball");
+        let on_ball = BALLS
+            .iter()
+            .any(|&(_, x, y)| (calib.cx - x).hypot(calib.cy - y) < 4.0);
+        assert!(on_ball, "auto picked ({}, {})", calib.cx, calib.cy);
+        let mut tuned = base;
+        calib.apply(&mut tuned, 1.0);
+        let m = evaluate_frames(&refs, w, h, &tuned, None, calib.ball.white, calib.candidates_seen);
+        assert_good("auto", &m, refs.len());
     }
 }

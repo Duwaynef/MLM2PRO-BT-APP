@@ -24,6 +24,9 @@ const MIN_BALL_VALUE: u8 = 45;
 /// white balls and bright highlights).
 const WHITE_MAX_MEDIAN_SAT: u8 = 42;
 const WHITE_MAX_P75_SAT: u8 = 58;
+/// A white ball's saturation cap never goes above this, rim or not: beyond
+/// it, pale coloured balls and tinted floors pass.
+const WHITE_MAX_S_CAP: u8 = 72;
 /// Smallest and largest blob that count as a ball, in frame pixels of radius.
 const MIN_MATCH_RADIUS: f32 = 3.0;
 /// The blob search stays inside this many pixels around a click.
@@ -77,19 +80,13 @@ pub struct AutoCalibResult {
 }
 
 impl AutoCalibResult {
-    /// Apply the calibrated HSV model and tight radius bounds around the
-    /// fitted ball radius so other-sized clutter cannot match.
+    /// Apply the calibrated HSV model and the radius window round the fitted
+    /// radius, exactly as [`BallMatchResult::apply`] does.
     pub fn apply(&self, cfg: &mut NativePuttingConfig, scale: f32) {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
-        let r = self.ball.radius_px * scale;
-        cfg.hsv_min = self.ball.hsv_min;
-        cfg.hsv_max = self.ball.hsv_max;
-        cfg.min_radius_px = (0.72 * r).max(4.0);
-        cfg.max_radius_px = (1.32 * r).max(cfg.min_radius_px + 2.0);
+        // Exactly what a click on this ball puts in: the same radius window
+        // keeps the detector's opening the same size (a tighter window moved
+        // a 22 px ball over the two-pass opening and ate its rim).
+        self.ball.apply(cfg, scale);
     }
 }
 
@@ -238,14 +235,217 @@ fn build_hsv_range(samples: &[[u8; 3]]) -> Option<HsvRange> {
     Some((hsv_min, hsv_max, white, [med_h, med_s, med_v]))
 }
 
+/// Inner and outer edge of the ball's rim ring, as shares of its radius.
+const RIM_RING: (f32, f32) = (0.78, 0.97);
+/// The widest hue range the widening makes (OpenCV hue units, of 180).
+const MAX_HUE_WIDTH: i32 = 24;
+/// What the widening adds beyond a frame's extreme for the next frame's
+/// noise, in saturation/brightness and in hue units.
+const NOISE_MARGIN_SV: u8 = 16;
+/// A white ball's saturation cap meets the grey floor's own saturation within
+/// a few units: its margin is smaller (16 let a white ball's blob join the
+/// floor in one frame of sixty on a grey carpet).
+const NOISE_MARGIN_WHITE_S: u8 = 10;
+const NOISE_MARGIN_HUE: f32 = 2.0;
+/// The furthest the widening moves either end of the hue range.
+const MAX_HUE_STEP: f32 = 6.0;
+/// Share of the background ring the widening may let in, in total.
+const BACKGROUND_BUDGET: f32 = 0.01;
+/// The background ring round the ball, as shares of its radius.
+const BACKGROUND_RING: (f32, f32) = (1.3, 2.0);
+/// Fewest rim or background pixels for the widening to go on.
+const MIN_RING_SAMPLES: usize = 40;
+
+/// HSV of every pixel in the ring `ring` (shares of `r`) round `(cx, cy)`,
+/// leaving out the discs (1.25 × radius) of the other balls in `others`.
+fn ring_hsv(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    (cx, cy, r): (f32, f32, f32),
+    ring: (f32, f32),
+    others: &[(f32, f32, f32)],
+) -> Vec<[u8; 3]> {
+    let (inner, outer) = (ring.0 * r, ring.1 * r);
+    let x0 = (cx - outer).floor().max(0.0) as usize;
+    let y0 = (cy - outer).floor().max(0.0) as usize;
+    let x1 = ((cx + outer).ceil() as usize).min(w.saturating_sub(1));
+    let y1 = ((cy + outer).ceil() as usize).min(h.saturating_sub(1));
+    let mut out = Vec::new();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let (fx, fy) = (x as f32, y as f32);
+            let d = (fx - cx).hypot(fy - cy);
+            let near_other = others
+                .iter()
+                .any(|&(ox, oy, or)| (fx - ox).hypot(fy - oy) <= or * 1.25);
+            if (inner..=outer).contains(&d) && !near_other {
+                out.push(pixel_hsv(rgba, w, x, y));
+            }
+        }
+    }
+    out
+}
+
+/// Widen `(hsv_min, hsv_max)` to take in the ball's own rim, as far as its
+/// surroundings allow.
+///
+/// The range is built from the ball's inner part, so the rim — the shaded
+/// side away from the light, the cooler tint of a white ball's edge, the more
+/// saturated lower half of a pale ball — falls outside it and the mask loses a
+/// crescent: not round, and a radius off centre. Each bound that cuts the rim
+/// (V floor, S floor, S cap) steps towards the rim's 1st/99th percentile,
+/// one unit at a time, and stops before the background ring round the ball
+/// would gain more than [`BACKGROUND_BUDGET`] of its pixels in total: single
+/// specks of floor the opening removes may come in, a floor-coloured blob
+/// may not. No bound is ever tightened here.
+#[allow(clippy::too_many_arguments)]
+fn widen_to_rim(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    ball: (f32, f32, f32),
+    others: &[(f32, f32, f32)],
+    other_meds: &[[u8; 3]],
+    hsv_min: &mut [u8; 3],
+    hsv_max: &mut [u8; 3],
+    white: bool,
+) {
+    let rim = ring_hsv(rgba, w, h, ball, RIM_RING, others);
+    let background = ring_hsv(rgba, w, h, ball, BACKGROUND_RING, others);
+    if rim.len() < MIN_RING_SAMPLES || background.len() < MIN_RING_SAMPLES {
+        return;
+    }
+    let (h_lo, h_hi) = (hsv_min[0], hsv_max[0]);
+    let hue_ok = |p: &[u8; 3]| hsv_in_range([p[0], 128, 128], [h_lo, 0, 0], [h_hi, 255, 255]);
+    let rim_hue: Vec<[u8; 3]> = rim.iter().copied().filter(|p| white || hue_ok(p)).collect();
+    if rim_hue.len() < MIN_RING_SAMPLES / 2 {
+        return;
+    }
+    let rim_at = |channel: usize, p: f32| {
+        let mut v: Vec<u8> = rim_hue.iter().map(|px| px[channel]).collect();
+        v.sort_unstable();
+        percentile_u8(&v, p)
+    };
+    let admitted = |min: &[u8; 3], max: &[u8; 3]| {
+        background.iter().filter(|p| hsv_in_range(**p, *min, *max)).count()
+    };
+    // A step may neither let in more background than the budget nor take in
+    // another ball's typical colour (one already inside is the separation's
+    // business, after this).
+    let outside: Vec<[u8; 3]> = other_meds
+        .iter()
+        .copied()
+        .filter(|o| !hsv_in_range(*o, *hsv_min, *hsv_max))
+        .collect();
+    let allowed = |min: &[u8; 3], max: &[u8; 3], budget: usize| {
+        admitted(min, max) <= budget && !outside.iter().any(|o| hsv_in_range(*o, *min, *max))
+    };
+    let budget = admitted(hsv_min, hsv_max)
+        + ((background.len() as f32 * BACKGROUND_BUDGET) as usize).max(1);
+
+    // (channel, is a floor, target)
+    // The next frame's noise moves pixels across a bound set at this frame's
+    // extreme: each target keeps a margin beyond it.
+    let below = |v: u8| v.saturating_sub(NOISE_MARGIN_SV);
+    let above = |v: u8| v.saturating_add(NOISE_MARGIN_SV);
+    // A white ball's edge is lost to its tint first (S cap), a coloured
+    // ball's to shade (V floor): that bound gets the budget first.
+    let v_floor = (2usize, true, below(rim_at(2, 0.01)).max(MIN_BALL_VALUE));
+    let bounds = if white {
+        let cap = rim_at(1, 0.99).saturating_add(NOISE_MARGIN_WHITE_S);
+        vec![(1, false, cap.min(WHITE_MAX_S_CAP)), v_floor]
+    } else {
+        vec![
+            v_floor,
+            (1, true, below(rim_at(1, 0.01)).max(32)),
+            (1, false, above(rim_at(1, 0.99))),
+        ]
+    };
+    for (channel, floor, target) in bounds {
+        loop {
+            let (mut min, mut max) = (*hsv_min, *hsv_max);
+            if floor {
+                if min[channel] <= target {
+                    break;
+                }
+                min[channel] -= 1;
+            } else {
+                if max[channel] >= target {
+                    break;
+                }
+                max[channel] += 1;
+            }
+            if !allowed(&min, &max, budget) {
+                break;
+            }
+            *hsv_min = min;
+            *hsv_max = max;
+        }
+    }
+    if white {
+        return;
+    }
+
+    // Hue: one side of a pale ball can turn greener or redder than its body
+    // (light from a window, a printed logo). Over the whole disc (that side
+    // is not only rim), on the pixels the saturation and brightness bounds
+    // keep, each end of the hue range steps out to the disc's 2nd/98th
+    // percentile — never wider than MAX_HUE_WIDTH, never over the budget,
+    // never onto another ball's colour.
+    let disc = ring_hsv(rgba, w, h, ball, (0.0, RIM_RING.1), others);
+    let width = |min: &[u8; 3], max: &[u8; 3]| (max[0] as i32 - min[0] as i32).rem_euclid(180);
+    let centre = (hsv_min[0] as f32 + width(hsv_min, hsv_max) as f32 / 2.0).rem_euclid(180.0);
+    let mut deviations: Vec<f32> = disc
+        .iter()
+        .filter(|p| (hsv_min[1]..=hsv_max[1]).contains(&p[1]) && p[2] >= hsv_min[2])
+        .map(|p| hue_signed_diff(centre, p[0] as f32))
+        .collect();
+    if deviations.len() < MIN_RING_SAMPLES {
+        return;
+    }
+    deviations.sort_by(f32::total_cmp);
+    let at = |p: f32| deviations[((deviations.len() - 1) as f32 * p).round() as usize];
+    let lo_dev = (centre + at(0.02)).floor() - NOISE_MARGIN_HUE - hsv_min[0] as f32;
+    let hi_dev = (centre + at(0.98)).ceil() + NOISE_MARGIN_HUE - hsv_max[0] as f32;
+    let lo_step = (-hue_signed_diff(0.0, lo_dev)).clamp(0.0, MAX_HUE_STEP) as u8;
+    let hi_step = hue_signed_diff(0.0, hi_dev).clamp(0.0, MAX_HUE_STEP) as u8;
+    let lo_target = ((hsv_min[0] as u16 + 180 - lo_step as u16) % 180) as u8;
+    let hi_target = ((hsv_max[0] as u16 + hi_step as u16) % 180) as u8;
+    for upper in [true, false] {
+        loop {
+            let (mut min, mut max) = (*hsv_min, *hsv_max);
+            if upper {
+                if max[0] == hi_target {
+                    break;
+                }
+                max[0] = ((max[0] as u16 + 1) % 180) as u8;
+            } else {
+                if min[0] == lo_target {
+                    break;
+                }
+                min[0] = ((min[0] as u16 + 179) % 180) as u8;
+            }
+            if width(&min, &max) > MAX_HUE_WIDTH || !allowed(&min, &max, budget) {
+                break;
+            }
+            *hsv_min = min;
+            *hsv_max = max;
+        }
+    }
+}
+
 /// Tighten `(hsv_min, hsv_max)` against the median HSV of every other
 /// discovered round ball so all-4-in-view calibrations lock onto strictly one
-/// ball while never cutting into the target's own interior (`p10..p90`).
+/// ball while never cutting into the target's own interior (`p10..p90` of
+/// `target_samples`), and of the possible cuts the one that keeps most of
+/// `disc_samples` (the target's whole disc, rim included).
 fn separate_from_other_balls(
     hsv_min: &mut [u8; 3],
     hsv_max: &mut [u8; 3],
     white: bool,
     target_samples: &[[u8; 3]],
+    disc_samples: &[[u8; 3]],
     others: &[[u8; 3]],
 ) {
     if others.is_empty() || target_samples.len() < MIN_SAMPLES {
@@ -258,10 +458,8 @@ fn separate_from_other_balls(
     vals.sort_unstable();
     let t_p10_s = percentile_u8(&sats, 0.10);
     let t_p90_s = percentile_u8(&sats, 0.90);
-    let t_med_s = percentile_u8(&sats, 0.50);
     let t_p10_v = percentile_u8(&vals, 0.10);
     let t_p90_v = percentile_u8(&vals, 0.90);
-    let t_med_v = percentile_u8(&vals, 0.50);
 
     let (t_mean_h, t_p10_hd, t_p90_hd) = if !white {
         let hues: Vec<u8> = filtered
@@ -285,62 +483,66 @@ fn separate_from_other_balls(
             continue;
         }
         let [oh, os, ov] = other;
-        if white {
-            // Other ball is inside white's S/V box: separate by saturation first.
-            if os > t_p90_s.saturating_add(8) {
-                let mid = ((t_p90_s as u16 + os as u16) / 2) as u8;
-                hsv_max[1] = hsv_max[1].min(mid.max(t_p90_s.saturating_add(4)));
-            } else if ov + 16 < t_p10_v {
-                let mid = ((t_p10_v as u16 + ov as u16) / 2) as u8;
-                hsv_min[2] = hsv_min[2].max(mid.min(t_p10_v.saturating_sub(4)));
-            }
-            continue;
+        // Every cut that keeps the target's p10..p90 core; the one that costs
+        // the target's whole disc (rim included) the fewest pixels wins. A cut
+        // judged on the core alone can slice off a pale ball's more saturated
+        // lower half when its hue already tells it from a deeper neighbour.
+        let mut cuts: Vec<([u8; 3], [u8; 3])> = Vec::new();
+        let (mut min, mut max) = (*hsv_min, *hsv_max);
+        if os > t_p90_s.saturating_add(8) {
+            let mid = ((t_p90_s as u16 + os as u16) / 2) as u8;
+            max[1] = max[1].min(mid.max(t_p90_s.saturating_add(4)));
+            cuts.push((min, max));
         }
-
-        // Compute circular hue gap and saturation gap between target and other.
-        let d_h = hue_signed_diff(t_mean_h, oh as f32);
-        let hue_gap = if d_h >= 0.0 {
-            d_h - t_p90_hd
-        } else {
-            (-d_h) + t_p10_hd
+        (min, max) = (*hsv_min, *hsv_max);
+        if !white && os.saturating_add(8) < t_p10_s {
+            let mid = ((t_p10_s as u16 + os as u16) / 2) as u8;
+            min[1] = min[1].max(mid.min(t_p10_s.saturating_sub(4)));
+            cuts.push((min, max));
+        }
+        (min, max) = (*hsv_min, *hsv_max);
+        if ov.saturating_add(16) < t_p10_v {
+            let mid = ((t_p10_v as u16 + ov as u16) / 2) as u8;
+            min[2] = min[2].max(mid.min(t_p10_v.saturating_sub(4)));
+            cuts.push((min, max));
+        }
+        (min, max) = (*hsv_min, *hsv_max);
+        if ov > t_p90_v.saturating_add(16) {
+            let mid = ((t_p90_v as u16 + ov as u16) / 2) as u8;
+            max[2] = max[2].min(mid.max(t_p90_v.saturating_add(4)));
+            cuts.push((min, max));
+        }
+        if !white {
+            let d_h = hue_signed_diff(t_mean_h, oh as f32);
+            let hue_gap = if d_h >= 0.0 {
+                d_h - t_p90_hd
+            } else {
+                (-d_h) + t_p10_hd
+            };
+            if hue_gap >= 1.0 {
+                (min, max) = (*hsv_min, *hsv_max);
+                if d_h >= 0.0 {
+                    // Other ball is above target hue -> pull hi down to midpoint.
+                    let new_hi = (t_mean_h + t_p90_hd + hue_gap * 0.5).floor();
+                    max[0] = new_hi.rem_euclid(180.0) as u8;
+                } else {
+                    // Other ball is below target hue -> pull lo up to midpoint.
+                    let new_lo = (t_mean_h + t_p10_hd - hue_gap * 0.5).ceil();
+                    min[0] = new_lo.rem_euclid(180.0) as u8;
+                }
+                cuts.push((min, max));
+            }
+        }
+        let kept = |(min, max): &([u8; 3], [u8; 3])| {
+            disc_samples.iter().filter(|p| hsv_in_range(**p, *min, *max)).count()
         };
-        let sat_gap = if os >= t_med_s {
-            os as i32 - t_p90_s as i32
-        } else {
-            t_p10_s as i32 - os as i32
-        };
-
-        // Prefer whichever axis separates the two balls most cleanly.
-        if sat_gap >= 14 && (sat_gap as f32 >= hue_gap * 3.0 || hue_gap < 4.0) {
-            if os > t_med_s {
-                let mid = ((t_p90_s as u16 + os as u16) / 2) as u8;
-                let cap = mid.max(t_p90_s.saturating_add(4));
-                hsv_max[1] = hsv_max[1].min(cap);
-            } else {
-                let mid = ((t_p10_s as u16 + os as u16) / 2) as u8;
-                let floor = mid.min(t_p10_s.saturating_sub(4));
-                hsv_min[1] = hsv_min[1].max(floor);
-            }
-        } else if hue_gap >= 3.0 {
-            if d_h >= 0.0 {
-                // Other ball is above target hue -> pull hi down to midpoint.
-                let new_hi = (t_mean_h + t_p90_hd + hue_gap * 0.5).floor();
-                let new_hi = new_hi.rem_euclid(180.0) as u8;
-                hsv_max[0] = new_hi;
-            } else {
-                // Other ball is below target hue -> pull lo up to midpoint.
-                let new_lo = (t_mean_h + t_p10_hd - hue_gap * 0.5).ceil();
-                let new_lo = new_lo.rem_euclid(180.0) as u8;
-                hsv_min[0] = new_lo;
-            }
-        } else if (ov as i32 - t_med_v as i32).abs() >= 25 {
-            if ov < t_med_v {
-                let mid = ((t_p10_v as u16 + ov as u16) / 2) as u8;
-                hsv_min[2] = hsv_min[2].max(mid.min(t_p10_v.saturating_sub(4)));
-            } else {
-                let mid = ((t_p90_v as u16 + ov as u16) / 2) as u8;
-                hsv_max[2] = hsv_max[2].min(mid.max(t_p90_v.saturating_add(4)));
-            }
+        let best = cuts
+            .into_iter()
+            .filter(|(min, max)| !hsv_in_range(other, *min, *max))
+            .max_by_key(kept);
+        if let Some((min, max)) = best {
+            *hsv_min = min;
+            *hsv_max = max;
         }
     }
 }
@@ -526,19 +728,41 @@ pub fn auto_match_ball(
     {
         return None;
     }
-    // Other balls in view: tighten the saved range against them so a click
-    // on one ball never also matches a neighbour's body or shaded rim (a
-    // light yellow's box would otherwise take a deep yellow's rim in).
-    let others: Vec<[u8; 3]> = discover_candidates(rgba, w, h, current)
+    let candidates = discover_candidates(rgba, w, h, current);
+    let other_balls: Vec<&DiscoveredCandidate> = candidates
         .iter()
         .filter(|c| {
             (c.cx - final_metrics.cx).hypot(c.cy - final_metrics.cy)
                 > (final_metrics.radius_px * 2.5).max(12.0)
         })
-        .map(|c| c.med_hsv)
         .collect();
+    let other_discs: Vec<(f32, f32, f32)> =
+        other_balls.iter().map(|c| (c.cx, c.cy, c.radius_px)).collect();
+    widen_to_rim(
+        rgba,
+        w,
+        h,
+        (final_metrics.cx, final_metrics.cy, final_metrics.radius_px),
+        &other_discs,
+        &other_balls.iter().map(|c| c.med_hsv).collect::<Vec<_>>(),
+        &mut hsv_min,
+        &mut hsv_max,
+        white,
+    );
+    // Other balls in view: tighten the saved range against them so a click
+    // on one ball never also matches a neighbour's body or shaded rim (a
+    // light yellow's box would otherwise take a deep yellow's rim in).
+    let others: Vec<[u8; 3]> = other_balls.iter().map(|c| c.med_hsv).collect();
     if !others.is_empty() {
-        separate_from_other_balls(&mut hsv_min, &mut hsv_max, white, &interior, &others);
+        let disc = ring_hsv(
+            rgba,
+            w,
+            h,
+            (final_metrics.cx, final_metrics.cy, final_metrics.radius_px),
+            (0.0, RIM_RING.1),
+            &other_discs,
+        );
+        separate_from_other_balls(&mut hsv_min, &mut hsv_max, white, &interior, &disc, &others);
     }
     Some(BallMatchResult {
         hsv_min,
@@ -945,22 +1169,59 @@ pub fn auto_calibrate_sequence(
 
     let best = &tracks[best_idx];
     let (mut hsv_min, mut hsv_max, white, _) = build_hsv_range(&best.hsv_samples)?;
-    separate_from_other_balls(&mut hsv_min, &mut hsv_max, white, &best.hsv_samples, &other_meds);
 
     let cx = best.sum_cx / best.count as f32;
     let cy = best.sum_cy / best.count as f32;
     let radius_px = best.sum_r / best.count as f32;
+    let other_discs: Vec<(f32, f32, f32)> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| *i != best_idx && t.count > 0)
+        .map(|(_, t)| {
+            let n = t.count as f32;
+            (t.sum_cx / n, t.sum_cy / n, t.sum_r / n)
+        })
+        .collect();
+    widen_to_rim(
+        frames[0],
+        w,
+        h,
+        (cx, cy, radius_px),
+        &other_discs,
+        &other_meds,
+        &mut hsv_min,
+        &mut hsv_max,
+        white,
+    );
+    let disc = ring_hsv(frames[0], w, h, (cx, cy, radius_px), (0.0, RIM_RING.1), &other_discs);
+    separate_from_other_balls(
+        &mut hsv_min,
+        &mut hsv_max,
+        white,
+        &best.hsv_samples,
+        &disc,
+        &other_meds,
+    );
+
     let circularity = best.sum_circ / best.count as f32;
     let enclosing_fill = best.sum_enc / best.count as f32;
     let score = best.sum_score / best.count as f32;
 
-    Some(AutoCalibResult {
-        ball: BallMatchResult {
+    // The chosen ball is then calibrated exactly as a click on its centre
+    // would calibrate it, so the button and a click agree; the range built
+    // from the track's samples stays as the fallback.
+    let ball = frames
+        .iter()
+        .find_map(|frame| auto_match_ball(frame, w, h, cx, cy, cfg))
+        .filter(|m| (m.radius_px - radius_px).abs() <= radius_px * 0.25)
+        .unwrap_or(BallMatchResult {
             hsv_min,
             hsv_max,
             radius_px,
             white,
-        },
+        });
+    Some(AutoCalibResult {
+        ball,
         cx,
         cy,
         circularity,
