@@ -136,31 +136,21 @@ fn strip(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
     bar_window_buttons_area(app, ctx);
 }
 
-/// The giant numbers, six large stat tiles and the flight arc.
+/// The stage: the Last Shot window's arrangement engine with the Range HUD's
+/// own arrangement — the giant carry / total card large, the picture and the
+/// distribution grid around it. The shot history stays in the drawer.
 fn stage(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
-    // The unstable-link warning leads the page here too, as on Classic's
-    // cards: full width above the stage, dismissed like there.
-    if let Some(warning) = &state.link_warning {
-        super::super::home::render_link_warning(ui, &app.ctx, warning);
-        ui.add_space(6.0);
-    }
-    let list = entries(state);
-    let selected = selected_index(&list, &app.layout.selected);
-    let shot = selected.map(|i| list[i].shot);
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            hero_telemetry(ui, shot, HeroSize::Giant);
-            ui.add_space(10.0);
-            let cols = if ui.available_width() >= 900.0 { 6 } else { 3 };
-            kpi_grid(ui, shot, cols, 6, 34.0);
-            let width = ui.available_width();
-            trajectory_arc(
-                ui,
-                egui::vec2(width, (ui.available_height()).clamp(160.0, 360.0)),
-                shot,
-            );
-        });
+    home_areas::show(
+        app,
+        ui,
+        state,
+        UiLayout::RangeHud,
+        home_areas::HomeOpts {
+            title: None,
+            ticker_height: None,
+            replays_button: false,
+        },
+    );
 }
 
 /// The slide-over drawer, over the stage's right edge.

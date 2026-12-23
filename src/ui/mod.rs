@@ -8493,6 +8493,184 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         );
     }
 
+    /// Shots with measured carries, so the headline numbers and the grid
+    /// have something to show.
+    fn store_shots_with_carry(test: &mut WindowTest) {
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        for number in 1..=6 {
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + number);
+            let shot = crate::measurement::ShotRecord {
+                shot_number: number as i32,
+                result: "Good".into(),
+                club: "7I".into(),
+                ball_speed: 120.0 + number as f64,
+                club_speed: 85.0,
+                carry: Some(140.0 + number as f64 * 3.0),
+                total: Some(155.0 + number as f64 * 3.0),
+                side_carry: Some(number as f64 - 3.0),
+                vla: 18.0,
+                hla: 1.0,
+                spin_rate: 6500.0,
+                ..Default::default()
+            };
+            let stored = crate::shot_store::StoredShot::new(format!("hc-{number}"), at, shot);
+            crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        }
+        test.ctx.load_shot_store();
+    }
+
+    /// The distribution grid and the big stats are areas of the Last Shot
+    /// window like the others: placed in a slot, they draw there.
+    #[test]
+    fn the_new_areas_draw_in_the_last_shot_window() {
+        use crate::settings::{LastShotArea, LastShotArrangement};
+        let mut test = WindowTest::new("ls-new-areas");
+        store_shots_with_carry(&mut test);
+        test.ctx.update_settings(|s| {
+            s.video.last_shot_layout.arrangement = LastShotArrangement::TwoByTwo;
+            s.video.last_shot_layout.places = [
+                LastShotArea::BigStats,
+                LastShotArea::DistributionGrid,
+                LastShotArea::Values,
+                LastShotArea::Drawings,
+            ];
+        });
+        test.app.settings_draft = test.ctx.get_settings();
+        test.app.open_last_shot_window(&test.egui_ctx);
+        if let Some(state) = test.app.last_shot_state.as_mut() {
+            state.customize = false;
+        }
+        for (w, h) in [(960.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+            test.resize(w, h);
+            let rects = crate::ui::last_shot_window::last_area_rects();
+            let slots: Vec<usize> = rects.iter().map(|(slot, _)| *slot).collect();
+            assert!(slots.contains(&0) && slots.contains(&1), "{w}x{h}: {slots:?}");
+            let (size, drawn) = test.window("Last Shot ·");
+            let big = rects.iter().find(|(slot, _)| *slot == 0).unwrap().1;
+            let grid = rects.iter().find(|(slot, _)| *slot == 1).unwrap().1;
+            assert!(big.max.x <= size.x && grid.max.x <= size.x, "{w}x{h}: inside");
+            assert!(!big.intersects(grid), "{w}x{h}: the two areas overlap");
+            // The big card shows the headline: Carry in its rectangle.
+            assert!(
+                drawn.iter().any(|d| d.text == "Carry" && big.contains_rect(d.rect)),
+                "{w}x{h}: Carry in the big stats {big:?}"
+            );
+            // The grid draws inside its rectangle (axis labels or dots).
+            assert!(
+                drawn.iter().any(|d| grid.contains_rect(d.rect)),
+                "{w}x{h}: something drawn in the grid {grid:?}"
+            );
+        }
+    }
+
+    /// Each alternative layout's Home is the arrangement engine: its own
+    /// default (Cockpit holds the distribution grid, the Range HUD its big
+    /// card), areas inside the window and apart, at every size.
+    #[test]
+    fn each_layouts_home_draws_its_arrangement_at_any_size() {
+        use crate::settings::{LastShotArea, UiLayout};
+        for layout in [UiLayout::Cockpit, UiLayout::Canvas, UiLayout::RangeHud] {
+            let mut test = WindowTest::new("home-engine");
+            store_shots_with_carry(&mut test);
+            test.ctx
+                .update_settings(|s| s.application_settings.ui_layout = layout);
+            for (w, h) in [(960.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+                test.resize(w, h);
+                let areas = crate::ui::layouts::last_home_areas();
+                let kinds: Vec<LastShotArea> = areas.iter().map(|(k, _)| *k).collect();
+                assert!(
+                    kinds.contains(&LastShotArea::BigStats),
+                    "{layout:?} {w}x{h}: {kinds:?}"
+                );
+                if layout == UiLayout::Cockpit {
+                    assert!(
+                        kinds.contains(&LastShotArea::DistributionGrid),
+                        "the Cockpit Home holds the distribution grid: {kinds:?}"
+                    );
+                }
+                let (size, texts) = test.window(MAIN);
+                let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                for (i, (kind, rect)) in areas.iter().enumerate() {
+                    assert!(
+                        window.contains_rect(*rect) && rect.is_positive(),
+                        "{layout:?} {w}x{h}: {kind:?} {rect:?} outside {window:?}"
+                    );
+                    for (other, other_rect) in areas.iter().skip(i + 1) {
+                        assert!(
+                            !rect.intersects(*other_rect),
+                            "{layout:?} {w}x{h}: {kind:?} overlaps {other:?}"
+                        );
+                    }
+                }
+                // The headline is drawn inside the big card.
+                let big = areas.iter().find(|(k, _)| *k == LastShotArea::BigStats).unwrap().1;
+                assert!(
+                    texts.iter().any(|d| d.text == "Carry" && big.contains_rect(d.rect)),
+                    "{layout:?} {w}x{h}: Carry in the big card"
+                );
+            }
+        }
+    }
+
+    /// Customize on a layout's Home changes that layout's arrangement only:
+    /// not the Last Shot window's, not another layout's; Reset goes back to
+    /// that layout's own default.
+    #[test]
+    fn customize_on_each_home_changes_that_layout_only() {
+        use crate::settings::{LastShotArrangement, LastShotLayout, UiLayout};
+        let all = [UiLayout::Cockpit, UiLayout::Canvas, UiLayout::RangeHud];
+        let read = |test: &WindowTest, layout: UiLayout| {
+            crate::ui::last_shot_window::customize::Target::Home(layout)
+                .read(&test.ctx.get_settings())
+        };
+        for layout in all {
+            let mut test = WindowTest::new("home-customize");
+            store_shots_with_carry(&mut test);
+            test.ctx
+                .update_settings(|s| s.application_settings.ui_layout = layout);
+            // Tall: the panel's Reset button sits below its value list.
+            test.resize(1280.0, 2600.0);
+            let before: Vec<LastShotLayout> = all.iter().map(|l| read(&test, *l)).collect();
+            let window_before = test.ctx.get_settings().video.last_shot_layout;
+            let button = main_exact_rect(&test, "Customize").expect("the Customize button");
+            click_at(&mut test, button.center());
+            test.draw();
+            assert!(main_exact_rect(&test, "Place of each area").is_some(), "{layout:?}: panel");
+            // The Rows thumbnail (never any layout's default).
+            let thumbs = crate::ui::last_shot_window::customize::last_thumb_rects();
+            let rows = thumbs
+                .iter()
+                .find(|(a, _)| *a == LastShotArrangement::Rows)
+                .expect("the Rows thumbnail")
+                .1;
+            click_at(&mut test, rows.center());
+            test.draw();
+            for (i, other) in all.iter().enumerate() {
+                let now = read(&test, *other);
+                if *other == layout {
+                    assert_eq!(now.arrangement, LastShotArrangement::Rows, "{layout:?}");
+                } else {
+                    assert_eq!(now, before[i], "{layout:?} changed {other:?}");
+                }
+            }
+            assert_eq!(
+                test.ctx.get_settings().video.last_shot_layout,
+                window_before,
+                "{layout:?}: the Last Shot window's layout stays"
+            );
+            // Reset to default: this layout's own.
+            let reset = main_exact_rect(&test, "Reset to default").expect("Reset");
+            click_at(&mut test, reset.center());
+            test.draw();
+            assert_eq!(
+                read(&test, layout),
+                crate::ui::last_shot_window::customize::Target::Home(layout).default_layout(),
+                "{layout:?}: reset"
+            );
+        }
+    }
+
     /// The Settings page at the smallest window: every card and its content
     /// must stay inside the viewport, with its right border and margin in
     /// view, in every connection mode. The ball menu shows the long default

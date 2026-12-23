@@ -19,6 +19,8 @@ pub const MIN_VALUES: [f32; 2] = [220.0, 120.0];
 pub const MIN_DRAWINGS: [f32; 2] = [120.0, 100.0];
 pub const MIN_VIDEO: [f32; 2] = [180.0, 110.0];
 pub const MIN_OPTIMIZER: [f32; 2] = [180.0, 120.0];
+pub const MIN_DISTRIBUTION: [f32; 2] = [180.0, 150.0];
+pub const MIN_BIG_STATS: [f32; 2] = [260.0, 150.0];
 
 /// The gap between two areas; the dividers sit in it.
 pub const GAP: f32 = 8.0;
@@ -65,6 +67,8 @@ fn min_for(area: LastShotArea, drawings_count: usize) -> [f32; 2] {
         LastShotArea::Drawings => drawings_min(drawings_count),
         LastShotArea::Video => MIN_VIDEO,
         LastShotArea::Optimizer => MIN_OPTIMIZER,
+        LastShotArea::DistributionGrid => MIN_DISTRIBUTION,
+        LastShotArea::BigStats => MIN_BIG_STATS,
     }
 }
 
@@ -76,6 +80,8 @@ fn area_weight(area: LastShotArea) -> f32 {
         LastShotArea::Video => 1.3,
         LastShotArea::Optimizer => 1.2,
         LastShotArea::Drawings => 0.9,
+        LastShotArea::DistributionGrid => 1.0,
+        LastShotArea::BigStats => 3.5,
     }
 }
 
@@ -352,7 +358,7 @@ fn present_for(
             return false;
         }
         match places[slot] {
-            LastShotArea::Values => true,
+            LastShotArea::Values | LastShotArea::DistributionGrid | LastShotArea::BigStats => true,
             LastShotArea::Drawings => drawings_present,
             LastShotArea::Video => video_present,
             LastShotArea::Optimizer => optimizer_present,
@@ -943,7 +949,9 @@ mod tests {
                         for slot in 0..4 {
                             let expected_present = slot < slots
                                 && match places[slot] {
-                                    LastShotArea::Values => true,
+                                    LastShotArea::Values
+                                    | LastShotArea::DistributionGrid
+                                    | LastShotArea::BigStats => true,
                                     LastShotArea::Drawings => drawings,
                                     LastShotArea::Video => video,
                                     LastShotArea::Optimizer => false,

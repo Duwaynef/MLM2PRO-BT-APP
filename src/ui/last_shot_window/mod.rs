@@ -17,10 +17,11 @@
 //! values, their order and size, the arrangement of the three areas and the
 //! divider ratios ([`crate::settings::LastShotLayout`]); the panel is the
 //! preview, so every change shows at once.
+pub(crate) mod areas;
 pub(crate) mod cards;
 pub(crate) mod customize;
 pub(crate) mod drawings;
-mod layout;
+pub(crate) mod layout;
 pub(crate) mod optimizer;
 
 use crate::settings::{LastShotArea, ReplayLayout, VideoSettings};
@@ -438,6 +439,10 @@ fn render_body(
             LastShotArea::Optimizer => {
                 optimizer::render_area(&mut child, ui_state, shot, &mut state.optimizer_mode);
             }
+            LastShotArea::DistributionGrid => {
+                areas::distribution(&mut child, ui_state, Some(shot.id.as_str()), rect);
+            }
+            LastShotArea::BigStats => areas::big_stats(&mut child, Some(s), rect),
             LastShotArea::Video => {
                 if video_present && !ffmpeg_missing {
                     // Automatic, as everywhere else: the packer picks the
@@ -471,50 +476,15 @@ fn render_body(
     }
     // --- the dividers between the areas: drag them, the ratio is written on
     // release ---
-    for (index, divider) in resolved.dividers.iter().enumerate() {
-        let Some(rect) = (*divider).filter(|r| r.is_finite() && r.is_positive()) else {
-            continue;
-        };
-        // The whole band is the grab zone; what is drawn is a hairline, and
-        // only under the pointer or mid-drag does it become the accent bar.
-        let response = ui.interact(
-            rect,
-            egui::Id::new(("ls_divider", resolved.arrangement, index)),
-            egui::Sense::drag(),
-        );
-        let vertical = rect.height() > rect.width();
-        let live = response.hovered() || response.dragged();
-        let thickness = if live { 3.0 } else { 1.0 };
-        let color = if live {
-            palette.accent
-        } else {
-            palette.muted.linear_multiply(if theme::is_dark(ui.ctx()) { 0.45 } else { 0.30 })
-        };
-        let line = if vertical {
-            egui::Rect::from_center_size(rect.center(), egui::vec2(thickness, rect.height()))
-        } else {
-            egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), thickness))
-        };
-        ui.painter().rect_filled(line, egui::CornerRadius::same(1), color);
-        if response.dragged() {
-            let pointer = ui
-                .input(|i| i.pointer.interact_pos())
-                .unwrap_or(rect.center());
-            let mut held = state.pending_splits.unwrap_or(splits);
-            let ratio = if vertical {
-                (pointer.x - main_rect.min.x) / main_rect.width()
-            } else {
-                (pointer.y - main_rect.min.y) / main_rect.height()
-            };
-            held[index] = crate::settings::LastShotLayout::clamp_split(ratio);
-            state.pending_splits = Some(held);
-        }
-        if response.drag_stopped() {
-            if let Some(held) = state.pending_splits.take() {
-                ctx.update_settings(|s| s.video.last_shot_layout.splits = held);
-            }
-        }
-    }
+    areas::dividers(
+        ui,
+        &resolved,
+        main_rect,
+        egui::Id::new("ls_divider"),
+        &mut state.pending_splits,
+        splits,
+        |held| ctx.update_settings(|s| s.video.last_shot_layout.splits = held),
+    );
     // --- the Customize panel, beside the areas, its own preview ---
     if let Some(panel_rect) = panel_rect {
         // An opaque fill: the panel sits beside the areas, and nothing
@@ -526,7 +496,14 @@ fn render_body(
         let mut panel_child = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect));
         let mut close = false;
         frame.show(&mut panel_child, |ui| {
-            close = customize::panel(ui, ctx, &layout, &mut state.reorder, resolved.arrangement);
+            close = customize::panel(
+                ui,
+                ctx,
+                &layout,
+                &mut state.reorder,
+                resolved.arrangement,
+                customize::Target::LastShotWindow,
+            );
         });
         if close {
             state.customize = false;
