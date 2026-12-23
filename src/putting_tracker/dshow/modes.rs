@@ -50,6 +50,11 @@ pub fn interval_to_fps(interval: Interval) -> u32 {
 }
 
 /// The frame period for a frame rate; `0` when the rate is not usable.
+///
+/// The other half of the interval <-> rate conversion the camera settings
+/// speak in: the graph path only ever converts the camera's periods into
+/// rates, never the other way, so production code does not call it yet.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn fps_to_interval(fps: u32) -> Interval {
     if fps == 0 {
