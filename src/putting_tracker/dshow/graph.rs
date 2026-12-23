@@ -66,7 +66,7 @@ const CLSID_SAMPLE_GRABBER: GUID = GUID::from_u128(0xc1f400a0_3f08_11d3_9f0b_006
 const CLSID_NULL_RENDERER: GUID = GUID::from_u128(0xc1f400a4_3f08_11d3_9f0b_006008039e37);
 /// `MEDIASUBTYPE_Y800`, which the windows-rs metadata does not carry: the
 /// 'Y800' FourCC with the video subtypes' `00AA00389B71` suffix.
-const MEDIASUBTYPE_Y800: GUID = GUID::from_u128(0x30303859_0000_0010_800000aa00389b71);
+const MEDIASUBTYPE_Y800: GUID = GUID::from_u128(0x3030_3859_0000_0010_8000_00aa_0038_9b71);
 
 /// The qedit Sample Grabber's `ISampleGrabber` (qedit.h): IUnknown, then the
 /// seven methods below. The `BOOL` parameters are C ints, declared as `i32` —
@@ -423,10 +423,12 @@ impl DshowCamera {
             .map_err(|e| format!("the grabber refuses one-shot: {e}"))?;
         // The grabber's preferred type: the subtype alone, no format block —
         // as OpenCV's DirectShow path does; the graph negotiates the rest.
-        let mut preferred = AM_MEDIA_TYPE::default();
-        preferred.majortype = MEDIATYPE_Video;
-        preferred.subtype = subtype_guid(mode.subtype);
-        preferred.formattype = FORMAT_VideoInfo;
+        let preferred = AM_MEDIA_TYPE {
+            majortype: MEDIATYPE_Video,
+            subtype: subtype_guid(mode.subtype),
+            formattype: FORMAT_VideoInfo,
+            ..Default::default()
+        };
         unsafe { grabber.SetMediaType(&preferred as *const AM_MEDIA_TYPE) }
             .ok()
             .map_err(|e| format!("the grabber refuses the format: {e}"))?;
@@ -597,13 +599,12 @@ fn connected_layout(grabber: &ISampleGrabber) -> Option<Layout> {
         return None;
     }
     // SAFETY: the grabber allocated the type and its format block.
-    let layout = unsafe {
+    unsafe {
         let layout = parse_layout(&*connected);
         // Always freed, whatever the type turned out to be.
         delete_media_type(connected);
         layout
-    };
-    layout
+    }
 }
 
 /// The layout of a connected video media type, when it is one this module
@@ -706,7 +707,7 @@ unsafe fn mode_of(media: *mut AM_MEDIA_TYPE) -> Option<Mode> {
     }
     Some(Mode {
         width: width as u32,
-        height: height.unsigned_abs() as u32,
+        height: height.unsigned_abs(),
         subtype,
         frame_interval: interval,
     })
@@ -748,25 +749,26 @@ unsafe fn video_info(media: &AM_MEDIA_TYPE) -> Option<(i32, i32, i64)> {
 ///
 /// [`GetFormat`]: IAMStreamConfig::GetFormat
 fn set_mode(config: &IAMStreamConfig, mode: Mode) -> Result<Mode, String> {
-    let mut header = VIDEOINFOHEADER::default();
-    header.AvgTimePerFrame = mode.frame_interval;
-    header.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    header.bmiHeader.biWidth = mode.width as i32;
-    header.bmiHeader.biHeight = i32::try_from(mode.height)
-        .map_err(|_| "the mode is too large".to_string())?;
-    header.bmiHeader.biPlanes = 1;
-    header.bmiHeader.biBitCount = bits_per_pixel(mode.subtype);
-    // MJPG carries its FourCC; the raw formats are BI_RGB.
-    header.bmiHeader.biCompression = if mode.subtype == Subtype::Mjpg {
-        0x4750_4a4d
-    } else {
-        0
+    let header = VIDEOINFOHEADER {
+        AvgTimePerFrame: mode.frame_interval,
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: mode.width as i32,
+            biHeight: i32::try_from(mode.height)
+                .map_err(|_| "the mode is too large".to_string())?,
+            biPlanes: 1,
+            biBitCount: bits_per_pixel(mode.subtype),
+            // MJPG carries its FourCC; the raw formats are BI_RGB.
+            biCompression: if mode.subtype == Subtype::Mjpg {
+                0x4750_4a4d
+            } else {
+                0
+            },
+            ..Default::default()
+        },
+        ..Default::default()
     };
 
-    let mut media = AM_MEDIA_TYPE::default();
-    media.majortype = MEDIATYPE_Video;
-    media.subtype = subtype_guid(mode.subtype);
-    media.formattype = FORMAT_VideoInfo;
     let size = std::mem::size_of::<VIDEOINFOHEADER>();
     let format = unsafe { CoTaskMemAlloc(size) }.cast::<VIDEOINFOHEADER>();
     if format.is_null() {
@@ -774,7 +776,13 @@ fn set_mode(config: &IAMStreamConfig, mode: Mode) -> Result<Mode, String> {
     }
     // SAFETY: CoTaskMemAlloc returned `size` writable bytes.
     unsafe { format.write(header) };
-    media.pbFormat = format.cast::<u8>();
+    let media = AM_MEDIA_TYPE {
+        majortype: MEDIATYPE_Video,
+        subtype: subtype_guid(mode.subtype),
+        formattype: FORMAT_VideoInfo,
+        pbFormat: format.cast::<u8>(),
+        ..Default::default()
+    };
     let set = unsafe { config.SetFormat(&media) };
     unsafe { CoTaskMemFree(Some(format as *const c_void)) };
     set.map_err(|e| {

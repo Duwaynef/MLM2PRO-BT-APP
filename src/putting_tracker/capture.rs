@@ -133,7 +133,7 @@ fn open_direct_show(cfg: &NativePuttingConfig) -> Result<Option<OpenCamera>, Nok
         .map_err(NokhwaError::GeneralError)?
         .into_iter()
         .find(|device| {
-            (!path.is_empty() && &device.path == path) || (&device.name == &entry.name)
+            (!path.is_empty() && device.path == *path) || device.name == entry.name
         })
         .ok_or_else(|| {
             NokhwaError::GeneralError(format!("{} is no longer connected", entry.name))
