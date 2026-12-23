@@ -1516,4 +1516,58 @@ mod tests {
             assert!(!json.contains("deviceid") && !json.contains("deviceserial"), "{name}");
         }
     }
+
+    /// GUI-check prep hook: builds one fully playable shot directory out of
+    /// a real zip — the frames out of the zip, the Impact Vision clip with
+    /// the app's own video command, the details record with the app's own
+    /// parser — and saves it into `MLM2PRO_GUI_SHOT_OUT` (the app's shots
+    /// directory, an absolute path). The shot's id is the zip's stem, so
+    /// one run per zip builds that shot into the one directory. Skipped
+    /// unless both environment variables are set; it writes to the app's
+    /// own store format, so what the GUI check shows is what the app saves.
+    #[test]
+    fn a_real_zip_builds_a_playable_shot() {
+        let Ok(zip) = std::env::var("MLM2PRO_REAL_RIFF_ZIP") else {
+            eprintln!("skipped: MLM2PRO_REAL_RIFF_ZIP not set");
+            return;
+        };
+        let Ok(out) = std::env::var("MLM2PRO_GUI_SHOT_OUT") else {
+            eprintln!("skipped: MLM2PRO_GUI_SHOT_OUT not set");
+            return;
+        };
+        let out = std::path::Path::new(&out);
+        std::fs::create_dir_all(out).expect("create the shots dir");
+        let (_guard, dir) = temp_dir("gui-shot");
+        // The frames, as the app extracts them.
+        let frames = dir.join("frames");
+        let n = extract_riff_zip(std::path::Path::new(&zip), &frames)
+            .expect("the zip extracts");
+        assert!(n > 0, "the zip carries frames");
+        // The clip, with the app's own command, into the shot's directory.
+        let id = riff_stem(&zip);
+        let shot_dir = out.join(&id);
+        std::fs::create_dir_all(&shot_dir).expect("create the shot dir");
+        let video = shot_dir.join("angle_2.mp4");
+        generate_impact_video(&frames, &video).expect("the clip generates");
+        assert!(video.exists(), "the clip is there");
+        // The record, with the app's own parser.
+        let details = parse_riff_details(std::path::Path::new(&zip)).expect("details");
+        // The shot itself, in the app's own store format.
+        let mut shot = crate::shot_store::StoredShot::new(
+            id,
+            std::time::SystemTime::now(),
+            crate::measurement::ShotRecord {
+                shot_number: 1,
+                result: "Good".into(),
+                club: "7I".into(),
+                ball_speed: 148.0,
+                ..Default::default()
+            },
+        );
+        shot.angle2 = Some("angle_2.mp4".to_string());
+        shot.angle2_clip_fps = Some(crate::launch_monitor::mlm2pro::riff::IMPACT_VIDEO_FPS);
+        shot.details = Some(details);
+        crate::shot_store::save_shot(out, &shot).expect("the shot saves");
+        eprintln!("shot built into {}", out.display());
+    }
 }

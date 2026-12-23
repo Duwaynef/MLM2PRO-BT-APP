@@ -200,7 +200,7 @@ impl ShotDetailsWindow {
             egui::Stroke::new(1.0_f32, palette.border),
             egui::StrokeKind::Inside,
         );
-        let shown = draw_picture(
+        let shown_rect = draw_picture(
             &mut self.tex,
             &mut self.tex_size,
             self.frame,
@@ -209,6 +209,7 @@ impl ShotDetailsWindow {
             rect,
             clip,
         );
+        let shown = shown_rect.is_some();
         if !shown {
             let size = (rect.height() / 12.0).clamp(11.0, 16.0);
             ui.painter().text(
@@ -224,12 +225,13 @@ impl ShotDetailsWindow {
             );
         }
         // The detections overlay: the record's own, mapped into the video's
-        // pixels — the same mapping the replay's sidecar carries.
-        if shown {
+        // pixels — the same mapping the replay's sidecar carries — over the
+        // letterboxed picture, not over the space around it.
+        if let Some(picture_rect) = shown_rect {
             if let Some(overlay) = overlay_from(details) {
                 impact_overlay::draw_tile(
                     ui.painter(),
-                    rect,
+                    picture_rect,
                     &overlay,
                     self.frame,
                     Toggles {
@@ -261,7 +263,9 @@ impl ShotDetailsWindow {
             {
                 let r = slider.rect;
                 let span = (r.width() - 16.0).max(0.0);
-                let t = (gs as f64 / IMPACT_VIDEO_FPS.max(1) as f64) as f32;
+                // The marker sits at the impact frame's spot on the track:
+                // the frame over the burst's own frame count.
+                let t = gs / (max.max(1) as f32);
                 let x = r.min.x + 8.0 + (t * span).min(span);
                 ui.painter().line_segment(
                     [
@@ -285,9 +289,8 @@ impl ShotDetailsWindow {
 
 }
 
-/// Uploads and paints the frame at `frame_index` into `rect`; whether a
-/// picture is up now. A free function so the window can borrow its clip
-/// and its texture state at once.
+/// Uploads and paints the frame at `frame_index` into `rect`; the
+/// letterboxed picture rect when a picture is up now, `None` otherwise.
 fn draw_picture(
     tex: &mut Option<egui::TextureHandle>,
     tex_size: &mut [usize; 2],
@@ -296,26 +299,20 @@ fn draw_picture(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     clip: Option<&ClipFrames>,
-) -> bool {
-    let Some(clip) = clip else {
-        return false;
-    };
-    let Some(frame) = clip.frame(frame_index) else {
-        return false;
-    };
+) -> Option<egui::Rect> {
+    let clip = clip?;
+    let frame = clip.frame(frame_index)?;
     let id = format!("shot_details_{shot_id}");
     if !video_tiles::upload_texture(ui.ctx(), &id, tex, tex_size, &frame) {
-        return false;
+        return None;
     }
-    let Some(tex) = tex.as_ref() else {
-        return false;
-    };
+    let tex = tex.as_ref()?;
     let [w, h] = tex.size();
     let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
     let fit = video_tiles::fit_aspect_inside(rect, w as f32 / h.max(1) as f32);
     ui.painter()
         .image(tex.id(), fit, uv, theme::image_tint());
-    true
+    Some(fit)
 }
 
 /// The record's detections as an overlay, in the video's pixel space: the
@@ -352,11 +349,20 @@ fn overlay_from(details: &ShotDetails) -> Option<ImpactOverlay> {
             .or_default()
             .club = Some(pose);
     }
+    // The map's key is the frame; the value's own field starts at zero and
+    // must carry it — draw_tile filters its trail by it.
+    let frames: Vec<OverlayFrame> = by_frame
+        .into_iter()
+        .map(|(frame, mut f)| {
+            f.frame = frame;
+            f
+        })
+        .collect();
     Some(ImpactOverlay {
         version: impact_overlay::VERSION,
         radar_interfered: None,
         spin_confident: None,
-        frames: by_frame.into_values().collect(),
+        frames,
     })
 }
 
@@ -622,4 +628,45 @@ fn quality_section(ui: &mut egui::Ui, details: &ShotDetails) {
         row(ui, "CPU temp", temp(q.and_then(|q| q.cpu_temp_c)));
         row(ui, "NPU temp", temp(q.and_then(|q| q.npu_temp_c)));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The record's detections become an overlay that keeps each one on
+    /// its own frame: [`impact_overlay::draw_tile`] filters its trail by
+    /// the frame field, and a zeroed field would draw the whole trail at
+    /// every playhead — the bug this pins.
+    #[test]
+    fn the_overlay_keeps_each_detection_on_its_own_frame() {
+        use crate::shot_details::{DetailsBallDetection, DetailsClubDetection, DetailsQuality};
+        let d = ShotDetails {
+            quality: Some(DetailsQuality {
+                gs_detections: vec![
+                    DetailsBallDetection { frame: 3, x: 300.0, y: 240.0, r: 6.0 },
+                    DetailsBallDetection { frame: 9, x: 320.0, y: 250.0, r: 5.0 },
+                ],
+                club_detections: vec![DetailsClubDetection {
+                    frame: 4,
+                    time_s: -0.01,
+                    head_x: Some(310.0),
+                    head_y: Some(245.0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let o = overlay_from(&d).expect("an overlay");
+        let frames: Vec<u32> = o.frames.iter().map(|f| f.frame).collect();
+        assert_eq!(frames, vec![3, 4, 9]);
+        let [u, v] = impact_overlay::logical_to_video(300.0, 240.0);
+        let f3 = o.frames.iter().find(|f| f.frame == 3).unwrap();
+        assert_eq!(f3.ball, Some(BallDot { u, v, r: 6.0 }));
+        let f4 = o.frames.iter().find(|f| f.frame == 4).unwrap();
+        assert!(f4.club.as_ref().unwrap().head.is_some());
+        let f9 = o.frames.iter().find(|f| f.frame == 9).unwrap();
+        assert!(f9.ball.is_some() && f9.club.is_none());
+    }
 }
