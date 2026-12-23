@@ -1,25 +1,57 @@
-//! Pure-Rust HSV ball detection with reusable scratch buffers and separable
-//! 3x3 morphological opening.
+//! Pure-Rust HSV ball detection with reusable scratch buffers, radius-scaled
+//! morphological opening, interior hole filling, circularity scoring, and
+//! least-squares circle fitting.
 
 use super::NativePuttingConfig;
+use std::f32::consts::PI;
 
 /// Reusable scratch buffers for zero-allocation per-frame ball detection.
 #[derive(Default)]
 pub(crate) struct VisionScratch {
     /// Binary mask over the ROI (`w * roi_h`). After [`detect_ball_with_scratch`]
-    /// returns, this holds the morphologically opened mask so preview rendering
-    /// can display `show_mask` without recomputing HSV + morphology.
+    /// returns, this holds the morphologically opened mask (with detected ball
+    /// interior holes filled) so preview rendering can display `show_mask`
+    /// without recomputing HSV + morphology.
     pub(crate) mask: Vec<u8>,
     morph_tmp: Vec<u8>,
     morph_eroded: Vec<u8>,
     visited: Vec<u8>,
     stack: Vec<(u16, u16)>,
+    blob_pixels: Vec<(u16, u16)>,
+    local_mask: Vec<u8>,
+    fill_stack: Vec<(u16, u16)>,
+    boundary: Vec<(f32, f32)>,
     /// Which columns are searched.
     columns: Vec<bool>,
     /// What came closest to a ball, if none was found.
     pub(crate) ignored: Option<IgnoredBall>,
     pub(crate) roi_y0: usize,
     pub(crate) roi_y1: usize,
+}
+
+/// Geometry and shape metrics for a single connected-component blob.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlobMetrics {
+    pub area: usize,
+    pub perimeter: f32,
+    /// Euclidean circularity `4πA / P²` (using Vossepoel–Smeulders contour
+    /// weighting on 2×2 marching squares; ~0.95–1.0 for solid circles).
+    pub circularity: f32,
+    /// Ratio of blob area to the area of its enclosing circle around the
+    /// fitted center (`A / (π * r_enc²)`). ~0.90–1.0 for solid circles.
+    pub enclosing_fill: f32,
+    /// Ratio of blob area to bounding-box area (`π/4 ≈ 0.785` for a circle).
+    pub bbox_fill: f32,
+    /// Bounding-box aspect ratio (`bbox_w / bbox_h`).
+    pub aspect: f32,
+    /// Fitted center x (full-frame coordinates when offset is applied).
+    pub cx: f32,
+    /// Fitted center y (full-frame coordinates when offset is applied).
+    pub cy: f32,
+    /// Fitted radius in pixels.
+    pub radius_px: f32,
+    /// RMS radial residual of boundary pixels vs the fitted circle.
+    pub circle_rmse: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -254,26 +286,354 @@ fn dilate_3x3(src: &[u8], tmp: &mut [u8], dst: &mut [u8], w: usize, h: usize) {
     }
 }
 
-/// 3x3 morphological binary erode then dilate (opening) over `mask` in place,
-/// using caller-provided scratch buffers.
-fn morphological_open(mask: &mut [u8], tmp: &mut [u8], eroded: &mut [u8], w: usize, h: usize) {
-    erode_3x3(mask, tmp, eroded, w, h);
-    dilate_3x3(eroded, tmp, mask, w, h);
+/// Radius-scaled morphological opening: 1 pass of 3×3 opening for small balls
+/// (`min_radius_px < 16.0`), 2 passes for larger balls so larger noise specks
+/// are removed without eroding small balls.
+pub(crate) fn morphological_open_scaled(
+    mask: &mut [u8],
+    tmp: &mut [u8],
+    eroded: &mut [u8],
+    w: usize,
+    h: usize,
+    radius_px: f32,
+) {
+    if radius_px >= 16.0 {
+        erode_3x3(mask, tmp, eroded, w, h);
+        erode_3x3(eroded, tmp, mask, w, h);
+        dilate_3x3(mask, tmp, eroded, w, h);
+        dilate_3x3(eroded, tmp, mask, w, h);
+    } else {
+        erode_3x3(mask, tmp, eroded, w, h);
+        dilate_3x3(eroded, tmp, mask, w, h);
+    }
+}
+
+/// Fill interior 0-holes inside a local binary mask (`bw * bh`) using
+/// border-seeded 4-connected flood fill. Returns the number of filled pixels.
+/// Leaves exterior background untouched so nearby separate balls can never merge.
+pub(crate) fn fill_holes_in_local_mask(
+    local: &mut [u8],
+    bw: usize,
+    bh: usize,
+    fill_stack: &mut Vec<(u16, u16)>,
+) -> usize {
+    if bw == 0 || bh == 0 || bw > u16::MAX as usize || bh > u16::MAX as usize {
+        return 0;
+    }
+    fill_stack.clear();
+
+    // Mark exterior 0-pixels reachable from the border as 2.
+    for x in 0..bw {
+        let top = x;
+        if local[top] == 0 {
+            local[top] = 2;
+            fill_stack.push((x as u16, 0));
+        }
+        if bh > 1 {
+            let bot = (bh - 1) * bw + x;
+            if local[bot] == 0 {
+                local[bot] = 2;
+                fill_stack.push((x as u16, (bh - 1) as u16));
+            }
+        }
+    }
+    for y in 1..bh.saturating_sub(1) {
+        let left = y * bw;
+        if local[left] == 0 {
+            local[left] = 2;
+            fill_stack.push((0, y as u16));
+        }
+        if bw > 1 {
+            let right = y * bw + bw - 1;
+            if local[right] == 0 {
+                local[right] = 2;
+                fill_stack.push(((bw - 1) as u16, y as u16));
+            }
+        }
+    }
+
+    while let Some((x, y)) = fill_stack.pop() {
+        let idx = y as usize * bw + x as usize;
+        if x > 0 {
+            let n = idx - 1;
+            if local[n] == 0 {
+                local[n] = 2;
+                fill_stack.push((x - 1, y));
+            }
+        }
+        if (x as usize) + 1 < bw {
+            let n = idx + 1;
+            if local[n] == 0 {
+                local[n] = 2;
+                fill_stack.push((x + 1, y));
+            }
+        }
+        if y > 0 {
+            let n = idx - bw;
+            if local[n] == 0 {
+                local[n] = 2;
+                fill_stack.push((x, y - 1));
+            }
+        }
+        if (y as usize) + 1 < bh {
+            let n = idx + bw;
+            if local[n] == 0 {
+                local[n] = 2;
+                fill_stack.push((x, y + 1));
+            }
+        }
+    }
+
+    let mut filled = 0usize;
+    for px in local.iter_mut() {
+        if *px == 0 {
+            *px = 1;
+            filled += 1;
+        } else if *px == 2 {
+            *px = 0;
+        }
+    }
+    filled
+}
+
+/// A blob is round enough to be mistaken for a ball — and only then — at the
+/// same gate the detector applies, so the offline harness counts the same
+/// false positives the app could: a thin crescent where a neighbour ball's
+/// shaded rim falls inside another ball's colour box is clutter, not a ball.
+pub(crate) const MIN_BALL_CIRCULARITY: f32 = 0.62;
+pub(crate) const MIN_BALL_FILL: f32 = 0.62;
+
+pub(crate) fn is_plausible_ball(m: &BlobMetrics) -> bool {
+    m.circularity >= MIN_BALL_CIRCULARITY && m.enclosing_fill >= MIN_BALL_FILL
+}
+
+/// The boundary ring's pixel centres sit inside the ball's true edge: an edge
+/// pixel's centre lies on average half a pixel inside the edge it marks. That
+/// half pixel is geometry and is carried back before the radius is reported.
+/// Blur is not: a colour box centred on the ball keeps the mask edge near the
+/// half-mixed pixels, i.e. on the true edge, so no blur term is guessed in —
+/// the putt speed scales with this radius (pixels per metre), and an extra
+/// 0.4 px made a 20 px ball 2% too large and every putt 2% too slow.
+const EDGE_EROSION_COMP: f32 = 0.5;
+
+/// Algebraic least-squares circle fit (Kåsa method) using `f64` accumulators.
+/// Returns `Some((cx, cy, radius, rmse))` when well-conditioned.
+pub(crate) fn fit_circle_kasa(points: &[(f32, f32)]) -> Option<(f32, f32, f32, f32)> {
+    let n = points.len();
+    if n < 6 {
+        return None;
+    }
+    // Center coordinates first for numerical conditioning.
+    let (mut mx, mut my) = (0.0f64, 0.0f64);
+    for &(x, y) in points {
+        mx += x as f64;
+        my += y as f64;
+    }
+    let nf = n as f64;
+    mx /= nf;
+    my /= nf;
+
+    let (mut suu, mut suv, mut svv) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut suz, mut svz) = (0.0f64, 0.0f64);
+    for &(x, y) in points {
+        let u = x as f64 - mx;
+        let v = y as f64 - my;
+        let z = u * u + v * v;
+        suu += u * u;
+        suv += u * v;
+        svv += v * v;
+        suz += u * z;
+        svz += v * z;
+    }
+
+    let det = 2.0 * (suu * svv - suv * suv);
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let uc = (suz * svv - svz * suv) / det;
+    let vc = (suu * svz - suv * suz) / det;
+    let r2 = uc * uc + vc * vc + (suu + svv) / nf;
+    if !r2.is_finite() || r2 <= 0.0 {
+        return None;
+    }
+    let r = r2.sqrt();
+    let cx = mx + uc;
+    let cy = my + vc;
+    if !(cx.is_finite() && cy.is_finite() && r.is_finite()) {
+        return None;
+    }
+
+    let mut err2 = 0.0f64;
+    for &(x, y) in points {
+        let d = (x as f64 - cx).hypot(y as f64 - cy) - r;
+        err2 += d * d;
+    }
+    let rmse = (err2 / nf).sqrt();
+    Some((cx as f32, cy as f32, r as f32, rmse as f32))
+}
+
+/// Marching-squares discrete perimeter estimator with Vossepoel–Smeulders
+/// weights (`0.948` cardinal, `1.340 / 2 = 0.670` per corner segment).
+/// For digitized circles of radius >= 8, perimeter error is typically < 1%.
+pub(crate) fn marching_squares_perimeter(local: &[u8], bw: usize, bh: usize) -> f32 {
+    if bw == 0 || bh == 0 {
+        return 0.0;
+    }
+    const W_STRAIGHT: f32 = 0.948;
+    const W_CORNER: f32 = 0.670;
+    const W_SADDLE: f32 = 1.340;
+
+    let sample = |x: i32, y: i32| -> u8 {
+        if x < 0 || y < 0 || x >= bw as i32 || y >= bh as i32 {
+            0
+        } else {
+            u8::from(local[y as usize * bw + x as usize] != 0)
+        }
+    };
+
+    let mut perim = 0.0f32;
+    // Pad by 1 pixel on all sides so outer border edges are counted cleanly.
+    for y in -1..(bh as i32) {
+        for x in -1..(bw as i32) {
+            let a = sample(x, y);
+            let b = sample(x + 1, y);
+            let c = sample(x, y + 1);
+            let d = sample(x + 1, y + 1);
+            let code = a | (b << 1) | (c << 2) | (d << 3);
+            perim += match code {
+                0 | 15 => 0.0,
+                1 | 2 | 4 | 8 | 14 | 13 | 11 | 7 => W_CORNER,
+                3 | 5 | 10 | 12 => W_STRAIGHT,
+                6 | 9 => W_SADDLE,
+                _ => 0.0,
+            };
+        }
+    }
+    perim
+}
+
+/// Compute exact shape metrics and a Kåsa circle fit for a single filled
+/// component stored in `local` (`bw * bh`, values `0` or `1`).
+/// Returned `cx`/`cy` are shifted by `(offset_x, offset_y)`.
+pub(crate) fn compute_blob_metrics(
+    local: &[u8],
+    bw: usize,
+    bh: usize,
+    offset_x: f32,
+    offset_y: f32,
+    boundary: &mut Vec<(f32, f32)>,
+) -> Option<BlobMetrics> {
+    if bw == 0 || bh == 0 || local.len() < bw * bh {
+        return None;
+    }
+
+    let mut area = 0usize;
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    boundary.clear();
+
+    for y in 0..bh {
+        let row = y * bw;
+        for x in 0..bw {
+            if local[row + x] == 0 {
+                continue;
+            }
+            area += 1;
+            sum_x += x as f64;
+            sum_y += y as f64;
+            let on_edge = x == 0
+                || y == 0
+                || x + 1 == bw
+                || y + 1 == bh
+                || local[row + x - 1] == 0
+                || local[row + x + 1] == 0
+                || local[row - bw + x] == 0
+                || local[row + bw + x] == 0;
+            if on_edge {
+                boundary.push((x as f32, y as f32));
+            }
+        }
+    }
+    if area == 0 {
+        return None;
+    }
+
+    let centroid_x = (sum_x / area as f64) as f32;
+    let centroid_y = (sum_y / area as f64) as f32;
+    let bbox_w = bw as f32;
+    let bbox_h = bh as f32;
+    let bbox_r = (bbox_w * bbox_h).sqrt() * 0.5;
+    let bbox_fill = area as f32 / (bbox_w * bbox_h);
+    let aspect = bbox_w / bbox_h;
+
+    let perimeter = marching_squares_perimeter(local, bw, bh);
+    let circularity = if perimeter > 1e-3 {
+        (4.0 * PI * area as f32 / (perimeter * perimeter)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (cx_local, cy_local, radius_px, circle_rmse) = match fit_circle_kasa(boundary) {
+        Some((fx, fy, fr, rmse))
+            if fr.is_finite()
+                && fr >= 0.60 * bbox_r
+                && fr <= 1.40 * bbox_r
+                && rmse <= 0.25 * fr
+                && (fx - centroid_x).hypot(fy - centroid_y) <= 0.5 * bbox_r =>
+        {
+            (fx, fy, fr + EDGE_EROSION_COMP, rmse)
+        }
+        _ => (centroid_x, centroid_y, bbox_r, f32::INFINITY),
+    };
+
+    // Enclosing radius around the fitted center using boundary pixels.
+    let mut max_d2 = 0.0f32;
+    for &(bx, by) in boundary.iter() {
+        let d2 = (bx - cx_local).powi(2) + (by - cy_local).powi(2);
+        if d2 > max_d2 {
+            max_d2 = d2;
+        }
+    }
+    let r_enc = max_d2.sqrt() + 0.5;
+    let enclosing_fill = if r_enc > 0.5 {
+        (area as f32 / (PI * r_enc * r_enc)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    Some(BlobMetrics {
+        area,
+        perimeter,
+        circularity,
+        enclosing_fill,
+        bbox_fill,
+        aspect,
+        cx: cx_local + offset_x,
+        cy: cy_local + offset_y,
+        radius_px,
+        circle_rmse,
+    })
 }
 
 /// Iterative stack-based connected-component labeling + ball selection.
-/// Returns the largest valid blob whose center is in a zone, in full-frame
-/// coordinates (adding `y0` to `cy`), filtering by radius, ROI area fraction,
-/// bounding-box aspect ratio, and bounding-box fill ratio (`>= 0.45`). A ball
-/// that rolls fast is a streak as high as the ball. Round blobs go first, so a
-/// resting ball wins over a line on the floor.
+/// Returns the highest-scoring valid blob whose center is in a zone, in
+/// full-frame coordinates (adding `y0` to `cy`), filtering by radius, ROI area
+/// fraction, bounding-box aspect ratio, fill ratio, and (for non-blurred blobs)
+/// circularity + least-squares circle fit. Interior holes (e.g. specular
+/// highlights) are filled locally without bridging nearby balls.
 ///
+/// Round blobs go first, so a resting ball wins over a line on the floor.
 /// If there is none, the largest blob that was turned down comes second, but
 /// rather one that only has the wrong size.
+#[allow(clippy::too_many_arguments)]
 fn detect_ball_in_mask(
-    mask: &[u8],
+    mask: &mut [u8],
     visited: &mut [u8],
     stack: &mut Vec<(u16, u16)>,
+    blob_pixels: &mut Vec<(u16, u16)>,
+    local_mask: &mut Vec<u8>,
+    fill_stack: &mut Vec<(u16, u16)>,
+    boundary: &mut Vec<(f32, f32)>,
     w: usize,
     h: usize,
     y0: usize,
@@ -283,6 +643,7 @@ fn detect_ball_in_mask(
     const MIN_FILL_RATIO: f32 = 0.45; // circle fills pi/4 ~= 0.785; reject streaks/lines
     const MAX_BLUR_ASPECT: f32 = 8.0;
     const MIN_REPORTED_RADIUS: f32 = 4.0; // smaller blobs are noise
+    const MAX_HOLE_FILL_DIM: usize = 256;
     let zones = ZoneColumns::new(cfg, w);
 
     if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
@@ -291,7 +652,7 @@ fn detect_ball_in_mask(
 
     let roi_area = (w * h) as f32;
     visited.fill(0);
-    let mut best: Option<DetectedBall> = None;
+    let mut best: Option<(f32, DetectedBall)> = None;
     let mut ignored: Option<((bool, usize), IgnoredBall)> = None;
     let searched_margin = cfg.max_radius_px.max(0.0) + 2.0;
 
@@ -303,6 +664,7 @@ fn detect_ball_in_mask(
                 continue;
             }
             stack.clear();
+            blob_pixels.clear();
             stack.push((sx as u16, sy as u16));
             visited[start] = 1;
 
@@ -318,6 +680,7 @@ fn detect_ball_in_mask(
                 area += 1;
                 sum_x += x as f32;
                 sum_y += y as f32;
+                blob_pixels.push((x, y));
                 if x < min_x {
                     min_x = x;
                 }
@@ -363,22 +726,61 @@ fn detect_ball_in_mask(
                 }
             }
 
-            let (cx, cy) = (sum_x / area as f32, sum_y / area as f32 + y0 as f32);
+            let mut cx = sum_x / area as f32;
+            let mut cy = sum_y / area as f32 + y0 as f32;
             if !zones.contain(cx, 0.0) {
                 continue;
             }
-            // The outline tells the size. The area would be too small for a ball
-            // with a white reflection on it, and the putt too fast.
-            let bbox_w = ((max_x - min_x) as u32 + 1) as f32;
-            let bbox_h = ((max_y - min_y) as u32 + 1) as f32;
+            let bw = (max_x - min_x) as usize + 1;
+            let bh = (max_y - min_y) as usize + 1;
+            let bbox_w = bw as f32;
+            let bbox_h = bh as f32;
             let aspect = bbox_w / bbox_h;
             let blurred = aspect > 2.0;
-            let radius = if blurred {
+
+            let mut radius = if blurred {
                 bbox_h / 2.0
             } else {
                 (bbox_w * bbox_h).sqrt() / 2.0
             };
-            let fill_ratio = area as f32 / (bbox_w * bbox_h);
+            let mut fill_ratio = area as f32 / (bbox_w * bbox_h);
+            let mut shape_score = area as f32;
+            let mut circularity_ok = true;
+            let mut filled_any = false;
+
+            // For non-blurred blobs of reasonable size, fill interior holes
+            // (specular highlights), compute circularity, and fit a circle.
+            if !blurred && (0.55..=1.8).contains(&aspect) && bw <= MAX_HOLE_FILL_DIM && bh <= MAX_HOLE_FILL_DIM {
+                local_mask.clear();
+                local_mask.resize(bw * bh, 0);
+                for &(px, py) in blob_pixels.iter() {
+                    local_mask[(py - min_y) as usize * bw + (px - min_x) as usize] = 1;
+                }
+                if fill_holes_in_local_mask(local_mask, bw, bh, fill_stack) > 0 {
+                    filled_any = true;
+                }
+                if let Some(m) = compute_blob_metrics(
+                    local_mask,
+                    bw,
+                    bh,
+                    min_x as f32,
+                    min_y as f32 + y0 as f32,
+                    boundary,
+                ) {
+                    area = m.area;
+                    cx = m.cx;
+                    cy = m.cy;
+                    radius = m.radius_px;
+                    fill_ratio = m.bbox_fill;
+                    if !zones.contain(cx, 0.0) {
+                        continue;
+                    }
+                    circularity_ok = is_plausible_ball(&m);
+                    shape_score =
+                        m.area as f32 * m.circularity.max(0.1) * m.enclosing_fill.max(0.1);
+                }
+            }
+
             // A streak that is cut off has its center elsewhere.
             let cut_off = || {
                 let (left, right) = (f32::from(min_x) - 2.0, f32::from(max_x) + 2.0);
@@ -390,6 +792,7 @@ fn detect_ball_in_mask(
 
             let bad_shape = !(0.5..=MAX_BLUR_ASPECT).contains(&aspect)
                 || fill_ratio < MIN_FILL_RATIO
+                || !circularity_ok
                 || (blurred && cut_off());
             let wrong_size = radius < cfg.min_radius_px || radius > cfg.max_radius_px;
             let reason = if bad_shape {
@@ -428,24 +831,42 @@ fn detect_ball_in_mask(
                 continue;
             }
 
-            if best.is_none_or(|b| (!blurred, area) > (!b.blurred, b.area)) {
-                best = Some(DetectedBall {
-                    cx,
-                    cy,
-                    radius_px: radius,
-                    area,
-                    blurred,
-                });
+            let candidate = DetectedBall {
+                cx,
+                cy,
+                radius_px: radius,
+                area,
+                blurred,
+            };
+            if best.is_none_or(|(best_score, b)| {
+                (!blurred, shape_score) > (!b.blurred, best_score)
+            }) {
+                // Write the filled interior holes back into `mask` so
+                // `show_mask` displays a clean solid circle.
+                if filled_any {
+                    for ly in 0..bh {
+                        let dst_row = (min_y as usize + ly) * w + min_x as usize;
+                        let src_row = ly * bw;
+                        for lx in 0..bw {
+                            if local_mask[src_row + lx] == 1 {
+                                mask[dst_row + lx] = 1;
+                            }
+                        }
+                    }
+                }
+                best = Some((shape_score, candidate));
             }
         }
     }
 
+    let best = best.map(|(_, ball)| ball);
     let ignored = ignored.filter(|_| best.is_none()).map(|(_, blob)| blob);
     (best, ignored)
 }
 
 /// Detect the ball on a full RGB24 frame using reusable scratch buffers.
-/// Leaves the morphologically opened ROI mask in `scratch.mask` for `show_mask`.
+/// Leaves the morphologically opened ROI mask (with detected-ball interior
+/// holes filled) in `scratch.mask` for `show_mask`.
 pub(crate) fn detect_ball_with_scratch(
     rgb: &[u8],
     w: usize,
@@ -495,18 +916,23 @@ pub(crate) fn detect_ball_with_scratch(
         }
     }
 
-    morphological_open(
+    morphological_open_scaled(
         &mut scratch.mask,
         &mut scratch.morph_tmp,
         &mut scratch.morph_eroded,
         w,
         roi_h,
+        cfg.min_radius_px,
     );
 
     let (ball, ignored) = detect_ball_in_mask(
-        &scratch.mask,
+        &mut scratch.mask,
         &mut scratch.visited,
         &mut scratch.stack,
+        &mut scratch.blob_pixels,
+        &mut scratch.local_mask,
+        &mut scratch.fill_stack,
+        &mut scratch.boundary,
         w,
         roi_h,
         y0,

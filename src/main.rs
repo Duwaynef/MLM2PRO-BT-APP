@@ -93,6 +93,8 @@ struct CliOptions {
     openapi_scenario: Option<String>,
     /// `--out <dir>`: where `--openapi-scenario` writes its timelines.
     scenario_out: Option<PathBuf>,
+    /// `--putting-eval <dir>`: offline putting ball auto-calibration harness.
+    putting_eval_dir: Option<PathBuf>,
 }
 
 const USAGE: &str = "\
@@ -139,6 +141,8 @@ Headless flags:
                          Scenarios: fw6-normal, fw4-normal, square-normal,
                          no-202, status-200-off, ball-field-off
   --out <dir>            Output folder for --openapi-scenario
+  --putting-eval <dir>   Run offline putting ball auto-calibration evaluation
+                         on a folder of PNG/JPG frames and exit
   -h, --help             Print this help and exit
 
 Headless runs skip the alignment window. On FW 4.x Native Wi-Fi the device is
@@ -183,6 +187,7 @@ where
         list_remote_keys: false,
         openapi_scenario: None,
         scenario_out: None,
+        putting_eval_dir: None,
     };
     let mut timeout_specified = false;
     // After `--remote-test`, every argument that is not another flag is a
@@ -281,6 +286,12 @@ where
                     .ok_or_else(|| "--out requires a folder".to_string())?;
                 opts.scenario_out = Some(PathBuf::from(value.as_ref()));
             }
+            "--putting-eval" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--putting-eval requires a frames folder".to_string())?;
+                opts.putting_eval_dir = Some(PathBuf::from(value.as_ref()));
+            }
             "--remote-test" => {
                 collecting_keys = true;
                 opts.remote_test.get_or_insert_with(remote::RemoteTestOpts::default);
@@ -357,6 +368,20 @@ where
     }
     if opts.scenario_out.is_some() && opts.openapi_scenario.is_none() {
         return Err("--out requires --openapi-scenario".to_string());
+    }
+    if opts.putting_eval_dir.is_some()
+        && (opts.headless
+            || opts.arm
+            || opts.disarm
+            || timeout_specified
+            || opts.sequence.is_some()
+            || opts.step_timeout_secs.is_some()
+            || opts.remote_test.is_some()
+            || opts.list_remote_keys
+            || opts.disconnect_only
+            || opts.openapi_scenario.is_some())
+    {
+        return Err("--putting-eval is a standalone command; it does not combine with the other flags".to_string());
     }
 
     Ok(Some(opts))
@@ -573,6 +598,9 @@ fn main() -> eframe::Result<()> {
             name,
             opts.scenario_out.as_deref(),
         ));
+    }
+    if let Some(dir) = &opts.putting_eval_dir {
+        std::process::exit(putting_tracker::eval::run_folder_cli(dir));
     }
 
     // Started by the built-in update: leave a note before anything can fail
