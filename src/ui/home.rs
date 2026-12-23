@@ -2468,6 +2468,9 @@ fn home_customize_popup(
     let mut window = egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
+        // The popup's own title row carries its name and Done; the window's
+        // native bar would put a second, empty bar above it.
+        .title_bar(false)
         // Opened at the right of the window, so the card being edited —
         // full width on the Home page — stays visible on its left; a narrow
         // window has no such room and centres it instead.
@@ -2592,15 +2595,24 @@ fn home_customize_popup(
         if undone.is_some() && ui.button("Undo").clicked() {
             home_undo(which, cx, egui_ctx);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Done").clicked() {
-                close.set(true);
-            }
-        });
     });
+    };
+    // The popup's own title bar row: its name on the left, its one button
+    // (Done) on the right, always visible above the scrolling list — the
+    // window's own title bar stays off so this row is the title bar.
+    let title_row = |ui: &mut egui::Ui| {
+        ui.horizontal(|ui| {
+            ui.strong(egui::RichText::new(title).size(15.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Done").clicked() {
+                    close.set(true);
+                }
+            });
+        });
     };
     let shown = window
         .show(egui_ctx, |ui| {
+            title_row(ui);
             if anchor.is_some() {
                 // Wide and short, so it fits under the panel: the size and
                 // the buttons left, the value list right.
@@ -2628,10 +2640,20 @@ fn home_customize_popup(
     if shown.as_ref().is_some_and(|w| w.response.drag_delta() != egui::Vec2::ZERO) {
         egui_ctx.data_mut(|d| d.insert_temp(placed_id, true));
     }
+    // Where the popup sits, for the tests that hold its title row.
+    if let Some(ir) = shown.as_ref() {
+        egui_ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(("home_customize_popup_rect", which)),
+                ir.response.rect,
+            );
+        });
+    }
     if close.get() {
         egui_ctx.data_mut(|d| {
             d.insert_temp(placed_id, false);
             d.insert_temp::<Option<HomeCard>>(egui::Id::new("home_customize_open"), None);
+            d.remove::<egui::Rect>(egui::Id::new(("home_customize_popup_rect", which)));
         });
     }
 }

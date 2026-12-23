@@ -7070,6 +7070,217 @@ fn the_last_shot_tiles_step_down_to_keep_two_rows() {
     );
 }
 
+/// One tile of the packing tests: the metric's own id with a plausible
+/// measured value, so the content measures like a real shot's tile.
+fn sample_metric(id: crate::ui::shot_metrics::MetricId) -> crate::ui::shot_metrics::ShotMetric {
+    crate::ui::shot_metrics::ShotMetric {
+        id: Some(id),
+        label: crate::ui::shot_metrics::label_of(id),
+        value: "45.0".to_string(),
+        unit: "mph",
+        hover: None,
+    }
+}
+
+/// The Home Last Shot tiles pack at their own content: as many as fit in the
+/// row, none wider than 1.3x its content, the leftover at the row's end —
+/// in both forms (the one-row slim bar and the open panel's rows) and at
+/// every width, with the "+N" counting what the row could not hold.
+#[test]
+fn the_home_tiles_pack_at_their_content_and_never_stretch_far() {
+    use crate::settings::HomeDensity;
+    use crate::ui::last_shot_window::cards;
+    use crate::ui::replay_stats::Sizing;
+    let values = crate::settings::HomePanelsSettings::default()
+        .last_shot_panel
+        .values;
+    assert!(values.len() >= 8, "the default field set is long enough");
+    let ctx = egui::Context::default();
+    for density in HomeDensity::ALL {
+        let sizing = Sizing::Tile(cards::TileLook::of(density));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let cards: Vec<crate::ui::replay_stats::StatCard> = values
+                    .iter()
+                    .map(|id| {
+                        crate::ui::replay_stats::metric_card(*id, Some(sample_metric(*id)))
+                    })
+                    .collect();
+                // The one-row form: as many as fit, at 2000 px at least the
+                // whole default set's head.
+                let (rows, _) =
+                    crate::ui::replay_stats::pack(ui, &cards, true, 2000.0, true, sizing);
+                assert_eq!(rows.len(), 1);
+                if density == HomeDensity::Compact {
+                    assert!(
+                        rows[0].len() >= 8,
+                        "{density:?} at 2000: the row holds only {}",
+                        rows[0].len()
+                    );
+                }
+                for (i, w) in &rows[0] {
+                    let content =
+                        crate::ui::replay_stats::card_content_width(ui, &cards[*i], true, sizing);
+                    assert!(
+                        *w <= 1.3 * content + 0.5,
+                        "{density:?}: a tile is {:.0} px around {:.0} px of content",
+                        w,
+                        content
+                    );
+                }
+                // The "+N" counts what the row could not hold.
+                let hidden =
+                    crate::ui::replay_stats::overflow_cards(ui, &cards, 2000.0, true, sizing);
+                assert_eq!(hidden, cards.len() - rows[0].len());
+                // The open panel's rows: every row content-sized the same
+                // way, and narrower widths hold fewer, never clipped.
+                for width in [1920.0, 1280.0, 960.0] {
+                    let (rows, _) =
+                        crate::ui::replay_stats::pack(ui, &cards, false, width, false, sizing);
+                    let held: usize = rows.iter().map(|row| row.len()).sum();
+                    assert!(held >= rows[0].len(), "the rows hold {held} of {}", cards.len());
+                    for row in &rows {
+                        let used: f32 = row.iter().map(|(_, w)| *w).sum::<f32>()
+                            + (row.len() as f32 - 1.0).max(0.0) * cards::TileLook::of(density).gap;
+                        assert!(used <= width + 0.5, "{density:?} at {width}: the row overflows");
+                        for (i, w) in row {
+                            let content = crate::ui::replay_stats::card_content_width(
+                                ui,
+                                &cards[*i],
+                                false,
+                                sizing,
+                            );
+                            assert!(
+                                *w <= 1.3 * content + 0.5,
+                                "{density:?} at {width}: a tile is {:.0} px around {:.0} px",
+                                w,
+                                content
+                            );
+                        }
+                    }
+                    if width < 1920.0 && density == HomeDensity::Compact {
+                        let one_row = crate::ui::replay_stats::pack(
+                            ui,
+                            &cards,
+                            true,
+                            width,
+                            true,
+                            sizing,
+                        )
+                        .0;
+                        assert!(
+                            one_row[0].len() < rows[0].len() || rows[0].len() == cards.len(),
+                            "{density:?} at {width}: the slim row holds more than the open one"
+                        );
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// The slim row on the Home page draws the content-sized tiles end to end:
+/// at 1920 px the one row holds at least eight of the default values.
+#[test]
+fn the_home_slim_row_draws_content_sized_tiles() {
+    use crate::settings::{HomeDensity, LastShotLevel};
+    let mut test = WindowTest::new("slim-row-tiles");
+    test.store_shots(&[("s1", "7I", "Good", 1)]);
+    test.ctx.update_settings(|s| {
+        s.home_panels.last_shot_panel.level = Some(LastShotLevel::Compact);
+        s.home_panels.last_shot_panel.density = HomeDensity::Compact;
+    });
+    test.resize(1920.0, 1080.0);
+    crate::ui::last_shot_window::cards::clear_card_rects();
+    test.frame(Vec::new());
+    let rects: Vec<egui::Rect> = crate::ui::last_shot_window::cards::last_card_rects()
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    assert!(!rects.is_empty(), "the slim row draws tiles");
+    // The row: the tiles sharing the first line of tops.
+    let first_y = rects.iter().map(|r| r.min.y).fold(f32::MAX, f32::min);
+    let held = rects.iter().filter(|r| (r.min.y - first_y).abs() < 1.0).count();
+    assert!(held >= 8, "the slim row holds {held} of the default values");
+}
+
+/// The Customize popups' Done sits in the title row at the top right, right
+/// aligned with the popup, and closes it on click — for the Last Shot panel
+/// and the Shot Data alike.
+#[test]
+fn the_customize_popup_done_sits_in_the_title_row_and_closes() {
+    use crate::ui::home::HomeCard;
+    let mut test = WindowTest::new("customize-done");
+    test.store_shots(&[("s1", "7I", "Good", 1)]);
+    test.resize(1280.0, 720.0);
+    let check_and_close = |test: &mut WindowTest, which: HomeCard| {
+        let popup = test
+            .egui_ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(("home_customize_popup_rect", which)))
+            })
+            .unwrap_or_else(|| panic!("the {which:?} popup is open"));
+        let done = test
+            .window(MAIN)
+            .1
+            .iter()
+            .find(|d| d.text == "Done")
+            .unwrap_or_else(|| panic!("the Done button is drawn"))
+            .rect;
+        assert!(
+            done.min.y >= popup.min.y && done.max.y <= popup.min.y + 44.0,
+            "{which:?}: Done is not in the title row: {done:?} in {popup:?}"
+        );
+        assert!(
+            done.max.x >= popup.max.x - 24.0,
+            "{which:?}: Done is not right-aligned: {done:?} in {popup:?}"
+        );
+        click_in_windows(test, done.center());
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        assert!(
+            test.egui_ctx
+                .data(|d| d
+                    .get_temp::<egui::Rect>(egui::Id::new((
+                        "home_customize_popup_rect",
+                        which
+                    ))))
+                .is_none(),
+            "{which:?}: Done did not close the popup"
+        );
+    };
+    // The Last Shot panel's popup, from its Customize button.
+    let btn = test
+        .egui_ctx
+        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_customize_button")))
+        .expect("the panel's Customize button")
+        .center();
+    click_in_windows(&mut test, btn);
+    test.frame(Vec::new());
+    test.frame(Vec::new());
+    check_and_close(&mut test, HomeCard::Panel);
+    // The Shot Data table's popup, from its own Customize button.
+    let burger = crate::ui::home::SHOT_MENU_BUTTON
+        .with(|b| *b.borrow())
+        .expect("the hamburger button was drawn");
+    let customize = test
+        .window(MAIN)
+        .1
+        .iter()
+        .find(|d| {
+            d.text == "Customize"
+                && (d.rect.center().y - burger.center().y).abs() < 6.0
+                && d.rect.max.x <= burger.min.x
+        })
+        .expect("the table's Customize button")
+        .rect
+        .center();
+    click_in_windows(&mut test, customize);
+    test.frame(Vec::new());
+    test.frame(Vec::new());
+    check_and_close(&mut test, HomeCard::Table);
+}
+
 /// The Shot Data table's Customize popup carries a Bold box on every column:
 /// Ball Speed, Carry and Total are bold by default, a click on a box toggles
 /// that column's weight in the table behind it and lands in the settings,

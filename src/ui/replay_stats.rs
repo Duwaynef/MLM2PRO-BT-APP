@@ -7,11 +7,13 @@
 //!
 //! The band's height depends only on the size, the window and the list —
 //! never on the shot: a turned-on stat the shot lacks keeps its place with a
-//! dim dash, and the cards are packed at the widest value each stat can
-//! carry. Slim is one row of about half-height cards with label and value
-//! side by side, Compact one row of full cards, Expanded full cards on
-//! as many rows as the list needs — capped and scrolled in a short window so
-//! the videos and the transport keep their room.
+//! dim dash. The replay band packs at the widest value each stat can carry;
+//! the Home Last Shot tiles pack at the value each tile draws, as many as
+//! fit, so no tile is a wide frame around a small number. Slim is one row of
+//! about half-height cards with label and value side by side, Compact one
+//! row of full cards, Expanded full cards on as many rows as the list needs
+//! — capped and scrolled in a short window so the videos and the transport
+//! keep their room.
 
 use crate::settings::{ReplayStat, ReplayStatsSettings, ReplayStatsSize};
 use crate::shot_store::StoredShot;
@@ -548,13 +550,51 @@ fn card_sizes(ui: &mut egui::Ui, card: &StatCard, slim: bool, sizing: Sizing) ->
     }
 }
 
-/// The turned-on list packed at one width: the cards in rows as
-/// (index, width), the rows of even columns that fill the width. A column is
-/// the width left after the gaps divided by the column count, and never
-/// narrower than the widest card's content, so a stretched card's text never
-/// runs past its card and the rows line up. `one_row` keeps a single row —
-/// the cards that do not fit are what the "+N" counts; otherwise the cards
-/// fall to further rows of the same columns.
+/// A Home tile never grows past this multiple of its own content width: the
+/// leftover of a row goes to more tiles, never into giant ones with empty
+/// interiors.
+const TILE_MAX_STRETCH: f32 = 1.3;
+/// The narrowest a Home tile gets, however little its content measures.
+const TILE_MIN_W: f32 = 96.0;
+
+/// What one Home tile's content measures at the size's fonts: the value the
+/// shot carries — or the widest value the stat can carry when the shot lacks
+/// one and the tile draws its dash. Insets included, so the packing and the
+/// drawn tile agree on what the tile needs.
+pub(crate) fn card_content_width(
+    ui: &mut egui::Ui,
+    card: &StatCard,
+    slim: bool,
+    sizing: Sizing,
+) -> f32 {
+    let style = sizing.style(slim);
+    let (value, unit): (&str, &str) = match card.metric.as_ref() {
+        Some(metric) => (&metric.value, metric.unit),
+        None => (card.worst_value, card.worst_unit),
+    };
+    if slim {
+        cards::row_card_size_styled(ui, card.id, card.label, value, unit, style).0
+    } else {
+        let (row_w, label_w, _) =
+            cards::text_sizes_styled(ui, card.id, card.label, value, unit, style);
+        row_w.max(label_w) + style.left() + style.right()
+    }
+}
+
+/// The turned-on list packed at one width.
+///
+/// The replay band ([`Sizing::Scale`]) packs even columns stretched evenly
+/// over the width at the widest value each stat can carry, as it always has —
+/// its height and its "+N" never depend on the shot. The Home Last Shot tiles
+/// ([`Sizing::Tile`]) pack each tile at its own content width — the value it
+/// draws — as many as fit in the row, the row's leftover spread over them but
+/// never past [`TILE_MAX_STRETCH`] of a tile's content, and whatever is left
+/// over at the row's end: no tile is ever a wide frame around a small
+/// number, and the leftover goes to more tiles, not into wider ones.
+///
+/// The rows are (index, width) pairs; `one_row` keeps a single row — the
+/// cards that do not fit are what the "+N" counts; otherwise the cards fall
+/// to further rows.
 pub(crate) fn pack(
     ui: &mut egui::Ui,
     cards: &[StatCard],
@@ -565,36 +605,83 @@ pub(crate) fn pack(
 ) -> (Vec<Vec<(usize, f32)>>, f32 /*row_h*/) {
     let gap = sizing.gap();
     let mut row_h: f32 = 0.0;
-    let min_need = cards
+    let worst: Vec<f32> = cards
         .iter()
         .map(|card| {
             let (w, h) = card_sizes(ui, card, slim, sizing);
             row_h = row_h.max(h);
             w
         })
-        .fold(0.0, f32::max);
-    // The most even columns that fit: the column is the width left after the
-    // gaps, and it has to hold the widest card's content.
-    let fits = |n: usize| width - (n as f32 - 1.0) * gap >= min_need * n as f32;
-    let per_row = (1..=cards.len()).rev().find(|n| fits(*n)).unwrap_or(1);
-    let col_w = (width - (per_row as f32 - 1.0) * gap) / per_row as f32;
-    let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
-    if one_row {
-        let n = per_row.min(cards.len());
-        let w = (width - (n as f32 - 1.0) * gap) / n as f32;
-        rows.push((0..n).map(|index| (index, w)).collect());
-    } else {
-        for (start, chunk) in cards.chunks(per_row).enumerate() {
-            rows.push(
-                chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| (start * per_row + i, col_w))
-                    .collect(),
-            );
+        .collect();
+    match sizing {
+        // The Home tiles: greedy rows of content-width tiles.
+        Sizing::Tile(_) => {
+            let widths: Vec<f32> = cards
+                .iter()
+                .map(|card| card_content_width(ui, card, slim, sizing).max(TILE_MIN_W))
+                .collect();
+            let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
+            let mut next = 0;
+            while next < cards.len() {
+                let mut used = 0.0;
+                let mut take: Vec<(usize, f32)> = Vec::new();
+                while next < cards.len() {
+                    let need = if take.is_empty() {
+                        widths[next]
+                    } else {
+                        used + gap + widths[next]
+                    };
+                    if need > width + 0.01 {
+                        break;
+                    }
+                    used = need;
+                    take.push((next, widths[next]));
+                    next += 1;
+                }
+                if take.is_empty() {
+                    // One tile wider than the whole row: it takes the row.
+                    take.push((next, width));
+                    next += 1;
+                }
+                // The row's leftover, spread evenly but capped: a tile never
+                // grows past the stretch cap, and what is left stays at the
+                // row's end.
+                let share = (width - used).max(0.0) / take.len() as f32;
+                for (_, w) in take.iter_mut() {
+                    *w += share.min((TILE_MAX_STRETCH - 1.0) * *w);
+                }
+                rows.push(take);
+                if one_row {
+                    break;
+                }
+            }
+            (rows, row_h)
+        }
+        // The replay band: even columns stretched over the width.
+        Sizing::Scale(_) => {
+            let min_need = worst.iter().copied().fold(0.0, f32::max);
+            let fits = |n: usize| width - (n as f32 - 1.0) * gap >= min_need * n as f32;
+            let per_row = (1..=cards.len()).rev().find(|n| fits(*n)).unwrap_or(1);
+            let col_w = (width - (per_row as f32 - 1.0) * gap) / per_row as f32;
+            let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
+            if one_row {
+                let n = per_row.min(cards.len());
+                let w = (width - (n as f32 - 1.0) * gap) / n as f32;
+                rows.push((0..n).map(|index| (index, w)).collect());
+            } else {
+                for (start, chunk) in cards.chunks(per_row).enumerate() {
+                    rows.push(
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(i, _)| (start * per_row + i, col_w))
+                            .collect(),
+                    );
+                }
+            }
+            (rows, row_h)
         }
     }
-    (rows, row_h)
 }
 
 /// Draw the band: the turned-on cards at the settings' size in the user's
@@ -666,7 +753,8 @@ pub fn overflow(ui: &mut egui::Ui, stats: &ReplayStatsSettings) -> usize {
 
 /// How many of `cards` one row at `width` cannot hold: what a "+N" counts.
 /// Measured at the widest value each card can carry, so it never depends on
-/// the shot being shown.
+/// the shot being shown. The Home tiles count the greedy content-width row
+/// their own [`pack`] makes; the replay band the even columns it packs.
 pub(crate) fn overflow_cards(
     ui: &mut egui::Ui,
     cards: &[StatCard],
@@ -675,13 +763,33 @@ pub(crate) fn overflow_cards(
     sizing: Sizing,
 ) -> usize {
     let gap = sizing.gap();
-    let min_need = cards
-        .iter()
-        .map(|card| card_sizes(ui, card, slim, sizing).0)
-        .fold(0.0, f32::max);
-    let fits = |n: usize| width - (n as f32 - 1.0) * gap >= min_need * n as f32;
-    let per_row = (1..=cards.len()).rev().find(|n| fits(*n)).unwrap_or(1);
-    cards.len().saturating_sub(per_row)
+    match sizing {
+        // The Home tiles count the greedy content-width row their own
+        // [`pack`] makes, at the values the tiles draw.
+        Sizing::Tile(_) => {
+            let mut used = 0.0;
+            let mut held = 0;
+            for card in cards {
+                let w = card_content_width(ui, card, slim, sizing).max(TILE_MIN_W);
+                let need = if held == 0 { w } else { used + gap + w };
+                if need > width + 0.01 {
+                    break;
+                }
+                used = need;
+                held += 1;
+            }
+            cards.len().saturating_sub(held)
+        }
+        Sizing::Scale(_) => {
+            let min_need = cards
+                .iter()
+                .map(|card| card_sizes(ui, card, slim, sizing).0)
+                .fold(0.0, f32::max);
+            let fits = |n: usize| width - (n as f32 - 1.0) * gap >= min_need * n as f32;
+            let per_row = (1..=cards.len()).rev().find(|n| fits(*n)).unwrap_or(1);
+            cards.len().saturating_sub(per_row)
+        }
+    }
 }
 
 /// The stats band's controls — the "+N" of the stats that did not fit, the
