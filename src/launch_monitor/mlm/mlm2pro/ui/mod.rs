@@ -39,7 +39,7 @@ const SECTIONS: [MonitorSettingsSection; 3] = [
     },
     MonitorSettingsSection {
         title: "Third-Party Authorization",
-        placement: SectionPlacement::AfterVideo,
+        placement: SectionPlacement::LaunchMonitorAdvanced,
         restore: &[],
     },
     // The rows the generic Video page used to draw for an MLM unit, under
@@ -497,6 +497,14 @@ impl MonitorUiPanel for Mlm2ProPanel {
 
     fn settings_sections(&self) -> &'static [MonitorSettingsSection] {
         &SECTIONS
+    }
+
+    fn settings_section_starts_collapsed(&self, index: usize, draft: &AppSettings) -> bool {
+        // Wi-Fi Setup and Shot Videos (alignment, live video) need Wi-Fi or
+        // USB; over Bluetooth only they have nothing to do.
+        matches!(index, 0 | 2)
+            && draft.monitors.mlm2pro.connection_mode
+                == crate::launch_monitor::mlm2pro::ConnectionMode::ThirdPartyBle
     }
 
     fn settings_section(

@@ -482,7 +482,7 @@ impl AppShell {
         }
     }
 
-    fn sync_monitor(&mut self, egui_ctx: &egui::Context, active: LaunchMonitorKind) {
+    fn sync_monitor(&mut self, _egui_ctx: &egui::Context, active: LaunchMonitorKind) {
         if active == self.monitor.kind {
             return;
         }
@@ -496,7 +496,6 @@ impl AppShell {
         // stay neither in the draft nor in the questions.
         self.text_edits
             .drop_sections(|section| matches!(section, form::TextSection::Monitor(_)));
-        settings::monitor_changed(egui_ctx);
     }
 
     /// Restyle every window as soon as a theme setting changes. While the
@@ -2594,7 +2593,7 @@ mod tests {
                 app.text_edits.field(
                     ui,
                     "sim_ip",
-                    "Simulator IP Address",
+                    "Simulator IP Address:",
                     form::TextSection::Simulator,
                     &ip,
                     None,
@@ -2618,7 +2617,7 @@ mod tests {
         assert_eq!(app.page, ActivePage::Settings, "held for the question");
         let question = app.unsaved.as_ref().expect("the question is open");
         assert!(
-            question.names.iter().any(|name| name == "Simulator IP Address"),
+            question.names.iter().any(|name| name == "Simulator IP Address:"),
             "{:?}",
             question.names
         );
@@ -2766,7 +2765,7 @@ mod tests {
                 app.text_edits.field(
                     ui,
                     "sim_ip",
-                    "Simulator IP Address",
+                    "Simulator IP Address:",
                     form::TextSection::Simulator,
                     &ip,
                     None,
@@ -2844,9 +2843,14 @@ mod tests {
         // A saved name the unit did not list keeps the name box drawn and
         // registered, which is what the unsaved-text question watches; it is
         // set before the shell takes its draft copy.
-        ctx.update_settings(|s| s.monitors.mlm2pro.native_wifi.wifi_ssid = "OldNet".into());
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.native_wifi.wifi_ssid = "OldNet".into();
+            // Wi-Fi mode: the Wi-Fi card is open.
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        });
         ctx.update_settings(|s| s.application_settings.onboarded_v2 = true);
         let mut app = AppShell::new(&cc, ctx.clone());
+        settings::show_page(&egui_ctx, settings::Page::LaunchMonitor);
         app.page = ActivePage::Settings;
         let state = ctx.snapshot();
         let _ = egui_ctx.run(egui::RawInput::default(), |egui_ctx| {
@@ -5012,10 +5016,7 @@ mod tests {
         for _ in 0..3 {
             test.frame(Vec::new());
         }
-        let debug = settings::Section::all(test.app.monitor_panel.settings_sections())
-            .iter()
-            .position(|s| matches!(s, settings::Section::Debug))
-            .expect("the page has a Debug section");
+        let debug = settings::Page::Diagnostics.index();
         // The page consumed the scroll target; the tree marks Debug active.
         let active = test
             .egui_ctx
@@ -7314,8 +7315,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             let onboarding::Action::Jump(section) = feature.action else {
                 panic!("a feature button jumps");
             };
-            let sections = settings::Section::all(test.app.monitor_panel.settings_sections());
-            let wanted = sections.iter().position(|s| *s == section).unwrap();
+            let wanted = section.index();
             let active = test
                 .egui_ctx
                 .data(|d| d.get_temp::<usize>(egui::Id::new("settings_tree_active")));
@@ -7755,7 +7755,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                         value: serde_json::json!(LaunchMonitorKind::Mlm2Pro),
                     });
                     test.app.unsaved = Some(UnsavedText {
-                        names: vec!["Simulator IP Address".to_string()],
+                        names: vec!["Simulator IP Address:".to_string()],
                         then: UnsavedThen::Close,
                     });
                     for (width, height) in SIZES {
@@ -8418,19 +8418,20 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         assert!(problems.is_empty(), "{} rows misplaced:\n{shown}", problems.len());
     }
 
-    /// Clicking a navigation tree entry scrolls its card into view, at once.
+    /// Clicking a sidebar entry shows that page: its cards, not the old
+    /// page's.
     #[test]
-    fn tree_click_scrolls_to_the_card() {
+    fn sidebar_click_shows_the_page() {
         let mut test = WindowTest::new("tree-scroll");
         test.app.page = ActivePage::Settings;
         test.resize(960.0, 560.0);
-        // The tree entry for the Video card.
+        // The sidebar entry for the Replay & Videos page.
         let pos = {
             let screen = test.screen.borrow();
             let (_, texts, _) = &screen.windows[MAIN];
             texts
                 .iter()
-                .find(|d| d.text == "Video" && d.rect.min.x < 220.0)
+                .find(|d| d.text == "Replay & Videos" && d.rect.min.x < 220.0)
                 .map(|d| d.rect.center())
                 .expect("the tree entry")
         };
@@ -8450,13 +8451,336 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         };
         let card = texts
             .iter()
-            .find(|d| d.text == "Video" && d.rect.min.x > 220.0)
+            .find(|d| d.text == "Replay window" && d.rect.min.x > 220.0)
             .expect("the card title");
         assert!(
             card.rect.min.y >= 54.0 && card.rect.max.y <= 560.0,
-            "the card scrolled into view: {:?}",
+            "the card is in view: {:?}",
             card.rect
         );
+        assert!(
+            !texts.iter().any(|d| d.text == "Window & layout"),
+            "the first page's cards are gone"
+        );
+    }
+
+    /// Every setting of the inventory can be reached: walking the ten pages
+    /// finds the label of each row (rows that depend on a mode are shown by
+    /// setting the mode first).
+    #[test]
+    fn every_setting_row_is_reachable_on_some_page() {
+        use settings::Page;
+        let mut test = WindowTest::new("every-row");
+        test.app.page = ActivePage::Settings;
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
+            s.application_settings.theme = crate::settings::AppTheme::Custom1;
+            s.open_connect.simulator = crate::settings::Simulator::Custom;
+            s.putting.use_native_putting = false;
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        });
+        test.app.settings_draft = test.ctx.get_settings();
+        let expected: [(Page, &[&str]); 10] = [
+            (
+                Page::Appearance,
+                &[
+                    "Color Theme:", "Contrast:", "Hide the title bar", "Last Shot size:",
+                    "Shot Data size:", "Status cards:", "Shot labels carry the date",
+                    "Style:", "Layout:", "App Zoom:", "Theme Name:", "Background:",
+                    "Copy from:",
+                ],
+            ),
+            (
+                Page::General,
+                &[
+                    "Update channel:", "Enable System Tray", "Minimize / Close to Tray",
+                    "Export Settings...", "Import Settings...", "Restore Default Settings",
+                    "Remote layouts...",
+                ],
+            ),
+            (
+                Page::Simulator,
+                &[
+                    "Simulator:", "Simulator IP Address:", "Simulator Port:",
+                    "Connect Automatically", "Tournament Mode", "Enable Connector Relay",
+                    "Connector Relay Port:", "Launch Simulator Automatically",
+                    "Skip Simulator Launcher", "Simulator Program Path:", "Advanced…",
+                ],
+            ),
+            (
+                Page::LaunchMonitor,
+                &[
+                    "Launch Monitor:", "Model:", "Connection Mode:",
+                    "Auto-Connect Launch Monitor", "Wake Launch Monitor Automatically",
+                    "Reconnect Wait Time:", "Ball:", "Device Name:", "Shot Export Folder:",
+                    "Wi-Fi Mode:", "Tracking Mode:",
+                    "Automatically Send Wi-Fi Settings on Connect",
+                    "Third-Party Authorization",
+                ],
+            ),
+            (
+                Page::Putting,
+                &[
+                    "Enable Putting", "Use Built-in Putting",
+                    "Only Run When Putter Is Selected", "Hide External App Console Window",
+                    "Auto-Hide Camera Window", "Keep Camera Window on Top",
+                    "Hide External App Logs", "Camera Number:", "Camera Preview Width:",
+                    "Ball Color:", "External Putting App Path:",
+                    "Extra Startup Options (External App):",
+                ],
+            ),
+            (
+                Page::ShotsStorage,
+                &[
+                    "Save Each Session in Its Own Folder", "Play Videos Without Keeping Them",
+                    "Keep Shots for:", "Storage Limit:",
+                    "Only delete videos on cleanup (keep shot data)",
+                    "Load Previous Shots on Startup",
+                ],
+            ),
+            (
+                Page::Replay,
+                &[
+                    "After Each Shot:", "Wait for Both Videos", "Arrangement:",
+                    "Closes After:", "Place and Resize by Hand...", "Shot Quality Badge",
+                    "Ball Tracer", "Clubhead Overlay", "Decode:", "Encode:", "Check Again",
+                    "Automatically Download Shot Videos",
+                    "Save the Impact Zip with Each Shot", "Require Alignment Before Session",
+                    "Keep Alignment Level Sensor Active",
+                    "Reduce Live Video Quality (Slow Computers)",
+                ],
+            ),
+            (
+                Page::LastShot,
+                &[
+                    "Open at Start", "Show Videos in Last Shot Window",
+                    "Play video:", "Customize...",
+                ],
+            ),
+            (
+                Page::Phone,
+                &["Enable Phone & Tablet Page", "Enable Remote Hotkeys", "Port:", "Connection:"],
+            ),
+            (
+                Page::Diagnostics,
+                &[
+                    "Log Level:", "Clear Log File on Startup",
+                    "Keep Backup of Previous Log File", "Export Logs for Support...",
+                    "Open OpenConnect Tester", "Test Last Shot as Popup",
+                ],
+            ),
+        ];
+        let mut missing = Vec::new();
+        for (page, labels) in expected {
+            settings::show_page(&test.egui_ctx, page);
+            // Tall, so no row is scrolled out of view.
+            test.resize(1280.0, 3000.0);
+            let texts = main_texts(&test);
+            for label in labels {
+                if !texts.iter().any(|t| t == label) {
+                    missing.push(format!("{}: {label}", page.title()));
+                }
+            }
+        }
+        // "Dark Mode" belongs to the built-in themes.
+        test.ctx
+            .update_settings(|s| s.application_settings.theme = crate::settings::AppTheme::Default);
+        test.app.settings_draft = test.ctx.get_settings();
+        settings::show_page(&test.egui_ctx, Page::Appearance);
+        test.resize(1280.0, 3000.0);
+        if !main_texts(&test).iter().any(|t| t == "Dark Mode") {
+            missing.push("Appearance: Dark Mode".into());
+        }
+        assert!(missing.is_empty(), "not reachable: {missing:#?}");
+    }
+
+    /// A click on each sidebar entry shows that page's cards.
+    #[test]
+    fn each_sidebar_page_shows_its_cards() {
+        let mut test = WindowTest::new("sidebar-cards");
+        test.app.page = ActivePage::Settings;
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
+        });
+        test.resize(1280.0, 1400.0);
+        let pages: [(&str, &[&str]); 10] = [
+            ("Appearance", &["Theme", "Home page", "Window & layout"]),
+            ("General", &["Updates", "Startup & tray", "Settings file", "Phone remote"]),
+            ("Simulator", &["Connection", "Connector relay", "Launching"]),
+            ("Launch Monitor", &["Device", "Connection", "Wi-Fi Setup", "Third-Party Authorization"]),
+            ("Putting", &["Putting"]),
+            ("Shots & Storage", &["Saving & keeping shots"]),
+            ("Replay & Videos", &["Replay window", "Popup", "Overlays", "Shot Videos", "Video hardware"]),
+            ("Last Shot Window", &["Last Shot window"]),
+            ("Phone & Tablet", &["Phone & tablet page"]),
+            ("Diagnostics", &["Log file", "Tools"]),
+        ];
+        for (entry, cards) in pages {
+            let pos = {
+                let screen = test.screen.borrow();
+                let (_, texts, _) = &screen.windows[MAIN];
+                texts
+                    .iter()
+                    .find(|d| d.text == entry && d.rect.min.x < 220.0)
+                    .map(|d| d.rect.center())
+                    .unwrap_or_else(|| panic!("the sidebar entry {entry}"))
+            };
+            click_at(&mut test, pos);
+            let (_, texts, _) = {
+                let screen = test.screen.borrow();
+                screen.windows[MAIN].clone()
+            };
+            for card in cards {
+                assert!(
+                    texts.iter().any(|d| d.text == *card && d.rect.min.x > 220.0),
+                    "{entry}: the card {card:?} is drawn"
+                );
+            }
+            // The header names the page.
+            assert!(
+                texts.iter().any(|d| d.text == entry && d.rect.min.x > 220.0),
+                "{entry}: the page header"
+            );
+        }
+    }
+
+    /// The Advanced… popup of the Simulator page: a click opens it, a click
+    /// on a packet switch turns it on and saves it, Escape closes it.
+    #[test]
+    fn the_packets_popup_toggles_a_packet_and_saves() {
+        let mut test = WindowTest::new("packets-popup");
+        test.app.page = ActivePage::Settings;
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
+        });
+        test.app.settings_draft = test.ctx.get_settings();
+        settings::show_page(&test.egui_ctx, settings::Page::Simulator);
+        test.resize(1280.0, 1000.0);
+        assert!(main_exact_rect(&test, "Split Packets for Infinite Tees").is_none());
+        let button = main_exact_rect(&test, "Advanced…").expect("the Advanced… button");
+        click_at(&mut test, button.center());
+        test.draw();
+        let row = main_exact_rect(&test, "Split Packets for Infinite Tees")
+            .expect("the popup shows a switch per packet");
+        assert!(!test.ctx.get_settings().open_connect.split_packets_by_simulator.infinite_tees);
+        click_at(&mut test, row.center());
+        for _ in 0..3 {
+            test.draw();
+        }
+        assert!(
+            test.ctx.get_settings().open_connect.split_packets_by_simulator.infinite_tees,
+            "the switch saved"
+        );
+        assert!(main_exact_rect(&test, "Wait for Club Path").is_some());
+        test.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        test.draw();
+        test.draw();
+        assert!(main_exact_rect(&test, "Split Packets for Infinite Tees").is_none(), "closed");
+    }
+
+    /// Bluetooth only folds the Wi-Fi card; a click on its title opens it.
+    #[test]
+    fn a_click_on_a_folded_card_title_opens_it() {
+        let mut test = WindowTest::new("fold-click");
+        test.app.page = ActivePage::Settings;
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::ThirdPartyBle;
+        });
+        test.app.settings_draft = test.ctx.get_settings();
+        settings::show_page(&test.egui_ctx, settings::Page::LaunchMonitor);
+        test.resize(1280.0, 1600.0);
+        assert!(main_exact_rect(&test, "Scan for Networks").is_none(), "folded");
+        let title = main_exact_rect(&test, "Wi-Fi Setup").expect("the card title stays");
+        click_at(&mut test, title.center());
+        test.draw();
+        assert!(main_exact_rect(&test, "Scan for Networks").is_some(), "opened");
+        // The Shot Videos (alignment) card is folded on its page too.
+        settings::show_page(&test.egui_ctx, settings::Page::Replay);
+        test.resize(1280.0, 1600.0);
+        assert!(main_exact_rect(&test, "Require Alignment Before Session").is_none());
+        let title = main_exact_rect(&test, "Shot Videos").expect("the card title");
+        click_at(&mut test, title.center());
+        test.draw();
+        assert!(main_exact_rect(&test, "Require Alignment Before Session").is_some());
+    }
+
+    /// What is cut off or outside the window in the main window's last
+    /// frame: a card (or its margin) past the right edge, a text wider than
+    /// the clip it is drawn in.
+    fn settings_fit_problems(test: &WindowTest, what: &str, margin: f32) -> Vec<String> {
+        let (size, texts, frames) = {
+            let screen = test.screen.borrow();
+            screen.windows[MAIN].clone()
+        };
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut problems = Vec::new();
+        for Framed { rect, .. } in &frames {
+            // The cards (and not the full-width panels, which reach the
+            // window edge by design, nor the scroll content wrapper, whose
+            // right edge owns the margin): their right border and margin
+            // must be inside the viewport.
+            if rect.width() > 300.0
+                && rect.height() > 40.0
+                && rect.min.x > 230.0
+                && (rect.right() > window.right() - margin || rect.left() < window.left())
+            {
+                problems.push(format!("{what}: block {rect:?} outside {window:?}"));
+            }
+        }
+        for Drawn { text, rect, clip, .. } in &texts {
+            let clip = clip.intersect(window);
+            if rect.y_range().intersects(clip.y_range())
+                && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0)
+            {
+                let text: String = text.chars().take(40).collect();
+                problems.push(format!("{what}: {text:?} {rect:?} in {clip:?}"));
+            }
+        }
+        problems
+    }
+
+    /// Every Settings page at the smallest, the default and a large window
+    /// in Classic and the three layouts (where the page is drawn inline):
+    /// nothing is cut off, and the sidebar and the cards stay in the window.
+    #[test]
+    fn settings_pages_fit_in_every_layout_at_any_size() {
+        let mut test = WindowTest::new("pages-fit");
+        test.app.page = ActivePage::Settings;
+        test.ctx.update_settings(|s| {
+            *s = crate::settings::distinctive::settings();
+            s.application_settings.ui_scale_percent = 100;
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        });
+        test.app.settings_draft = test.ctx.get_settings();
+        let mut problems = Vec::new();
+        for layout in crate::settings::UiLayout::ALL {
+            test.ctx
+                .update_settings(|s| s.application_settings.ui_layout = layout);
+            for page in settings::Page::ALL {
+                settings::show_page(&test.egui_ctx, page);
+                for (w, h) in [(960.0, 560.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+                    test.resize(w, h);
+                    let what = format!("{layout:?} {} {w}x{h}", page.title());
+                    // The layouts' own panels reach the window edge by design.
+                    let margin = if layout == crate::settings::UiLayout::Classic { 12.0 } else { 0.0 };
+                    problems.extend(settings_fit_problems(&test, &what, margin));
+                    let (_, texts) = test.window(MAIN);
+                    assert!(
+                        texts.iter().any(|d| d.text == page.title()),
+                        "{what}: the page title is drawn"
+                    );
+                }
+            }
+        }
+        let shown = problems.iter().take(20).cloned().collect::<Vec<_>>().join("\n");
+        assert!(problems.is_empty(), "{} cut off:\n{shown}", problems.len());
     }
 
     /// The Settings page at the smallest window: every card and its content
@@ -8486,37 +8810,14 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         ] {
             test.ctx.update_settings(|s| s.monitors.mlm2pro.connection_mode = mode);
             test.app.settings_draft.monitors.mlm2pro.connection_mode = mode;
-            // Scroll to the Launch Monitor card so it is drawn in the view.
-            test.egui_ctx.data_mut(|d| {
-                d.insert_temp(egui::Id::new("settings_scroll_target"), 2usize);
-            });
-            test.resize(960.0, 560.0);
-            let (size, texts, frames) = {
-                let screen = test.screen.borrow();
-                screen.windows[MAIN].clone()
-            };
-            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            for Framed { rect, .. } in &frames {
-                // The cards (and not the full-width panels, which reach the
-                // window edge by design, nor the scroll content wrapper, whose
-                // right edge owns the margin): their right border and margin
-                // must be inside the viewport.
-                if rect.width() > 300.0
-                    && rect.height() > 40.0
-                    && rect.min.x > 230.0
-                    && (rect.right() > window.right() - 12.0 || rect.left() < window.left())
-                {
-                    problems.push(format!("{mode:?}: block {rect:?} outside {window:?}"));
-                }
-            }
-            for Drawn { text, rect, clip, .. } in &texts {
-                let clip = clip.intersect(window);
-                if rect.y_range().intersects(clip.y_range())
-                    && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0)
-                {
-                    let text: String = text.chars().take(40).collect();
-                    problems.push(format!("{mode:?}: {text:?} {rect:?} in {clip:?}"));
-                }
+            for page in settings::Page::ALL {
+                settings::show_page(&test.egui_ctx, page);
+                test.resize(960.0, 560.0);
+                problems.extend(settings_fit_problems(
+                    &test,
+                    &format!("{mode:?} {}", page.title()),
+                    12.0,
+                ));
             }
         }
         let shown = problems

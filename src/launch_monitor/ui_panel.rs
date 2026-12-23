@@ -91,6 +91,8 @@ pub struct MonitorSettingsSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SectionPlacement {
     AfterLaunchMonitor,
+    /// On the Launch Monitor page, in a card that starts folded.
+    LaunchMonitorAdvanced,
     AfterVideo,
 }
 
@@ -208,6 +210,12 @@ pub trait MonitorUiPanel {
     /// Settings sections that belong to this driver alone.
     fn settings_sections(&self) -> &'static [MonitorSettingsSection] {
         &[]
+    }
+
+    /// Whether `settings_sections()[index]`'s card starts folded: its rows do
+    /// not apply in the mode the draft is in (Wi-Fi while Bluetooth only).
+    fn settings_section_starts_collapsed(&self, _index: usize, _draft: &AppSettings) -> bool {
+        false
     }
 
     /// Render the content of `settings_sections()[index]`.

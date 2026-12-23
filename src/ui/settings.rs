@@ -25,110 +25,302 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
 
-/// Every section of the page, in the order it is stacked and listed in the
-/// navigation tree.
+/// Every page of the Settings page, in the order the sidebar lists them.
+/// One page is shown at a time; each is a few cards of related rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Section {
-    Application,
+pub(super) enum Page {
+    Appearance,
+    General,
     Simulator,
     LaunchMonitor,
-    /// Index into the active monitor's `MonitorUiPanel::settings_sections`.
-    Monitor(usize),
     Putting,
-    Video,
-    Tablet,
-    Debug,
+    ShotsStorage,
+    Replay,
+    LastShot,
+    Phone,
+    Diagnostics,
 }
 
-impl Section {
-    pub(super) fn all(monitor_sections: &[MonitorSettingsSection]) -> Vec<Self> {
-        let placed = |placement: SectionPlacement| {
-            let sections = monitor_sections.iter().enumerate();
-            sections
-                .filter(move |(_, section)| section.placement == placement)
-                .map(|(i, _)| Self::Monitor(i))
-        };
-        let mut all = vec![Self::Application, Self::Simulator, Self::LaunchMonitor];
-        all.extend(placed(SectionPlacement::AfterLaunchMonitor));
-        all.extend([Self::Putting, Self::Video]);
-        all.extend(placed(SectionPlacement::AfterVideo));
-        all.push(Self::Tablet);
-        all.push(Self::Debug);
-        all
-    }
+impl Page {
+    pub(super) const ALL: [Page; 10] = [
+        Page::Appearance,
+        Page::General,
+        Page::Simulator,
+        Page::LaunchMonitor,
+        Page::Putting,
+        Page::ShotsStorage,
+        Page::Replay,
+        Page::LastShot,
+        Page::Phone,
+        Page::Diagnostics,
+    ];
 
-    fn title(self, app: &AppShell) -> &'static str {
+    pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Application => "Application",
+            Self::Appearance => "Appearance",
+            Self::General => "General",
             Self::Simulator => "Simulator",
             Self::LaunchMonitor => "Launch Monitor",
-            Self::Monitor(i) => app.monitor_panel.settings_sections()[i].title,
             Self::Putting => "Putting",
-            Self::Video => "Video",
-            Self::Tablet => "Phone & Tablet Page",
-            Self::Debug => "Debug",
+            Self::ShotsStorage => "Shots & Storage",
+            Self::Replay => "Replay & Videos",
+            Self::LastShot => "Last Shot Window",
+            Self::Phone => "Phone & Tablet",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    /// The small muted label of the sidebar group the page sits in.
+    fn group(self) -> &'static str {
+        match self {
+            Self::Appearance | Self::General => "GENERAL",
+            Self::Simulator | Self::LaunchMonitor | Self::Putting => "DEVICES",
+            Self::ShotsStorage | Self::Replay | Self::LastShot => "SHOTS & VIDEO",
+            Self::Phone => "CONNECT",
+            Self::Diagnostics => "SUPPORT",
+        }
+    }
+
+    pub(super) fn index(self) -> usize {
+        Self::ALL.iter().position(|p| *p == self).unwrap_or(0)
+    }
+
+    /// The page a driver section is drawn on.
+    fn of_monitor_section(section: &MonitorSettingsSection) -> Self {
+        match section.placement {
+            SectionPlacement::AfterLaunchMonitor | SectionPlacement::LaunchMonitorAdvanced => {
+                Self::LaunchMonitor
+            }
+            SectionPlacement::AfterVideo => Self::Replay,
+        }
+    }
+
+    /// The settings of this page that have a restore button, for the
+    /// "N changed" of the sidebar and the page header.
+    fn restore_paths(self, app: &AppShell) -> Vec<&'static str> {
+        let mut paths: Vec<&'static str> = match self {
+            Self::Appearance => APPEARANCE_RESTORE.to_vec(),
+            Self::General => GENERAL_RESTORE.to_vec(),
+            Self::Simulator => SIMULATOR_RESTORE.to_vec(),
+            Self::LaunchMonitor => LAUNCH_MONITOR_RESTORE
+                .iter()
+                .chain(app.monitor_panel.connection_restore())
+                .copied()
+                .collect(),
+            Self::Putting => PUTTING_RESTORE.to_vec(),
+            Self::ShotsStorage => STORAGE_RESTORE.to_vec(),
+            Self::Replay => VIDEO_RESTORE.to_vec(),
+            Self::LastShot => LAST_SHOT_RESTORE.to_vec(),
+            Self::Phone => TABLET_RESTORE.to_vec(),
+            Self::Diagnostics => DEBUG_RESTORE.to_vec(),
+        };
+        for section in app.monitor_panel.settings_sections() {
+            if Self::of_monitor_section(section) == self {
+                paths.extend(section.restore);
+            }
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+
+    /// Whether a typed box of `section` is drawn on this page.
+    fn owns_text(self, section: TextSection) -> bool {
+        match section {
+            TextSection::Appearance => self == Self::Appearance,
+            TextSection::Simulator => self == Self::Simulator,
+            TextSection::LaunchMonitor | TextSection::Monitor(_) => self == Self::LaunchMonitor,
+            TextSection::Putting => self == Self::Putting,
         }
     }
 
     fn render(self, app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         match self {
-            Self::Application => render_application(app, ui, state),
-            Self::Simulator => render_simulator(app, ui, state),
-            Self::LaunchMonitor => render_launch_monitor(app, ui, state),
-            Self::Monitor(i) => {
-                let cx = MonitorUiContext {
-                    ctx: &app.ctx,
-                    state,
-                };
-                let mut edit = SectionState {
-                    edits: &mut app.text_edits,
-                    undo: &mut app.undo,
-                    json: &mut app.settings_json,
-                    pending_switch: &mut app.pending_switch,
-                };
-                app.settings_dirty |= app
-                    .monitor_panel
-                    .settings_section(i, ui, &cx, &mut app.settings_draft, &mut edit);
+            Self::Appearance => {
+                page_columns(
+                    ui,
+                    app,
+                    |ui, app| {
+                        card(ui, app, state, "Theme", CardOpts::default(), |ui, app| {
+                            render_theme_card(app, ui, state)
+                        });
+                        card(ui, app, state, "Home page", CardOpts::default(), |ui, app| {
+                            render_home(app, ui, state)
+                        });
+                    },
+                    |ui, app| {
+                        card(
+                            ui,
+                            app,
+                            state,
+                            "Window & layout",
+                            CardOpts::default(),
+                            |ui, app| render_window_card(app, ui, state),
+                        );
+                    },
+                );
+                // The custom theme editor, while one of the slots is active.
+                if let Some(slot) = state.settings.application_settings.theme.custom_slot() {
+                    render_custom_theme_editor(app, ui, state, slot);
+                }
             }
-            Self::Putting => render_putting(app, ui, state),
-            Self::Video => render_video(app, ui, state),
-            Self::Tablet => render_tablet(app, ui, state),
-            Self::Debug => render_debug(app, ui, state),
-        }
-    }
-
-    /// The settings of this section that have a restore button, for the
-    /// "N changed" in its title. The monitor sections declare theirs in
-    /// [`MonitorSettingsSection::restore`].
-    fn restore_paths(self, app: &AppShell) -> &'static [&'static str] {
-        match self {
-            Self::Application => APPLICATION_RESTORE,
-            Self::Simulator => SIMULATOR_RESTORE,
-            Self::LaunchMonitor => LAUNCH_MONITOR_RESTORE,
-            Self::Monitor(i) => app.monitor_panel.settings_sections()[i].restore,
-            Self::Putting => PUTTING_RESTORE,
-            Self::Video => VIDEO_RESTORE,
-            Self::Tablet => TABLET_RESTORE,
-            Self::Debug => DEBUG_RESTORE,
-        }
-    }
-
-    /// The text-field section this section is, for the tree dot; `None` when
-    /// it has no typed boxes.
-    fn text_section(self) -> Option<TextSection> {
-        match self {
-            Self::Simulator => Some(TextSection::Simulator),
-            Self::LaunchMonitor => Some(TextSection::LaunchMonitor),
-            Self::Putting => Some(TextSection::Putting),
-            Self::Monitor(i) => Some(TextSection::Monitor(i)),
-            Self::Application => Some(TextSection::Appearance),
-            _ => None,
+            Self::General => page_columns(
+                ui,
+                app,
+                |ui, app| {
+                    card(ui, app, state, "Updates", CardOpts::default(), |ui, app| {
+                        render_updates_card(app, ui, state)
+                    });
+                    card(ui, app, state, "Startup & tray", CardOpts::default(), |ui, app| {
+                        render_tray_card(app, ui, state)
+                    });
+                },
+                |ui, app| {
+                    card(ui, app, state, "Settings file", CardOpts::default(), |ui, app| {
+                        render_settings_file_card(app, ui, state)
+                    });
+                    card(ui, app, state, "Phone remote", CardOpts::default(), |ui, app| {
+                        render_remote_card(app, ui, state)
+                    });
+                },
+            ),
+            Self::Simulator => page_columns(
+                ui,
+                app,
+                |ui, app| {
+                    card(ui, app, state, "Connection", CardOpts::default(), |ui, app| {
+                        render_sim_connection_card(app, ui, state)
+                    });
+                    card(ui, app, state, "Connector relay", CardOpts::default(), |ui, app| {
+                        render_sim_relay_card(app, ui, state)
+                    });
+                },
+                |ui, app| {
+                    card(ui, app, state, "Launching", CardOpts::default(), |ui, app| {
+                        render_sim_launch_card(app, ui, state)
+                    });
+                },
+            ),
+            Self::LaunchMonitor => page_columns(
+                ui,
+                app,
+                |ui, app| {
+                    card(ui, app, state, "Device", CardOpts::default(), |ui, app| {
+                        render_lm_device_card(app, ui, state)
+                    });
+                    card(ui, app, state, "Connection", CardOpts::default(), |ui, app| {
+                        render_lm_connection_card(app, ui, state)
+                    });
+                },
+                |ui, app| {
+                    monitor_cards(ui, app, state, Self::LaunchMonitor, false);
+                    monitor_cards(ui, app, state, Self::LaunchMonitor, true);
+                },
+            ),
+            Self::Putting => page_columns(
+                ui,
+                app,
+                |ui, app| {
+                    card(ui, app, state, "Putting", CardOpts::default(), |ui, app| {
+                        render_putting_card(app, ui, state)
+                    });
+                },
+                |ui, app| {
+                    // The external app's settings only apply while the
+                    // built-in tracker is off.
+                    if !app.settings_draft.putting.use_native_putting {
+                        card(
+                            ui,
+                            app,
+                            state,
+                            "External putting app",
+                            CardOpts::default(),
+                            |ui, app| render_putting_external_card(app, ui, state),
+                        );
+                    }
+                },
+            ),
+            Self::ShotsStorage => page_columns(
+                ui,
+                app,
+                |ui, app| {
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Saving & keeping shots",
+                        CardOpts::default(),
+                        |ui, app| render_storage_card(app, ui, state),
+                    );
+                },
+                |_, _| {},
+            ),
+            Self::Replay => page_columns(
+                ui,
+                app,
+                |ui, app| {
+                    card(ui, app, state, "Replay window", CardOpts::default(), |ui, app| {
+                        render_replay_window_card(app, ui, state)
+                    });
+                    card(ui, app, state, "Popup", CardOpts::default(), |ui, app| {
+                        render_popup_card(app, ui, state)
+                    });
+                },
+                |ui, app| {
+                    card(ui, app, state, "Overlays", CardOpts::default(), |ui, app| {
+                        render_overlays_card(app, ui, state)
+                    });
+                    monitor_cards(ui, app, state, Self::Replay, false);
+                    card(ui, app, state, "Video hardware", CardOpts::default(), |ui, app| {
+                        render_hardware_card(app, ui, state)
+                    });
+                },
+            ),
+            Self::LastShot => page_columns(
+                ui,
+                app,
+                |ui, app| {
+                    card(ui, app, state, "Last Shot window", CardOpts::default(), |ui, app| {
+                        render_last_shot_card(app, ui, state)
+                    });
+                },
+                |_, _| {},
+            ),
+            Self::Phone => page_columns(
+                ui,
+                app,
+                |ui, app| {
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Phone & tablet page",
+                        CardOpts::default(),
+                        |ui, app| render_tablet(app, ui, state),
+                    );
+                },
+                |_, _| {},
+            ),
+            Self::Diagnostics => page_columns(
+                ui,
+                app,
+                |ui, app| {
+                    card(ui, app, state, "Log file", CardOpts::default(), |ui, app| {
+                        render_log_card(app, ui, state)
+                    });
+                },
+                |ui, app| {
+                    card(ui, app, state, "Tools", CardOpts::default(), |ui, app| {
+                        render_tools_card(app, ui, state)
+                    });
+                },
+            ),
         }
     }
 }
 
 /// The settings of each section that have a restore button, as JSON paths.
-pub(super) const APPLICATION_RESTORE: &[&str] = &[
+pub(super) const APPEARANCE_RESTORE: &[&str] = &[
     "/ApplicationSettings/Theme",
     "/ApplicationSettings/DarkTheme",
     "/ApplicationSettings/ContrastLevel",
@@ -136,17 +328,19 @@ pub(super) const APPLICATION_RESTORE: &[&str] = &[
     "/ApplicationSettings/UiLayout",
     "/ApplicationSettings/UiScalePercent",
     "/ApplicationSettings/HideTitleBar",
-    "/ApplicationSettings/TrayEnabled",
-    "/ApplicationSettings/MinimizeToTray",
     // The Home page's rows, under Appearance.
     "/HomePanels/LastShotPanel/Density",
     "/HomePanels/ShotsTable/Density",
     "/HomePanels/CardsState",
     // The custom theme names (typed boxes have no row of their own restore
-    // button; they count towards the section's "N changed" like the rest).
+    // button; they count towards the page's "N changed" like the rest).
     "/ApplicationSettings/CustomThemes/0/Name",
     "/ApplicationSettings/CustomThemes/1/Name",
     "/ApplicationSettings/CustomThemes/2/Name",
+];
+pub(super) const GENERAL_RESTORE: &[&str] = &[
+    "/ApplicationSettings/TrayEnabled",
+    "/ApplicationSettings/MinimizeToTray",
 ];
 pub(super) const SIMULATOR_RESTORE: &[&str] = &[
     "/OpenConnect/Simulator",
@@ -294,18 +488,20 @@ fn render_home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     note(ui, "The value lists of each card are edited in its own Customize popup");
 }
 
-pub(super) const VIDEO_RESTORE: &[&str] = &[
-    "/Video/AlignmentGateEnabled",
-    "/Video/OptimizerEnabled",
-    "/Video/AutoResumeTiltStream",
-    "/Video/AutoDownloadShotVideos",
-    "/Video/AutoOpenShotReplay",
+pub(super) const STORAGE_RESTORE: &[&str] = &[
     "/Video/AutoLoadShotHistory",
     "/Video/GroupShotsBySession",
     "/Video/DontKeepVideos",
     "/Video/MaxSavedRounds",
     "/Video/MaxStorageMb",
     "/Video/PruneVideosOnly",
+];
+pub(super) const VIDEO_RESTORE: &[&str] = &[
+    "/Video/AlignmentGateEnabled",
+    "/Video/OptimizerEnabled",
+    "/Video/AutoResumeTiltStream",
+    "/Video/AutoDownloadShotVideos",
+    "/Video/AutoOpenShotReplay",
     "/Video/ReduceLiveVideo",
     "/Video/DecodeHardware",
     "/Video/EncodeHardware",
@@ -316,8 +512,8 @@ pub(super) const VIDEO_RESTORE: &[&str] = &[
     "/Video/PopupLayout",
     "/Video/PopupLingerSecs",
     "/Video/PopupWindow",
-    "/Video/LastShotLayout",
 ];
+pub(super) const LAST_SHOT_RESTORE: &[&str] = &["/Video/LastShotLayout"];
 pub(super) const TABLET_RESTORE: &[&str] = &[
     "/Web/Enabled",
     "/Web/Port",
@@ -342,38 +538,213 @@ macro_rules! edit_state {
     };
 }
 
-/// The sections below "Launch Monitor" depend on the active one, so do not
-/// leave the navigation pointing at whatever took a section's place.
-pub(super) fn monitor_changed(egui_ctx: &egui::Context) {
-    let launch_monitor = Section::all(&[])
-        .iter()
-        .position(|section| matches!(section, Section::LaunchMonitor));
+/// The index of the page being shown.
+fn active_page(egui_ctx: &egui::Context) -> usize {
+    egui_ctx
+        .data(|d| d.get_temp::<usize>(egui::Id::new("settings_tree_active")))
+        .unwrap_or(0)
+        .min(Page::ALL.len() - 1)
+}
+
+/// Point the page's navigation at one page.
+pub(super) fn show_page(egui_ctx: &egui::Context, wanted: Page) {
     egui_ctx.data_mut(|d| {
-        let active = d.get_temp_mut_or_default::<usize>(egui::Id::new("settings_tree_active"));
-        *active = (*active).min(launch_monitor.unwrap_or(0));
+        d.insert_temp(egui::Id::new("settings_tree_active"), wanted.index());
     });
 }
 
-/// Point the page's navigation and scroll at the Debug section, where the
-/// log level lives.
-pub(super) fn show_log_level(app: &AppShell, egui_ctx: &egui::Context) {
-    show_section(app, egui_ctx, &Section::Debug);
+/// Point the page's navigation at the Diagnostics page, where the log level
+/// lives.
+pub(super) fn show_log_level(_app: &AppShell, egui_ctx: &egui::Context) {
+    show_page(egui_ctx, Page::Diagnostics);
 }
 
-/// Point the page's navigation and scroll at one section.
-pub(super) fn show_section(app: &AppShell, egui_ctx: &egui::Context, wanted: &Section) {
-    let sections = Section::all(app.monitor_panel.settings_sections());
-    let Some(index) = sections.iter().position(|s| s == wanted) else {
-        return;
-    };
-    egui_ctx.data_mut(|d| {
-        d.insert_temp(egui::Id::new("settings_tree_active"), index);
-        d.insert_temp(egui::Id::new("settings_scroll_target"), index);
-    });
-}
-
-/// The width of the Settings page's section list on the left.
+/// The width of the Settings page's sidebar on the left.
 const SETTINGS_TREE_WIDTH: f32 = 220.0;
+/// A card column is never narrower than this; below twice this (plus the
+/// gap) the cards stack in one column.
+const CARD_COLUMN_MIN: f32 = 480.0;
+const CARD_COLUMN_GAP: f32 = 16.0;
+
+/// Two columns of cards, or one column when they would be narrower than
+/// [`CARD_COLUMN_MIN`]: whole cards stack, rows never get squeezed.
+fn page_columns(
+    ui: &mut egui::Ui,
+    app: &mut AppShell,
+    left: impl FnOnce(&mut egui::Ui, &mut AppShell),
+    right: impl FnOnce(&mut egui::Ui, &mut AppShell),
+) {
+    form::columns(ui, app, CARD_COLUMN_MIN, CARD_COLUMN_GAP, left, right);
+}
+
+/// What a card shows besides its title.
+#[derive(Default, Clone, Copy)]
+struct CardOpts {
+    /// `Some(open)`: the card folds, and starts open or collapsed.
+    collapse: Option<bool>,
+    /// Part of the fold's identity, so a change of mode gives the card its
+    /// default again.
+    mode: u8,
+}
+
+/// One card of a page: a frame with a title and the rows of the body, no
+/// wider than its column. A folding card draws its rows only while open.
+fn card(
+    ui: &mut egui::Ui,
+    app: &mut AppShell,
+    _state: &UiState,
+    title: &str,
+    opts: CardOpts,
+    body: impl FnOnce(&mut egui::Ui, &mut AppShell),
+) {
+    theme::card(ui).show(ui, |ui| {
+        let w = ui.available_width();
+        ui.set_width(w);
+        // The card never grows wider than the column it is in: a row that
+        // wants more overflows inside it instead of stretching the card.
+        ui.set_max_width(w);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let heading = |ui: &mut egui::Ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(title).size(16.0).strong())
+                    .truncate()
+                    .sense(egui::Sense::click()),
+            )
+        };
+        match opts.collapse {
+            None => {
+                heading(ui);
+                ui.add_space(6.0);
+                body(ui, app);
+            }
+            Some(default_open) => {
+                let id = egui::Id::new(("settings_card_fold", title, opts.mode));
+                let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    id,
+                    default_open,
+                );
+                ui.horizontal(|ui| {
+                    fold.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+                    if heading(ui).clicked() {
+                        fold.toggle(ui);
+                    }
+                });
+                fold.show_body_unindented(ui, |ui| {
+                    ui.add_space(6.0);
+                    body(ui, app);
+                });
+                fold.store(ui.ctx());
+            }
+        }
+    });
+    ui.add_space(12.0);
+}
+
+/// The cards of the active driver's sections that belong on `page`;
+/// `advanced` picks the ones the driver placed under Advanced.
+fn monitor_cards(
+    ui: &mut egui::Ui,
+    app: &mut AppShell,
+    state: &UiState,
+    page: Page,
+    advanced: bool,
+) {
+    let sections = app.monitor_panel.settings_sections();
+    for (i, section) in sections.iter().enumerate() {
+        let is_advanced = section.placement == SectionPlacement::LaunchMonitorAdvanced;
+        if Page::of_monitor_section(section) != page || is_advanced != advanced {
+            continue;
+        }
+        // A driver can start a card folded (Wi-Fi in Bluetooth-only mode).
+        let folded = app
+            .monitor_panel
+            .settings_section_starts_collapsed(i, &app.settings_draft);
+        let opts = CardOpts {
+            collapse: (folded || is_advanced).then_some(!folded && !is_advanced),
+            mode: u8::from(folded),
+        };
+        card(ui, app, state, section.title, opts, |ui, app| {
+            let cx = MonitorUiContext {
+                ctx: &app.ctx,
+                state,
+            };
+            let mut edit = SectionState {
+                edits: &mut app.text_edits,
+                undo: &mut app.undo,
+                json: &mut app.settings_json,
+                pending_switch: &mut app.pending_switch,
+            };
+            app.settings_dirty |= app.monitor_panel.settings_section(
+                i,
+                ui,
+                &cx,
+                &mut app.settings_draft,
+                &mut edit,
+            );
+        });
+    }
+}
+
+/// One entry of the sidebar: neutral fill while selected, an accent bar at
+/// the left edge, the page's changed count at the right and a dot while text
+/// is still being typed on it.
+fn sidebar_entry(
+    ui: &mut egui::Ui,
+    page: Page,
+    selected: bool,
+    changed: usize,
+    unsaved: bool,
+) -> egui::Response {
+    let palette = theme::Palette::of(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 30.0),
+        egui::Sense::click(),
+    );
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    if selected || resp.hovered() {
+        let fill = if selected { palette.card } else { palette.hover };
+        ui.painter().rect_filled(rect, theme::CORNER_RADIUS, fill);
+    }
+    if selected {
+        let bar = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + 2.5, rect.center().y),
+            egui::vec2(3.5, 18.0),
+        );
+        ui.painter().rect_filled(bar, 2.0, palette.accent);
+    }
+    let text_color = if selected { palette.strong } else { palette.text };
+    let right_pad = if changed > 0 || unsaved { 34.0 } else { 8.0 };
+    let label = form::truncate_to_width(ui, page.title(), rect.width() - 16.0 - right_pad);
+    ui.painter().text(
+        egui::pos2(rect.min.x + 14.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::TextStyle::Body.resolve(ui.style()),
+        text_color,
+    );
+    let mut x = rect.max.x - 12.0;
+    if unsaved {
+        ui.painter()
+            .circle_filled(egui::pos2(x, rect.center().y), 3.5, palette.accent);
+        x -= 12.0;
+    }
+    if changed > 0 {
+        ui.painter().text(
+            egui::pos2(x, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            changed.to_string(),
+            egui::FontId::proportional(12.0),
+            palette.muted,
+        );
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, true, page.title())
+    });
+    resp
+}
 
 pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // The fields drawn below are the ones the page has this frame.
@@ -381,16 +752,11 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new())
         .show_inside(ui, |ui| {
-            // ── Left navigation tree ─────────────────────────────────────
-            let tree_w = SETTINGS_TREE_WIDTH;
-            let active = ui
-                .ctx()
-                .data(|d| d.get_temp::<usize>(egui::Id::new("settings_tree_active")))
-                .unwrap_or(0);
-            let sections = Section::all(app.monitor_panel.settings_sections());
+            let mut active = active_page(ui.ctx());
 
+            // ── Left sidebar of pages ────────────────────────────────────
             egui::SidePanel::left("settings_tree")
-                .exact_width(tree_w)
+                .exact_width(SETTINGS_TREE_WIDTH)
                 .frame(
                     egui::Frame::new()
                         .fill(theme::panel_fill(ui.ctx()))
@@ -399,13 +765,9 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 .show_inside(ui, |ui| {
                     // Bottom-up: the build line pinned to the column's
                     // bottom — small, weak, never interactive, the hover
-                    // carrying the whole string — and the section list
-                    // above it in its own scroll area, so the line stays
-                    // visible without scrolling on every section while the
-                    // list scrolls (or tightens to two wrapped lines at a
-                    // narrow zoom) when the window is too short for all of
-                    // it. The line never overlaps a section button and
-                    // never widens the list.
+                    // carrying the whole string — and the page list above it
+                    // in its own scroll area, so the line stays visible
+                    // while the list scrolls when the window is short.
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                         let line = crate::updates::build_line();
                         let muted = theme::Palette::of(ui.ctx()).muted;
@@ -418,74 +780,50 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         );
                         resp.on_hover_text(line);
                         ui.add_space(6.0);
-                        // A jump straight to the remote's layouts, pinned
-                        // above the build line, outside the section list.
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 32.0],
-                                egui::Button::new("Remote Hotkey Layout"),
-                            )
-                            .on_hover_text(
-                                "Open the editor for the phone remote's layouts, cards and keys.",
-                            )
-                            .clicked()
-                        {
-                            app.open_remote_editor(ui.ctx());
-                        }
-                        ui.add_space(6.0);
                         egui::ScrollArea::vertical()
                             .id_salt("settings_tree_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                // The scroll area's inner ui inherits the
-                                // outer bottom-up layout, which would list
-                                // the sections bottom-first; put them back
-                                // in the tree's own order.
+                                // Back to the list's own top-down order.
                                 ui.with_layout(
                                     egui::Layout::top_down_justified(egui::Align::LEFT),
                                     |ui| {
-                                        for (i, section) in sections.iter().enumerate() {
-                                            let label = section.title(app);
-                                            let resp =
-                                                theme::pill_tab_button(ui, label, active == i, 36.0);
-                                            if resp.clicked() {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        let mut group = "";
+                                        for (i, page) in Page::ALL.iter().enumerate() {
+                                            if page.group() != group {
+                                                group = page.group();
+                                                ui.add_space(if i == 0 { 0.0 } else { 8.0 });
+                                                let muted = theme::Palette::of(ui.ctx()).muted;
+                                                ui.label(
+                                                    egui::RichText::new(group)
+                                                        .size(12.0)
+                                                        .color(muted),
+                                                );
+                                                ui.add_space(2.0);
+                                            }
+                                            let paths = page.restore_paths(app);
+                                            let changed = changed_count(
+                                                &mut app.settings_json,
+                                                &state.settings,
+                                                &paths,
+                                            );
+                                            let live = app.settings_json.live(&state.settings);
+                                            let unsaved = app
+                                                .text_edits
+                                                .unsaved_in(live, |s| page.owns_text(s));
+                                            if sidebar_entry(ui, *page, active == i, changed, unsaved)
+                                                .clicked()
+                                            {
+                                                active = i;
                                                 ui.ctx().data_mut(|d| {
                                                     d.insert_temp(
                                                         egui::Id::new("settings_tree_active"),
                                                         i,
                                                     );
-                                                    d.insert_temp(
-                                                        egui::Id::new("settings_scroll_target"),
-                                                        i,
-                                                    );
                                                 });
                                             }
-                                            // A dot: this section has text still being typed.
-                                            if let Some(text_section) = section.text_section() {
-                                                let live = app
-                                                    .settings_json
-                                                    .live(&state.settings);
-                                                if app.text_edits.unsaved_in(live, |s| {
-                                                    s == text_section
-                                                }) {
-                                                    let palette = theme::Palette::of(ui.ctx());
-                                                    // Readable on the selected
-                                                    // entry, whose fill is the
-                                                    // accent itself.
-                                                    let dot_color = if active == i {
-                                                        palette.on_accent
-                                                    } else {
-                                                        palette.accent
-                                                    };
-                                                    let dot = egui::pos2(
-                                                        resp.rect.max.x - 12.0,
-                                                        resp.rect.center().y,
-                                                    );
-                                                    ui.painter()
-                                                        .circle_filled(dot, 3.5, dot_color);
-                                                }
-                                            }
-                                            ui.add_space(4.0);
+                                            ui.add_space(2.0);
                                         }
                                     },
                                 );
@@ -493,58 +831,47 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                     });
                 });
 
-            // ── Right scrolling column: sections stacked top-down ───────
-            // `animated(false)`: a jump to a card from the tree applies at
-            // once; an animated scroll only advances while frames keep coming.
+            // ── The active page ──────────────────────────────────────────
+            let page = Page::ALL[active];
+            let changed = {
+                let paths = page.restore_paths(app);
+                changed_count(&mut app.settings_json, &state.settings, &paths)
+            };
+            egui::TopBottomPanel::top("settings_page_header")
+                .frame(egui::Frame::new().inner_margin(egui::Margin {
+                    left: 20,
+                    right: 24,
+                    top: 12,
+                    bottom: 6,
+                }))
+                .show_inside(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        theme::section_title(ui, page.title());
+                        if changed > 0 {
+                            ui.add_space(8.0);
+                            ui.weak(format!("{changed} changed"));
+                        }
+                    });
+                });
             egui::ScrollArea::vertical()
-                .id_salt("settings_scroll")
+                .id_salt(("settings_scroll", active))
                 .auto_shrink([false, false])
                 .animated(false)
                 .show(ui, |ui| {
-                    let target = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<usize>(egui::Id::new("settings_scroll_target")));
-                    ui.ctx().data_mut(|d| {
-                        d.remove::<usize>(egui::Id::new("settings_scroll_target"));
-                    });
-
                     // On very wide windows the content stays left-aligned next
-                    // to the tree instead of stretching across the screen.
+                    // to the sidebar instead of stretching across the screen.
                     ui.set_max_width(ui.available_width().min(form::CONTENT_MAX_WIDTH));
-
                     egui::Frame::new()
                         .inner_margin(egui::Margin {
                             left: 20,
                             right: 24, // clear of the scroll bar
-                            top: 12,
+                            top: 6,
                             bottom: 24,
                         })
-                        .show(ui, |ui| {
-                            const SECTION_GAP: f32 = 20.0;
-                            for (i, section) in sections.iter().enumerate() {
-                                if i > 0 {
-                                    ui.add_space(SECTION_GAP);
-                                }
-                                let title = section.title(app);
-                                let paths = section.restore_paths(app);
-                                let mut changed = changed_count(
-                                    &mut app.settings_json,
-                                    &state.settings,
-                                    paths,
-                                );
-                                if let Section::LaunchMonitor = section {
-                                    // The driver's rows among the generic ones.
-                                    changed += changed_count(
-                                        &mut app.settings_json,
-                                        &state.settings,
-                                        app.monitor_panel.connection_restore(),
-                                    );
-                                }
-                                settings_section(ui, i, target, title, changed, |ui| {
-                                    section.render(app, ui, state);
-                                });
-                            }
-                        });
+                        .show(ui, |ui| page.render(app, ui, state));
+                    if page != Page::Simulator {
+                        ui.ctx().data_mut(|d| d.remove::<bool>(egui::Id::new(PACKETS_POPUP_OPEN)));
+                    }
                 });
         });
 
@@ -552,7 +879,11 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // show the Undo bar for what was just saved. Fields whose rows are gone
     // (another mode is on) drop out with their texts.
     commit_draft(app, ui.ctx(), false);
-    app.text_edits.prune_undrawn();
+    {
+        let shown = Page::ALL[active_page(ui.ctx())];
+        app.text_edits
+            .prune_undrawn_except(|section| !shown.owns_text(section));
+    }
     render_undo_bar(app, ui);
 }
 
@@ -659,314 +990,311 @@ fn change_with_undo(app: &mut AppShell, change: impl FnOnce(&mut AppSettings)) {
     record_undo(&mut app.undo, &before, &after);
 }
 
-fn render_application(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
-    two_columns(
-        ui,
-        &mut *app,
-        |left, app| {
-            // Left: appearance. Theme controls apply and save at once.
-            sub_heading(left, "Appearance");
-            let live = &state.settings.application_settings;
-            let mut theme_sel = live.theme;
-            let selected_name = live.theme_display_name(theme_sel);
-            let (_, slot) = setting_row(left, "Color Theme:", |ui| {
-                combo(ui, "app_theme", &selected_name, form::MENU_WIDTH, |ui| {
-                    for option in AppTheme::ALL {
-                        ui.selectable_value(&mut theme_sel, option, option.name());
-                    }
-                    // The three custom slots, named by the user; their
-                    // colours are edited in the editor below.
-                    ui.separator();
-                    for option in [AppTheme::Custom1, AppTheme::Custom2, AppTheme::Custom3] {
-                        if ui
-                            .selectable_label(theme_sel == option, live.theme_display_name(option))
-                            .clicked()
-                        {
-                            theme_sel = option;
-                        }
-                    }
-                });
-            });
-            if theme_sel != live.theme {
-                change_with_undo(app, |s| s.application_settings.theme = theme_sel);
+fn render_theme_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let live = &state.settings.application_settings;
+    let mut theme_sel = live.theme;
+    let selected_name = live.theme_display_name(theme_sel);
+    let (_, slot) = setting_row(ui, "Color Theme:", |ui| {
+        combo(ui, "app_theme", &selected_name, form::MENU_WIDTH, |ui| {
+            for option in AppTheme::ALL {
+                ui.selectable_value(&mut theme_sel, option, option.name());
             }
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/Theme"],
-                "",
-            );
-            if live.theme.is_builtin() {
-                let dark = live.dark_theme;
-                let (_, slot) = check_row(left, |ui| {
-                    let mut dark = dark;
-                    if ui.checkbox(&mut dark, "Dark Mode").changed() {
-                        change_with_undo(app, |s| s.application_settings.dark_theme = dark);
-                    }
-                });
-                restore_in(
-                    left,
-                    slot,
-                    &app.ctx,
-                    &state.settings,
-                    &mut app.settings_json,
-                    &mut app.settings_draft,
-                    &mut app.undo,
-                    &["/ApplicationSettings/DarkTheme"],
-                    "",
-                );
-            } else {
-                // A custom theme is one colour set: dark or light follows its
-                // background colour, so the switch has nothing to toggle.
-                left.add_space(6.0);
-                note(
-                    left,
-                    "Dark Mode applies to the built-in themes; a custom theme follows its \
-                     background colour.",
-                );
-            }
-            // The old High Contrast switch is the six-level control now; the
-            // level is the one setting, High the old black/white look.
-            let mut level = live.contrast_level;
-            let (_, slot) = setting_row(left, "Contrast:", |ui| {
-                combo(ui, "contrast_level", level.name(), form::MENU_WIDTH, |ui| {
-                    for option in crate::ui::theme::ContrastLevel::ALL {
-                        ui.selectable_value(&mut level, option, option.name());
-                    }
-                });
-            });
-            if level != live.contrast_level {
-                change_with_undo(app, |s| {
-                    s.application_settings.contrast_level = level;
-                });
-            }
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/ContrastLevel"],
-                "",
-            );
-            // The main window's own title bar. Like the log handling in the
-            // Debug section, it applies when the app starts: the window is
-            // already open with the chrome it was opened with.
-            let (_, slot) = check_row(left, |ui| {
+            // The three custom slots, named by the user; their
+            // colours are edited in the editor below.
+            ui.separator();
+            for option in [AppTheme::Custom1, AppTheme::Custom2, AppTheme::Custom3] {
                 if ui
-                    .checkbox(
-                        &mut app.settings_draft.application_settings.hide_title_bar,
-                        "Hide the title bar",
-                    )
-                    .on_hover_text(
-                        "The main window draws the window buttons in its own top bar \
-                         instead of the system title bar, and drags and resizes from \
-                         them. Every other window keeps its title bar.",
-                    )
-                    .changed()
+                    .selectable_label(theme_sel == option, live.theme_display_name(option))
+                    .clicked()
                 {
-                    app.settings_dirty = true;
+                    theme_sel = option;
                 }
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/HideTitleBar"],
-                "",
-            );
-            note(left, "Applies after restarting the app");
-            // The Home page's rows, still under Appearance.
-            render_home(app, left, state);
-        },
-        |right, app| {
-            // Right: style and layout, zoom, then the export / import / restore
-            // block. Log file handling lives in the Debug section.
-            let live_app = &state.settings.application_settings;
-            // Shape language and page arrangement; both apply at once.
-            let mut style = live_app.design_style;
-            let (_, slot) = setting_row(right, "Style:", |ui| {
-                combo(ui, "design_style", style.label(), form::MENU_WIDTH, |ui| {
-                    for option in crate::settings::DesignStyle::ALL {
-                        ui.selectable_value(&mut style, option, option.label());
-                    }
-                });
-            });
-            if style != live_app.design_style {
-                change_with_undo(app, |s| {
-                    s.application_settings.design_style = style;
-                });
             }
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/DesignStyle"],
-                "",
-            );
-            let mut layout = live_app.ui_layout;
-            let (_, slot) = setting_row(right, "Layout:", |ui| {
-                combo(ui, "ui_layout", layout.label(), form::MENU_WIDTH, |ui| {
-                    for option in crate::settings::UiLayout::ALL {
-                        ui.selectable_value(&mut layout, option, option.label());
-                    }
-                });
-            });
-            if layout != live_app.ui_layout {
-                change_with_undo(app, |s| {
-                    s.application_settings.ui_layout = layout;
-                });
-            }
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/UiLayout"],
-                "",
-            );
-            // The update channel: the pick, or the build's own channel while
-            // there is none. A pick saves at once and the check runs again;
-            // the restore button un-picks it.
-            let effective = live_app.effective_update_channel();
-            let mut channel = effective;
-            let (_, slot) = setting_row(right, "Update channel:", |ui| {
-                combo(ui, "update_channel", channel.name(), form::MENU_WIDTH, |ui| {
-                    for option in crate::settings::UpdateChannel::ALL {
-                        ui.selectable_value(&mut channel, option, option.name());
-                    }
-                })
-                .on_hover_text(
-                    "Preview offers preview builds, which may have bugs. Stable only \
-                     offers full releases.",
-                );
-            });
-            if channel != effective {
-                change_with_undo(app, |s| s.application_settings.update_channel = Some(channel));
-                app.ctx.send(crate::BackendCommand::CheckForUpdates);
-            }
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/UpdateChannel"],
-                "",
-            );
-            render_zoom_row(app, right, state);
-            // The system tray: both apply at once.
-            let (_, slot) = check_row(right, |ui| {
-                if ui
-                    .checkbox(
-                        &mut app.settings_draft.application_settings.tray_enabled,
-                        "Enable System Tray",
-                    )
-                    .on_hover_text(
-                        "Shows the app in the system tray, with a right-click menu to \
-                         show the window, connect or disconnect the launch monitor and \
-                         the simulator, or quit. Without a tray on this desktop the app \
-                         runs as before.",
-                    )
-                    .changed()
-                {
-                    app.settings_dirty = true;
-                }
-            });
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/TrayEnabled"],
-                "",
-            );
-            let tray_on = app.settings_draft.application_settings.tray_enabled;
-            let (_, slot) = check_row(right, |ui| {
-                ui.add_enabled_ui(tray_on, |ui| {
-                    if ui
-                        .checkbox(
-                            &mut app.settings_draft.application_settings.minimize_to_tray,
-                            "Minimize / Close to Tray",
-                        )
-                        .on_hover_text(
-                            "The window's close and minimize buttons hide the window to \
-                             the tray instead. Use Quit in the tray menu to exit.",
-                        )
-                        .changed()
-                    {
-                        app.settings_dirty = true;
-                    }
-                });
-            });
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/MinimizeToTray"],
-                "",
-            );
-            // A tidy block of buttons, left-aligned like the rows above.
-            setting_row(right, "", |ui| {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    settings_transfer::buttons(app, ui);
-                });
-            });
-            setting_row(right, "", |ui| {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if ui
-                        .button("Remote layouts...")
-                        .on_hover_text(
-                            "The editor for the phone remote: layouts, cards and keys. The \
-                             remote's own settings are edited there, never on this page.",
-                        )
-                        .clicked()
-                    {
-                        app.open_remote_editor(ui.ctx());
-                    }
-                });
-            });
-            setting_row(right, "", |ui| {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    render_restore_defaults(app, ui);
-                });
-            });
-        },
-    );
-
-    // The custom theme editor, while one of the slots is active.
-    if let Some(slot) = state.settings.application_settings.theme.custom_slot() {
-        render_custom_theme_editor(app, ui, state, slot);
+        });
+    });
+    if theme_sel != live.theme {
+        change_with_undo(app, |s| s.application_settings.theme = theme_sel);
     }
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/Theme"],
+        "",
+    );
+    if live.theme.is_builtin() {
+        let dark = live.dark_theme;
+        let (_, slot) = check_row(ui, |ui| {
+            let mut dark = dark;
+            if ui.checkbox(&mut dark, "Dark Mode").changed() {
+                change_with_undo(app, |s| s.application_settings.dark_theme = dark);
+            }
+        });
+        restore_in(
+            ui,
+            slot,
+            &app.ctx,
+            &state.settings,
+            &mut app.settings_json,
+            &mut app.settings_draft,
+            &mut app.undo,
+            &["/ApplicationSettings/DarkTheme"],
+            "",
+        );
+    } else {
+        // A custom theme is one colour set: dark or light follows its
+        // background colour, so the switch has nothing to toggle.
+        ui.add_space(6.0);
+        note(
+            ui,
+            "Dark Mode applies to the built-in themes; a custom theme follows its \
+             background colour.",
+        );
+    }
+    // The old High Contrast switch is the six-level control now; the
+    // level is the one setting, High the old black/white look.
+    let mut level = live.contrast_level;
+    let (_, slot) = setting_row(ui, "Contrast:", |ui| {
+        combo(ui, "contrast_level", level.name(), form::MENU_WIDTH, |ui| {
+            for option in crate::ui::theme::ContrastLevel::ALL {
+                ui.selectable_value(&mut level, option, option.name());
+            }
+        });
+    });
+    if level != live.contrast_level {
+        change_with_undo(app, |s| {
+            s.application_settings.contrast_level = level;
+        });
+    }
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/ContrastLevel"],
+        "",
+    );
 }
 
+fn render_window_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let live_app = &state.settings.application_settings;
+    // Shape language and page arrangement; both apply at once.
+    let mut style = live_app.design_style;
+    let (_, slot) = setting_row(ui, "Style:", |ui| {
+        combo(ui, "design_style", style.label(), form::MENU_WIDTH, |ui| {
+            for option in crate::settings::DesignStyle::ALL {
+                ui.selectable_value(&mut style, option, option.label());
+            }
+        });
+    });
+    if style != live_app.design_style {
+        change_with_undo(app, |s| {
+            s.application_settings.design_style = style;
+        });
+    }
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/DesignStyle"],
+        "",
+    );
+    let mut layout = live_app.ui_layout;
+    let (_, slot) = setting_row(ui, "Layout:", |ui| {
+        combo(ui, "ui_layout", layout.label(), form::MENU_WIDTH, |ui| {
+            for option in crate::settings::UiLayout::ALL {
+                ui.selectable_value(&mut layout, option, option.label());
+            }
+        });
+    });
+    if layout != live_app.ui_layout {
+        change_with_undo(app, |s| {
+            s.application_settings.ui_layout = layout;
+        });
+    }
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/UiLayout"],
+        "",
+    );
+    render_zoom_row(app, ui, state);
+    // The main window's own title bar. Like the log handling in the
+    // Debug section, it applies when the app starts: the window is
+    // already open with the chrome it was opened with.
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.application_settings.hide_title_bar,
+                "Hide the title bar",
+            )
+            .on_hover_text(
+                "The main window draws the window buttons in its own top bar \
+                 instead of the system title bar, and drags and resizes from \
+                 them. Every other window keeps its title bar.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/HideTitleBar"],
+        "",
+    );
+    note(ui, "Applies after restarting the app");
+    // The Home page's rows, still under Appearance.
+}
+
+fn render_updates_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let live_app = &state.settings.application_settings;
+    // The update channel: the pick, or the build's own channel while
+    // there is none. A pick saves at once and the check runs again;
+    // the restore button un-picks it.
+    let effective = live_app.effective_update_channel();
+    let mut channel = effective;
+    let (_, slot) = setting_row(ui, "Update channel:", |ui| {
+        combo(ui, "update_channel", channel.name(), form::MENU_WIDTH, |ui| {
+            for option in crate::settings::UpdateChannel::ALL {
+                ui.selectable_value(&mut channel, option, option.name());
+            }
+        })
+        .on_hover_text(
+            "Preview offers preview builds, which may have bugs. Stable only \
+             offers full releases.",
+        );
+    });
+    if channel != effective {
+        change_with_undo(app, |s| s.application_settings.update_channel = Some(channel));
+        app.ctx.send(crate::BackendCommand::CheckForUpdates);
+    }
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/UpdateChannel"],
+        "",
+    );
+}
+
+fn render_tray_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    // The system tray: both apply at once.
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.application_settings.tray_enabled,
+                "Enable System Tray",
+            )
+            .on_hover_text(
+                "Shows the app in the system tray, with a ui-click menu to \
+                 show the window, connect or disconnect the launch monitor and \
+                 the simulator, or quit. Without a tray on this desktop the app \
+                 runs as before.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/TrayEnabled"],
+        "",
+    );
+    let tray_on = app.settings_draft.application_settings.tray_enabled;
+    let (_, slot) = check_row(ui, |ui| {
+        ui.add_enabled_ui(tray_on, |ui| {
+            if ui
+                .checkbox(
+                    &mut app.settings_draft.application_settings.minimize_to_tray,
+                    "Minimize / Close to Tray",
+                )
+                .on_hover_text(
+                    "The window's close and minimize buttons hide the window to \
+                     the tray instead. Use Quit in the tray menu to exit.",
+                )
+                .changed()
+            {
+                app.settings_dirty = true;
+            }
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/MinimizeToTray"],
+        "",
+    );
+}
+
+fn render_settings_file_card(app: &mut AppShell, ui: &mut egui::Ui, _state: &UiState) {
+    // A tidy block of buttons, ui-aligned like the rows above.
+    setting_row(ui, "", |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            settings_transfer::buttons(app, ui);
+        });
+    });
+    setting_row(ui, "", |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            render_restore_defaults(app, ui);
+        });
+    });
+}
+
+fn render_remote_card(app: &mut AppShell, ui: &mut egui::Ui, _state: &UiState) {
+    setting_row(ui, "", |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            if ui
+                .button("Remote layouts...")
+                .on_hover_text(
+                    "The editor for the phone remote: layouts, cards and keys. The \
+                     remote's own settings are edited there, never on this page.",
+                )
+                .clicked()
+            {
+                app.open_remote_editor(ui.ctx());
+            }
+        });
+    });
+}
 /// The custom theme editor of one slot: its name, its eight colours, the
 /// variant it was copied from and the reset back to it.
 ///
@@ -1956,196 +2284,190 @@ fn tablet_qr<'a>(
 }
 
 
-fn render_debug(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
-    two_columns(
-        ui,
-        &mut *app,
-        |left, app| {
-            // Left: log level and file handling.
-            let level_label = format!("{:?}", app.settings_draft.application_settings.log_level);
-            let (_, slot) = setting_row(left, "Log Level:", |ui| {
-                combo(ui, "log_level", &level_label, form::MENU_WIDTH, |ui| {
-                    for option in [
-                        LogLevel::Error,
-                        LogLevel::Warning,
-                        LogLevel::Info,
-                        LogLevel::Debug,
-                        LogLevel::Trace,
-                    ] {
-                        let level = &mut app.settings_draft.application_settings.log_level;
-                        if ui
-                            .selectable_value(level, option, format!("{option:?}"))
-                            .changed()
-                        {
-                            app.settings_dirty = true;
-                        }
-                    }
-                });
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/LogLevel"],
-                "",
-            );
-            let rotate = app.settings_draft.application_settings.rotate_log_on_startup;
-            let (_, slot) = check_row(left, |ui| {
+fn render_log_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let level_label = format!("{:?}", app.settings_draft.application_settings.log_level);
+    let (_, slot) = setting_row(ui, "Log Level:", |ui| {
+        combo(ui, "log_level", &level_label, form::MENU_WIDTH, |ui| {
+            for option in [
+                LogLevel::Error,
+                LogLevel::Warning,
+                LogLevel::Info,
+                LogLevel::Debug,
+                LogLevel::Trace,
+            ] {
+                let level = &mut app.settings_draft.application_settings.log_level;
                 if ui
-                    .checkbox(
-                        &mut app.settings_draft.application_settings.rotate_log_on_startup,
-                        "Clear Log File on Startup",
-                    )
-                    .on_hover_text(
-                        "Starts a clean log file each time you open the app. If Backup is \
-                         enabled below, the previous log is archived first.",
-                    )
+                    .selectable_value(level, option, format!("{option:?}"))
                     .changed()
                 {
                     app.settings_dirty = true;
                 }
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/ApplicationSettings/RotateLogOnStartup"],
-                "",
-            );
-            left.add_enabled_ui(rotate, |ui| {
-                let (_, slot) = check_row(ui, |ui| {
-                    if ui
-                        .checkbox(
-                            &mut app.settings_draft.application_settings.backup_log_on_rotate,
-                            "Keep Backup of Previous Log File",
-                        )
-                        .on_hover_text(
-                            "Saves a timestamped copy of your previous log file instead of \
-                             deleting it.",
-                        )
-                        .changed()
-                    {
-                        app.settings_dirty = true;
-                    }
-                });
-                restore_in(
-                    ui,
-                    slot,
-                    &app.ctx,
-                    &state.settings,
-                    &mut app.settings_json,
-                    &mut app.settings_draft,
-                    &mut app.undo,
-                    &["/ApplicationSettings/BackupLogOnRotate"],
-                    "",
-                );
-            });
-            note(left, "Applies when the app starts");
-        },
-        |right, app| {
-            // Right: Debug Console window (same window the top bar used to open).
-            let debug_label = if app.show_debug_console {
-                "Close Debug Console"
-            } else {
-                "Open Debug Console"
-            };
-            let mut debug_resp = None;
-            setting_row(right, "", |ui| {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    debug_resp = Some(
-                        ui.add(
-                            egui::Button::new(egui::RichText::new(debug_label).strong())
-                                .min_size(egui::vec2(0.0, form::ROW_HEIGHT)),
-                        )
-                        .on_hover_text(
-                            "Click to toggle the Debug Console window;\n\
-                             hold 1s or right-click for Advanced Debug",
-                        ),
-                    );
-                });
-            });
-            let debug_resp = debug_resp.expect("the row ran");
-            let primary_down = right.input(|i| i.pointer.primary_down());
-            if (primary_down || !debug_resp.is_pointer_button_down_on())
-                && app
-                    .debug_hold
-                    .update(&debug_resp, std::time::Duration::from_secs(1))
-            {
-                app.debug_hold_suppress_click = true;
-                if let Some(open) = app.monitor_panel.debug_tool_open() {
-                    *open = true;
-                }
             }
-            if debug_resp.clicked() {
-                if !std::mem::take(&mut app.debug_hold_suppress_click) {
-                    app.show_debug_console = !app.show_debug_console;
-                }
-            } else if !debug_resp.is_pointer_button_down_on() {
-                app.debug_hold_suppress_click = false;
-            }
-            if debug_resp.secondary_clicked() {
-                if let Some(open) = app.monitor_panel.debug_tool_open() {
-                    *open = !*open;
-                }
-            }
-            note(right, "Opens the live app log in its own window.");
-            setting_row(right, "", |ui| {
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    log_export_window::button(app, ui);
-                });
-            });
-            let tester = setting_row(right, "", |ui| {
-                let mut clicked = false;
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    clicked = ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("Open OpenConnect Tester").strong())
-                                .min_size(egui::vec2(0.0, form::ROW_HEIGHT)),
-                        )
-                        .clicked();
-                });
-                clicked
-            })
-            .0;
-            if tester {
-                app.open_tester(right.ctx());
-            }
-            note(
-                right,
-                "Stand-in for the simulator in its own window: pick a club and see every \
-                 shot the app sends.",
-            );
-            let popup = setting_row(right, "", |ui| {
-                let mut clicked = false;
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    clicked = ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("Test Last Shot as Popup").strong())
-                                .min_size(egui::vec2(0.0, form::ROW_HEIGHT)),
-                        )
-                        .clicked();
-                });
-                clicked
-            })
-            .0;
-            if popup {
-                let mut shots = state.shot_store.iter();
-                match shots.find(|shot| shot.video_count() > 0) {
-                    Some(shot) => app.open_replay_popup(shot, state),
-                    None => app.ctx.show_snackbar("There is no shot with a video yet.", 3),
-                }
-            }
-            note(right, "Plays the newest shot video in the popup, as after a real shot.");
-        },
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/LogLevel"],
+        "",
     );
+    let rotate = app.settings_draft.application_settings.rotate_log_on_startup;
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.application_settings.rotate_log_on_startup,
+                "Clear Log File on Startup",
+            )
+            .on_hover_text(
+                "Starts a clean log file each time you open the app. If Backup is \
+                 enabled below, the previous log is archived first.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/ApplicationSettings/RotateLogOnStartup"],
+        "",
+    );
+    ui.add_enabled_ui(rotate, |ui| {
+        let (_, slot) = check_row(ui, |ui| {
+            if ui
+                .checkbox(
+                    &mut app.settings_draft.application_settings.backup_log_on_rotate,
+                    "Keep Backup of Previous Log File",
+                )
+                .on_hover_text(
+                    "Saves a timestamped copy of your previous log file instead of \
+                     deleting it.",
+                )
+                .changed()
+            {
+                app.settings_dirty = true;
+            }
+        });
+        restore_in(
+            ui,
+            slot,
+            &app.ctx,
+            &state.settings,
+            &mut app.settings_json,
+            &mut app.settings_draft,
+            &mut app.undo,
+            &["/ApplicationSettings/BackupLogOnRotate"],
+            "",
+        );
+    });
+    note(ui, "Applies when the app starts");
+}
+
+fn render_tools_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    // Right: Debug Console window (same window the top bar used to open).
+    let debug_label = if app.show_debug_console {
+        "Close Debug Console"
+    } else {
+        "Open Debug Console"
+    };
+    let mut debug_resp = None;
+    setting_row(ui, "", |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            debug_resp = Some(
+                ui.add(
+                    egui::Button::new(egui::RichText::new(debug_label).strong())
+                        .min_size(egui::vec2(0.0, form::ROW_HEIGHT)),
+                )
+                .on_hover_text(
+                    "Click to toggle the Debug Console window;\n\
+                     hold 1s or ui-click for Advanced Debug",
+                ),
+            );
+        });
+    });
+    let debug_resp = debug_resp.expect("the row ran");
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    if (primary_down || !debug_resp.is_pointer_button_down_on())
+        && app
+            .debug_hold
+            .update(&debug_resp, std::time::Duration::from_secs(1))
+    {
+        app.debug_hold_suppress_click = true;
+        if let Some(open) = app.monitor_panel.debug_tool_open() {
+            *open = true;
+        }
+    }
+    if debug_resp.clicked() {
+        if !std::mem::take(&mut app.debug_hold_suppress_click) {
+            app.show_debug_console = !app.show_debug_console;
+        }
+    } else if !debug_resp.is_pointer_button_down_on() {
+        app.debug_hold_suppress_click = false;
+    }
+    if debug_resp.secondary_clicked() {
+        if let Some(open) = app.monitor_panel.debug_tool_open() {
+            *open = !*open;
+        }
+    }
+    note(ui, "Opens the live app log in its own window.");
+    setting_row(ui, "", |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            log_export_window::button(app, ui);
+        });
+    });
+    let tester = setting_row(ui, "", |ui| {
+        let mut clicked = false;
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            clicked = ui
+                .add(
+                    egui::Button::new(egui::RichText::new("Open OpenConnect Tester").strong())
+                        .min_size(egui::vec2(0.0, form::ROW_HEIGHT)),
+                )
+                .clicked();
+        });
+        clicked
+    })
+    .0;
+    if tester {
+        app.open_tester(ui.ctx());
+    }
+    note(
+        ui,
+        "Stand-in for the simulator in its own window: pick a club and see every \
+         shot the app sends.",
+    );
+    let popup = setting_row(ui, "", |ui| {
+        let mut clicked = false;
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            clicked = ui
+                .add(
+                    egui::Button::new(egui::RichText::new("Test Last Shot as Popup").strong())
+                        .min_size(egui::vec2(0.0, form::ROW_HEIGHT)),
+                )
+                .clicked();
+        });
+        clicked
+    })
+    .0;
+    if popup {
+        let mut shots = state.shot_store.iter();
+        match shots.find(|shot| shot.video_count() > 0) {
+            Some(shot) => app.open_replay_popup(shot, state),
+            None => app.ctx.show_snackbar("There is no shot with a video yet.", 3),
+        }
+    }
+    note(ui, "Plays the newest shot video in the popup, as after a real shot.");
 }
 
 const SPLIT_PACKETS_HINT: &str =
@@ -2327,317 +2649,276 @@ fn wait_for_club_row(right: &mut egui::Ui, app: &mut AppShell, state: &UiState) 
     }
 }
 
-fn render_simulator(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
-    two_columns(
+fn render_sim_connection_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    // The simulator the app connects to. Restore, undo and the Save
+    // path all go through the page's standard rows.
+    let current_sim = app.settings_draft.open_connect.simulator;
+    let mut picked_sim = current_sim;
+    let (_, slot) = setting_row(ui, "Simulator:", |ui| {
+        combo(ui, "sim_choice", current_sim.label(), form::MENU_WIDTH, |ui| {
+            for option in crate::settings::Simulator::ALL {
+                ui.selectable_value(&mut picked_sim, option, option.label());
+            }
+        });
+    });
+    if picked_sim != current_sim {
+        // The choice brings what the old Presets buttons used to
+        // set: what it remembers (the path and the port), or its
+        // defaults the first time. What is in force is remembered
+        // for the choice being ui.
+        app.settings_draft.apply_simulator(picked_sim);
+        app.settings_dirty = true;
+    }
+    restore_in(
         ui,
-        &mut *app,
-        |left, app| {
-            // Left: connection — the choice, the endpoints and the relay.
-            sub_heading(left, "Connection");
-            // The simulator the app connects to. Restore, undo and the Save
-            // path all go through the page's standard rows.
-            let current_sim = app.settings_draft.open_connect.simulator;
-            let mut picked_sim = current_sim;
-            let (_, slot) = setting_row(left, "Simulator:", |ui| {
-                combo(ui, "sim_choice", current_sim.label(), form::MENU_WIDTH, |ui| {
-                    for option in crate::settings::Simulator::ALL {
-                        ui.selectable_value(&mut picked_sim, option, option.label());
-                    }
-                });
-            });
-            if picked_sim != current_sim {
-                // The choice brings what the old Presets buttons used to
-                // set: what it remembers (the path and the port), or its
-                // defaults the first time. What is in force is remembered
-                // for the choice being left.
-                app.settings_draft.apply_simulator(picked_sim);
-                app.settings_dirty = true;
-            }
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/OpenConnect/Simulator"],
-                "",
-            );
-            // Pureplay's written permission, in plain words, beside the
-            // choices it applies to (Pureplay Connect on 9760 and Pureplay
-            // (OpenConnect) on 921 — the same simulator).
-            if matches!(
-                picked_sim,
-                crate::settings::Simulator::PureplayConnect
-                    | crate::settings::Simulator::PureplayOpenConnect
-            ) {
-                note(
-                    left,
-                    "Works with Pureplay. Shots sent through this app can't be used in \
-                     Pureplay competitions or tournaments unless Pureplay confirms that in \
-                     writing. Support for this connection comes from this app's project, not \
-                     from Pureplay.",
-                );
-            }
-            // The address and the port belong to a named choice and to
-            // Custom; Auto looks at every known port and has no address of
-            // its own.
-            if current_sim != crate::settings::Simulator::Auto {
-                let ip = app.settings_draft.open_connect.gs_pro_ip.clone();
-                app.text_edits.field(
-                    left,
-                    "sim_ip",
-                    "Simulator IP Address",
-                    TextSection::Simulator,
-                    &ip,
-                    Some("simulator"),
-                    "/OpenConnect/GsProIp",
-                    valid_address,
-                    false,
-                    false,
-                    true,
-                    None,
-                    None,
-                    &mut app.settings_draft,
-                    &mut app.settings_dirty,
-                );
-                let port = app.settings_draft.open_connect.gs_pro_port;
-                app.text_edits.field(
-                    left,
-                    "sim_port",
-                    "Simulator Port",
-                    TextSection::Simulator,
-                    &port.to_string(),
-                    Some("simulator"),
-                    "/OpenConnect/GsProPort",
-                    valid_port,
-                    false,
-                    false,
-                    true,
-                    None,
-                    None,
-                    &mut app.settings_draft,
-                    &mut app.settings_dirty,
-                );
-            } else {
-                note(left, "Simulators on this computer are found by themselves.");
-            }
-            let (_, slot) = check_row(left, |ui| {
-                if ui
-                    .checkbox(
-                        &mut app.settings_draft.open_connect.auto_connect,
-                        "Connect Automatically",
-                    )
-                    .changed()
-                {
-                    app.settings_dirty = true;
-                }
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/OpenConnect/AutoConnect"],
-                "",
-            );
-            // A fixed address is not looked for: the note says what the app
-            // does with it instead.
-            note(
-                left,
-                if crate::open_connect::discovery::searchable(&app.settings_draft.open_connect) {
-                    "Looks for a simulator on this computer and connects when it finds one."
-                } else {
-                    "Keeps trying this address until it connects."
-                },
-            );
-            // Search Network: the user-started scan of the computer's own
-            // networks. A picked result becomes the fixed address and
-            // connects with the connection the scan kept.
-            crate::ui::network_search::panel(&app.ctx, state, left);
-            let (_, slot) = check_row(left, |ui| {
-                if ui
-                    .checkbox(
-                        &mut app.settings_draft.open_connect.tournament_mode,
-                        "Tournament Mode",
-                    )
-                    .on_hover_text("On by default, also after updating")
-                    .changed()
-                {
-                    app.settings_dirty = true;
-                }
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/OpenConnect/TournamentMode"],
-                "",
-            );
-            note(
-                left,
-                "Tournament Mode is on by default, also after updating. Test shots are off, \
-                 and values the app makes up are not sent. Launch monitor estimates are still \
-                 sent outside recorded Pureplay rounds. Tournament Mode only limits what this \
-                 app sends; it does not make shots valid for Pureplay competitions.",
-            );
-            let (_, slot) = check_row(left, |ui| {
-                if ui
-                    .checkbox(
-                        &mut app.settings_draft.open_connect.enable_api_relay,
-                        "Enable Connector Relay",
-                    )
-                    .on_hover_text(
-                        "Forward simulator data to another connector app on the relay port.",
-                    )
-                    .changed()
-                {
-                    app.settings_dirty = true;
-                }
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/OpenConnect/EnableApiRelay"],
-                "",
-            );
-            let relay_port = app.settings_draft.open_connect.api_relay_port;
-            app.text_edits.field(
-                left,
-                "relay_port",
-                "Connector Relay Port",
-                TextSection::Simulator,
-                &relay_port.to_string(),
-                None,
-                "/OpenConnect/ApiRelayPort",
-                valid_port,
-                false,
-                false,
-                true,
-                None,
-                None,
-                &mut app.settings_draft,
-                &mut app.settings_dirty,
-            );
-            let palette = theme::Palette::of(left.ctx());
-            match &state.relay_status {
-                RelayStatus::Stopped => {}
-                RelayStatus::Starting(port) => {
-                    note(left, &format!("Relay starting on port {port}..."));
-                }
-                RelayStatus::Listening(port) => {
-                    let text = format!("Relay running on port {port}");
-                    left.colored_label(palette.readable(palette.good), text);
-                }
-                RelayStatus::Failed(reason) => {
-                    let text = format!("Relay not running: {reason}");
-                    left.add(
-                        egui::Label::new(
-                            egui::RichText::new(text).color(palette.readable(palette.error)),
-                        )
-                        .wrap(),
-                    );
-                }
-            }
-        },
-        |right, app| {
-            // Right: launch behaviour.
-            sub_heading(right, "Behaviour");
-            let (_, slot) = check_row(right, |ui| {
-                if ui
-                    .checkbox(
-                        &mut app.settings_draft.open_connect.auto_start_gs_pro,
-                        "Launch Simulator Automatically",
-                    )
-                    .changed()
-                {
-                    app.settings_dirty = true;
-                }
-            });
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/OpenConnect/AutoStartGsPro"],
-                "",
-            );
-            let (_, slot) = check_row(right, |ui| {
-                if ui
-                    .checkbox(
-                        &mut app.settings_draft.open_connect.skip_gs_pro_launcher,
-                        "Skip Simulator Launcher",
-                    )
-                    .changed()
-                {
-                    app.settings_dirty = true;
-                }
-            });
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/OpenConnect/SkipGsProLauncher"],
-                "",
-            );
-            note(right, "Applies when the app starts");
-            // Split packets: a chosen simulator shows one row for its own
-            // value; Auto and Custom show the group, because the simulator
-            // that is found decides which switch runs. Pureplay Connect is
-            // left out: its own protocol always takes both packets. Under
-            // them, the club-data wait. Pretend SGO turns the split rows
-            // off with the reason.
-            match app.settings_draft.open_connect.simulator {
-                Simulator::Auto | Simulator::Custom => {
-                    split_packets_row(right, app, state, SplitKey::Main, true);
-                    split_packets_row(right, app, state, SplitKey::InfiniteTees, true);
-                    split_packets_row(right, app, state, SplitKey::MuniGolf, true);
-                    split_packets_row(right, app, state, SplitKey::MaxBogey, true);
-                    split_packets_row(right, app, state, SplitKey::PureplayOpenConnect, true);
-                }
-                Simulator::GsPro => split_packets_row(right, app, state, SplitKey::Main, false),
-                Simulator::InfiniteTees => {
-                    split_packets_row(right, app, state, SplitKey::InfiniteTees, false)
-                }
-                Simulator::MuniGolf => split_packets_row(right, app, state, SplitKey::MuniGolf, false),
-                Simulator::MaxBogey => split_packets_row(right, app, state, SplitKey::MaxBogey, false),
-                Simulator::PureplayConnect => {}
-                Simulator::PureplayOpenConnect => {
-                    split_packets_row(right, app, state, SplitKey::PureplayOpenConnect, false)
-                }
-            }
-            wait_for_club_row(right, app, state);
-            if app.settings_draft.open_connect.pretend_sgo {
-                note(
-                    right,
-                    "Split packets are not available while pretending to be SquareGolf.",
-                );
-            }
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/OpenConnect/Simulator"],
+        "",
+    );
+    // Pureplay's written permission, in plain words, beside the
+    // choices it applies to (Pureplay Connect on 9760 and Pureplay
+    // (OpenConnect) on 921 — the same simulator).
+    if matches!(
+        picked_sim,
+        crate::settings::Simulator::PureplayConnect
+            | crate::settings::Simulator::PureplayOpenConnect
+    ) {
+        note(
+            ui,
+            "Works with Pureplay. Shots sent through this app can't be used in \
+             Pureplay competitions or tournaments unless Pureplay confirms that in \
+             writing. Support for this connection comes from this app's project, not \
+             from Pureplay.",
+        );
+    }
+    // The address and the port belong to a named choice and to
+    // Custom; Auto looks at every known port and has no address of
+    // its own.
+    if current_sim != crate::settings::Simulator::Auto {
+        let ip = app.settings_draft.open_connect.gs_pro_ip.clone();
+        app.text_edits.field(
+            ui,
+            "sim_ip",
+            "Simulator IP Address",
+            TextSection::Simulator,
+            &ip,
+            Some("simulator"),
+            "/OpenConnect/GsProIp",
+            valid_address,
+            false,
+            false,
+            true,
+            None,
+            None,
+            &mut app.settings_draft,
+            &mut app.settings_dirty,
+        );
+        let port = app.settings_draft.open_connect.gs_pro_port;
+        app.text_edits.field(
+            ui,
+            "sim_port",
+            "Simulator Port",
+            TextSection::Simulator,
+            &port.to_string(),
+            Some("simulator"),
+            "/OpenConnect/GsProPort",
+            valid_port,
+            false,
+            false,
+            true,
+            None,
+            None,
+            &mut app.settings_draft,
+            &mut app.settings_dirty,
+        );
+    } else {
+        note(ui, "Simulators on this computer are found by themselves.");
+    }
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.open_connect.auto_connect,
+                "Connect Automatically",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/OpenConnect/AutoConnect"],
+        "",
+    );
+    // A fixed address is not looked for: the note says what the app
+    // does with it instead.
+    note(
+        ui,
+        if crate::open_connect::discovery::searchable(&app.settings_draft.open_connect) {
+            "Looks for a simulator on this computer and connects when it finds one."
+        } else {
+            "Keeps trying this address until it connects."
         },
     );
+    // Search Network: the user-started scan of the computer's own
+    // networks. A picked result becomes the fixed address and
+    // connects with the connection the scan kept.
+    crate::ui::network_search::panel(&app.ctx, state, ui);
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.open_connect.tournament_mode,
+                "Tournament Mode",
+            )
+            .on_hover_text("On by default, also after updating")
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/OpenConnect/TournamentMode"],
+        "",
+    );
+    note(
+        ui,
+        "Tournament Mode is on by default, also after updating. Test shots are off, \
+         and values the app makes up are not sent. Launch monitor estimates are still \
+         sent outside recorded Pureplay rounds. Tournament Mode only limits what this \
+         app sends; it does not make shots valid for Pureplay competitions.",
+    );
+}
 
-    // Full width: program path + Browse, which saves at once.
-    ui.add_space(6.0);
+fn render_sim_relay_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.open_connect.enable_api_relay,
+                "Enable Connector Relay",
+            )
+            .on_hover_text(
+                "Forward simulator data to another connector app on the relay port.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/OpenConnect/EnableApiRelay"],
+        "",
+    );
+    let relay_port = app.settings_draft.open_connect.api_relay_port;
+    app.text_edits.field(
+        ui,
+        "relay_port",
+        "Connector Relay Port",
+        TextSection::Simulator,
+        &relay_port.to_string(),
+        None,
+        "/OpenConnect/ApiRelayPort",
+        valid_port,
+        false,
+        false,
+        true,
+        None,
+        None,
+        &mut app.settings_draft,
+        &mut app.settings_dirty,
+    );
+    let palette = theme::Palette::of(ui.ctx());
+    match &state.relay_status {
+        RelayStatus::Stopped => {}
+        RelayStatus::Starting(port) => {
+            note(ui, &format!("Relay starting on port {port}..."));
+        }
+        RelayStatus::Listening(port) => {
+            let text = format!("Relay running on port {port}");
+            ui.colored_label(palette.readable(palette.good), text);
+        }
+        RelayStatus::Failed(reason) => {
+            let text = format!("Relay not running: {reason}");
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(text).color(palette.readable(palette.error)),
+                )
+                .wrap(),
+            );
+        }
+    }
+}
+
+fn render_sim_launch_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.open_connect.auto_start_gs_pro,
+                "Launch Simulator Automatically",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/OpenConnect/AutoStartGsPro"],
+        "",
+    );
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.open_connect.skip_gs_pro_launcher,
+                "Skip Simulator Launcher",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/OpenConnect/SkipGsProLauncher"],
+        "",
+    );
+    note(ui, "Applies when the app starts");
     let exe = app.settings_draft.open_connect.gs_pro_exe.clone();
     let browse = app.text_edits.field(
         ui,
@@ -2663,6 +2944,116 @@ fn render_simulator(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             app.ctx.show_snackbar("Could not open the file dialog.", 3);
         }
     }
+    render_packets_advanced(app, ui, state);
+}
+
+fn render_sim_packets_rows(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    // Split packets: a chosen simulator shows one row for its own
+    // value; Auto and Custom show the group, because the simulator
+    // that is found decides which switch runs. Pureplay Connect is
+    // ui out: its own protocol always takes both packets. Under
+    // them, the club-data wait. Pretend SGO turns the split rows
+    // off with the reason.
+    match app.settings_draft.open_connect.simulator {
+        Simulator::Auto | Simulator::Custom => {
+            split_packets_row(ui, app, state, SplitKey::Main, true);
+            split_packets_row(ui, app, state, SplitKey::InfiniteTees, true);
+            split_packets_row(ui, app, state, SplitKey::MuniGolf, true);
+            split_packets_row(ui, app, state, SplitKey::MaxBogey, true);
+            split_packets_row(ui, app, state, SplitKey::PureplayOpenConnect, true);
+        }
+        Simulator::GsPro => split_packets_row(ui, app, state, SplitKey::Main, false),
+        Simulator::InfiniteTees => {
+            split_packets_row(ui, app, state, SplitKey::InfiniteTees, false)
+        }
+        Simulator::MuniGolf => split_packets_row(ui, app, state, SplitKey::MuniGolf, false),
+        Simulator::MaxBogey => split_packets_row(ui, app, state, SplitKey::MaxBogey, false),
+        Simulator::PureplayConnect => {}
+        Simulator::PureplayOpenConnect => {
+            split_packets_row(ui, app, state, SplitKey::PureplayOpenConnect, false)
+        }
+    }
+    wait_for_club_row(ui, app, state);
+    if app.settings_draft.open_connect.pretend_sgo {
+        note(
+            ui,
+            "Split packets are not available while pretending to be SquareGolf.",
+        );
+    }
+}
+
+/// Where the split-packets popup is open (the id of its flag).
+const PACKETS_POPUP_OPEN: &str = "settings_packets_popup_open";
+
+/// The "Advanced…" row of the Launching card: a button that opens a popup
+/// with one switch per packet kind (split packets and the club-path wait).
+fn render_packets_advanced(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let open_id = egui::Id::new(PACKETS_POPUP_OPEN);
+    let ctx = ui.ctx().clone();
+    let (button, _slot) = setting_row(ui, "Packets:", |ui| {
+        ui.button("Advanced…").on_hover_text(
+            "Split packets and the club-path wait: how the shot data is sent to the \
+             simulator.",
+        )
+    });
+    let anchor = button.rect;
+    let was_open = ctx.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    if button.clicked() {
+        ctx.data_mut(|d| d.insert_temp(open_id, !was_open));
+        return;
+    }
+    if !was_open {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let width = (screen.width() - 16.0).clamp(280.0, 460.0);
+    let pos = egui::pos2(
+        anchor.min.x.min((screen.max.x - width - 8.0).max(8.0)),
+        (anchor.max.y + 6.0).min((screen.max.y - 60.0).max(8.0)),
+    );
+    let mut closed = false;
+    let resp = egui::Area::new(egui::Id::new("settings_packets_popup"))
+        .fixed_pos(pos)
+        .order(egui::Order::Tooltip)
+        .show(&ctx, |ui| {
+            egui::Frame::popup(&ctx.style()).show(ui, |ui| {
+                ui.set_width(width);
+                // The close button in a fresh child rect: a right-to-left row
+                // drawn straight in an Area feeds its rect back and grows it.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 24.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Close").clicked() {
+                                closed = true;
+                            }
+                        });
+                    },
+                );
+                ui.strong("Packets");
+                render_sim_packets_rows(app, ui, state);
+            });
+        });
+    let popup_rect = resp.response.rect;
+    let inside = |p: egui::Pos2| popup_rect.contains(p) || anchor.contains(p);
+    let outside = ctx.input(|i| {
+        if i.key_pressed(egui::Key::Escape) {
+            return true;
+        }
+        i.events.iter().any(|e| match e {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } => !inside(*pos),
+            _ => false,
+        })
+    });
+    if closed || outside {
+        ctx.data_mut(|d| d.insert_temp(open_id, false));
+    }
 }
 
 /// The MLM driver the Model row asks for: the chosen model's own. Auto
@@ -2680,7 +3071,7 @@ fn rapsodo_driver_wanted(model: RapsodoModel, before: LaunchMonitorKind) -> Laun
     }
 }
 
-fn render_launch_monitor(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+fn render_lm_device_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let before = app.settings_draft.monitors.active_monitor;
     // One menu entry per group: "Rapsodo" stands for both MLM drivers and
     // the Model row below says which one, or Auto; Square Golf stays its own.
@@ -2804,7 +3195,9 @@ fn render_launch_monitor(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
     if let Some(hint) = app.monitor_panel.connection_mode_hint(&app.settings_draft) {
         note(ui, hint);
     }
-    ui.add_space(6.0);
+}
+
+fn render_lm_connection_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
 
     two_columns(
         ui,
@@ -2918,7 +3311,7 @@ fn render_launch_monitor(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
     );
 }
 
-fn render_putting(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+fn render_putting_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     two_columns(
         ui,
         &mut *app,
@@ -3017,14 +3410,9 @@ fn render_putting(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         },
     );
 
-    // The external ball_tracking / webcam script settings only apply when
-    // the built-in tracker is off.
-    if app.settings_draft.putting.use_native_putting {
-        return;
-    }
+}
 
-    ui.add_space(6.0);
-    sub_heading(ui, "External Putting App");
+fn render_putting_external_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     note(ui, "These apply when putting is turned on again.");
     two_columns(
         ui,
@@ -3277,7 +3665,7 @@ pub(crate) fn retention_storage_text(mb: u64) -> String {
     }
 }
 
-fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+fn render_storage_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // What happens to the shots' files. The rows that need an MLM unit —
     // the video download ("Shot Vision" and "Impact Vision" clips), the
     // replay opening, the alignment gate and cameras — live in that driver's
@@ -3473,14 +3861,25 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     );
     note(ui, "Applies when the app starts");
 
-    render_replay(app, ui, state);
+    ui.add_space(4.0);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!(
+                "Saved shot data and videos are stored in {}.",
+                app.ctx.shots_dir().display()
+            ))
+            .weak(),
+        )
+        .wrap(),
+    );
+}
 
+fn render_overlays_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // The overlays drawn over the shot's videos: three switches, all off by
     // default — off is exactly what the app showed before they existed. They
     // apply to the shots already saved at once: everything is drawn from the
     // shot's stored data at display time, never burned into the mp4.
     ui.add_space(10.0);
-    sub_heading(ui, "Overlays");
     let (_, slot) = check_row(ui, |ui| {
         if ui
             .checkbox(
@@ -3575,11 +3974,13 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
          videos themselves.",
     );
 
+}
+
+fn render_last_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // The Last Shot window: its own OS window with the newest shot's numbers
     // big, drawings of what the unit measured, and looping videos. Its place
     // is the window's own; these choices save with the rest of the page.
     ui.add_space(10.0);
-    sub_heading(ui, "Last Shot Window");
     let (_, slot) = check_row(ui, |ui| {
         if ui
             .checkbox(
@@ -3711,7 +4112,9 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     });
 
     ui.add_space(10.0);
-    sub_heading(ui, "Video Hardware");
+}
+
+fn render_hardware_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let decode_choice = app.settings_draft.video.decode_hardware;
     let (_, slot) = setting_row(ui, "Decode:", |ui| {
         let mut picked = decode_choice;
@@ -3805,244 +4208,227 @@ fn render_video(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         crate::video::hardware::ensure_detection(app.ctx.clone(), true);
     }
 
-    ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(format!(
-                "Saved shot data and videos are stored in {}.",
-                app.ctx.shots_dir().display()
-            ))
-            .weak(),
-        )
-        .wrap(),
-    );
 }
 
 /// How new shots are replayed. Saved with the rest of the page, once no
 /// pointer button is held; the replay windows change the same settings, and
 /// the draft follows them.
-fn render_replay(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+fn render_replay_window_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
+    let views = ReplayAngle::ALL.map(|view| (view, view.setting_label()));
+
+    let choice = crate::settings::AfterEachShot::of(&app.settings_draft.video);
+    let (_, slot) = setting_row(ui, "After Each Shot:", |ui| {
+        let mut picked = choice;
+        combo(ui, "after_each_shot", picked.label(), form::MENU_WIDTH, |ui| {
+            for candidate in crate::settings::AfterEachShot::ALL {
+                if ui
+                    .selectable_value(&mut picked, candidate, candidate.label())
+                    .changed()
+                {
+                    candidate.apply(&mut app.settings_draft.video);
+                    app.settings_dirty = true;
+                }
+            }
+        })
+        .on_hover_text(
+            "What opens when a new shot's video has been downloaded. Don't Show \
+             opens nothing after any shot; the Last Shot window has its own video \
+             setting.",
+        );
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/AutoOpenShotReplay", "/Video/ReplayAsPopup"],
+        "",
+    );
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                &mut app.settings_draft.video.replay_wait_for_both,
+                "Wait for Both Videos",
+            )
+            .on_hover_text(
+                "The second video arrives a few seconds after the first. With Both \
+                 Videos chosen: on, both start together once they are there; off, the \
+                 first one plays ui away, then both. A single video choice plays \
+                 that video and waits for it to arrive.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/ReplayWaitForBoth"],
+        "",
+    );
+    let current = views
+        .iter()
+        .find(|(view, _)| *view == app.settings_draft.video.replay_view)
+        .map_or("", |(_, text)| text);
+    let (_, slot) = setting_row(ui, "Videos:", |ui| {
+        combo(ui, "replay_view", current, form::MENU_WIDTH, |ui| {
+            for (option, text) in &views {
+                if ui
+                    .selectable_value(
+                        &mut app.settings_draft.video.replay_view,
+                        *option,
+                        *text,
+                    )
+                    .changed()
+                {
+                    app.settings_dirty = true;
+                }
+            }
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/ReplayView"],
+        "",
+    );
+    note(ui, "Also remembers what you choose in the window, and where you put it.");
+}
+
+fn render_popup_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let views = ReplayAngle::ALL.map(|view| (view, view.setting_label()));
     let layouts = ReplayLayout::ALL.map(|layout| (layout, layout.label()));
 
-    ui.add_space(10.0);
-    two_columns(
-        ui,
-        &mut *app,
-        |left, app| {
-            sub_heading(left, "Replay Window");
-            let choice = crate::settings::AfterEachShot::of(&app.settings_draft.video);
-            let (_, slot) = setting_row(left, "After Each Shot:", |ui| {
-                let mut picked = choice;
-                combo(ui, "after_each_shot", picked.label(), form::MENU_WIDTH, |ui| {
-                    for candidate in crate::settings::AfterEachShot::ALL {
-                        if ui
-                            .selectable_value(&mut picked, candidate, candidate.label())
-                            .changed()
-                        {
-                            candidate.apply(&mut app.settings_draft.video);
-                            app.settings_dirty = true;
-                        }
-                    }
-                })
-                .on_hover_text(
-                    "What opens when a new shot's video has been downloaded. Don't Show \
-                     opens nothing after any shot; the Last Shot window has its own video \
-                     setting.",
-                );
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/Video/AutoOpenShotReplay", "/Video/ReplayAsPopup"],
-                "",
-            );
-            let (_, slot) = check_row(left, |ui| {
+    let current = views
+        .iter()
+        .find(|(view, _)| *view == app.settings_draft.video.popup_view)
+        .map_or("", |(_, text)| text);
+    let (_, slot) = setting_row(ui, "Videos:", |ui| {
+        combo(ui, "popup_view", current, form::MENU_WIDTH, |ui| {
+            for (option, text) in &views {
                 if ui
-                    .checkbox(
-                        &mut app.settings_draft.video.replay_wait_for_both,
-                        "Wait for Both Videos",
-                    )
-                    .on_hover_text(
-                        "The second video arrives a few seconds after the first. With Both \
-                         Videos chosen: on, both start together once they are there; off, the \
-                         first one plays right away, then both. A single video choice plays \
-                         that video and waits for it to arrive.",
+                    .selectable_value(
+                        &mut app.settings_draft.video.popup_view,
+                        *option,
+                        *text,
                     )
                     .changed()
                 {
                     app.settings_dirty = true;
                 }
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/Video/ReplayWaitForBoth"],
-                "",
-            );
-            let current = views
-                .iter()
-                .find(|(view, _)| *view == app.settings_draft.video.replay_view)
-                .map_or("", |(_, text)| text);
-            let (_, slot) = setting_row(left, "Videos:", |ui| {
-                combo(ui, "replay_view", current, form::MENU_WIDTH, |ui| {
-                    for (option, text) in &views {
-                        if ui
-                            .selectable_value(
-                                &mut app.settings_draft.video.replay_view,
-                                *option,
-                                *text,
-                            )
-                            .changed()
-                        {
-                            app.settings_dirty = true;
-                        }
-                    }
-                });
-            });
-            restore_in(
-                left,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/Video/ReplayView"],
-                "",
-            );
-            note(left, "Also remembers what you choose in the window, and where you put it.");
-        },
-        |right, app| {
-            sub_heading(right, "Popup");
-            let current = views
-                .iter()
-                .find(|(view, _)| *view == app.settings_draft.video.popup_view)
-                .map_or("", |(_, text)| text);
-            let (_, slot) = setting_row(right, "Videos:", |ui| {
-                combo(ui, "popup_view", current, form::MENU_WIDTH, |ui| {
-                    for (option, text) in &views {
-                        if ui
-                            .selectable_value(
-                                &mut app.settings_draft.video.popup_view,
-                                *option,
-                                *text,
-                            )
-                            .changed()
-                        {
-                            app.settings_dirty = true;
-                        }
-                    }
-                });
-            });
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/Video/PopupView"],
-                "",
-            );
-            let side_by_side = app.settings_draft.video.popup_view == ReplayAngle::SideBySide;
-            let current = layouts
-                .iter()
-                .find(|(layout, _)| *layout == app.settings_draft.video.popup_layout)
-                .map_or("", |(_, text)| text);
-            let (_, slot) = setting_row(right, "Arrangement:", |ui| {
-                ui.add_enabled_ui(side_by_side, |ui| {
-                    combo(ui, "popup_layout", current, form::MENU_WIDTH, |ui| {
-                        for (option, text) in &layouts {
-                            if ui
-                                .selectable_value(
-                                    &mut app.settings_draft.video.popup_layout,
-                                    *option,
-                                    *text,
-                                )
-                                .changed()
-                            {
-                                app.settings_dirty = true;
-                            }
-                        }
-                    });
-                });
-            });
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/Video/PopupLayout"],
-                "",
-            );
-            let (_, slot) = setting_row(right, "Closes After:", |ui| {
-                if ui
-                    .add_sized(
-                        egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
-                        egui::DragValue::new(&mut app.settings_draft.video.popup_linger_secs)
-                            .range(0..=60)
-                            .suffix(" s")
-                            // A typed number commits on Enter or leaving the box.
-                            .update_while_editing(false),
-                    )
-                    .on_hover_text("How long the popup stays after the last video has finished playing.")
-                    .changed()
-                {
-                    app.settings_dirty = true;
-                }
-            });
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/Video/PopupLingerSecs"],
-                " s",
-            );
-            app.popup_place
-                .show(right, &app.ctx, state, &replay_popup::PLACE);
-            // One button for the whole place group: screen, position and
-            // size; the slot keeps its restore button on the line.
-            let (adjust, slot) = setting_row(right, "", |ui| {
-                ui.button("Place and Resize by Hand...").on_hover_text(
-                    "Opens the popup so that you can drag it where it belongs.",
-                )
-            });
-            let adjust = adjust.clicked();
-            restore_in(
-                right,
-                slot,
-                &app.ctx,
-                &state.settings,
-                &mut app.settings_json,
-                &mut app.settings_draft,
-                &mut app.undo,
-                &["/Video/PopupWindow"],
-                "",
-            );
-            if adjust {
-                app.adjust_replay_popup(state);
             }
-        },
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/PopupView"],
+        "",
     );
+    let side_by_side = app.settings_draft.video.popup_view == ReplayAngle::SideBySide;
+    let current = layouts
+        .iter()
+        .find(|(layout, _)| *layout == app.settings_draft.video.popup_layout)
+        .map_or("", |(_, text)| text);
+    let (_, slot) = setting_row(ui, "Arrangement:", |ui| {
+        ui.add_enabled_ui(side_by_side, |ui| {
+            combo(ui, "popup_layout", current, form::MENU_WIDTH, |ui| {
+                for (option, text) in &layouts {
+                    if ui
+                        .selectable_value(
+                            &mut app.settings_draft.video.popup_layout,
+                            *option,
+                            *text,
+                        )
+                        .changed()
+                    {
+                        app.settings_dirty = true;
+                    }
+                }
+            });
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/PopupLayout"],
+        "",
+    );
+    let (_, slot) = setting_row(ui, "Closes After:", |ui| {
+        if ui
+            .add_sized(
+                egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
+                egui::DragValue::new(&mut app.settings_draft.video.popup_linger_secs)
+                    .range(0..=60)
+                    .suffix(" s")
+                    // A typed number commits on Enter or leaving the box.
+                    .update_while_editing(false),
+            )
+            .on_hover_text("How long the popup stays after the last video has finished playing.")
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/PopupLingerSecs"],
+        " s",
+    );
+    app.popup_place
+        .show(ui, &app.ctx, state, &replay_popup::PLACE);
+    // One button for the whole place group: screen, position and
+    // size; the slot keeps its restore button on the line.
+    let (adjust, slot) = setting_row(ui, "", |ui| {
+        ui.button("Place and Resize by Hand...").on_hover_text(
+            "Opens the popup so that you can drag it where it belongs.",
+        )
+    });
+    let adjust = adjust.clicked();
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Video/PopupWindow"],
+        "",
+    );
+    if adjust {
+        app.adjust_replay_popup(state);
+    }
 }
 
 fn open_exe_picker(
@@ -4208,52 +4594,9 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.application_settings.minimize_to_tray = draft.application_settings.minimize_to_tray;
 }
 
-/// A full-width stacked settings section card. When `scroll_target` matches
-/// `index` (set by a left-tree click) the card is scrolled into view.
-/// `changed` is how many of the section's settings differ from their
-/// defaults, shown as a weak "N changed" next to the title.
-fn settings_section(
-    ui: &mut egui::Ui,
-    index: usize,
-    scroll_target: Option<usize>,
-    title: &str,
-    changed: usize,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) {
-    let title_resp = theme::card(ui)
-        .inner_margin(egui::Margin::symmetric(20, 18))
-        .show(ui, |ui| {
-            let w = ui.available_width();
-            ui.set_width(w);
-            // The card never grows wider than the column it is in: a row that
-            // wants more overflows inside it instead of stretching the card
-            // past the window.
-            ui.set_max_width(w);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            let title_resp = ui
-                .horizontal_wrapped(|ui| {
-                    let title_resp = theme::section_title(ui, title);
-                    if changed > 0 {
-                        ui.add_space(8.0);
-                        ui.weak(format!("{changed} changed"));
-                    }
-                    title_resp
-                })
-                .inner;
-            ui.add_space(8.0);
-            add_contents(ui);
-            title_resp
-        })
-        .inner;
-    if scroll_target == Some(index) {
-        // The scroll area is not animated, so this jump applies at once.
-        title_resp.scroll_to_me(Some(egui::Align::Min));
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{merge_settings_draft, Section};
+    use super::merge_settings_draft;
     use crate::launch_monitor::LaunchMonitorKind;
     use crate::settings::AppSettings;
     use eframe::egui;
@@ -4470,37 +4813,24 @@ mod tests {
     }
 
     #[test]
-    fn monitor_sections_are_listed_where_the_driver_places_them() {
-        use super::Section;
+    fn monitor_sections_are_placed_on_the_page_the_driver_asks_for() {
+        use super::Page;
         use crate::launch_monitor::{MonitorSettingsSection, SectionPlacement};
-        let section = |placement| MonitorSettingsSection {
-            title: "",
-            placement,
-            restore: &[],
+        let page = |placement| {
+            Page::of_monitor_section(&MonitorSettingsSection {
+                title: "",
+                placement,
+                restore: &[],
+            })
         };
-        assert_eq!(
-            Section::all(&[
-                section(SectionPlacement::AfterVideo),
-                section(SectionPlacement::AfterLaunchMonitor),
-                section(SectionPlacement::AfterLaunchMonitor),
-            ]),
-            [
-                Section::Application,
-                Section::Simulator,
-                Section::LaunchMonitor,
-                Section::Monitor(1),
-                Section::Monitor(2),
-                Section::Putting,
-                Section::Video,
-                Section::Monitor(0),
-                Section::Tablet,
-                Section::Debug,
-            ]
-        );
-        // With no monitor sections at all the page is still complete:
-        // Application (which carries the Home rows), Simulator, Launch
-        // Monitor, Putting, Video, the Phone & Tablet Page and Debug.
-        assert_eq!(Section::all(&[]).len(), 7);
+        assert_eq!(page(SectionPlacement::AfterLaunchMonitor), Page::LaunchMonitor);
+        assert_eq!(page(SectionPlacement::LaunchMonitorAdvanced), Page::LaunchMonitor);
+        assert_eq!(page(SectionPlacement::AfterVideo), Page::Replay);
+        // The sidebar always lists the same ten pages, whatever the monitor.
+        assert_eq!(Page::ALL.len(), 10);
+        for (i, page) in Page::ALL.iter().enumerate() {
+            assert_eq!(page.index(), i);
+        }
     }
 
     /// Every text of one rendered frame with its position.
@@ -4625,11 +4955,7 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
         let mut app = crate::ui::AppShell::new(&cc, ctx.clone());
         // The Simulator section's place in the navigation tree.
-        let sections = Section::all(app.monitor_panel.settings_sections());
-        let active = sections
-            .iter()
-            .position(|section| matches!(section, Section::Simulator))
-            .expect("the Simulator section");
+        let active = super::Page::Simulator.index();
         egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_tree_active"), active));
         let state = ctx.snapshot();
 
@@ -4760,11 +5086,7 @@ mod tests {
         let mut app = crate::ui::AppShell::new(&cc, ctx.clone());
         // The first section in the navigation tree: the line is pinned to
         // the column beside it, on every section.
-        let sections = Section::all(app.monitor_panel.settings_sections());
-        let active = sections
-            .iter()
-            .position(|section| matches!(section, Section::Application))
-            .expect("the Application section");
+        let active = super::Page::Appearance.index();
         egui_ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_tree_active"), active));
         let state = ctx.snapshot();
         // Tall enough to show the whole page without scrolling.
@@ -4791,8 +5113,12 @@ mod tests {
         );
     }
 
-    /// Every text on the Settings page while `kind` is the active monitor.
-    fn rendered_page(kind: LaunchMonitorKind) -> Vec<(String, egui::Pos2)> {
+    /// Every text of every Settings page while `kind` is the active monitor,
+    /// with the settings `with` shapes, page by page (1280 px wide).
+    fn rendered_pages(
+        kind: LaunchMonitorKind,
+        with: impl FnOnce(&mut crate::settings::AppSettings),
+    ) -> Vec<(super::Page, Vec<(String, egui::Pos2)>)> {
         let temp_guard = crate::testdirs::TempDirGuard::new("settings-order");
         let dir = temp_guard.path().join(format!(
             "mlm2pro-settings-order-{}-{}",
@@ -4803,13 +5129,14 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = crate::state::SharedContext::new_in_dir(dir.clone(), tx);
         ctx.update_settings(|s| s.monitors.active_monitor = kind);
+        ctx.update_settings(with);
         ctx.update_ui(|ui| ui.active_monitor = kind);
         let egui_ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
         let mut app = crate::ui::AppShell::new(&cc, ctx.clone());
         let state = ctx.snapshot();
 
-        // Tall enough to show the whole page without scrolling.
+        // Tall enough to show a whole page without scrolling.
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -4817,42 +5144,93 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut texts = Vec::new();
-        for _ in 0..3 {
-            let output = egui_ctx.run(input.clone(), |egui_ctx| {
-                egui::CentralPanel::default()
-                    .show(egui_ctx, |ui| super::render(&mut app, ui, &state));
-            });
-            texts = rendered_texts(output.shapes);
+        let mut pages = Vec::new();
+        for page in super::Page::ALL {
+            super::show_page(&egui_ctx, page);
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let output = egui_ctx.run(input.clone(), |egui_ctx| {
+                    egui::CentralPanel::default()
+                        .show(egui_ctx, |ui| super::render(&mut app, ui, &state));
+                });
+                texts = rendered_texts(output.shapes);
+            }
+            pages.push((page, texts));
         }
         let _ = std::fs::remove_dir_all(&dir);
-        texts
+        pages
+    }
+
+    /// The texts of all pages together (positions only mean something within
+    /// one page).
+    fn rendered_page(kind: LaunchMonitorKind) -> Vec<(String, egui::Pos2)> {
+        rendered_pages(kind, |_| {})
+            .into_iter()
+            .flat_map(|(_, texts)| texts)
+            .collect()
+    }
+
+    /// The texts of one page.
+    fn page_texts(
+        pages: &[(super::Page, Vec<(String, egui::Pos2)>)],
+        page: super::Page,
+    ) -> &[(String, egui::Pos2)] {
+        &pages.iter().find(|(p, _)| *p == page).expect("the page").1
     }
 
     #[test]
     fn mlm2pro_settings_keep_their_order_on_the_page() {
-        let texts = rendered_page(LaunchMonitorKind::Mlm2Pro);
-        let groups: [&[&str]; 5] = [
-            &[
-                "Application",
-                "Simulator",
-                "Launch Monitor",
-                "Wi-Fi Setup",
-                "Putting",
-                "Video",
-                "Third-Party Authorization",
-                "Shot Videos",
-                "Phone & Tablet Page",
-                "Debug",
-            ],
+        use super::Page;
+        use crate::launch_monitor::mlm2pro::ConnectionMode;
+        let pages = rendered_pages(LaunchMonitorKind::Mlm2Pro, |s| {
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        });
+        // In the page, labels in the order given (one column of one page).
+        let in_order = |page: Page, labels: &[&str]| {
+            let texts = page_texts(&pages, page);
+            let mut last = f32::NEG_INFINITY;
+            for label in labels {
+                let found: Vec<&egui::Pos2> = texts
+                    .iter()
+                    .filter(|(text, pos)| text == label && pos.x > 220.0)
+                    .map(|(_, pos)| pos)
+                    .collect();
+                assert_eq!(found.len(), 1, "{label}: {texts:?}");
+                assert!(found[0].y > last, "{label} is out of order");
+                last = found[0].y;
+            }
+        };
+        // The sidebar lists the ten pages in order.
+        let texts = page_texts(&pages, Page::Appearance);
+        let mut last = f32::NEG_INFINITY;
+        for page in Page::ALL {
+            let y = texts
+                .iter()
+                .find(|(text, pos)| text == page.title() && pos.x < 220.0)
+                .unwrap_or_else(|| panic!("{} is in the sidebar", page.title()))
+                .1
+                .y;
+            assert!(y > last, "{} is out of order", page.title());
+            last = y;
+        }
+        in_order(
+            Page::LaunchMonitor,
             &[
                 "Auto-Connect Launch Monitor",
                 "Wake Launch Monitor Automatically",
+                "Ball:",
+                "Device Name:",
+                "Reconnect Wait Time:",
             ],
-            &["Ball:", "Device Name:", "Reconnect Wait Time:"],
-            // The Video page keeps the storage rows; the rows that need an
-            // MLM unit sit, in order, in the "Shot Videos" section.
+        );
+        // The storage rows are on their page; the rows that need an MLM unit
+        // sit, in order, in the "Shot Videos" card of the Replay page.
+        in_order(
+            Page::ShotsStorage,
             &["Save Each Session in Its Own Folder", "Load Previous Shots on Startup"],
+        );
+        in_order(
+            Page::Replay,
             &[
                 "Automatically Download Shot Videos",
                 "Save the Impact Zip with Each Shot",
@@ -4860,29 +5238,36 @@ mod tests {
                 "Keep Alignment Level Sensor Active",
                 "Reduce Live Video Quality (Slow Computers)",
             ],
-        ];
-        for group in groups {
-            // Section names appear twice: in the navigation and as a title.
-            let columns = if group[0] == "Application" { 2 } else { 1 };
-            let mut last = vec![f32::NEG_INFINITY; columns];
-            for label in group {
-                let mut found: Vec<egui::Pos2> = texts
-                    .iter()
-                    .filter(|(text, _)| text == label)
-                    .map(|(_, pos)| *pos)
-                    .collect();
-                assert_eq!(found.len(), columns, "{label}: {texts:?}");
-                found.sort_by(|a, b| a.x.total_cmp(&b.x));
-                for (pos, last) in found.iter().zip(&mut last) {
-                    assert!(pos.y > *last, "{label} is out of order");
-                    *last = pos.y;
-                }
-            }
-        }
+        );
         assert!(
-            texts.iter().any(|(text, _)| text == "Scan for Networks"),
+            page_texts(&pages, Page::LaunchMonitor)
+                .iter()
+                .any(|(text, _)| text == "Scan for Networks"),
             "shown although no backend is running yet"
         );
+    }
+
+    /// Bluetooth only has no Wi-Fi and no alignment: their cards start folded
+    /// and open with a click on the title; Wi-Fi mode shows them open.
+    #[test]
+    fn bluetooth_only_starts_the_wifi_and_alignment_cards_folded() {
+        use super::Page;
+        use crate::launch_monitor::mlm2pro::ConnectionMode;
+        let has = |pages: &[(Page, Vec<(String, egui::Pos2)>)], page, label: &str| {
+            page_texts(pages, page).iter().any(|(t, _)| t == label)
+        };
+        let ble = rendered_pages(LaunchMonitorKind::Mlm2Pro, |_| {});
+        assert!(has(&ble, Page::LaunchMonitor, "Wi-Fi Setup"), "the title stays");
+        assert!(!has(&ble, Page::LaunchMonitor, "Scan for Networks"), "folded");
+        assert!(has(&ble, Page::Replay, "Shot Videos"));
+        assert!(!has(&ble, Page::Replay, "Require Alignment Before Session"), "folded");
+        // Not Third-Party Authorization's: it is Advanced, folded either way.
+        assert!(!has(&ble, Page::LaunchMonitor, "Authorization Expires:"));
+        let wifi = rendered_pages(LaunchMonitorKind::Mlm2Pro, |s| {
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        });
+        assert!(has(&wifi, Page::LaunchMonitor, "Scan for Networks"), "open");
+        assert!(has(&wifi, Page::Replay, "Require Alignment Before Session"));
     }
 
     /// The restore buttons cover what they must, and never what they must
@@ -4890,8 +5275,11 @@ mod tests {
     /// like keep no "restore default" of their own.
     #[test]
     fn restore_lists_exclude_what_must_not_be_restored() {
-        let all: Vec<&str> = super::APPLICATION_RESTORE
+        let all: Vec<&str> = super::APPEARANCE_RESTORE
             .iter()
+            .chain(super::GENERAL_RESTORE)
+            .chain(super::STORAGE_RESTORE)
+            .chain(super::LAST_SHOT_RESTORE)
             .chain(super::SIMULATOR_RESTORE)
             .chain(super::LAUNCH_MONITOR_RESTORE)
             .chain(super::PUTTING_RESTORE)
@@ -5125,65 +5513,42 @@ mod tests {
     /// on the Video page, next to the replay options.
     #[test]
     fn the_rapsodo_video_rows_live_in_the_shot_videos_section() {
+        use super::Page;
+        use crate::launch_monitor::mlm2pro::ConnectionMode;
         const MOVED: [&str; 4] = [
             "Automatically Download Shot Videos",
             "Save the Impact Zip with Each Shot",
             "Reduce Live Video Quality (Slow Computers)",
             "Require Alignment Before Session",
         ];
-
-        // Every section draws onto the one page, so "not on the Video
-        // page" is a question of where a row sits: under which card title.
-        // The MLM2PRO page order is ... Video, Third-Party Authorization,
-        // Shot Videos, Phone & Tablet Page ...; the moved rows sit between
-        // the "Shot Videos" and "Phone & Tablet Page" card titles, exactly
-        // once each. (The navigation lists the same names on the left; the
-        // card titles are right of the 220px tree.)
-        let page = rendered_page(LaunchMonitorKind::Mlm2Pro);
-        let title_y = |title: &str| {
-            page.iter()
-                .find(|(t, pos)| t == title && pos.x > 220.0)
-                .map(|(_, pos)| pos.y)
-                .unwrap_or_else(|| panic!("no {title:?} card title"))
-        };
-        let shot_videos_y = title_y("Shot Videos");
-        let tablet_y = title_y("Phone & Tablet Page");
-        for label in MOVED {
-            let rows: Vec<&(String, egui::Pos2)> =
-                page.iter().filter(|(t, _)| t == label).collect();
-            assert_eq!(rows.len(), 1, "{label} drawn {rows:?} — once, in the section");
-            let y = rows[0].1.y;
-            assert!(
-                y > shot_videos_y && y < tablet_y,
-                "{label} at y={y} is not in the Shot Videos card"
-            );
-        }
-        // The storage rows stay on the Video page: between the "Video" and
-        // "Third-Party Authorization" card titles.
-        let video_y = title_y("Video");
-        let tpa_y = title_y("Third-Party Authorization");
-        let saved: Vec<&(String, egui::Pos2)> = page
+        let pages = rendered_pages(LaunchMonitorKind::Mlm2Pro, |s| {
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        });
+        // The moved rows sit under the "Shot Videos" card title of the
+        // Replay page, exactly once each; the page's own cards are others.
+        let replay = page_texts(&pages, Page::Replay);
+        let title_y = replay
             .iter()
-            .filter(|(t, _)| t == "Save Each Session in Its Own Folder")
-            .collect();
-        assert_eq!(saved.len(), 1, "the storage row drawn {saved:?}");
-        assert!(
-            saved[0].1.y > video_y && saved[0].1.y < tpa_y,
-            "the storage rows stay on the Video page: {:?}",
-            saved[0]
-        );
-        // The one "After Each Shot" choice sits on the Video page with the
+            .find(|(t, pos)| t == "Shot Videos" && pos.x > 220.0)
+            .map(|(_, pos)| pos.y)
+            .expect("the Shot Videos card title");
+        for label in MOVED {
+            let rows: Vec<_> = replay.iter().filter(|(t, _)| t == label).collect();
+            assert_eq!(rows.len(), 1, "{label} drawn {rows:?} — once, in the section");
+            assert!(rows[0].1.y > title_y, "{label} is not in the Shot Videos card");
+        }
+        // The storage rows are on the Shots & Storage page, never on Replay.
+        let storage = page_texts(&pages, Page::ShotsStorage);
+        for label in ["Save Each Session in Its Own Folder", "Load Previous Shots on Startup"] {
+            assert!(storage.iter().any(|(t, _)| t == label), "{label}");
+            assert!(!replay.iter().any(|(t, _)| t == label), "{label} on Replay");
+        }
+        // The one "After Each Shot" choice sits on the Replay page with the
         // replay options — never in the driver's section.
-        let after: Vec<&(String, egui::Pos2)> =
-            page.iter().filter(|(t, _)| t == "After Each Shot:").collect();
+        let after: Vec<_> = replay.iter().filter(|(t, _)| t == "After Each Shot:").collect();
         assert_eq!(after.len(), 1, "the choice drawn {after:?}");
-        assert!(
-            after[0].1.y > video_y && after[0].1.y < tpa_y,
-            "the choice stays on the Video page: {:?}",
-            after[0]
-        );
 
-        // Square Golf: no such section, so the rows are nowhere on its page.
+        // Square Golf: no such section, so the rows are nowhere on its pages.
         let sgo_video = rendered_page(LaunchMonitorKind::Sgo);
         for label in MOVED {
             assert!(
@@ -5191,7 +5556,7 @@ mod tests {
                 "{label} on the Square Golf page"
             );
         }
-        // The choice is generic: every monitor's Video page has it.
+        // The choice is generic: every monitor's Replay page has it.
         assert!(
             sgo_video.iter().any(|(t, _)| t == "After Each Shot:"),
             "the choice is missing from the Square Golf page"
@@ -5276,8 +5641,13 @@ mod tests {
         // A saved name the unit did not list keeps the name box drawn and
         // registered, which is what the unsaved-text question watches; it is
         // set before the shell takes its draft copy.
-        ctx.update_settings(|s| s.monitors.mlm2pro.native_wifi.wifi_ssid = "OldNet".into());
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.native_wifi.wifi_ssid = "OldNet".into();
+            // Wi-Fi mode: the Wi-Fi card is open on the Launch Monitor page.
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        });
         let mut app = crate::ui::AppShell::new(&cc, ctx.clone());
+        super::show_page(&egui_ctx, super::Page::LaunchMonitor);
         app.page = ActivePage::Settings;
         let state = ctx.snapshot();
         let _ = egui_ctx.run(egui::RawInput::default(), |egui_ctx| {
