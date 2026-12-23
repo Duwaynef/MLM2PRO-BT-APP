@@ -1772,7 +1772,7 @@ async fn a_rif_file_is_left_alone_when_save_impact_zip_is_off() {
         "APIEvent::FileReady",
         json!({"FileType": 1, "DeviceFilePath": "/userdata/riff/RIFF_1.zip", "Data": {}}),
     ));
-    wait_until_text(&h, "RIF files are not downloaded", 10).await;
+    wait_until_text(&h, "Keep the unit's shot zip files\" is off", 10).await;
     h.stop().await;
 }
 
