@@ -3994,8 +3994,17 @@ function remoteCardButton(r, card, group) {
   if (card.hold !== "Off") tags.push("hold");
   if (card.double_tap_ms > 0) tags.push("x2");
   for (const tag of tags) btn.appendChild(element("span", "rc-tag", tag));
+  // A card the connected simulator has no key for stays in its place, shown
+  // disabled with the reason (the layout never changes with the simulator).
+  if (card.disabled_reason) {
+    btn.classList.add("disabled");
+    btn.setAttribute("aria-disabled", "true");
+    btn.title = card.disabled_reason;
+  }
   if (remoteEdit) {
     btn.addEventListener("pointerdown", (ev) => remoteDragStart(ev, card, btn));
+  } else if (card.disabled_reason) {
+    btn.addEventListener("click", () => remoteShowNotice(card.disabled_reason));
   } else {
     btn.addEventListener("pointerdown", (ev) => {
       ev.preventDefault();
@@ -4115,7 +4124,7 @@ function renderRemoteTop(r) {
     const add = element("button", "remote-btn fill", "+ Add");
     add.type = "button";
     add.addEventListener("click", () => {
-      const from = active ? active.id : "general/gspro";
+      const from = active ? active.id : "general";
       remoteOp({ NewLayout: { name: `Layout ${r.layouts.length + 1}`, from } });
     });
     top.appendChild(add);

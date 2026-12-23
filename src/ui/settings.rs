@@ -4779,7 +4779,6 @@ mod tests {
         // page — the page's draft never holds it, and merging a stale draft
         // over live remote edits would drop them.
         "Remote.Enabled",
-        "Remote.AutoSelect",
         "Remote.BringToFront",
         "Remote.ActiveLayout",
         "Remote.Overrides",

@@ -2,15 +2,15 @@
 //!
 //! PascalCase keys, like every section:
 //!
-//! - `Enabled` (off by default), `AutoSelect`, `BringToFront` (on by
+//! - `Enabled` (off by default), `BringToFront` (on by
 //!   default — the user toggle to test whether it is needed), `ActiveLayout`
-//!   (`""` = follow the connected simulator with the General built-in,
-//!   `general`/`putting`/`minimal` = that built-in template,
-//!   `<template>/<simulator>` = that built-in's full id, anything else
+//!   (`""` = the General built-in, `general`/`putting`/`minimal` = that
+//!   built-in template — one layout set for every simulator, the connected
+//!   simulator's key map says what each button sends; an older
+//!   `<template>/<simulator>` id still names its template; anything else
 //!   = a custom layout id).
 //! - `Overrides`: per built-in layout, **only the changes**. A built-in is
-//!   the pair `<template>/<simulator>` (e.g. `general/gspro`), resolved from
-//!   the definitions at run time; the stored entry holds the hidden cards,
+//!   a template (`general`), resolved from the shared catalogue at run time; the stored entry holds the hidden cards,
 //!   the order and the per-card changes. Because only deltas are stored, an
 //!   upstream default change or a new button keeps the user's edits, "changed
 //!   from default" stays derivable, and the default key always comes from
@@ -203,11 +203,6 @@ pub struct RemoteSettings {
     /// The master switch: off until the user turns it on.
     #[serde(default)]
     pub enabled: bool,
-    /// When on, a custom layout cloned from a different simulator than the
-    /// connected one falls back to the connected simulator's General
-    /// built-in, so the remote keeps working after a simulator switch.
-    #[serde(default)]
-    pub auto_select: bool,
     /// Bring the simulator window to the front (and verify it) before
     /// sending; on by default. Off: keys go to whatever is focused.
     #[serde(default = "default_true")]
@@ -234,7 +229,6 @@ impl Default for RemoteSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            auto_select: false,
             bring_to_front: true,
             active_layout: String::new(),
             overrides: BTreeMap::new(),
@@ -403,24 +397,28 @@ impl RemoteSettings {
         self.active_layout = self.active_layout.trim().to_string();
     }
 
-    /// The built-in id for a template and simulator (`general/gspro`).
-    pub fn builtin_id(template: Template, def: &SimDef) -> String {
-        format!("{}/{}", template.id(), def.id)
+    /// The built-in id of a template (`general`): one layout set for every
+    /// simulator. Files of older versions stored `general/<simulator>`; the
+    /// settings upgrade merges those, and the ids still parse (the simulator
+    /// part is ignored).
+    pub fn builtin_id(template: Template) -> String {
+        template.id().to_string()
     }
 
     /// Whether the built-in has stored changes.
-    pub fn builtin_changed(&self, template: Template, def: &SimDef) -> bool {
+    pub fn builtin_changed(&self, template: Template) -> bool {
         self.overrides
-            .get(&Self::builtin_id(template, def))
+            .get(&Self::builtin_id(template))
             .is_some_and(|entry| !entry.is_empty())
     }
 
-    /// Resolve one built-in layout: the definition's buttons for the
+    /// Resolve one built-in layout: the shared catalogue's buttons for the
     /// template, minus the hidden, in the stored order, with the stored
-    /// per-card changes applied. The default key always comes from the
-    /// definition, never from the override.
+    /// per-card changes applied. The key a card sends comes from `def`'s key
+    /// map (none: the card is disabled) unless the card has a key of its own;
+    /// the default key always comes from the key map, never from an override.
     pub fn resolve_builtin(&self, def: &SimDef, template: Template) -> ResolvedLayout {
-        let builtin_id = Self::builtin_id(template, def);
+        let builtin_id = Self::builtin_id(template);
         let override_entry = self.overrides.get(&builtin_id);
         let mut cards: Vec<ResolvedCard> = Vec::new();
         for (group, buttons) in def.buttons_for(template) {
@@ -431,7 +429,7 @@ impl RemoteSettings {
                 let change = override_entry.and_then(|o| {
                     o.cards.iter().find(|c| c.action == button.action)
                 });
-                let key: Option<KeyCombo> = change.and_then(|c| c.key).or(button.key);
+                let key: Option<KeyCombo> = change.and_then(|c| c.key).or_else(|| def.key_for(button.action));
                 let icon = change
                     .and_then(|c| c.icon.as_deref())
                     .unwrap_or(button.icon)
@@ -452,7 +450,7 @@ impl RemoteSettings {
                     double_tap: change.and_then(|c| c.double_tap),
                     hold: change
                         .and_then(|c| c.hold)
-                        .unwrap_or_else(|| button.hold_default.hold_mode()),
+                        .unwrap_or_else(|| def.hold_for(button).hold_mode()),
                     changed: change.is_some(),
                 });
             }
@@ -473,16 +471,14 @@ impl RemoteSettings {
             cards,
             builtin_id: Some(builtin_id),
             custom_id: None,
-            label: format!("{} — {}", template.label(), def.label),
+            label: template.label().to_string(),
             changed,
         }
     }
 
     /// Resolve the active layout for a slot: the built-in or custom layout
-    /// [`Self::active_layout`] names, against the connected simulator's
-    /// definition. `""` and unknown ids fall back to the General built-in;
-    /// with [`Self::auto_select`] on, a custom layout cloned from a different
-    /// simulator also falls back to it.
+    /// [`Self::active_layout`] names, with the connected simulator's keys.
+    /// `""` and unknown ids fall back to the General built-in.
     pub fn resolve_active(
         &self,
         def: &SimDef,
@@ -493,10 +489,8 @@ impl RemoteSettings {
             return self.resolve_builtin(def, template);
         }
         if let Some((template_id, sim_id)) = active.split_once('/') {
-            // A full built-in id (`general/gspro`): the rows and the desktop
-            // editor store it, so it resolves like the template it names —
-            // against the connected simulator's definition; the sim part
-            // says where the pick was made.
+            // An older built-in id (`general/gspro`): it names the template;
+            // the simulator part no longer matters, the layout is one set.
             if let (Some(template), Some(_)) = (Template::parse(template_id), SimDef::by_id(sim_id)) {
                 return self.resolve_builtin(def, template);
             }
@@ -507,19 +501,10 @@ impl RemoteSettings {
                 .iter()
                 .find(|layout| layout.id == active)
             {
-                if !self.auto_select || Self::clone_source_simulator(layout) == def.id {
-                    return layout.resolve(def, self, slot);
-                }
-                // AutoSelect: the clone is for another simulator — fall
-                // back to this one's General built-in.
+                return layout.resolve(def, self, slot);
             }
         }
         self.resolve_builtin(def, Template::General)
-    }
-
-    /// The simulator id a layout was cloned from (the part after the `/`).
-    fn clone_source_simulator(layout: &CustomLayout) -> &str {
-        layout.from.rsplit('/').next().unwrap_or("")
     }
 
     /// A custom layout by id.
@@ -552,8 +537,7 @@ impl CustomLayout {
         let version = self.version_for(settings, slot);
         let mut cards: Vec<ResolvedCard> = Vec::new();
         for placement in &version.cards {
-            let found = def
-                .groups
+            let found = super::defs::CATALOGUE
                 .iter()
                 .find_map(|g| {
                     g.buttons
@@ -576,11 +560,11 @@ impl CustomLayout {
                 color: change
                     .and_then(|c| c.color)
                     .unwrap_or_else(|| crate::remote::defs::default_color(button.icon)),
-                key: change.and_then(|c| c.key).or(button.key),
+                key: change.and_then(|c| c.key).or_else(|| def.key_for(button.action)),
                 double_tap: change.and_then(|c| c.double_tap),
                 hold: change
                     .and_then(|c| c.hold)
-                    .unwrap_or_else(|| button.hold_default.hold_mode()),
+                    .unwrap_or_else(|| def.hold_for(button).hold_mode()),
                 changed: change.is_some(),
             });
         }
@@ -615,15 +599,10 @@ impl CustomLayout {
         }
         // Nothing stored: the built-in it was cloned from, in its order and
         // with the definition's default sizes.
-        let (template, sim_id) = match self.from.split_once('/') {
-            Some((template, sim)) => (Template::parse(template), Some(sim)),
-            None => (None, None),
-        };
-        if let (Some(template), Some(sim_id)) = (template, sim_id) {
-            if let Some(from_def) = SimDef::by_id(sim_id) {
-                let builtin = settings.resolve_builtin(from_def, template);
-                return builtin.to_version(slot);
-            }
+        let template = Template::parse(self.from.split('/').next().unwrap_or(""));
+        if let Some(template) = template {
+            let builtin = settings.resolve_builtin(super::defs::generic(), template);
+            return builtin.to_version(slot);
         }
         LayoutVersion {
             slot,
@@ -665,7 +644,6 @@ mod tests {
     fn defaults_are_off_with_bring_to_front_on() {
         let settings = RemoteSettings::default();
         assert!(!settings.enabled);
-        assert!(!settings.auto_select);
         assert!(settings.bring_to_front);
         assert_eq!(settings.active_layout, "");
         assert!(settings.overrides.is_empty());
@@ -677,15 +655,20 @@ mod tests {
         let def = gspro();
         let settings = RemoteSettings::default();
         let layout = settings.resolve_builtin(def, Template::General);
-        assert_eq!(layout.builtin_id.as_deref(), Some("general/gspro"));
-        // The approved order: clubs first, then shot, view, menus, aim.
+        assert_eq!(layout.builtin_id.as_deref(), Some("general"));
+        // The one shared order for every simulator: clubs first, then shot,
+        // camera, view, menus, aim, other, the launch monitor.
         let actions: Vec<&str> = layout.cards.iter().map(|c| c.action.as_str()).collect();
         assert_eq!(
             actions,
             [
-                "club_up", "club_down", "putter", "mulligan", "fast_forward", "flyover",
-                "heat_map", "green_grid", "rangefinder", "scorecard", "hide_ui", "aim_left",
-                "aim_right", "aim_up", "aim_down", "aim_reset"
+                "club_up", "club_down", "putter", "mulligan", "fast_forward", "skip",
+                "hit_shot", "unplayable", "replay", "shot_preview", "aim_point", "cam_to_ball",
+                "fly_to_aim", "first_person", "camera_address", "camera_behind",
+                "camera_green", "camera_overhead", "look_target", "flyover", "heat_map",
+                "green_grid", "rangefinder", "contours", "trails", "weather", "free_camera",
+                "scorecard", "hide_ui", "tee_mode", "aim_left", "aim_right", "aim_up",
+                "aim_down", "aim_reset", "switch_hand", "fullscreen", "skip_flyover", "rearm",
             ]
         );
         // The aim arrows keep their held default; the fast forward too.
@@ -707,7 +690,7 @@ mod tests {
                 double_tap: None,
                 hold: None,
             });
-            s.overrides.insert("general/gspro".to_string(), entry);
+            s.overrides.insert("general".to_string(), entry);
         });
         let layout = settings.resolve_builtin(def, Template::General);
         assert!(layout.changed);
@@ -726,14 +709,14 @@ mod tests {
                 order: vec!["rearm".to_string(), "mulligan".to_string()],
                 ..Default::default()
             };
-            s.overrides.insert("general/maxbogey".to_string(), entry);
+            s.overrides.insert("general".to_string(), entry);
         });
         let layout = settings.resolve_builtin(maxbogey(), Template::General);
         let actions: Vec<&str> = layout.cards.iter().map(|c| c.action.as_str()).collect();
         assert_eq!(actions[0], "rearm");
         assert_eq!(actions[1], "mulligan");
         // The rest keep the definition's order.
-        assert_eq!(actions[2], "hit_shot");
+        assert_eq!(actions[2], "club_up");
     }
 
     #[test]
@@ -799,49 +782,56 @@ mod tests {
         assert_eq!(version.cards[0].action, "club_up");
     }
 
+    /// A custom layout is the same whichever simulator connects: the cards
+    /// stay, only the keys they send change.
     #[test]
-    fn a_clone_of_another_simulator_falls_back_under_autoselect() {
+    fn a_custom_layout_is_used_whichever_simulator_is_connected() {
         let layout = CustomLayout {
             id: "cl-y".to_string(),
-            name: "gspro layout".to_string(),
-            from: "general/gspro".to_string(),
+            name: "mine".to_string(),
+            from: "general".to_string(),
             cards: Vec::new(),
             versions: vec![LayoutVersion {
                 slot: DeviceSlot::PhonePortrait,
-                cards: vec![CardPlacement { action: "putter".to_string(), size: CardSize::Small }],
+                cards: vec![
+                    CardPlacement { action: "mulligan".to_string(), size: CardSize::Small },
+                    CardPlacement { action: "club_up".to_string(), size: CardSize::Small },
+                ],
             }],
         };
         let settings = settings_with(|s| {
             s.custom_layouts.push(layout.clone());
             s.active_layout = "cl-y".to_string();
         });
-        // AutoSelect off: the custom layout is used as picked.
-        let resolved = settings.resolve_active(maxbogey(), DeviceSlot::PhonePortrait);
-        assert_eq!(resolved.custom_id.as_deref(), Some("cl-y"));
-        // AutoSelect on: a different simulator connected — fall back to the
-        // connected simulator's General built-in.
-        let settings = settings_with(|s| {
-            s.custom_layouts.push(layout.clone());
-            s.active_layout = "cl-y".to_string();
-            s.auto_select = true;
-        });
-        let resolved = settings.resolve_active(maxbogey(), DeviceSlot::PhonePortrait);
-        assert_eq!(resolved.builtin_id.as_deref(), Some("general/maxbogey"));
-        // Same simulator as the clone: the custom layout stays.
-        let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
-        assert_eq!(resolved.custom_id.as_deref(), Some("cl-y"));
+        let keys = |def: &SimDef| -> Vec<(String, Option<String>)> {
+            let resolved = settings.resolve_active(def, DeviceSlot::PhonePortrait);
+            assert_eq!(resolved.custom_id.as_deref(), Some("cl-y"));
+            resolved
+                .cards
+                .iter()
+                .map(|c| (c.action.clone(), c.key.map(|k| k.spec())))
+                .collect()
+        };
+        let on_gspro = keys(gspro());
+        assert_eq!(on_gspro[0], ("mulligan".to_string(), Some("ctrl+m".to_string())));
+        let on_maxbogey = keys(maxbogey());
+        assert_eq!(on_maxbogey[0], ("mulligan".to_string(), Some("m".to_string())));
+        // MaxBogey has no club keys: the same card, disabled.
+        assert_eq!(on_maxbogey[1], ("club_up".to_string(), None));
+        assert_eq!(on_gspro.len(), on_maxbogey.len());
     }
 
     #[test]
     fn active_layout_picks_templates_and_falls_back() {
         let settings = settings_with(|s| s.active_layout = "putting".to_string());
         let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
-        assert_eq!(resolved.builtin_id.as_deref(), Some("putting/gspro"));
-        assert!(resolved.cards.iter().all(|c| c.group == "aim" || c.action == "putter" || c.action == "heat_map" || c.action == "green_grid"));
+        assert_eq!(resolved.builtin_id.as_deref(), Some("putting"));
+        assert!(resolved.cards.iter().any(|c| c.action == "putter"));
+        assert!(resolved.cards.iter().all(|c| c.group == "aim" || ["putter", "hit_shot", "heat_map", "green_grid", "contours"].contains(&c.action.as_str())));
         // An unknown custom id falls back to General.
         let settings = settings_with(|s| s.active_layout = "cl-nope".to_string());
         let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
-        assert_eq!(resolved.builtin_id.as_deref(), Some("general/gspro"));
+        assert_eq!(resolved.builtin_id.as_deref(), Some("general"));
     }
 
     #[test]
@@ -850,14 +840,14 @@ mod tests {
         // simulator like the template it names.
         let settings = settings_with(|s| s.active_layout = "putting/gspro".to_string());
         let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
-        assert_eq!(resolved.builtin_id.as_deref(), Some("putting/gspro"));
-        // Another simulator connected: the template follows it.
+        assert_eq!(resolved.builtin_id.as_deref(), Some("putting"));
+        // Another simulator connected: the same template, its own keys.
         let resolved = settings.resolve_active(maxbogey(), DeviceSlot::PhonePortrait);
-        assert_eq!(resolved.builtin_id.as_deref(), Some("putting/maxbogey"));
+        assert_eq!(resolved.builtin_id.as_deref(), Some("putting"));
         // A pair that is not a real built-in falls back to General.
         let settings = settings_with(|s| s.active_layout = "putting/nosuchsim".to_string());
         let resolved = settings.resolve_active(gspro(), DeviceSlot::PhonePortrait);
-        assert_eq!(resolved.builtin_id.as_deref(), Some("general/gspro"));
+        assert_eq!(resolved.builtin_id.as_deref(), Some("general"));
     }
 
     #[test]

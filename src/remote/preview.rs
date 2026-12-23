@@ -144,12 +144,7 @@ impl LayoutMarker {
 /// is stored against it), then unverified (community keys), then empty (the
 /// simulator publishes no keys at all).
 pub fn builtin_marker(settings: &RemoteSettings, def: &SimDef) -> LayoutMarker {
-    let builtin_id = RemoteSettings::builtin_id(Template::General, def);
-    if settings
-        .overrides
-        .get(&builtin_id)
-        .is_some_and(|o| !o.is_empty())
-    {
+    if settings.builtin_changed(Template::General) {
         return LayoutMarker::Changed;
     }
     if !def.verified {
@@ -163,9 +158,7 @@ pub fn builtin_marker(settings: &RemoteSettings, def: &SimDef) -> LayoutMarker {
 
 /// Whether a definition carries no key at all.
 pub fn publishes_no_keys(def: &SimDef) -> bool {
-    def.groups
-        .iter()
-        .all(|g| g.buttons.iter().all(|b| b.key.is_none()))
+    def.keys.iter().all(|b| b.key.is_none())
 }
 
 /// A custom layout's marker: changed when any stored change differs from the
@@ -176,21 +169,10 @@ pub fn custom_marker(settings: &RemoteSettings, custom_id: &str) -> LayoutMarker
     let Some(layout) = settings.custom_layout(custom_id) else {
         return LayoutMarker::None;
     };
-    let Some((template_id, sim_id)) = layout.from.split_once('/') else {
+    let Some(template) = Template::parse(layout.from.split('/').next().unwrap_or("")) else {
         return LayoutMarker::None;
     };
-    let Some(template) = Template::parse(template_id) else {
-        return LayoutMarker::None;
-    };
-    let Some(def) = SimDef::by_id(sim_id) else {
-        return LayoutMarker::None;
-    };
-    let builtin_id = RemoteSettings::builtin_id(template, def);
-    if settings
-        .overrides
-        .get(&builtin_id)
-        .is_some_and(|o| !o.is_empty())
-    {
+    if settings.builtin_changed(template) {
         return LayoutMarker::Changed;
     }
     LayoutMarker::None
@@ -198,7 +180,7 @@ pub fn custom_marker(settings: &RemoteSettings, custom_id: &str) -> LayoutMarker
 
 /// The definition's label for a group id ("" when unknown).
 pub fn group_label_for(def: &SimDef, group_id: &str) -> String {
-    def.groups
+    def.groups()
         .iter()
         .find(|g| g.id == group_id)
         .map(|g| g.label.to_string())
@@ -208,11 +190,26 @@ pub fn group_label_for(def: &SimDef, group_id: &str) -> String {
 /// The default key of one action in a definition (for the inspector's
 /// "Use default").
 pub fn default_key(def: &SimDef, action: &str) -> Option<super::keys::KeyCombo> {
-    def.groups.iter().find_map(|g| {
-        g.buttons
-            .iter()
-            .find(|b| b.action == action)
-            .and_then(|b| b.key)
+    def.key_for(action)
+}
+
+/// Why a card is disabled — what its tooltip says — or `None` when it can
+/// send a key. `def` is the connected simulator (`None`: nothing is
+/// connected). A card with a key of its own is enabled whatever the
+/// simulator.
+pub fn disabled_reason(def: Option<&SimDef>, card: &super::cards::ResolvedCard) -> Option<String> {
+    if card.has_key() {
+        return None;
+    }
+    Some(match def {
+        None => "Connect a simulator to use this button.".to_string(),
+        Some(def) if def.is_generic() => {
+            "This simulator is not one the remote has keys for.".to_string()
+        }
+        Some(def) if publishes_no_keys(def) => {
+            format!("{} publishes no keyboard shortcuts.", def.label)
+        }
+        Some(def) => format!("{} has no keyboard shortcut for this button.", def.label),
     })
 }
 
@@ -252,8 +249,8 @@ mod tests {
         let p = preview(&settings, gspro(), DeviceSlot::PhonePortrait);
         assert_eq!(p.aim, AimPlacement::BottomStrip);
         let ids: Vec<&str> = p.groups.iter().map(|g| g.id.as_str()).collect();
-        assert_eq!(ids, ["clubs", "shot", "view", "menus", "aim"]);
-        assert_eq!(p.groups.last().unwrap().cards.len(), 5, "the aim pad");
+        assert_eq!(ids, ["clubs", "shot", "camera", "view", "menus", "aim", "other", "monitor"]);
+        assert_eq!(p.groups.iter().find(|g| g.is_aim).unwrap().cards.len(), 5, "the aim pad");
         // The flow cards are everything but the aim pad, in order.
         let flow: Vec<&str> = p.flow_cards().map(|c| c.action.as_str()).collect();
         assert_eq!(flow.first().copied(), Some("club_up"));
@@ -279,7 +276,7 @@ mod tests {
         assert_eq!(builtin_marker(&settings, infinite_tees()), LayoutMarker::Empty);
         // A stored change makes it changed, even on an unverified one.
         settings.overrides.insert(
-            "general/munigolf".to_string(),
+            "general".to_string(),
             BuiltinOverride {
                 hidden: vec!["mulligan".to_string()],
                 ..Default::default()
@@ -304,7 +301,7 @@ mod tests {
         settings.custom_layouts.push(layout);
         assert_eq!(custom_marker(&settings, "cl-01"), LayoutMarker::None);
         settings.overrides.insert(
-            "general/gspro".to_string(),
+            "general".to_string(),
             BuiltinOverride {
                 order: vec!["mulligan".to_string()],
                 ..Default::default()

@@ -78,7 +78,7 @@ pub enum RemoteOp {
     Press { layout: String, action: String },
     /// End a card's hold.
     Release { layout: String, action: String },
-    /// A new custom layout cloned from a built-in (`general/gspro`).
+    /// A new custom layout cloned from a built-in (`general`).
     NewLayout { name: String, from: String },
     /// A copy of an existing custom layout.
     CloneLayout { source: String, name: String },
@@ -134,16 +134,45 @@ fn valid_name(name: &str) -> Result<String, Refusal> {
     Ok(trimmed.to_string())
 }
 
-/// The built-in id `<template>/<simulator>` must name a real pair.
-fn parse_builtin_id(id: &str) -> Result<(Template, &'static SimDef), Refusal> {
-    let (template, sim) = id
-        .split_once('/')
-        .ok_or_else(|| bad(format!("\"{id}\" is not a layout id.")))?;
-    let template = Template::parse(template)
-        .ok_or_else(|| bad(format!("\"{template}\" is not a built-in layout.")))?;
-    let def = SimDef::by_id(sim)
-        .ok_or_else(|| bad(format!("\"{sim}\" is not a known simulator.")))?;
-    Ok((template, def))
+/// A built-in id names a template: `general` (the one layout set for every
+/// simulator) or, as older pages and files wrote it, `<template>/<simulator>`
+/// with a known simulator, whose simulator part no longer matters.
+fn parse_builtin_id(id: &str) -> Result<Template, Refusal> {
+    match id.split_once('/') {
+        None => Template::parse(id)
+            .ok_or_else(|| bad(format!("\"{id}\" is not a layout id."))),
+        Some((template, sim)) => {
+            let template = Template::parse(template)
+                .ok_or_else(|| bad(format!("\"{template}\" is not a built-in layout.")))?;
+            SimDef::by_id(sim)
+                .ok_or_else(|| bad(format!("\"{sim}\" is not a known simulator.")))?;
+            Ok(template)
+        }
+    }
+}
+
+/// The operation with every built-in layout id in its canonical form (the
+/// template id), so the stored overrides have one key per template whatever
+/// form the page or an older client sent.
+fn canonical(op: &RemoteOp, settings: &RemoteSettings) -> RemoteOp {
+    let id = |layout: &String| -> String {
+        if settings.custom_layout(layout).is_some() {
+            return layout.clone();
+        }
+        parse_builtin_id(layout)
+            .map(RemoteSettings::builtin_id)
+            .unwrap_or_else(|_| layout.clone())
+    };
+    let mut op = op.clone();
+    match &mut op {
+        RemoteOp::NewLayout { from, .. } => *from = id(from),
+        RemoteOp::SetCard { layout, .. }
+        | RemoteOp::ResetCard { layout, .. }
+        | RemoteOp::ResetLayout { layout }
+        | RemoteOp::MoveCard { layout, .. } => *layout = id(layout),
+        _ => {}
+    }
+    op
 }
 
 /// Validate a settings operation against the current settings.
@@ -283,8 +312,8 @@ fn validate_card_in(settings: &RemoteSettings, layout: &str, action: &str) -> Re
         }
         return Err(bad(format!("\"{action}\" is not a card of this layout.")));
     }
-    let (_, def) = parse_builtin_id(layout)?;
-    if def.buttons().any(|b| b.action == action) {
+    parse_builtin_id(layout)?;
+    if super::defs::generic().buttons().any(|b| b.action == action) {
         return Ok(());
     }
     Err(bad(format!("\"{action}\" is not a card of this layout.")))
@@ -319,16 +348,6 @@ fn validate_patch(patch: &CardPatch) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// The definition a custom layout was cloned from.
-fn clone_def(layout: &CustomLayout) -> &'static SimDef {
-    layout
-        .from
-        .rsplit('/')
-        .next()
-        .and_then(SimDef::by_id)
-        .unwrap_or_else(super::defs::generic)
-}
-
 /// How many cards the layout's version for `slot` has (stored or derived).
 fn version_len(settings: &RemoteSettings, layout_id: &str, slot: DeviceSlot) -> usize {
     let Some(layout) = settings.custom_layout(layout_id) else {
@@ -341,10 +360,13 @@ fn version_len(settings: &RemoteSettings, layout_id: &str, slot: DeviceSlot) -> 
 /// Apply a validated settings operation.
 pub fn apply(op: &RemoteOp, settings: &mut RemoteSettings) -> Result<(), Refusal> {
     validate(op, settings)?;
+    let op = &canonical(op, settings);
     match op {
         RemoteOp::NewLayout { name, from } => {
-            let (template, def) = parse_builtin_id(from)?;
-            let builtin = settings.resolve_builtin(def, template);
+            let template = parse_builtin_id(from)?;
+            // The clone snapshots the layout, not a simulator's keys: the
+            // generic definition has none, which is what a clone stores.
+            let builtin = settings.resolve_builtin(super::defs::generic(), template);
             // The clone snapshots the built-in's resolved cards: its own
             // copy to edit, independent of later upstream changes.
             let cards: Vec<CardOverride> = builtin
@@ -468,11 +490,11 @@ pub fn apply(op: &RemoteOp, settings: &mut RemoteSettings) -> Result<(), Refusal
                     custom.versions.push(LayoutVersion { slot, cards });
                 }
             } else {
-                let (template, def) = parse_builtin_id(layout)?;
+                let template = parse_builtin_id(layout)?;
                 // The current order (definition order with the stored order
                 // applied), moved, stored back — or dropped when it equals
                 // the default again.
-                let builtin = settings.resolve_builtin(def, template);
+                let builtin = settings.resolve_builtin(super::defs::generic(), template);
                 let mut actions: Vec<String> =
                     builtin.cards.iter().map(|c| c.action.clone()).collect();
                 move_matching(&mut actions, |a| a == action, *to);
@@ -488,14 +510,13 @@ pub fn apply(op: &RemoteOp, settings: &mut RemoteSettings) -> Result<(), Refusal
         }
         RemoteOp::SetActiveLayout { layout } => {
             // Normalise to the canonical form the rows and the desktop
-            // editor match on: a full built-in id keeps its
-            // `<template>/<simulator>` shape (canonical case), a template
-            // its lowercase id, a custom layout id its own.
+            // editor match on: an older `<template>/<simulator>` id becomes
+            // its template's id, a custom layout id keeps its own.
             let layout = layout.trim();
             let normalized = if let Some(template) = Template::parse(layout) {
                 template.id().to_string()
-            } else if let Ok((template, def)) = parse_builtin_id(layout) {
-                RemoteSettings::builtin_id(template, def)
+            } else if let Ok(template) = parse_builtin_id(layout) {
+                RemoteSettings::builtin_id(template)
             } else {
                 layout.to_string()
             };
@@ -636,7 +657,7 @@ mod tests {
         let layout = &s.custom_layouts[0];
         assert!(layout.id.starts_with("cl-"));
         assert_eq!(layout.name, "My round");
-        assert_eq!(layout.from, "general/gspro");
+        assert_eq!(layout.from, "general", "an older id is stored as its template");
         // The snapshot carries the built-in's cards, one version stored.
         assert_eq!(layout.versions.len(), 1);
         assert_eq!(layout.versions[0].slot, DeviceSlot::PhonePortrait);
@@ -710,7 +731,7 @@ mod tests {
             &mut s,
         )
         .unwrap();
-        let entry = s.overrides.get("general/gspro").unwrap();
+        let entry = s.overrides.get("general").unwrap();
         assert_eq!(entry.cards.len(), 1);
         assert_eq!(entry.cards[0].show_label, Some(false));
         // A second change merges into the same entry.
@@ -724,9 +745,9 @@ mod tests {
             &mut s,
         )
         .unwrap();
-        assert_eq!(s.overrides.get("general/gspro").unwrap().cards.len(), 1);
+        assert_eq!(s.overrides.get("general").unwrap().cards.len(), 1);
         assert_eq!(
-            s.overrides.get("general/gspro").unwrap().cards[0].color,
+            s.overrides.get("general").unwrap().cards[0].color,
             Some(CardColor::Danger)
         );
         // Reset card removes the entry.
@@ -758,7 +779,7 @@ mod tests {
             &mut s,
         )
         .unwrap();
-        let entry = s.overrides.get("general/gspro").unwrap();
+        let entry = s.overrides.get("general").unwrap();
         assert_eq!(entry.order[0], "aim_reset");
         // Out of range is refused.
         let e = apply(
@@ -818,9 +839,9 @@ mod tests {
         // The rows and the desktop editor name the full built-in id; it is
         // accepted and stored in the canonical form the rows match on.
         apply(&RemoteOp::SetActiveLayout { layout: "general/gspro".into() }, &mut s).unwrap();
-        assert_eq!(s.active_layout, "general/gspro");
+        assert_eq!(s.active_layout, "general");
         apply(&RemoteOp::SetActiveLayout { layout: "PUTTING/gspro".into() }, &mut s).unwrap();
-        assert_eq!(s.active_layout, "putting/gspro");
+        assert_eq!(s.active_layout, "putting");
         // A bare template keeps working, normalised to its lowercase id.
         apply(&RemoteOp::SetActiveLayout { layout: "General".into() }, &mut s).unwrap();
         assert_eq!(s.active_layout, "general");
@@ -830,7 +851,7 @@ mod tests {
         // The stored value still picks the right resolution.
         apply(&RemoteOp::SetActiveLayout { layout: "putting/gspro".into() }, &mut s).unwrap();
         let resolved = s.resolve_active(gspro(), DeviceSlot::PhonePortrait);
-        assert_eq!(resolved.builtin_id.as_deref(), Some("putting/gspro"));
+        assert_eq!(resolved.builtin_id.as_deref(), Some("putting"));
     }
 
     #[test]
