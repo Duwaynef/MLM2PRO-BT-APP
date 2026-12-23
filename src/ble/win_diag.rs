@@ -22,6 +22,49 @@ pub const AFTER_UNPAIR_DELAY: Duration = Duration::from_secs(1);
 /// The error shown when the connect still fails after the pairing was removed.
 pub const REFUSED_HINT: &str = "Windows refused the Bluetooth connection. Remove the MLM2 under Settings \u{2192} Bluetooth & devices, turn the unit off and on, and try again.";
 
+/// The error shown on macOS when the system refused the connection.
+pub const MACOS_REFUSED_HINT: &str = "macOS refused the Bluetooth connection. If the MLM2 is listed under System Settings \u{2192} Bluetooth, choose \u{201C}Forget This Device\u{201D}, turn the unit off and on, and try again.";
+
+/// The platforms a refused connect has its own hint for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    MacOs,
+    Other,
+}
+
+impl Platform {
+    pub const fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The UI error for a connect the system refused, `None` when the plain
+/// error stands. Windows: only after a stale pairing was removed and the
+/// retry still failed. macOS (which can neither see nor remove a pairing):
+/// the unit was found by the scan and both attempts failed.
+pub fn refused_hint(
+    platform: Platform,
+    found_by_scan: bool,
+    both_attempts_failed: bool,
+    pairing_removed: bool,
+) -> Option<&'static str> {
+    if !both_attempts_failed {
+        return None;
+    }
+    match platform {
+        Platform::Windows => pairing_removed.then_some(REFUSED_HINT),
+        Platform::MacOs => found_by_scan.then_some(MACOS_REFUSED_HINT),
+        Platform::Other => None,
+    }
+}
+
 /// The line for the log plus what the probe learned about the pairing.
 pub struct FailureReport {
     pub line: String,
@@ -235,6 +278,23 @@ mod tests {
             assert!(!should_remove_pairing(policy, Some(false)), "{policy:?}");
             assert!(!should_remove_pairing(policy, None), "{policy:?}");
         }
+    }
+
+    #[test]
+    fn the_refused_hint_is_per_platform() {
+        use Platform::*;
+        // macOS: found by the scan and both attempts failed.
+        assert_eq!(refused_hint(MacOs, true, true, false), Some(MACOS_REFUSED_HINT));
+        assert!(MACOS_REFUSED_HINT.contains("Forget This Device"));
+        // macOS: not found, or the first attempt worked.
+        assert_eq!(refused_hint(MacOs, false, true, false), None);
+        assert_eq!(refused_hint(MacOs, true, false, false), None);
+        // Linux and the rest: never.
+        assert_eq!(refused_hint(Other, true, true, true), None);
+        // Windows: unchanged, only after a removed pairing.
+        assert_eq!(refused_hint(Windows, true, true, true), Some(REFUSED_HINT));
+        assert_eq!(refused_hint(Windows, true, true, false), None);
+        assert_eq!(refused_hint(Windows, true, false, true), None);
     }
 
     #[test]

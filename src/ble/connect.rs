@@ -275,6 +275,10 @@ trait BleLink {
     fn discover_services(&self) -> Pin<Box<dyn Future<Output = btleplug::Result<()>> + Send + '_>>;
     /// The characteristics known from the discovery calls so far.
     fn known_characteristics(&self) -> Vec<Uuid>;
+    /// The platform whose refused-connect hint applies (tests override it).
+    fn platform(&self) -> super::win_diag::Platform {
+        super::win_diag::Platform::current()
+    }
     /// Windows only: the diagnostic line once per connect (radio, USB link).
     fn preflight_diagnostic(&self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
         Box::pin(async { None })
@@ -664,9 +668,12 @@ async fn connect_awaited<L: BleLink>(
                     {
                         logger.warn(report.line);
                     }
-                    if removed {
-                        logger.warn(format!("BLE: the connect still failed after removing the pairing: {second}"));
-                        bail!("{}", super::win_diag::REFUSED_HINT);
+                    // The peripheral came from the scan's list, so it was found.
+                    if let Some(hint) =
+                        super::win_diag::refused_hint(p.platform(), true, true, removed)
+                    {
+                        logger.warn(format!("BLE: the connect was refused twice (removed pairing: {removed}): {second}"));
+                        bail!("{hint}");
                     }
                     Err(second).context(format!("could not connect (first attempt: {first})"))
                 }
@@ -970,6 +977,10 @@ mod tests {
     }
 
     impl BleLink for FakeLink {
+        fn platform(&self) -> super::super::win_diag::Platform {
+            super::super::win_diag::Platform::Windows
+        }
+
         fn failure_diagnostic(
             &self,
             _what: &'static str,
