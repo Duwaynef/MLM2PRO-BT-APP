@@ -225,6 +225,7 @@ pub fn panel(
     ctx: &SharedContext,
     layout: &LastShotLayout,
     reorder: &mut Option<usize>,
+    resolved: LastShotArrangement,
 ) -> bool {
     let mut close = false;
     let mut changed: Option<LastShotLayout> = None;
@@ -306,11 +307,10 @@ pub fn panel(
             }
             ui.add_space(6.0);
             ui.weak("Place of each area");
-            let slots = if layout.arrangement == LastShotArrangement::TwoByTwo {
-                4
-            } else {
-                3
-            };
+            // The places the resolved arrangement shows: Auto resolves with
+            // the window's shape, so a four-area Auto shows all four places
+            // and never hides one that still has an effect.
+            let slots = super::layout::slot_count(resolved);
             for slot in 0..slots {
                 ui.push_id(("ls_place_row", slot), |ui| crate::ui::metric_picker::row(ui, |ui| {
                     ui.label(egui::RichText::new(format!("Area {}", slot + 1)).size(12.0));

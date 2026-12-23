@@ -338,6 +338,39 @@ fn priority_splits(
     }
 }
 
+/// The presence gate for one arrangement: a place beyond the arrangement's
+/// slot count never presents, so a parked optimizer stays parked.
+fn present_for(
+    places: &[LastShotArea; 4],
+    drawings_present: bool,
+    video_present: bool,
+    optimizer_present: bool,
+    slots: usize,
+) -> impl Fn(usize) -> bool + use<'_> {
+    move |slot: usize| {
+        if slot >= slots {
+            return false;
+        }
+        match places[slot] {
+            LastShotArea::Values => true,
+            LastShotArea::Drawings => drawings_present,
+            LastShotArea::Video => video_present,
+            LastShotArea::Optimizer => optimizer_present,
+        }
+    }
+}
+
+/// The number of slots an arrangement shows: the 2x2 grid shows four areas,
+/// every other arrangement shows three. A place beyond that count has no
+/// effect until the arrangement grows the slot.
+pub fn slot_count(arrangement: LastShotArrangement) -> usize {
+    if arrangement == LastShotArrangement::TwoByTwo {
+        4
+    } else {
+        3
+    }
+}
+
 /// Resolve `area` for `layout`: which slot gets which rectangle and where
 /// the dividers are. `splits` are the ratios the dividers hold (already
 /// clamped by the caller or by [`LastShotLayout::clamp_split`]).
@@ -358,14 +391,6 @@ pub fn resolve(
     splits: [f32; 2],
 ) -> Resolved {
     let drawings_present = drawings_count > 0;
-    let present = |slot: usize| -> bool {
-        match layout.places[slot] {
-            LastShotArea::Values => true,
-            LastShotArea::Drawings => drawings_present,
-            LastShotArea::Video => video_present,
-            LastShotArea::Optimizer => optimizer_present,
-        }
-    };
     let chosen = match layout.arrangement {
         LastShotArrangement::Auto => {
             let big_n = layout.values.iter().filter(|v| v.big).count();
@@ -386,6 +411,17 @@ pub fn resolve(
                 LastShotArrangement::LargeBottom,
                 LastShotArrangement::TwoByTwo,
             ] {
+                // A place beyond the arrangement's slot count has no effect:
+                // an optimizer parked in the hidden fourth place of a
+                // three-area arrangement stays parked until the arrangement
+                // grows a fourth slot.
+                let present = present_for(
+                    &layout.places,
+                    drawings_present,
+                    video_present,
+                    optimizer_present,
+                    slot_count(arrangement),
+                );
                 let sp = priority_splits(area, layout, arrangement, drawings_count, &present);
                 let r = geometry(area, layout, arrangement, &present, sp);
                 let Some(rect) = r.slots[slot] else { continue };
@@ -419,6 +455,13 @@ pub fn resolve(
         }
         other => other,
     };
+    let present = present_for(
+        &layout.places,
+        drawings_present,
+        video_present,
+        optimizer_present,
+        slot_count(chosen),
+    );
     // Use priority-aware splits when the saved splits are still at the default
     // or when Auto picked the arrangement; otherwise respect the user's dragged
     // splits and only fall back to priority splits inside the SAME arrangement
@@ -896,13 +939,15 @@ mod tests {
                             );
                         }
                         let mut present: Vec<egui::Rect> = Vec::new();
+                        let slots = slot_count(resolved.arrangement);
                         for slot in 0..4 {
-                            let expected_present = match places[slot] {
-                                LastShotArea::Values => true,
-                                LastShotArea::Drawings => drawings,
-                                LastShotArea::Video => video,
-                                LastShotArea::Optimizer => false,
-                            };
+                            let expected_present = slot < slots
+                                && match places[slot] {
+                                    LastShotArea::Values => true,
+                                    LastShotArea::Drawings => drawings,
+                                    LastShotArea::Video => video,
+                                    LastShotArea::Optimizer => false,
+                                };
                             if !expected_present {
                                 assert_eq!(
                                     resolved.slots[slot], None,
@@ -944,7 +989,7 @@ mod tests {
     /// arrangement keeps the user's chosen arrangement (never switching to
     /// TwoByTwo) and gives all four areas finite, non-overlapping rectangles.
     #[test]
-    fn the_optimizer_in_the_fourth_slot_is_placed_not_collapsed() {
+    fn the_optimizer_in_the_fourth_slot_shows_only_in_the_two_by_two() {
         let places = [
             LastShotArea::Values,
             LastShotArea::Drawings,
@@ -980,16 +1025,27 @@ mod tests {
                 "{arrangement:?}: silently switched to {:?}",
                 resolved.arrangement
             );
-            let rect = resolved.slots[optimizer_slot]
-                .expect("the optimizer was not placed");
-            assert!(
-                rect.is_finite() && rect.is_positive(),
-                "{arrangement:?}: invalid optimizer slot {rect:?}"
-            );
-            assert!(
-                area.contains_rect(rect),
-                "{arrangement:?}: optimizer slot outside area {rect:?}"
-            );
+            if arrangement == LastShotArrangement::TwoByTwo {
+                // The four-area arrangement shows its fourth place: the
+                // optimizer parked there is drawn.
+                let rect = resolved.slots[optimizer_slot]
+                    .expect("the two-by-two shows the optimizer");
+                assert!(
+                    rect.is_finite() && rect.is_positive(),
+                    "{arrangement:?}: invalid optimizer slot {rect:?}"
+                );
+                assert!(
+                    area.contains_rect(rect),
+                    "{arrangement:?}: optimizer slot outside area {rect:?}"
+                );
+            } else {
+                // A three-area arrangement has three slots: the parked
+                // optimizer stays parked instead of squeezing the three.
+                assert_eq!(
+                    resolved.slots[optimizer_slot], None,
+                    "{arrangement:?}: the parked optimizer must not draw"
+                );
+            }
         }
     }
 

@@ -5853,6 +5853,74 @@ mod tests {
     /// L1: Clicking Previous/Next/Latest in the full-size Last Shot window
     /// browses older shots, keeps the browsed shot when a new shot arrives,
     /// shows a "New shot" cue, and replaces the shot at once when at newest.
+    /// The Shot Optimizer shows only when one of the areas the arrangement
+    /// shows holds it: a three-area arrangement with the optimizer parked in
+    /// the hidden fourth place draws no optimizer card and its areas fill the
+    /// window; the 2x2, whose shown fourth area is the optimizer, draws it.
+    #[test]
+    fn the_optimizer_shows_only_in_an_area_the_arrangement_has() {
+        use crate::settings::LastShotArea;
+        let mut test = WindowTest::new("optimizer-places");
+        test.store_shots(&[("s1", "7I", "Good", 1)]);
+        test.app.open_last_shot_window(&test.egui_ctx);
+        test.resize(1000.0, 700.0);
+        // A three-area arrangement whose shown places hold no optimizer: the
+        // optimizer stays parked in the hidden fourth place.
+        test.ctx.update_settings(|s| {
+            s.video.last_shot_layout.arrangement =
+                crate::settings::LastShotArrangement::LargeTop;
+            s.video.last_shot_layout.places = [
+                LastShotArea::Values,
+                LastShotArea::Video,
+                LastShotArea::Drawings,
+                LastShotArea::Optimizer,
+            ];
+        });
+        test.frame(Vec::new());
+        assert_eq!(
+            last_shot_window::last_resolved_arrangement(),
+            Some(crate::settings::LastShotArrangement::LargeTop)
+        );
+        assert!(
+            last_shot_window::last_optimizer_rect().is_none(),
+            "a parked optimizer in the hidden fourth place must not draw"
+        );
+        let areas = last_shot_window::last_area_rects();
+        assert!(!areas.is_empty());
+        let union = areas
+            .iter()
+            .skip(1)
+            .fold(areas[0].1, |u, (_, r)| u.union(*r));
+        assert!(
+            union.max.y >= 700.0 - 80.0 && union.max.x >= 1000.0 - 30.0,
+            "the shown areas must fill the window: {union:?}"
+        );
+        // The 2x2 shows four areas and its fourth place is the optimizer.
+        let customize = window_text_rect(&test, "Last Shot", "Customize").expect("Customize");
+        click_in_windows(&mut test, customize.center());
+        test.frame(Vec::new());
+        let thumbs = last_shot_window::customize::last_thumb_rects();
+        let two_by_two = thumbs
+            .iter()
+            .rev()
+            .find(|(a, _)| *a == crate::settings::LastShotArrangement::TwoByTwo)
+            .map(|(_, r)| *r)
+            .expect("the 2x2 thumbnail");
+        click_in_windows(&mut test, two_by_two.center());
+        test.frame(Vec::new());
+        assert_eq!(
+            last_shot_window::last_resolved_arrangement(),
+            Some(crate::settings::LastShotArrangement::TwoByTwo)
+        );
+        let opt = last_shot_window::last_optimizer_rect()
+            .expect("the 2x2 shows its fourth area, the optimizer");
+        assert!(opt.is_finite() && opt.is_positive());
+        assert!(
+            window_text_rect(&test, "Last Shot", "Shot Optimizer").is_some(),
+            "the optimizer card's title must be drawn"
+        );
+    }
+
     #[test]
     fn the_last_shot_window_previous_next_and_latest_browse_shots() {
         let mut test = WindowTest::new("last-shot-browse");

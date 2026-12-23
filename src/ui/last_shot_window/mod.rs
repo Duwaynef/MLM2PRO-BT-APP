@@ -18,7 +18,7 @@
 //! divider ratios ([`crate::settings::LastShotLayout`]); the panel is the
 //! preview, so every change shows at once.
 pub(crate) mod cards;
-mod customize;
+pub(crate) mod customize;
 pub(crate) mod drawings;
 mod layout;
 pub(crate) mod optimizer;
@@ -37,11 +37,27 @@ thread_local! {
     /// The resolved arrangement of the last render_body call, for UI tests.
     static LAST_RESOLVED_ARRANGEMENT: std::cell::Cell<Option<crate::settings::LastShotArrangement>> =
         const { std::cell::Cell::new(None) };
+    /// cfg(test): the drawn areas of the last render_body, slot and rect.
+    static LAST_AREA_RECTS: std::cell::RefCell<Vec<(usize, egui::Rect)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// cfg(test): the optimizer's rect when the last render_body drew it.
+    static LAST_OPTIMIZER_RECT: std::cell::Cell<Option<egui::Rect>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 pub fn last_resolved_arrangement() -> Option<crate::settings::LastShotArrangement> {
     LAST_RESOLVED_ARRANGEMENT.get()
+}
+
+#[cfg(test)]
+pub fn last_area_rects() -> Vec<(usize, egui::Rect)> {
+    LAST_AREA_RECTS.with(|r| r.borrow().clone())
+}
+
+#[cfg(test)]
+pub fn last_optimizer_rect() -> Option<egui::Rect> {
+    LAST_OPTIMIZER_RECT.get()
 }
 
 #[cfg(test)]
@@ -351,15 +367,22 @@ fn render_body(
     );
     #[cfg(test)]
     LAST_RESOLVED_ARRANGEMENT.set(Some(resolved.arrangement));
+    #[cfg(test)]
+    LAST_AREA_RECTS.with(|r| r.borrow_mut().clear());
+    #[cfg(test)]
+    LAST_OPTIMIZER_RECT.set(None);
     // Every non-Auto arrangement now places all present slots (including the
     // optimizer in slot 3) without switching arrangements or dropping cards.
-    // Only show the notice if a degenerate window left the optimizer unplaced.
+    // Only show the notice if a degenerate window left the optimizer unplaced
+    // in a slot the arrangement shows: a place beyond the slot count is parked
+    // on purpose, not out of room.
+    let opt_slot = layout
+        .places
+        .iter()
+        .position(|p| *p == LastShotArea::Optimizer);
     let no_room = optimizer_present
-        && !layout
-            .places
-            .iter()
-            .position(|p| *p == LastShotArea::Optimizer)
-            .is_some_and(|slot| resolved.slots[slot].is_some());
+        && opt_slot.is_some_and(|slot| slot < layout::slot_count(resolved.arrangement))
+        && !opt_slot.is_some_and(|slot| resolved.slots[slot].is_some());
     for slot in 0..4 {
         // A rect that is not finite and positive is skipped, never drawn:
         // such a rect fails the paint backend's call and takes the whole
@@ -368,6 +391,12 @@ fn render_body(
             continue;
         };
         let area = layout.places[slot];
+        #[cfg(test)]
+        LAST_AREA_RECTS.with(|r| r.borrow_mut().push((slot, rect)));
+        if matches!(area, LastShotArea::Optimizer) {
+            #[cfg(test)]
+            LAST_OPTIMIZER_RECT.set(Some(rect));
+        }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         match area {
             LastShotArea::Values => {
@@ -483,7 +512,7 @@ fn render_body(
         let mut panel_child = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect));
         let mut close = false;
         frame.show(&mut panel_child, |ui| {
-            close = customize::panel(ui, ctx, &layout, &mut state.reorder);
+            close = customize::panel(ui, ctx, &layout, &mut state.reorder, resolved.arrangement);
         });
         if close {
             state.customize = false;
