@@ -5040,6 +5040,33 @@ fn the_shot_rows_fill_their_width_and_the_remote_sheet_stays_in_its_page() {
     assert!(js.contains("event.key === \"Escape\" && remoteSheetKind"));
     // The select overlay covers the whole row (W1), the name and reset
     // controls sit above it.
-    assert!(css.contains("max-width: none;\n  min-width: 0;\n  height: 100%;"));
+    the_multi_line_css_contract_holds(&css);
     assert!(css.contains(".set-name-btn { position: relative; z-index: 2;"));
+}
+
+/// The multi-line CSS contract, written LF: the assertions that a Windows
+/// checkout (CRLF bytes) used to break. Every consumer normalises first, and
+/// [`the_multi_line_css_contract_holds_a_crlf_checkout`] runs this exact
+/// function against a CRLF-converted copy, so a Linux run catches what a
+/// Windows run caught.
+fn the_multi_line_css_contract_holds(css: &str) {
+    let css = css.replace("\r\n", "\n");
+    assert!(css.contains("max-width: none;\n  min-width: 0;\n  height: 100%;"));
+    assert!(css.contains("overflow: hidden;\n  display: flex;"));
+    assert!(css.contains("height: 100vh;\n  height: 100dvh;"));
+}
+
+/// The contract holds when the checkout hands the tests CRLF bytes: the
+/// simulation really is CRLF, and the normalisation the contract goes through
+/// is the one the tests use.
+#[test]
+fn the_multi_line_css_contract_holds_a_crlf_checkout() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let raw = std::fs::read_to_string(root.join("src/web/assets/app.css")).unwrap();
+    let checkout = raw.replace('\n', "\r\n");
+    assert!(
+        checkout.contains("\r\n") && !raw.contains("\r\n"),
+        "the simulation really is CRLF while this checkout is LF"
+    );
+    the_multi_line_css_contract_holds(&checkout);
 }
