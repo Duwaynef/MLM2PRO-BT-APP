@@ -537,7 +537,17 @@ fn timing_section(ui: &mut egui::Ui, details: &ShotDetails, clip_fps: Option<u32
             "Impact frame (unit)",
             opt_f32(
                 t.and_then(|t| t.gs_impact_frame),
-                |v| format!("{v:.2} (240 fps burst)"),
+                |v| {
+                    // What the number is: a frame of the burst the clip
+                    // plays, on the camera's own rate — not a rate of the
+                    // clip, which the row below turns into seconds.
+                    let n = t
+                        .map(|t| t.gs_frame_ts_us.len())
+                        .filter(|n| *n > 0)
+                        .unwrap_or(30);
+                    let fps = t.and_then(|t| t.gs_fps).unwrap_or(240.0);
+                    format!("frame {v:.2} of {n} ({fps:.0} fps camera)")
+                },
             ),
         );
         row(
