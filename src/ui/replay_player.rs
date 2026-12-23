@@ -436,6 +436,12 @@ pub(crate) struct ReplayPlayer {
     /// identical before a clip arrives and after it lands.
     #[cfg(test)]
     tile_rects_for_tests: Vec<egui::Rect>,
+    /// Test hook: the painted rect of every drawn "No video" label of the
+    /// last draw, paired with the index of the tile it belongs to; the fit
+    /// test asserts each sits inside its own tile. A tile whose label does
+    /// not fit carries none.
+    #[cfg(test)]
+    no_video_labels_for_tests: Vec<(usize, egui::Rect)>,
 }
 
 impl Default for ReplayPlayer {
@@ -486,7 +492,21 @@ impl ReplayPlayer {
             ffmpeg: FfmpegCheck::default(),
             #[cfg(test)]
             tile_rects_for_tests: Vec::new(),
+            #[cfg(test)]
+            no_video_labels_for_tests: Vec::new(),
         }
+    }
+
+    /// Test hook: the tile rectangles and the painted "No video" label
+    /// rectangles (each with its tile's index) of the last draw.
+    #[cfg(test)]
+    pub(crate) fn tiles_and_labels_for_tests(
+        &self,
+    ) -> (Vec<egui::Rect>, Vec<(usize, egui::Rect)>) {
+        (
+            self.tile_rects_for_tests.clone(),
+            self.no_video_labels_for_tests.clone(),
+        )
     }
 
     /// No video can be played on this computer, see [`ffmpeg_notice`].
@@ -887,6 +907,8 @@ impl ReplayPlayer {
         // The Impact Vision overlays' data per tile, computed up front: the
         // panes below borrow the player's tiles mutably while they draw.
         let impact = [self.tile_impact(0), self.tile_impact(1)];
+        #[cfg(test)]
+        let mut label_rects: Vec<(usize, egui::Rect)> = Vec::new();
         let tiles = [
             (&mut self.tile_a, &self.pump_a, a, "popup_a"),
             (&mut self.tile_b, &self.pump_b, b, "popup_b"),
@@ -915,13 +937,39 @@ impl ReplayPlayer {
                     egui::StrokeKind::Inside,
                 );
                 if !has_video {
-                    ui.painter().text(
-                        video_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "No video",
-                        egui::FontId::proportional(15.0),
-                        palette.muted,
-                    );
+                    // The label shrinks to the pane and hides when even the
+                    // smallest size does not fit: a label clipped at a tile's
+                    // edge is worse than none, and a tile too small for it
+                    // keeps its frame and its picture space either way.
+                    let center = video_rect.center();
+                    let size_that_fits = [15.0_f32, 12.0, 10.0].into_iter().find(|size| {
+                        let g = ui.painter().layout_no_wrap(
+                            "No video".to_string(),
+                            egui::FontId::proportional(*size),
+                            palette.muted,
+                        );
+                        g.size().x <= video_rect.width() - 4.0
+                            && g.size().y <= video_rect.height() - 4.0
+                    });
+                    if let Some(size) = size_that_fits {
+                        ui.painter().text(
+                            center,
+                            egui::Align2::CENTER_CENTER,
+                            "No video",
+                            egui::FontId::proportional(size),
+                            palette.muted,
+                        );
+                        #[cfg(test)]
+                        {
+                            let g = ui.painter().layout_no_wrap(
+                                "No video".to_string(),
+                                egui::FontId::proportional(size),
+                                palette.muted,
+                            );
+                            label_rects
+                                .push((index, egui::Rect::from_center_size(center, g.size())));
+                        }
+                    }
                 }
             }
             let Some(tex) = &tile.tex else {
@@ -948,6 +996,10 @@ impl ReplayPlayer {
                     self.overlays_on,
                 );
             }
+        }
+        #[cfg(test)]
+        {
+            self.no_video_labels_for_tests = label_rects;
         }
         self.play_if_ready(shot, shots_dir);
         if self.needs_repaint() {

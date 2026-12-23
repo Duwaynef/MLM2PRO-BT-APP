@@ -76,6 +76,17 @@ pub struct LastShotWindowState {
     title: String,
 }
 
+impl LastShotWindowState {
+    /// Test hook: the video tile rectangles of the last window draw and the
+    /// painted "No video" label rectangles (each with its tile's index), so
+    /// the fit test can check both sit wholly inside the window and every
+    /// label inside its own tile.
+    #[cfg(test)]
+    pub fn video_tiles_for_tests(&self) -> (Vec<egui::Rect>, Vec<(usize, egui::Rect)>) {
+        self.player.tiles_and_labels_for_tests()
+    }
+}
+
 /// The window title before the first shot arrives.
 const DEFAULT_TITLE: &str = "MLM2PRO — Last Shot";
 

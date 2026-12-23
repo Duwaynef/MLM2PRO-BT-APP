@@ -75,6 +75,67 @@ thread_local! {
     /// hit areas are whole and do not overlap (a one-click target).
     pub(crate) static SEGMENTS: std::cell::RefCell<Vec<(String, egui::Rect)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The card's painted rect of the last draw — the frame as drawn, its
+    /// border included, which grows past the slot when the content does not
+    /// fit: the fit test checks it sits wholly inside the window.
+    pub(crate) static CARD_RECT: std::cell::RefCell<Option<egui::Rect>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The optimizer card's painted rect of the last draw, for the fit test.
+#[cfg(test)]
+pub fn last_card_rect() -> Option<egui::Rect> {
+    CARD_RECT.with(|r| *r.borrow())
+}
+
+/// The card's title: "Shot Optimizer" with the club pill beside it. The
+/// title shrinks a step in a narrow slot or a short one, wraps inside itself
+/// when even that does not fit on one line, and the pill yields when the two
+/// cannot share it — so the title line never grows past the card's own width
+/// (the optimizer card in the narrowest column at 640x480) or past its
+/// height (the 36 px band the Rows arrangement leaves at 960x560).
+fn render_title(ui: &mut egui::Ui, shot: &StoredShot, palette: &theme::Palette) {
+    let room = ui.available_width();
+    // "Shot Optimizer" measures about 145 px at 18 pt bold and about 113 px
+    // at 14 pt; the pill and its spacing about 63 px. The 18 pt line stands
+    // about 31 px tall, so a short card carries the 14 pt one (about 25 px).
+    let size = if room >= 208.0 && ui.available_height() >= 50.0 {
+        18.0
+    } else {
+        14.0
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::Label::new(egui::RichText::new("Shot Optimizer").strong().size(size))
+                .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+        if size == 18.0 || room >= 176.0 {
+            theme::pill(ui, &shot.shot.club, palette.accent);
+        }
+    });
+}
+
+/// One half of the mode switch: its hit area, its test hook and its click.
+fn switch_segment(
+    ui: &mut egui::Ui,
+    text: &str,
+    on: bool,
+    enabled: bool,
+    palette: &theme::Palette,
+    mode: &mut Mode,
+) {
+    let resp = ui
+        .add_enabled_ui(enabled, |ui| segment(ui, text, on, palette))
+        .inner;
+    #[cfg(test)]
+    SEGMENTS.with(|s| s.borrow_mut().push((text.to_string(), resp.rect)));
+    if resp.clicked() {
+        *mode = if text == "Last 5 average" {
+            Mode::Average
+        } else {
+            Mode::ThisShot
+        };
+    }
 }
 
 /// One input number: a measurement above zero, or nothing. Zero is a missing
@@ -190,6 +251,7 @@ pub fn render_area(ui: &mut egui::Ui, ui_state: &UiState, shot: &StoredShot, mod
         ROWS.with(|rows| rows.borrow_mut().clear());
         ROW_LABELS.with(|rows| rows.borrow_mut().clear());
         SEGMENTS.with(|rows| rows.borrow_mut().clear());
+        CARD_RECT.with(|r| *r.borrow_mut() = None);
     }
     let palette = theme::Palette::of(ui.ctx());
     // A club the tables lack still gets the card and the header, so the area
@@ -220,52 +282,89 @@ pub fn render_area(ui: &mut egui::Ui, ui_state: &UiState, shot: &StoredShot, mod
     let header_est = 34.0 + if showing_average { 21.0 } else { 0.0 };
     let body = (outer - 28.0 - header_est).max(0.0);
     let footer = club.is_some() && body >= 5.0 * Density::Full.row_height() + 26.0;
+    // The card's own chrome — its margins and stroke, one or two header
+    // lines (the switch drops below the title in a narrow area), the space
+    // and the separator, the average's line — plus the notice that stands in
+    // for rows that do not fit, which wraps to two lines in a narrow slot. A
+    // slot below all of it carries the header alone at the tightest margins:
+    // the frame is then smaller than the slot at every window size, so no
+    // border is ever cut by the window's edge (the 640x480 cut), and the
+    // switch and the rows — which would have nothing to act on in a slot
+    // that small — give their room to the header.
+    let wide = (ui.available_width() - 30.0) >= 430.0;
+    let header_h = if wide { 28.0 } else { 58.0 };
+    let avg_h = if showing_average { 21.0 } else { 0.0 };
+    // The notice stands 45 px: its two lines in a narrow slot plus its space.
+    let tight = outer < 30.0 + header_h + 13.0 + avg_h + 45.0;
+    if tight {
+        // A band thinner than the compact card's own chrome draws nothing —
+        // the floor the video area keeps — instead of a frame the band cannot
+        // hold (the 36 px band the Rows arrangement leaves at 960x560).
+        if outer < 44.0 {
+            return;
+        }
+        let card = egui::Frame::new()
+            .fill(palette.card)
+            .stroke(egui::Stroke::new(1.0_f32, palette.border))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(4));
+        let _painted = card.show(ui, |ui| {
+            render_title(ui, shot, &palette);
+        });
+        #[cfg(test)]
+        CARD_RECT.with(|r| *r.borrow_mut() = Some(_painted.response.rect));
+        return;
+    }
     let card = egui::Frame::new()
         .fill(palette.card)
         .stroke(egui::Stroke::new(1.0_f32, palette.border))
         .corner_radius(egui::CornerRadius::same(12))
         .inner_margin(egui::Margin::same(14));
-    card.show(ui, |ui| {
+    let _painted = card.show(ui, |ui| {
         // --- the header: title, club pill, the switch, the info icon ---
         // One line when the area is wide enough for it; in a narrow area the
         // switch drops to a line of its own, never sitting on the title.
         let wide = ui.available_width() >= 430.0;
-        let header = |ui: &mut egui::Ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Shot Optimizer").strong().size(18.0));
-                theme::pill(ui, &shot.shot.club, palette.accent);
-            });
-        };
+        let header = |ui: &mut egui::Ui| render_title(ui, shot, &palette);
         let mut tail = |ui: &mut egui::Ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !footer {
-                    if let Some(c) = club {
-                        ui.button(egui::RichText::new("i").size(12.0))
-                            .on_hover_text(reference_line(c));
+            let room = ui.available_width();
+            if room >= 180.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !footer {
+                        if let Some(c) = club {
+                            // The icon stands only where the segments beside
+                            // it also fit.
+                            if room >= 240.0 {
+                                ui.button(egui::RichText::new("i").size(12.0))
+                                    .on_hover_text(reference_line(c));
+                            }
+                        }
                     }
-                }
-                let average_resp = ui
-                    .add_enabled_ui(average.is_some(), |ui| {
-                        segment(ui, "Last 5 average", showing_average, &palette)
-                    })
-                    .inner;
-                let shot_resp = segment(ui, "This shot", !showing_average, &palette);
-                #[cfg(test)]
-                SEGMENTS.with(|s| {
-                    s.borrow_mut().push((
-                        "Last 5 average".to_string(),
-                        average_resp.rect,
-                    ));
-                    s.borrow_mut()
-                        .push(("This shot".to_string(), shot_resp.rect));
+                    switch_segment(
+                        ui,
+                        "Last 5 average",
+                        showing_average,
+                        average.is_some(),
+                        &palette,
+                        mode,
+                    );
+                    switch_segment(ui, "This shot", !showing_average, true, &palette, mode);
                 });
-                if average_resp.clicked() {
-                    *mode = Mode::Average;
+            } else {
+                // The segments do not fit side by side: one per line,
+                // right-aligned, and the info icon yields — nothing to hover
+                // in a slot that narrow.
+                for (text, on, enabled) in [
+                    ("Last 5 average", showing_average, average.is_some()),
+                    ("This shot", !showing_average, true),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            switch_segment(ui, text, on, enabled, &palette, mode);
+                        });
+                    });
                 }
-                if shot_resp.clicked() {
-                    *mode = Mode::ThisShot;
-                }
-            });
+            }
         };
         if wide {
             ui.horizontal(|ui| {
@@ -340,6 +439,8 @@ pub fn render_area(ui: &mut egui::Ui, ui_state: &UiState, shot: &StoredShot, mod
             }
         }
     });
+    #[cfg(test)]
+    CARD_RECT.with(|r| *r.borrow_mut() = Some(_painted.response.rect));
 }
 
 /// One half of the mode switch: a segment of the rounded pair.

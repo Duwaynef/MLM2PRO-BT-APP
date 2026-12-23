@@ -3688,6 +3688,161 @@ mod tests {
         }
     }
 
+    /// At the smallest window sizes every placed area sits wholly inside the
+    /// window in every arrangement: the values and drawing cards, the
+    /// optimizer card with its border and none of its text cut by it, the
+    /// video tiles and their "No video" labels — each drawn label inside its
+    /// own tile, or hidden because it does not fit. Before the fix the
+    /// optimizer's frame grew past the 640x480 window's bottom edge, cutting
+    /// its last line and border, and a tile's label was clipped at its tile's
+    /// edge.
+    #[test]
+    fn every_last_shot_area_fits_inside_the_window_at_the_smallest_sizes() {
+        use crate::settings::LastShotArrangement;
+        let max = crate::measurement::ShotRecord {
+            shot_number: 15,
+            result: "Good".into(),
+            club: "Driver".into(),
+            smash_factor: 1.48,
+            club_speed: 115.2,
+            ball_speed: 170.5,
+            spin_axis: -2.5,
+            spin_rate: 2600.0,
+            hla: 1.2,
+            vla: 12.4,
+            back_spin: 2590.0,
+            side_spin: -150.0,
+            attack_angle: Some(2.5),
+            club_path: Some(-1.2),
+            carry: Some(265.0),
+            total: Some(285.4),
+            side_carry: Some(-8.2),
+            apex: Some(85.3),
+            descent_angle: Some(38.6),
+            face_angle: Some(0.5),
+            dynamic_loft: Some(11.8),
+            impact_horizontal: Some(0.42),
+            impact_vertical: Some(-0.31),
+            flight_path: None,
+            club_est_type: None,
+            club_num_gs_obs: None,
+            club_proj_error: None,
+        };
+        // No clip attached: with the videos on, every pane reads "No video".
+        let stored = crate::shot_store::StoredShot::new(
+            "shot-fits".into(),
+            std::time::UNIX_EPOCH,
+            max,
+        );
+        // The two smallest sizes the user reviews at. Under a title bar on
+        // Wayland the client dips below 640x480 — the minimum inner size is
+        // not enforced there — and the tight-slot path keeps every frame
+        // inside the window at those heights too.
+        for (w, h) in [(640.0, 480.0), (960.0, 560.0)] {
+            for videos in [true, false] {
+                // At least one arrangement must draw the video tiles at every
+                // size, so the label checks below are never a no-op.
+                let mut saw_tile = false;
+                for arrangement in [
+                    LastShotArrangement::Auto,
+                    LastShotArrangement::Columns,
+                    LastShotArrangement::Rows,
+                    LastShotArrangement::LargeLeft,
+                    LastShotArrangement::LargeRight,
+                    LastShotArrangement::LargeTop,
+                    LastShotArrangement::LargeBottom,
+                    LastShotArrangement::TwoByTwo,
+                ] {
+                    let mut test = WindowTest::new("fits");
+                    crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+                    test.ctx.update_settings(|s| {
+                        s.video.auto_load_shot_history = true;
+                        s.video.last_shot_show_videos = videos;
+                        s.video.last_shot_layout.arrangement = arrangement;
+                    });
+                    test.ctx.load_shot_store();
+                    test.app.open_last_shot_window(&test.egui_ctx);
+                    test.resize(w, h);
+                    let (size, drawn) = test.window("Last Shot ·");
+                    let win = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                    let at = format!("{w}x{h} videos={videos} {arrangement:?}");
+                    let inside = |rect: egui::Rect, what: &str| {
+                        assert!(
+                            rect.min.x >= win.min.x - 0.5
+                                && rect.min.y >= win.min.y - 0.5
+                                && rect.max.x <= win.max.x + 0.5
+                                && rect.max.y <= win.max.y + 0.5,
+                            "{at}: {what} {rect:?} outside the window {win:?}"
+                        );
+                    };
+                    for (card, _stripe) in crate::ui::last_shot_window::cards::last_card_rects() {
+                        inside(card, "values card");
+                    }
+                    for d in crate::ui::last_shot_window::drawings::last_drawing_rects() {
+                        inside(d.card, "drawing card");
+                    }
+                    if let Some(card) = crate::ui::last_shot_window::optimizer::last_card_rect() {
+                        inside(card, "optimizer card");
+                        // The area's own painted text stays inside its card:
+                        // its last line is never cut by the card, and the card
+                        // by the window.
+                        for t in drawn.iter().filter(|d| {
+                            d.text == "Shot Optimizer"
+                                || d.text.starts_with("Targets:")
+                                || d.text == "No reference for this club."
+                        }) {
+                            assert!(
+                                t.rect.max.y <= card.max.y + 0.5
+                                    && t.rect.min.y >= card.min.y - 0.5,
+                                "{at}: optimizer text {:?} at {:?} cut by the card {card:?}",
+                                t.text,
+                                t.rect
+                            );
+                        }
+                    }
+                    if videos {
+                        let state = test.app.last_shot_state.as_ref().expect("last shot state");
+                        let (tiles, labels) = state.video_tiles_for_tests();
+                        // A band under the video area's 60 px floor draws no
+                        // tile at all (the Rows band at 640x480): an empty
+                        // area, nothing cut. Where tiles are drawn, every one
+                        // sits inside the window.
+                        if !tiles.is_empty() {
+                            saw_tile = true;
+                            for tile in &tiles {
+                                inside(*tile, "video tile");
+                            }
+                            // Every pane either carries its label wholly
+                            // inside it or carries none at all — a label never
+                            // runs out of its tile. The widest pane here
+                            // always fits one, so at least one is drawn.
+                            assert!(
+                                !labels.is_empty(),
+                                "{at}: no pane carries its \"No video\" label"
+                            );
+                            for (index, label) in &labels {
+                                let tile = tiles
+                                    .get(*index)
+                                    .unwrap_or_else(|| panic!("{at}: label for missing tile {index}"));
+                                assert!(
+                                    tile.min.x - 0.5 <= label.min.x
+                                        && label.max.x <= tile.max.x + 0.5
+                                        && tile.min.y - 0.5 <= label.min.y
+                                        && label.max.y <= tile.max.y + 0.5,
+                                    "{at}: the \"No video\" label {label:?} runs out of its tile \
+                                     {tile:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+                if videos {
+                    assert!(saw_tile, "{w}x{h}: no arrangement drew a video tile");
+                }
+            }
+        }
+    }
+
     /// The Home cards follow their settings: the picked values in their
     /// order at their density, the fixed table columns always there, and
     /// the three states the toolbar button cycles through.
