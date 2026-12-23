@@ -2472,93 +2472,155 @@ fn replayed_earlier_session_events_wait_for_our_ready() {
     assert!(!snap.mlm2pro().native_armed, "a live 2008 disarms");
 }
 
-/// The ARM and shot sequence recorded from the FW 4.1.19 unit (2026-12-18
-/// garage runs, Wi-Fi and USB: `2007` at 23:07:45, `9043` at 23:07:52,
-/// `2008` at 23:07:59, the auto re-arm `2007` at 23:08:00): the arm
-/// confirmations and the shot trigger drive the readiness the simulator
-/// sees, in both field modes. The FW 4.x unit says nothing about the ball
-/// (no `9045`, no ball fields in `9053`), so the ball key stays out.
+/// The FW 4.1.19 USB run recorded 2026-12-18 23:30:21-23:30:52 (garage
+/// ordertest, `appLog-20261219-112848.log`), one complete shot cycle plus
+/// the teardown, in the order the unit sent them. The serial is replaced
+/// with `TESTSERIAL` and the temperatures rounded; nothing else in these
+/// frames is personal. The encrypted `9044`/`9046` (shot and club data)
+/// are not here: their wire payload cannot be replayed without the session
+/// key, and their readiness effect is the shot activity `9043` and the
+/// `2006` State 5 already carry. The `9053 HittingAreaData` frames are the
+/// unit's whole telemetry between arm and shot - the alignment overlay and
+/// tilt, no ball field; the two FW 4.x runs (33 shots) carry zero `9045`.
+const FW4_ARM: &[&str] = &[
+    // 23:30:21: State 3, the app's ARM (10004 #11, logged between) and the
+    // unit's answer, then the ready re-announcement.
+    r#"{"Data":{"BatteryStatus":{"IsCharging":0,"Level":2,"Percentage":49,"Voltage":7.53,"evtID":2020},"FwVersion":"4.1.19","RemainingShots":0,"Serial":"TESTSERIAL","State":3,"Temperature":{"BatteryTemp":18.8,"CpuTemp":48.9,"NpuTemp":45.4},"evtID":2006},"DeviceID":0,"EventID":2006,"EventName":"APIEvent::DeviceParams","EventNumber":3159,"IsEncrypted":false}"#,
+    r#"{"Data":{"evtID":2007},"DeviceID":0,"EventID":2007,"EventName":"APIEvent::DeviceArmed","EventNumber":3162,"IsEncrypted":false}"#,
+    r#"{"EventID":0,"IsEncrypted":false}"#,
+];
+const FW4_ARMED_TELEMETRY: &[&str] = &[
+    // 23:30:23-31: State 4 while the unit stays armed; it repeats 2007 on
+    // its own (23:30:25, #3176); one real 9053 of the ~1-2 Hz stream.
+    r#"{"Data":{"BatteryStatus":{"IsCharging":0,"Level":2,"Percentage":49,"Voltage":7.53,"evtID":2020},"FwVersion":"4.1.19","RemainingShots":0,"Serial":"TESTSERIAL","State":4,"Temperature":{"BatteryTemp":18.8,"CpuTemp":48.9,"NpuTemp":45.4},"evtID":2006},"DeviceID":0,"EventID":2006,"EventName":"APIEvent::DeviceParams","EventNumber":3167,"IsEncrypted":false}"#,
+    r#"{"Data":{"BatteryStatus":{"IsCharging":0,"Level":2,"Percentage":49,"Voltage":7.53,"evtID":2020},"FwVersion":"4.1.19","RemainingShots":0,"Serial":"TESTSERIAL","State":4,"Temperature":{"BatteryTemp":18.8,"CpuTemp":48.9,"NpuTemp":45.4},"evtID":2006},"DeviceID":0,"EventID":2006,"EventName":"APIEvent::DeviceParams","EventNumber":3174,"IsEncrypted":false}"#,
+    r#"{"Data":{"evtID":2007},"DeviceID":0,"EventID":2007,"EventName":"APIEvent::DeviceArmed","EventNumber":3176,"IsEncrypted":false}"#,
+    r#"{"Data":{"evtID":9053,"gsNarrowrx1":364,"gsNarrowrx2":178,"gsNarrowrx3":185,"gsNarrowrx4":349,"gsNarrowry1":542,"gsNarrowry2":543,"gsNarrowry3":496,"gsNarrowry4":495,"gsrx1":379,"gsrx2":102,"gsrx3":128,"gsrx4":351,"gsry1":584,"gsry2":585,"gsry3":494,"gsry4":493,"isDevicePlaced":true,"narrowrx1":1017,"narrowrx2":942,"narrowrx3":945,"narrowrx4":1010,"narrowry1":1104,"narrowry2":1104,"narrowry3":1085,"narrowry4":1084,"rx1":1022,"rx2":912,"rx3":923,"rx4":1010,"ry1":1120,"ry2":1121,"ry3":1085,"ry4":1084,"tiltAngleStatus":"OK","tiltAngleStatusScore":0.168,"tiltMaxLineY":540,"tiltMinLineY":440,"x1":967,"x2":967,"y1":1120,"y2":1085},"DeviceID":0,"EventID":9053,"EventName":"APIEvent::HittingAreaData","EventNumber":3147,"IsEncrypted":false}"#,
+    r#"{"Data":{"BatteryStatus":{"IsCharging":0,"Level":2,"Percentage":49,"Voltage":7.53,"evtID":2020},"FwVersion":"4.1.19","RemainingShots":0,"Serial":"TESTSERIAL","State":4,"Temperature":{"BatteryTemp":18.8,"CpuTemp":48.9,"NpuTemp":45.4},"evtID":2006},"DeviceID":0,"EventID":2006,"EventName":"APIEvent::DeviceParams","EventNumber":3183,"IsEncrypted":false}"#,
+];
+const FW4_TRIGGER: &[&str] = &[
+    // 23:30:32: the shot.
+    r#"{"Data":{"evtID":9043},"DeviceID":0,"EventID":9043,"EventName":"APIEvent::ShotTriggered","EventNumber":3202,"IsEncrypted":false}"#,
+];
+const FW4_PROCESSING: &[&str] = &[
+    // 23:30:33-39: State 5 four times; the cameras stop; the two files are
+    // announced; the ready re-announcement. (9044/9046: encrypted.)
+    r#"{"Data":{"BatteryStatus":{"IsCharging":0,"Level":2,"Percentage":49,"Voltage":7.53,"evtID":2020},"FwVersion":"4.1.19","RemainingShots":0,"Serial":"TESTSERIAL","State":5,"Temperature":{"BatteryTemp":18.8,"CpuTemp":49.4,"NpuTemp":46.3},"evtID":2006},"DeviceID":0,"EventID":2006,"EventName":"APIEvent::DeviceParams","EventNumber":3203,"IsEncrypted":false}"#,
+    r#"{"Data":{"BatteryStatus":{"IsCharging":0,"Level":2,"Percentage":49,"Voltage":7.53,"evtID":2020},"FwVersion":"4.1.19","RemainingShots":0,"Serial":"TESTSERIAL","State":5,"Temperature":{"BatteryTemp":18.8,"CpuTemp":49.4,"NpuTemp":46.3},"evtID":2006},"DeviceID":0,"EventID":2006,"EventName":"APIEvent::DeviceParams","EventNumber":3204,"IsEncrypted":false}"#,
+    r#"{"Data":{"CameraId":0,"evtID":9001},"DeviceID":0,"EventID":9001,"EventName":"APIEvent::MLMRTSPStreamStopped","EventNumber":3206,"IsEncrypted":false}"#,
+    r#"{"Data":{"CameraId":1,"evtID":9001},"DeviceID":0,"EventID":9001,"EventName":"APIEvent::MLMRTSPStreamStopped","EventNumber":3207,"IsEncrypted":false}"#,
+    r#"{"Data":{"BatteryStatus":{"IsCharging":0,"Level":2,"Percentage":49,"Voltage":7.53,"evtID":2020},"FwVersion":"4.1.19","RemainingShots":0,"Serial":"TESTSERIAL","State":5,"Temperature":{"BatteryTemp":18.8,"CpuTemp":49.4,"NpuTemp":46.3},"evtID":2006},"DeviceID":0,"EventID":2006,"EventName":"APIEvent::DeviceParams","EventNumber":3209,"IsEncrypted":false}"#,
+    r#"{"Data":{"FileName":"/userdata/riff/videos/RIFF_18_12_2026_23_30_36.mp4","Fps":40,"ShotFrame":121,"evtID":9012},"DeviceID":0,"EventID":9012,"EventName":"APIEvent::MLMFileReady","EventNumber":3210,"IsEncrypted":false}"#,
+    r#"{"Data":{"BatteryStatus":{"IsCharging":0,"Level":2,"Percentage":49,"Voltage":7.53,"evtID":2020},"FwVersion":"4.1.19","RemainingShots":0,"Serial":"TESTSERIAL","State":5,"Temperature":{"BatteryTemp":18.8,"CpuTemp":49.4,"NpuTemp":46.3},"evtID":2006},"DeviceID":0,"EventID":2006,"EventName":"APIEvent::DeviceParams","EventNumber":3211,"IsEncrypted":false}"#,
+    r#"{"Data":{"FileName":"/userdata/riff/RIFF_18_12_2026_23_30_36.zip","evtID":9002},"DeviceID":0,"EventID":9002,"EventName":"APIEvent::MLMRiffReady","EventNumber":3212,"IsEncrypted":false}"#,
+    r#"{"EventID":0,"IsEncrypted":false}"#,
+];
+const FW4_DISARM: &[&str] = &[
+    // 23:30:39: the post-shot disarm. The app's auto re-arm (10004 #13,
+    // logged between the two frames) follows the disarm; the unit's new
+    // ARM ack arrives 23:30:40 with one 9053 in between.
+    r#"{"Data":{"evtID":2008},"DeviceID":0,"EventID":2008,"EventName":"APIEvent::DeviceDisarmed","EventNumber":3213,"IsEncrypted":false}"#,
+];
+const FW4_REARM: &[&str] = &[
+    // One of the run's 9053 frames (the stream never stops), then the
+    // unit's new ARM ack for the auto re-arm.
+    r#"{"Data":{"evtID":9053,"gsNarrowrx1":364,"gsNarrowrx2":178,"gsNarrowrx3":185,"gsNarrowrx4":349,"gsNarrowry1":542,"gsNarrowry2":543,"gsNarrowry3":496,"gsNarrowry4":495,"gsrx1":379,"gsrx2":102,"gsrx3":128,"gsrx4":351,"gsry1":584,"gsry2":585,"gsry3":494,"gsry4":493,"isDevicePlaced":true,"narrowrx1":1017,"narrowrx2":942,"narrowrx3":945,"narrowrx4":1010,"narrowry1":1104,"narrowry2":1104,"narrowry3":1085,"narrowry4":1084,"rx1":1022,"rx2":912,"rx3":923,"rx4":1010,"ry1":1120,"ry2":1121,"ry3":1085,"ry4":1084,"tiltAngleStatus":"OK","tiltAngleStatusScore":0.168,"tiltMaxLineY":540,"tiltMinLineY":440,"x1":967,"x2":967,"y1":1120,"y2":1085},"DeviceID":0,"EventID":9053,"EventName":"APIEvent::HittingAreaData","EventNumber":3147,"IsEncrypted":false}"#,
+    r#"{"Data":{"evtID":2007},"DeviceID":0,"EventID":2007,"EventName":"APIEvent::DeviceArmed","EventNumber":3216,"IsEncrypted":false}"#,
+];
+const FW4_TEARDOWN: &[&str] = &[
+    // 23:33:50-52 (the Wi-Fi to USB switch): EndSession answered, the
+    // device disarms on the way out, the session closes.
+    r#"{"Data":{"evtID":9042},"DeviceID":0,"EventID":9042,"EventName":"APIEvent::SessionEnded","EventNumber":3400,"IsEncrypted":false}"#,
+    r#"{"Data":{"evtID":2008},"DeviceID":0,"EventID":2008,"EventName":"APIEvent::DeviceDisarmed","EventNumber":3401,"IsEncrypted":false}"#,
+];
+
+/// The FW 4.x readiness replayed from the recorded USB run: every transition
+/// the unit made in it - arm, the repeated ARM report, the shot trigger, the
+/// processing telemetry, the post-shot disarm, the auto re-arm and the
+/// teardown - produces the expected simulator fields, in both field modes.
+/// The ball never appears: the key stays out.
 #[test]
-fn arm_and_shot_events_drive_the_readiness_reports() {
+fn the_recorded_fw4_cycle_drives_the_readiness_reports() {
     let (_guard, client, _cmd_rx) = test_client();
+    // The file announcements stay announcements: no download in a test.
+    client
+        .ctx
+        .update_settings(|s| s.video.auto_download_shot_videos = false);
     let mut chain = RdcChain::new();
     client.start_chain(&mut chain);
     let mut cameras = CameraState::default();
     client.ctx.set_lm_status("CONNECTED");
+    // The live session the log shows at 23:30:21: chain Ready, session
+    // started, the ARM asked for (the auto re-arm needs it).
     chain.stage = ChainStage::Ready;
+    chain.in_session = true;
+    chain.arm_requested = true;
 
     // The readiness the driver's emitter reports from these flags.
     let fields = |mode| {
         let snap = client.ctx.snapshot();
         let mlm = snap.mlm2pro();
-        simulator_fields(
-            &fw4_ball_wait(mlm.native_armed, mlm.native_processing),
-            mode,
-        )
+        simulator_fields(&fw4_ball_wait(mlm.native_armed, mlm.native_processing), mode)
+    };
+    let mut replay = |frames: &[&str]| -> Vec<u64> {
+        let mut ids = Vec::new();
+        for frame in frames {
+            ids.extend(inbound(
+                &client,
+                &mut chain,
+                &mut cameras,
+                serde_json::from_str(frame).expect("a recorded frame"),
+            ));
+        }
+        ids
     };
 
-    // 2007 DeviceArmed: ready, and never a ball key.
-    inbound(
-        &client,
-        &mut chain,
-        &mut cameras,
-        json!({ "EventID": 2007, "EventName": "APIEvent::DeviceArmed" }),
-    );
+    // Arm: ready, and never a ball key.
+    replay(FW4_ARM);
     let snap = client.ctx.snapshot();
     assert!(snap.mlm2pro().native_armed, "the 2007 arms");
     assert!(!snap.mlm2pro().native_processing);
     assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
     assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
 
-    // 9043 ShotTriggered: the shot processes, so not ready.
-    inbound(
-        &client,
-        &mut chain,
-        &mut cameras,
-        json!({ "EventID": 9043, "EventName": "APIEvent::ShotTriggered" }),
-    );
+    // Armed telemetry, the unit's repeated 2007 and the 9053 stream: nothing
+    // changes, and the 9053 carries no ball.
+    replay(FW4_ARMED_TELEMETRY);
+    assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
+
+    // Trigger: the shot processes, so not ready.
+    replay(FW4_TRIGGER);
     let snap = client.ctx.snapshot();
     assert!(!snap.mlm2pro().native_armed, "the shot disarms");
     assert!(snap.mlm2pro().native_processing, "until the next arm");
     assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
     assert_eq!(fields(StatusFields::ReadyOnly), (false, None));
 
-    // 2006 DeviceParams State 5 agrees: still processing.
-    inbound(
-        &client,
-        &mut chain,
-        &mut cameras,
-        json!({ "EventID": 2006, "EventName": "APIEvent::DeviceParams",
-                "Data": { "State": 5 } }),
-    );
-    let snap = client.ctx.snapshot();
-    assert!(!snap.mlm2pro().native_armed);
-    assert!(snap.mlm2pro().native_processing);
+    // Processing: State 5 keeps it; the cameras and the files change nothing.
+    replay(FW4_PROCESSING);
+    assert!(client.ctx.snapshot().mlm2pro().native_processing);
+    assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
 
-    // 2008 DeviceDisarmed: the cycle ends; not ready, not processing.
-    inbound(
-        &client,
-        &mut chain,
-        &mut cameras,
-        json!({ "EventID": 2008, "EventName": "APIEvent::DeviceDisarmed" }),
-    );
+    // Disarm: the cycle ends and the auto re-arm goes out (10004); the
+    // unit's new ARM arms it again.
+    let ids = replay(FW4_DISARM);
+    assert!(ids.contains(&10004), "the post-shot auto re-arm: {ids:?}");
+    assert!(!client.ctx.snapshot().mlm2pro().native_processing);
+    assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
+    replay(FW4_REARM);
+    let snap = client.ctx.snapshot();
+    assert!(snap.mlm2pro().native_armed, "the re-arm ack arms");
+    assert!(!snap.mlm2pro().native_processing);
+    assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
+
+    // Teardown: session ended, disarmed, closed - not ready, no ball.
+    replay(FW4_TEARDOWN);
+    client.mark_disconnected();
     let snap = client.ctx.snapshot();
     assert!(!snap.mlm2pro().native_armed);
     assert!(!snap.mlm2pro().native_processing);
     assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
-
-    // The auto re-arm (2007 again): ready for the next shot.
-    inbound(
-        &client,
-        &mut chain,
-        &mut cameras,
-        json!({ "EventID": 2007, "EventName": "APIEvent::DeviceArmed" }),
-    );
-    let snap = client.ctx.snapshot();
-    assert!(snap.mlm2pro().native_armed);
-    assert!(!snap.mlm2pro().native_processing);
-    assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
-    assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
+    assert_eq!(fields(StatusFields::ReadyOnly), (false, None));
 }
 
 /// The queued ARM behind a slow StartSession: its `2007` ack arrives while the

@@ -835,13 +835,213 @@ mod tests {
         assert!(f.shot(&misread).is_none());
     }
 
-    /// The sequence recorded from a Home before its shots (2026-12-18 garage
-    /// run, shots #8-10): the ball reports the unit sends while armed drive
-    /// the simulator's ready/ball fields, in both field modes. The frames
-    /// are the ones off the wire (`11 01 <n> <ready> <found> <x> <y> ...`);
-    /// the shot is held for its club data, so it processes.
+    /// The Home recording of 2026-12-18 22:10:08-22:11:06 (garage run,
+    /// shots #8-10, `appLog-20261218-230604.log` lines 3530-3690): the
+    /// unit's frames in the order they arrived, split at the three shots.
+    /// The app's own writes (the 0x81 arm/re-arm and the 0x83/0x87 polls,
+    /// every few seconds) go the other way; the session queues them itself.
+    /// The unit's `71` clock frames (~every 3 s, ignored by the driver) and
+    /// the `11 10` spin answer are not readiness either, so they are not
+    /// here. Nothing in these frames is personal: counters, ball positions
+    /// in millimetres, device states. The run had no club wait (the shot
+    /// went out at once, "sent 0 ms after the shot"), which is what the
+    /// session below is set to.
+    const HOME_SHOT8_APPROACH: &[&str] = &[
+        // 22:10:09-12: no ball, found out of the area, locked on; the unit
+        // says Ready; the lock repeats.
+        "1101060000000000000000000000000000",
+        "1101070001601400009f0300003eddffff",
+        "110108010161150000800200000cddffff",
+        "110309040406070001",
+        "11010a010161150000800200000cddffff",
+    ];
+    const HOME_SHOT8_REPLACED: &[&str] = &[
+        // 22:10:14-18: the ball was lifted (no ball, Detecting) and placed
+        // again: Found, Ready, Ready; the unit says Ready.
+        "11010b0000000000000000000000000000",
+        "11030c030306070001",
+        "11010d00016b000000eff9ffff7addffff",
+        "11010e01019f0000009ff9ffff0addffff",
+        "11010f01019f0000009ff9ffff0addffff",
+        "110310040406070001",
+    ];
+    const HOME_SHOT8_FIRE: &[&str] = &[
+        // 22:10:19-21: the shot, three times as the Home sends it; the club
+        // data the unit could not track (every field invalid), three times.
+        "1102379e053e07d8ffef011a0e90012401",
+        "1102379e053e07d8ffef011a0e90012401",
+        "1102379e053e07d8ffef011a0e90012401",
+        "110700ffffffffffffffff",
+        "110700ffffffffffffffff",
+        "110700ffffffffffffffff",
+    ];
+    const HOME_SHOT9_APPROACH: &[&str] = &[
+        // 22:10:22-33 (after the app's re-arm write at 22:10:21): no ball,
+        // found, Detecting, no ball, found, locked; the unit says Shot,
+        // then the ball is lifted and placed again: locked, Ready x3.
+        "1101110000000000000000000000000000",
+        "1101120001212affffb0adffff1be3ffff",
+        "110313030306070001",
+        "1101140000000000000000000000000000",
+        "11011500014df9ffffefe3ffff76ddffff",
+        "110116010138ffffff9cebffff9fddffff",
+        "110317050506070001",
+        "1101180000000000000000000000000000",
+        "110119000112fffffffb010000d8ddffff",
+        "11011a01014dffffff67010000d1ddffff",
+        "11011b01014dffffff67010000d1ddffff",
+        "11031c040406070001",
+        "11011d01014dffffff67010000d1ddffff",
+        "11011e01014dffffff67010000d1ddffff",
+    ];
+    const HOME_SHOT9_FIRE: &[&str] = &[
+        // 22:10:34-36: the shot, three times; the unit says Done; the club
+        // data, untracked, three times.
+        "110237490a15085cffcd1604f85d150af8",
+        "110237490a15085cffcd1604f85d150af8",
+        "110237490a15085cffcd1604f85d150af8",
+        "11031f060606070001",
+        "110700ffffffffffffffff",
+        "110700ffffffffffffffff",
+        "110700ffffffffffffffff",
+    ];
+    const HOME_SHOT10_APPROACH: &[&str] = &[
+        // 22:10:36-22:11:00 (after the app's re-arm write at 22:10:36): a
+        // long wait for the ball - no ball, found blips, Detecting - then
+        // the battery, a found, a lock, the ball lifted once more, and the
+        // lock held through five reports and two Ready states.
+        "1101200000000000000000000000000000",
+        "1101210001ed330000c7ddffff10dbffff",
+        "110122000123f2ffff49caffffd7dcffff",
+        "110323030306070001",
+        "1101240000000000000000000000000000",
+        "1101250000000000000000000000000000",
+        "110326030306070001",
+        "1101270000000000000000000000000000",
+        "1101280000000000000000000000000000",
+        "110329030306070001",
+        "11012a0000000000000000000000000000",
+        "11012b0000000000000000000000000000",
+        "11032c030306070001",
+        "915e01",
+        "11012d0001da05000035fbffff51ddffff",
+        "11012e0101a0090000cff4ffff00ddffff",
+        "11012f0000000000000000000000000000",
+        "11013000010c0e00003ff3ffff98dcffff",
+        "1101310101920e0000daf2ffff67dcffff",
+        "110332040406070001",
+        "1101330101920e0000daf2ffff67dcffff",
+        "1101340101920e0000daf2ffff67dcffff",
+        "110335040406070001",
+        "1101360101920e0000daf2ffff67dcffff",
+    ];
+    const HOME_SHOT10_FIRE: &[&str] = &[
+        // 22:11:01-04: the shot, three times; the club data, untracked,
+        // three times; the unit says idle; no ball yet.
+        "110237e809ea05ae001f1406f8db12fbf8",
+        "110237e809ea05ae001f1406f8db12fbf8",
+        "110237e809ea05ae001f1406f8db12fbf8",
+        "110700ffffffffffffffff",
+        "110700ffffffffffffffff",
+        "110700ffffffffffffffff",
+        "110337000006070001",
+        "1101380000000000000000000000000000",
+    ];
+    const HOME_SHOT10_NEXT: &[&str] = &[
+        // 22:11:06: the next ball is already locked.
+        "11013901011d010000ace9ffffd8ddffff",
+    ];
+
+    /// The Home recording replayed: the ball reports around all three shots
+    /// drive the simulator's ready/ball fields in both field modes. The shot
+    /// went out at once (the run had no club wait), so the session is ready
+    /// again right after it, ball forgotten; the untracked club data that
+    /// follows is late and changes nothing.
     #[test]
-    fn the_home_ball_reports_drive_the_simulator_fields() {
+    fn the_recorded_home_cycles_drive_the_simulator_fields() {
+        use crate::launch_monitor::{simulator_fields, StatusFields};
+        let f = Fixture::new();
+        let shared = &f.monitor.shared;
+        let now = Instant::now();
+        let mut session = Session::new(
+            Model::Home,
+            Some(protocol::Version(1, 10, 29)),
+            Desired {
+                armed: true,
+                aligning: false,
+                arm_requests: 1,
+                club: Some(Club::Iron(7)),
+                handed: Handed::Right,
+                spin: SpinMode::Measured,
+                // As recorded: the shot goes out at once.
+                wait_for_club: false,
+            },
+            now,
+        );
+        assert!(session.is_armed(), "the app armed it");
+        let ready = |mode: StatusFields| {
+            let wait = f.ctx.snapshot().ball_wait;
+            simulator_fields(&wait, mode)
+        };
+        // A macro, not a closure: the borrow of the session lasts one feed.
+        macro_rules! feed {
+            ($frames:expr) => {
+                for frame in $frames {
+                    let frame = hex::decode(*frame).expect("a recorded frame");
+                    for output in session.on_notification(&frame, now) {
+                        shared.handle(output);
+                    }
+                    shared.session_changed(&session);
+                }
+            };
+        }
+
+        // Shot #8: no ball, found out of the area, locked on - ready with
+        // the ball key; the ball was lifted and placed again: locked once
+        // more; then the shot: out at once, ball forgotten, ready for the
+        // next, the late untracked club data changing nothing.
+        feed!(HOME_SHOT8_APPROACH);
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(true)));
+        assert_eq!(ready(StatusFields::ReadyOnly), (true, None));
+        feed!(HOME_SHOT8_REPLACED);
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(true)));
+        feed!(HOME_SHOT8_FIRE);
+        assert!(!session.is_processing_shot(), "the shot went at once");
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(false)));
+        assert_eq!(ready(StatusFields::ReadyOnly), (true, None));
+
+        // Shot #9: the same shape - locked before, ready without the ball
+        // after.
+        feed!(HOME_SHOT9_APPROACH);
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(true)));
+        feed!(HOME_SHOT9_FIRE);
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(false)));
+
+        // Shot #10: a long wait for the ball - every report of it says
+        // ready, no ball - then found, locked, lifted once, locked through
+        // the shot, and the next ball already locked at the end.
+        for i in 0..13 {
+            feed!(&HOME_SHOT10_APPROACH[i..i + 1]);
+            assert_eq!(
+                ready(StatusFields::ReadyAndBall),
+                (true, Some(false)),
+                "frame {i}"
+            );
+        }
+        feed!(&HOME_SHOT10_APPROACH[13..]);
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(true)));
+        feed!(HOME_SHOT10_FIRE);
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(false)));
+        feed!(HOME_SHOT10_NEXT);
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(true)));
+    }
+
+    /// Not in the recording (that run had no club wait): the club-wait
+    /// setting the app supports holds the shot, so the session processes it
+    /// and stays not ready until the club data flushes it. The recorded shot
+    /// #8 and its untracked club data, in a session that holds them.
+    #[test]
+    fn a_held_shot_is_not_ready_until_its_club_data() {
         use crate::launch_monitor::{simulator_fields, StatusFields};
         let f = Fixture::new();
         let shared = &f.monitor.shared;
@@ -860,41 +1060,37 @@ mod tests {
             },
             now,
         );
-        assert!(session.is_armed(), "the ARM went out");
-        let fields = |mode| {
+        let ready = |mode: StatusFields| {
             let wait = f.ctx.snapshot().ball_wait;
             simulator_fields(&wait, mode)
         };
-        let report = |session: &mut Session, frame: &str| {
-            let frame = hex::decode(frame).unwrap();
-            session.on_notification(&frame, now);
-            shared.session_changed(session);
-        };
-
-        // No ball yet: ready, ball not detected.
-        report(&mut session, "1101060000000000000000000000000000");
-        assert_eq!(fields(StatusFields::ReadyAndBall), (true, Some(false)));
-        assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
-
-        // A ball found, but out of the hitting area.
-        report(&mut session, "1101070001601400009f0300003eddffff");
-        assert_eq!(fields(StatusFields::ReadyAndBall), (true, Some(false)));
-
-        // Locked on it: ready and ball detected.
-        report(&mut session, "110108010161150000800200000cddffff");
-        assert_eq!(fields(StatusFields::ReadyAndBall), (true, Some(true)));
-        assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
-
+        macro_rules! feed {
+            ($frames:expr) => {
+                for frame in $frames {
+                    let frame = hex::decode(*frame).expect("a recorded frame");
+                    for output in session.on_notification(&frame, now) {
+                        shared.handle(output);
+                    }
+                    shared.session_changed(&session);
+                }
+            };
+        }
+        feed!(&["110108010161150000800200000cddffff"]);
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(true)));
         // The shot: held for its club data, so processing; not ready.
-        report(&mut session, "1102379e053e07d8ffef011a0e90012401");
+        feed!(&["1102379e053e07d8ffef011a0e90012401"]);
         assert!(session.is_processing_shot());
-        assert_eq!(fields(StatusFields::ReadyAndBall), (false, Some(false)));
-        assert_eq!(fields(StatusFields::ReadyOnly), (false, None));
+        assert_eq!(ready(StatusFields::ReadyAndBall), (false, Some(false)));
+        assert_eq!(ready(StatusFields::ReadyOnly), (false, None));
+        // The club data flushes it: ready again, no ball.
+        feed!(&["110700ffffffffffffffff"]);
+        assert!(!session.is_processing_shot());
+        assert_eq!(ready(StatusFields::ReadyAndBall), (true, Some(false)));
 
-        // The link goes down: not ready, no ball.
+        // The link going down clears it: not ready, no ball.
         shared.link_closed();
-        assert_eq!(fields(StatusFields::ReadyAndBall), (false, Some(false)));
-        assert_eq!(fields(StatusFields::ReadyOnly), (false, None));
+        assert_eq!(ready(StatusFields::ReadyAndBall), (false, Some(false)));
+        assert_eq!(ready(StatusFields::ReadyOnly), (false, None));
     }
 
     /// No club wait (the default) and no split packets: the shot goes out at

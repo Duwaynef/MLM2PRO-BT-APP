@@ -1952,17 +1952,21 @@ mod tests {
         assert!(!mgr.arm_unconfirmed());
     }
 
-    /// The event sequence recorded from the 3rd-party BLE link (2026-12-16
-    /// 20:20 garage run): `5/0` the unit confirms the ARM, `2` ready for the
-    /// next shot, `0` the shot happened, `1` processing, `2` ready again.
-    /// The readiness follows it in both field modes; the FW 4.x BLE unit
-    /// sends no ball event at all, so the ball key stays out.
+    /// The 3rd-party BLE events recorded 2026-12-16 20:20:14-20:21:30
+    /// (garage run, `TESTS/test-dec-16-26-7_36_pm/appLog.log` lines
+    /// 5063-5144), in order: the unit's battery reports (3, 83/82/81 %),
+    /// the ARM confirmation (5, 0) and two shot cycles (0 shot happened,
+    /// 1 processing, 2 ready for the next) - and nothing else: the FW 4.x
+    /// BLE unit sends no ball event at all, so the ball key stays out. The
+    /// app's own ARM write (0x81) is what sets `is_armed`; the unit's 5/0
+    /// confirms it. No disarm or disconnect is in the recording: the app
+    /// shut down.
     #[tokio::test]
-    async fn ble_events_drive_the_readiness_reports() {
+    async fn the_recorded_ble_events_drive_the_readiness_reports() {
         use crate::launch_monitor::mlm2pro::fw4_ball_wait;
         use crate::launch_monitor::{simulator_fields, StatusFields};
-        let (_guard, mgr, _dir) = test_manager("readiness");
-        let event = |code: u8, value: u8| {
+        let (_guard, mgr, _dir) = test_manager("readiness-replay");
+        let ev = |code: u8, value: u8| {
             let mut plain = [0u8; 20];
             (plain[0], plain[1]) = (code, value);
             scramble(&plain, &APP_SEED).unwrap()
@@ -1973,29 +1977,43 @@ mod tests {
                 mode,
             )
         };
-        // Nothing armed yet: not ready, no ball key.
+        // 20:20:14 + 20:20:30: battery only; not armed, not ready.
+        mgr.handle_event_notification(&ev(3, 83)).await;
+        mgr.handle_event_notification(&ev(3, 83)).await;
+        assert_eq!(mgr.ctx.snapshot().lm_battery, "83%");
         assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
 
-        // The ARM was written (what sets `is_armed`), the unit confirms it
-        // with 5/0, then reports itself ready for the next shot.
+        // The ARM was written; 20:20:38 the unit confirms it (5, 0) and
+        // reports ready for the next shot (2).
         mgr.is_armed.store(true, Ordering::SeqCst);
-        mgr.handle_event_notification(&event(5, 0)).await;
-        mgr.handle_event_notification(&event(2, 0)).await;
-        assert!(mgr.is_armed() && !mgr.is_shot_processing());
+        mgr.handle_event_notification(&ev(5, 0)).await;
+        mgr.handle_event_notification(&ev(2, 0)).await;
         assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
         assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
 
-        // The shot happened (0), then the processing (1): not ready.
-        mgr.handle_event_notification(&event(0, 0)).await;
-        assert!(mgr.is_shot_processing());
+        // 20:20:48-51: shot (0), processing (1), ready again (2).
+        mgr.handle_event_notification(&ev(0, 0)).await;
         assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
-        mgr.handle_event_notification(&event(1, 0)).await;
-        assert!(mgr.is_shot_processing());
+        mgr.handle_event_notification(&ev(1, 0)).await;
         assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
+        mgr.handle_event_notification(&ev(2, 0)).await;
+        assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
 
-        // Ready for the next shot again (2).
-        mgr.handle_event_notification(&event(2, 0)).await;
-        assert!(!mgr.is_shot_processing());
+        // 20:21:00: battery 82 %; nothing else changes.
+        mgr.handle_event_notification(&ev(3, 82)).await;
+        assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
+
+        // 20:21:22-25: the second shot cycle, the same shape.
+        mgr.handle_event_notification(&ev(0, 0)).await;
+        assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
+        mgr.handle_event_notification(&ev(1, 0)).await;
+        assert_eq!(fields(StatusFields::ReadyAndBall), (false, None));
+        mgr.handle_event_notification(&ev(2, 0)).await;
+        assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
+
+        // 20:21:30: battery 81 %; the recording ends here.
+        mgr.handle_event_notification(&ev(3, 81)).await;
+        assert_eq!(mgr.ctx.snapshot().lm_battery, "81%");
         assert_eq!(fields(StatusFields::ReadyAndBall), (true, None));
         assert_eq!(fields(StatusFields::ReadyOnly), (true, None));
     }
