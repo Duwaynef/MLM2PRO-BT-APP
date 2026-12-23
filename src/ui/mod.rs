@@ -7005,6 +7005,71 @@ fn the_last_shot_tiles_size_sets_spacing_and_type_together() {
     assert!(checked >= 5, "the no-cover rule was checked in {checked} windows");
 }
 
+/// A Last Shot size that cannot show two full tile rows in the band's room
+/// steps the drawn metrics down the ladder until two do: Spacious at 1280x720
+/// and at 960x560 still shows two rows, and at 1920x1080 nothing steps —
+/// Spacious' own gap is drawn. The settings keep the chosen size.
+#[test]
+fn the_last_shot_tiles_step_down_to_keep_two_rows() {
+    use crate::settings::{HomeDensity, LastShotLevel};
+    use crate::ui::last_shot_window::cards;
+    let mut test = WindowTest::new("tile-step");
+    test.store_shots(&[("s1", "7I", "Good", 1)]);
+    test.ctx.update_settings(|s| {
+        s.home_panels.last_shot_panel.level = Some(LastShotLevel::Expanded);
+        s.home_panels.last_shot_panel.density = HomeDensity::Spacious;
+    });
+    let row_count = |test: &mut WindowTest| -> usize {
+        cards::clear_card_rects();
+        test.frame(Vec::new());
+        let mut ys: Vec<f32> = cards::last_card_rects()
+            .into_iter()
+            .map(|(c, _)| c.min.y)
+            .collect();
+        ys.sort_by(|a, b| a.total_cmp(b));
+        let mut rows = 0usize;
+        let mut last = f32::NEG_INFINITY;
+        for y in ys {
+            if (y - last).abs() > 1.0 {
+                rows += 1;
+                last = y;
+            }
+        }
+        rows
+    };
+    for (w, h) in [(1280.0f32, 720.0), (960.0, 560.0)] {
+        test.resize(w, h);
+        assert_eq!(
+            test.ctx.snapshot().settings.home_panels.last_shot_panel.density,
+            HomeDensity::Spacious,
+            "the drawn step-down never touches the settings"
+        );
+        assert!(
+            row_count(&mut test) >= 2,
+            "Spacious at {w}x{h} shows fewer than two tile rows"
+        );
+    }
+    test.resize(1920.0, 1080.0);
+    cards::clear_card_rects();
+    test.frame(Vec::new());
+    let tiles: Vec<egui::Rect> = cards::last_card_rects()
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    let first_y = tiles.iter().map(|t| t.min.y).fold(f32::MAX, f32::min);
+    let mut row: Vec<egui::Rect> = tiles
+        .iter()
+        .copied()
+        .filter(|t| (t.min.y - first_y).abs() < 1.0)
+        .collect();
+    row.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    let gap_x = row[1].min.x - row[0].max.x;
+    assert!(
+        (gap_x - cards::TileLook::of(HomeDensity::Spacious).gap).abs() < 1.5,
+        "1920x1080 steps Spacious down: drawn gap {gap_x}"
+    );
+}
+
 /// The Shot Data table's Customize popup carries a Bold box on every column:
 /// Ball Speed, Carry and Total are bold by default, a click on a box toggles
 /// that column's weight in the table behind it and lands in the settings,

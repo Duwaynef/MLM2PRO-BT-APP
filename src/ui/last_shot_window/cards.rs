@@ -220,6 +220,47 @@ impl TileLook {
             clear_label: true,
         }
     }
+
+    /// The between-size of two looks: every metric half-way, so a step down
+    /// never jumps a whole size.
+    pub fn between(a: &TileLook, b: &TileLook) -> TileLook {
+        let mid = |x: f32, y: f32| (x + y) / 2.0;
+        TileLook {
+            value: mid(a.value, b.value),
+            label: mid(a.label, b.label),
+            unit: mid(a.unit, b.unit),
+            pad_x: mid(a.pad_x, b.pad_x),
+            pad_y: mid(a.pad_y, b.pad_y),
+            gap: mid(a.gap, b.gap),
+            slim_value: mid(a.slim_value, b.slim_value),
+            slim_label: mid(a.slim_label, b.slim_label),
+            slim_unit: mid(a.slim_unit, b.slim_unit),
+            slim_pad_y: mid(a.slim_pad_y, b.slim_pad_y),
+        }
+    }
+}
+
+/// The drawn ladder of a chosen size: the chosen look first, then one step at
+/// a time down to the floor. Spacious may step through the between-size to
+/// Comfortable and never below; Comfortable steps toward Compact and stops
+/// there; Compact is its own floor. The settings keep the chosen size — only
+/// the drawn metrics walk this ladder while the band needs two rows.
+pub fn tile_ladder(density: crate::settings::HomeDensity) -> Vec<TileLook> {
+    use crate::settings::HomeDensity as D;
+    let of = |d: D| TileLook::of(d);
+    match density {
+        D::Compact => vec![of(D::Compact)],
+        D::Comfortable => vec![
+            of(D::Comfortable),
+            TileLook::between(&of(D::Comfortable), &of(D::Compact)),
+            of(D::Compact),
+        ],
+        D::Spacious => vec![
+            of(D::Spacious),
+            TileLook::between(&of(D::Spacious), &of(D::Comfortable)),
+            of(D::Comfortable),
+        ],
+    }
 }
 
 /// The contrast the label holds against the card.
@@ -1336,6 +1377,34 @@ fn the_gaps_are_equal_and_the_area_is_filled() {
         let content =
             s.rows_big as f32 * s.big_h + s.rows_norm as f32 * s.h + (rows as f32 - 1.0) * GAP;
         assert!((content - s.content_h).abs() < 0.5, "rows and gaps fill the content");
+    }
+}
+
+/// The ladder a chosen size walks when the band cannot show two rows:
+/// chosen first, then one step at a time down to the floor — Spacious
+/// through the between-size to Comfortable and never below, Comfortable
+/// toward Compact, Compact alone. Every metric of a step lies between the
+/// two sizes it stands in for.
+#[test]
+fn the_size_ladder_steps_down_to_its_floor() {
+    use crate::settings::HomeDensity as D;
+    let spacious = tile_ladder(D::Spacious);
+    assert_eq!(spacious.len(), 3);
+    assert_eq!(spacious[0], TileLook::of(D::Spacious));
+    assert_eq!(spacious[2], TileLook::of(D::Comfortable));
+    let comfortable = tile_ladder(D::Comfortable);
+    assert_eq!(comfortable.len(), 3);
+    assert_eq!(comfortable[0], TileLook::of(D::Comfortable));
+    assert_eq!(comfortable[2], TileLook::of(D::Compact));
+    assert_eq!(tile_ladder(D::Compact), vec![TileLook::of(D::Compact)]);
+    for (a, b, mid) in [
+        (spacious[0], spacious[2], spacious[1]),
+        (comfortable[0], comfortable[2], comfortable[1]),
+    ] {
+        assert!(mid.value < a.value && mid.value > b.value, "value steps");
+        assert!(mid.label < a.label && mid.label > b.label, "label steps");
+        assert!(mid.pad_y < a.pad_y && mid.pad_y > b.pad_y, "pad steps");
+        assert!(mid.gap < a.gap && mid.gap > b.gap, "gap steps");
     }
 }
 

@@ -923,7 +923,9 @@ fn set_last_shot_level(ctx: &crate::state::SharedContext, level: LastShotLevel) 
 
 /// The open panel: every picked value as a full card in even aligned rows,
 /// stretched like the replay band — capped and scrolled in a short window so
-/// the shot table below keeps its rows.
+/// the shot table below keeps its rows. A size that cannot show two full
+/// rows in the band's room steps the drawn metrics down the ladder until two
+/// do; the floor's rows scroll as they always did.
 fn render_expanded_rows(
     ui: &mut egui::Ui,
     state: &UiState,
@@ -936,10 +938,8 @@ fn render_expanded_rows(
         }
         return;
     }
-    let sizing = tile_sizing(state);
     let width = ui.available_width();
-    let (mut rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, false, width, false, sizing);
-    let gap = sizing.gap();
+    let avail = ui.available_height();
     // The shot card keeps at least this many table rows visible: five on a
     // normal window, three on the minimum height — but never more than the
     // table can show, so a short list does not hold room empty. The rows
@@ -951,8 +951,46 @@ fn render_expanded_rows(
     };
     let listed = state.shot_store.len().max(1) as f32;
     let table_scale = state.settings.home_panels.shots_table.density.scale();
-    let reserve = 36.0 + table_rows.min(listed) * 32.0 * table_scale + 28.0 + 6.0;
-    let (band_h, capped) = band_height(rows.len(), row_h, gap, ui.available_height(), reserve);
+    let reserve0 = 36.0 + table_rows.min(listed) * 32.0 * table_scale + 28.0 + 6.0;
+    // A size that cannot show two full rows in the band's room steps down the
+    // ladder until two do; a stepped size claims part of the table's keep to
+    // make them room, and the floor's rows scroll as they always did. The
+    // chosen size in the settings never changes — only what is drawn.
+    let ladder = crate::ui::last_shot_window::cards::tile_ladder(
+        state.settings.home_panels.last_shot_panel.density,
+    );
+    let mut chosen = ladder.len() - 1;
+    for (i, look) in ladder.iter().enumerate() {
+        let (rows, row_h) = crate::ui::replay_stats::pack(
+            ui,
+            &cards,
+            false,
+            width,
+            false,
+            crate::ui::replay_stats::Sizing::Tile(*look),
+        );
+        let reserve = if i == 0 {
+            reserve0
+        } else {
+            reserve0.min((avail - (2.0 * row_h + look.gap)).max(0.0))
+        };
+        let (band_h, _) = band_height(rows.len(), row_h, look.gap, avail, reserve);
+        let shown = ((band_h + look.gap) / (row_h + look.gap)).floor() as usize;
+        if shown >= 2 {
+            chosen = i;
+            break;
+        }
+    }
+    let look = ladder[chosen];
+    let sizing = crate::ui::replay_stats::Sizing::Tile(look);
+    let (mut rows, row_h) = crate::ui::replay_stats::pack(ui, &cards, false, width, false, sizing);
+    let gap = look.gap;
+    let reserve = if chosen == 0 {
+        reserve0
+    } else {
+        reserve0.min((avail - (2.0 * row_h + gap)).max(0.0))
+    };
+    let (band_h, capped) = band_height(rows.len(), row_h, gap, avail, reserve);
     if capped {
         rows = crate::ui::replay_stats::pack(
             ui,
