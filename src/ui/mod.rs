@@ -8778,7 +8778,13 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             ),
             (
                 Page::Phone,
-                &["Enable Phone & Tablet Page", "Enable Remote Hotkeys", "Port:", "Connection:"],
+                &[
+                    "Enable Phone & Tablet Page",
+                    "Status API (no login)",
+                    "Enable Remote Hotkeys",
+                    "Port:",
+                    "Connection:",
+                ],
             ),
             (
                 Page::Diagnostics,

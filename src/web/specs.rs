@@ -3396,6 +3396,9 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/Web/Enabled", R_WEB),
     ("/Web/Port", R_WEB),
     ("/Web/Tls", R_WEB),
+    // The read-only Status API's own switch: the page's access, and the
+    // phone has no use for turning its own door open or shut.
+    ("/Web/StatusApi", R_WEB),
     // Reason 3: data the app or the driver writes itself.
     ("/Monitors/RapsodoDetected", R_DRIVER),
     ("/Monitors/Mlm2Pro/KnownBluetoothIDs", R_DRIVER),

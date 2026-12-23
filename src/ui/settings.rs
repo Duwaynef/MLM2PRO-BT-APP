@@ -519,6 +519,7 @@ pub(super) const LAST_SHOT_RESTORE: &[&str] = &["/Video/LastShotLayout"];
 pub(super) const TABLET_RESTORE: &[&str] = &[
     "/Web/Enabled",
     "/Web/Port",
+    "/Web/StatusApi",
 ];
 pub(super) const DEBUG_RESTORE: &[&str] = &[
     "/ApplicationSettings/LogLevel",
@@ -1760,6 +1761,69 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &["/Web/Enabled"],
         "",
     );
+
+    // The read-only Status API's own switch: its two addresses need no
+    // pairing and carry nothing personal, so the page's own settings page —
+    // not a phone — decides whether they exist.
+    let mut status_api = app.settings_draft.web.status_api;
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(&mut status_api, "Status API (no login)")
+            .on_hover_text(
+                "A read-only feed for other apps on your network: the state of \
+                 the simulator, the launch monitor and putting, and the last \
+                 shot. No pairing, no login and nothing personal in it. Only \
+                 served while the page itself is on.",
+            )
+            .changed()
+        {
+            app.settings_dirty = true;
+        }
+    });
+    app.settings_draft.web.status_api = status_api;
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Web/StatusApi"],
+        "",
+    );
+    note(
+        ui,
+        "Read-only, local to your network, and never a secret: any app there \
+         can read it without an account. The page above is the only door — \
+         with the page off, these addresses do not exist.",
+    );
+    // The two addresses, with the page's own scheme and first address (the
+    // same choice the pairing code's QR makes below).
+    {
+        let show_http = ui
+            .data(|d| d.get_temp::<bool>(egui::Id::new("web-use-http")))
+            .unwrap_or(false);
+        let scheme = if live.tls == WebTlsMode::HttpOnly
+            || (live.tls == WebTlsMode::HttpsFallback && show_http)
+        {
+            "http"
+        } else {
+            "https"
+        };
+        let host = status
+            .addresses
+            .first()
+            .map(|address| address.host.as_str())
+            .unwrap_or("<this computer>");
+        for suffix in ["/api/v1/status", "/api/v1/stream"] {
+            ui.weak(
+                egui::RichText::new(format!("{scheme}://{host}:{}{suffix}", status.port))
+                    .monospace()
+                    .size(12.0),
+            );
+        }
+    }
 
     // The hotkey remote's own main switch: the very setting the Remote
     // layouts editor's "Enabled" switch writes (`Remote.Enabled`), written
@@ -4656,6 +4720,7 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.web.enabled = draft.web.enabled;
     target.web.port = draft.web.port;
     target.web.tls = draft.web.tls;
+    target.web.status_api = draft.web.status_api;
 
     // Application (preserve debug_console; dark_theme, theme,
     // contrast_level and ui_scale_percent persist immediately when changed).

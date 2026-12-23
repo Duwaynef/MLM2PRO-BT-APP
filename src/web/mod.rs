@@ -12,6 +12,7 @@ pub mod firewall;
 pub mod net;
 pub mod runtime;
 mod server;
+pub(crate) mod status_api;
 mod video;
 
 pub use runtime::{current, install, WebRuntime};

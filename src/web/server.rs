@@ -38,6 +38,10 @@ const APP_ICON: &[u8] = include_bytes!("../../assets/mlm2pro-bt-app.png");
 
 const MAX_CONNECTIONS: usize = 64;
 pub(crate) const MAX_EVENT_STREAMS: usize = 4;
+/// The read-only Status API's own streams, counted apart from the paired
+/// page's: a busy API must never push the phones off, and busy phones never
+/// push the API off.
+pub(crate) const MAX_API_STREAMS: usize = 8;
 const MAX_BODY_BYTES: usize = 8 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -268,6 +272,9 @@ pub struct App {
     videos: Arc<VideoService>,
     connections: AtomicUsize,
     events: AtomicUsize,
+    /// Open Status API streams (`/api/v1/stream`), counted apart from the
+    /// paired page's event streams.
+    api_streams: AtomicUsize,
     /// The page snapshot shared by every client, rebuilt only when the state
     /// revision or the scheme moves. Holds `(revision, secure, snapshot)`.
     snap_cache: std::sync::Mutex<Option<(u64, PageDto)>>,
@@ -386,6 +393,7 @@ impl App {
             videos,
             connections: AtomicUsize::new(0),
             events: AtomicUsize::new(0),
+            api_streams: AtomicUsize::new(0),
             snap_cache: std::sync::Mutex::new(None),
             built: AtomicUsize::new(0),
             bind_ip: None,
@@ -712,6 +720,33 @@ impl Router {
                 return error(&method, StatusCode::METHOD_NOT_ALLOWED, "Use POST for the handoff.");
             }
             return self.handoff(req).await;
+        }
+        // The read-only Status API: it rides the page's port but never its
+        // pairing — no cookie, no code, no Origin check — and it exists only
+        // while the page itself runs (with the page off there is no listener
+        // at all) and its own switch is on. With the switch off these
+        // addresses answer 404, like every other address the page does not
+        // know. Read-only: GET only, everything else is refused.
+        if path == "/api/v1/status" || path == "/api/v1/stream" {
+            if !self.app.ctx.get_settings().web.status_api {
+                return error(
+                    &method,
+                    StatusCode::NOT_FOUND,
+                    "That address is not on the phone or tablet page.",
+                );
+            }
+            if method != Method::GET {
+                return error(
+                    &method,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "The status API is read-only: use GET.",
+                );
+            }
+            return if path == "/api/v1/status" {
+                self.status()
+            } else {
+                self.status_stream()
+            };
         }
         if !self.authorized(req.headers()) {
             return error(&method, StatusCode::UNAUTHORIZED, "Pair this device first.");
@@ -1056,6 +1091,90 @@ impl Router {
         response
     }
 
+    /// `GET /api/v1/status`: the whole status document, no pairing, no
+    /// cookie. `Access-Control-Allow-Origin: *` is the point of the API —
+    /// any app on the network may read it — and the document itself carries
+    /// nothing personal, so an open read is safe.
+    fn status(self) -> Response<Body> {
+        let snapshot = super::status_api::status_json(&self.app.ctx);
+        let mut response = json_response(&Method::GET, StatusCode::OK, &snapshot);
+        response.headers_mut().insert(
+            hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        response
+    }
+
+    /// `GET /api/v1/stream`: the same document as Server-Sent Events — one
+    /// `status` event at once, then a `status` event on every change (coalesced
+    /// to the stream's tick) and a `shot` event on every new shot, with a
+    /// comment keep-alive in the quiet. Its own cap, apart from the paired
+    /// page's event streams.
+    fn status_stream(self) -> Response<Body> {
+        if self.app.api_streams.fetch_add(1, Ordering::SeqCst) >= MAX_API_STREAMS {
+            self.app.api_streams.fetch_sub(1, Ordering::SeqCst);
+            return error(
+                &Method::GET,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many status API streams are open.",
+            );
+        }
+        // The peer's address stays in the log's private-address words only.
+        self.app.ctx.logger.info(format!(
+            "Phone & tablet page: status API stream opened from {}",
+            net::log_peer_tag(self.peer)
+        ));
+        let initial = super::status_api::status_json(&self.app.ctx);
+        let state = ApiStreamState {
+            app: self.app.clone(),
+            // The comparison starts at the document the client is about to
+            // receive, so the first event is the first real change.
+            last: without_time(&initial),
+            last_shot: initial.get("lastShot").cloned(),
+            state_timer: tokio::time::interval_at(
+                tokio::time::Instant::now() + super::status_api::STREAM_INTERVAL,
+                super::status_api::STREAM_INTERVAL,
+            ),
+            heart_timer: tokio::time::interval_at(
+                tokio::time::Instant::now() + self.app.heart_interval,
+                self.app.heart_interval,
+            ),
+            _guard: ApiStreamGuard {
+                app: self.app.clone(),
+                tag: net::log_peer_tag(self.peer),
+            },
+        };
+        let (tx, rx) = mpsc::channel::<Frame<Bytes>>(4);
+        tokio::spawn(api_stream_producer(state, tx));
+        let updates = unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|frame| (Ok(frame), rx))
+        });
+        let initial_frame = format!(
+            "event: status\ndata: {}\n\n",
+            serde_json::to_string(&initial).unwrap_or_else(|_| "{}".to_string())
+        );
+        let body = StreamBody::new(
+            futures::stream::once(async move {
+                Ok::<Frame<Bytes>, std::convert::Infallible>(Frame::data(Bytes::from(initial_frame)))
+            })
+            .chain(updates),
+        );
+        let mut response = Response::new(BodyExt::boxed(body));
+        *response.status_mut() = StatusCode::OK;
+        common_headers(response.headers_mut());
+        response.headers_mut().insert(
+            hyper::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        response
+            .headers_mut()
+            .insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+            .headers_mut()
+            .insert(hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        response
+    }
+
     async fn video(
         self,
         method: &Method,
@@ -1200,6 +1319,107 @@ impl Drop for EventGuard {
             .ctx
             .logger
             .info(format!("Phone & tablet page: event stream closed from {}", self.tag));
+    }
+}
+
+/// The read-only Status API's stream producer: the status document on every
+/// change (coalesced to the tick), the last shot on every new one, and a
+/// comment keep-alive in the quiet. It ends when the client goes, when the
+/// API's own switch goes off, or when a send stalls.
+async fn api_stream_producer(mut state: ApiStreamState, tx: mpsc::Sender<Frame<Bytes>>) {
+    loop {
+        // When the client goes away (a reload drops the response body and
+        // with it the receiver), end at once so the stream slot is freed.
+        let closed = tx.closed();
+        tokio::select! {
+            _ = closed => {
+                break;
+            }
+            _ = state.state_timer.tick() => {
+                // The API's own switch: off means off, and the streams end
+                // with it (the page off stops the whole listener).
+                if !state.app.ctx.get_settings().web.status_api {
+                    break;
+                }
+                let now = super::status_api::status_json(&state.app.ctx);
+                let now_shot = now.get("lastShot").cloned();
+                // A shot's number and time are its identity on the wire: the
+                // document carries no id or file name.
+                let shot_fresh = match (&now_shot, &state.last_shot) {
+                    (Some(cur), Some(prev)) => {
+                        cur.get("number") != prev.get("number")
+                            || cur.get("time") != prev.get("time")
+                    }
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if shot_fresh {
+                    if let Some(shot) = &now_shot {
+                        let data =
+                            serde_json::to_string(shot).unwrap_or_else(|_| "{}".to_string());
+                        let frame = Frame::data(Bytes::from(format!("event: shot\ndata: {data}\n\n")));
+                        if !send_frame(&tx, frame).await {
+                            break;
+                        }
+                    }
+                }
+                // The change comparison ignores the top-level clock: it moves
+                // every tick, and a moving clock is not a change.
+                let now_body = without_time(&now);
+                if now_body != state.last {
+                    state.last = now_body;
+                    state.last_shot = now_shot;
+                    let data = serde_json::to_string(&now).unwrap_or_else(|_| "{}".to_string());
+                    let frame = Frame::data(Bytes::from(format!("event: status\ndata: {data}\n\n")));
+                    if !send_frame(&tx, frame).await {
+                        break;
+                    }
+                }
+            }
+            _ = state.heart_timer.tick() => {
+                // A comment keep-alive: no event, just keeping the path warm.
+                let frame = Frame::data(Bytes::from(": keep-alive\n\n"));
+                if !send_frame(&tx, frame).await {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct ApiStreamState {
+    app: Arc<App>,
+    /// The last status document sent, without its top-level clock.
+    last: Value,
+    /// The last `lastShot` document sent, for the shot event's identity.
+    last_shot: Option<Value>,
+    state_timer: tokio::time::Interval,
+    heart_timer: tokio::time::Interval,
+    _guard: ApiStreamGuard,
+}
+
+/// The status document without its top-level clock: the comparison a
+/// change-driven stream makes.
+fn without_time(value: &Value) -> Value {
+    let mut copy = value.clone();
+    if let Some(object) = copy.as_object_mut() {
+        object.remove("time");
+    }
+    copy
+}
+
+struct ApiStreamGuard {
+    app: Arc<App>,
+    /// Where the stream came from, in the log's private-address words.
+    tag: String,
+}
+impl Drop for ApiStreamGuard {
+    fn drop(&mut self) {
+        self.app.api_streams.fetch_sub(1, Ordering::SeqCst);
+        self.app
+            .ctx
+            .logger
+            .info(format!("Phone & tablet page: status API stream closed from {}", self.tag));
     }
 }
 

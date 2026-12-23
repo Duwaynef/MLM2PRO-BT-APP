@@ -5070,3 +5070,487 @@ fn the_multi_line_css_contract_holds_a_crlf_checkout() {
     );
     the_multi_line_css_contract_holds(&checkout);
 }
+
+// ── The read-only Status API (no login) ─────────────────────────────────
+
+/// The sorted key list of a JSON object, for the field-set snapshot: one
+/// place, so a leaked key shows up as a set difference, never a miss.
+fn key_set(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// The Status API answers with no pairing, no cookie and no Origin: that is
+/// the point of it. The headers are the API's contract: JSON, never cached,
+/// readable from any app on the network.
+#[tokio::test]
+async fn the_status_api_answers_without_pairing() {
+    let harness = start_harness("status-open", Duration::from_secs(5)).await;
+    let client = client();
+    let response = client
+        .get(harness.url("/api/v1/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.headers()[hyper::header::CONTENT_TYPE],
+        "application/json"
+    );
+    assert_eq!(
+        response.headers()[hyper::header::CACHE_CONTROL],
+        "no-store"
+    );
+    assert_eq!(
+        response.headers()["access-control-allow-origin"],
+        "*"
+    );
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["apiVersion"], 1);
+    // The clock travels in RFC3339: a date, a time and a zone.
+    let time = body["time"].as_str().expect("a time");
+    assert!(time.contains('T') && (time.contains('+') || time.ends_with('Z')), "{time}");
+    assert!(body["simulator"].is_object());
+    assert!(body["launchMonitor"].is_object());
+    assert!(body["putting"].is_object());
+    assert!(body["lastShot"].is_null(), "no shot yet");
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// The field-set snapshot: every key the API may ever carry, at every level.
+/// A new key — even a harmless one — fails this test until it is added here
+/// on purpose, so nothing leaks into the API silently.
+#[tokio::test]
+async fn the_status_api_field_set_is_pinned() {
+    let harness = start_harness("status-keys", Duration::from_secs(5)).await;
+    let ctx = harness.ctx.clone();
+    ctx.record_shot(shot_record(3));
+    let client = client();
+    let response = client
+        .get(harness.url("/api/v1/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(
+        key_set(&body),
+        vec!["apiVersion", "lastShot", "launchMonitor", "putting", "simulator", "time"]
+    );
+    assert_eq!(key_set(&body["simulator"]), vec!["name", "state"]);
+    assert_eq!(
+        key_set(&body["launchMonitor"]),
+        vec!["armed", "ball", "connection", "kind", "state"]
+    );
+    assert_eq!(key_set(&body["putting"]), vec!["connected", "enabled"]);
+    let shot = body["lastShot"].clone();
+    assert_eq!(
+        key_set(&shot),
+        vec![
+            "backSpin",
+            "ballSpeed",
+            "carry",
+            "club",
+            "clubSpeed",
+            "hla",
+            "launchAngle",
+            "number",
+            "sideSpin",
+            "spinAxis",
+            "time",
+            "total",
+            "totalSpin",
+            "units",
+        ]
+    );
+    assert_eq!(
+        key_set(&shot["units"]),
+        vec!["angle", "distance", "speed", "spin"]
+    );
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// The state words follow the drivers' own readiness, one mapping for every
+/// driver: the V3 ball states, the FW 4.x unit that cannot tell, the Square
+/// Golf, and the transport in use.
+#[tokio::test]
+async fn the_status_api_follows_the_driver_states() {
+    let harness = start_harness("status-states", Duration::from_secs(5)).await;
+    let ctx = harness.ctx.clone();
+    let client = client();
+    let status = || async {
+        let response = client
+            .get(harness.url("/api/v1/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        response.json::<serde_json::Value>().await.unwrap()
+    };
+    let wait = |armed, ball| {
+        // The backend writes the arm flag from the driver's status; the
+        // harness drives it directly, the way a driver's status change does.
+        ctx.update_ui(|ui| ui.lm_armed = Some(armed));
+        ctx.set_ball_wait(crate::launch_monitor::BallWait {
+            armed,
+            processing: false,
+            ball,
+            spot: None,
+        });
+    };
+    use crate::launch_monitor::BallState;
+
+    // Nothing running: the stored monitor's kind, no connection, everything
+    // off.
+    let body = status().await;
+    assert_eq!(body["launchMonitor"]["kind"], "MLM2PRO");
+    assert_eq!(body["launchMonitor"]["state"], "disconnected");
+    assert_eq!(body["launchMonitor"]["connection"], serde_json::Value::Null);
+    assert_eq!(body["launchMonitor"]["armed"], false);
+    assert_eq!(body["launchMonitor"]["ball"], "unknown");
+    assert_eq!(body["simulator"]["state"], "disconnected");
+    assert_eq!(body["simulator"]["name"], serde_json::Value::Null);
+
+    // A link on its way reads as connecting.
+    ctx.update_ui(|ui| ui.monitor_link = Some(MonitorLinkState::Connecting));
+    assert_eq!(status().await["launchMonitor"]["state"], "connecting");
+
+    // Connected and disarmed.
+    ctx.update_ui(|ui| ui.monitor_link = Some(MonitorLinkState::Connected));
+    wait(false, BallState::Unknown);
+    assert_eq!(status().await["launchMonitor"]["state"], "disarmed");
+
+    // The V3 ball states, one word each.
+    wait(true, BallState::Missing);
+    let body = status().await;
+    assert_eq!(body["launchMonitor"]["state"], "waiting_for_ball");
+    assert_eq!(body["launchMonitor"]["ball"], "not_found");
+    wait(true, BallState::Found);
+    let body = status().await;
+    assert_eq!(body["launchMonitor"]["state"], "ball_found");
+    assert_eq!(body["launchMonitor"]["ball"], "out_of_area");
+    wait(true, BallState::Locked);
+    let body = status().await;
+    assert_eq!(body["launchMonitor"]["state"], "ready");
+    assert_eq!(body["launchMonitor"]["ball"], "ready");
+    assert_eq!(body["launchMonitor"]["armed"], true);
+
+    // A shot in progress.
+    ctx.set_ball_wait(crate::launch_monitor::BallWait {
+        armed: true,
+        processing: true,
+        ball: BallState::Locked,
+        spot: None,
+    });
+    assert_eq!(status().await["launchMonitor"]["state"], "processing_shot");
+
+    // The FW 4.x unit: armed and ready, the ball stays unknown.
+    wait(true, BallState::Unknown);
+    let body = status().await;
+    assert_eq!(body["launchMonitor"]["state"], "ready");
+    assert_eq!(body["launchMonitor"]["ball"], "unknown");
+
+    // The Square Golf: its own name, and Bluetooth is its only transport.
+    ctx.update_ui(|ui| ui.active_monitor = crate::launch_monitor::LaunchMonitorKind::Sgo);
+    wait(true, BallState::Locked);
+    let body = status().await;
+    assert_eq!(body["launchMonitor"]["kind"], "SquareGolf");
+    assert_eq!(body["launchMonitor"]["connection"], "ble");
+    assert_eq!(body["launchMonitor"]["state"], "ready");
+
+    // The Rapsodo transports: the mode the user chose, while the link is up.
+    ctx.update_ui(|ui| ui.active_monitor = crate::launch_monitor::LaunchMonitorKind::Mlm2Pro);
+    ctx.update_settings(|s| {
+        s.monitors.mlm2pro.connection_mode =
+            crate::launch_monitor::mlm2pro::ConnectionMode::NativeWifi;
+    });
+    assert_eq!(status().await["launchMonitor"]["connection"], "wifi");
+    ctx.update_settings(|s| {
+        s.monitors.mlm2pro.connection_mode =
+            crate::launch_monitor::mlm2pro::ConnectionMode::Usb;
+    });
+    assert_eq!(status().await["launchMonitor"]["connection"], "usb");
+    ctx.update_settings(|s| {
+        s.monitors.mlm2pro.connection_mode =
+            crate::launch_monitor::mlm2pro::ConnectionMode::ThirdPartyBle;
+    });
+    assert_eq!(status().await["launchMonitor"]["connection"], "ble");
+    ctx.update_settings(|s| {
+        s.monitors.mlm2xpro.connection_mode =
+            crate::launch_monitor::mlm2xpro::mode::ConnectionMode::Wifi;
+    });
+    ctx.update_ui(|ui| ui.active_monitor = crate::launch_monitor::LaunchMonitorKind::Mlm2xPro);
+    assert_eq!(status().await["launchMonitor"]["kind"], "MLM2XPRO");
+    assert_eq!(status().await["launchMonitor"]["connection"], "wifi");
+
+    // The link down again: no transport, disconnected.
+    ctx.update_ui(|ui| ui.monitor_link = Some(MonitorLinkState::Disconnected));
+    let body = status().await;
+    assert_eq!(body["launchMonitor"]["state"], "disconnected");
+    assert_eq!(body["launchMonitor"]["connection"], serde_json::Value::Null);
+
+    // The simulator's side: looking reads as connecting, and only a connected
+    // GSPro carries a name.
+    ctx.update_ui(|ui| {
+        ui.simulator_link = SimulatorLink {
+            phase: SimulatorPhase::Connecting,
+            label: "GSPro".into(),
+        };
+    });
+    let body = status().await;
+    assert_eq!(body["simulator"]["state"], "connecting");
+    ctx.update_ui(|ui| {
+        ui.simulator = Some(SimulatorTarget {
+            simulator: FoundSimulator::GsPro,
+            label: "GSPro".into(),
+            addr: "192.0.2.10".into(),
+            port: 921,
+            owner_pid: 0,
+        });
+        ui.simulator_link = SimulatorLink {
+            phase: SimulatorPhase::Connected,
+            label: "GSPro".into(),
+        };
+    });
+    let body = status().await;
+    assert_eq!(body["simulator"]["state"], "connected");
+    assert_eq!(body["simulator"]["name"], "GSPro");
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// The API's own switch: off, both addresses answer 404 like any unknown
+/// one; on again, they answer. The page itself is never affected by either.
+#[tokio::test]
+async fn the_status_api_off_is_a_404_and_on_again_works() {
+    let harness = start_harness("status-switch", Duration::from_secs(5)).await;
+    let client = client();
+    harness
+        .ctx
+        .update_settings(|s| s.web.status_api = false);
+    for path in ["/api/v1/status", "/api/v1/stream"] {
+        let response = client.get(harness.url(path)).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+    }
+    // The page keeps working while the API is off.
+    assert_eq!(
+        client.get(harness.url("/")).send().await.unwrap().status(),
+        reqwest::StatusCode::OK
+    );
+    harness.ctx.update_settings(|s| s.web.status_api = true);
+    assert_eq!(
+        client
+            .get(harness.url("/api/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// Read-only: GET only. Every other method is refused with 405, whether the
+/// API is on or the address would otherwise work.
+#[tokio::test]
+async fn the_status_api_is_get_only() {
+    let harness = start_harness("status-methods", Duration::from_secs(5)).await;
+    let client = client();
+    for path in ["/api/v1/status", "/api/v1/stream"] {
+        let post = client
+            .post(harness.url(path))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED, "POST {path}");
+        let put = client
+            .put(harness.url(path))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED, "PUT {path}");
+        let head = client
+            .head(harness.url(path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED, "HEAD {path}");
+    }
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// The stream's contract, on a listener with a short heartbeat: one `status`
+/// event with the full document at once, a `shot` event with the last shot
+/// on every shot, and a comment keep-alive in the quiet.
+#[tokio::test]
+async fn the_status_api_stream_carries_status_shot_and_keepalive() {
+    let (ctx, _rx, _guard) = context("status-stream");
+    let dir = _guard.path().to_path_buf();
+    let runtime = WebRuntime::new(&dir);
+    runtime.set_section_open(true);
+    let videos = video::VideoService::new(ctx.clone());
+    let mut app = server::App::new(ctx.clone(), runtime.clone(), videos);
+    app.bind_ip = Some(IpAddr::from([127, 0, 0, 1]));
+    // Short enough for the test, the same knob production uses at 15 s.
+    app.heart_interval = Duration::from_millis(200);
+    let server = server::start(std::sync::Arc::new(app), 0).expect("server starts");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = client();
+    // No pairing, no cookie: the stream opens on its own.
+    let mut response = client
+        .get(format!("{base}/api/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.headers()[hyper::header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    assert_eq!(
+        response.headers()["access-control-allow-origin"],
+        "*"
+    );
+    // The first event is the full document.
+    let first = read_sse_until(&mut response, "event: status").await;
+    assert!(first.contains("\"apiVersion\":1"), "{first}");
+    assert!(first.contains("\"lastShot\":null"), "{first}");
+    // A shot arrives: a `shot` event with the last shot object.
+    ctx.record_shot(shot_record(9));
+    let with_shot = read_sse_until(&mut response, "event: shot").await;
+    assert!(with_shot.contains("\"number\":9"), "{with_shot}");
+    // The quiet: a comment keep-alive, not an event.
+    let mut seen_keepalive = false;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline && !seen_keepalive {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(300), response.chunk()).await
+        {
+            if String::from_utf8_lossy(&chunk).contains(": keep-alive") {
+                seen_keepalive = true;
+            }
+        }
+    }
+    assert!(seen_keepalive, "the stream must keep itself warm with comments");
+    let _ = server.shutdown.send(true);
+    server.task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The API streams have their own cap, apart from the paired page's: eight
+/// open API streams never push a phone off, and the ninth is refused.
+#[tokio::test]
+async fn the_status_api_streams_are_capped_separately() {
+    let harness = start_harness("status-cap", Duration::from_secs(5)).await;
+    let client = client();
+    let cap = super::server::MAX_API_STREAMS;
+    let mut streams = Vec::new();
+    for _ in 0..cap {
+        let s = client
+            .get(harness.url("/api/v1/stream"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(s.status(), reqwest::StatusCode::OK, "under the cap");
+        streams.push(s);
+    }
+    let ninth = client
+        .get(harness.url("/api/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ninth.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    // The paired page's own streams are a separate count: with every API
+    // slot busy, a phone still opens its event stream.
+    let cookie = pair(&harness).await;
+    let events = client
+        .get(harness.url("/events"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(events.status(), reqwest::StatusCode::OK);
+    // Dropping one API stream the way a reload does frees its slot.
+    streams.pop();
+    harness.ctx.set_lm_status("CONNECTED, READY");
+    let mut accepted = false;
+    for _ in 0..120 {
+        let s = client
+            .get(harness.url("/api/v1/stream"))
+            .send()
+            .await
+            .unwrap();
+        if s.status() == reqwest::StatusCode::OK {
+            accepted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(accepted, "a dropped API stream did not free its slot");
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// The API's own switch ending a running stream: off means off, and the
+/// stream does not carry on with the page running.
+#[tokio::test]
+async fn the_status_api_stream_ends_when_the_setting_goes_off() {
+    let harness = start_harness("status-stream-off", Duration::from_secs(5)).await;
+    let client = client();
+    let mut response = client
+        .get(harness.url("/api/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    harness
+        .ctx
+        .update_settings(|s| s.web.status_api = false);
+    // Nudge the state so the producer's next tick re-checks the switch.
+    harness.ctx.set_lm_status("CONNECTED, READY");
+    assert!(
+        event_stream_ends(&mut response).await,
+        "the stream must end when the API's switch goes off"
+    );
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}
+
+/// The API never outlives the page: with the page off there is no listener,
+/// so its addresses cannot answer at all.
+#[tokio::test]
+async fn the_status_api_never_answers_when_the_page_is_off() {
+    let (ctx, _rx, _guard) = context("status-page-off");
+    let dir = _guard.path().to_path_buf();
+    let free = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    };
+    let port = free();
+    ctx.update_settings(|s| {
+        s.web.enabled = false;
+        s.web.status_api = true;
+        s.web.port = port;
+    });
+    let mut manager = WebManager::with_bind_ip(ctx.clone(), Some(IpAddr::from([127, 0, 0, 1])));
+    assert!(manager.sync().is_none());
+    assert_eq!(manager.bound_port(), None);
+    let refused = tokio::time::timeout(
+        Duration::from_millis(500),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await;
+    assert!(
+        !matches!(refused, Ok(Ok(_))),
+        "the page off must leave nothing listening"
+    );
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

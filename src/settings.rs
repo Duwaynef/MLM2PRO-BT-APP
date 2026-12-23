@@ -2021,6 +2021,10 @@ pub struct WebSettings {
     /// How the page is reached over that port (ITEM I).
     #[serde(default, deserialize_with = "tls_mode_lenient")]
     pub tls: WebTlsMode,
+    /// The read-only Status API (`/api/v1/status`, `/api/v1/stream`) on the
+    /// same port: no pairing, no login, no personal data. Only ever served
+    /// while the page itself is on; off makes those addresses answer 404.
+    pub status_api: bool,
 }
 
 impl Default for WebSettings {
@@ -2029,6 +2033,7 @@ impl Default for WebSettings {
             enabled: false,
             port: 8099,
             tls: WebTlsMode::default(),
+            status_api: true,
         }
     }
 }
@@ -3522,6 +3527,7 @@ pub(crate) mod distinctive {
         s.web.enabled = true;
         s.web.port = 18_099;
         s.web.tls = WebTlsMode::HttpsOnly;
+        s.web.status_api = false;
         s.video.replay_as_popup = true;
         s.video.replay_wait_for_both = false;
         s.video.popup_view = ReplayAngle::Angle2;
@@ -5392,6 +5398,9 @@ mod tests {
             "/Web/Port",
             // Added after version 0: the page's TLS connection choice.
             "/Web/Tls",
+            // Added after version 0: the read-only Status API's switch,
+            // on by default.
+            "/Web/StatusApi",
             // Added after version 0: the three custom theme slots.
             "/ApplicationSettings/CustomThemes",
             // Added after version 0: the main window's hidden title bar,
