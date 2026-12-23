@@ -199,12 +199,14 @@ const SIBLING_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// Tie an announced file to a stored shot of this session, in order: the
 /// name's time (UTC and local reading, the closer one wins), the unit's shot
 /// number, a sibling file matched seconds ago. `Err` carries the signed
-/// seconds from the name's UTC reading to the closest shot, for the log.
+/// seconds to the closest shot from the nearer of the name's two readings,
+/// and which reading it was — for the log of a file that could not be
+/// matched.
 fn resolve_shot(
     ctx: &SharedContext,
     moments: Option<ShotMoments>,
     unit_number: Option<u32>,
-) -> Result<(String, MatchedBy), Option<i64>> {
+) -> Result<(String, MatchedBy), Option<(i64, bool)>> {
     let mut found: Option<(String, MatchedBy)> = None;
     if let Some(m) = moments {
         let utc = ctx.find_shot_near_gap(m.utc);
@@ -259,7 +261,7 @@ fn resolve_shot(
             }
             Ok((id, how))
         }
-        None => Err(moments.and_then(|m| ctx.nearest_shot_offset_secs(m.utc))),
+        None => Err(moments.and_then(|m| ctx.nearest_shot_offset_secs_between(m.utc, m.local))),
     }
 }
 
@@ -674,9 +676,10 @@ async fn run_download(job: DownloadJob) {
                 }
                 Err(offset) => {
                     let near = match offset {
-                        Some(s) => format!(
-                            "the closest shot is {s} s from the name's time read as UTC \
-                             (window 90 s)"
+                        Some((s, was_utc)) => format!(
+                            "the closest shot is {s} s from the name's time read as {} \
+                             (window 90 s)",
+                            if was_utc { "UTC" } else { "the unit's local clock" }
                         ),
                         None => "no shot of this session to compare with".to_string(),
                     };
@@ -1000,7 +1003,7 @@ mod tests {
         );
         // Unit shot 90 maps to app shot 10: none. No sibling (other number),
         // so nothing matches and the offset to the closest shot is reported.
-        let secs = resolve_shot(&ctx, far, Some(90))
+        let (secs, _was_utc) = resolve_shot(&ctx, far, Some(90))
             .unwrap_err()
             .expect("a shot to compare with");
         assert!((3590..=3610).contains(&secs.abs()), "about an hour off, got {secs}");
@@ -1018,10 +1021,29 @@ mod tests {
         // shot 3, but nothing has taught the app what the unit's numbers
         // mean, and there is no sibling.
         let far = announced_moments_in(&name_now(utc, 3600), &utc);
-        let secs = resolve_shot(&ctx, far, Some(3))
+        let (secs, _was_utc) = resolve_shot(&ctx, far, Some(3))
             .unwrap_err()
             .expect("a shot to compare with");
         assert!((3590..=3610).contains(&secs.abs()), "about an hour off, got {secs}");
+    }
+
+    /// The drop reports the closer reading and says which one: the name's
+    /// local reading an hour from the shot while its UTC reading is five
+    /// hours — the report carries the hour and the unit's local clock.
+    #[test]
+    fn the_drop_reports_the_closer_reading_and_says_which() {
+        let _lock = match_lock();
+        let (_g, ctx, _ids) = ctx_with_shots("closer", &[1]);
+        let west = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        // The name's wall clock is five hours back: as UTC it is five hours
+        // from the shot, as the unit's local reading one hour.
+        let m = announced_moments_in(&name_now(utc, -5 * 3600), &west);
+        let (secs, was_utc) = resolve_shot(&ctx, m, Some(77))
+            .unwrap_err()
+            .expect("a shot to compare with");
+        assert!(!was_utc, "the local reading was the closer one");
+        assert!((3590..=3610).contains(&secs.abs()), "an hour off, got {secs}");
     }
 
     /// A file of the same unit shot arriving seconds after its sibling goes

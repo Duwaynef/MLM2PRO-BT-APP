@@ -2085,6 +2085,27 @@ impl SharedContext {
         })
     }
 
+    /// Signed seconds from `at` to the closest stored shot of this session,
+    /// for the two readings of a file name's time (as UTC and as the unit's
+    /// local clock): the closer reading wins, and the answer says which one
+    /// it was — the log of a dropped file must not report the UTC gap when
+    /// the local reading was the closer one.
+    pub fn nearest_shot_offset_secs_between(
+        &self,
+        utc: std::time::SystemTime,
+        local: std::time::SystemTime,
+    ) -> Option<(i64, bool)> {
+        let u = self.nearest_shot_offset_secs(utc);
+        let l = self.nearest_shot_offset_secs(local);
+        match (u, l) {
+            (Some(u), Some(l)) if u.unsigned_abs() <= l.unsigned_abs() => Some((u, true)),
+            (Some(_), Some(l)) => Some((l, false)),
+            (Some(u), None) => Some((u, true)),
+            (None, Some(l)) => Some((l, false)),
+            (None, None) => None,
+        }
+    }
+
     /// Signed seconds from `at` to the closest stored shot of this session
     /// (positive: the shot is later). For the log line of a file that could
     /// not be matched: it shows the clock offset between name and shot.
