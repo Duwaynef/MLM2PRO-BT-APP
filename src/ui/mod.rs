@@ -12004,20 +12004,20 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             message.json.contains("LaunchMonitorBallDetected")
         };
         assert!(test.ctx.get_settings().open_connect.open_api_status, "on by default");
-        assert!(has_ball_key(&test), "the ball key is on by default");
+        assert!(!has_ball_key(&test), "the ball key is off by default");
         let pos = find(&test, "Include ball detected").expect("the checkbox is on the page");
         let status = find(&test, "OpenAPI Status").expect("OpenAPI Status is on the page");
         assert!(pos.y > status.y, "under OpenAPI Status");
         click(&mut test, pos);
-        assert!(!test.ctx.get_settings().open_connect.open_api_include_ball_detected);
-        assert!(!has_ball_key(&test), "off: ready only, never the ball key");
+        assert!(test.ctx.get_settings().open_connect.open_api_include_ball_detected);
+        assert!(has_ball_key(&test), "on: ready and the ball key");
         click(&mut test, pos);
-        assert!(has_ball_key(&test), "on again");
+        assert!(!has_ball_key(&test), "off: ready only, never the ball key");
         // OpenAPI Status off greys the checkbox: its click changes nothing.
         click(&mut test, status);
         assert!(!test.ctx.get_settings().open_connect.open_api_status);
         click(&mut test, pos);
-        assert!(test.ctx.get_settings().open_connect.open_api_include_ball_detected);
+        assert!(!test.ctx.get_settings().open_connect.open_api_include_ball_detected);
     }
 
     /// The Auto Close toggle is a plain button like its neighbours: the

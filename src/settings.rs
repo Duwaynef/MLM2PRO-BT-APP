@@ -715,7 +715,10 @@ pub struct OpenConnectSettings {
     /// file without it takes the default, on.
     pub open_api_status: bool,
     /// With OpenAPI status on: also send `LaunchMonitorBallDetected`. Off
-    /// sends only `LaunchMonitorIsReady` (see `StatusFields`). On by default.
+    /// sends only `LaunchMonitorIsReady` (see `StatusFields`). Off by
+    /// default: a file without the key sends ready only; the settings page
+    /// writes the key explicitly when the user turns it on, so an explicit
+    /// on survives this default change.
     pub open_api_include_ball_detected: bool,
     /// Where the simulator chooser window is, while the user places it. The
     /// window owns it, like the replay windows'.
@@ -999,7 +1002,7 @@ impl Default for OpenConnectSettings {
             split_packets_by_simulator: SplitPacketsBySimulator::default(),
             wait_for_club_data: false,
             open_api_status: true,
-            open_api_include_ball_detected: true,
+            open_api_include_ball_detected: false,
             simulator_window: WindowGeometry::default(),
         }
     }
@@ -3381,7 +3384,7 @@ pub(crate) mod distinctive {
         s.open_connect.split_packets_by_simulator.pureplay_open_connect = true;
         s.open_connect.wait_for_club_data = true;
         s.open_connect.open_api_status = false;
-        s.open_connect.open_api_include_ball_detected = false;
+        s.open_connect.open_api_include_ball_detected = true;
         s.open_connect.simulator_window.maximized = true;
 
         s.monitors.mlm2pro.web_api.web_api_url = "https://webapi.distinctive.invalid/".to_string();
@@ -5564,9 +5567,10 @@ mod tests {
                 // The old file has no such keys: they get the defaults, off.
                 split_packets_by_simulator: Default::default(),
                 wait_for_club_data: false,
-                // The old file has no such key: the default, on.
+                // The old file has no such keys: the defaults — status on,
+                // the ball key off.
                 open_api_status: true,
-                open_api_include_ball_detected: true,
+                open_api_include_ball_detected: false,
                 simulator_window: WindowGeometry::default(),
             }
         );

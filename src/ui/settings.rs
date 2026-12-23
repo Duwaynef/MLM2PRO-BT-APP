@@ -2838,7 +2838,7 @@ fn open_api_status_row(right: &mut egui::Ui, app: &mut AppShell, state: &UiState
             .add_enabled(enabled, egui::Checkbox::new(&mut on, "Include ball detected"))
             .on_hover_text(
                 "Also tell the simulator whether the launch monitor sees a ball. \
-                 Turn off to send only Ready.",
+                 Off by default: sends only Ready.",
             )
             .changed()
         {
