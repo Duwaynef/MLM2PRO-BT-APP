@@ -436,6 +436,30 @@ fn apply_main_caption_action(app: &mut AppShell, ctx: &egui::Context, action: Ca
 }
 
 /// Shared title bar for every sub-window when "Hide the title bar" is enabled.
+/// The title as it fits `max_width`: cut at a character and closed with an
+/// ellipsis, so a long title never runs into — or is sliced against — the
+/// caption buttons at the bar's right.
+fn title_fitting(ctx: &egui::Context, title: &str, font: egui::FontId, max_width: f32) -> String {
+    let width = |text: &str| {
+        ctx.fonts(|f| {
+            f.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    if width(title) <= max_width {
+        return title.to_string();
+    }
+    let mut cut = title.chars().count();
+    loop {
+        cut -= 1;
+        let candidate = format!("{}…", title.chars().take(cut).collect::<String>());
+        if cut == 0 || width(&candidate) <= max_width {
+            return candidate;
+        }
+    }
+}
+
 /// Returns `true` when the user clicked the Close caption button, so the
 /// caller closes the viewport through its normal OS close path.
 pub fn sub_window_title_bar(
@@ -491,11 +515,13 @@ pub fn sub_window_title_bar(
                 );
                 if title_rect.is_positive() {
                     let clipped = ui.painter().with_clip_rect(title_rect);
+                    let font = egui::FontId::proportional(12.0);
+                    let shown = title_fitting(vp_ctx, title, font.clone(), title_rect.width());
                     clipped.text(
                         egui::pos2(title_rect.min.x, title_rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        title,
-                        egui::FontId::proportional(12.0),
+                        &shown,
+                        font,
                         title_color,
                     );
                 }
@@ -894,6 +920,38 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A title too long for the bar is cut at a character and closed with an
+    /// ellipsis, so it never runs into — or is sliced against — the caption
+    /// buttons; a title that fits stays untouched.
+    #[test]
+    fn the_bar_title_gets_an_ellipsis_instead_of_reaching_the_buttons() {
+        let ctx = egui::Context::default();
+        let mut short_fits = false;
+        let mut room = String::new();
+        let mut wide = 0.0f32;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let font = egui::FontId::proportional(12.0);
+            let short = "MLM2PRO — Last Shot";
+            let long = "MLM2PRO — Last Shot · shot-20261222-221301-1";
+            short_fits = title_fitting(ctx, short, font.clone(), 1000.0) == short;
+            room = title_fitting(ctx, long, font.clone(), 120.0);
+            wide = ctx
+                .fonts(|f| {
+                    f.layout_no_wrap(room.clone(), font.clone(), egui::Color32::WHITE)
+                        .size()
+                        .x
+                });
+        });
+        assert!(short_fits, "a title that fits stays untouched");
+        assert!(room.ends_with('…'), "{room}");
+        assert!(room.chars().count() < long_chars(), "{room}");
+        assert!(wide <= 120.0, "{room} is {wide} wide");
+    }
+
+    fn long_chars() -> usize {
+        "MLM2PRO — Last Shot · shot-20261222-221301-1".chars().count()
     }
 
     /// The 1 px inside stroke draws around the window when the title bar is
