@@ -224,14 +224,47 @@ pub fn describe_no_mode(name: &str, caps: &[OfferedCap]) -> String {
     text
 }
 
-/// The preference of a subtype at an equal frame rate: the uncompressed
-/// formats first (colour before greyscale), MJPG last.
+/// The preference of a subtype at an equal frame rate: the long-standing
+/// order first (RGB24, YUY2, greyscale, MJPG, unchanged for cameras that only
+/// offer those), then the formats added later, which only win when the camera
+/// offers nothing else at that size and rate: UYVY, NV12, I420, YV12, RGB32,
+/// Y16.
 fn subtype_rank(subtype: Subtype) -> u8 {
     match subtype {
-        Subtype::Rgb24 => 3,
-        Subtype::Yuy2 => 2,
-        Subtype::Grey => 1,
-        Subtype::Mjpg => 0,
+        Subtype::Rgb24 => 9,
+        Subtype::Yuy2 => 8,
+        Subtype::Grey => 7,
+        Subtype::Mjpg => 6,
+        Subtype::Uyvy => 5,
+        Subtype::Nv12 => 4,
+        Subtype::I420 => 3,
+        Subtype::Yv12 => 2,
+        Subtype::Rgb32 => 1,
+        Subtype::Y16 => 0,
+    }
+}
+
+/// The frame period assumed when a driver reports none (`AvgTimePerFrame`
+/// `<= 0`) or an absurd one: 30 fps.
+pub const ASSUMED_INTERVAL: Interval = HUNDRED_NS_PER_SECOND / 30;
+
+/// The longest believable frame period: 10 s.
+const MAX_INTERVAL: Interval = 10 * HUNDRED_NS_PER_SECOND;
+
+/// Whether a driver's frame period is a real one.
+#[must_use]
+pub fn interval_is_known(interval: Interval) -> bool {
+    interval > 0 && interval <= MAX_INTERVAL
+}
+
+/// The period to use for a mode: the driver's when real, else
+/// [`ASSUMED_INTERVAL`] (30 fps), so the camera is still usable.
+#[must_use]
+pub fn effective_interval(interval: Interval) -> Interval {
+    if interval_is_known(interval) {
+        interval
+    } else {
+        ASSUMED_INTERVAL
     }
 }
 
@@ -361,6 +394,32 @@ mod tests {
             fps: 120,
         };
         assert_eq!(pick(&modes, request), Some(0));
+    }
+
+    #[test]
+    fn unknown_frame_periods_assume_30_fps() {
+        assert_eq!(interval_to_fps(effective_interval(0)), 30);
+        assert_eq!(interval_to_fps(effective_interval(-5)), 30);
+        assert_eq!(interval_to_fps(effective_interval(i64::MAX)), 30);
+        assert_eq!(effective_interval(83_333), 83_333);
+        assert!(!interval_is_known(0));
+        assert!(interval_is_known(333_333));
+    }
+
+    #[test]
+    fn older_formats_keep_their_order_and_new_ones_come_after() {
+        let modes = [
+            mode(640, 480, Subtype::Nv12, 30),
+            mode(640, 480, Subtype::Uyvy, 30),
+            mode(640, 480, Subtype::Mjpg, 30),
+        ];
+        assert_eq!(pick(&modes, Request::default()), Some(2));
+        assert_eq!(pick(&modes[..2], Request::default()), Some(1));
+        let modes = [
+            mode(640, 480, Subtype::I420, 30),
+            mode(640, 480, Subtype::Yuy2, 30),
+        ];
+        assert_eq!(pick(&modes, Request::default()), Some(1));
     }
 
     #[test]

@@ -675,7 +675,11 @@ impl OwnedMediaType {
     /// Updates `AvgTimePerFrame` in this media type's `VIDEOINFOHEADER` or
     /// `VIDEOINFOHEADER2` format block when present and large enough.
     fn set_avg_time_per_frame(&mut self, interval: i64) {
-        if self.0.pbFormat.is_null() {
+        // SAFETY: self.0 is the media type this struct owns.
+        let current = unsafe { video_info(&self.0) }.map_or(0, |(_, _, i)| i);
+        if self.0.pbFormat.is_null() || !modes::interval_is_known(current) {
+            // No format block, or the driver reported no rate: leave the
+            // block as the driver gave it rather than write an assumed one.
             return;
         }
         let cb = self.0.cbFormat as usize;
@@ -889,11 +893,9 @@ unsafe fn describe(media: &AM_MEDIA_TYPE) -> (OfferedCap, Option<Mode>) {
         cap.skip = Some(CapSkip::ZeroSize);
         return (cap, None);
     }
-    if interval <= 0 {
-        // The mode goes into the offered list as-is; the pick skips it (a
-        // period of 0 is no rate), and the summary says why.
-        cap.skip = Some(CapSkip::Interval);
-    }
+    // An unknown or absurd period is not a reason to skip: 30 fps is assumed
+    // (the log line still shows the driver's own number).
+    let interval = modes::effective_interval(interval);
     (
         cap,
         Some(Mode {
@@ -919,6 +921,7 @@ unsafe fn mode_of(media: *mut AM_MEDIA_TYPE) -> Option<Mode> {
     }
     let subtype = Subtype::of_fourcc(media.subtype.data1)?;
     let (width, height, interval) = video_info(media)?;
+    let interval = modes::effective_interval(interval);
     if width <= 0 || height == 0 {
         return None;
     }
