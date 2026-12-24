@@ -66,7 +66,7 @@ pub fn run_record_cli(dir: &Path, count: usize, cfg: &NativePuttingConfig) -> i3
 
 fn record(dir: &Path, count: usize, cfg: &NativePuttingConfig) -> Result<usize, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut camera = OpenCamera::open(cfg).map_err(|e| format!("camera: {e}"))?;
+    let mut camera = OpenCamera::open(cfg, None).map_err(|e| format!("camera: {e}"))?;
     let controls = CameraControls::new(|| {});
     controls.open(cfg.camera_index, cfg.camera_profiles.clone());
     let (mut rgb, mut small) = (Vec::new(), Vec::new());
@@ -175,7 +175,7 @@ fn record_seconds(
     cfg: &NativePuttingConfig,
 ) -> Result<RecordSummary, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut camera = OpenCamera::open(cfg).map_err(|e| format!("camera: {e}"))?;
+    let mut camera = OpenCamera::open(cfg, None).map_err(|e| format!("camera: {e}"))?;
     let controls = CameraControls::new(|| {});
     controls.open(cfg.camera_index, cfg.camera_profiles.clone());
     let fps_text = camera

@@ -29,7 +29,8 @@
 #![allow(non_snake_case)]
 
 use super::convert::{self, RawFrame, Subtype};
-use super::modes::{self, Mode, Request};
+use super::modes::{self, CapSkip, Mode, OfferedCap, Request};
+use crate::logger::AppLogger;
 use crate::putting_tracker::capture::CameraMode;
 use nokhwa::utils::{FrameFormat, Resolution};
 use nokhwa::{Buffer, NokhwaError};
@@ -359,8 +360,13 @@ impl Drop for DshowCamera {
 impl DshowCamera {
     /// Opens `device` (found again by its `DevicePath`, or by name when the
     /// filter does not report one) in the mode [`modes::pick`] chooses for
-    /// `request`.
-    pub fn open(device: &DshowDevice, request: Request) -> Result<Self, String> {
+    /// `request`. Logs what the camera offers and what it runs in at info when
+    /// a logger comes with it.
+    pub fn open(
+        device: &DshowDevice,
+        request: Request,
+        logger: Option<&AppLogger>,
+    ) -> Result<Self, String> {
         let com = ComGuard::new()?;
         let source = bind_source(device)?;
         let graph: IGraphBuilder =
@@ -375,9 +381,14 @@ impl DshowCamera {
             .map_err(|e| format!("the camera cannot join the graph: {e}"))?;
 
         let config = find_stream_config(&source)?;
-        let (offered, mut caps) = stream_modes(&config)?;
+        let stream = stream_modes(&config, &device.name, logger)?;
+        let StreamModes {
+            modes: offered,
+            media_types: mut caps,
+            summaries,
+        } = stream;
         let Some(index) = modes::pick(&offered, request) else {
-            return Err(format!("{} offers no usable mode", device.name));
+            return Err(modes::describe_no_mode(&device.name, &summaries));
         };
         let mode = set_mode(&config, offered[index], &mut caps[index])?;
 
@@ -474,6 +485,17 @@ impl DshowCamera {
             height: mode.height,
             fps: modes::interval_to_fps(mode.frame_interval),
         };
+        if let Some(logger) = logger {
+            logger.info(format!(
+                "Putting: DirectShow camera {}: {} modes offered, running {} {}x{} @ {} fps",
+                device.name,
+                offered.len(),
+                mode.subtype.label(),
+                chosen.width,
+                chosen.height,
+                chosen.fps,
+            ));
+        }
         Ok(Self {
             rx,
             control,
@@ -678,10 +700,26 @@ impl Drop for OwnedMediaType {
     }
 }
 
+/// What the capture pin's capability list yields: the modes the graph can
+/// run, the driver's own media types for them, and one summary per
+/// capability for the log and the "no usable mode" error.
+struct StreamModes {
+    modes: Vec<Mode>,
+    media_types: Vec<OwnedMediaType>,
+    /// One entry per capability the driver described, accepted or not.
+    summaries: Vec<OfferedCap>,
+}
+
 /// The modes the camera's capture pin offers, paired with deep copies of the
 /// driver's own `AM_MEDIA_TYPE` entries so [`set_mode`] passes the driver's
-/// exact subtype GUID, `cbFormat` and `BITMAPINFOHEADER`.
-fn stream_modes(config: &IAMStreamConfig) -> Result<(Vec<Mode>, Vec<OwnedMediaType>), String> {
+/// exact subtype GUID, `cbFormat` and `BITMAPINFOHEADER`. Also returns one
+/// [`OfferedCap`] summary per capability the driver described — accepted or
+/// not — which drives the log lines and the "no usable mode" error.
+fn stream_modes(
+    config: &IAMStreamConfig,
+    name: &str,
+    logger: Option<&AppLogger>,
+) -> Result<StreamModes, String> {
     let mut count = 0;
     let mut size = 0;
     unsafe { config.GetNumberOfCapabilities(&mut count, &mut size) }
@@ -698,29 +736,173 @@ fn stream_modes(config: &IAMStreamConfig) -> Result<(Vec<Mode>, Vec<OwnedMediaTy
     let mut caps = vec![0u8; size as usize];
     let mut modes = Vec::new();
     let mut media_types = Vec::new();
+    let mut summaries = Vec::new();
+    let mut lines = Vec::new();
     for index in 0..count {
         let mut media: *mut AM_MEDIA_TYPE = ptr::null_mut();
         // One bad capability does not sink the list.
-        if unsafe { config.GetStreamCaps(index, &mut media, caps.as_mut_ptr()) }.is_err()
-            || media.is_null()
-        {
+        let described = unsafe { config.GetStreamCaps(index, &mut media, caps.as_mut_ptr()) };
+        if described.is_err() || media.is_null() {
+            lines.push(format!(
+                "Putting camera {name}: capability {index}: skipped (the driver cannot describe it: {})",
+                described.unwrap_err()
+            ));
             continue;
         }
-        // SAFETY: GetStreamCaps allocated the media type.
-        let mode = unsafe { mode_of(media) };
+        // SAFETY: GetStreamCaps allocated the media type; it stays valid
+        // until delete_media_type below.
+        let media_ref: &AM_MEDIA_TYPE = unsafe { &*media };
+        // SAFETY: media_ref points at the type GetStreamCaps just allocated.
+        let (cap, mode) = unsafe { describe(media_ref) };
         let owned = if mode.is_some() {
-            // SAFETY: media is valid and non-null.
-            unsafe { OwnedMediaType::clone_from(&*media) }.ok()
+            unsafe { OwnedMediaType::clone_from(media_ref) }.ok()
         } else {
             None
         };
+        lines.push(cap_line(name, index, &cap, media_ref, &caps));
         unsafe { delete_media_type(media) };
         if let (Some(mode), Some(owned)) = (mode, owned) {
             modes.push(mode);
             media_types.push(owned);
         }
+        summaries.push(cap);
     }
-    Ok((modes, media_types))
+    crate::putting_tracker::capture::log_distinct(logger, lines);
+    Ok(StreamModes {
+        modes,
+        media_types,
+        summaries,
+    })
+}
+
+/// One capability as a log line: the FourCC (hex, and the four characters
+/// when they are printable), the major and format types, the size and the
+/// frame period the header carries, the capability block's interval range,
+/// and whether the entry became a mode or why it did not.
+fn cap_line(
+    name: &str,
+    index: i32,
+    cap: &OfferedCap,
+    media: &AM_MEDIA_TYPE,
+    caps: &[u8],
+) -> String {
+    // SAFETY: stream_modes checked the block is at least this struct and
+    // GetStreamCaps just filled it.
+    let range = unsafe {
+        let caps_struct = &*(caps.as_ptr() as *const VIDEO_STREAM_CONFIG_CAPS);
+        format!(
+            "caps min {}, max {}",
+            caps_struct.MinFrameInterval, caps_struct.MaxFrameInterval
+        )
+    };
+    let text = modes::fourcc_text(cap.fourcc);
+    let fourcc = if text.starts_with("0x") {
+        text
+    } else {
+        format!("{text} (0x{:08X})", cap.fourcc)
+    };
+    let major = if media.majortype == MEDIATYPE_Video {
+        "Video".to_string()
+    } else {
+        guid_text(&media.majortype)
+    };
+    let format = if media.formattype == FORMAT_VideoInfo {
+        "VideoInfo".to_string()
+    } else if media.formattype == FORMAT_VideoInfo2 {
+        "VideoInfo2".to_string()
+    } else {
+        format!("other {}", guid_text(&media.formattype))
+    };
+    let size = if cap.width > 0 && cap.height > 0 {
+        format!("{}x{}", cap.width, cap.height)
+    } else {
+        "size unknown".to_string()
+    };
+    let interval = cap.interval.map_or_else(
+        || "interval unknown".to_string(),
+        |i| format!("interval {i}"),
+    );
+    let verdict = cap.skip.map_or_else(
+        || "accepted".to_string(),
+        |skip| format!("skipped: {}", skip.label()),
+    );
+    format!(
+        "Putting camera {name}: capability {index}: {fourcc}, major {major}, format {format}, {size}, {interval} ({range}) — {verdict}"
+    )
+}
+
+/// A GUID as hex, for the log lines that name a type the module does not
+/// know: the fields the `windows` crate exposes.
+fn guid_text(guid: &GUID) -> String {
+    format!(
+        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7],
+    )
+}
+
+/// One capability as plain numbers and, when it is a video format this module
+/// knows, as a [`Mode`]: the summary drives the log lines and the "no usable
+/// mode" error, the mode is what the graph can run. The verdict is the first
+/// thing that makes the entry unusable, in the order the checks run.
+///
+/// # Safety
+///
+/// `media` must be a valid `AM_MEDIA_TYPE` from `GetStreamCaps` or `GetFormat`.
+unsafe fn describe(media: &AM_MEDIA_TYPE) -> (OfferedCap, Option<Mode>) {
+    let mut cap = OfferedCap {
+        fourcc: media.subtype.data1,
+        width: 0,
+        height: 0,
+        interval: None,
+        skip: None,
+    };
+    if media.majortype != MEDIATYPE_Video {
+        cap.skip = Some(CapSkip::NotVideo);
+        return (cap, None);
+    }
+    let Some((width, height, interval)) = video_info(media) else {
+        cap.skip = Some(if media.pbFormat.is_null() {
+            CapSkip::NoFormat
+        } else {
+            CapSkip::BadHeader
+        });
+        return (cap, None);
+    };
+    cap.width = width;
+    cap.height = height;
+    cap.interval = Some(interval);
+    let Some(subtype) = Subtype::of_fourcc(media.subtype.data1) else {
+        cap.skip = Some(CapSkip::UnknownFourCc);
+        return (cap, None);
+    };
+    if width <= 0 || height == 0 {
+        cap.skip = Some(CapSkip::ZeroSize);
+        return (cap, None);
+    }
+    if interval <= 0 {
+        // The mode goes into the offered list as-is; the pick skips it (a
+        // period of 0 is no rate), and the summary says why.
+        cap.skip = Some(CapSkip::Interval);
+    }
+    (
+        cap,
+        Some(Mode {
+            width: width as u32,
+            height: height.unsigned_abs(),
+            subtype,
+            frame_interval: interval,
+        }),
+    )
 }
 
 /// One capability as a [`Mode`], when its media type is a video format this

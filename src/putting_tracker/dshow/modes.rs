@@ -115,6 +115,115 @@ pub fn pick(modes: &[Mode], request: Request) -> Option<usize> {
     candidates.into_iter().max_by_key(rank)
 }
 
+/// Why a capability the camera reported did not become a usable mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapSkip {
+    /// The major type is not `MEDIATYPE_Video`.
+    NotVideo,
+    /// The FourCC is not a format the tracker decodes.
+    UnknownFourCc,
+    /// The media type carries no format block at all.
+    NoFormat,
+    /// The format block is not a readable `VIDEOINFOHEADER`/`2`.
+    BadHeader,
+    /// The size is zero or negative.
+    ZeroSize,
+    /// The frame period is not usable (`<= 0`).
+    Interval,
+}
+
+impl CapSkip {
+    /// The reason the log lines and the "no usable mode" error name it by.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotVideo => "not a video type",
+            Self::UnknownFourCc => "unsupported format",
+            Self::NoFormat => "no format block",
+            Self::BadHeader => "unreadable header",
+            Self::ZeroSize => "zero size",
+            Self::Interval => "interval <= 0",
+        }
+    }
+}
+
+/// One `GetStreamCaps` entry as plain numbers — platform-neutral, so the
+/// formatting below is unit-tested on every OS. [`super::graph`] fills these
+/// in from the driver's `AM_MEDIA_TYPE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferedCap {
+    /// The media type's subtype `data1`: the FourCC.
+    pub fourcc: u32,
+    /// `biWidth`; `0` when the header is not readable.
+    pub width: i32,
+    /// `biHeight`; `0` when the header is not readable.
+    pub height: i32,
+    /// `AvgTimePerFrame`; `None` when the header is not readable.
+    pub interval: Option<i64>,
+    /// Why the entry is not a usable mode; `None` when it was accepted.
+    pub skip: Option<CapSkip>,
+}
+
+/// A FourCC as text: its four bytes when they are printable ASCII (the
+/// `MJPG`, `I420` form), else its hex.
+#[must_use]
+pub fn fourcc_text(fourcc: u32) -> String {
+    let bytes = fourcc.to_le_bytes();
+    if bytes.iter().all(u8::is_ascii_graphic) {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        format!("0x{fourcc:08X}")
+    }
+}
+
+/// One entry of the offered list, short: the format, the size when known,
+/// the frame period when known, and why the entry is not usable.
+#[must_use]
+pub fn cap_entry_text(cap: &OfferedCap) -> String {
+    let mut text = fourcc_text(cap.fourcc);
+    if cap.width > 0 && cap.height > 0 {
+        text.push_str(&format!(" {}x{}", cap.width, cap.height));
+    }
+    if let Some(interval) = cap.interval {
+        text.push_str(&format!(" @interval {interval}"));
+    }
+    if let Some(skip) = cap.skip {
+        text.push_str(&format!(" [{}]", skip.label()));
+    }
+    text
+}
+
+/// The offered list in the "no usable mode" error: at most
+/// [`MAX_LISTED_ENTRIES`] entries, so the message stays short enough for the
+/// tester's screenshot and the log.
+const MAX_LISTED_ENTRIES: usize = 8;
+
+/// `{name} offers no usable mode (...)`: what the camera reported and why
+/// none of it is usable. `caps` holds every capability the driver described,
+/// accepted or not.
+#[must_use]
+pub fn describe_no_mode(name: &str, caps: &[OfferedCap]) -> String {
+    if caps.is_empty() {
+        return format!("{name} offers no usable mode (no capability the app can describe)");
+    }
+    let listed: Vec<String> = caps
+        .iter()
+        .take(MAX_LISTED_ENTRIES)
+        .map(cap_entry_text)
+        .collect();
+    let more = caps.len() - listed.len();
+    let mut text = format!(
+        "{name} offers no usable mode ({} capabilities: {}",
+        caps.len(),
+        listed.join(", ")
+    );
+    if more > 0 {
+        text.push_str(&format!(", +{more} more"));
+    }
+    text.push(')');
+    text
+}
+
 /// The preference of a subtype at an equal frame rate: the uncompressed
 /// formats first (colour before greyscale), MJPG last.
 fn subtype_rank(subtype: Subtype) -> u8 {
@@ -274,5 +383,112 @@ mod tests {
         assert_eq!(pick(&modes, Request::default()), Some(2));
         assert_eq!(pick(&modes[..2], Request::default()), None);
         assert_eq!(pick(&[], Request::default()), None);
+    }
+
+    fn cap(
+        fourcc: u32,
+        width: i32,
+        height: i32,
+        interval: Option<i64>,
+        skip: Option<CapSkip>,
+    ) -> OfferedCap {
+        OfferedCap {
+            fourcc,
+            width,
+            height,
+            interval,
+            skip,
+        }
+    }
+
+    /// `MJPG` = 0x47504a4d, `I420` = 0x30323449, `UYVY` = 0x59565955, all
+    /// printable FourCCs.
+    #[test]
+    fn fourcc_text_reads_printable_ones_and_falls_back_to_hex() {
+        assert_eq!(fourcc_text(0x4750_4a4d), "MJPG");
+        assert_eq!(fourcc_text(0x3032_3449), "I420");
+        assert_eq!(fourcc_text(0x5956_5955), "UYVY");
+        // RGB24's data1 is not printable ASCII.
+        assert_eq!(fourcc_text(0xe436_eb7d), "0xE436EB7D");
+    }
+
+    #[test]
+    fn the_entry_text_names_format_size_period_and_reason() {
+        // A FourCC the tracker does not decode, with a readable header.
+        assert_eq!(
+            cap_entry_text(&cap(
+                0x3032_3449,
+                640,
+                480,
+                Some(333_333),
+                Some(CapSkip::UnknownFourCc)
+            )),
+            "I420 640x480 @interval 333333 [unsupported format]"
+        );
+        // No format block at all: no size, no period.
+        assert_eq!(
+            cap_entry_text(&cap(0x0011_2233, 0, 0, None, Some(CapSkip::NoFormat))),
+            "0x00112233 [no format block]"
+        );
+        // Accepted: no reason.
+        assert_eq!(
+            cap_entry_text(&cap(0x4750_4a4d, 1280, 720, Some(166_833), None)),
+            "MJPG 1280x720 @interval 166833"
+        );
+    }
+
+    #[test]
+    fn the_no_mode_error_lists_what_the_camera_offered() {
+        let caps = [
+            cap(
+                0x3032_3449,
+                640,
+                480,
+                Some(333_333),
+                Some(CapSkip::UnknownFourCc),
+            ),
+            cap(
+                0x5956_5955,
+                1280,
+                720,
+                Some(333_333),
+                Some(CapSkip::UnknownFourCc),
+            ),
+            cap(0x4750_4a4d, 800, 600, Some(0), Some(CapSkip::Interval)),
+        ];
+        assert_eq!(
+            describe_no_mode("CK00000001", &caps),
+            "CK00000001 offers no usable mode (3 capabilities: \
+             I420 640x480 @interval 333333 [unsupported format], \
+             UYVY 1280x720 @interval 333333 [unsupported format], \
+             MJPG 800x600 @interval 0 [interval <= 0])"
+        );
+    }
+
+    #[test]
+    fn the_no_mode_error_caps_the_list() {
+        let caps: Vec<OfferedCap> = (0..10)
+            .map(|_| {
+                cap(
+                    0x4750_4a4d,
+                    640,
+                    480,
+                    Some(333_333),
+                    Some(CapSkip::Interval),
+                )
+            })
+            .collect();
+        let text = describe_no_mode("Cam", &caps);
+        assert!(text.starts_with("Cam offers no usable mode (10 capabilities: "));
+        assert!(text.ends_with(", +2 more)"));
+        assert_eq!(text.matches("MJPG 640x480").count(), 8);
+    }
+
+    #[test]
+    fn the_no_mode_error_without_describable_capabilities() {
+        assert_eq!(
+            describe_no_mode("Cam", &[]),
+            "Cam offers no usable mode (no capability the app can describe)"
+        );
     }
 }

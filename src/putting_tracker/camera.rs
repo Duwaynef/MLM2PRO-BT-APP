@@ -787,7 +787,8 @@ fn capture_loop(
             scope.spawn(|| analyze_frames(&jobs_rx));
         }
         let (gate_ref, cfg, snap) = (&gate, &shared_cfg, &snapshot);
-        scope.spawn(move || read_camera(gate_ref, cfg, snap, jobs_tx, frames_tx));
+        let read_logger = logger.clone();
+        scope.spawn(move || read_camera(gate_ref, cfg, snap, jobs_tx, frames_tx, read_logger));
         track_frames(
             &gate,
             &shared_cfg,
@@ -818,6 +819,7 @@ fn read_camera(
     snapshot: &Mutex<TrackerSnapshot>,
     jobs: SyncSender<Job>,
     frames: Sender<Captured>,
+    logger: Option<AppLogger>,
 ) {
     let mut camera: Option<OpenCamera> = None;
     let mut opened_for = None;
@@ -825,13 +827,16 @@ fn read_camera(
     let mut limiter = FrameLimiter::default();
     // The camera was opened and its first frame has not arrived yet.
     let mut starting = false;
+    // The last open failure the app log saw: the loop retries every 300 ms,
+    // and the same failure must not be logged over and over.
+    let mut last_error: Option<String> = None;
     while gate.active() {
         let cfg = Arc::new(lock_unpoisoned(shared_cfg).clone());
         let wanted = Some((cfg.camera_settings(), gate.restarts.load(Ordering::SeqCst)));
         if camera.is_none() || opened_for != wanted {
             // Closed first, so that the OS releases the device.
             drop(camera.take());
-            match OpenCamera::open(&cfg) {
+            match OpenCamera::open(&cfg, logger.as_ref()) {
                 Ok(open) => {
                     // DEF-24: gated publish — a stopped/replaced session
                     // must never mark the snapshot running.
@@ -848,9 +853,19 @@ fn read_camera(
                     camera = Some(open);
                     opened_for = wanted;
                     starting = true;
+                    last_error = None;
                 }
                 Err(e) => {
                     let text = format!("failed to open camera {}: {e}", cfg.camera_index);
+                    if last_error.as_deref() != Some(text.as_str()) {
+                        last_error = Some(text.clone());
+                        if let Some(logger) = &logger {
+                            logger.info(format!(
+                                "Putting: {text} [{}]",
+                                super::capture::camera_where(cfg.camera_index)
+                            ));
+                        }
+                    }
                     publish_tracker_error(snapshot, gate, text);
                     std::thread::sleep(Duration::from_millis(300));
                 }

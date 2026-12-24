@@ -2,6 +2,7 @@
 //! frames.
 
 use super::{NativePuttingConfig, UNLIMITED_FPS};
+use crate::logger::AppLogger;
 use nokhwa::pixel_format::{FormatDecoder, RgbFormat};
 use nokhwa::utils::{
     CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
@@ -87,6 +88,53 @@ pub fn init_backend() {
     }
 }
 
+/// Logs `lines` at info the first time this exact set of lines appears: the
+/// opening thread retries every 300 ms and the UI rescans the camera list on
+/// demand, and a dump repeated every retry would bury the log. A set that
+/// changes (a different camera, different capabilities) is logged again.
+#[cfg(target_os = "windows")]
+pub(super) fn log_distinct(logger: Option<&AppLogger>, lines: Vec<String>) {
+    let Some(logger) = logger else {
+        return;
+    };
+    if lines.is_empty() {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let key = lines.join("\n");
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        *last = Some(key);
+    }
+    for line in lines {
+        logger.info(line);
+    }
+}
+
+/// The merged list's name for where a camera comes from.
+#[cfg(target_os = "windows")]
+fn backend_name(source: &super::dshow::merge::Source) -> &'static str {
+    match source {
+        super::dshow::merge::Source::MediaFoundation => "Media Foundation",
+        super::dshow::merge::Source::DirectShow { .. } => "DirectShow-only",
+    }
+}
+
+/// The app log's name for camera `index`: the merged list's name and backend
+/// when Windows knows it, the index alone otherwise.
+pub(super) fn camera_where(index: u32) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(entry) = merged_camera_list().get(index as usize) {
+            return format!("{} ({})", entry.name, backend_name(&entry.source));
+        }
+    }
+    format!("camera {index}")
+}
+
 /// The camera list on Windows: the nokhwa (Media Foundation) cameras first —
 /// their indices do not move — then the DirectShow-only ones, merged without
 /// duplicates. The indices the settings store refer to this list, and
@@ -142,9 +190,27 @@ fn dshow_entry_matches(
 /// a camera only DirectShow sees; `Ok(None)` when it is a nokhwa camera (or
 /// not in the list at all), which [`OpenCamera::open`] then tries itself.
 #[cfg(target_os = "windows")]
-fn open_direct_show(cfg: &NativePuttingConfig) -> Result<Option<OpenCamera>, NokhwaError> {
+fn open_direct_show(
+    cfg: &NativePuttingConfig,
+    logger: Option<&AppLogger>,
+) -> Result<Option<OpenCamera>, NokhwaError> {
     use super::dshow::merge::Source;
     let list = merged_camera_list();
+    // The list once per distinct shape: the retry loop and the UI rescan call
+    // this often, and the tester's log should show what the dropdown held.
+    let entries: Vec<String> = list
+        .iter()
+        .enumerate()
+        .map(|(i, camera)| format!("{i}: {} ({})", camera.name, backend_name(&camera.source)))
+        .collect();
+    log_distinct(
+        logger,
+        vec![format!(
+            "Putting: cameras ({}): {}",
+            list.len(),
+            entries.join(", ")
+        )],
+    );
     let Some(entry) = list.get(cfg.camera_index as usize) else {
         return Ok(None);
     };
@@ -163,7 +229,7 @@ fn open_direct_show(cfg: &NativePuttingConfig) -> Result<Option<OpenCamera>, Nok
         height: cfg.camera_height,
         fps: cfg.camera_fps,
     };
-    let session = super::dshow::graph::DshowCamera::open(&device, request)
+    let session = super::dshow::graph::DshowCamera::open(&device, request, logger)
         .map_err(NokhwaError::GeneralError)?;
     let modes = session.modes().to_vec();
     let mode = session.mode();
@@ -215,12 +281,17 @@ impl Drop for OpenCamera {
 }
 
 impl OpenCamera {
-    pub fn open(cfg: &NativePuttingConfig) -> Result<Self, NokhwaError> {
+    /// Opens the camera `cfg` chooses. `logger`, when there is one, gets the
+    /// modes the camera offers and the mode it runs in at info.
+    pub fn open(
+        cfg: &NativePuttingConfig,
+        logger: Option<&AppLogger>,
+    ) -> Result<Self, NokhwaError> {
         init_backend();
         // A camera only DirectShow sees is not in nokhwa's list at all; the
         // merged list decides which backend this index belongs to.
         #[cfg(target_os = "windows")]
-        if let Some(open) = open_direct_show(cfg)? {
+        if let Some(open) = open_direct_show(cfg, logger)? {
             return Ok(open);
         }
         let index = || CameraIndex::Index(cfg.camera_index);
@@ -236,6 +307,17 @@ impl OpenCamera {
         let modes = offered_modes(&formats);
         let size = (cfg.camera_width, cfg.camera_height);
         let mode = choose_mode(&modes, size, cfg.camera_fps);
+        if let Some(logger) = logger {
+            let running = mode.map_or_else(
+                || "none".to_string(),
+                |m| format!("{}x{} @ {} fps", m.width, m.height, m.fps),
+            );
+            logger.info(format!(
+                "Putting: camera {} (Media Foundation): {} modes offered, running {running}",
+                cfg.camera_index,
+                modes.len(),
+            ));
+        }
         if let Some(format) = mode.and_then(|mode| format_for(&formats, mode)) {
             // If it refuses, the format it was opened with still works.
             let _ = camera.set_camera_requset(request(RequestedFormatType::Exact(format)));
