@@ -1,6 +1,6 @@
 # 04 — Session Start, Arm/Disarm, Shot Data & File Transfer (Phases F–H)
 
-Command/event IDs, enums, and JSON schemas live in [01-constants-and-schemas.md](./01-constants-and-schemas.md). Rust: `src/launch_monitor/mlm2pro/rdc_zmq/`, `src/launch_monitor/mlm2pro/file_transfer.rs`.
+Command/event IDs, enums, and JSON schemas live in [01-constants-and-schemas.md](./01-constants-and-schemas.md). Rust: `src/launch_monitor/mlm2pro/rdc_zmq/`, `src/launch_monitor/mlm/file_transfer.rs`.
 
 ---
 
