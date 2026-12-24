@@ -5024,6 +5024,7 @@ mod tests {
     const DOCUMENTED_EXCLUSIONS: &[&str] = &[
         // Written by the windows themselves when the user moves them.
         "Monitors.Mlm2Pro.BallVideoWindow",
+        "Monitors.Mlm2xPro.BallVideoWindow",
         "Monitors.SquareGolf.AlignmentWindow",
         "Monitors.SquareGolf.BallWindow",
         "Monitors.SquareGolf.TargetAngle",

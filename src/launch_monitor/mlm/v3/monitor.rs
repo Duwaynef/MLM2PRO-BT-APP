@@ -20,15 +20,15 @@ use crate::launch_monitor::mlm::bootstrap;
 use crate::logger::LogLevel;
 use crate::launch_monitor::{
     ArmIntent, ChargeState, LaunchMonitor, LaunchMonitorKind, MonitorCapabilities,
-    MonitorEvent, MonitorFuture, MonitorLinkState, MonitorServices,
-    MonitorStatus, TransportKind,
+    MonitorError, MonitorEvent, MonitorExtension, MonitorFuture, MonitorLinkState,
+    MonitorServices, MonitorStatus, TransportKind,
 };
 use crate::launch_monitor::mlm::ids;
 use crate::launch_monitor::mlm::link_quality::{LinkQualityMonitor, LinkTransport, UnstableVerdict};
 use crate::launch_monitor::mlm::usb_link_info;
 use crate::open_connect::normalize_club_code;
 use crate::launch_monitor::mlm2pro::alignment;
-use crate::launch_monitor::mlm2pro::{Mlm2ProContext, Mlm2ProView, LM_STATUS_ALIGN_UNIT};
+use crate::launch_monitor::mlm2pro::{Mlm2ProCommand, Mlm2ProContext, Mlm2ProView};
 use crate::state::SharedContext;
 use crate::video::{CameraSpec, LiveStreamInfo, LiveVideoSource};
 use anyhow::{anyhow, Context, Result};
@@ -202,26 +202,27 @@ static BLE_CAPS: MonitorCapabilities = MonitorCapabilities {
 };
 
 /// Wi-Fi (experimental): Bluetooth provisions the join, the LAN carries the
-/// session, and shot videos are expected to download.
+/// session, live cameras, alignment and shot video downloads.
 static LAN_CAPS: MonitorCapabilities = MonitorCapabilities {
     transports: &[TransportKind::Ble, TransportKind::Wifi],
     wifi_provisioning: true,
-    live_video: false,
+    live_video: true,
     shot_video_download: true,
     shot_video_angles: 2,
-    alignment: false,
+    alignment: true,
     player_sync: true,
     remote_arm: true,
 };
 
-/// USB (experimental): the cable is the whole link.
+/// USB (experimental): the cable is the whole link, carrying live cameras,
+/// alignment and shot video downloads.
 static USB_CAPS: MonitorCapabilities = MonitorCapabilities {
     transports: &[TransportKind::Usb],
     wifi_provisioning: false,
-    live_video: false,
+    live_video: true,
     shot_video_download: true,
     shot_video_angles: 2,
-    alignment: false,
+    alignment: true,
     player_sync: true,
     remote_arm: true,
 };
@@ -499,15 +500,15 @@ impl Shared {
     }
 
     pub fn session_changed(&self, session: &Session) {
-        // While the MLM2PRO's alignment hold waits, the banner says so (the
-        // FW 4.x session's wording) instead of the plain disarmed line.
-        let aligning = self.identity == V3Identity::Mlm2Pro
-            && !session.is_armed()
+        // While the alignment hold waits, the banner says so (the FW 4.x
+        // session's wording, branded for the active identity) instead of the
+        // plain disarmed line.
+        let aligning = !session.is_armed()
             && !session.is_setting_up()
             && !session.is_processing_shot()
             && self.ctx.awaiting_alignment();
         let text = if aligning {
-            LM_STATUS_ALIGN_UNIT
+            self.identity.align_status()
         } else {
             status_text(session)
         };
@@ -685,10 +686,8 @@ impl Shared {
                     LogLevel::Info,
                     &format!("MLM2XPRO: camera stream stopped (CameraId={camera})"),
                 );
-                if self.identity == V3Identity::Mlm2Pro {
-                    self.ctx.clear_camera_stream(camera);
-                    self.ctx.note_camera_stopped(camera, Instant::now());
-                }
+                self.ctx.clear_camera_stream(camera);
+                self.ctx.note_camera_stopped(camera, Instant::now());
             }
             Output::CameraFailed(camera, text) => {
                 if self.retry_camera_start(camera, &text) {
@@ -698,23 +697,18 @@ impl Shared {
                     LogLevel::Warning,
                     &format!("MLM2XPRO: camera stream refused (CameraId={camera}): {text}"),
                 );
-                if self.identity == V3Identity::Mlm2Pro {
-                    self.ctx.set_camera_stream_error(camera, text);
-                }
+                self.ctx.set_camera_stream_error(camera, text);
             }
             Output::AlignmentFeed(data) => {
-                // The Alignment window's level readout and overlay; only the
-                // MLM2PRO has that window.
-                if self.identity == V3Identity::Mlm2Pro {
-                    if let Some(reading) = alignment::parse_tilt_reading(&data) {
-                        self.ctx.set_tilt(reading);
-                    }
-                    if let Some(sample) = alignment::parse_ball_position_sample(&data) {
-                        self.ctx.set_ball_position(sample);
-                    }
-                    if let Some(spot) = ball_spot(&data) {
-                        self.ctx.set_ball_spot(spot);
-                    }
+                // Shared FW6 alignment window's level readout and overlay.
+                if let Some(reading) = alignment::parse_tilt_reading(&data) {
+                    self.ctx.set_tilt(reading);
+                }
+                if let Some(sample) = alignment::parse_ball_position_sample(&data) {
+                    self.ctx.set_ball_position(sample);
+                }
+                if let Some(spot) = ball_spot(&data) {
+                    self.ctx.set_ball_spot(spot);
                 }
             }
             // Bluetooth has no re-provisioning: the activation notice.
@@ -850,16 +844,13 @@ impl Shared {
         });
     }
 
-    /// An MLM2PRO signed in over the LAN (Wi-Fi or USB): publish the link to
-    /// its UI state (the Alignment window's camera gate, the unit's address
-    /// for the stream fallback, the arm state), and once the session setup
-    /// is done raise the alignment gate, as the FW 4.x session does: the
-    /// unit stays disarmed and the Alignment window opens, unless an arm
-    /// was already asked for. The MLM2XPRO has no Alignment window.
+    /// A FW6 unit (MLM2PRO or MLM2XPRO) signed in over the LAN (Wi-Fi or
+    /// USB): publish the link to the shared FW6 UI state (the Alignment
+    /// window's camera gate, the unit's address for the stream fallback, the
+    /// arm state), and once the session setup is done raise the alignment
+    /// gate, as the FW 4.x session does: the unit stays disarmed and the
+    /// Alignment window opens, unless an arm was already asked for.
     fn mlm2pro_lan_ready(&self, session: &Session) {
-        if self.identity != V3Identity::Mlm2Pro {
-            return;
-        }
         let first = !std::mem::replace(&mut self.lock().lan_linked, true);
         if first {
             if let Some(ip) = self.lan_ip() {
@@ -892,12 +883,8 @@ impl Shared {
     /// A start the unit refused only because of its state is tried again
     /// after a short pause, up to [`CAMERA_RETRIES`] times, while the start is
     /// still wanted and no stream is up. `true` when a retry was scheduled
-    /// (no error is shown yet). Only the MLM2PRO's Alignment window starts
-    /// cameras.
+    /// (no error is shown yet).
     fn retry_camera_start(&self, camera: u8, text: &str) -> bool {
-        if self.identity != V3Identity::Mlm2Pro {
-            return false;
-        }
         let Some(delay) = ({
             let mut state = self.camera_retry.lock().unwrap_or_else(|e| e.into_inner());
             let Some(slot) = state.get_mut(usize::from(camera)) else {
@@ -969,9 +956,6 @@ impl Shared {
                 info.camera_id, info.width, info.height, info.fps
             ),
         );
-        if self.identity != V3Identity::Mlm2Pro {
-            return;
-        }
         let ip = self.lan_ip();
         let url = alignment::rewrite_stream_url(&info.url, ip.as_deref());
         let camera = info.camera_id;
@@ -2243,11 +2227,26 @@ impl LaunchMonitor for V3Monitor {
         self.shared.update_unit();
     }
 
-    /// The MLM2PRO's camera streams over a LAN session (Wi-Fi or USB). The
-    /// MLM2XPRO and Bluetooth mode carry no live video.
+    /// Camera streams over a LAN session (Wi-Fi or USB) for both FW6
+    /// identities. Bluetooth mode carries no live video.
     fn live_video(&self) -> Option<&dyn LiveVideoSource> {
-        (self.shared.identity == V3Identity::Mlm2Pro && self.mode() != ConnectionMode::Bluetooth)
-            .then_some(self)
+        (self.mode() != ConnectionMode::Bluetooth).then_some(self)
+    }
+
+    fn extension_command(&self, command: MonitorExtension) -> Result<MonitorFuture, MonitorError> {
+        match command.downcast_ref::<Mlm2ProCommand>() {
+            Some(Mlm2ProCommand::BallViewCamera { start }) => {
+                if self.mode() == ConnectionMode::Bluetooth {
+                    return Err(MonitorError::Unsupported(
+                        "the ball position video over Bluetooth",
+                    ));
+                }
+                let this = self.clone();
+                let start = *start;
+                Ok(Box::pin(async move { this.ball_view_camera(start) }))
+            }
+            _ => Err(MonitorError::Unsupported("this extension command")),
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -2255,7 +2254,7 @@ impl LaunchMonitor for V3Monitor {
     }
 }
 
-/// The MLM2PRO's two cameras, under the ids the unit uses.
+/// The FW6 units' two cameras, under the ids the units use.
 static CAMERAS: [CameraSpec; 2] = [
     CameraSpec {
         id: alignment::CAMERA_RS,
@@ -2268,10 +2267,10 @@ static CAMERAS: [CameraSpec; 2] = [
 ];
 
 impl V3Monitor {
-    /// The ball position video's camera (MLM2PRO over LAN only): the impact
+    /// The ball position video's camera (Wi-Fi or USB only): the impact
     /// stream starts or stops without disarming the unit.
     pub fn ball_view_camera(&self, start: bool) {
-        if self.shared.identity == V3Identity::Mlm2Pro && self.mode() != ConnectionMode::Bluetooth {
+        if self.mode() != ConnectionMode::Bluetooth {
             self.shared.ball_view_camera(start);
         }
     }
@@ -3011,7 +3010,10 @@ mod tests {
         let snap = f.ctx.snapshot();
         assert!(snap.awaiting_alignment());
         assert_eq!(snap.alignment_prompt_seq, 1, "one prompt per connection");
-        assert_eq!(engine.status().text, LM_STATUS_ALIGN_UNIT);
+        assert_eq!(
+            engine.status().text,
+            crate::launch_monitor::mlm2pro::LM_STATUS_ALIGN_UNIT
+        );
 
         // A camera stream and the level feed reach the Alignment window.
         shared.handle(Output::CameraStarted(json!({
@@ -3036,11 +3038,93 @@ mod tests {
         assert!(!snap.awaiting_alignment());
         assert!(snap.mlm2pro().tilt.is_none());
 
-        // The MLM2XPRO's engine never touches the MLM2PRO's state.
-        let xpro = Arc::clone(&f.monitor.shared);
-        xpro.lan_session_changed(&session, true);
-        assert!(!f.ctx.snapshot().mlm2pro().camera_link_connected());
+        // The MLM2XPRO's Bluetooth link carries no live video; its LAN
+        // session's alignment hold follows the gate — the next test.
         assert!(f.monitor.live_video().is_none());
+    }
+
+    /// The MLM2XPRO's V3 LAN session (Wi-Fi or USB) raises the alignment
+    /// hold exactly like the MLM2PRO's when the gate is on — the arm waits
+    /// for the Alignment window, and the banner names the MLM2XPRO — and
+    /// raises nothing when the gate is off, so arming is never blocked.
+    #[tokio::test]
+    async fn xpro_lan_alignment_hold_follows_the_gate() {
+        let ladder = |session: &mut Session, now: Instant| {
+            while let Some(message) = session.next_message(now) {
+                let value: Value = serde_json::from_slice(&message).unwrap();
+                let number = value["CommandNumber"].as_u64().unwrap() as u32;
+                if value["CommandID"] == 4029 {
+                    session.on_message(&fixtures::event(9040, Value::Null), now);
+                } else {
+                    session.on_message(&fixtures::result(number, 0, Value::Null), now);
+                }
+            }
+        };
+
+        // Gate on: the hold, once per connection, and the arm waits.
+        let f = Fixture::new();
+        f.ctx.update_settings(|s| {
+            s.monitors.mlm2xpro.connection_mode = ConnectionMode::Usb;
+            s.video.alignment_gate_enabled = true;
+        });
+        let shared = Arc::clone(&f.monitor.shared);
+        assert!(f.monitor.live_video().is_some(), "USB carries the cameras");
+        shared.set_lan_ip(Some("192.168.36.1".into()));
+        let mut session = Session::new(shared.desired(), None);
+        shared.lan_session_changed(&session, true);
+        let now = Instant::now();
+        ladder(&mut session, now);
+        assert!(!session.is_setting_up());
+        shared.lan_session_changed(&session, true);
+        shared.lan_session_changed(&session, true);
+        let snap = f.ctx.snapshot();
+        assert!(snap.awaiting_alignment(), "the gate holds the arm");
+        assert_eq!(snap.alignment_prompt_seq, 1, "one prompt per connection");
+        assert_eq!(
+            f.monitor.status().text,
+            V3Identity::Mlm2xPro.align_status(),
+            "the banner names the MLM2XPRO"
+        );
+
+        // Gate off: nothing is held, so the simulator's arm goes through.
+        let f = Fixture::new();
+        f.ctx.update_settings(|s| {
+            s.monitors.mlm2xpro.connection_mode = ConnectionMode::Usb;
+            s.video.alignment_gate_enabled = false;
+        });
+        let shared = Arc::clone(&f.monitor.shared);
+        let mut session = Session::new(shared.desired(), None);
+        shared.lan_session_changed(&session, true);
+        ladder(&mut session, Instant::now());
+        assert!(!session.is_setting_up());
+        shared.lan_session_changed(&session, true);
+        let snap = f.ctx.snapshot();
+        assert!(!snap.awaiting_alignment(), "no hold with the gate off");
+        assert_eq!(snap.alignment_prompt_seq, 0, "no prompt with the gate off");
+    }
+
+    /// The ball position video's camera command is refused over Bluetooth —
+    /// that transport carries no video at all — and accepted over Wi-Fi or
+    /// USB (with no unit connected it simply asks for nothing).
+    #[tokio::test]
+    async fn ball_view_camera_is_refused_over_bluetooth_and_accepted_over_lan() {
+        let f = Fixture::new();
+        // The Fixture's engine is the MLM2XPRO's, Bluetooth by default.
+        let engine = &f.monitor;
+        let ext = MonitorExtension::new(Mlm2ProCommand::BallViewCamera { start: true });
+        assert!(
+            matches!(
+                engine.extension_command(ext.clone()),
+                Err(MonitorError::Unsupported(_))
+            ),
+            "Bluetooth carries no video"
+        );
+        f.ctx
+            .update_settings(|s| s.monitors.mlm2xpro.connection_mode = ConnectionMode::Usb);
+        let future = engine
+            .extension_command(ext)
+            .expect("USB carries the cameras");
+        future.await;
     }
 
     #[tokio::test]
@@ -3284,5 +3368,67 @@ mod tests {
         assert_eq!(state.streak, 0);
         assert_eq!(state.backoff_delay(), Duration::ZERO);
         assert!(!state.suppress_reprovision(healthy_drop + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn lan_and_usb_caps_expose_live_video_and_alignment_while_ble_does_not() {
+        let ble = mode_capabilities(ConnectionMode::Bluetooth);
+        assert!(!ble.live_video && !ble.alignment);
+        let lan = mode_capabilities(ConnectionMode::Wifi);
+        assert!(lan.live_video && lan.alignment);
+        let usb = mode_capabilities(ConnectionMode::Usb);
+        assert!(usb.live_video && usb.alignment);
+    }
+
+    #[test]
+    fn xpro_alignment_feed_reaches_shared_ui_state() {
+        let dir = crate::testdirs::TempDirGuard::new("xpro-align-feed");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.path().to_path_buf(), tx);
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Shared::with_identity(ctx.clone(), event_tx, V3Identity::Mlm2xPro);
+        let payload = json!({
+            "Data": {
+                "evtID": 9053,
+                "tiltAngleStatus": "OK",
+                "tiltAngleStatusScore": -0.08,
+                "gsrx1": 383, "gsrx2": 96, "gsrx3": 134, "gsrx4": 344,
+                "gsry1": 546, "gsry2": 546, "gsry3": 426, "gsry4": 426
+            }
+        });
+        shared.handle(Output::AlignmentFeed(payload));
+        let snap = ctx.snapshot();
+        assert!(snap.mlm2pro().tilt.is_some(), "XPRO tilt reaches shared UI state");
+        assert!(
+            snap.mlm2pro().ball_position.is_some(),
+            "XPRO hitting-area sample reaches shared UI state"
+        );
+        assert_eq!(
+            V3Identity::Mlm2xPro.align_status(),
+            "CONNECTED, ALIGN YOUR MLM2XPRO"
+        );
+        assert_eq!(
+            V3Identity::Mlm2Pro.align_status(),
+            "CONNECTED, ALIGN YOUR MLM2PRO"
+        );
+    }
+
+    #[test]
+    fn mlm2pro_default_desired_matches_previous_fixed_values() {
+        let dir = crate::testdirs::TempDirGuard::new("m2p-default-desired");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.path().to_path_buf(), tx);
+        ctx.update_settings(|s| s.open_connect.tournament_mode = false);
+        // The setting defaults to on and the UI state follows it at startup:
+        // sync it, or `desired()` would send the tournament air.
+        ctx.refresh_tournament();
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Shared::with_identity(ctx, event_tx, V3Identity::Mlm2Pro);
+        shared.lock().club = Some("7I".to_string());
+        let desired = shared.desired();
+        assert_eq!(desired.sleep, None, "0/0 leaves the unit's own timers");
+        assert_eq!(desired.club.as_deref(), Some("7I"), "club sent by default");
+        assert_eq!(desired.info.barometer, 1013.25);
+        assert_eq!(desired.info.temperature, 21.0);
     }
 }

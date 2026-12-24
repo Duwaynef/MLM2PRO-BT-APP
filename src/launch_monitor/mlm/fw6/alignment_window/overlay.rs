@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn no_source_can_create_the_data_toggle_widgets() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/launch_monitor/mlm/mlm2pro/ui/alignment_window");
+            .join("src/launch_monitor/mlm/fw6/alignment_window");
         let mut hits = Vec::new();
         let mut stack = vec![dir];
         while let Some(d) = stack.pop() {

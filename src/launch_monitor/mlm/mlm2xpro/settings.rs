@@ -2,7 +2,11 @@
 
 use super::mode::ConnectionMode;
 use crate::launch_monitor::mlm::profile::{link_cache_coded_values_mut, scramble_values, unscramble_values};
+use crate::launch_monitor::mlm2pro::settings::{
+    close_delay_or_default, DEFAULT_BALL_VIDEO_CLOSE_DELAY, MAX_BALL_VIDEO_CLOSE_DELAY,
+};
 use crate::settings::deserialize_null_default;
+use crate::ui::window_place::SavedPlace;
 use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -62,6 +66,17 @@ pub struct Mlm2xProSettings {
     /// the unit's own times.
     pub sleep_seconds: u32,
     pub turn_off_seconds: u32,
+    /// Experimental: a live video of the impact camera opens while the unit
+    /// waits for a ball (FW 6 over Wi-Fi or USB). Off by default.
+    pub show_ball_position_video: bool,
+    /// Where the user left that window.
+    pub ball_video_window: SavedPlace,
+    /// How long it stays open after the ball is ready, in seconds.
+    #[serde(deserialize_with = "close_delay_or_default")]
+    pub ball_video_close_delay: f64,
+    /// Never close it because the ball is ready (a shot, disarm or
+    /// disconnect still closes it).
+    pub ball_video_stay_open: bool,
     // The Wi-Fi network the unit joins is the MLM2PRO's saved one, shared
     // through `mlm::wifi_credentials`; there are no XPRO copies.
     /// Per-serial link data for the LAN modes, maintained by the driver.
@@ -81,12 +96,25 @@ impl Default for Mlm2xProSettings {
             send_club_selection: true,
             sleep_seconds: 0,
             turn_off_seconds: 0,
+            show_ball_position_video: false,
+            ball_video_window: SavedPlace::default(),
+            ball_video_close_delay: DEFAULT_BALL_VIDEO_CLOSE_DELAY,
+            ball_video_stay_open: false,
             link_cache: BTreeMap::new(),
         }
     }
 }
 
 impl Mlm2xProSettings {
+    /// The close delay within its range, whatever the file says.
+    pub fn ball_video_close_delay(&self) -> f64 {
+        if self.ball_video_close_delay.is_finite() {
+            self.ball_video_close_delay.clamp(0.0, MAX_BALL_VIDEO_CLOSE_DELAY)
+        } else {
+            DEFAULT_BALL_VIDEO_CLOSE_DELAY
+        }
+    }
+
     /// Take over what the user can edit on the Settings page. The link cache
     /// belongs to the driver: it saves fresh link data during a session, and
     /// the draft is a copy from when the page was opened.
@@ -100,6 +128,9 @@ impl Mlm2xProSettings {
         self.send_club_selection = draft.send_club_selection;
         self.sleep_seconds = draft.sleep_seconds;
         self.turn_off_seconds = draft.turn_off_seconds;
+        self.show_ball_position_video = draft.show_ball_position_video;
+        self.ball_video_close_delay = draft.ball_video_close_delay;
+        self.ball_video_stay_open = draft.ball_video_stay_open;
     }
 
     /// Defaults, except for the cached link data.
@@ -235,5 +266,45 @@ mod tests {
         live.merge_draft(&draft);
         assert_eq!(live.tracking_mode, 1);
         assert_eq!(live.restored_defaults().tracking_mode, 0);
+    }
+
+    #[test]
+    fn ball_video_keys_round_trip_merge_and_restore() {
+        let mut live = Mlm2xProSettings::default();
+        assert!(!live.show_ball_position_video);
+        assert_eq!(live.ball_video_close_delay(), DEFAULT_BALL_VIDEO_CLOSE_DELAY);
+        assert!(!live.ball_video_stay_open);
+
+        let mut draft = live.clone();
+        draft.show_ball_position_video = true;
+        draft.ball_video_close_delay = 4.0;
+        draft.ball_video_stay_open = true;
+
+        let json = serde_json::to_value(&draft).unwrap();
+        for key in [
+            "ShowBallPositionVideo",
+            "BallVideoWindow",
+            "BallVideoCloseDelay",
+            "BallVideoStayOpen",
+        ] {
+            assert!(json.get(key).is_some(), "{key}");
+        }
+        let back: Mlm2xProSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(back, draft);
+
+        // Out-of-range close delay falls back to default on load.
+        let bad: Mlm2xProSettings =
+            serde_json::from_value(serde_json::json!({ "BallVideoCloseDelay": 99.0 })).unwrap();
+        assert_eq!(bad.ball_video_close_delay(), DEFAULT_BALL_VIDEO_CLOSE_DELAY);
+
+        live.merge_draft(&draft);
+        assert!(live.show_ball_position_video);
+        assert_eq!(live.ball_video_close_delay, 4.0);
+        assert!(live.ball_video_stay_open);
+
+        let restored = live.restored_defaults();
+        assert!(!restored.show_ball_position_video);
+        assert_eq!(restored.ball_video_close_delay, DEFAULT_BALL_VIDEO_CLOSE_DELAY);
+        assert!(!restored.ball_video_stay_open);
     }
 }

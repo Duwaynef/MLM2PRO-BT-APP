@@ -2903,6 +2903,14 @@ pub fn setting_label(pointer: &str) -> String {
         "/LaunchMonitor/CustomExportPath" => "Shot Export Folder",
         "/Monitors/Mlm2Pro/AutoWake" => "Wake Launch Monitor Automatically",
         "/Monitors/Mlm2Pro/BallType" => "Ball",
+        "/Monitors/Mlm2Pro/SendClubSelection" => "Send Selected Club to Launch Monitor",
+        "/Monitors/Mlm2Pro/Barometer" => "Air Pressure",
+        "/Monitors/Mlm2Pro/Temperature" => "Temperature",
+        "/Monitors/Mlm2Pro/SleepSeconds" => "Sleep After",
+        "/Monitors/Mlm2Pro/TurnOffSeconds" => "Switch Off After",
+        "/Monitors/Mlm2Pro/ShowBallPositionVideo" => "Show Ball Position Video While Placing the Ball",
+        "/Monitors/Mlm2Pro/BallVideoCloseDelay" => "Close after ready",
+        "/Monitors/Mlm2Pro/BallVideoStayOpen" => "Stay Open After the Ball Is Ready",
         "/Monitors/Mlm2Pro/AutoProvisionWifi" => "Automatically Send Wi-Fi Settings",
         "/Monitors/Mlm2Pro/WifiSsid" => "Wi-Fi Network Name",
         "/Monitors/Mlm2Pro/WifiPassword" => "Wi-Fi Password",
@@ -2919,6 +2927,9 @@ pub fn setting_label(pointer: &str) -> String {
         "/Monitors/Mlm2xPro/Temperature" => "Temperature",
         "/Monitors/Mlm2xPro/SleepSeconds" => "Sleep After",
         "/Monitors/Mlm2xPro/TurnOffSeconds" => "Switch Off After",
+        "/Monitors/Mlm2xPro/ShowBallPositionVideo" => "Show Ball Position Video While Placing the Ball",
+        "/Monitors/Mlm2xPro/BallVideoCloseDelay" => "Close after ready",
+        "/Monitors/Mlm2xPro/BallVideoStayOpen" => "Stay Open After the Ball Is Ready",
         "/Monitors/Mlm2xPro/ConnectionMode" => "Connection Mode",
         
         
@@ -3462,6 +3473,11 @@ pub(crate) mod distinctive {
         s.monitors.mlm2pro.ball_video_window.scale = 1.75;
         s.monitors.mlm2pro.ball_video_close_delay = 6.5;
         s.monitors.mlm2pro.ball_video_stay_open = true;
+        s.monitors.mlm2pro.barometer = 1001.5;
+        s.monitors.mlm2pro.temperature = 11.0;
+        s.monitors.mlm2pro.send_club_selection = false;
+        s.monitors.mlm2pro.sleep_seconds = 300;
+        s.monitors.mlm2pro.turn_off_seconds = 600;
         s.launch_monitor.custom_export_path = "DistinctiveExport".to_string();
         s.monitors.mlm2pro.known_bluetooth_ids = vec!["distinctive-id-1".to_string()];
 
@@ -3506,6 +3522,10 @@ pub(crate) mod distinctive {
         s.monitors.mlm2xpro.send_club_selection = false;
         s.monitors.mlm2xpro.sleep_seconds = 600;
         s.monitors.mlm2xpro.turn_off_seconds = 900;
+        s.monitors.mlm2xpro.show_ball_position_video = true;
+        s.monitors.mlm2xpro.ball_video_window.scale = 1.5;
+        s.monitors.mlm2xpro.ball_video_close_delay = 4.5;
+        s.monitors.mlm2xpro.ball_video_stay_open = true;
         s.monitors.mlm2pro.native_wifi.wifi_ssid = "DistinctiveXproNet".to_string();
         s.monitors.mlm2pro.native_wifi.wifi_phrase = "DistinctiveXproPass".to_string();
         let mut xpro_cache = std::collections::BTreeMap::new();
@@ -5475,6 +5495,13 @@ mod tests {
             "/Monitors/Mlm2Pro/BallVideoWindow",
             "/Monitors/Mlm2Pro/BallVideoCloseDelay",
             "/Monitors/Mlm2Pro/BallVideoStayOpen",
+            // Added later: the FW 6 shared settings rows — an old file keeps
+            // the defaults, the values the MLM2PRO driver used to send fixed.
+            "/Monitors/Mlm2Pro/Barometer",
+            "/Monitors/Mlm2Pro/Temperature",
+            "/Monitors/Mlm2Pro/SendClubSelection",
+            "/Monitors/Mlm2Pro/SleepSeconds",
+            "/Monitors/Mlm2Pro/TurnOffSeconds",
             // Added later: OpenAPI status, on by default.
             "/OpenConnect/OpenApiStatus",
             "/OpenConnect/OpenApiIncludeBallDetected",
@@ -5746,6 +5773,13 @@ mod tests {
                 ball_video_window: Default::default(),
                 ball_video_close_delay: 1.5,
                 ball_video_stay_open: false,
+                // The old file has no such keys either: the FW 6 defaults,
+                // the values the driver used to send fixed.
+                barometer: 1013.25,
+                temperature: 21.0,
+                send_club_selection: true,
+                sleep_seconds: 0,
+                turn_off_seconds: 0,
                 native_wifi: NativeWifiSettings {
                     wifi_mode: WifiMode::LocalNetwork,
                     wifi_ssid: "SimNet".into(),

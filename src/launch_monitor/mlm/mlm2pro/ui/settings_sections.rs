@@ -1,9 +1,10 @@
 //! The MLM2PRO's part of the Settings page. Functions that edit the draft
 //! return whether they changed it.
 
-use super::alignment_window::set_alignment_gate;
 use super::usb_bridge_prompt;
 use super::Mlm2ProPanel;
+use crate::launch_monitor::mlm::fw6;
+use crate::launch_monitor::mlm::v3::V3Identity;
 use crate::launch_monitor::mlm2pro::settings::{BallType, Mlm2ProSettings};
 use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView, WifiMode};
 use crate::launch_monitor::{
@@ -13,8 +14,8 @@ use crate::launch_monitor::{
 use crate::settings::{write_path, AppSettings};
 use crate::launch_monitor::mlm::wifi_fields::{WifiFieldsSpec, PHRASE_FIELD, SSID_FIELD};
 use crate::ui::form::{
-    self, check_row, combo, note, read_only_field, record_undo, restore, restore_in,
-    restore_with_action_in, setting_row, two_columns,
+    self, check_row, combo, note, read_only_field, record_undo, restore_in, setting_row,
+    two_columns,
 };
 use crate::ui::theme;
 use chrono::{DateTime, Local};
@@ -91,6 +92,7 @@ pub(super) fn connection_options(
                 &["/Monitors/Mlm2Pro/AutoWake"],
                 "",
             );
+            dirty |= fw6::settings_ui::send_club_row(ui, cx, V3Identity::Mlm2Pro, draft, edit);
             dirty
         }
         ConnectionSlot::BeforeReconnectWait => {
@@ -102,42 +104,6 @@ pub(super) fn connection_options(
             dirty
         }
     }
-}
-
-/// Sensor keep-alive while aligning.
-pub(super) fn level_sensor_option(
-    ui: &mut egui::Ui,
-    cx: &MonitorUiContext<'_>,
-    draft: &mut AppSettings,
-    edit: &mut SectionState<'_>,
-) -> bool {
-    let mut dirty = false;
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .checkbox(
-                &mut draft.video.auto_resume_tilt_stream,
-                "Keep Alignment Level Sensor Active",
-            )
-            .on_hover_text(
-                "Automatically refreshes the MLM2PRO if the tilt/level readout pauses \
-                 while you are aligning.",
-            )
-            .changed()
-        {
-            dirty = true;
-        }
-        restore(
-            ui,
-            cx.ctx,
-            &cx.state.settings,
-            edit.json,
-            draft,
-            edit.undo,
-            &["/Video/AutoResumeTiltStream"],
-            "",
-        );
-    });
-    dirty
 }
 
 /// The ball in play. Over Bluetooth it only reaches the unit at the next
@@ -584,65 +550,6 @@ impl Mlm2ProPanel {
                 },
             );
         }
-    }
-
-    /// The pre-session alignment gate, which applies immediately.
-    pub(super) fn alignment_settings(
-        &mut self,
-        ui: &mut egui::Ui,
-        cx: &MonitorUiContext<'_>,
-        draft: &mut AppSettings,
-        edit: &mut SectionState<'_>,
-    ) {
-        note(
-            ui,
-            "Alignment setup and shot video replays (available in Wi-Fi or USB \
-             mode; requires FFmpeg).",
-        );
-
-        let mut gate = cx.state.settings.video.alignment_gate_enabled;
-        let (_, slot) = check_row(ui, |ui| {
-            if ui
-                .checkbox(&mut gate, "Require Alignment Before Session")
-                .on_hover_text(
-                    "Same setting as \"Require alignment before session\" in the Alignment \
-                     window. When checked, the Alignment window opens before your session \
-                     so you can line up the MLM2PRO, and hitting stays paused until you \
-                     click Start Session. When unchecked, alignment is skipped. Either way \
-                     the launch monitor connects disarmed and is armed by your ARM or the \
-                     simulator.",
-                )
-                .changed()
-            {
-                // The gate is applied at once; the Undo bar remembers it.
-                let before = cx.ctx.get_settings();
-                let closed = set_alignment_gate(cx.ctx, &mut self.alignment, cx.state, gate);
-                let after = cx.ctx.get_settings();
-                record_undo(edit.undo, &before, &after);
-                if closed {
-                    self.close_alignment(cx.ctx, false);
-                }
-            }
-        });
-        restore_with_action_in(
-            ui,
-            slot,
-            cx.ctx,
-            &cx.state.settings,
-            edit.json,
-            draft,
-            edit.undo,
-            &["/Video/AlignmentGateEnabled"],
-            "",
-            || {
-                // The same effect as the checkbox, not only the value.
-                let closed = set_alignment_gate(cx.ctx, &mut self.alignment, cx.state, true);
-                if closed {
-                    self.close_alignment(cx.ctx, false);
-                }
-            },
-        );
-        ui.add_space(6.0);
     }
 }
 

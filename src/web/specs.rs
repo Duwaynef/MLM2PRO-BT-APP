@@ -161,6 +161,25 @@ fn native_wifi_or_usb(settings: &AppSettings) -> bool {
     )
 }
 
+/// The active monitor is an MLM unit on Wi-Fi or USB: the FW 6 alignment
+/// window's cameras need the LAN data plane. The MLM2XPRO over Bluetooth
+/// (its default) carries no cameras, so its rows stay hidden there; the
+/// Square Golf monitor has no rows under this condition.
+fn mlm_lan_mode(settings: &AppSettings) -> bool {
+    match settings.monitors.active_monitor {
+        LaunchMonitorKind::Mlm2Pro => native_wifi_or_usb(settings),
+        LaunchMonitorKind::Mlm2xPro => matches!(
+            settings.monitors.mlm2xpro.connection_mode,
+            crate::launch_monitor::mlm2xpro::mode::ConnectionMode::Wifi
+                | crate::launch_monitor::mlm2xpro::mode::ConnectionMode::Usb
+        ),
+        LaunchMonitorKind::Sgo => false,
+        // The test-only stand-in carries no cameras either.
+        #[cfg(test)]
+        LaunchMonitorKind::Mock => false,
+    }
+}
+
 fn wifi_local_network(settings: &AppSettings) -> bool {
     native_wifi(settings)
         && settings.monitors.mlm2pro.native_wifi.wifi_mode
@@ -1121,6 +1140,77 @@ fn build() -> Vec<Spec> {
             "Only needed on a Mac with the USB cable.",
         ),
         spec(
+            "mlm2proSendClub",
+            "/Monitors/Mlm2Pro/SendClubSelection",
+            "Send club",
+            Kind::Bool,
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2proBarometer",
+            "/Monitors/Mlm2Pro/Barometer",
+            "Air Pressure",
+            Kind::Number {
+                min: 800.0,
+                max: 1200.0,
+                unit: " hPa",
+            },
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2proTemperature",
+            "/Monitors/Mlm2Pro/Temperature",
+            "Temperature",
+            Kind::Number {
+                min: -30.0,
+                max: 60.0,
+                unit: " °C",
+            },
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2proSleep",
+            "/Monitors/Mlm2Pro/SleepSeconds",
+            "Sleep after",
+            Kind::Number {
+                min: 0.0,
+                max: 60000.0,
+                unit: " s",
+            },
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "Sent only when both times are above zero.",
+        ),
+        spec(
+            "mlm2proTurnOff",
+            "/Monitors/Mlm2Pro/TurnOffSeconds",
+            "Switch off after",
+            Kind::Number {
+                min: 0.0,
+                max: 60000.0,
+                unit: " s",
+            },
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "",
+        ),
+        spec(
             "mlm2xproConnectionMode",
             "/Monitors/Mlm2xPro/ConnectionMode",
             "Connect using",
@@ -1234,6 +1324,85 @@ fn build() -> Vec<Spec> {
             None,
             false,
             "",
+        ),
+        // The experimental ball position video, per device: the window's
+        // own corner/size/screen stay on the computer (the placement
+        // controls offer them there), like the Square Golf window's.
+        spec(
+            "mlm2proBallVideo",
+            "/Monitors/Mlm2Pro/ShowBallPositionVideo",
+            "Ball position video",
+            Kind::Bool,
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "Experimental, FW 6 over Wi-Fi or USB: opens while the unit waits \
+             for the ball, closes on a shot, a disarm or a disconnect.",
+        ),
+        spec(
+            "mlm2proBallVideoDelay",
+            "/Monitors/Mlm2Pro/BallVideoCloseDelay",
+            "Close after ready",
+            Kind::Number {
+                min: 0.0,
+                max: 10.0,
+                unit: " s",
+            },
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2proBallVideoStay",
+            "/Monitors/Mlm2Pro/BallVideoStayOpen",
+            "Stay open after ready",
+            Kind::Bool,
+            "monitor",
+            Some(K::Mlm2Pro),
+            None,
+            false,
+            "Keeps the window open once the ball is ready.",
+        ),
+        spec(
+            "mlm2xproBallVideo",
+            "/Monitors/Mlm2xPro/ShowBallPositionVideo",
+            "Ball position video",
+            Kind::Bool,
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "Experimental, FW 6 over Wi-Fi or USB: opens while the unit waits \
+             for the ball, closes on a shot, a disarm or a disconnect.",
+        ),
+        spec(
+            "mlm2xproBallVideoDelay",
+            "/Monitors/Mlm2xPro/BallVideoCloseDelay",
+            "Close after ready",
+            Kind::Number {
+                min: 0.0,
+                max: 10.0,
+                unit: " s",
+            },
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2xproBallVideoStay",
+            "/Monitors/Mlm2xPro/BallVideoStayOpen",
+            "Stay open after ready",
+            Kind::Bool,
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "Keeps the window open once the ball is ready.",
         ),
         spec(
             "sgoModel",
@@ -2333,8 +2502,8 @@ fn build() -> Vec<Spec> {
             "Alignment gate",
             Kind::Bool,
             "video",
-            Some(K::Mlm2Pro),
-            Some(native_wifi_or_usb),
+            None,
+            Some(mlm_lan_mode),
             false,
             "Same switch as the Alignment window's own.",
         ),
@@ -2344,8 +2513,8 @@ fn build() -> Vec<Spec> {
             "Alignment overlay",
             Kind::Bool,
             "video",
-            Some(K::Mlm2Pro),
-            Some(native_wifi_or_usb),
+            None,
+            Some(mlm_lan_mode),
             false,
             "Draws the boxes and centre line over the video tiles.",
         ),
@@ -2355,8 +2524,8 @@ fn build() -> Vec<Spec> {
             "Level sensor",
             Kind::Bool,
             "video",
-            Some(K::Mlm2Pro),
-            Some(native_wifi_or_usb),
+            None,
+            Some(mlm_lan_mode),
             false,
             "",
         ),
@@ -2366,8 +2535,8 @@ fn build() -> Vec<Spec> {
             "Download videos",
             Kind::Bool,
             "video",
-            Some(K::Mlm2Pro),
             None,
+            Some(rapsodo_active),
             false,
             "Saves each shot's clip from the launch monitor.",
         ),
@@ -2377,8 +2546,8 @@ fn build() -> Vec<Spec> {
             "Save impact zip",
             Kind::Bool,
             "video",
-            Some(K::Mlm2Pro),
             None,
+            Some(rapsodo_active),
             false,
             "Keeps the unit's impact data zip next to the shot's videos. Off saves space; on, each shot downloads one more file after its videos.",
         ),
@@ -2388,8 +2557,8 @@ fn build() -> Vec<Spec> {
             "Open after each shot",
             Kind::Bool,
             "video",
-            Some(K::Mlm2Pro),
             None,
+            Some(rapsodo_active),
             false,
             "On: a new shot's video opens where \"Show in:\" picks — the Shot Replay Window \
              or the Video Popup. Off: Don't Show — nothing opens after any shot. The \
@@ -2401,8 +2570,8 @@ fn build() -> Vec<Spec> {
             "Reduce live video quality",
             Kind::Bool,
             "video",
-            Some(K::Mlm2Pro),
             None,
+            Some(rapsodo_active),
             false,
             "Shows the alignment cameras smaller and with fewer pictures per second. Shot \
              replays are not affected.",
@@ -2697,10 +2866,15 @@ pub static LAYOUT: [PageDef; 27] = [
                     "mlm2xproTracking",
                     "sgoSpin",
                     "sgoHand",
+                    "mlm2proBarometer",
                     "mlm2xproBarometer",
+                    "mlm2proTemperature",
                     "mlm2xproTemperature",
+                    "mlm2proSleep",
                     "mlm2xproSleep",
+                    "mlm2proTurnOff",
                     "mlm2xproTurnOff",
+                    "mlm2proSendClub",
                     "mlm2xproSendClub",
                     "sgoSendClub",
                     "sgoDiscardWithoutSpin",
@@ -2744,6 +2918,22 @@ pub static LAYOUT: [PageDef; 27] = [
                 "",
                 "",
                 &["alignmentGate", "alignmentOverlay", "autoResumeTilt", "reduceLiveVideo"],
+                &[],
+                "",
+                false,
+            ),
+            grp(
+                "ball-video",
+                "Ball Position Video",
+                "",
+                &[
+                    "mlm2proBallVideo",
+                    "mlm2proBallVideoDelay",
+                    "mlm2proBallVideoStay",
+                    "mlm2xproBallVideo",
+                    "mlm2xproBallVideoDelay",
+                    "mlm2xproBallVideoStay",
+                ],
                 &[],
                 "",
                 false,
@@ -3504,16 +3694,20 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("/Putting/NativePutting/my_balls", R_PC),
     ("/Putting/NativePutting/camera_profiles", R_PC),
     ("/Monitors/SquareGolf/BallWindow/Screen", R_PC),
-    // The experimental ball position video and the OpenAPI status settings
-    // are PC settings; the phone page does not list them.
-    ("/Monitors/Mlm2Pro/ShowBallPositionVideo", R_PC),
+    // The experimental ball position video's window place is a PC setting;
+    // the phone page does not list it (the on/off, delay and stay-open rows
+    // are on the Monitor > Alignment page now). The OpenAPI status settings
+    // are PC settings too.
     ("/Monitors/Mlm2Pro/BallVideoWindow/Position", R_DRIVER),
     ("/Monitors/Mlm2Pro/BallVideoWindow/Size", R_DRIVER),
     ("/Monitors/Mlm2Pro/BallVideoWindow/Corner", R_PC),
     ("/Monitors/Mlm2Pro/BallVideoWindow/Scale", R_PC),
     ("/Monitors/Mlm2Pro/BallVideoWindow/Screen", R_PC),
-    ("/Monitors/Mlm2Pro/BallVideoCloseDelay", R_PC),
-    ("/Monitors/Mlm2Pro/BallVideoStayOpen", R_PC),
+    ("/Monitors/Mlm2xPro/BallVideoWindow/Position", R_DRIVER),
+    ("/Monitors/Mlm2xPro/BallVideoWindow/Size", R_DRIVER),
+    ("/Monitors/Mlm2xPro/BallVideoWindow/Corner", R_PC),
+    ("/Monitors/Mlm2xPro/BallVideoWindow/Scale", R_PC),
+    ("/Monitors/Mlm2xPro/BallVideoWindow/Screen", R_PC),
     ("/OpenConnect/OpenApiStatus", R_PC),
     ("/OpenConnect/OpenApiIncludeBallDetected", R_PC),
     ("/Monitors/SquareGolf/AlignmentWindow/Screen", R_PC),

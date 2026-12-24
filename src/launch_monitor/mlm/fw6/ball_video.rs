@@ -1,19 +1,28 @@
-//! Experimental: the ball position video. While a FW 6 MLM2PRO (Wi-Fi or USB)
-//! is armed and waits for a ball, a small window shows the impact camera live
-//! with the hitting area, the vertical centre line and a pill that says
-//! whether the ball is found, out of the area, or ready.
+//! Experimental: the ball position video. While a FW 6 unit (MLM2PRO or
+//! MLM2XPRO, over Wi-Fi or USB) is armed and waits for a ball, a small window
+//! shows the impact camera live with the hitting area, the vertical centre line
+//! and a pill that says whether the ball is found, out of the area, or ready.
 //!
 //! Safety catch: the camera stops and the window closes at once on a shot
 //! (processing), a disarm and a disconnect, whatever the user pinned, until a
 //! hit test proves streaming does not hurt shot capture. Off by default.
 
-use super::alignment_window::overlay::{paint_gs_overlay, TileOverlay};
-use super::alignment_window::pumps::{stream_dims, CameraStartGate};
-use crate::launch_monitor::mlm2pro::alignment::{
+use crate::launch_monitor::mlm::fw6::paths;
+use crate::launch_monitor::mlm::mlm2pro::alignment::{
     BallPositionSample, CAMERA_GS, GS_SENSOR_H, GS_SENSOR_W,
 };
-use crate::launch_monitor::mlm2pro::{Mlm2ProCommand, Mlm2ProView};
-use crate::launch_monitor::{BallState, MonitorCommand, MonitorUiContext};
+use crate::launch_monitor::mlm::fw6::alignment_window::overlay::{
+    paint_gs_overlay, TileOverlay,
+};
+use crate::launch_monitor::mlm::fw6::alignment_window::pumps::{
+    stream_dims, CameraStartGate,
+};
+use crate::launch_monitor::mlm::mlm2pro::{Mlm2ProCommand, Mlm2ProView};
+use crate::launch_monitor::mlm::v3::V3Identity;
+use crate::launch_monitor::{BallState, MonitorCommand, MonitorUiContext, SectionState};
+use crate::settings::AppSettings;
+use crate::ui::form::{check_row, note, restore, restore_in, setting_row, sub_heading};
+use crate::ui::place_controls::{PlaceControls, WindowOptions};
 use crate::ui::theme;
 use crate::ui::video_tiles::{fit_aspect_inside, upload_texture};
 use crate::ui::wait_window::{Linger, WaitWindowRules};
@@ -28,6 +37,131 @@ const WINDOW_SIZE: [f32; 2] = [270.0, 360.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [90.0, 120.0];
 /// Narrower windows show the picture alone, as text would not be readable.
 const MIN_PILL_WIDTH: f32 = 110.0;
+
+const MLM2PRO_WINDOW_OPTIONS: WindowOptions = WindowOptions {
+    name: TITLE,
+    get: |settings| &settings.monitors.mlm2pro.ball_video_window,
+    get_mut: |settings| &mut settings.monitors.mlm2pro.ball_video_window,
+};
+
+const MLM2XPRO_WINDOW_OPTIONS: WindowOptions = WindowOptions {
+    name: TITLE,
+    get: |settings| &settings.monitors.mlm2xpro.ball_video_window,
+    get_mut: |settings| &mut settings.monitors.mlm2xpro.ball_video_window,
+};
+
+/// Window placement metadata for `identity`'s ball position video window.
+pub fn window_options(identity: V3Identity) -> &'static WindowOptions {
+    match identity {
+        V3Identity::Mlm2Pro => &MLM2PRO_WINDOW_OPTIONS,
+        V3Identity::Mlm2xPro => &MLM2XPRO_WINDOW_OPTIONS,
+    }
+}
+
+/// The four Settings rows for the ball position video, reading and writing
+/// `identity`'s per-device keys. Shown on the Settings page "Replay & Videos"
+/// tab for both FW 6 devices.
+pub fn settings_rows(
+    ui: &mut egui::Ui,
+    cx: &MonitorUiContext<'_>,
+    identity: V3Identity,
+    place: &mut PlaceControls,
+    draft: &mut AppSettings,
+    edit: &mut SectionState<'_>,
+) -> bool {
+    let mut dirty = false;
+    let row = paths(identity);
+
+    ui.add_space(12.0);
+    sub_heading(ui, "Ball Position Video (Experimental)");
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                identity.show_ball_position_video_mut(draft),
+                "Show Ball Position Video While Placing the Ball",
+            )
+            .on_hover_text(
+                "Opens a live view of the impact camera while the unit waits for the \
+                 ball, with the hitting area and whether the ball is found. FW 6 over \
+                 Wi-Fi or USB only. It closes on a shot, a disarm or a disconnect.",
+            )
+            .changed()
+        {
+            dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        cx.ctx,
+        &cx.state.settings,
+        edit.json,
+        draft,
+        edit.undo,
+        &[row.show_video],
+        "",
+    );
+    place.show(ui, cx.ctx, cx.state, window_options(identity));
+    restore(
+        ui,
+        cx.ctx,
+        &cx.state.settings,
+        edit.json,
+        draft,
+        edit.undo,
+        &[row.video_window],
+        "",
+    );
+    let stay = identity.ball_video_stay_open(draft);
+    let (_, slot) = setting_row(ui, "Close after ready:", |ui| {
+        ui.add_enabled_ui(!stay, |ui| {
+            let drag = egui::DragValue::new(identity.ball_video_close_delay_mut(draft))
+                .range(0.0..=crate::launch_monitor::mlm2pro::settings::MAX_BALL_VIDEO_CLOSE_DELAY)
+                .speed(0.1)
+                .max_decimals(1)
+                .suffix(" s");
+            if ui.add(drag.update_while_editing(false)).changed() {
+                dirty = true;
+            }
+        });
+    });
+    restore_in(
+        ui,
+        slot,
+        cx.ctx,
+        &cx.state.settings,
+        edit.json,
+        draft,
+        edit.undo,
+        &[row.video_delay],
+        "",
+    );
+    let (_, slot) = check_row(ui, |ui| {
+        if ui
+            .checkbox(
+                identity.ball_video_stay_open_mut(draft),
+                "Stay Open After the Ball Is Ready",
+            )
+            .on_hover_text("Closes only on a shot, a disarm or a disconnect.")
+            .changed()
+        {
+            dirty = true;
+        }
+    });
+    restore_in(
+        ui,
+        slot,
+        cx.ctx,
+        &cx.state.settings,
+        edit.json,
+        draft,
+        edit.undo,
+        &[row.video_stay],
+        "",
+    );
+    note(ui, "Experimental: off by default.");
+    dirty
+}
 
 /// What the pill on top of the video says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,8 +220,8 @@ pub(crate) fn overlay_plan(
     }
 }
 
-#[derive(Default)]
-pub(crate) struct BallVideo {
+pub struct BallVideo {
+    identity: V3Identity,
     rules: WaitWindowRules,
     window: Option<PlacedWindow>,
     pump: FramePump,
@@ -101,6 +235,12 @@ pub(crate) struct BallVideo {
     camera_on: bool,
 }
 
+impl Default for BallVideo {
+    fn default() -> Self {
+        Self::for_identity(V3Identity::Mlm2Pro)
+    }
+}
+
 /// Everything the open/close decision reads.
 pub(crate) struct Wants {
     pub enabled: bool,
@@ -112,6 +252,23 @@ pub(crate) struct Wants {
 }
 
 impl BallVideo {
+    /// A ball position video window bound to `identity`'s per-device settings.
+    pub fn for_identity(identity: V3Identity) -> Self {
+        Self {
+            identity,
+            rules: WaitWindowRules::default(),
+            window: None,
+            pump: FramePump::default(),
+            gate: CameraStartGate::default(),
+            tex: None,
+            size: [0, 0],
+            last_url: None,
+            started: (0, 0, 0),
+            was_failed: false,
+            camera_on: false,
+        }
+    }
+
     /// Whether the window is open now. The safety catch: only while the unit
     /// is armed and not processing, over a V3 LAN link, and not while the
     /// Alignment window has the impact camera (one decoder at a time).
@@ -126,24 +283,24 @@ impl BallVideo {
         by_rules && wants.lan_v3 && wants.waiting && !wants.alignment_open
     }
 
-    pub(crate) fn show(
+    pub fn show(
         &mut self,
         egui_ctx: &egui::Context,
         cx: &MonitorUiContext<'_>,
         alignment_open: bool,
     ) {
         let state = cx.state;
-        let mlm = &state.settings.monitors.mlm2pro;
+        let identity = self.identity;
         let wait = state.ball_wait;
         let now = egui_ctx.input(|i| i.time);
-        let linger = if mlm.ball_video_stay_open {
+        let linger = if identity.ball_video_stay_open(&state.settings) {
             Linger::UntilNotWaiting
         } else {
-            Linger::Secs(mlm.ball_video_close_delay())
+            Linger::Secs(identity.ball_video_close_delay(&state.settings))
         };
         let open = self.wants_open(
             &Wants {
-                enabled: mlm.show_ball_position_video,
+                enabled: identity.show_ball_position_video(&state.settings),
                 lan_v3: state.mlm2pro().v3_lan_connected,
                 waiting: wait.waiting(),
                 ready: wait.ball == BallState::Locked,
@@ -156,10 +313,10 @@ impl BallVideo {
         let save = |place: Option<crate::ui::window_place::SavedPlace>| {
             if let Some(place) = place {
                 cx.ctx
-                    .update_settings(|s| s.monitors.mlm2pro.ball_video_window = place);
+                    .update_settings(|s| *identity.ball_video_window_mut(s) = place);
             }
         };
-        let mut place = mlm.ball_video_window.clone();
+        let mut place = identity.ball_video_window(&state.settings).clone();
         if !open {
             if let Some(mut old) = self.window.take() {
                 save(old.close());
@@ -169,7 +326,14 @@ impl BallVideo {
         self.window.take_if(|window| !window.follows(&place));
         let pinned = self.rules.pinned();
         let window = self.window.get_or_insert_with(|| {
-            PlacedWindow::open(egui_ctx, TITLE, false, std::mem::take(&mut place), WINDOW_SIZE, MIN_WINDOW_SIZE)
+            PlacedWindow::open(
+                egui_ctx,
+                TITLE,
+                false,
+                std::mem::take(&mut place),
+                WINDOW_SIZE,
+                MIN_WINDOW_SIZE,
+            )
         });
         egui_ctx.request_repaint_after(std::time::Duration::from_millis(100));
         let settings = &state.settings;
@@ -177,7 +341,11 @@ impl BallVideo {
         let builder = window
             .configure(theme::viewport_builder())
             .with_min_inner_size(MIN_WINDOW_SIZE);
-        let id = egui::ViewportId::from_hash_of("mlm2pro_ball_video");
+        let vp_key = match identity {
+            V3Identity::Mlm2Pro => "mlm2pro_ball_video",
+            V3Identity::Mlm2xPro => "mlm2xpro_ball_video",
+        };
+        let id = egui::ViewportId::from_hash_of(vp_key);
         let plan = overlay_plan(state.mlm2pro().ball_position.as_ref(), wait.ball, wait.spot);
         let pill = pill_for(wait.ball);
         let sample = state.mlm2pro().ball_position.clone();
@@ -195,7 +363,7 @@ impl BallVideo {
             let rect = ui.available_rect_before_wrap();
             ui.painter().rect_filled(rect, 0.0, theme::video_bg(&palette));
             if let Some(frame) = pump.next_frame() {
-                upload_texture(ctx, "mlm2pro_ball_video", tex, size, &frame);
+                upload_texture(ctx, vp_key, tex, size, &frame);
             }
             let stage = fit_aspect_inside(rect, GS_SENSOR_W as f32 / GS_SENSOR_H as f32);
             ui.allocate_rect(rect, egui::Sense::hover());
@@ -303,7 +471,7 @@ impl BallVideo {
         self.was_failed = failed;
     }
 
-    pub(crate) fn stop_decoder(&mut self) {
+    pub fn stop_decoder(&mut self) {
         self.pump.stop();
         self.gate.reset();
         self.tex = None;
@@ -387,4 +555,5 @@ fn paint_pill(ui: &egui::Ui, stage: egui::Rect, text: &str, tone: PillTone, pale
 }
 
 #[cfg(test)]
+#[path = "ball_video_tests.rs"]
 mod tests;

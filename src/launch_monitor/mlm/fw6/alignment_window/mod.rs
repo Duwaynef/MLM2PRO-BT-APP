@@ -180,89 +180,15 @@ impl Default for AlignmentWindowState {
     }
 }
 
-/// The window of a unit without an Alignment screen: the same viewport and
-/// the same Shot Replays page, shown on its own.
-pub struct ReplaysWindow {
-    state: AlignmentWindowState,
-    open: bool,
-}
-
-impl Default for ReplaysWindow {
-    fn default() -> Self {
-        let mut state = AlignmentWindowState {
-            replays_only: true,
-            ..Default::default()
-        };
-        state.tab = VideoTab::Replay;
-        Self { state, open: false }
-    }
-}
-
-impl ReplaysWindow {
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
-    /// Show shot `shot` (the newest with clips for `None`) and raise the window.
-    pub fn open(&mut self, egui_ctx: &egui::Context, shot: Option<&str>, autoplay: bool) {
-        self.state.select_replay(shot, autoplay);
-        self.open = true;
-        theme::focus_window(egui_ctx, viewport_id());
-    }
-
-    /// The shot the open window shows.
-    pub fn selected(&self) -> Option<&str> {
-        self.open.then(|| self.state.selected_replay()).flatten()
-    }
-
-    /// The shot the page shows, in the window or in the main window.
-    pub fn selected_anywhere(&self) -> Option<&str> {
-        self.state.selected_replay()
-    }
-
-    /// Point the page at `shot` without opening the window.
-    pub fn select(&mut self, shot: Option<&str>, autoplay: bool) {
-        self.state.select_replay(shot, autoplay);
-    }
-
-    /// Move the content into the window, on the shot it shows.
-    pub fn pop_out(&mut self, egui_ctx: &egui::Context) {
-        self.open = true;
-        theme::focus_window(egui_ctx, viewport_id());
-    }
-
-    /// Stop the decoders without touching the window.
-    pub fn stop_content(&mut self) {
-        self.state.stop_all();
-    }
-
-    /// The content inside the main window; it closes with a stop.
-    pub fn draw_embedded(
-        &mut self,
-        ctx: &SharedContext,
-        ui_state: &UiState,
-        ui: &mut egui::Ui,
-    ) {
-        draw_embedded(ctx, &mut self.state, ui_state, ui);
-    }
-
-    /// Stop the decoders and close.
-    pub fn close(&mut self) {
-        self.open = false;
-        self.state.stop_all();
-    }
-
-    pub fn render(&mut self, ctx: &SharedContext, ui_state: &UiState, egui_ctx: &egui::Context) {
-        if !self.open {
-            return;
-        }
-        if render(ctx, &mut self.state, ui_state, egui_ctx) != WindowOutcome::Open {
-            self.close();
-        }
-    }
-}
-
 impl AlignmentWindowState {
+    /// Show or hide the Alignment tab (when the unit is connected over Wi-Fi/USB).
+    pub fn set_replays_only(&mut self, replays_only: bool) {
+        self.replays_only = replays_only;
+        if replays_only {
+            self.tab = VideoTab::Replay;
+        }
+    }
+
     /// Tear down live RTSP decoders and per-connection state without disturbing
     /// offline shot replay.
     fn stop_live(&mut self) {
@@ -540,7 +466,7 @@ pub fn render(
     let title = if state.replays_only {
         "Shot Replays"
     } else {
-        "MLM2PRO — Alignment & Shot Replays"
+        "Alignment & Shot Replays"
     };
     let memory = state.memory.get_or_insert_with(|| {
         let saved = ui_state.settings.video.replay_window.clone();

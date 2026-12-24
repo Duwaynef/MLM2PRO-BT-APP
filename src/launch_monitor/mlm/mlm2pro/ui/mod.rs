@@ -1,14 +1,15 @@
 //! MLM2PRO-only UI, plugged into the app shell through [`MonitorUiPanel`]:
-//! the Alignment window with its camera controls, the BLE packet debug tool, and
 //! the settings for the connection mode, Wi-Fi provisioning and 3rd-party
-//! handshake.
+//! handshake. The Alignment window it shows is the shared FW 6 one
+//! ([`crate::launch_monitor::mlm::fw6::alignment_window`]).
 
-mod alignment_window;
-mod ball_video;
 mod debug_tool;
 mod settings_sections;
 mod usb_bridge_prompt;
 
+use crate::launch_monitor::mlm::fw6;
+use crate::launch_monitor::mlm::fw6::alignment_window;
+use crate::launch_monitor::mlm::v3::V3Identity;
 use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProView};
 use crate::launch_monitor::{
     ConnectionSlot, EmbeddedNav, EmbeddedPage, LaunchMonitorKind, MonitorSettingsSection,
@@ -17,8 +18,9 @@ use crate::launch_monitor::{
 use crate::settings::AppSettings;
 use crate::state::{SharedContext, UiState};
 use crate::ui::shot_videos;
-pub use alignment_window::ReplaysWindow;
-use alignment_window::{set_alignment_gate, AlignmentWindowState, VideoTab, WindowOutcome};
+use crate::launch_monitor::mlm::fw6::alignment_window::{
+    set_alignment_gate, AlignmentWindowState, VideoTab, WindowOutcome,
+};
 use debug_tool::DebugTool;
 use eframe::egui;
 use usb_bridge_prompt::UsbBridgePrompt;
@@ -38,14 +40,18 @@ const SECTIONS: [MonitorSettingsSection; 3] = [
         restore: &[],
     },
     // The rows the generic Video page used to draw for an MLM unit, under
-    // the same keys and labels: video download, alignment gate, camera
-    // quality and the level sensor. The replay opening moved to the one
-    // "After Each Shot" choice on the Video page.
+    // the same keys and labels: video download, ball position video,
+    // alignment gate, camera quality and the level sensor. The replay opening
+    // moved to the one "After Each Shot" choice on the Video page.
     MonitorSettingsSection {
         title: "Shot Videos",
         placement: SectionPlacement::AfterVideo,
         restore: &[
             "/Video/AutoDownloadShotVideos",
+            "/Monitors/Mlm2Pro/ShowBallPositionVideo",
+            "/Monitors/Mlm2Pro/BallVideoWindow",
+            "/Monitors/Mlm2Pro/BallVideoCloseDelay",
+            "/Monitors/Mlm2Pro/BallVideoStayOpen",
             "/Video/ReduceLiveVideo",
             "/Video/AlignmentGateEnabled",
             "/Video/AutoResumeTiltStream",
@@ -58,7 +64,7 @@ pub struct Mlm2ProPanel {
     alignment: AlignmentWindowState,
     show_alignment: bool,
     /// Experimental: the ball position video (FW 6, off by default).
-    ball_video: ball_video::BallVideo,
+    ball_video: fw6::ball_video::BallVideo,
     /// Screen, position and size controls of that window.
     ball_video_place: crate::ui::place_controls::PlaceControls,
     /// Last `UiState::alignment_prompt_seq` that opened the window.
@@ -88,13 +94,6 @@ pub struct Mlm2ProPanel {
     nav: Option<EmbeddedNav>,
 }
 
-const BALL_VIDEO_WINDOW: crate::ui::place_controls::WindowOptions =
-    crate::ui::place_controls::WindowOptions {
-        name: "Ball Position Video",
-        get: |settings| &settings.monitors.mlm2pro.ball_video_window,
-        get_mut: |settings| &mut settings.monitors.mlm2pro.ball_video_window,
-    };
-
 impl Mlm2ProPanel {
     /// Stop what the page inside the main window ran: the alignment's
     /// camera streams, or the replay's playback.
@@ -104,109 +103,6 @@ impl Mlm2ProPanel {
             Some(VideoTab::Replay) => self.alignment.stop_replay(),
             None => {}
         }
-    }
-
-    /// The Settings rows of the ball position video: on/off, close delay and
-    /// the window's screen, position and size.
-    fn ball_video_settings(
-        &mut self,
-        ui: &mut egui::Ui,
-        cx: &MonitorUiContext<'_>,
-        draft: &mut AppSettings,
-        edit: &mut SectionState<'_>,
-    ) -> bool {
-        use crate::ui::form::{check_row, note, restore, restore_in, setting_row, sub_heading};
-        let mut dirty = false;
-        ui.add_space(12.0);
-        sub_heading(ui, "Ball Position Video (Experimental)");
-        let (_, slot) = check_row(ui, |ui| {
-            if ui
-                .checkbox(
-                    &mut draft.monitors.mlm2pro.show_ball_position_video,
-                    "Show Ball Position Video While Placing the Ball",
-                )
-                .on_hover_text(
-                    "Opens a live view of the impact camera while the unit waits for the \
-                     ball, with the hitting area and whether the ball is found. FW 6 over \
-                     Wi-Fi or USB only. It closes on a shot, a disarm or a disconnect.",
-                )
-                .changed()
-            {
-                dirty = true;
-            }
-        });
-        restore_in(
-            ui,
-            slot,
-            cx.ctx,
-            &cx.state.settings,
-            edit.json,
-            draft,
-            edit.undo,
-            &["/Monitors/Mlm2Pro/ShowBallPositionVideo"],
-            "",
-        );
-        self.ball_video_place
-            .show(ui, cx.ctx, cx.state, &BALL_VIDEO_WINDOW);
-        restore(
-            ui,
-            cx.ctx,
-            &cx.state.settings,
-            edit.json,
-            draft,
-            edit.undo,
-            &["/Monitors/Mlm2Pro/BallVideoWindow"],
-            "",
-        );
-        let stay = draft.monitors.mlm2pro.ball_video_stay_open;
-        let (_, slot) = setting_row(ui, "Close after ready:", |ui| {
-            ui.add_enabled_ui(!stay, |ui| {
-                let drag = egui::DragValue::new(&mut draft.monitors.mlm2pro.ball_video_close_delay)
-                    .range(0.0..=crate::launch_monitor::mlm2pro::settings::MAX_BALL_VIDEO_CLOSE_DELAY)
-                    .speed(0.1)
-                    .max_decimals(1)
-                    .suffix(" s");
-                if ui.add(drag.update_while_editing(false)).changed() {
-                    dirty = true;
-                }
-            });
-        });
-        restore_in(
-            ui,
-            slot,
-            cx.ctx,
-            &cx.state.settings,
-            edit.json,
-            draft,
-            edit.undo,
-            &["/Monitors/Mlm2Pro/BallVideoCloseDelay"],
-            "",
-        );
-        let (_, slot) = check_row(ui, |ui| {
-            if ui
-                .checkbox(
-                    &mut draft.monitors.mlm2pro.ball_video_stay_open,
-                    "Stay Open After the Ball Is Ready",
-                )
-                .on_hover_text("Closes only on a shot, a disarm or a disconnect.")
-                .changed()
-            {
-                dirty = true;
-            }
-        });
-        restore_in(
-            ui,
-            slot,
-            cx.ctx,
-            &cx.state.settings,
-            edit.json,
-            draft,
-            edit.undo,
-            &["/Monitors/Mlm2Pro/BallVideoStayOpen"],
-            "",
-        );
-        note(ui, "Experimental: off by default.");
-        dirty
     }
 
     /// Open the USB bridge choice when the mode becomes USB, whichever way it
@@ -326,8 +222,18 @@ impl Mlm2ProPanel {
         edit: &mut SectionState<'_>,
     ) -> bool {
         let mut dirty = shot_videos::common_rows(ui, cx, draft, edit);
-        self.alignment_settings(ui, cx, draft, edit);
-        dirty |= settings_sections::level_sensor_option(ui, cx, draft, edit);
+        dirty |= fw6::ball_video::settings_rows(
+            ui,
+            cx,
+            V3Identity::Mlm2Pro,
+            &mut self.ball_video_place,
+            draft,
+            edit,
+        );
+        if fw6::settings_ui::alignment_gate_row(ui, cx, &mut self.alignment, draft, edit) {
+            self.close_alignment(cx.ctx, false);
+        }
+        dirty |= fw6::settings_ui::level_sensor_option(ui, cx, draft, edit);
         dirty |= shot_videos::reduce_live_video_row(ui, cx, draft, edit);
         dirty
     }
@@ -567,11 +473,12 @@ impl MonitorUiPanel for Mlm2ProPanel {
     fn connection_restore(&self) -> &'static [&'static str] {
         &[
             "/Monitors/Mlm2Pro/AutoWake",
+            "/Monitors/Mlm2Pro/SendClubSelection",
             "/Monitors/Mlm2Pro/BallType",
-            "/Monitors/Mlm2Pro/ShowBallPositionVideo",
-            "/Monitors/Mlm2Pro/BallVideoWindow",
-            "/Monitors/Mlm2Pro/BallVideoCloseDelay",
-            "/Monitors/Mlm2Pro/BallVideoStayOpen",
+            "/Monitors/Mlm2Pro/Barometer",
+            "/Monitors/Mlm2Pro/Temperature",
+            "/Monitors/Mlm2Pro/SleepSeconds",
+            "/Monitors/Mlm2Pro/TurnOffSeconds",
         ]
     }
 
@@ -586,13 +493,13 @@ impl MonitorUiPanel for Mlm2ProPanel {
         &mut self,
         ui: &mut egui::Ui,
         cx: &MonitorUiContext<'_>,
-        _draft: &mut AppSettings,
-        _edit: &mut SectionState<'_>,
+        draft: &mut AppSettings,
+        edit: &mut SectionState<'_>,
     ) -> bool {
         if connected_unit::show_if_connected(ui, cx) {
             ui.add_space(4.0);
         }
-        self.ball_video_settings(ui, cx, _draft, _edit)
+        fw6::settings_ui::advanced_rows(ui, cx, V3Identity::Mlm2Pro, draft, edit)
     }
 
     fn connection_options(

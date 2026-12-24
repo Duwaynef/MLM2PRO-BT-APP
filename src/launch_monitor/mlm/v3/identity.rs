@@ -138,39 +138,159 @@ impl V3Identity {
         }
     }
 
+    /// The JSON pointer prefix for this identity's settings section.
+    pub fn settings_prefix(self) -> &'static str {
+        match self {
+            Self::Mlm2xPro => "/Monitors/Mlm2xPro",
+            Self::Mlm2Pro => "/Monitors/Mlm2Pro",
+        }
+    }
+
+    /// Alignment hold status banner text for this identity.
+    pub fn align_status(self) -> &'static str {
+        match self {
+            Self::Mlm2Pro => "CONNECTED, ALIGN YOUR MLM2PRO",
+            Self::Mlm2xPro => "CONNECTED, ALIGN YOUR MLM2XPRO",
+        }
+    }
+
     /// Seconds until the unit sleeps and switches off; zero for either
-    /// leaves the unit's own times. The MLM2PRO has no such setting (its
-    /// MLM2XPRO copies are hidden for it), so it keeps the unit's times.
+    /// leaves the unit's own times.
     pub fn sleep_seconds(self, settings: &AppSettings) -> (u32, u32) {
         match self {
             Self::Mlm2xPro => (
                 settings.monitors.mlm2xpro.sleep_seconds,
                 settings.monitors.mlm2xpro.turn_off_seconds,
             ),
-            Self::Mlm2Pro => (0, 0),
+            Self::Mlm2Pro => (
+                settings.monitors.mlm2pro.sleep_seconds,
+                settings.monitors.mlm2pro.turn_off_seconds,
+            ),
         }
     }
 
-    /// Whether the unit hears the simulator's club. The MLM2PRO driver
-    /// always tells it, on every firmware.
+    /// Mutable references to `(sleep_seconds, turn_off_seconds)`.
+    pub fn sleep_seconds_mut(self, settings: &mut AppSettings) -> (&mut u32, &mut u32) {
+        match self {
+            Self::Mlm2xPro => (
+                &mut settings.monitors.mlm2xpro.sleep_seconds,
+                &mut settings.monitors.mlm2xpro.turn_off_seconds,
+            ),
+            Self::Mlm2Pro => (
+                &mut settings.monitors.mlm2pro.sleep_seconds,
+                &mut settings.monitors.mlm2pro.turn_off_seconds,
+            ),
+        }
+    }
+
+    /// Whether the unit hears the simulator's club.
     pub fn send_club_selection(self, settings: &AppSettings) -> bool {
         match self {
             Self::Mlm2xPro => settings.monitors.mlm2xpro.send_club_selection,
-            Self::Mlm2Pro => true,
+            Self::Mlm2Pro => settings.monitors.mlm2pro.send_club_selection,
         }
     }
 
-    /// Air pressure (hPa) and temperature (°C) for the session info. The
-    /// MLM2PRO has no air settings: it sends the same defaults its V2
-    /// driver does.
+    /// Mutable reference to `send_club_selection`.
+    pub fn send_club_selection_mut(self, settings: &mut AppSettings) -> &mut bool {
+        match self {
+            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.send_club_selection,
+            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.send_club_selection,
+        }
+    }
+
+    /// Air pressure (hPa) and temperature (°C) for the session info.
     pub fn air(self, settings: &AppSettings) -> (f64, f64) {
-        use crate::launch_monitor::mlm::ids::{DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C};
         match self {
             Self::Mlm2xPro => (
                 settings.monitors.mlm2xpro.barometer,
                 settings.monitors.mlm2xpro.temperature,
             ),
-            Self::Mlm2Pro => (DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C),
+            Self::Mlm2Pro => (
+                settings.monitors.mlm2pro.barometer,
+                settings.monitors.mlm2pro.temperature,
+            ),
+        }
+    }
+
+    /// Mutable references to `(barometer, temperature)`.
+    pub fn air_mut(self, settings: &mut AppSettings) -> (&mut f64, &mut f64) {
+        match self {
+            Self::Mlm2xPro => (
+                &mut settings.monitors.mlm2xpro.barometer,
+                &mut settings.monitors.mlm2xpro.temperature,
+            ),
+            Self::Mlm2Pro => (
+                &mut settings.monitors.mlm2pro.barometer,
+                &mut settings.monitors.mlm2pro.temperature,
+            ),
+        }
+    }
+
+    /// Whether the experimental ball position video window is enabled.
+    pub fn show_ball_position_video(self, settings: &AppSettings) -> bool {
+        match self {
+            Self::Mlm2xPro => settings.monitors.mlm2xpro.show_ball_position_video,
+            Self::Mlm2Pro => settings.monitors.mlm2pro.show_ball_position_video,
+        }
+    }
+
+    /// Mutable reference to `show_ball_position_video`.
+    pub fn show_ball_position_video_mut(self, settings: &mut AppSettings) -> &mut bool {
+        match self {
+            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.show_ball_position_video,
+            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.show_ball_position_video,
+        }
+    }
+
+    /// Saved placement for the ball position video window.
+    pub fn ball_video_window(self, settings: &AppSettings) -> &crate::ui::window_place::SavedPlace {
+        match self {
+            Self::Mlm2xPro => &settings.monitors.mlm2xpro.ball_video_window,
+            Self::Mlm2Pro => &settings.monitors.mlm2pro.ball_video_window,
+        }
+    }
+
+    /// Mutable reference to the saved placement for the ball position video window.
+    pub fn ball_video_window_mut(
+        self,
+        settings: &mut AppSettings,
+    ) -> &mut crate::ui::window_place::SavedPlace {
+        match self {
+            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.ball_video_window,
+            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.ball_video_window,
+        }
+    }
+
+    /// Clamped close delay (seconds) for the ball position video window.
+    pub fn ball_video_close_delay(self, settings: &AppSettings) -> f64 {
+        match self {
+            Self::Mlm2xPro => settings.monitors.mlm2xpro.ball_video_close_delay(),
+            Self::Mlm2Pro => settings.monitors.mlm2pro.ball_video_close_delay(),
+        }
+    }
+
+    /// Mutable reference to `ball_video_close_delay`.
+    pub fn ball_video_close_delay_mut(self, settings: &mut AppSettings) -> &mut f64 {
+        match self {
+            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.ball_video_close_delay,
+            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.ball_video_close_delay,
+        }
+    }
+
+    /// Whether the ball position video stays open after the ball is ready.
+    pub fn ball_video_stay_open(self, settings: &AppSettings) -> bool {
+        match self {
+            Self::Mlm2xPro => settings.monitors.mlm2xpro.ball_video_stay_open,
+            Self::Mlm2Pro => settings.monitors.mlm2pro.ball_video_stay_open,
+        }
+    }
+
+    /// Mutable reference to `ball_video_stay_open`.
+    pub fn ball_video_stay_open_mut(self, settings: &mut AppSettings) -> &mut bool {
+        match self {
+            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.ball_video_stay_open,
+            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.ball_video_stay_open,
         }
     }
 
@@ -236,16 +356,27 @@ mod tests {
         assert_eq!(pro.brand("The MLM2XPRO answered nothing"), "The MLM2PRO answered nothing");
         assert!(pro.name_filter(&s).is_empty());
 
-        // The hidden MLM2XPRO-only settings never reach an MLM2PRO.
+        // Each identity reads its own per-device settings; MLM2PRO defaults
+        // match its previous fixed values (sleep 0/0, club true, air 1013.25/21).
         s.monitors.mlm2xpro.sleep_seconds = 600;
         s.monitors.mlm2xpro.turn_off_seconds = 900;
         s.monitors.mlm2xpro.send_club_selection = false;
         s.monitors.mlm2xpro.barometer = 990.0;
         s.monitors.mlm2xpro.temperature = 5.0;
-        assert_eq!(pro.sleep_seconds(&s), (0, 0), "the unit's own times");
-        assert!(pro.send_club_selection(&s));
-        assert_eq!(pro.air(&s), (1013.25, 21.0), "the V2 driver's defaults");
+        assert_eq!(pro.sleep_seconds(&s), (0, 0), "MLM2PRO default keeps the unit's own times");
+        assert!(pro.send_club_selection(&s), "MLM2PRO default sends club selection");
+        assert_eq!(pro.air(&s), (1013.25, 21.0), "MLM2PRO default matches V2 air");
         assert_eq!(pro.clip_prefix(), "mlm2pro-shot-");
+
+        // Changing MLM2PRO's own keys reaches MLM2PRO without affecting MLM2XPRO.
+        s.monitors.mlm2pro.sleep_seconds = 120;
+        s.monitors.mlm2pro.turn_off_seconds = 240;
+        s.monitors.mlm2pro.send_club_selection = false;
+        s.monitors.mlm2pro.barometer = 1005.0;
+        s.monitors.mlm2pro.temperature = 18.0;
+        assert_eq!(pro.sleep_seconds(&s), (120, 240));
+        assert!(!pro.send_club_selection(&s));
+        assert_eq!(pro.air(&s), (1005.0, 18.0));
 
         let xpro = V3Identity::Mlm2xPro;
         assert_eq!(xpro.sleep_seconds(&s), (600, 900));

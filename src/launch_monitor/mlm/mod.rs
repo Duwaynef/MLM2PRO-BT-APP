@@ -7,6 +7,7 @@ pub mod connected_unit;
 pub mod curvezmq;
 pub(crate) mod file_transfer;
 pub mod format;
+pub mod fw6;
 pub mod gatt_table;
 pub mod ids;
 pub mod link_quality;

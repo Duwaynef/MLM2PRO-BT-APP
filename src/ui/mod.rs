@@ -5844,6 +5844,22 @@ mod tests {
             self.ctx.update_settings(|s| {
                 s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
             });
+            // The experimental ball position video, as an armed unit over
+            // the V3 LAN link waiting for a ball leaves it open: every
+            // window test draws it too.
+            use crate::launch_monitor::mlm::mlm2pro::Mlm2ProView;
+            self.ctx.update_settings(|s| {
+                s.monitors.mlm2pro.show_ball_position_video = true;
+            });
+            self.ctx.update_ui(|ui| {
+                ui.mlm2pro_mut().v3_lan_connected = true;
+                ui.ball_wait = crate::launch_monitor::BallWait {
+                    armed: true,
+                    processing: false,
+                    ball: crate::launch_monitor::BallState::Missing,
+                    spot: None,
+                };
+            });
             let state = self.ctx.snapshot();
             let cx = MonitorUiContext {
                 ctx: &self.ctx,
@@ -11461,6 +11477,15 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 crate::launch_monitor::LaunchMonitorKind::Mlm2xPro,
             ] {
                 test.ctx.update_settings(|s| s.monitors.active_monitor = kind);
+                // The XPRO over the V3 LAN link: the state the LAN
+                // connection adds must not grow the card's grid either.
+                {
+                    use crate::launch_monitor::mlm::mlm2pro::Mlm2ProView;
+                    test.ctx.update_ui(|ui| {
+                        ui.mlm2pro_mut().v3_lan_connected =
+                            kind == crate::launch_monitor::LaunchMonitorKind::Mlm2xPro;
+                    });
+                }
             for width in [960.0, 1100.0, 1280.0, 1600.0, 1920.0] {
                 for height in [560.0, 720.0] {
                     for phase in phases {

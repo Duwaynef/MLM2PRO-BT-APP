@@ -35,6 +35,15 @@ pub struct Mlm2ProSettings {
     /// Never close it because the ball is ready (a shot, disarm or
     /// disconnect still closes it).
     pub ball_video_stay_open: bool,
+    /// Air pressure in hPa and temperature in °C (FW 6 V3 session info).
+    pub barometer: f64,
+    pub temperature: f64,
+    /// Tell the unit which club the simulator has selected (FW 6 V3).
+    pub send_club_selection: bool,
+    /// Seconds until the unit sleeps and switches off (FW 6 V3). Zero for
+    /// either leaves the unit's own times.
+    pub sleep_seconds: u32,
+    pub turn_off_seconds: u32,
     #[serde(flatten)]
     pub native_wifi: NativeWifiSettings,
     #[serde(flatten)]
@@ -44,7 +53,7 @@ pub struct Mlm2ProSettings {
 }
 
 /// A close delay outside its range or not a number is the default.
-fn close_delay_or_default<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+pub(crate) fn close_delay_or_default<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(match value.as_f64() {
         Some(v) if (0.0..=MAX_BALL_VIDEO_CLOSE_DELAY).contains(&v) => v,
@@ -79,6 +88,11 @@ impl Default for Mlm2ProSettings {
             ball_video_window: SavedPlace::default(),
             ball_video_close_delay: DEFAULT_BALL_VIDEO_CLOSE_DELAY,
             ball_video_stay_open: false,
+            barometer: crate::launch_monitor::mlm::ids::DEFAULT_BAROMETER_HPA,
+            temperature: crate::launch_monitor::mlm::ids::DEFAULT_TEMPERATURE_C,
+            send_club_selection: true,
+            sleep_seconds: 0,
+            turn_off_seconds: 0,
             native_wifi: NativeWifiSettings::default(),
             web_api: WebApiSettings::default(),
             usb: UsbSettings::default(),
@@ -101,6 +115,11 @@ impl Mlm2ProSettings {
         self.show_ball_position_video = draft.show_ball_position_video;
         self.ball_video_close_delay = draft.ball_video_close_delay;
         self.ball_video_stay_open = draft.ball_video_stay_open;
+        self.barometer = draft.barometer;
+        self.temperature = draft.temperature;
+        self.send_club_selection = draft.send_club_selection;
+        self.sleep_seconds = draft.sleep_seconds;
+        self.turn_off_seconds = draft.turn_off_seconds;
         // Native Wi-Fi (preserve link_cache)
         self.native_wifi.wifi_mode = draft.native_wifi.wifi_mode;
         self.native_wifi.wifi_ssid = draft.native_wifi.wifi_ssid.clone();
@@ -361,5 +380,49 @@ mod tests {
             assert_eq!(settings.algo_mode, stored, "the stored value is kept");
             assert_eq!(tracking_mode(settings.algo_mode), 0);
         }
+    }
+
+    #[test]
+    fn fw6_keys_round_trip_merge_and_restore() {
+        let mut live = Mlm2ProSettings::default();
+        assert_eq!(live.barometer, 1013.25);
+        assert_eq!(live.temperature, 21.0);
+        assert!(live.send_club_selection);
+        assert_eq!(live.sleep_seconds, 0);
+        assert_eq!(live.turn_off_seconds, 0);
+
+        let mut draft = live.clone();
+        draft.barometer = 995.0;
+        draft.temperature = 14.5;
+        draft.send_club_selection = false;
+        draft.sleep_seconds = 300;
+        draft.turn_off_seconds = 600;
+        draft.show_ball_position_video = true;
+        draft.ball_video_close_delay = 3.5;
+        draft.ball_video_stay_open = true;
+
+        let json = serde_json::to_value(&draft).unwrap();
+        let back: Mlm2ProSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(back, draft);
+
+        live.merge_draft(&draft);
+        assert_eq!(live.barometer, 995.0);
+        assert_eq!(live.temperature, 14.5);
+        assert!(!live.send_club_selection);
+        assert_eq!(live.sleep_seconds, 300);
+        assert_eq!(live.turn_off_seconds, 600);
+        assert!(live.show_ball_position_video);
+        assert_eq!(live.ball_video_close_delay, 3.5);
+        assert!(live.ball_video_stay_open);
+
+        let restored = live.restored_defaults();
+        assert_eq!(restored.barometer, 1013.25);
+        assert_eq!(restored.temperature, 21.0);
+        assert!(restored.send_club_selection);
+        assert_eq!(restored.sleep_seconds, 0);
+        assert_eq!(restored.turn_off_seconds, 0);
+        assert!(!restored.show_ball_position_video);
+        assert_eq!(restored.ball_video_close_delay, DEFAULT_BALL_VIDEO_CLOSE_DELAY);
+        assert!(!restored.ball_video_stay_open);
     }
 }
