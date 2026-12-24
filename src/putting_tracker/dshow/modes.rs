@@ -116,6 +116,9 @@ pub fn pick(modes: &[Mode], request: Request) -> Option<usize> {
 }
 
 /// Why a capability the camera reported did not become a usable mode.
+/// There is no reason for the frame period: a period the driver does not
+/// really report is accepted at the assumed 30 fps ([`effective_interval`]),
+/// so no skip names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapSkip {
     /// The major type is not `MEDIATYPE_Video`.
@@ -128,8 +131,6 @@ pub enum CapSkip {
     BadHeader,
     /// The size is zero or negative.
     ZeroSize,
-    /// The frame period is not usable (`<= 0`).
-    Interval,
 }
 
 impl CapSkip {
@@ -142,7 +143,6 @@ impl CapSkip {
             Self::NoFormat => "no format block",
             Self::BadHeader => "unreadable header",
             Self::ZeroSize => "zero size",
-            Self::Interval => "interval <= 0",
         }
     }
 }
@@ -539,14 +539,14 @@ mod tests {
                 Some(333_333),
                 Some(CapSkip::UnknownFourCc),
             ),
-            cap(0x4750_4a4d, 800, 600, Some(0), Some(CapSkip::Interval)),
+            cap(0x4750_4a4d, 800, 600, Some(0), Some(CapSkip::ZeroSize)),
         ];
         assert_eq!(
             describe_no_mode("CK00000001", &caps),
             "CK00000001 offers no usable mode (3 capabilities: \
              I420 640x480 @interval 333333 [unsupported format], \
              UYVY 1280x720 @interval 333333 [unsupported format], \
-             MJPG 800x600 @interval 0 [interval <= 0])"
+             MJPG 800x600 @interval 0 [zero size])"
         );
     }
 
@@ -559,7 +559,7 @@ mod tests {
                     640,
                     480,
                     Some(333_333),
-                    Some(CapSkip::Interval),
+                    Some(CapSkip::ZeroSize),
                 )
             })
             .collect();
