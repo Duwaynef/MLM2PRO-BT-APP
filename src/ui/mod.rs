@@ -9777,7 +9777,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             ("General", &["Updates", "Startup & tray", "Settings file", "Phone remote"]),
             ("Simulator", &["Connection", "Connector relay", "Launching"]),
             ("Launch Monitor", &["Device", "Connection", "Wi-Fi Setup", "Third-Party Authorization"]),
-            ("Putting", &["Putting"]),
+            ("Webcam Putting", &["Webcam Putting"]),
             ("Shots & Storage", &["Saving & keeping shots"]),
             ("Replay & Videos", &["Replay window", "Popup", "Overlays", "Shot Videos", "Video hardware"]),
             ("Last Shot Window", &["Last Shot window"]),

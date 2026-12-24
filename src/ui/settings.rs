@@ -61,7 +61,7 @@ impl Page {
             Self::General => "General",
             Self::Simulator => "Simulator",
             Self::LaunchMonitor => "Launch Monitor",
-            Self::Putting => "Putting",
+            Self::Putting => "Webcam Putting",
             Self::ShotsStorage => "Shots & Storage",
             Self::Replay => "Replay & Videos",
             Self::LastShot => "Last Shot Window",
@@ -221,9 +221,14 @@ impl Page {
                 ui,
                 app,
                 |ui, app| {
-                    card(ui, app, state, "Putting", CardOpts::default(), |ui, app| {
-                        render_putting_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Webcam Putting",
+                        CardOpts::default(),
+                        |ui, app| render_putting_card(app, ui, state),
+                    );
                 },
                 |ui, app| {
                     // The external app's settings only apply while the
