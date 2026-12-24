@@ -1,15 +1,15 @@
 //! Alignment video overlay painting: RS/GS dashed hitting-area rings, vertical
-//! centre lines, and the Ball Placement legend bar (Impact Vision). The Shot
-//! Vision tile draws its centre line only: the Ball/Club Data boxes and their
-//! two round toggles are gone for good, in every state.
+//! centre lines, and the Ball Placement legend bar. When Ball Placement is off,
+//! both tiles draw their centre line only; the old round Ball/Club Data toggles
+//! stay gone.
 
 use crate::launch_monitor::mlm2pro::alignment::{
-    dash_intervals, gs_box_segments, gs_center_line_x, gs_narrow_segments, rs_center_line_x,
-    BallPositionSample, SensorSegment, CENTER_LINE_COLOR, GS_BOX_COLOR,
-    GS_BOX_COLOR_NARROW, GS_BOX_DASH_OFF, GS_BOX_DASH_ON, GS_BOX_DASH_PHASE, GS_BOX_STROKE_DP,
-    GS_CENTER_LINE_ALPHA, GS_CENTER_STROKE_DP, GS_SENSOR_H, GS_SENSOR_W, LEGEND_BALL_DATA,
-    LEGEND_BALL_DOT, LEGEND_BAR_BG, LEGEND_CLUB_DATA, LEGEND_CLUB_DOT, RS_CENTER_STROKE_DP,
-    RS_SENSOR_H, RS_SENSOR_W,
+    dash_intervals, gs_box_segments, gs_center_line_x, gs_narrow_segments, rs_box_segments,
+    rs_center_line_x, BallPositionSample, BoxUIState, SensorSegment, CENTER_LINE_COLOR,
+    GS_BOX_COLOR, GS_BOX_COLOR_NARROW, GS_BOX_DASH_OFF, GS_BOX_DASH_ON, GS_BOX_DASH_PHASE,
+    GS_BOX_STROKE_DP, GS_CENTER_LINE_ALPHA, GS_CENTER_STROKE_DP, GS_SENSOR_H, GS_SENSOR_W,
+    LEGEND_BALL_DATA, LEGEND_BALL_DOT, LEGEND_BAR_BG, LEGEND_CLUB_DATA, LEGEND_CLUB_DOT,
+    RS_CENTER_STROKE_DP, RS_SENSOR_H, RS_SENSOR_W,
 };
 use crate::ui::theme;
 use eframe::egui;
@@ -26,8 +26,7 @@ pub(crate) struct TileOverlay<'a> {
     pub camera: u8,
     /// Draw the vertical centre line.
     pub center_line: bool,
-    /// Ball Placement mode: draw the hitting-area rings, plus the legend bar
-    /// (GS) or the Ball/Club Data toggles (RS).
+    /// Ball Placement mode: draw the hitting-area rings and the legend bar.
     pub ball_placement: bool,
 }
 
@@ -95,14 +94,42 @@ fn centre_line(
     painter.line_segment([a, b], egui::Stroke::new(width, color));
 }
 
-/// RS overlay: the opaque white 2pt centre line at `(rx4+rx3)/2`. The Ball/Club
-/// Data boxes and their two round toggles are gone for good: the selection is
-/// not painted over the camera, in any state.
+/// RS overlay: when Ball Placement is on, paint the outer Ball Data ring
+/// (`rx/ry`) and narrow Club Data ring (`narrowrx/narrowry`) using the same
+/// colours and dash tokens as the GS tile, plus the opaque white 2pt centre
+/// line at `(rx4+rx3)/2`. When Ball Placement is off, draw the centre line
+/// only.
 pub(super) fn paint_rs_overlay(painter: &egui::Painter, img: egui::Rect, ov: &TileOverlay<'_>) {
     let s = ov.sample;
     let sw = (RS_SENSOR_W, RS_SENSOR_H);
     if !s.rs_present {
         return;
+    }
+    if ov.ball_placement {
+        if let Some(segs) = rs_box_segments(s, BoxUIState::BallAreaActive) {
+            let style = DashStyle {
+                on: GS_BOX_DASH_ON,
+                off: GS_BOX_DASH_OFF,
+                phase: GS_BOX_DASH_PHASE,
+                width: GS_BOX_STROKE_DP,
+                color: rgb(GS_BOX_COLOR),
+            };
+            for seg in segs {
+                dashed_sensor_segment(painter, img, sw, seg, style);
+            }
+        }
+        if let Some(segs) = rs_box_segments(s, BoxUIState::ClubAreaActive) {
+            let style = DashStyle {
+                on: GS_BOX_DASH_ON,
+                off: GS_BOX_DASH_OFF,
+                phase: GS_BOX_DASH_PHASE,
+                width: GS_BOX_STROKE_DP,
+                color: rgb(GS_BOX_COLOR_NARROW),
+            };
+            for seg in segs {
+                dashed_sensor_segment(painter, img, sw, seg, style);
+            }
+        }
     }
     if ov.center_line {
         centre_line(
@@ -208,7 +235,7 @@ pub(super) fn paint_legend_bar(ui: &egui::Ui, video: egui::Rect) {
 mod tests {
     use super::super::layout::rs_view_rect;
     use super::*;
-    use crate::launch_monitor::mlm2pro::alignment::{rs_box_segments, BoxUIState, CAMERA_RS};
+    use crate::launch_monitor::mlm2pro::alignment::{parse_ball_position_sample, CAMERA_RS};
 
     #[test]
     fn sensor_to_view_is_linear_scale() {
@@ -238,14 +265,17 @@ mod tests {
     }
 
     /// Paint one RS overlay into a pass and hand back every shape it drew.
-    fn rs_shapes(sample: &BallPositionSample, ball_placement: bool) -> Vec<egui::Shape> {
+    fn rs_shapes(
+        sample: &BallPositionSample,
+        img: egui::Rect,
+        ball_placement: bool,
+    ) -> Vec<egui::Shape> {
         let ov = TileOverlay {
             sample,
             camera: CAMERA_RS,
             center_line: true,
             ball_placement,
         };
-        let img = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 600.0));
         let ctx = egui::Context::default();
         let out = ctx.run(
             egui::RawInput {
@@ -269,42 +299,83 @@ mod tests {
             .collect()
     }
 
-    /// A known `9053` sample: the RS centre line lands exactly where preview
-    /// 14 put it — `(rx4+rx3)/2` in sensor space, linearly mapped onto the
-    /// view — and the tile draws that line and nothing else, with Ball
-    /// Placement on or off: the boxes and the round toggles are gone.
+    /// With Ball Placement off, the RS tile draws only the centre line at
+    /// `(rx4+rx3)/2`. With Ball Placement on, it paints the hitting-area ring
+    /// segments inside the tile alongside the centre line, for both FW4 and
+    /// FW6 `9053` scales.
     #[test]
-    fn the_rs_tile_draws_only_preview_14s_centre_line() {
-        let sample = BallPositionSample {
-            rs: [(100, 100), (200, 100), (600, 300), (900, 300)],
-            rs_present: true,
-            ..Default::default()
-        };
-        // Preview 14: x = (rx4 + rx3) / 2 = (900 + 600) / 2 = 750 of 1536,
-        // linearly scaled onto the 300pt-wide view: 146.484375.
-        let golden = 750.0 / 1536.0 * 300.0;
-        for ball_placement in [false, true] {
-            let shapes = rs_shapes(&sample, ball_placement);
+    fn rs_tile_draws_centre_line_off_and_ring_inside_tile_on_for_fw4_and_fw6() {
+        const FW4_9053: &str = r#"{"Data":{"evtID":9053,"gsrx1":379,"gsrx2":102,"gsrx3":128,"gsrx4":351,"gsry1":584,"gsry2":585,"gsry3":494,"gsry4":493,"narrowrx1":1017,"narrowrx2":942,"narrowrx3":945,"narrowrx4":1010,"narrowry1":1104,"narrowry2":1104,"narrowry3":1085,"narrowry4":1084,"rx1":1022,"rx2":912,"rx3":923,"rx4":1010,"ry1":1120,"ry2":1121,"ry3":1085,"ry4":1084,"tiltAngleStatus":"OK","x1":967,"x2":967,"y1":1120,"y2":1085}}"#;
+        const FW6_9053: &str = r#"{"Data":{"alignX1":239,"alignX2":239,"alignY1":485,"alignY2":426,"evtID":9053,"gsNarrowrx1":363,"gsNarrowrx2":177,"gsNarrowrx3":186,"gsNarrowrx4":344,"gsNarrowry1":485,"gsNarrowry2":485,"gsNarrowry3":426,"gsNarrowry4":426,"gsrx1":383,"gsrx2":96,"gsrx3":134,"gsrx4":344,"gsry1":546,"gsry2":546,"gsry3":426,"gsry4":426,"narrowrx1":536,"narrowrx2":499,"narrowrx3":501,"narrowrx4":532,"narrowry1":529,"narrowry2":529,"narrowry3":517,"narrowry4":517,"rx1":540,"rx2":483,"rx3":491,"rx4":532,"ry1":541,"ry2":541,"ry3":517,"ry4":517,"tiltAngleStatus":"OK","tiltAngleStatusScore":-0.078,"tiltMaxLineY":540,"tiltMinLineY":440}}"#;
+
+        let tile = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 400.0));
+        for (label, json) in [("FW4", FW4_9053), ("FW6", FW6_9053)] {
+            let v: serde_json::Value = serde_json::from_str(json).unwrap();
+            let sample = parse_ball_position_sample(&v).expect(label);
+            let img = rs_view_rect(tile, sample.x1, sample.x2);
+            let cx = rs_center_line_x(&sample);
+            let golden = img.min.x + cx as f32 / RS_SENSOR_W as f32 * img.width();
+
+            // Off: centre line only.
+            let off_shapes = rs_shapes(&sample, img, false);
             assert_eq!(
-                shapes.len(),
+                off_shapes.len(),
                 1,
-                "ball_placement={ball_placement}: the RS overlay drew {:?}, it must be the centre line alone",
-                shapes.len()
+                "{label} off: expected centre line alone, got {}",
+                off_shapes.len()
             );
-            match &shapes[0] {
+            match &off_shapes[0] {
                 egui::Shape::LineSegment { points, .. } => {
                     assert!(
                         (points[0].x - golden).abs() < 1e-3
                             && (points[1].x - golden).abs() < 1e-3,
-                        "the centre line is at {points:?}, preview 14 puts it at {golden}"
+                        "{label} off: centre line at {points:?}, expected {golden}"
                     );
                     assert!(
-                        points[0].y <= 0.0 && points[1].y >= 600.0,
-                        "the line spans the view: {points:?}"
+                        points[0].y <= img.min.y && points[1].y >= img.max.y,
+                        "{label} off: centre line does not span the view: {points:?}"
                     );
                 }
-                other => panic!("the RS overlay drew {other:?}, not a centre line"),
+                other => panic!("{label} off: drew {other:?}, not a centre line"),
             }
+
+            // On: ring segments present and inside the tile, plus the centre line.
+            let on_shapes = rs_shapes(&sample, img, true);
+            assert!(
+                on_shapes.len() > 1,
+                "{label} on: expected ring segments plus centre line, got {}",
+                on_shapes.len()
+            );
+            let mut saw_centre = false;
+            let mut ring_count = 0usize;
+            for shape in &on_shapes {
+                let egui::Shape::LineSegment { points, stroke } = shape else {
+                    panic!("{label} on: unexpected shape {shape:?}");
+                };
+                if (points[0].x - golden).abs() < 1e-3
+                    && (points[1].x - golden).abs() < 1e-3
+                    && points[0].y <= img.min.y
+                    && points[1].y >= img.max.y
+                {
+                    saw_centre = true;
+                } else {
+                    ring_count += 1;
+                    assert!(
+                        stroke.color == rgb(GS_BOX_COLOR)
+                            || stroke.color == rgb(GS_BOX_COLOR_NARROW),
+                        "{label} on: ring stroke {:?} does not match GS ring colours",
+                        stroke.color
+                    );
+                    for p in points {
+                        assert!(
+                            tile.contains(*p),
+                            "{label} on: ring point {p:?} outside tile {tile:?}"
+                        );
+                    }
+                }
+            }
+            assert!(saw_centre, "{label} on: missing centre line");
+            assert!(ring_count > 0, "{label} on: missing ring segments");
         }
     }
 

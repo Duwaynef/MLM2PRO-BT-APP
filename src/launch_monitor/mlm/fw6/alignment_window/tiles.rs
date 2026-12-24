@@ -21,8 +21,7 @@ use eframe::egui;
 pub(super) struct TilesLayout {
     /// Draw the centre line (`Settings.json` key `video.alignment_overlay_enabled`).
     pub center_line: bool,
-    /// Ball Placement mode: hitting-area rings plus the legend (Impact Vision)
-    /// or the Ball/Club Data toggles (Shot Vision).
+    /// Ball Placement mode: hitting-area rings plus the legend bar.
     pub ball_placement: bool,
 }
 
@@ -183,11 +182,11 @@ fn video_tile(
                 let visible = img.intersect(stage);
                 if ov.camera == CAMERA_GS {
                     paint_gs_overlay(&clipped, img, ov);
-                    if ov.ball_placement && visible.width() > 0.0 {
-                        paint_legend_bar(ui, visible);
-                    }
                 } else {
                     paint_rs_overlay(&clipped, img, ov);
+                }
+                if ov.ball_placement && visible.width() > 0.0 {
+                    paint_legend_bar(ui, visible);
                 }
             },
         );

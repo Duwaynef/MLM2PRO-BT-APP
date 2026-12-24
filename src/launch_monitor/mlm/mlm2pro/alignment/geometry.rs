@@ -2,10 +2,10 @@
 //! generation, RS player-pan centering math, and overlay paint constants.
 //!
 //! * RS overlay: sensor space 1536×1440; ball-area box = dashed ring
-//!   rx3→rx4→rx1→rx2→rx3 in #FFFF00, club-area box = same ring on
-//!   `narrowrx/narrowry` in #FF6C21; dash {10,10} phase 1.5, stroke 3pt;
-//!   centre line x = (rx4 + rx3) / 2 (integer division), opaque white, stroke
-//!   2pt, full view height. Drawn without the rings while Ball Placement is off.
+//!   rx3→rx4→rx1→rx2→rx3 (painted with the GS ring tokens when Ball Placement
+//!   is on), club-area box = same ring on `narrowrx/narrowry`; centre line
+//!   x = (rx4 + rx3) / 2 (integer division), opaque white, stroke 2pt, full
+//!   view height. Drawn without the rings while Ball Placement is off.
 //! * GS overlay: sensor space 480×640; outer box = 4 dashed segments with
 //!   ±5 sensor-unit corner offsets in #FCD34D, dash {15,15} phase 0, stroke
 //!   2pt; gsNarrow box = plain ring in #FF6C21; centre line x = (gsrx1 + gsrx2)
@@ -24,9 +24,6 @@ use super::tilt::extract_raw_tilt_fields;
 pub enum BoxUIState {
     #[default]
     BallAreaActive,
-    /// Kept with the state: the wizard still names a ring, but nothing paints
-    /// it any more, so only the tests construct it.
-    #[allow(dead_code)]
     ClubAreaActive,
 }
 
@@ -229,10 +226,7 @@ pub fn gs_center_line_x(sample: &BallPositionSample) -> Option<i32> {
 
 /// RS hitting-area ring: closed dashed ring `rx3→rx4→rx1→rx2→rx3` (Ball:
 /// `rx/ry`; Club: `narrowrx/narrowry`). Returns `None` when the wire carried
-/// no quad for the requested state. Nothing paints this ring any more — the
-/// Ball/Club Data boxes left with the toggles — but the wire geometry stays,
-/// tested, as the protocol record.
-#[allow(dead_code)]
+/// no quad for the requested state.
 pub fn rs_box_segments(
     sample: &BallPositionSample,
     state: BoxUIState,
