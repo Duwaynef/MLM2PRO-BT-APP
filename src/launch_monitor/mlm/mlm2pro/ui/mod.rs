@@ -85,6 +85,8 @@ pub struct Mlm2ProPanel {
     /// The connection mode the Settings page last showed, so the bridge
     /// window opens when the mode becomes USB, whichever way it got there.
     last_mode: Option<ConnectionMode>,
+    /// Shared Windows "Remove Old MLM Pairings" button and confirm modal.
+    old_pairings: fw6::old_pairings::OldPairingsUi,
     /// The shell draws the pages inside the main window (every layout but
     /// Classic).
     embedded: bool,
@@ -499,7 +501,9 @@ impl MonitorUiPanel for Mlm2ProPanel {
         if connected_unit::show_if_connected(ui, cx) {
             ui.add_space(4.0);
         }
-        fw6::settings_ui::advanced_rows(ui, cx, V3Identity::Mlm2Pro, draft, edit)
+        let dirty = fw6::settings_ui::advanced_rows(ui, cx, V3Identity::Mlm2Pro, draft, edit);
+        self.old_pairings.show(ui, cx);
+        dirty
     }
 
     fn connection_options(
@@ -574,6 +578,7 @@ impl MonitorUiPanel for Mlm2ProPanel {
                 self.usb_bridge_prompt = None;
             }
         }
+        self.old_pairings.window(egui_ctx, cx);
         // The camera is the Alignment window's while that is open.
         self.ball_video.show(egui_ctx, cx, self.show_alignment);
         if !self.show_alignment {

@@ -21,6 +21,8 @@ Most problems have a quick fix. Find your symptom below and work through the ste
 
 **First-time pairing problems (Bluetooth Only mode)**
 
+On **Windows**, if you previously used another MLM app or an older unit, disconnect first and click **Remove Old MLM Pairings** in **Settings** -> **Launch Monitor** to clear stale Bluetooth pairings starting with `MLM2` (`MLM2_BT_...`, `MLM2-...`, `MLM2XPRO...`). If you prefer to do it by hand (or on macOS/Linux):
+
 1. Close the app.
 2. In your computer's Bluetooth settings, **remove / forget** the MLM2PRO.
 3. Turn Bluetooth **off and on** again.

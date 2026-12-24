@@ -20,6 +20,56 @@ pub const PAIR_HINT: &str =
     "pair this unit in Windows Bluetooth settings (Settings > Bluetooth & devices > Add device), \
      then connect again";
 
+/// Prefix matched (case-insensitively) when enumerating old MLM Bluetooth
+/// pairings for manual removal. Only a leading prefix match counts — for
+/// example `MLM2_BT_123`, `MLM2-ABC` and `MLM2XPRO-1` match, while
+/// `"My MLM2 speaker"` does not — so unrelated devices are never touched.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const MLM_PAIRING_PREFIX: &str = "MLM2";
+
+/// Whether a Bluetooth device name starts with [`MLM_PAIRING_PREFIX`]
+/// (case-insensitive ASCII). Non-prefix matches (e.g. `"My MLM2 speaker"`)
+/// return `false` so unrelated Bluetooth devices are never unpaired.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_mlm_pairing_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed
+        .get(..MLM_PAIRING_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MLM_PAIRING_PREFIX))
+}
+
+/// Outcome of attempting to remove one paired MLM Bluetooth device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpairEntry {
+    /// Device display name only (never its Bluetooth/MAC address or ID).
+    pub name: String,
+    /// `Ok(())` when removed (or already unpaired); `Err(reason)` otherwise.
+    pub outcome: Result<(), String>,
+}
+
+/// Aggregated result of enumerating and unpairing old MLM Bluetooth devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnpairBatchResult {
+    pub entries: Vec<UnpairEntry>,
+    /// Set if enumerating paired devices failed (e.g. Bluetooth radio off).
+    pub enumeration_error: Option<String>,
+}
+
+impl UnpairBatchResult {
+    /// Number of devices successfully removed (or already unpaired).
+    pub fn removed_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.outcome.is_ok()).count()
+    }
+
+    /// Devices that could not be removed, with their failure reasons.
+    pub fn failed_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries.iter().filter_map(|e| match &e.outcome {
+            Ok(()) => None,
+            Err(reason) => Some((e.name.as_str(), reason.as_str())),
+        })
+    }
+}
+
 /// Whether a GATT error text says the attribute needs an encrypted (paired)
 /// link: the Windows `E_BLUETOOTH_ATT_INSUFFICIENT_ENCRYPTION` code or its
 /// English message, case-insensitively.
@@ -74,6 +124,72 @@ pub fn unpair_ble_device_blocking(mac: [u8; 6]) -> Result<bool, String> {
     windows_pair::unpair_blocking(mac, PAIR_TIMEOUT)
 }
 
+/// Enumerate paired Bluetooth LE and classic devices whose name starts with
+/// [`MLM_PAIRING_PREFIX`] (case-insensitive) and unpair each on Windows.
+/// Other Bluetooth devices are never touched.
+#[cfg(target_os = "windows")]
+pub fn unpair_all_mlm_blocking() -> UnpairBatchResult {
+    windows_pair::unpair_all_mlm_blocking(PAIR_TIMEOUT)
+}
+
+/// Off Windows, bulk pairing removal is not supported (macOS provides no API
+/// to remove pairings programmatically).
+#[cfg(not(target_os = "windows"))]
+pub fn unpair_all_mlm_blocking() -> UnpairBatchResult {
+    UnpairBatchResult {
+        entries: Vec::new(),
+        enumeration_error: Some(
+            "removing Bluetooth pairings is only supported on Windows".to_string(),
+        ),
+    }
+}
+
+/// Run [`unpair_all_mlm_blocking`] on a background thread wrapped in
+/// [`crate::crash::guard`], logging each device removal by name only (never
+/// MAC/address), and call `on_done` when the result is sent.
+pub fn spawn_unpair_all_mlm(
+    logger: crate::logger::AppLogger,
+    on_done: impl FnOnce() + Send + 'static,
+) -> std::sync::mpsc::Receiver<UnpairBatchResult> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawn = std::thread::Builder::new()
+        .name("unpair-mlm".to_string())
+        .spawn(move || {
+            let result = match crate::crash::guard(unpair_all_mlm_blocking) {
+                Ok(r) => r,
+                Err(_) => UnpairBatchResult {
+                    entries: Vec::new(),
+                    enumeration_error: Some(
+                        "removing Bluetooth pairings failed unexpectedly".to_string(),
+                    ),
+                },
+            };
+            for entry in &result.entries {
+                match &entry.outcome {
+                    Ok(()) => logger.info(format!(
+                        "BLE: removed old Windows pairing for \"{}\"",
+                        entry.name
+                    )),
+                    Err(reason) => logger.warn(format!(
+                        "BLE: failed to remove Windows pairing for \"{}\": {reason}",
+                        entry.name
+                    )),
+                }
+            }
+            if let Some(err) = &result.enumeration_error {
+                logger.warn(format!("BLE: enumerating Windows pairings failed: {err}"));
+            }
+            let _ = tx.send(result);
+            on_done();
+        });
+    if let Err(e) = spawn {
+        // Thread never started: send an error directly on a new channel? We
+        // already moved `tx`, so log; the receiver disconnects and UI recovers.
+        eprintln!("unpair-mlm thread failed to start: {e}");
+    }
+    rx
+}
+
 /// Pairing on demand is only needed (and only implemented) on Windows.
 #[cfg(not(target_os = "windows"))]
 pub async fn pair_ble_device(_mac: [u8; 6]) -> Result<PairOutcome, String> {
@@ -88,13 +204,14 @@ pub(super) fn address_u64(mac: [u8; 6]) -> u64 {
 
 #[cfg(target_os = "windows")]
 pub(super) mod windows_pair {
-    use super::{address_u64, PairOutcome};
+    use super::{address_u64, is_mlm_pairing_name, PairOutcome, UnpairBatchResult, UnpairEntry};
+    use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
-    use windows::Devices::Bluetooth::BluetoothLEDevice;
+    use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
     use windows::Devices::Enumeration::{
-        DeviceInformationCustomPairing, DevicePairingKinds, DevicePairingProtectionLevel,
-        DevicePairingRequestedEventArgs, DevicePairingResult, DevicePairingResultStatus,
-        DeviceUnpairingResultStatus,
+        DeviceInformation, DeviceInformationCustomPairing, DevicePairingKinds,
+        DevicePairingProtectionLevel, DevicePairingRequestedEventArgs, DevicePairingResult,
+        DevicePairingResultStatus, DeviceUnpairingResultStatus,
     };
     use windows::Foundation::TypedEventHandler;
     use windows_future::{AsyncStatus, IAsyncOperation};
@@ -206,6 +323,87 @@ pub(super) mod windows_pair {
         }
     }
 
+    /// Enumerate paired Bluetooth LE and classic devices whose name starts
+    /// with `MLM2` (case-insensitive) and unpair each one. Other devices are
+    /// never touched. Deduplicates by WinRT device ID so a dual-mode entry is
+    /// only unpaired once.
+    pub fn unpair_all_mlm_blocking(limit: Duration) -> UnpairBatchResult {
+        let deadline = Instant::now() + limit;
+        let mut out = UnpairBatchResult::default();
+        let mut seen_ids = BTreeSet::<String>::new();
+        let selectors = [
+            (
+                "Bluetooth LE",
+                BluetoothLEDevice::GetDeviceSelectorFromPairingState(true),
+            ),
+            (
+                "Bluetooth Classic",
+                BluetoothDevice::GetDeviceSelectorFromPairingState(true),
+            ),
+        ];
+
+        let mut errors = Vec::new();
+        for (kind, selector_res) in selectors {
+            let selector = match selector_res {
+                Ok(s) => s,
+                Err(e) => {
+                    errors.push(format!("{kind} selector: {e}"));
+                    continue;
+                }
+            };
+            let devices = match DeviceInformation::FindAllAsyncAqsFilter(&selector)
+                .map_err(|e| format!("{kind} device lookup: {e}"))
+                .and_then(|op| wait(op, deadline, &format!("{kind} device lookup")))
+            {
+                Ok(list) => list,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+            for info in devices {
+                let name = info.Name().map(|h| h.to_string()).unwrap_or_default();
+                if !is_mlm_pairing_name(&name) {
+                    continue;
+                }
+                let id = info.Id().map(|h| h.to_string()).unwrap_or_default();
+                if !id.is_empty() && !seen_ids.insert(id) {
+                    continue;
+                }
+                let outcome = match info.Pairing() {
+                    Ok(pairing) => {
+                        if !pairing.IsPaired().unwrap_or(false) {
+                            Ok(())
+                        } else {
+                            pairing
+                                .UnpairAsync()
+                                .map_err(|e| format!("unpair request: {e}"))
+                                .and_then(|op| wait(op, deadline, "unpairing"))
+                                .and_then(|result| {
+                                    match result
+                                        .Status()
+                                        .map_err(|e| format!("unpair status: {e}"))?
+                                    {
+                                        DeviceUnpairingResultStatus::Unpaired
+                                        | DeviceUnpairingResultStatus::AlreadyUnpaired => Ok(()),
+                                        other => {
+                                            Err(format!("unpairing failed (status {})", other.0))
+                                        }
+                                    }
+                                })
+                        }
+                    }
+                    Err(e) => Err(format!("pairing information: {e}")),
+                };
+                out.entries.push(UnpairEntry { name, outcome });
+            }
+        }
+        if !errors.is_empty() {
+            out.enumeration_error = Some(errors.join("; "));
+        }
+        out
+    }
+
     pub fn pair_blocking(mac: [u8; 6], limit: Duration) -> Result<PairOutcome, String> {
         let deadline = Instant::now() + limit;
         let device = BluetoothLEDevice::FromBluetoothAddressAsync(address_u64(mac))
@@ -274,5 +472,21 @@ mod tests {
     fn pairing_is_unsupported_off_windows() {
         let result = futures::executor::block_on(pair_ble_device([1, 2, 3, 4, 5, 6]));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn mlm_pairing_name_matches_only_prefix_case_insensitively() {
+        assert!(is_mlm_pairing_name("MLM2_BT_123"));
+        assert!(is_mlm_pairing_name("MLM2-ABC"));
+        assert!(is_mlm_pairing_name("MLM2XPRO-1"));
+        assert!(is_mlm_pairing_name("mlm2-lowercase"));
+        assert!(is_mlm_pairing_name("  MLM2_BT_999  "));
+
+        assert!(!is_mlm_pairing_name("My MLM2 speaker"));
+        assert!(!is_mlm_pairing_name("Headphones"));
+        assert!(!is_mlm_pairing_name("MLM"));
+        assert!(!is_mlm_pairing_name(""));
+        // Leading multi-byte UTF-8 must not panic on slicing.
+        assert!(!is_mlm_pairing_name("éMLM2-123"));
     }
 }

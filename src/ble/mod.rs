@@ -14,7 +14,12 @@ mod scan;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod win_diag;
 
-pub use bond::{pair_ble_device, requires_encryption, PairOutcome, PAIR_HINT};
+#[allow(unused_imports)]
+pub use bond::{
+    is_mlm_pairing_name, pair_ble_device, requires_encryption, spawn_unpair_all_mlm,
+    unpair_all_mlm_blocking, PairOutcome, UnpairBatchResult, UnpairEntry, MLM_PAIRING_PREFIX,
+    PAIR_HINT,
+};
 #[allow(unused_imports)]
 pub use connect::{
     clear_bluez_cache, close_link, close_link_within, is_connected, is_service_discovery_timeout, open_link,

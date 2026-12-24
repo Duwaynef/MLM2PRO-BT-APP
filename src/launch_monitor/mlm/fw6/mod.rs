@@ -4,6 +4,7 @@
 
 pub mod alignment_window;
 pub mod ball_video;
+pub mod old_pairings;
 pub mod settings_ui;
 
 use crate::launch_monitor::mlm::v3::V3Identity;
