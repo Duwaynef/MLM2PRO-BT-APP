@@ -11,6 +11,8 @@
 
 #[cfg(any(target_os = "linux", test))]
 mod kiyo;
+#[cfg(test)]
+pub(crate) use kiyo::controls as kiyo_controls;
 #[cfg(target_os = "linux")]
 mod linux;
 

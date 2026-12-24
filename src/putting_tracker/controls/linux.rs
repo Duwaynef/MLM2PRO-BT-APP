@@ -409,9 +409,7 @@ impl ControlDevice for V4lDevice {
         let unit = self
             .kiyo_unit
             .ok_or_else(|| ControlError::Refused("this camera cannot store them".to_string()))?;
-        kiyo::SAVE
-            .into_iter()
-            .try_for_each(|command| self.send_to_kiyo(unit, command))
+        self.send_to_kiyo(unit, kiyo::SAVE)
     }
 
     fn connection(&self) -> String {

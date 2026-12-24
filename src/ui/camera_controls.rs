@@ -244,15 +244,17 @@ impl ControlGroup {
         "backlight_compensation",
         "power_line_frequency",
     ];
-    const FOCUS: [&str; 8] = [
+    const FOCUS: [&str; 10] = [
         "focus_automatic_continuous",
         "focus_absolute",
         "kiyo_ultra_focus_mode",
+        "kiyo_ultra_focus_lighting",
         "kiyo_ultra_focus_tracking",
         "zoom_absolute",
         "pan_absolute",
         "tilt_absolute",
         "kiyo_ultra_mirror",
+        "kiyo_ultra_lens_correction",
     ];
     const COLOR: [&str; 10] = [
         "white_balance_automatic",
@@ -411,6 +413,8 @@ mod tests {
             ("pan_absolute", Focus),
             ("horizontal_flip", Focus),
             ("kiyo_ultra_mirror", Focus),
+            ("kiyo_ultra_focus_lighting", Focus),
+            ("kiyo_ultra_lens_correction", Focus),
             ("white_balance_automatic", Color),
             ("sharpness", Color),
             ("hue", Color),
@@ -428,6 +432,65 @@ mod tests {
                 assert_eq!(ControlGroup::of(key), group, "{key}");
             }
         }
+    }
+
+    /// Opens a Kiyo Pro Ultra control's menu and picks `option` by clicking.
+    fn click_kiyo_option(key: &str, option: &str) -> Option<i64> {
+        let controls = crate::putting_tracker::kiyo_controls(&ControlValues::new(), false);
+        let control = controls.iter().find(|c| c.key == key).expect("the control");
+        let ctx = egui::Context::default();
+        let mut picked = None;
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    picked = picked.or(control_row(ui, control, None));
+                });
+            })
+        };
+        let text_pos = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        fn click(
+            frame: &mut impl FnMut(Vec<egui::Event>) -> egui::FullOutput,
+            pos: egui::Pos2,
+        ) -> egui::FullOutput {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+            frame(Vec::new())
+        }
+        let shown = frame(Vec::new());
+        let open = click(&mut frame, text_pos(&shown, "Not set").expect("the menu"));
+        click(&mut frame, text_pos(&open, option).expect("the option"));
+        drop(frame);
+        picked
+    }
+
+    #[test]
+    fn the_new_kiyo_settings_can_be_picked() {
+        assert_eq!(click_kiyo_option("kiyo_ultra_focus_lighting", "Stylized"), Some(1));
+        assert_eq!(click_kiyo_option("kiyo_ultra_focus_lighting", "Standard"), Some(0));
+        assert_eq!(click_kiyo_option("kiyo_ultra_lens_correction", "On"), Some(1));
+        assert_eq!(click_kiyo_option("kiyo_ultra_lens_correction", "Off"), Some(0));
     }
 
     #[test]

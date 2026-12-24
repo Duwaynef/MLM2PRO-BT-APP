@@ -29,6 +29,8 @@ pub use camera::{
 };
 pub use capture::{choose_mode, CameraMode};
 pub(crate) use capture::shrink_rgba_to;
+#[cfg(test)]
+pub(crate) use controls::kiyo_controls;
 pub use controls::{
     CameraControl, CameraControls, ControlKind, ControlState, ControlValues, AUTO_EXPOSURE,
     EXPOSURE_MANUAL,
