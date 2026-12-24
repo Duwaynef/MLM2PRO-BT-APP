@@ -171,6 +171,33 @@ The app recognises Pureplay by itself: a Pureplay program running on this comput
 
 Works with Pureplay. Shots sent through this app can't be used in Pureplay competitions or tournaments unless Pureplay confirms that in writing. Support for this connection comes from this app's project, not from Pureplay. Pureplay can withdraw its OK for this connection at any time; if it does, a later version removes Pureplay support.
 
+## Simulator program path
+
+Settings -> Simulator's **Launching** card holds the program that **Start Simulator**
+launches (the **Simulator Program Path** row). Four things about it:
+
+- **Each simulator remembers its own program path.** Pick the simulator first, then
+  **Browse**: the path you pick is stored for the choice in force, and switching the
+  choice shows that choice's saved path. Browsing under Auto or Custom keeps no memory
+  of its own, so pick the simulator before browsing.
+- Pick the simulator's real `.exe` file, not a shortcut: a Steam or Windows shortcut
+  (`.lnk`, `.url`) cannot be started directly, and the app refuses it with a message
+  saying so.
+- A simulator that needs administrator rights cannot be started by the app: start it
+  yourself (or run this app as administrator) and press **Connect**.
+- When **Start Simulator** cannot launch the program, the reason appears as a message
+  on the Home page (`<simulator>` is the choice in force, e.g. GSPro):
+  - "The <simulator> application path is empty — pick the program file in Settings >
+    Simulator." No path is stored for the choice in force; browse one.
+  - "The <simulator> application does not exist — the path in Settings > Simulator
+    points nowhere." The stored path no longer exists on this computer.
+  - "Pick the simulator's .exe file, not a shortcut (Steam shortcuts can't be started
+    directly)" The stored path is a `.lnk` or `.url` shortcut; browse the real `.exe`.
+  - "This simulator needs administrator rights — start it yourself or run this app as
+    administrator." Windows refused to start the program without elevation.
+  - "Error starting the <simulator>: …" Windows refused for another reason; the message
+    carries its text.
+
 ## Simulator Software Card Status Messages
 
 | Status | Meaning |

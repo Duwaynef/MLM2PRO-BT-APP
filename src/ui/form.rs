@@ -621,9 +621,10 @@ impl TextEdits {
     /// writes the text into the draft and marks it dirty, so the page's own
     /// commit saves it; fields of one `group` share the Save and are written
     /// together. `browse` adds a "Browse..." button for a file dialog; the
-    /// returned bool is whether it was clicked. A disabled field only shows
-    /// the stored value; `trailing` is drawn at the end of its row, e.g. a
-    /// Show checkbox.
+    /// returned bool is whether it was clicked. `hover` is that button's hover
+    /// text; without it the button keeps its own default. A disabled field
+    /// only shows the stored value; `trailing` is drawn at the end of its row,
+    /// e.g. a Show checkbox.
     #[allow(clippy::too_many_arguments)]
     pub fn field(
         &mut self,
@@ -731,7 +732,7 @@ impl TextEdits {
                     && browse
                     && ui
                         .button("Browse...")
-                        .on_hover_text("Choose the program on this computer")
+                        .on_hover_text(hover.unwrap_or("Choose the program on this computer"))
                         .clicked()
                 {
                     browse_clicked = true;
@@ -759,10 +760,6 @@ impl TextEdits {
                         .desired_width(f32::INFINITY)
                         .id(id),
                 );
-                let response = match hover {
-                    Some(hover) => response.on_hover_text(hover),
-                    None => response,
-                };
                 if enabled && response.changed() {
                     self.edits.insert(
                         id,

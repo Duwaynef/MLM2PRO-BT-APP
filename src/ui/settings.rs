@@ -3360,6 +3360,12 @@ fn render_sim_relay_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
     }
 }
 
+/// The Launcher card says what the path row cannot: the program path is
+/// remembered per simulator choice, so the choice comes first. The same words
+/// ride the Browse button's hover.
+const SIM_PATH_NOTE: &str =
+    "Each simulator remembers its own program path. Pick the simulator first, then Browse.";
+
 fn render_sim_launch_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let (_, slot) = check_row(ui, |ui| {
         if ui
@@ -3420,10 +3426,11 @@ fn render_sim_launch_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState
         app.exe_picker.is_none(),
         true,
         None,
-        None,
+        Some(SIM_PATH_NOTE),
         &mut app.settings_draft,
         &mut app.settings_dirty,
     );
+    note(ui, SIM_PATH_NOTE);
     if browse {
         let current = app.settings_draft.open_connect.gs_pro_exe.clone();
         app.exe_picker = open_exe_picker(&current, ui.ctx());

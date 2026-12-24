@@ -10012,6 +10012,39 @@ mod tests {
         assert!(missing.is_empty(), "not reachable: {missing:#?}");
     }
 
+    /// The Simulator page says what the path row cannot: the program path is
+    /// remembered per simulator choice. The note renders under the path row at
+    /// the smallest and a wide window and never sets the window width; the
+    /// note style wraps inside the card when the column is narrow.
+    #[test]
+    fn the_simulator_page_notes_that_the_program_path_is_per_simulator() {
+        const NOTE: &str = "Each simulator remembers its own program path. Pick the simulator first, then Browse.";
+        let mut test = WindowTest::new("sim-path-note");
+        test.app.page = ActivePage::Settings;
+        for width in [960.0, 1280.0] {
+            settings::show_page(&test.egui_ctx, settings::Page::Simulator);
+            // Tall, so the Launching card is never scrolled out of view.
+            test.resize(width, 3000.0);
+            let (size, texts) = test.window(MAIN);
+            let note = texts
+                .iter()
+                .find(|d| d.text == NOTE)
+                .unwrap_or_else(|| panic!("the note renders at {width}px"));
+            assert!(
+                note.rect.max.x <= size.x,
+                "the note stays inside the window at {width}px: {note:?} vs {size:?}"
+            );
+            let browse = texts
+                .iter()
+                .find(|d| d.text == "Browse...")
+                .expect("the Browse button of the path row");
+            assert!(
+                note.rect.min.y >= browse.rect.max.y,
+                "the note sits under the path row at {width}px: {note:?} vs {browse:?}"
+            );
+        }
+    }
+
     /// The one count of the whole app: "N changed from default" next to
     /// Restore Default Settings on the General page. The sidebar and the
     /// page headers carry no numbers, the list groups every changed setting
