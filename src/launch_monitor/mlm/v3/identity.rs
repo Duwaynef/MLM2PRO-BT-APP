@@ -71,6 +71,24 @@ impl V3Identity {
         }
     }
 
+    /// The Tracking Mode the unit is told: Indoor (0) or Outdoor (1).
+    /// MLM2PRO reads `AlgoMode`; MLM2XPRO reads its own `TrackingMode`.
+    pub fn tracking_mode(self, settings: &AppSettings) -> i32 {
+        use crate::launch_monitor::mlm2pro::settings::tracking_mode as clamp;
+        match self {
+            Self::Mlm2xPro => clamp(settings.monitors.mlm2xpro.tracking_mode),
+            Self::Mlm2Pro => clamp(settings.monitors.mlm2pro.native_wifi.algo_mode),
+        }
+    }
+
+    /// Mutable reference to the Tracking Mode setting for this identity.
+    pub fn tracking_mode_mut(self, settings: &mut AppSettings) -> &mut i32 {
+        match self {
+            Self::Mlm2xPro => &mut settings.monitors.mlm2xpro.tracking_mode,
+            Self::Mlm2Pro => &mut settings.monitors.mlm2pro.native_wifi.algo_mode,
+        }
+    }
+
     /// The per-serial link profiles this driver keeps.
     pub fn link_cache(self, settings: &AppSettings) -> BTreeMap<String, LinkProfile> {
         match self {

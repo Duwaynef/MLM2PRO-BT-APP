@@ -1338,6 +1338,10 @@ impl eframe::App for AppShell {
             self.putt_busy_reported = putt_busy;
             self.ctx.set_putt_in_progress(putt_busy);
         }
+        let cam_running = self.putting_tracker.is_running();
+        if cam_running != self.ctx.putting_camera_running() {
+            self.ctx.set_putting_camera_running(cam_running);
+        }
         // The first frame is drawn and the backend runs: an update restart
         // has worked, and its evidence files go.
         self.ctx.finish_update_restart();

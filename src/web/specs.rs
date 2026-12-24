@@ -139,7 +139,7 @@ pub const SECTIONS: [(&str, &str); 8] = [
     ("connection", "Simulator Connection"),
     ("launch-monitor", "Launch Monitor"),
     ("monitor", ""),
-    ("putting", "Putting"),
+    ("putting", "Webcam Putting"),
     ("video", "Video"),
     ("home", "Home"),
     ("debug", "Debug"),
@@ -1043,7 +1043,7 @@ fn build() -> Vec<Spec> {
             "mlm2proTracking",
             "/Monitors/Mlm2Pro/AlgoMode",
             "Tracking",
-            Kind::Choice(tracking),
+            Kind::Choice(tracking.clone()),
             "monitor",
             Some(K::Mlm2Pro),
             Some(native_wifi_or_usb),
@@ -1147,6 +1147,17 @@ fn build() -> Vec<Spec> {
             "/Monitors/Mlm2xPro/BallType",
             "Ball",
             Kind::Choice(xpro_ball),
+            "monitor",
+            Some(K::Mlm2xPro),
+            None,
+            false,
+            "",
+        ),
+        spec(
+            "mlm2xproTracking",
+            "/Monitors/Mlm2xPro/TrackingMode",
+            "Tracking",
+            Kind::Choice(tracking.clone()),
             "monitor",
             Some(K::Mlm2xPro),
             None,
@@ -2683,6 +2694,7 @@ pub static LAYOUT: [PageDef; 27] = [
                     "mlm2proBall",
                     "mlm2xproBall",
                     "mlm2proTracking",
+                    "mlm2xproTracking",
                     "sgoSpin",
                     "sgoHand",
                     "mlm2xproBarometer",
@@ -2846,7 +2858,7 @@ pub static LAYOUT: [PageDef; 27] = [
     },
     PageDef {
         id: "putting",
-        title: "Putting",
+        title: "Webcam Putting",
         parent: "",
         icon: "putt",
         list_group: "core",
@@ -2864,7 +2876,7 @@ pub static LAYOUT: [PageDef; 27] = [
             ),
             grp(
                 "putting",
-                "Putting",
+                "Webcam Putting",
                 "",
                 &["nativeColorPreset", "nativeDirection", "nativeSpeedMultiplier"],
                 &[],
@@ -4584,5 +4596,20 @@ mod tests {
             list: None,
         };
         assert_eq!(validate(spec, &write).unwrap(), json!("Stable"));
+    }
+
+    #[test]
+    fn the_putting_section_and_page_are_named_webcam_putting() {
+        assert_eq!(
+            SECTIONS.iter().find(|(id, _)| *id == "putting").map(|(_, t)| *t),
+            Some("Webcam Putting")
+        );
+        let page = layout().iter().find(|p| p.id == "putting").unwrap();
+        assert_eq!(page.title, "Webcam Putting");
+        assert!(
+            specs().iter().any(|s| s.id == "mlm2xproTracking"
+                && s.path == "/Monitors/Mlm2xPro/TrackingMode"
+                && s.monitor == Some(LaunchMonitorKind::Mlm2xPro))
+        );
     }
 }

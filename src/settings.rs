@@ -2912,6 +2912,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/Monitors/SquareGolf/DiscardShotsWithoutSpin" => "Ignore Full Shots Without Spin",
         "/Monitors/SquareGolf/ShowBallPosition" => "Show Ball Position While Placing the Ball",
         "/Monitors/Mlm2xPro/BallType" => "Ball",
+        "/Monitors/Mlm2xPro/TrackingMode" => "Tracking Mode",
         "/Monitors/Mlm2xPro/SendClubSelection" => "Send Selected Club to Launch Monitor",
         "/Monitors/Mlm2xPro/DeviceNameFilter" => "Extra Device Name",
         "/Monitors/Mlm2xPro/Barometer" => "Air Pressure",
@@ -3499,6 +3500,7 @@ pub(crate) mod distinctive {
         s.monitors.mlm2xpro.connection_mode = crate::launch_monitor::mlm2xpro::mode::ConnectionMode::Usb;
         s.monitors.mlm2xpro.device_name_filter = "DistinctiveXpro".to_string();
         s.monitors.mlm2xpro.ball_type = BallType::Range;
+        s.monitors.mlm2xpro.tracking_mode = 1;
         s.monitors.mlm2xpro.barometer = 990.0;
         s.monitors.mlm2xpro.temperature = 5.0;
         s.monitors.mlm2xpro.send_club_selection = false;

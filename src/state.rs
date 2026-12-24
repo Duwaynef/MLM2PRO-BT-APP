@@ -780,6 +780,8 @@ pub struct SharedContext {
     /// A putt is being tracked right now (the built-in tracker is following
     /// the ball), so a phone-triggered restart waits for it.
     putt_in_progress: Arc<AtomicBool>,
+    /// Whether the built-in webcam putting tracker camera is actually running.
+    putting_camera_running: Arc<AtomicBool>,
     /// Set while a phone-triggered install runs: the one-run web marker is
     /// written for that install and for no other.
     phone_update_pending: Arc<AtomicBool>,
@@ -872,6 +874,7 @@ impl SharedContext {
             monitor: Arc::new(Mutex::new(None)),
             shot_downloads: Arc::new(AtomicUsize::new(0)),
             putt_in_progress: Arc::new(AtomicBool::new(false)),
+            putting_camera_running: Arc::new(AtomicBool::new(false)),
             phone_update_pending: Arc::new(AtomicBool::new(false)),
             remote_ctrl: Arc::new(Mutex::new(None)),
             web_override: Arc::new(Mutex::new(None)),
@@ -916,6 +919,33 @@ impl SharedContext {
 
     pub fn putt_in_progress(&self) -> bool {
         self.putt_in_progress.load(Ordering::SeqCst)
+    }
+
+    /// Whether the built-in webcam putting tracker camera is actually running.
+    pub fn set_putting_camera_running(&self, running: bool) {
+        self.putting_camera_running.store(running, Ordering::SeqCst);
+    }
+
+    pub fn putting_camera_running(&self) -> bool {
+        self.putting_camera_running.load(Ordering::SeqCst)
+    }
+
+    /// Whether the external putting app is actually connected (never while
+    /// the built-in webcam tracker is selected).
+    pub fn external_putting_connected(&self) -> bool {
+        use crate::status::PuttingBar;
+        self.read_ui(|ui| {
+            !ui.settings.putting.use_native_putting
+                && ui.putting_enabled
+                && matches!(
+                    ui.putting_bar,
+                    PuttingBar::Connected
+                        | PuttingBar::Ready
+                        | PuttingBar::PutterNotSelected
+                        | PuttingBar::PuttReceived
+                        | PuttingBar::ShotSent
+                )
+        })
     }
 
     /// This process was started by the built-in update (`--after-update`).

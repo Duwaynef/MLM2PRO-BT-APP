@@ -7,7 +7,7 @@ use super::link::{characteristic, subscribe, Characteristics, Link, LinkCommand}
 use super::mode::ConnectionMode;
 use super::protocol::{self, ShotParameters};
 use super::session::{Desired, Output, Session, SessionInfo};
-use super::ball::SESSION_TYPE_COURSES;
+use super::ball::AlgoMode;
 use super::shot;
 use super::state::{ConnectedUnit, Mlm2xProState};
 use super::trace::{AttemptOutcome, TraceLog, structural_mask, TAG_BLE, TAG_USB, TAG_WIFI};
@@ -479,8 +479,8 @@ impl Shared {
             club: inner.club.clone().filter(|_| send_club),
             info: SessionInfo {
                 ball_type: self.identity.ball_type(&settings).code(),
-                // Always Courses: the setting is gone from the page.
-                session_type: SESSION_TYPE_COURSES,
+                session_type: AlgoMode::from_setting(self.identity.tracking_mode(&settings))
+                    .code(),
                 barometer,
                 temperature,
                 handedness: u8::from(!inner.left_handed),
@@ -1072,10 +1072,28 @@ impl Shared {
             logger.info(self.identity.brand(&format!("MLM2XPRO: unit's carry {carry} yd")));
             self.change_unit(|unit| unit.last_carry_yards = Some(carry));
         }
-        if self.ctx.current_club() == "PT" && self.ctx.read_ui(|ui| ui.putting_enabled) {
-            // The webcam tracker reports the same putt.
-            logger.info(self.identity.brand("MLM2XPRO: putt left to the putting camera"));
-            return;
+        if metrics.is_putt() {
+            logger.info(self.identity.brand(&format!(
+                "MLM2XPRO: unit flagged shot as putt (strShotType={:?}, ShotType={:?})",
+                metrics.shot_type, metrics.shot_type_id
+            )));
+        }
+        if self.ctx.current_club() == "PT" {
+            if self.ctx.putting_camera_running() {
+                logger.info(self.identity.brand(
+                    "MLM2XPRO: putt dropped — built-in webcam putting tracker is running",
+                ));
+                return;
+            }
+            if self.ctx.external_putting_connected() {
+                logger.info(self.identity.brand(
+                    "MLM2XPRO: putt dropped — external putting app is connected",
+                ));
+                return;
+            }
+            logger.info(self.identity.brand(
+                "MLM2XPRO: forwarding unit putt (no webcam tracker running and no external putting app connected)",
+            ));
         }
         let (pretend, ball_type) = {
             let settings = self.ctx.get_settings();
@@ -2216,12 +2234,11 @@ impl LaunchMonitor for V3Monitor {
                 Some('R' | 'r') => inner.left_handed = false,
                 _ => {}
             }
-            // The unit always hears a club: before any simulator said one it
-            // is the driver, and the putter rides as the driver too — the
-            // same rule the MLM2PRO's map follows. Only the code on the wire
-            // changes; the app's own club (current_club) stays what the
-            // simulator said, so shots and the putting camera keep PT.
-            inner.club = Some(wire_club(club));
+            // For the MLM2XPRO, "PT" is sent as "PT" (the unit's own code).
+            // For the MLM2PRO (no putting even on FW6), "PT" still rides as
+            // "DR". Empty/unknown clubs ride as "DR" on both. The app's own
+            // club (`current_club`) stays what the simulator said.
+            inner.club = Some(wire_club(self.shared.identity, club));
         }
         self.shared.update_unit();
     }
@@ -2310,14 +2327,22 @@ impl LiveVideoSource for V3Monitor {
     }
 }
 
-/// The club code that goes to the unit: this driver's own driver code,
-/// "DR". The putter never travels as a putter — "PT", and an unknown or
-/// empty club, all ride as the driver, the rule the MLM2PRO's wire map
-/// follows. The app's club is separate and untouched by this.
-fn wire_club(club: &str) -> String {
+/// The club code that goes to the unit.
+///
+/// For the MLM2XPRO, the putter travels as `"PT"` (its own code from the
+/// decompiled FW6 app, `ConnectionManagerKt.checkPutter`). For the MLM2PRO
+/// (which does not putt even on FW6), `"PT"` continues to ride as `"DR"`.
+/// An empty or unknown club rides as `"DR"` on both. The app's own club
+/// (`current_club`) is separate and untouched by this.
+fn wire_club(identity: V3Identity, club: &str) -> String {
     let trimmed = normalize_club_code(club);
-    if trimmed.is_empty() || trimmed == "PT" {
+    if trimmed.is_empty() {
         "DR".to_string()
+    } else if trimmed == "PT" {
+        match identity {
+            V3Identity::Mlm2xPro => "PT".to_string(),
+            V3Identity::Mlm2Pro => "DR".to_string(),
+        }
     } else {
         trimmed
     }
@@ -2600,7 +2625,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shots_reach_the_backend_and_putts_go_to_the_camera() {
+    async fn shots_reach_the_backend_and_putts_drop_only_when_tracker_active() {
         let mut f = Fixture::new();
         let first = f.shot().expect("sent");
         assert_eq!(first.ball_data.unwrap().speed, 134.2);
@@ -2608,32 +2633,94 @@ mod tests {
 
         let ctx = f.monitor.shared.ctx.clone();
         ctx.set_gspro_club("PT");
-        assert!(f.shot().is_some());
+        assert!(f.shot().is_some(), "no tracker running: forward unit putt");
+
+        // Putting enabled in settings alone must NOT drop the unit's putt.
         ctx.set_putting_enabled(true);
-        assert!(f.shot().is_none(), "the camera reports it");
+        assert!(
+            f.shot().is_some(),
+            "putting_enabled without a running camera or external app must forward"
+        );
+
+        // Built-in webcam tracker actually running: drop the unit's putt.
+        ctx.set_putting_camera_running(true);
+        assert!(f.shot().is_none(), "running webcam tracker reports it");
+        ctx.set_putting_camera_running(false);
+        assert!(f.shot().is_some(), "camera stopped: forward again");
+
+        // External putting app actually connected: drop the unit's putt.
+        ctx.update_settings(|s| s.putting.use_native_putting = false);
+        ctx.set_putting_bar(crate::status::PuttingBar::Connected);
+        assert!(f.shot().is_none(), "connected external putting app reports it");
+        ctx.set_putting_bar(crate::status::PuttingBar::Disconnected);
+        assert!(f.shot().is_some(), "external app disconnected: forward again");
     }
 
-    /// The putter never goes to the unit — the XPRO hears the driver for
-    /// "PT" and for an unknown club — while the app's own club, and with it
-    /// the stored shot and the putting camera, stay the putter.
     #[tokio::test]
-    async fn the_putter_rides_as_the_driver_and_the_app_still_calls_it_pt() {
+    async fn slow_putting_flagged_shot_is_forwarded() {
+        let mut f = Fixture::new();
+        let shared = &f.monitor.shared;
+        let now = Instant::now();
+        let mut session = Session::new(shared.desired(), None);
+        let payload = serde_json::json!({
+            "BallSpeed": 1.5,
+            "LaunchAngle": 1.0,
+            "LaunchDirection": -0.5,
+            "strShotType": "PUTTING",
+            "ShotType": 3,
+            "ValidShotParams": true,
+        });
+        for output in session.on_message(&fixtures::event(2006, payload), now) {
+            shared.handle(output);
+        }
+        let msg = match f.events.try_recv() {
+            Ok(MonitorEvent::Shot(m)) => *m,
+            other => panic!("expected slow putt to be forwarded, got {other:?}"),
+        };
+        assert_eq!(msg.ball_data.unwrap().speed, 3.4); // 1.5 m/s ≈ 3.4 mph
+    }
+
+    /// The MLM2XPRO accepts `"PT"` directly (decompiled FW6 app).
+    #[tokio::test]
+    async fn the_xpro_sends_pt_for_the_putter_and_keeps_app_club_pt() {
         let mut f = Fixture::new();
         let (monitor, shared) = (&f.monitor, &f.monitor.shared);
         let ctx = f.monitor.shared.ctx.clone();
         ctx.set_gspro_club("PT");
         monitor.sync_player("PT", "RH");
-        assert_eq!(shared.desired().club.as_deref(), Some("DR"));
+        assert_eq!(shared.desired().club.as_deref(), Some("PT"));
         assert_eq!(f.ctx.current_club(), "PT", "the app still calls it the putter");
         monitor.sync_player("", "");
         assert_eq!(shared.desired().club.as_deref(), Some("DR"), "an unknown club goes as the driver");
         monitor.sync_player("7i", "");
         assert_eq!(shared.desired().club.as_deref(), Some("7I"));
-        // A PT-selected shot, with the unit told the driver, stores PT.
         monitor.sync_player("PT", "");
         let message = f.shot().expect("the shot goes out");
         let record = crate::open_connect::shot_record_from_msg(&message, &f.ctx, crate::open_connect::RESULT_SUCCESS);
         assert_eq!(record.club, "PT");
+    }
+
+    /// The MLM2PRO does not putt even on FW6: `"PT"` continues to ride as `"DR"`,
+    /// while the app's own club stays `"PT"`.
+    #[tokio::test]
+    async fn the_mlm2pro_putter_rides_as_the_driver_and_the_app_still_calls_it_pt() {
+        let f = Fixture::new();
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let engine = V3Monitor::with_identity(
+            MonitorServices {
+                ctx: f.ctx.clone(),
+                event_tx,
+            },
+            V3Identity::Mlm2Pro,
+        );
+        f.ctx.set_gspro_club("PT");
+        engine.sync_player("PT", "RH");
+        assert_eq!(engine.shared.desired().club.as_deref(), Some("DR"));
+        assert_eq!(f.ctx.current_club(), "PT", "the app still calls it the putter");
+        engine.sync_player("", "");
+        assert_eq!(engine.shared.desired().club.as_deref(), Some("DR"));
+        engine.sync_player("7i", "");
+        assert_eq!(engine.shared.desired().club.as_deref(), Some("7I"));
     }
 
     /// No club wait (the default) and no split packets: the shot goes out at
@@ -2747,6 +2834,8 @@ mod tests {
         assert_eq!(shared.desired().club, None);
         assert_eq!(shared.desired().info.handedness, 1);
         monitor.sync_player("_pt", "LH");
+        // On MLM2XPRO, "_pt" goes out as "PT".
+        assert_eq!(shared.desired().club.as_deref(), Some("PT"));
         monitor.sync_player("", "");
         drop(monitor.arm(ArmIntent::Simulator));
         shared.ctx.update_settings(|s| {
@@ -2754,7 +2843,7 @@ mod tests {
             s.monitors.mlm2xpro.sleep_seconds = 600;
         });
         let desired = shared.desired();
-        // The putter never goes to the unit: "_pt" rode as the driver.
+        // The empty club that followed rides as the driver.
         assert_eq!(desired.club.as_deref(), Some("DR"));
         assert_eq!((desired.info.handedness, desired.info.ball_type), (0, 5));
         assert_eq!((desired.armed, desired.arm_requests), (true, 0));
@@ -2774,10 +2863,10 @@ mod tests {
     }
 
     /// Tournament Mode (on or locked) sends standard air whatever the
-    /// settings say; outside it the settings go through. The session type is
-    /// Courses in both cases: the setting is gone from the page.
+    /// settings say; outside it the settings go through. The session type
+    /// follows the unit's Tracking Mode (Indoor 0 / Outdoor 1).
     #[tokio::test]
-    async fn tournament_mode_sends_standard_air_and_courses() {
+    async fn tournament_mode_sends_standard_air_and_tracking_mode() {
         let f = Fixture::new();
         let shared = Arc::clone(&f.monitor.shared);
         shared.ctx.update_settings(|s| {
@@ -2792,9 +2881,12 @@ mod tests {
             (1013.25, 15.0),
             "standard air while Tournament Mode is on"
         );
-        assert_eq!(info.session_type, 3, "always Courses");
+        assert_eq!(info.session_type, AlgoMode::Indoor.code(), "default Indoor (0)");
 
-        shared.ctx.update_settings(|s| s.open_connect.tournament_mode = false);
+        shared.ctx.update_settings(|s| {
+            s.open_connect.tournament_mode = false;
+            s.monitors.mlm2xpro.tracking_mode = 1;
+        });
         shared.ctx.refresh_tournament();
         let info = shared.desired().info;
         assert_eq!(
@@ -2802,7 +2894,20 @@ mod tests {
             (999.0, 33.0),
             "the settings outside tournaments"
         );
-        assert_eq!(info.session_type, 3);
+        assert_eq!(info.session_type, AlgoMode::Outdoor.code(), "Outdoor (1)");
+
+        // MLM2PRO identity reads its own AlgoMode, not MLM2XPRO's TrackingMode.
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let pro = V3Monitor::with_identity(
+            MonitorServices {
+                ctx: f.ctx.clone(),
+                event_tx,
+            },
+            V3Identity::Mlm2Pro,
+        );
+        assert_eq!(pro.shared.desired().info.session_type, AlgoMode::Indoor.code());
+        f.ctx.update_settings(|s| s.monitors.mlm2pro.native_wifi.algo_mode = 1);
+        assert_eq!(pro.shared.desired().info.session_type, AlgoMode::Outdoor.code());
     }
 
     #[tokio::test]

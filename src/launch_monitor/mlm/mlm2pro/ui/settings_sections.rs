@@ -4,7 +4,7 @@
 use super::alignment_window::set_alignment_gate;
 use super::usb_bridge_prompt;
 use super::Mlm2ProPanel;
-use crate::launch_monitor::mlm2pro::settings::{tracking_mode, BallType, Mlm2ProSettings};
+use crate::launch_monitor::mlm2pro::settings::{BallType, Mlm2ProSettings};
 use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView, WifiMode};
 use crate::launch_monitor::{
     unit_is_up, ConnectionSlot, MonitorCommand, MonitorUiContext, SectionState, SwitchPick,
@@ -352,30 +352,14 @@ impl Mlm2ProPanel {
                 let (draft, edit) = p;
                 // Right column: tracking mode, the auto-send flag, and live
                 // telemetry. Tracking Mode has no restore button on purpose.
-                let mode_label = if tracking_mode(
-                    draft.monitors.mlm2pro.native_wifi.algo_mode,
-                ) == 1
-                {
-                    "Outdoor"
-                } else {
-                    "Indoor"
-                };
-                setting_row(right, "Tracking Mode:", |ui| {
-                    combo(ui, "native_algo_mode", mode_label, form::MENU_WIDTH, |ui| {
-                        for (val, name) in [(0, "Indoor"), (1, "Outdoor")] {
-                            if ui
-                                .selectable_value(
-                                    &mut draft.monitors.mlm2pro.native_wifi.algo_mode,
-                                    val,
-                                    name,
-                                )
-                                .changed()
-                            {
-                                dirty_r = true;
-                            }
-                        }
-                    });
-                });
+                if crate::launch_monitor::mlm::tracking_mode::tracking_mode_row(
+                    right,
+                    "native_algo_mode",
+                    crate::launch_monitor::mlm::v3::V3Identity::Mlm2Pro,
+                    draft,
+                ) {
+                    dirty_r = true;
+                }
 
                 let (_, slot) = check_row(right, |ui| {
                     let mut provision = draft.monitors.mlm2pro.native_wifi.auto_provision_wifi;

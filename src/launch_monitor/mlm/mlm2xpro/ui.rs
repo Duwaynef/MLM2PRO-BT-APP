@@ -335,6 +335,14 @@ impl MonitorUiPanel for Mlm2xProPanel {
                     "The MLM2XPRO comes with Titleist Pro V1 or Callaway Chrome Tour \
                      RPT balls: pick the one in your box.",
                 );
+                if crate::launch_monitor::mlm::tracking_mode::tracking_mode_row(
+                    ui,
+                    "xpro_tracking_mode",
+                    crate::launch_monitor::mlm::v3::V3Identity::Mlm2xPro,
+                    draft,
+                ) {
+                    dirty = true;
+                }
                 // A typed field with its own Save, like the rest of the page.
                 let device_name = draft.monitors.mlm2xpro.device_name_filter.clone();
                 edit.edits.field(

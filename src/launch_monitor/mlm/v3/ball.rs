@@ -19,9 +19,51 @@ pub enum BallType {
     CallawayChromeTour,
 }
 
-/// The session type the driver always sends: Courses. The setting is gone
-/// from the page and the unit is simply told Courses; the wire value stays.
-pub const SESSION_TYPE_COURSES: u8 = 3;
+/// Wire values of `SetSessionInfo` (10008) `SessionType`, from the decompiled
+/// official FW6 app (Rapsodo+ Golf, `defpackage/ad.java:22-26`). The official
+/// app sends Indoor (0) or Outdoor (1) in normal play, never Putting (3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum AlgoMode {
+    #[default]
+    Indoor = 0,
+    Outdoor = 1,
+    // The two codes the unit's protocol has that this app never sends: they
+    // pin the wire table the docs quote, and old FW 4 files can still hold
+    // them as the stored `AlgoMode` — [`AlgoMode::from_setting`] folds both
+    // to Indoor, so nothing else may construct them.
+    #[allow(dead_code)]
+    DrySwing = 2,
+    #[allow(dead_code)]
+    Putting = 3,
+}
+
+impl AlgoMode {
+    /// The wire code sent in `SetSessionInfo` `SessionType`.
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Map a stored setting value to the two modes the app offers and sends:
+    /// Outdoor (1) stays Outdoor; everything else (DrySwing, Putting, legacy
+    /// or unknown values) maps to Indoor (0).
+    pub fn from_setting(value: i32) -> Self {
+        if value == 1 {
+            Self::Outdoor
+        } else {
+            Self::Indoor
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Indoor => "Indoor",
+            Self::Outdoor => "Outdoor",
+            Self::DrySwing => "Dry Swing",
+            Self::Putting => "Putting",
+        }
+    }
+}
 
 impl BallType {
     /// The menu order: the two balls the unit ships with first (the store

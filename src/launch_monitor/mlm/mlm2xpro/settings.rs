@@ -23,6 +23,21 @@ where
     Ok(serde_json::from_value(raw).unwrap_or_default())
 }
 
+/// Lenient load for `TrackingMode`: 1 or `"Outdoor"` loads as Outdoor (1);
+/// everything else (0, DrySwing/Putting codes, null, unknown strings, bad
+/// types) falls back to Indoor (0).
+fn tracking_mode_or_default<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Value::deserialize(deserializer)?;
+    Ok(match raw {
+        Value::Number(n) if n.as_i64() == Some(1) => 1,
+        Value::String(s) if s.trim().eq_ignore_ascii_case("outdoor") => 1,
+        _ => 0,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Mlm2xProSettings {
@@ -34,6 +49,10 @@ pub struct Mlm2xProSettings {
     pub device_name_filter: String,
     #[serde(deserialize_with = "known_or_default")]
     pub ball_type: BallType,
+    /// Tracking Mode sent as `SetSessionInfo` `SessionType`: 0 = Indoor,
+    /// 1 = Outdoor. Default Indoor (0).
+    #[serde(deserialize_with = "tracking_mode_or_default")]
+    pub tracking_mode: i32,
     /// Air pressure in hPa and temperature in °C.
     pub barometer: f64,
     pub temperature: f64,
@@ -56,6 +75,7 @@ impl Default for Mlm2xProSettings {
             connection_mode: ConnectionMode::default(),
             device_name_filter: String::new(),
             ball_type: BallType::default(),
+            tracking_mode: 0,
             barometer: crate::launch_monitor::mlm::ids::DEFAULT_BAROMETER_HPA,
             temperature: crate::launch_monitor::mlm::ids::DEFAULT_TEMPERATURE_C,
             send_club_selection: true,
@@ -74,6 +94,7 @@ impl Mlm2xProSettings {
         self.connection_mode = draft.connection_mode;
         self.device_name_filter = draft.device_name_filter.clone();
         self.ball_type = draft.ball_type;
+        self.tracking_mode = draft.tracking_mode;
         self.barometer = draft.barometer;
         self.temperature = draft.temperature;
         self.send_club_selection = draft.send_club_selection;
@@ -116,6 +137,7 @@ mod tests {
             "ConnectionMode",
             "DeviceNameFilter",
             "BallType",
+            "TrackingMode",
             "Barometer",
             "Temperature",
             "SendClubSelection",
@@ -177,5 +199,41 @@ mod tests {
         live.merge_draft(&draft);
         assert_eq!(live.device_name_filter, "NewName");
         assert_eq!(live.link_cache.len(), 1, "the driver's cache stays");
+    }
+
+    #[test]
+    fn tracking_mode_defaults_indoor_loads_leniently_and_round_trips() {
+        let defaults = Mlm2xProSettings::default();
+        assert_eq!(defaults.tracking_mode, 0);
+
+        let outdoor: Mlm2xProSettings =
+            serde_json::from_value(serde_json::json!({ "TrackingMode": 1 })).unwrap();
+        assert_eq!(outdoor.tracking_mode, 1);
+
+        let outdoor_str: Mlm2xProSettings =
+            serde_json::from_value(serde_json::json!({ "TrackingMode": "Outdoor" })).unwrap();
+        assert_eq!(outdoor_str.tracking_mode, 1);
+
+        for raw in [
+            serde_json::json!(0),
+            serde_json::json!(2),
+            serde_json::json!(3),
+            serde_json::json!(-1),
+            serde_json::json!("Indoor"),
+            serde_json::json!("bogus"),
+            serde_json::json!(null),
+            serde_json::json!(true),
+        ] {
+            let s: Mlm2xProSettings =
+                serde_json::from_value(serde_json::json!({ "TrackingMode": raw })).unwrap();
+            assert_eq!(s.tracking_mode, 0, "raw={raw}");
+        }
+
+        let mut live = Mlm2xProSettings::default();
+        let mut draft = live.clone();
+        draft.tracking_mode = 1;
+        live.merge_draft(&draft);
+        assert_eq!(live.tracking_mode, 1);
+        assert_eq!(live.restored_defaults().tracking_mode, 0);
     }
 }

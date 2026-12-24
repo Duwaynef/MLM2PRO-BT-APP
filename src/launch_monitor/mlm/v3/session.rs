@@ -1317,7 +1317,9 @@ mod tests {
             club: Some("DR".into()),
             info: SessionInfo {
                 ball_type: 1,
-                session_type: 3,
+                // Indoor: the wire value the driver sends for the default
+                // Tracking Mode (`AlgoMode::Indoor`).
+                session_type: 0,
                 barometer: 1013.0,
                 temperature: 20.0,
                 handedness: 1,
@@ -1784,6 +1786,43 @@ mod tests {
         assert_eq!(open_sent(&info)["Handedness"], 0);
         talk.answer(&info, 0, Value::Null);
         assert_eq!(talk.run(), [10002, 10021, 10004]);
+    }
+
+    /// The Settings page's live save reaches a connected unit: a Tracking
+    /// Mode change is the `SessionType` of `SetSessionInfo`, and the session
+    /// sends it again without a reconnect — while nothing else repeats.
+    #[test]
+    fn tracking_mode_change_while_connected_resends_session_info() {
+        let mut wanted = desired();
+        wanted.armed = true;
+        let mut talk = Talk::new(wanted.clone());
+        for id in [6000, 4029, 10026, 10007] {
+            let command = talk.sent().unwrap();
+            assert_eq!(command["CommandID"], id);
+            talk.answer(&command, 0, Value::Null);
+            if id == 4029 {
+                talk.receive(&fixtures::event(9040, Value::Null));
+            }
+        }
+        // The unit is told the stored Tracking Mode: Indoor (0).
+        let info = talk.sent().unwrap();
+        assert_eq!(info["CommandID"], 10008);
+        assert_eq!(open_sent(&info)["SessionType"], 0);
+        talk.answer(&info, 0, Value::Null);
+        // The session opens: the unit is connected and in it.
+        let start = talk.sent().unwrap();
+        assert_eq!(start["CommandID"], 10002);
+        talk.answer(&start, 0, Value::Null);
+
+        // The user flips Tracking Mode to Outdoor on the Settings page.
+        wanted.info.session_type = 1;
+        talk.session.set_desired(wanted);
+        let again = talk.sent().expect("the new session type is sent again");
+        assert_eq!(again["CommandID"], 10008);
+        assert_eq!(open_sent(&again)["SessionType"], 1);
+        talk.answer(&again, 0, Value::Null);
+        // Nothing else repeats: the club and the arm finish the ladder once.
+        assert_eq!(talk.run(), [10021, 10004]);
     }
 
     #[test]

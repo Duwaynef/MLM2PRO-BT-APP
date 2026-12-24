@@ -618,6 +618,7 @@ pub struct ShotParameters {
     pub club_path: Option<f64>,
     pub club_type: Option<String>,
     pub shot_type: Option<String>,
+    pub shot_type_id: Option<i32>,
     pub valid_shot: Option<bool>,
     pub valid_club: Option<bool>,
     pub valid_spin: Option<bool>,
@@ -646,10 +647,19 @@ impl ShotParameters {
             club_path: n("ClubPath"),
             club_type: text(data, "ClubType"),
             shot_type: text(data, "strShotType"),
+            shot_type_id: number(data, "ShotType").map(|n| n as i32),
             valid_shot: flag(data, "ValidShotParams"),
             valid_club: flag(data, "ValidClubParams"),
             valid_spin: flag(data, "ValidSpinParams"),
         }
+    }
+
+    /// Whether the unit flagged this shot as a putt (`strShotType` equals
+    /// `"PUTTING"`, ignoring case).
+    pub fn is_putt(&self) -> bool {
+        self.shot_type
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("PUTTING"))
     }
 }
 
@@ -1247,5 +1257,27 @@ mod tests {
         let bare = BallAlignment::parse(&json!({"isLockedOnBallOfInterest": true}));
         assert!(bare.is_ready());
         assert!(!BallAlignment::parse(&Value::Null).is_ready());
+    }
+
+    #[test]
+    fn shot_type_putting_flag_parses_case_insensitively() {
+        let putt = ShotParameters::parse(&json!({
+            "BallSpeed": 1.5,
+            "strShotType": "putting",
+            "ShotType": 3,
+            "ValidShotParams": true,
+        }));
+        assert_eq!(putt.shot_type.as_deref(), Some("putting"));
+        assert_eq!(putt.shot_type_id, Some(3));
+        assert!(putt.is_putt());
+
+        let chip = ShotParameters::parse(&json!({
+            "BallSpeed": 1.5,
+            "strShotType": "SLOW_CHIP",
+            "ValidShotParams": true,
+        }));
+        assert_eq!(chip.shot_type.as_deref(), Some("SLOW_CHIP"));
+        assert_eq!(chip.shot_type_id, None);
+        assert!(!chip.is_putt());
     }
 }

@@ -11,6 +11,7 @@ pub mod gatt_table;
 pub mod ids;
 pub mod link_quality;
 pub mod profile;
+pub mod tracking_mode;
 pub mod usb_link_info;
 pub mod wifi_current;
 pub mod wifi_fields;

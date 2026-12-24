@@ -243,6 +243,7 @@ Several IDs can carry the same meaning, depending on firmware. Shot triggers car
 - **`DeviceParams.State`:** `Discoverable(0)`, `Connected(1)`, `Idle(2)`, `Disarmed(3)`, `Armed(4)`; `5` = triggered.
 - **Camera IDs:** `0` = RS (ball/placement), `1` = GS (impact).
 - **`BallType`:** `NO_BALL(-1)`, `PREMIUM(0)`, `RANGE(1)`, `CALLAWAY_CHROME_SOFT_X(2)`, `TITLEIST_PRO_V1(3)`, `TITLEIST_PRO_V1_X(4)`, `CALLAWAY_CHROME_TOUR(6)` (gap at `5`; send `6` as `2`).
+- **`SessionType` (= the algo mode; `10008 SetSessionInfo` `SessionType`, the FW 3.x `4003 MLMSessionInfo` `AlgoMode`):** `Indoor`/`ST_Net` (`0`), `Outdoor`/`ST_Range` (`1`), `DrySwing`/`ST_DrySwing` (`2`), `Putting`/`ST_Putting` (`3`) — the same numbers in the V2 (FW 4.x) and V3 (FW 6) official apps (`rapsodo-golf/jadx defpackage/ad.java:22-26`: `Indoor(0) Outdoor(1) DrySwing(2) Putting(3)`; `mlm2pro/jadx V2ApiModels SessionType`: `ST_Net(0) ST_Range(1) ST_DrySwing(2) ST_Putting(3)`). The official apps send only Indoor/Outdoor in normal play; this connector sends `0`/`1` from the Tracking Mode setting (every other stored code maps to Indoor). There is no separate putting command: a unit-side putt is a normal shot whose result is flagged (see `strShotType` in §9).
 - **`LogType`:** `RIFF(0)`, `FULL(1)`, `FULL_SIM(2)`.
 
 ---
@@ -331,13 +332,14 @@ KMS base URL: `KMS_BASE_URL` in `src/launch_monitor/mlm2pro/kms/cloud.rs` (timeo
   - `SyncSystemTime` (`6000`, PT): `{"year":<full year>,"month":<1..12>,"day":<1..31>,"hour":<0..23>,"minute":<0..59>,"second":<0..59>}`.
   - `GetCommunicationKey` (`4029`, PT): `{"PartnerId":"<pid>"}` (empty `Data` draws total silence).
   - `APIAuthenticate` (`10001`): `{"PartnerId","ApiKey","SecretKey"}` (`ApiKey`=session key, `SecretKey`=session secret).
-  - `SetSessionInfo` (`10008`): `{"BallType","SessionType","Barometer":f32,"Temperature":f32,"Handedness"}`.
-  - `SetGolfClubType` (`10021`): `{"ClubType":<id>}`.
+  - `SetSessionInfo` (`10008`): `{"BallType","SessionType","Barometer":f32,"Temperature":f32,"Handedness"}`. `SessionType` is the algo mode (§6.3): Indoor `0` / Outdoor `1` / DrySwing `2` / Putting `3`; this connector sends `0`/`1`.
+  - `SetGolfClubType` (`10021`): `{"ClubType":"<code>"}` — the club code is **text** on both V2 and V3 (e.g. `"DR"`, `"7I"`; the putter is `"PT"`). The official FW 6 app normalises a lower-case `"pt"` to `"PT"` (`rapsodo-golf/jadx ConnectionManagerKt.checkPutter`).
   - `ConfigureSleep` (`10011`): `{"SleepSec","TurnOffSec"}` (check the order by reading it back with `10012`).
   - `StartCameraStream`/`StopCameraStream` (`10009`/`10010`): `{"CameraId":<0|1>}`.
   - `Connections` (inside device params): `{"arm":Integer,"ble3rd":Integer}`.
 - **Shot / Ball / DrySwing Models (PascalCase wire keys):**
   - `ShotParametersData` (25 fields): `Apex, AttackAngle, BackSpin, BallSpeed, Carry, CarryTotal, ClubAoA, ClubPath, ClubSpeed, ClubType, DecentAngle, Finished, LaunchAngle, LaunchDirection, Rolling, SideCarry, SideSpin, SpinAxis, SpinRate, TraceLastIndex, TraceLastTime, TracePolyCoeffsBackSpin, TracePolyCoeffsUV, TracePolyCoeffsXYZ, ValidShotParams`.
+  - **Putt flag:** a shot result may also carry `ShotType` (int) and `strShotType` (text); `strShotType` equal to `"PUTTING"` (case-insensitive — the official app's `isPutting()`, `rapsodo-golf/jadx V2Events.java:1697-1699`, constant `ModelsKt.SHOT_TYPE_NAME_PUTTING = "PUTTING"`) marks the shot as a putt. There is no separate putting command: a putt is a normal shot with the putter's club, flagged this way.
   - Derived values: smash factor = `BallSpeed / ClubSpeed` (`0` when club speed is `0`); trace times are `t[i] = i * TraceLastTime / TraceLastIndex`; use a shot only when `ValidShotParams`. `ClubSpeed`/`BallSpeed` are **m/s** (validity `<67.0` / `<100.0`; mph = `* 2.2375`).
   - `DrySwingParameters`: `{"ClubSpeed","ValidDrySwingParams"}`.
   - `ClubDataParameters`: `{"AttackAngle","ClubPath","ClubDataEstType"}`; camera started: `{"CameraId","Fps","Height","Url","Width"}`; swing video: `{"FileName","Fps","ShotFrame"}`; RIFF/log file: `{"FileName"}`; detected club: `{"ClubType"}`.
