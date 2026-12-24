@@ -5554,3 +5554,36 @@ async fn the_status_api_never_answers_when_the_page_is_off() {
     manager.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The stream uses the configured `Web.StatusApiIntervalMs`: with the tick
+/// set to 50 ms, three sequential shot events travel well under the 500 ms
+/// floor three 250 ms default ticks would require.
+#[tokio::test]
+async fn the_status_api_stream_uses_the_configured_interval() {
+    let harness = start_harness("status-interval", Duration::from_secs(5)).await;
+    harness
+        .ctx
+        .update_settings(|s| s.web.status_api_interval_ms = 50);
+    let client = client();
+    let mut response = client
+        .get(harness.url("/api/v1/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let _ = read_sse_until(&mut response, "event: status").await;
+
+    let start = Instant::now();
+    for num in [10, 11, 12] {
+        harness.ctx.record_shot(shot_record(num));
+        let needle = format!("\"number\":{num}");
+        let chunk = read_sse_until(&mut response, &needle).await;
+        assert!(chunk.contains("event: shot"), "{chunk}");
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "three sequential updates at 50 ms should finish well before 500 ms (got {elapsed:?})"
+    );
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}

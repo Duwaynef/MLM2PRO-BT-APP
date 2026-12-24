@@ -273,17 +273,17 @@ pub fn u64_drag(
     range: std::ops::RangeInclusive<u64>,
     suffix: &str,
     dirty: &mut bool,
-) {
+) -> egui::Response {
     let mut drag = egui::DragValue::new(val).range(range).speed(1.0);
     if !suffix.is_empty() {
         drag = drag.suffix(suffix);
     }
-    if ui
-        .add_sized(egui::vec2(NUMBER_WIDTH, ROW_HEIGHT), drag.update_while_editing(false))
-        .changed()
-    {
+    let response = ui
+        .add_sized(egui::vec2(NUMBER_WIDTH, ROW_HEIGHT), drag.update_while_editing(false));
+    if response.changed() {
         *dirty = true;
     }
+    response
 }
 
 /// A number box of the page's one width.

@@ -1125,6 +1125,7 @@ impl Router {
             net::log_peer_tag(self.peer)
         ));
         let initial = super::status_api::status_json(&self.app.ctx);
+        let interval = api_stream_interval(&self.app.ctx);
         let state = ApiStreamState {
             app: self.app.clone(),
             // The comparison starts at the document the client is about to
@@ -1132,9 +1133,10 @@ impl Router {
             last: without_time(&initial),
             last_shot: initial.get("lastShot").cloned(),
             state_timer: tokio::time::interval_at(
-                tokio::time::Instant::now() + super::status_api::STREAM_INTERVAL,
-                super::status_api::STREAM_INTERVAL,
+                tokio::time::Instant::now() + interval,
+                interval,
             ),
+            state_interval: interval,
             heart_timer: tokio::time::interval_at(
                 tokio::time::Instant::now() + self.app.heart_interval,
                 self.app.heart_interval,
@@ -1322,6 +1324,21 @@ impl Drop for EventGuard {
     }
 }
 
+/// The configured Status API stream tick interval, clamped to the allowed
+/// range. Falls back to [`super::status_api::STREAM_INTERVAL`] if somehow zero.
+fn api_stream_interval(ctx: &crate::state::SharedContext) -> Duration {
+    let ms = ctx.get_settings().web.status_api_interval_ms;
+    let clamped = ms.clamp(
+        crate::settings::STATUS_API_INTERVAL_MIN_MS,
+        crate::settings::STATUS_API_INTERVAL_MAX_MS,
+    );
+    if clamped == 0 {
+        super::status_api::STREAM_INTERVAL
+    } else {
+        Duration::from_millis(clamped)
+    }
+}
+
 /// The read-only Status API's stream producer: the status document on every
 /// change (coalesced to the tick), the last shot on every new one, and a
 /// comment keep-alive in the quiet. It ends when the client goes, when the
@@ -1336,6 +1353,16 @@ async fn api_stream_producer(mut state: ApiStreamState, tx: mpsc::Sender<Frame<B
                 break;
             }
             _ = state.state_timer.tick() => {
+                // Re-arm immediately if the user changed the interval while
+                // this stream was open.
+                let desired = api_stream_interval(&state.app.ctx);
+                if desired != state.state_interval {
+                    state.state_interval = desired;
+                    state.state_timer = tokio::time::interval_at(
+                        tokio::time::Instant::now() + desired,
+                        desired,
+                    );
+                }
                 // The API's own switch: off means off, and the streams end
                 // with it (the page off stops the whole listener).
                 if !state.app.ctx.get_settings().web.status_api {
@@ -1394,6 +1421,7 @@ struct ApiStreamState {
     /// The last `lastShot` document sent, for the shot event's identity.
     last_shot: Option<Value>,
     state_timer: tokio::time::Interval,
+    state_interval: Duration,
     heart_timer: tokio::time::Interval,
     _guard: ApiStreamGuard,
 }

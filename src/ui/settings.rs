@@ -523,6 +523,7 @@ pub(super) const TABLET_RESTORE: &[&str] = &[
     "/Web/Enabled",
     "/Web/Port",
     "/Web/StatusApi",
+    "/Web/StatusApiIntervalMs",
 ];
 pub(super) const DEBUG_RESTORE: &[&str] = &[
     "/ApplicationSettings/LogLevel",
@@ -1928,6 +1929,33 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &["/Web/StatusApi"],
         "",
     );
+    let mut interval_ms = app.settings_draft.web.status_api_interval_ms;
+    let (_, slot) = setting_row(ui, "Stream interval:", |ui| {
+        form::u64_drag(
+            ui,
+            &mut interval_ms,
+            crate::settings::STATUS_API_INTERVAL_MIN_MS
+                ..=crate::settings::STATUS_API_INTERVAL_MAX_MS,
+            " ms",
+            &mut app.settings_dirty,
+        )
+        .on_hover_text(
+            "How often the Status API stream checks for changes. Lower values \
+             update faster, at the cost of more network and CPU use.",
+        );
+    });
+    app.settings_draft.web.status_api_interval_ms = interval_ms;
+    restore_in(
+        ui,
+        slot,
+        &app.ctx,
+        &state.settings,
+        &mut app.settings_json,
+        &mut app.settings_draft,
+        &mut app.undo,
+        &["/Web/StatusApiIntervalMs"],
+        " ms",
+    );
     note(
         ui,
         "Read-only, local to your network, and never a secret: any app there \
@@ -1947,18 +1975,7 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         } else {
             "https"
         };
-        let host = status
-            .addresses
-            .first()
-            .map(|address| address.host.as_str())
-            .unwrap_or("<this computer>");
-        for suffix in ["/api/v1/status", "/api/v1/stream"] {
-            ui.weak(
-                egui::RichText::new(format!("{scheme}://{host}:{}{suffix}", status.port))
-                    .monospace()
-                    .size(12.0),
-            );
-        }
+        render_status_api_addresses(ui, &app.ctx.logger, scheme, &status);
     }
 
     // The hotkey remote's own main switch: the very setting the Remote
@@ -2296,6 +2313,40 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     } else {
         app.tablet_forget_confirm = false;
         note(ui, "Turn it on to pair a phone or tablet.");
+    }
+}
+
+/// The two Status API URLs: clickable theme-coloured links routed through
+/// `crate::external::open_url` when a local host address is known, or plain
+/// non-clickable weak text for the `<this computer>` placeholder.
+fn render_status_api_addresses(
+    ui: &mut egui::Ui,
+    logger: &crate::logger::AppLogger,
+    scheme: &str,
+    status: &crate::web::DesktopStatus,
+) {
+    if let Some(host) = status.addresses.first().map(|address| address.host.as_str()) {
+        for suffix in ["/api/v1/status", "/api/v1/stream"] {
+            let url = format!("{scheme}://{host}:{}{suffix}", status.port);
+            if ui
+                .link(egui::RichText::new(&url).monospace().size(12.0))
+                .on_hover_text(&url)
+                .clicked()
+            {
+                let _ = crate::external::open_url(Some(logger), &url);
+            }
+        }
+    } else {
+        for suffix in ["/api/v1/status", "/api/v1/stream"] {
+            ui.weak(
+                egui::RichText::new(format!(
+                    "{scheme}://<this computer>:{}{suffix}",
+                    status.port
+                ))
+                .monospace()
+                .size(12.0),
+            );
+        }
     }
 }
 
@@ -4898,6 +4949,7 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
     target.web.port = draft.web.port;
     target.web.tls = draft.web.tls;
     target.web.status_api = draft.web.status_api;
+    target.web.status_api_interval_ms = draft.web.status_api_interval_ms;
 
     // Application (preserve debug_console; dark_theme, theme,
     // contrast_level and ui_scale_percent persist immediately when changed).
@@ -6076,6 +6128,106 @@ mod tests {
         assert_eq!(
             live.monitors.mlm2pro.known_bluetooth_ids,
             crate::settings::distinctive::settings().monitors.mlm2pro.known_bluetooth_ids
+        );
+    }
+
+    #[test]
+    fn status_api_addresses_are_clickable_links_when_host_is_known() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("status-api-links");
+        let dir = temp_guard.path().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = crate::state::SharedContext::new_in_dir(dir, tx);
+        let egui_ctx = egui::Context::default();
+
+        let text_center = |output: &egui::FullOutput, text: &str| -> Option<egui::Pos2> {
+            for shape in &output.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if t.galley.text() == text {
+                        return Some(t.visual_bounding_rect().center());
+                    }
+                }
+            }
+            None
+        };
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+
+        let status = crate::web::DesktopStatus {
+            enabled: true,
+            port: 8099,
+            tls_fingerprint: None,
+            tls_warning: None,
+            addresses: vec![crate::web::AddressInfo {
+                host: "192.0.2.10".to_string(),
+                adapter: "eth0".to_string(),
+            }],
+            pairing_code: None,
+            pairing_expires_in_secs: None,
+            paired: Vec::new(),
+            error: None,
+        };
+        let frame = |status: &crate::web::DesktopStatus, events: Vec<egui::Event>| {
+            egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |egui_ctx| {
+                    egui::CentralPanel::default().show(egui_ctx, |ui| {
+                        super::render_status_api_addresses(ui, &ctx.logger, "http", status);
+                    });
+                },
+            )
+        };
+
+        let url = "http://192.0.2.10:8099/api/v1/status";
+        let out = frame(&status, Vec::new());
+        let pos = text_center(&out, url).expect("status URL is rendered");
+        frame(&status, vec![egui::Event::PointerMoved(pos)]);
+        // The link carries an `on_hover_text` tooltip. egui reports a widget
+        // as not hovered for the single frame its tooltip first draws, so a
+        // press on that frame misses the link. Two idle frames let the tooltip
+        // appear and the hover settle back, so the press lands the way a real
+        // user's click does: hover, see the URL, then press and release.
+        frame(&status, Vec::new());
+        frame(&status, Vec::new());
+        frame(&status, vec![press(pos, true)]);
+        frame(&status, vec![press(pos, false)]);
+        assert!(
+            ctx.logger
+                .snapshot_arc()
+                .contains("external open suppressed: url"),
+            "clicking the link must route through crate::external::open_url"
+        );
+
+        // With no known address, the placeholder stays plain non-clickable text.
+        ctx.logger.clear();
+        let placeholder_status = crate::web::DesktopStatus {
+            addresses: Vec::new(),
+            ..status
+        };
+        let placeholder = "http://<this computer>:8099/api/v1/status";
+        let out = frame(&placeholder_status, Vec::new());
+        let pos = text_center(&out, placeholder).expect("placeholder URL is rendered");
+        frame(&placeholder_status, vec![egui::Event::PointerMoved(pos)]);
+        frame(&placeholder_status, Vec::new());
+        frame(&placeholder_status, Vec::new());
+        frame(&placeholder_status, vec![press(pos, true)]);
+        frame(&placeholder_status, vec![press(pos, false)]);
+        assert!(
+            !ctx.logger
+                .snapshot_arc()
+                .contains("external open suppressed: url"),
+            "placeholder URL must not be clickable"
         );
     }
 }

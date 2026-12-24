@@ -2028,6 +2028,36 @@ pub struct WebSettings {
     /// same port: no pairing, no login, no personal data. Only ever served
     /// while the page itself is on; off makes those addresses answer 404.
     pub status_api: bool,
+    /// How often `/api/v1/stream` checks for status changes, in milliseconds
+    /// (`50..=1000`, default `250`). Out-of-range values clamp on load; missing
+    /// or garbage values fall back to the default.
+    #[serde(
+        default = "default_status_api_interval_ms",
+        deserialize_with = "status_api_interval_lenient"
+    )]
+    pub status_api_interval_ms: u64,
+}
+
+/// The default, minimum and maximum Status API stream interval (ms).
+pub const STATUS_API_INTERVAL_DEFAULT_MS: u64 = 250;
+pub const STATUS_API_INTERVAL_MIN_MS: u64 = 50;
+pub const STATUS_API_INTERVAL_MAX_MS: u64 = 1000;
+
+fn default_status_api_interval_ms() -> u64 {
+    STATUS_API_INTERVAL_DEFAULT_MS
+}
+
+/// Clamps a Status API stream interval into `50..=1000` ms, falling back to
+/// the default for any non-integer or negative value.
+fn status_api_interval_lenient<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(raw
+        .as_u64()
+        .map(|ms| ms.clamp(STATUS_API_INTERVAL_MIN_MS, STATUS_API_INTERVAL_MAX_MS))
+        .unwrap_or(STATUS_API_INTERVAL_DEFAULT_MS))
 }
 
 impl Default for WebSettings {
@@ -2037,6 +2067,7 @@ impl Default for WebSettings {
             port: 8099,
             tls: WebTlsMode::default(),
             status_api: true,
+            status_api_interval_ms: STATUS_API_INTERVAL_DEFAULT_MS,
         }
     }
 }
@@ -2926,6 +2957,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/Web/Port" => "Phone & Tablet Page Port",
         "/Web/Tls" => "Phone & Tablet Page Connection",
         "/Web/StatusApi" => "Status API (no login)",
+        "/Web/StatusApiIntervalMs" => "Status API Stream Interval",
         _ => {
             // Fall back to the last key, spaced out: "BallWindow" -> "Ball Window".
             let key = pointer.rsplit('/').next().unwrap_or(pointer);
@@ -3543,6 +3575,7 @@ pub(crate) mod distinctive {
         s.web.port = 18_099;
         s.web.tls = WebTlsMode::HttpsOnly;
         s.web.status_api = false;
+        s.web.status_api_interval_ms = 100;
         s.video.replay_as_popup = true;
         s.video.replay_wait_for_both = false;
         s.video.popup_view = ReplayAngle::Angle2;
@@ -3827,6 +3860,49 @@ mod tests {
         }));
         assert_eq!(damaged.cockpit_home, d.cockpit_home);
         assert_eq!(damaged.range_hud_home, d.range_hud_home);
+    }
+
+    #[test]
+    fn status_api_interval_round_trips_clamps_and_resets() {
+        assert_eq!(
+            WebSettings::default().status_api_interval_ms,
+            STATUS_API_INTERVAL_DEFAULT_MS
+        );
+        // Missing key falls back to the default.
+        let missing = read(&format!(
+            r#"{{ "SettingsVersion": {CURRENT_VERSION}, "Web": {{}} }}"#
+        ));
+        assert_eq!(missing.web.status_api_interval_ms, 250);
+        // Out-of-range values clamp on load.
+        let low = read(&format!(
+            r#"{{ "SettingsVersion": {CURRENT_VERSION}, "Web": {{ "StatusApiIntervalMs": 10 }} }}"#
+        ));
+        assert_eq!(low.web.status_api_interval_ms, 50);
+        let high = read(&format!(
+            r#"{{ "SettingsVersion": {CURRENT_VERSION}, "Web": {{ "StatusApiIntervalMs": 5000 }} }}"#
+        ));
+        assert_eq!(high.web.status_api_interval_ms, 1000);
+        // Non-integer or negative values fall back to the default.
+        for garbage in [r#""fast""#, "-5", "true", "null"] {
+            let parsed = read(&format!(
+                r#"{{ "SettingsVersion": {CURRENT_VERSION}, "Web": {{ "StatusApiIntervalMs": {garbage} }} }}"#
+            ));
+            assert_eq!(
+                parsed.web.status_api_interval_ms, 250,
+                "garbage value {garbage}"
+            );
+        }
+        // Valid value round-trips under the PascalCase key.
+        let mut s = AppSettings::default();
+        s.web.status_api_interval_ms = 100;
+        let json = serde_json::to_string_pretty(&s).unwrap();
+        assert!(json.contains("\"StatusApiIntervalMs\": 100"));
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value[crate::settings_upgrade::VERSION_KEY] = CURRENT_VERSION.into();
+        let back = read(&value.to_string());
+        assert_eq!(back.web.status_api_interval_ms, 100);
+        // restored_defaults resets it back to 250.
+        assert_eq!(back.restored_defaults().web.status_api_interval_ms, 250);
     }
 
     #[test]
