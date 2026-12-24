@@ -1126,16 +1126,19 @@ impl Router {
         ));
         let initial = super::status_api::status_json(&self.app.ctx);
         let interval = api_stream_interval(&self.app.ctx);
+        // Missed ticks are delayed, not burst: a producer that fell behind (a
+        // stalled send, a busy frame) must not fire a burst of ticks the
+        // moment it wakes — one event per interval, always.
+        let mut state_timer =
+            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        state_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let state = ApiStreamState {
             app: self.app.clone(),
             // The comparison starts at the document the client is about to
             // receive, so the first event is the first real change.
             last: without_time(&initial),
             last_shot: initial.get("lastShot").cloned(),
-            state_timer: tokio::time::interval_at(
-                tokio::time::Instant::now() + interval,
-                interval,
-            ),
+            state_timer,
             state_interval: interval,
             heart_timer: tokio::time::interval_at(
                 tokio::time::Instant::now() + self.app.heart_interval,
@@ -1325,18 +1328,15 @@ impl Drop for EventGuard {
 }
 
 /// The configured Status API stream tick interval, clamped to the allowed
-/// range. Falls back to [`super::status_api::STREAM_INTERVAL`] if somehow zero.
+/// range. The range's minimum is above zero ([`crate::settings::STATUS_API_INTERVAL_MIN_MS`]),
+/// so the clamped value is never zero and no fallback is needed.
 fn api_stream_interval(ctx: &crate::state::SharedContext) -> Duration {
     let ms = ctx.get_settings().web.status_api_interval_ms;
     let clamped = ms.clamp(
         crate::settings::STATUS_API_INTERVAL_MIN_MS,
         crate::settings::STATUS_API_INTERVAL_MAX_MS,
     );
-    if clamped == 0 {
-        super::status_api::STREAM_INTERVAL
-    } else {
-        Duration::from_millis(clamped)
-    }
+    Duration::from_millis(clamped)
 }
 
 /// The read-only Status API's stream producer: the status document on every
@@ -1354,14 +1354,17 @@ async fn api_stream_producer(mut state: ApiStreamState, tx: mpsc::Sender<Frame<B
             }
             _ = state.state_timer.tick() => {
                 // Re-arm immediately if the user changed the interval while
-                // this stream was open.
+                // this stream was open — delayed ticks there too, so the new
+                // interval never bursts after the change.
                 let desired = api_stream_interval(&state.app.ctx);
                 if desired != state.state_interval {
                     state.state_interval = desired;
-                    state.state_timer = tokio::time::interval_at(
+                    let mut timer = tokio::time::interval_at(
                         tokio::time::Instant::now() + desired,
                         desired,
                     );
+                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    state.state_timer = timer;
                 }
                 // The API's own switch: off means off, and the streams end
                 // with it (the page off stops the whole listener).

@@ -22,11 +22,6 @@ use serde_json::{json, Value};
 /// a change that adds or removes a key bumps this.
 pub const API_VERSION: i64 = 1;
 
-/// How often the status API's stream looks for a change: four times a second
-/// at most, which is the coalescing the stream promises (several changes
-/// inside one tick travel as one event).
-pub const STREAM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-
 /// The whole status document: the top-level clock plus the four blocks.
 pub fn status_json(ctx: &SharedContext) -> Value {
     let state = ctx.snapshot();

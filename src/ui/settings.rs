@@ -1930,14 +1930,18 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         "",
     );
     let mut interval_ms = app.settings_draft.web.status_api_interval_ms;
+    // Greyed while the Status API or the page is off: the interval of a
+    // stream that does not run is not worth editing.
+    let status_api_active = app.settings_draft.web.status_api && live.enabled;
     let (_, slot) = setting_row(ui, "Stream interval:", |ui| {
-        form::u64_drag(
+        form::u64_drag_enabled(
             ui,
             &mut interval_ms,
             crate::settings::STATUS_API_INTERVAL_MIN_MS
                 ..=crate::settings::STATUS_API_INTERVAL_MAX_MS,
             " ms",
             &mut app.settings_dirty,
+            status_api_active,
         )
         .on_hover_text(
             "How often the Status API stream checks for changes. Lower values \
@@ -1962,8 +1966,10 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
          can read it without an account. The page above is the only door — \
          with the page off, these addresses do not exist.",
     );
-    // The two addresses, with the page's own scheme and first address (the
-    // same choice the pairing code's QR makes below).
+    // The two addresses, with the page's own scheme and the address the
+    // pairing code's QR uses below — the "Page Address:" pick, not blindly
+    // the first one. Plain text while the page or the Status API is off:
+    // nothing serves them then, so there is nothing to click.
     {
         let show_http = ui
             .data(|d| d.get_temp::<bool>(egui::Id::new("web-use-http")))
@@ -1975,7 +1981,23 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         } else {
             "https"
         };
-        render_status_api_addresses(ui, &app.ctx.logger, scheme, &status);
+        let picked = ui
+            .ctx()
+            .data(|d| d.get_temp::<usize>(egui::Id::new("web-qr-address")))
+            .unwrap_or(0);
+        let host = match picked {
+            0 => status.addresses.first(),
+            n => status.addresses.get(n - 1),
+        }
+        .map(|a| a.host.as_str());
+        render_status_api_addresses(
+            ui,
+            &app.ctx.logger,
+            scheme,
+            &status,
+            host,
+            app.settings_draft.web.status_api && live.enabled,
+        );
     }
 
     // The hotkey remote's own main switch: the very setting the Remote
@@ -2316,36 +2338,33 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     }
 }
 
-/// The two Status API URLs: clickable theme-coloured links routed through
-/// `crate::external::open_url` when a local host address is known, or plain
-/// non-clickable weak text for the `<this computer>` placeholder.
+/// The two Status API URLs: clickable theme-coloured links on `host` — the
+/// address the page's QR uses, the "Page Address:" pick — routed through
+/// `crate::external::open_url`, and only while `active` (the page and the
+/// Status API both on): with either off nothing serves them, so there is
+/// nothing to click and they are plain non-clickable weak text. Without a
+/// known LAN address they are the `<this computer>` placeholder, plain text
+/// whether on or off.
 fn render_status_api_addresses(
     ui: &mut egui::Ui,
     logger: &crate::logger::AppLogger,
     scheme: &str,
     status: &crate::web::DesktopStatus,
+    host: Option<&str>,
+    active: bool,
 ) {
-    if let Some(host) = status.addresses.first().map(|address| address.host.as_str()) {
-        for suffix in ["/api/v1/status", "/api/v1/stream"] {
-            let url = format!("{scheme}://{host}:{}{suffix}", status.port);
-            if ui
-                .link(egui::RichText::new(&url).monospace().size(12.0))
-                .on_hover_text(&url)
-                .clicked()
-            {
+    for suffix in ["/api/v1/status", "/api/v1/stream"] {
+        let url = match host {
+            Some(host) => format!("{scheme}://{host}:{}{suffix}", status.port),
+            None => format!("{scheme}://<this computer>:{}{suffix}", status.port),
+        };
+        let text = egui::RichText::new(&url).monospace().size(12.0);
+        if active && host.is_some() {
+            if ui.link(text).on_hover_text(&url).clicked() {
                 let _ = crate::external::open_url(Some(logger), &url);
             }
-        }
-    } else {
-        for suffix in ["/api/v1/status", "/api/v1/stream"] {
-            ui.weak(
-                egui::RichText::new(format!(
-                    "{scheme}://<this computer>:{}{suffix}",
-                    status.port
-                ))
-                .monospace()
-                .size(12.0),
-            );
+        } else {
+            ui.weak(text);
         }
     }
 }
@@ -6171,7 +6190,10 @@ mod tests {
             paired: Vec::new(),
             error: None,
         };
-        let frame = |status: &crate::web::DesktopStatus, events: Vec<egui::Event>| {
+        let frame = |status: &crate::web::DesktopStatus,
+                     host: Option<&str>,
+                     active: bool,
+                     events: Vec<egui::Event>| {
             egui_ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -6183,25 +6205,27 @@ mod tests {
                 },
                 |egui_ctx| {
                     egui::CentralPanel::default().show(egui_ctx, |ui| {
-                        super::render_status_api_addresses(ui, &ctx.logger, "http", status);
+                        super::render_status_api_addresses(
+                            ui, &ctx.logger, "http", status, host, active,
+                        );
                     });
                 },
             )
         };
 
         let url = "http://192.0.2.10:8099/api/v1/status";
-        let out = frame(&status, Vec::new());
+        let out = frame(&status, Some("192.0.2.10"), true, Vec::new());
         let pos = text_center(&out, url).expect("status URL is rendered");
-        frame(&status, vec![egui::Event::PointerMoved(pos)]);
+        frame(&status, Some("192.0.2.10"), true, vec![egui::Event::PointerMoved(pos)]);
         // The link carries an `on_hover_text` tooltip. egui reports a widget
         // as not hovered for the single frame its tooltip first draws, so a
         // press on that frame misses the link. Two idle frames let the tooltip
         // appear and the hover settle back, so the press lands the way a real
         // user's click does: hover, see the URL, then press and release.
-        frame(&status, Vec::new());
-        frame(&status, Vec::new());
-        frame(&status, vec![press(pos, true)]);
-        frame(&status, vec![press(pos, false)]);
+        frame(&status, Some("192.0.2.10"), true, Vec::new());
+        frame(&status, Some("192.0.2.10"), true, Vec::new());
+        frame(&status, Some("192.0.2.10"), true, vec![press(pos, true)]);
+        frame(&status, Some("192.0.2.10"), true, vec![press(pos, false)]);
         assert!(
             ctx.logger
                 .snapshot_arc()
@@ -6216,18 +6240,113 @@ mod tests {
             ..status
         };
         let placeholder = "http://<this computer>:8099/api/v1/status";
-        let out = frame(&placeholder_status, Vec::new());
+        let out = frame(&placeholder_status, None, true, Vec::new());
         let pos = text_center(&out, placeholder).expect("placeholder URL is rendered");
-        frame(&placeholder_status, vec![egui::Event::PointerMoved(pos)]);
-        frame(&placeholder_status, Vec::new());
-        frame(&placeholder_status, Vec::new());
-        frame(&placeholder_status, vec![press(pos, true)]);
-        frame(&placeholder_status, vec![press(pos, false)]);
+        frame(&placeholder_status, None, true, vec![egui::Event::PointerMoved(pos)]);
+        frame(&placeholder_status, None, true, Vec::new());
+        frame(&placeholder_status, None, true, Vec::new());
+        frame(&placeholder_status, None, true, vec![press(pos, true)]);
+        frame(&placeholder_status, None, true, vec![press(pos, false)]);
         assert!(
             !ctx.logger
                 .snapshot_arc()
                 .contains("external open suppressed: url"),
             "placeholder URL must not be clickable"
+        );
+    }
+
+    /// The links follow the address the page's QR uses — the "Page Address:"
+    /// pick, not blindly the first one — and are plain non-clickable text
+    /// while the Status API or the page is off: nothing serves them then.
+    #[test]
+    fn status_api_links_follow_the_picked_address_and_go_plain_when_off() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("status-api-links-off");
+        let dir = temp_guard.path().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = crate::state::SharedContext::new_in_dir(dir, tx);
+        let egui_ctx = egui::Context::default();
+
+        let text_center = |output: &egui::FullOutput, text: &str| -> Option<egui::Pos2> {
+            for shape in &output.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if t.galley.text() == text {
+                        return Some(t.visual_bounding_rect().center());
+                    }
+                }
+            }
+            None
+        };
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+
+        // Two addresses: the first is not the one the QR picked.
+        let status = crate::web::DesktopStatus {
+            enabled: true,
+            port: 8099,
+            tls_fingerprint: None,
+            tls_warning: None,
+            addresses: vec![
+                crate::web::AddressInfo { host: "192.0.2.10".to_string(), adapter: "eth0".to_string() },
+                crate::web::AddressInfo { host: "192.0.2.20".to_string(), adapter: "wlan0".to_string() },
+            ],
+            pairing_code: None,
+            pairing_expires_in_secs: None,
+            paired: Vec::new(),
+            error: None,
+        };
+        let frame = |host: Option<&str>, active: bool, events: Vec<egui::Event>| {
+            egui_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |egui_ctx| {
+                    egui::CentralPanel::default().show(egui_ctx, |ui| {
+                        super::render_status_api_addresses(
+                            ui, &ctx.logger, "http", &status, host, active,
+                        );
+                    });
+                },
+            )
+        };
+
+        // On: the picked address (the second one) is the link, the first is
+        // not rendered at all.
+        let picked_url = "http://192.0.2.20:8099/api/v1/status";
+        let out = frame(Some("192.0.2.20"), true, Vec::new());
+        assert!(
+            text_center(&out, picked_url).is_some(),
+            "the picked address must be the link"
+        );
+        assert!(
+            text_center(&out, "http://192.0.2.10:8099/api/v1/status").is_none(),
+            "the first address must not be used"
+        );
+
+        // Off (the page or the Status API off): the same URL is rendered as
+        // plain text, and pressing it opens nothing.
+        ctx.logger.clear();
+        let out = frame(Some("192.0.2.20"), false, Vec::new());
+        let pos = text_center(&out, picked_url).expect("off URL is rendered as text");
+        frame(Some("192.0.2.20"), false, vec![egui::Event::PointerMoved(pos)]);
+        frame(Some("192.0.2.20"), false, Vec::new());
+        frame(Some("192.0.2.20"), false, Vec::new());
+        frame(Some("192.0.2.20"), false, vec![press(pos, true)]);
+        frame(Some("192.0.2.20"), false, vec![press(pos, false)]);
+        assert!(
+            !ctx.logger
+                .snapshot_arc()
+                .contains("external open suppressed: url"),
+            "an off Status API must not serve clickable links"
         );
     }
 }

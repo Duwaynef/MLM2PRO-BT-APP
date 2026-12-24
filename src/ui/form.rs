@@ -286,6 +286,35 @@ pub fn u64_drag(
     response
 }
 
+/// [`u64_drag`] that can be greyed out: `enabled` false draws the box
+/// disabled — non-interactive and grey, like every other control whose
+/// setting does not apply right now.
+pub fn u64_drag_enabled(
+    ui: &mut egui::Ui,
+    val: &mut u64,
+    range: std::ops::RangeInclusive<u64>,
+    suffix: &str,
+    dirty: &mut bool,
+    enabled: bool,
+) -> egui::Response {
+    let mut drag = egui::DragValue::new(val).range(range).speed(1.0);
+    if !suffix.is_empty() {
+        drag = drag.suffix(suffix);
+    }
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.add_sized(
+                egui::vec2(NUMBER_WIDTH, ROW_HEIGHT),
+                drag.update_while_editing(false),
+            )
+        })
+        .response;
+    if response.changed() {
+        *dirty = true;
+    }
+    response
+}
+
 /// A number box of the page's one width.
 pub fn i32_drag(
     ui: &mut egui::Ui,
