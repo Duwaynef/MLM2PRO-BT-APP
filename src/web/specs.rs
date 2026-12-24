@@ -1697,16 +1697,30 @@ fn build() -> Vec<Spec> {
             "nativeCameraFps",
             "/Putting/NativePutting/camera_fps",
             "Tracker frame rate",
-            Kind::Number {
-                min: 0.0,
-                max: 240.0,
-                unit: " fps",
-            },
+            // A choice, not a number: the stored "Unlimited" (`UNLIMITED_FPS`,
+            // the highest rate the camera offers) is far above any sane number
+            // range, and a stored rate the camera reports is shown as its
+            // current value while the page offers the two the desktop always
+            // has. The camera's reported rates are picked on the computer.
+            Kind::Choice(vec![
+                Choice {
+                    id: "automatic",
+                    label: "Automatic",
+                    label_path: None,
+                    stored: Stored::Num(0.0),
+                },
+                Choice {
+                    id: "unlimited",
+                    label: "Unlimited",
+                    label_path: None,
+                    stored: Stored::Num(crate::putting_tracker::UNLIMITED_FPS as f64),
+                },
+            ]),
             "putting",
             None,
             Some(use_native_putting),
             false,
-            "0 is automatic.",
+            "Automatic lets the camera choose; Unlimited takes the highest rate it offers.",
         ),
         spec(
             "nativeLimitProcessingFps",
@@ -4671,6 +4685,62 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.message, "This is set on the computer.");
+    }
+
+    /// The tracker frame rate row is a choice: the stored Unlimited
+    /// (`UNLIMITED_FPS`) shows as "unlimited" instead of a number above any
+    /// sane range, Automatic as "automatic", and a rate the camera reports
+    /// still shows as the value in force; a page write lands as the u32.
+    #[test]
+    fn the_tracker_frame_rate_row_offers_automatic_and_unlimited() {
+        let mut settings = AppSettings::default();
+        settings.putting.use_native_putting = true;
+        let row = |settings: &AppSettings| {
+            read_rows(settings, LaunchMonitorKind::Mlm2Pro, "MLM2PRO", true, false)
+                .into_iter()
+                .flat_map(|section| section.fields)
+                .find(|field| field.id == "nativeCameraFps")
+                .expect("the row is on the Camera page")
+        };
+        let field = row(&settings);
+        assert_eq!(field.value, Some(FieldValue::Text("automatic".into())));
+        settings.putting.native_putting.camera_fps = crate::putting_tracker::UNLIMITED_FPS;
+        let field = row(&settings);
+        assert_eq!(field.value, Some(FieldValue::Text("unlimited".into())));
+        assert_eq!(
+            field
+                .options
+                .iter()
+                .map(|option| option.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["automatic", "unlimited"]
+        );
+        // A rate the camera reports stays visible as the value in force.
+        settings.putting.native_putting.camera_fps = 120;
+        let field = row(&settings);
+        assert_eq!(field.value, Some(FieldValue::Number(120.0)));
+        // The page writes a choice id; it lands as the stored u32.
+        let spec = specs()
+            .iter()
+            .find(|spec| spec.id == "nativeCameraFps")
+            .expect("the row");
+        let value = validate(
+            spec,
+            &ActionValue {
+                text: Some("unlimited".into()),
+                bool: None,
+                number: None,
+                list: None,
+            },
+        )
+        .expect("unlimited is on the list");
+        assert_eq!(value, json!(crate::putting_tracker::UNLIMITED_FPS as i64));
+        let written =
+            crate::settings::write_path(&settings, spec.path, &value).expect("the leaf exists");
+        assert_eq!(
+            written.putting.native_putting.camera_fps,
+            crate::putting_tracker::UNLIMITED_FPS
+        );
     }
 
     #[test]
