@@ -324,6 +324,11 @@ mod tests {
         /// The Wi-Fi picker's runner and cache are process-wide statics, so
         /// these tests run one at a time; held until the test ends.
         _guard: std::sync::MutexGuard<'static, ()>,
+        /// The same story for the computer's own Wi-Fi name reader: its fake
+        /// runner and cache are statics too, and its background probe reads
+        /// the runner when it runs, not when it is spawned. Held for the
+        /// test's whole life.
+        _wifi_guard: std::sync::MutexGuard<'static, ()>,
     }
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -357,6 +362,9 @@ mod tests {
     impl Test {
         fn new(tag: &str) -> Self {
             let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let wifi_guard = crate::launch_monitor::mlm::wifi_current::TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let temp_guard =
                 crate::testdirs::TempDirGuard::new(&format!("wifi-prompt-{tag}"));
             let dir = temp_guard.path().to_path_buf();
@@ -374,6 +382,7 @@ mod tests {
                 egui: egui::Context::default(),
                 panel: Mlm2ProPanel::default(),
                 _guard: guard,
+                _wifi_guard: wifi_guard,
             };
             test.sent();
             test
@@ -619,13 +628,21 @@ mod tests {
         crate::launch_monitor::mlm::wifi_current::set_runner(Some(fake_current_ssid));
         t.ctx
             .set_wifi_scan_results(vec![("HomeNet".into(), 71), ("Other".into(), 11)]);
-        t.shows("Wi-Fi Password:"); // a couple of frames; the picker runs in them
-        let ssid = t
-            .panel
-            .wifi_prompt
-            .as_ref()
-            .map(|p| p.ssid.clone())
-            .unwrap_or_default();
+        // `cached()` refreshes in the background; pump frames until it arrives.
+        let mut ssid = String::new();
+        for _ in 0..50 {
+            t.shows("Wi-Fi Password:");
+            ssid = t
+                .panel
+                .wifi_prompt
+                .as_ref()
+                .map(|p| p.ssid.clone())
+                .unwrap_or_default();
+            if ssid == "HomeNet" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(ssid, "HomeNet", "the scan's own network is preselected");
         crate::launch_monitor::mlm::wifi_current::set_runner(None);
     }
