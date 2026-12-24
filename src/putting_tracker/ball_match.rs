@@ -32,6 +32,15 @@ const WHITE_MAX_S_CAP: u8 = 72;
 const MIN_MATCH_RADIUS: f32 = 3.0;
 /// The blob search stays inside this many pixels around a click.
 const SEARCH_HALF: i32 = 90;
+/// The roundness (`4πA/P²`) a blob must show to be accepted as a ball to
+/// calibrate from — the click's match, the brightness rescue's blob and the
+/// cleaning check all gate on it. Stricter than the detector's
+/// [`super::vision::MIN_BALL_CIRCULARITY`] (0.58) on purpose: the detector
+/// keeps whatever is left of a ball's mask, but calibration hands this range
+/// to every frame, and a blob that is only barely round is one a shading
+/// change or a mat seam could turn into a crescent — better to refuse the
+/// click than to save a range that tracks a half-ball.
+const MIN_MATCH_CIRCULARITY: f32 = 0.60;
 
 /// What one click or auto-calibration found for the target ball.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -764,11 +773,24 @@ fn rescue_by_brightness(
     // The whole disc's colour is the ball's range: shading, highlight and all.
     let disc = ring_hsv(rgba, w, h, (m.cx, m.cy, m.radius_px), (0.0, RIM_RING.1), &[]);
     let (rmin, rmax, rwhite, _) = build_hsv_range(&disc)?;
-    let (_, rm, redge) =
-        segment_and_fit_around(rgba, w, h, m.cx.round() as i32, m.cy.round() as i32, rmin, rmax)?;
-    if redge {
-        return None;
-    }
+    // The disc's range re-segmented around the disc's centre. When it finds no
+    // seed there — the range matches no pixel under the click — the brightness
+    // blob itself stands in: it is the whole ball already, shaded side and all.
+    // A re-segmentation that runs off the search window's edge is still refused:
+    // that range admits the window's surroundings, not just the ball.
+    let rm = match segment_and_fit_around(
+        rgba,
+        w,
+        h,
+        m.cx.round() as i32,
+        m.cy.round() as i32,
+        rmin,
+        rmax,
+    ) {
+        Some((_, rm, false)) => rm,
+        Some((_, _, true)) => return None,
+        None => m,
+    };
     // The re-segmented HSV blob when the disc's range holds it round; else the
     // brightness blob itself — the whole ball, shaded side and all — when a
     // wide hue spread (a ball lit across two hues) would otherwise cut the
@@ -776,7 +798,7 @@ fn rescue_by_brightness(
     let round = |b: &super::vision::BlobMetrics| {
         b.radius_px >= MIN_MATCH_RADIUS
             && b.bbox_fill >= 0.50
-            && b.circularity >= 0.60
+            && b.circularity >= MIN_MATCH_CIRCULARITY
             && (0.6..=1.67).contains(&b.aspect)
     };
     let accepted = if round(&rm) { rm } else if round(&m) { m } else { return None };
@@ -963,8 +985,10 @@ fn measure_mask_for_clean(
             return (usize::MAX, 0, None, false);
         };
         // Same suppression the live detector applies after detection: the
-        // cleaning objective is the mask the live view actually shows.
-        scratch.drop_sub_min_radius(w, y1 - y0, cfg.min_radius_px);
+        // cleaning objective is the mask the live view actually shows — and
+        // the ball's own component survives it, as it does live, so the
+        // roundness check below measures the ball and not an empty mask.
+        scratch.drop_sub_min_radius(w, y1 - y0, cfg.min_radius_px, Some((bcx, bcy, y0)));
         let roi_h = y1 - y0;
         for ry in 0..roi_h {
             let fy = (y0 + ry) as f32;
@@ -998,7 +1022,7 @@ fn measure_mask_for_clean(
             let m = ball_blob_metrics_in_mask(&scratch.mask, w, y0, y1, bcx, bcy);
             let ok = m.is_some_and(|m| {
                 is_plausible_ball(&m)
-                    && m.circularity >= 0.60
+                    && m.circularity >= MIN_MATCH_CIRCULARITY
                     && m.radius_px >= MIN_MATCH_RADIUS
                     // The detector's size gate: a blob it would call "too small"
                     // or "too large" is not a ball the live view keeps, so a
@@ -1147,7 +1171,10 @@ fn ball_hsv_envelope(
 /// wide (>= [`CLEAN_ENVELOPE_MAX_WIDTH`]): a wide distribution means the ball
 /// overlaps the background's shading range, so any bound near its edge sits
 /// inside the per-frame jitter and would cut the ball on frames calibration
-/// never saw.
+/// never saw. Hue is a circle, so the hue bounds are compared around the
+/// circle: a range that wraps through 0 (an orange-red ball) has bounds that
+/// move across 0 towards the envelope, and "outside the envelope" is the
+/// circular distance to it, not the difference of the raw values.
 fn move_keeps_ball_envelope(
     cmin: [u8; 3],
     cmax: [u8; 3],
@@ -1183,10 +1210,26 @@ fn move_keeps_ball_envelope(
     if cmax[1] < hsv_max[1] && i32::from(cmax[1]) < i32::from(s_hi) + CLEAN_ENV_MARGIN {
         return false;
     }
-    if cmin[0] > hsv_min[0] && i32::from(cmin[0]) > i32::from(h_lo) - CLEAN_ENV_MARGIN {
+    // A moved hue bound is refused when it sits inside the ball's own hue
+    // envelope or within [`CLEAN_ENV_MARGIN`] of either of its edges — the
+    // distance measured around the hue circle, so a bound that crossed 0 is
+    // still seen as one step from the envelope it left.
+    let in_envelope = |h: u8| {
+        if h_lo <= h_hi {
+            h >= h_lo && h <= h_hi
+        } else {
+            h >= h_lo || h <= h_hi
+        }
+    };
+    let near_envelope = |h: u8| {
+        in_envelope(h)
+            || hue_signed_diff(h as f32, h_lo as f32).abs() < CLEAN_ENV_MARGIN as f32
+            || hue_signed_diff(h as f32, h_hi as f32).abs() < CLEAN_ENV_MARGIN as f32
+    };
+    if cmin[0] != hsv_min[0] && near_envelope(cmin[0]) {
         return false;
     }
-    if cmax[0] < hsv_max[0] && i32::from(cmax[0]) < i32::from(h_hi) + CLEAN_ENV_MARGIN {
+    if cmax[0] != hsv_max[0] && near_envelope(cmax[0]) {
         return false;
     }
     true
@@ -1467,7 +1510,7 @@ pub fn auto_match_ball(
     let round = |m: &super::vision::BlobMetrics| {
         m.radius_px >= MIN_MATCH_RADIUS
             && m.bbox_fill >= 0.50
-            && m.circularity >= 0.60
+            && m.circularity >= MIN_MATCH_CIRCULARITY
             && (0.6..=1.67).contains(&m.aspect)
     };
     if !round(&final_metrics) {
@@ -1477,6 +1520,24 @@ pub fn auto_match_ball(
                 hsv_max = rmax;
                 white = rwhite;
                 final_metrics = rm;
+                // The interior the separation below works from is the
+                // rescued whole disc now, not the crescent the patch saw: a
+                // cut judged on the crescent's p10..p90 could slice off the
+                // shaded half the rescue just took in.
+                let r_inner_sq = (rm.radius_px * 0.78).max(2.0).powi(2);
+                let x0 = ((rm.cx - rm.radius_px).floor().max(0.0)) as usize;
+                let x1 = ((rm.cx + rm.radius_px).ceil().min(w as f32 - 1.0)) as usize;
+                let y0 = ((rm.cy - rm.radius_px).floor().max(0.0)) as usize;
+                let y1 = ((rm.cy + rm.radius_px).ceil().min(h as f32 - 1.0)) as usize;
+                interior.clear();
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let d2 = (x as f32 - rm.cx).powi(2) + (y as f32 - rm.cy).powi(2);
+                        if d2 <= r_inner_sq {
+                            interior.push(pixel_hsv(rgba, w, x, y));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2006,9 +2067,12 @@ pub fn auto_calibrate_sequence(
             // The incoming range (auto_match_ball may have cleaned it on a
             // single frame) is not plausible for the whole sequence: fall
             // back to the track range and clean from there, so a range that
-            // would lose the ball on some frames is never kept.
+            // would lose the ball on some frames is never kept. The track's
+            // white verdict goes with its range: a white ball's range with a
+            // coloured ball's white flag (or the reverse) tracks neither.
             ball.hsv_min = hsv_min;
             ball.hsv_max = hsv_max;
+            ball.white = white;
             ball.stray_px_after = clean_background(
                 frames,
                 w,
@@ -2346,9 +2410,13 @@ mod tests {
         }
     }
 
-    /// Build a noisy olive/yellow-brown carpet frame with scattered 3×3
-    /// yellow-brown speckle clusters (surviving 3×3 morphological opening)
-    /// outside the ball's immediate 2×r ring, plus a shaded ball at `(cx, cy)`.
+    /// Build a noisy olive/yellow-brown carpet frame with scattered
+    /// `speck_size`×`speck_size` yellow-brown speckle blocks (surviving 3×3
+    /// morphological opening; `speck_size` 16 also survives the size-gate
+    /// drop, its bbox radius 8 above the 7.7 px minimum) outside the ball's
+    /// immediate 2.2×r ring, plus a shaded ball at `(cx, cy)`. The specks'
+    /// saturation starts at `speck_s` and runs up 11.
+    #[allow(clippy::too_many_arguments)]
     fn noisy_yellow_brown_carpet_scene(
         ball_hue: u8,
         ball_s: u8,
@@ -2356,6 +2424,8 @@ mod tests {
         (cx, cy): (i32, i32),
         r: i32,
         seed: u64,
+        speck_size: usize,
+        speck_s: u8,
     ) -> Vec<u8> {
         let mut rng = TestLcg(seed);
         let mut out = vec![255u8; W * H * 4];
@@ -2371,28 +2441,31 @@ mod tests {
             }
         }
 
-        // Inject scattered 3×3 yellow-brown speckle clusters outside 2.2*r of
-        // the ball: close to the yellow ball's hue (H=28..30), dimmer/less
-        // saturated than the ball (S=168..178, V=168..180) so widen_to_rim's
-        // NOISE_MARGIN_SV lets them in unless clean_background tightens back.
+        // Inject scattered speckle blocks outside 2.2*r of the ball: close to
+        // the yellow ball's hue (H=28..30), dimmer than the ball (V=186..192,
+        // its rim at ~201) so widen_to_rim's NOISE_MARGIN_SV lets them in
+        // unless clean_background tightens back. `speck_s` keeps their
+        // saturation within CLEAN_ENV_MARGIN of the ball's when set at 218:
+        // the S bound may not rise past s_lo - 8, so only the V bound can
+        // remove them — the test then proves the tightening, not a side road.
         let mut placed = 0usize;
         for _ in 0..400 {
             if placed >= 18 {
                 break;
             }
-            let sx = 8 + (rng.next_u32() as usize % (W - 16));
-            let sy = 8 + (rng.next_u32() as usize % (H - 16));
+            let sx = 8 + (rng.next_u32() as usize % (W - 2 * speck_size - 8));
+            let sy = 8 + (rng.next_u32() as usize % (H - 2 * speck_size - 8));
             let d = ((sx as i32 - cx) as f32).hypot((sy as i32 - cy) as f32);
             if d < r as f32 * 2.2 {
                 continue;
             }
             let sh = 28.0 + (rng.next_u32() % 3) as f32;
-            let ss = 212 + (rng.next_u32() % 11) as u8;
+            let ss = speck_s + (rng.next_u32() % 11) as u8;
             let sv = 186 + (rng.next_u32() % 7) as u8;
             let mut sp = [0u8; 3];
             hsv_to_rgb_opencv(sh, ss, sv, &mut sp);
-            for dy in 0..3 {
-                for dx in 0..3 {
+            for dy in 0..speck_size {
+                for dx in 0..speck_size {
                     let i = ((sy + dy) * W + (sx + dx)) * 4;
                     out[i..i + 3].copy_from_slice(&sp);
                 }
@@ -2433,7 +2506,7 @@ mod tests {
             roi_y_max: 1.0,
             ..NativePuttingConfig::default()
         };
-        let cal_frame = noisy_yellow_brown_carpet_scene(29, 225, 245, (160, 90), 14, 1);
+        let cal_frame = noisy_yellow_brown_carpet_scene(29, 225, 245, (160, 90), 14, 1, 3, 212);
         let m = auto_match_ball(&cal_frame, W, H, 160.0, 90.0, &base)
             .expect("yellow ball not matched");
         assert_eq!(m.stray_px_after, 0, "calibration left stray pixels: {m:?}");
@@ -2443,7 +2516,7 @@ mod tests {
         let mut scratch = VisionScratch::default();
 
         for seed in [1u64, 2, 3, 4, 5, 6] {
-            let rgba = noisy_yellow_brown_carpet_scene(29, 225, 245, (160, 90), 14, seed);
+            let rgba = noisy_yellow_brown_carpet_scene(29, 225, 245, (160, 90), 14, seed, 3, 212);
             let rgb = rgb_of(&rgba);
             let det = crate::putting_tracker::vision::detect_ball_with_scratch(
                 &rgb, W, H, &tuned, &mut scratch,
@@ -2474,8 +2547,10 @@ mod tests {
         }
     }
 
-    /// (b) Orange ball on the same noisy yellow-brown carpet is unaffected by
-    /// cleaning: same clean range and radius within 3%.
+    /// (b) Orange ball on the same noisy yellow-brown carpet — with speck
+    /// blocks too big for the size-gate drop — is unaffected by cleaning: the
+    /// specks sit outside its hue range, so the range it returns and the range
+    /// cleaning starts from are the same, and the radius stays within 3%.
     #[test]
     fn orange_ball_on_speckled_carpet_is_unchanged_by_cleaning() {
         let base = NativePuttingConfig {
@@ -2487,7 +2562,7 @@ mod tests {
             roi_y_max: 1.0,
             ..NativePuttingConfig::default()
         };
-        let rgba = noisy_yellow_brown_carpet_scene(12, 235, 245, (160, 90), 14, 1);
+        let rgba = noisy_yellow_brown_carpet_scene(12, 235, 245, (160, 90), 14, 1, 16, 218);
         let m = auto_match_ball(&rgba, W, H, 160.0, 90.0, &base)
             .expect("orange ball not matched");
         assert_eq!(m.stray_px_after, 0, "orange left stray pixels: {m:?}");
@@ -2496,6 +2571,8 @@ mod tests {
             "orange radius {} drifted > 3% from 14.0",
             m.radius_px
         );
+        // Pre-clean vs post-clean: cleaning has nothing to take out (the
+        // specks are outside the orange hue range), so it changes nothing.
         let (mut min_copy, mut max_copy) = (m.hsv_min, m.hsv_max);
         let stray = clean_background(
             &[&rgba],
@@ -2510,5 +2587,98 @@ mod tests {
         );
         assert_eq!(stray, Some(0));
         assert_eq!((min_copy, max_copy), (m.hsv_min, m.hsv_max));
+    }
+
+    /// (c) Speck blocks bigger than the size gate: 16×16 yellow-brown blocks
+    /// (bbox radius 8, above the 7.7 px minimum cleaning works with) that
+    /// `drop_sub_min_radius` cannot remove — only tightening the colour range
+    /// can. Their saturation sits within [`CLEAN_ENV_MARGIN`] of the ball's,
+    /// so the S bound may not rise past them: the V bound is the only road to
+    /// zero stray, and the match must take it.
+    #[test]
+    fn yellow_ball_cleans_speck_blocks_bigger_than_the_size_gate() {
+        let base = NativePuttingConfig {
+            start_zone_x_min: 0.0,
+            start_zone_x_max: 1.0,
+            track_zone_x_min: 0.0,
+            track_zone_x_max: 1.0,
+            roi_y_min: 0.0,
+            roi_y_max: 1.0,
+            ..NativePuttingConfig::default()
+        };
+        let rgba = noisy_yellow_brown_carpet_scene(29, 225, 245, (160, 90), 14, 7, 16, 218);
+        let m = auto_match_ball(&rgba, W, H, 160.0, 90.0, &base)
+            .expect("yellow ball not matched");
+        // Zero stray: the blocks — too big for the drop — are gone, so the
+        // tightening removed them.
+        assert_eq!(m.stray_px_after, 0, "big speck blocks survived: {m:?}");
+        // The V bound passed the blocks' brightness (they read V 186..192)
+        // but stays below the ball's own rim (~201): the blocks are too
+        // small to be discovered as balls, so no separation cut could have
+        // jumped the bound over the rim — only the cleaning loop got here,
+        // and it stopped under the envelope's margin.
+        assert!(
+            (193..200).contains(&(m.hsv_min[2] as i32)),
+            "v_min {} is not the cleaning loop's road past the blocks",
+            m.hsv_min[2]
+        );
+        // The ball itself is still there: round, at its size, detectable.
+        assert!(
+            ((m.radius_px - 14.0) / 14.0).abs() <= 0.03,
+            "radius {} drifted > 3% from 14.0",
+            m.radius_px
+        );
+        let mut tuned = base.clone();
+        m.apply(&mut tuned, 1.0);
+        let mut scratch = VisionScratch::default();
+        let det = crate::putting_tracker::vision::detect_ball_with_scratch(
+            &rgb_of(&rgba),
+            W,
+            H,
+            &tuned,
+            &mut scratch,
+        )
+        .expect("ball not detected after cleaning");
+        let metrics = ball_blob_metrics_in_mask(
+            &scratch.mask,
+            W,
+            scratch.roi_y0,
+            scratch.roi_y1,
+            det.cx,
+            det.cy,
+        )
+        .expect("ball blob metrics");
+        assert!(
+            metrics.circularity >= 0.85,
+            "circularity {:.3} < 0.85",
+            metrics.circularity
+        );
+    }
+
+    /// Hue is a circle, so the envelope check compares around it: a wrapped
+    /// range (min 175) tightening across 0 towards a non-wrapped envelope
+    /// (2..20) is refused when the step lands inside the envelope or within
+    /// its margin — including a step that crossed 0 and landed just outside
+    /// it, which the linear comparison accepted (0 is not above 175) — and is
+    /// allowed while the bound is still a margin away on the wrapped side,
+    /// which the linear comparison refused (171 is above 2 − 8).
+    #[test]
+    fn hue_envelope_check_is_wrap_aware() {
+        // V/S envelopes wide open; H envelope 2..20, not wrapping.
+        let env = (0u8, 255, 0, 255, 2, 20, false);
+        // A wrapped range for an orange-red ball: min 175 > max 8.
+        let (hsv_min, hsv_max) = ([175u8, 100, 100], [8u8, 200, 200]);
+        // (175 + 5) mod 180 = 0: crossed 0, landed outside the envelope —
+        // but 2 units from its low edge, inside the jitter margin.
+        let cmin = [((175 + 5) % 180) as u8, 100, 100];
+        assert!(!move_keeps_ball_envelope(cmin, hsv_max, hsv_min, hsv_max, env));
+        // (175 + 13) mod 180 = 8: inside the envelope.
+        let cmin = [((175 + 13) % 180) as u8, 100, 100];
+        assert!(!move_keeps_ball_envelope(cmin, hsv_max, hsv_min, hsv_max, env));
+        // A valid step on the wrapped side: min 170 → 171, still 11 units
+        // around the circle from the envelope's low edge (2).
+        let (min2, max2) = ([170u8, 100, 100], [5u8, 200, 200]);
+        let cmin = [171u8, 100, 100];
+        assert!(move_keeps_ball_envelope(cmin, max2, min2, max2, env));
     }
 }

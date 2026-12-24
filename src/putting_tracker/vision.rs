@@ -162,8 +162,17 @@ pub(crate) struct ZoneColumns([(f32, f32); 2]);
 impl VisionScratch {
     /// Drop mask components below the detector's minimum radius after
     /// detection, so the live mask (and the offline stray metrics) only show
-    /// what the detector could still call a ball.
-    pub(crate) fn drop_sub_min_radius(&mut self, w: usize, roi_h: usize, min_radius_px: f32) {
+    /// what the detector could still call a ball. `keep` is the detected
+    /// ball's centre — `(cx, cy)` in full-frame pixels and the ROI's first
+    /// row: the component under it is never dropped, however small its bbox
+    /// reads (see [`drop_sub_min_radius_components`]).
+    pub(crate) fn drop_sub_min_radius(
+        &mut self,
+        w: usize,
+        roi_h: usize,
+        min_radius_px: f32,
+        keep: Option<(f32, f32, usize)>,
+    ) {
         drop_sub_min_radius_components(
             &mut self.mask,
             &mut self.visited,
@@ -172,6 +181,7 @@ impl VisionScratch {
             w,
             roi_h,
             min_radius_px,
+            keep,
         );
     }
 }
@@ -1056,18 +1066,53 @@ pub(crate) fn count_stray_mask_stats(
 /// `min_radius_px` -- the size gate [`detect_ball_in_mask`] applies -- so the
 /// mask only keeps components the detector could still call a ball. The bbox
 /// radius mirrors the detector's non-blurred estimate (`sqrt(bw*bh)/2`).
+///
+/// The component under `keep` — the detected ball's centre, `(cx, cy)` in
+/// full-frame pixels with the ROI's first row — is never dropped, however
+/// small its bbox reads: the detector gated on that blob's *fitted* radius
+/// (the circle fit plus the half-pixel edge correction, which can read above
+/// the bbox radius), so erasing its component would hide a ball the live view
+/// is still tracking.
+const KEEP_SEARCH_HALF: i32 = 6;
+
+#[allow(clippy::too_many_arguments)]
 fn drop_sub_min_radius_components(
     mask: &mut [u8],
     visited: &mut Vec<u8>,
-    
     stack: &mut Vec<(u16, u16)>,
     comp: &mut Vec<usize>,
     w: usize,
     h: usize,
     min_radius_px: f32,
+    keep: Option<(f32, f32, usize)>,
 ) {
     if min_radius_px <= 0.0 || w == 0 || h == 0 || mask.len() < w * h {
         return;
+    }
+    // The mask pixel nearest the detected ball's centre: the flood that
+    // starts there is the component that must survive.
+    let mut keep_idx: Option<usize> = None;
+    if let Some((cx, cy, y0)) = keep {
+        let icx = cx.round() as i32;
+        let icy = cy.round() as i32 - y0 as i32;
+        let mut best_d2 = i32::MAX;
+        for dy in -KEEP_SEARCH_HALF..=KEEP_SEARCH_HALF {
+            for dx in -KEEP_SEARCH_HALF..=KEEP_SEARCH_HALF {
+                let (x, y) = (icx + dx, icy + dy);
+                if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                    continue;
+                }
+                let idx = y as usize * w + x as usize;
+                if mask[idx] != 1 {
+                    continue;
+                }
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    keep_idx = Some(idx);
+                }
+            }
+        }
     }
     let len = w * h;
     visited.resize(len, 0);
@@ -1082,9 +1127,13 @@ fn drop_sub_min_radius_components(
         stack.push((sx as u16, sy as u16));
         comp.clear();
         let (mut min_x, mut max_x, mut min_y, mut max_y) = (sx, sx, sy, sy);
+        let mut keeps_ball = false;
         while let Some((x, y)) = stack.pop() {
             let idx = y as usize * w + x as usize;
             comp.push(idx);
+            if Some(idx) == keep_idx {
+                keeps_ball = true;
+            }
             let (x, y) = (x as usize, y as usize);
             if x < min_x {
                 min_x = x;
@@ -1111,7 +1160,7 @@ fn drop_sub_min_radius_components(
         }
         let bw = (max_x - min_x + 1) as f32;
         let bh = (max_y - min_y + 1) as f32;
-        if (bw * bh).sqrt() / 2.0 < min_radius_px {
+        if !keeps_ball && (bw * bh).sqrt() / 2.0 < min_radius_px {
             for idx in comp.iter() {
                 mask[*idx] = 0;
             }
@@ -1152,8 +1201,16 @@ pub(crate) fn detect_ball_with_scratch(
     // the detector would call "too small" can never become the ball, yet it
     // does flicker in the live mask (carpet speckle that survives opening).
     // Dropping them keeps the live view clean without touching the colour
-    // range; the ignored-blob feedback above already saw the full mask.
-    scratch.drop_sub_min_radius(w, roi_h, cfg.min_radius_px);
+    // range; the ignored-blob feedback above already saw the full mask. The
+    // detected ball's own component is kept whatever its bbox reads: the
+    // detector gated on its fitted radius, and a mask without the tracked
+    // ball would contradict the ring drawn over it.
+    scratch.drop_sub_min_radius(
+        w,
+        roi_h,
+        cfg.min_radius_px,
+        ball.as_ref().map(|b| (b.cx, b.cy, y0)),
+    );
     ball
 }
 
@@ -1395,4 +1452,62 @@ mod tests {
         assert!(detect_ball(&[], 0, 0, &cfg).is_none());
         assert!(detect_ball(&[0u8; 10], 100, 100, &cfg).is_none());
     }
+
+    /// The post-detection size-gate drop mirrors the detector's gate, but the
+    /// detector gates on the blob's *fitted* radius (the circle fit plus the
+    /// half-pixel edge correction) while the drop reads the component's bbox
+    /// radius — and a small disc's fit reads above its bbox (a 6.8 px disc:
+    /// bbox radius 6.5, fit 6.84). A ball the detector kept must survive the
+    /// drop however its bbox reads, or the live mask would erase the very ball
+    /// it draws a ring around. A speck below the gate with no fit above it is
+    /// still dropped.
+    #[test]
+    fn the_size_gate_drop_keeps_the_detected_ball_and_drops_small_specks() {
+        let (w, h) = (220usize, 220usize);
+        let mut frame = vec![0u8; w * h * 3];
+        // A 6.8 px disc at (110, 110) on black, and a 4x4 speck of the same
+        // colour far from it.
+        for (i, px) in frame.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            if (x - 110.0).hypot(y - 110.0) <= 6.8 {
+                *px = [230, 220, 40];
+            }
+        }
+        for dy in 0..4i32 {
+            for dx in 0..4i32 {
+                let i = ((170 + dy) as usize * w + (40 + dx) as usize) * 3;
+                frame[i..i + 3].copy_from_slice(&[230, 220, 40]);
+            }
+        }
+        let cfg = NativePuttingConfig {
+            // Between the ball's bbox radius (6.5) and its fitted radius
+            // (6.84): the detector keeps it, the bbox reading does not.
+            min_radius_px: 6.7,
+            max_radius_px: 40.0,
+            ..NativePuttingConfig::default()
+        };
+        let mut scratch = VisionScratch::default();
+        let det = detect_ball_with_scratch(&frame, w, h, &cfg, &mut scratch)
+            .expect("ball detected: its fitted radius is above the gate");
+        assert!(det.radius_px >= 6.7, "fit {}", det.radius_px);
+        // The ball's own component survives: the mask still covers its centre.
+        let icx = det.cx.round() as usize;
+        let icy = det.cy.round() as usize - scratch.roi_y0;
+        assert_eq!(
+            scratch.mask[icy * w + icx], 1,
+            "the detected ball's component was dropped"
+        );
+        // The speck, below the gate with no fit above it, is gone (the mask is
+        // ROI-local: its rows start at `roi_y0`).
+        let speck_y = 171usize as i32 - scratch.roi_y0 as i32;
+        assert!(
+            (speck_y as usize) < scratch.roi_y1 - scratch.roi_y0,
+            "speck row outside the ROI"
+        );
+        assert_eq!(
+            scratch.mask[speck_y as usize * w + 41], 0,
+            "the small speck survived the drop"
+        );
+    }
 }
+

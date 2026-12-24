@@ -7,9 +7,12 @@
 //! recorded timestamps, so the reported putts are the ones the live tracker
 //! would have reported. The calibration is always the built-in
 //! ([`NativePuttingConfig::default`]), never the user's settings: the clicks in
-//! `replay.txt` (`<name> <frame_index> <x> <y> [end_frame]` in tracking-size
-//! pixels of that frame), or — without that file — the zero-input
-//! [`super::ball_match::auto_calibrate_sequence`] over the first 30 frames.
+//! `replay.txt` (`<name> <frame> <x> <y> [end_frame]`, the frame an `end`
+//! naming the number in the frame's file name — `frame_00950.jpg` is frame
+//! 950 — in tracking-size pixels of that frame), or — without that file — the
+//! zero-input [`super::ball_match::auto_calibrate_sequence`] over the first 30
+//! frames. `times.csv` keys its times by the same frame number, so a recording
+//! with gaps (pruned frames) pairs every frame with its own time.
 //!
 //! An `end_frame` limits a ball's detections and putts to its own segment: a
 //! recording where each ball is placed, rolled out and replaced has one roll
@@ -43,6 +46,9 @@ struct ReplayFrame {
     h: usize,
     /// Seconds since the recording started (`times.csv`).
     t_secs: f32,
+    /// The frame number from the file name (`frame_00950.jpg` → 950): what
+    /// `times.csv` and `replay.txt` name frames by, whatever the gaps.
+    number: usize,
 }
 
 /// One ball to replay: its name, the radius its calibration fitted, the config
@@ -74,11 +80,22 @@ struct BallReport {
     stray_stats: Vec<StrayMaskStats>,
 }
 
-/// The recorded frames, sorted by name: `frame_00000.jpg`/`.png` and the like.
-fn frame_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// The frame number in a frame file's name: the last run of digits, so
+/// `frame_00950.jpg` and `frame_950.png` are both frame 950.
+fn frame_number_from_name(path: &Path) -> Option<usize> {
+    let stem = path.file_stem()?.to_str()?;
+    stem.rsplit(|c: char| !c.is_ascii_digit())
+        .find(|run| !run.is_empty())
+        .and_then(|run| run.parse().ok())
+}
+
+/// The recorded frames as `(frame number, path)`, sorted by frame number:
+/// `frame_00000.jpg`/`.png` and the like. Two files with the same number are
+/// an error — the recording cannot say which one is the frame.
+fn frame_paths(dir: &Path) -> Result<Vec<(usize, PathBuf)>, String> {
     let entries =
         std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = entries
+    let mut paths: Vec<(usize, PathBuf)> = entries
         .filter_map(|e| e.ok().map(|d| d.path()))
         .filter(|p| {
             p.is_file()
@@ -90,18 +107,34 @@ fn frame_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
                     Some("png" | "jpg" | "jpeg"),
                 )
         })
+        .filter_map(|p| frame_number_from_name(&p).map(|number| (number, p)))
         .collect();
-    paths.sort();
     if paths.is_empty() {
-        return Err(format!("no PNG/JPG frames found in {}", dir.display()));
+        return Err(format!("no numbered PNG/JPG frames found in {}", dir.display()));
+    }
+    paths.sort_by_key(|(number, _)| *number);
+    for pair in paths.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(format!(
+                "{}: two frames are both number {}",
+                dir.display(),
+                pair[0].0
+            ));
+        }
     }
     Ok(paths)
 }
 
-/// The time of every frame in seconds since the recording started: `times.csv`
-/// (`<index>,<secs>` per line) where it is there — frames it does not mention
-/// fall back to 1/30 s — and 1/30 s per frame when there is no file at all.
-fn load_times(path: &Path, count: usize) -> Result<Vec<f32>, String> {
+/// The time of every frame in seconds since the recording started, one per
+/// entry of `numbers` (the frame numbers, in playback order). `times.csv`
+/// (`<frame_number>,<secs>` per line) keys frames by the number in their file
+/// name, not by list position: a recording with gaps — pruned frames — pairs
+/// every frame with its own time. Lines for frames the recording does not
+/// have are ignored (a pruned recording keeps its full times); a frame the
+/// file does not mention is an error naming the frame, because guessing a
+/// time would place its putt wrong. With no file at all, every frame gets
+/// 1/30 s.
+fn load_times(path: &Path, numbers: &[usize]) -> Result<Vec<f32>, String> {
     const FALLBACK_FPS: f32 = 30.0;
     /// A recording longer than a day is not a putt recording; the cap also
     /// keeps the timestamps inside what an `Instant` can carry.
@@ -110,10 +143,14 @@ fn load_times(path: &Path, count: usize) -> Result<Vec<f32>, String> {
         Ok(text) => text,
         Err(_) => {
             println!("note: no times.csv at {}; assuming {FALLBACK_FPS:.0} fps", path.display());
-            return Ok((0..count).map(|i| i as f32 / FALLBACK_FPS).collect());
+            return Ok(numbers
+                .iter()
+                .enumerate()
+                .map(|(i, _)| i as f32 / FALLBACK_FPS)
+                .collect());
         }
     };
-    let mut times = vec![f32::NAN; count];
+    let mut by_number: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -121,32 +158,32 @@ fn load_times(path: &Path, count: usize) -> Result<Vec<f32>, String> {
         }
         let mut parts = line.split(',');
         let (Some(index), Some(secs), None) = (parts.next(), parts.next(), parts.next()) else {
-            return Err(format!("times.csv line {}: want <index>,<secs>", n + 1));
+            return Err(format!("times.csv line {}: want <frame_number>,<secs>", n + 1));
         };
         let (index, secs) = (index.trim(), secs.trim());
-        let index: usize = index
-            .parse()
-            .map_err(|_| format!("times.csv line {}: {index:?} is not a frame index", n + 1))?;
+        let index: usize = index.parse().map_err(|_| {
+            format!("times.csv line {}: {index:?} is not a frame number", n + 1)
+        })?;
         let secs: f32 = secs
             .parse()
             .map_err(|_| format!("times.csv line {}: {secs:?} is not a number", n + 1))?;
         if !secs.is_finite() || secs < 0.0 || secs > MAX_SECS {
             return Err(format!("times.csv line {}: {secs} is not a time in seconds", n + 1));
         }
-        if index >= count {
-            return Err(format!(
-                "times.csv line {}: frame {index} is past the {count} frames",
-                n + 1
-            ));
-        }
-        if !times[index].is_nan() {
+        if by_number.insert(index, secs).is_some() {
             return Err(format!("times.csv line {}: frame {index} has two times", n + 1));
         }
-        times[index] = secs;
     }
-    for (i, t) in times.iter_mut().enumerate() {
-        if t.is_nan() {
-            *t = i as f32 / FALLBACK_FPS;
+    let mut times = Vec::with_capacity(numbers.len());
+    for &number in numbers {
+        match by_number.get(&number) {
+            Some(&t) => times.push(t),
+            None => {
+                return Err(format!(
+                    "times.csv has no time for frame {number} ({})",
+                    path.display()
+                ))
+            }
         }
     }
     Ok(times)
@@ -162,13 +199,15 @@ fn rgba_from_rgb(rgb: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes and shrinks every frame the way the tracker does: full size, or
-/// tracking height when it is taller.
+/// tracking height when it is taller. Frames keep their file-name numbers,
+/// and `times.csv` keys each frame's time by that number.
 fn load_replay_frames(dir: &Path) -> Result<Vec<ReplayFrame>, String> {
     let paths = frame_paths(dir)?;
-    let times = load_times(&dir.join("times.csv"), paths.len())?;
+    let numbers: Vec<usize> = paths.iter().map(|(number, _)| *number).collect();
+    let times = load_times(&dir.join("times.csv"), &numbers)?;
     let limit = TRACKING_HEIGHT as usize;
     let mut frames = Vec::with_capacity(paths.len());
-    for (i, path) in paths.iter().enumerate() {
+    for (i, (number, path)) in paths.iter().enumerate() {
         let (rgba, mut w, mut h) =
             load_frame_rgba(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let rgba = if h > limit {
@@ -185,24 +224,30 @@ fn load_replay_frames(dir: &Path) -> Result<Vec<ReplayFrame>, String> {
             w,
             h,
             t_secs: times[i],
+            number: *number,
         });
     }
     Ok(frames)
 }
 
-/// One line of `replay.txt`: `<name> <frame_index> <x> <y> [end_frame]` — a
-/// click on the ball in that frame, in tracking-size pixels of that frame, and
-/// optionally the last frame of that ball's segment. A recording where each
-/// ball is placed, rolled out and replaced has one roll per ball: the frames
-/// after a ball left the view belong to the next ball, so with an end frame
-/// the ball's detections and putts come only from `frame_index..=end_frame`.
+/// One line of `replay.txt`: `<name> <frame> <x> <y> [end_frame]` — a click
+/// on the ball in that frame, in tracking-size pixels of that frame, and
+/// optionally the last frame of that ball's segment. `frame` and `end_frame`
+/// are frame numbers — the number in the frame's file name (`frame_00950.jpg`
+/// is 950), mapped to positions inside the recording, so a pruned recording
+/// with gaps names the frames it still has. A recording where each ball is
+/// placed, rolled out and replaced has one roll per ball: the frames after a
+/// ball left the view belong to the next ball, so with an end frame the ball's
+/// detections and putts come only from its click's frame to the end frame.
 /// `#` starts a comment, like `balls.txt` for the eval harness.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayClick {
     pub name: String,
+    /// The clicked frame's number.
     pub frame: usize,
     pub x: f32,
     pub y: f32,
+    /// The segment's last frame's number, when given.
     pub end: Option<usize>,
 }
 
@@ -216,16 +261,16 @@ pub fn parse_replay_clicks(text: &str) -> Result<Vec<ReplayClick>, String> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if !(4..=5).contains(&parts.len()) {
             return Err(format!(
-                "replay.txt line {}: want <name> <frame_index> <x> <y> [end_frame]",
+                "replay.txt line {}: want <name> <frame> <x> <y> [end_frame]",
                 n + 1
             ));
         }
         let frame: usize = parts[1].parse().map_err(|_| {
-            format!("replay.txt line {}: {:?} is not a frame index", n + 1, parts[1])
+            format!("replay.txt line {}: {:?} is not a frame number", n + 1, parts[1])
         })?;
         let end: Option<usize> = if parts.len() == 5 {
             Some(parts[4].parse().map_err(|_| {
-                format!("replay.txt line {}: {:?} is not a frame index", n + 1, parts[4])
+                format!("replay.txt line {}: {:?} is not a frame number", n + 1, parts[4])
             })?)
         } else {
             None
@@ -251,8 +296,10 @@ pub fn parse_replay_clicks(text: &str) -> Result<Vec<ReplayClick>, String> {
 }
 
 /// One calibration per `replay.txt` click. A click with no ball under it is
-/// noted and skipped, like the eval harness does; a frame past the recording,
-/// or an end frame before the click or past the recording, is an error.
+/// noted and skipped, like the eval harness does; a frame number the recording
+/// does not have, or an end frame before the click or past its last frame, is
+/// an error. An end frame inside a gap belongs to the last frame at or before
+/// it — a segment never reaches past the frames it can show.
 ///
 /// The ball's config also gets the putt direction that matches the recording:
 /// a ball is placed where it is clicked and rolled away from there, so a ball
@@ -267,14 +314,13 @@ fn click_calibrations(
 ) -> Result<Vec<Calibration>, String> {
     let mut out = Vec::new();
     for click in clicks {
-        let Some(frame) = frames.get(click.frame) else {
+        let Some(start) = frames.iter().position(|f| f.number == click.frame) else {
             return Err(format!(
-                "replay.txt: frame {} of {} is past the {} frames",
-                click.frame,
-                click.name,
-                frames.len()
+                "replay.txt: frame {} of {} is not a frame of the recording",
+                click.frame, click.name
             ));
         };
+        let frame = &frames[start];
         let segment = match click.end {
             Some(end) if end < click.frame => {
                 return Err(format!(
@@ -282,16 +328,24 @@ fn click_calibrations(
                     click.name, end, click.frame
                 ));
             }
-            Some(end) if end >= frames.len() => {
+            Some(end) if end > frames[frames.len() - 1].number => {
                 return Err(format!(
-                    "replay.txt: {} end frame {} is past the {} frames",
+                    "replay.txt: {} end frame {} is past the recording's last frame {}",
                     click.name,
                     end,
-                    frames.len()
+                    frames[frames.len() - 1].number
                 ));
             }
-            Some(end) => click.frame..=end,
-            None => click.frame..=frames.len() - 1,
+            // The last frame at or before `end`: an end inside a gap stops at
+            // the frame before the gap, the one the segment can actually show.
+            Some(end) => {
+                let last = frames
+                    .iter()
+                    .rposition(|f| f.number <= end)
+                    .expect("the click's frame is at or before the end");
+                start..=last
+            }
+            None => start..=frames.len() - 1,
         };
         match auto_match_ball(&frame.rgba, frame.w, frame.h, click.x, click.y, base) {
             Some(ball) => {
@@ -299,11 +353,12 @@ fn click_calibrations(
                 ball.apply(&mut cfg, 1.0);
                 let right_to_left = click.x >= frame.w as f32 / 2.0;
                 cfg.set_direction_right_to_left(right_to_left);
+                // The segment in frame numbers, the recording's own naming.
                 println!(
                     "ball {}: segment frames {}..={}, direction {}",
                     click.name,
-                    segment.start(),
-                    segment.end(),
+                    frames[*segment.start()].number,
+                    frames[*segment.end()].number,
                     if right_to_left { "right-to-left" } else { "left-to-right" }
                 );
                 out.push(Calibration {
@@ -437,16 +492,24 @@ fn jump_count(detections: &[Option<DetectedBall>], radius: f32) -> usize {
         .count()
 }
 
-fn print_report(report: &BallReport, w: usize) {
+fn print_report(report: &BallReport, frames: &[ReplayFrame], w: usize) {
     let detected = report.detections.iter().filter(|d| d.is_some()).count();
     let fifths = fifth_counts(&report.detections, w);
+    // The segment in frame numbers, the recording's own naming — not the
+    // positions they sit at once a recording has gaps.
+    let (Some(first), Some(last)) = (
+        frames.get(*report.segment.start()),
+        frames.get(*report.segment.end()),
+    ) else {
+        return;
+    };
     println!(
         "ball {}: {}/{} frames detected (frames {}..={})",
         report.name,
         detected,
         report.detections.len(),
-        report.segment.start(),
-        report.segment.end()
+        first.number,
+        last.number
     );
     println!(
         "  width: 0-20%: {}  20-40%: {}  40-60%: {}  60-80%: {}  80-100%: {}",
@@ -548,7 +611,7 @@ fn replay(dir: &Path) -> Result<Vec<BallReport>, String> {
             putts,
             stray_stats,
         };
-        print_report(&report, w);
+        print_report(&report, &frames, w);
         reports.push(report);
     }
     Ok(reports)
@@ -580,26 +643,50 @@ mod tests {
     }
 
     #[test]
-    fn times_are_read_from_the_csv_with_a_fallback() {
+    fn times_pair_with_frames_by_number_not_position() {
         let guard = crate::testdirs::TempDirGuard::new("putting-replay-times");
         let path = guard.path().join("times.csv");
-        // No file: 1/30 s per frame.
-        let times = load_times(&path, 4).unwrap();
+        // No file: 1/30 s per frame, in list order.
+        let numbers = [0usize, 1, 5, 9];
+        let times = load_times(&path, &numbers).unwrap();
         assert_eq!(times, vec![0.0, 1.0 / 30.0, 2.0 / 30.0, 3.0 / 30.0]);
-        // The file wins where it speaks, 1/30 s where it does not.
-        std::fs::write(&path, "0,0.5\n2,1.25\n").unwrap();
-        let times = load_times(&path, 4).unwrap();
-        assert!((times[0] - 0.5).abs() < 1e-6, "{times:?}");
-        assert!((times[1] - 1.0 / 30.0).abs() < 1e-6, "{times:?}");
-        assert!((times[2] - 1.25).abs() < 1e-6, "{times:?}");
-        assert!((times[3] - 3.0 / 30.0).abs() < 1e-6, "{times:?}");
+        // The file keys frames by their number: frame 5 reads its own time,
+        // not the time sitting at its list position.
+        std::fs::write(&path, "0,0.0\n1,0.033\n5,0.2\n9,0.45\n").unwrap();
+        let times = load_times(&path, &numbers).unwrap();
+        assert!(times[0].abs() < 1e-6, "{times:?}");
+        assert!((times[1] - 0.033).abs() < 1e-6, "{times:?}");
+        assert!((times[2] - 0.2).abs() < 1e-6, "{times:?}");
+        assert!((times[3] - 0.45).abs() < 1e-6, "{times:?}");
+        // A frame the file does not mention is an error naming the frame:
+        // guessing a time would place its putt wrong.
+        std::fs::write(&path, "0,0.0\n1,0.033\n").unwrap();
+        let err = load_times(&path, &[0, 1, 5]).unwrap_err();
+        assert!(err.contains("frame 5"), "{err}");
+        // Lines for frames the recording does not have are ignored: a pruned
+        // recording keeps its full times.
+        std::fs::write(&path, "0,0.0\n7,0.5\n1,0.033\n").unwrap();
+        let times = load_times(&path, &[0, 1]).unwrap();
+        assert!(times[0].abs() < 1e-6 && (times[1] - 0.033).abs() < 1e-6, "{times:?}");
         // Bad lines are errors, not panics.
         for bad in [
-            "0", "0,1,2", "x,1", "0,x", "-1,0.5", "0,-1", "9,1", "0,1\n0,2", "0,nan", "0,inf",
+            "0", "0,1,2", "x,1", "0,x", "-1,0.5", "0,-1", "0,1\n0,2", "0,nan", "0,inf",
         ] {
             std::fs::write(&path, bad).unwrap();
-            assert!(load_times(&path, 4).is_err(), "{bad:?} was accepted");
+            assert!(load_times(&path, &[0, 1, 5]).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[test]
+    fn frame_numbers_come_from_the_file_names() {
+        let n = |name: &str| frame_number_from_name(std::path::Path::new(name));
+        assert_eq!(n("frame_00950.jpg"), Some(950));
+        assert_eq!(n("frame_950.png"), Some(950));
+        assert_eq!(n("00950.png"), Some(950));
+        assert_eq!(n("frame_000.png"), Some(0));
+        assert_eq!(n("img_frame_12_copy.jpg"), Some(12));
+        assert_eq!(n("frame.png"), None);
+        assert_eq!(n("no digits here.jpg"), None);
     }
 
     #[test]
@@ -634,20 +721,61 @@ mod tests {
         }
     }
 
-    /// The end frame is a frame index: before the click or past the recording
-    /// it is an error, named for the ball.
+    /// The end frame is a frame number: before the click or past the
+    /// recording's last frame it is an error, named for the ball; so is a
+    /// click on a frame number the recording does not have.
     #[test]
     fn replay_txt_end_frame_is_validated() {
         let frames = vec![
-            ReplayFrame { rgba: vec![0u8; 4 * 4 * 4], w: 4, h: 4, t_secs: 0.0 },
-            ReplayFrame { rgba: vec![0u8; 4 * 4 * 4], w: 4, h: 4, t_secs: 1.0 / 30.0 },
+            ReplayFrame { rgba: vec![0u8; 4 * 4 * 4], w: 4, h: 4, t_secs: 0.0, number: 0 },
+            ReplayFrame { rgba: vec![0u8; 4 * 4 * 4], w: 4, h: 4, t_secs: 1.0 / 30.0, number: 1 },
         ];
         let base = NativePuttingConfig::default();
         let click = |frame, end| ReplayClick { name: "a".into(), frame, x: 1.0, y: 1.0, end };
         let err = click_calibrations(&frames, &base, &[click(0, Some(5))]).unwrap_err();
-        assert!(err.contains("past the 2 frames"), "{err}");
+        assert!(err.contains("past the recording's last frame 1"), "{err}");
         let err = click_calibrations(&frames, &base, &[click(1, Some(0))]).unwrap_err();
         assert!(err.contains("before its click frame"), "{err}");
+        let err = click_calibrations(&frames, &base, &[click(2, None)]).unwrap_err();
+        assert!(err.contains("frame 2 of a is not a frame"), "{err}");
+    }
+
+    /// `replay.txt` names frames by their number: a click on frame 10 of a
+    /// recording numbered 0, 1, 2, 10, 11 lands on the frame numbered 10
+    /// (position 3), not on a position the gaps make wrong; an end frame
+    /// inside the gap stops at the last frame at or before it.
+    #[test]
+    fn clicks_and_ends_are_frame_numbers_across_gaps() {
+        let frame = |number: usize| ReplayFrame {
+            rgba: draw_frame(60, 40, 30.0, 20.0, 9.0),
+            w: 60,
+            h: 40,
+            t_secs: number as f32 / 30.0,
+            number,
+        };
+        let frames = vec![frame(0), frame(1), frame(2), frame(10), frame(11)];
+        let base = NativePuttingConfig::default();
+        let click = |frame, end| ReplayClick { name: "a".into(), frame, x: 30.0, y: 20.0, end };
+        // A click on frame 10: the ball is under the click on every frame, so
+        // a calibration that lands at all means it read the frame numbered 10
+        // — and its segment starts at that frame's position.
+        let cals = click_calibrations(&frames, &base, &[click(10, None)]).unwrap();
+        assert_eq!(cals[0].segment, 3..=4);
+        // An end frame inside the gap (5 lies between 2 and 10): the segment
+        // stops at the last frame at or before it — frame 2, position 2.
+        let cals = click_calibrations(&frames, &base, &[click(0, Some(5))]).unwrap();
+        assert_eq!(cals[0].segment, 0..=2);
+        // An end frame on a real frame: that frame ends the segment.
+        let cals = click_calibrations(&frames, &base, &[click(0, Some(10))]).unwrap();
+        assert_eq!(cals[0].segment, 0..=3);
+        let cals = click_calibrations(&frames, &base, &[click(0, Some(11))]).unwrap();
+        assert_eq!(cals[0].segment, 0..=4);
+        // A frame number the recording does not have, and an end past its
+        // last frame, are errors naming the number.
+        let err = click_calibrations(&frames, &base, &[click(7, None)]).unwrap_err();
+        assert!(err.contains("frame 7"), "{err}");
+        let err = click_calibrations(&frames, &base, &[click(0, Some(12))]).unwrap_err();
+        assert!(err.contains("past the recording's last frame 11"), "{err}");
     }
 
     #[test]
