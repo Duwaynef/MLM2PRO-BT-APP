@@ -226,8 +226,20 @@ impl PendingReplay {
 /// Maximum number of recent raw camera frames kept for auto-calibration.
 const RECENT_FRAME_CAP: usize = 30;
 
-fn push_recent_frame(buf: &Mutex<VecDeque<Buffer>>, image: Buffer) {
+/// Keeps the newest compressed frames for auto-calibration. The gate is
+/// checked under the same lock as the push: once a stop is requested the
+/// gate goes stale and nothing more is kept, and a push that slipped in
+/// before the stop is wiped by the stop path's clear — so a stopped or
+/// replaced session can never leave frames behind.
+fn push_recent_frame(
+    buf: &Mutex<VecDeque<Buffer>>,
+    image: Buffer,
+    gate: &SessionGate,
+) {
     let mut recent = lock_unpoisoned(buf);
+    if !gate.active() {
+        return;
+    }
     if recent
         .front()
         .is_some_and(|f| f.resolution() != image.resolution())
@@ -385,6 +397,11 @@ impl NativePuttingTracker {
     /// when the camera or its mode changed.
     pub fn update_config(&self, config: NativePuttingConfig) {
         let mut cfg = lock_unpoisoned(&self.shared_cfg);
+        if cfg.camera_settings() != config.camera_settings() {
+            // The capture thread reopens the camera on a settings change: the
+            // old stream's frames must not mix with the new one's.
+            lock_unpoisoned(&self.recent_frames).clear();
+        }
         *cfg = config;
     }
 
@@ -398,9 +415,22 @@ impl NativePuttingTracker {
     }
 
     /// Closes and reopens the camera's stream, for settings the camera only
-    /// uses from the start of a stream.
+    /// uses from the start of a stream. The new stream is a different picture,
+    /// so the recent frames (old camera) are dropped with it.
     pub fn restart_camera(&self) {
         self.restarts.fetch_add(1, Ordering::SeqCst);
+        lock_unpoisoned(&self.recent_frames).clear();
+    }
+
+    /// (session generation, restart count): the generation changes on every
+    /// stop/start and the restart count on every camera restart, so a running
+    /// ball job can tell whether its frames still come from the session and
+    /// camera it started on before its result is applied.
+    pub fn session_stamp(&self) -> (u64, u64) {
+        (
+            self.session_gen.load(Ordering::SeqCst),
+            self.restarts.load(Ordering::SeqCst),
+        )
     }
 
     #[allow(dead_code)]
@@ -543,9 +573,24 @@ impl NativePuttingTracker {
         (frames, size.0, size.1)
     }
 
+    /// Pushes one frame under a gate that is active right now; tests outside
+    /// this module use it when the session is not stopped or restarted.
     #[cfg(test)]
     pub fn push_recent_frame_for_test(&self, image: Buffer) {
-        push_recent_frame(&self.recent_frames, image);
+        let gate = self.active_gate_for_test();
+        push_recent_frame(&self.recent_frames, image, &gate);
+    }
+
+    /// A gate for this tracker's current session, still active while nothing
+    /// stops or restarts it.
+    #[cfg(test)]
+    fn active_gate_for_test(&self) -> SessionGate {
+        SessionGate {
+            gen: self.session_gen.clone(),
+            running: self.running.clone(),
+            my_gen: self.session_gen.load(Ordering::SeqCst),
+            restarts: self.restarts.clone(),
+        }
     }
 
     #[cfg(test)]
@@ -922,7 +967,7 @@ fn track_frames(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         captured_rate.count(at);
-        push_recent_frame(recent_frames, image.clone());
+        push_recent_frame(recent_frames, image.clone(), gate);
         let full_height = image.resolution().height() as f32;
         let analysis = match analysis.and_then(|reply| reply.recv().ok()) {
             Some(Ok(analysis)) => Some(analysis),
@@ -1353,25 +1398,75 @@ mod tests {
         assert_eq!(*lock_unpoisoned(&putts), vec![5.0]);
     }
 
+    fn solid_frame(value: u8) -> Buffer {
+        Buffer::new(
+            Resolution::new(640, 500),
+            &vec![value; 640 * 500 * 3],
+            FrameFormat::RAWRGB,
+        )
+    }
+
     #[test]
     fn recent_tracking_frames_decodes_shrinks_caps_and_clears() {
         let tracker = NativePuttingTracker::new();
+        tracker.set_running_for_test(true);
         assert_eq!(tracker.recent_tracking_frames(30), (Vec::new(), 0, 0));
 
-        let rgb = vec![120u8; 640 * 500 * 3];
-        for _ in 0..3 {
-            tracker.push_recent_frame_for_test(Buffer::new(
-                Resolution::new(640, 500),
-                &rgb,
-                FrameFormat::RAWRGB,
-            ));
+        // More frames than the cap: of pushes 1..=35 the 30 newest survive
+        // (6..=35) and the oldest are dropped.
+        for value in 1..=35u8 {
+            tracker.push_recent_frame_for_test(solid_frame(value));
         }
-        let (frames, w, h) = tracker.recent_tracking_frames(2);
-        assert_eq!(frames.len(), 2);
+        let (frames, w, h) = tracker.recent_tracking_frames(30);
+        assert_eq!(frames.len(), RECENT_FRAME_CAP);
         assert_eq!((w, h), (614, 480));
         assert!(frames.iter().all(|f| f.len() == w * h * 4));
+        // The cap kept the 30 newest: push #6 first, push #35 last.
+        assert_eq!(frames[0][0], 6);
+        assert_eq!(frames[RECENT_FRAME_CAP - 1][0], 35);
 
         tracker.stop_nonblocking();
         assert_eq!(tracker.recent_tracking_frames(30), (Vec::new(), 0, 0));
+    }
+
+    #[test]
+    fn push_recent_frame_respects_the_session_gate() {
+        let tracker = NativePuttingTracker::new();
+        tracker.set_running_for_test(true);
+        let gate = tracker.active_gate_for_test();
+        push_recent_frame(&tracker.recent_frames, solid_frame(9), &gate);
+        assert_eq!(tracker.recent_tracking_frames(30).0.len(), 1);
+
+        // A stop request makes the gate stale: later frames are not kept, and
+        // the frame already in the buffer is the only one there.
+        tracker.session_gen.fetch_add(1, Ordering::SeqCst);
+        push_recent_frame(&tracker.recent_frames, solid_frame(42), &gate);
+        let (frames, _, _) = tracker.recent_tracking_frames(30);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0][0], 9);
+    }
+
+    #[test]
+    fn recent_frames_clear_on_camera_restart_and_camera_config_change() {
+        let tracker = NativePuttingTracker::new();
+        tracker.set_running_for_test(true);
+        tracker.push_recent_frame_for_test(solid_frame(9));
+        assert_eq!(tracker.recent_tracking_frames(30).0.len(), 1);
+
+        // Reopening the stream drops the old camera's frames.
+        tracker.restart_camera();
+        assert_eq!(tracker.recent_tracking_frames(30).0.len(), 0);
+
+        // A config change that leaves the camera alone keeps the frames...
+        tracker.push_recent_frame_for_test(solid_frame(9));
+        tracker.update_config(NativePuttingConfig::default());
+        assert_eq!(tracker.recent_tracking_frames(30).0.len(), 1);
+        // ...while a camera/mode change drops them.
+        let changed = NativePuttingConfig {
+            camera_index: 3,
+            ..NativePuttingConfig::default()
+        };
+        tracker.update_config(changed);
+        assert_eq!(tracker.recent_tracking_frames(30).0.len(), 0);
     }
 }
