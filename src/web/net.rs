@@ -91,33 +91,57 @@ fn virtual_adapter(name: &str) -> bool {
     VIRTUAL.iter().any(|prefix| lower.starts_with(prefix))
 }
 
-/// The interface of the default route, best effort and cached: a phone can
-/// only reach the page the way the computer itself sends traffic out. None
-/// where the route cannot be read; the ranking then falls back to the
-/// adapter names.
-fn default_route_interface() -> Option<String> {
-    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>> =
-        std::sync::Mutex::new(None);
-    if let Ok(guard) = CACHE.lock() {
-        if let Some((when, cached)) = &*guard {
-            if when.elapsed() < std::time::Duration::from_secs(30) {
-                return cached.clone();
+/// A value a possibly slow probe refreshes, so no caller ever waits on it:
+/// the last cached value is served at once, and when it is missing or the
+/// TTL has expired a background thread re-runs the probe — at most one in
+/// flight at a time. The default-route reads shell out (`route` on macOS and
+/// Windows) and the Settings page asks for them every frame; the window must
+/// never freeze on a process start.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+struct BackgroundCache<T> {
+    entry: std::sync::Mutex<Option<(std::time::Instant, Option<T>)>>,
+    in_flight: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+impl<T: Clone + Send + 'static> BackgroundCache<T> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn get(&'static self, probe: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+        use std::sync::atomic::Ordering;
+        let (value, spawn) = {
+            let state = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+            let expired = match &*state {
+                Some((when, _)) => when.elapsed() >= Self::TTL,
+                None => true,
+            };
+            let value = state.as_ref().and_then(|(_, v)| v.clone());
+            // Claim the one in-flight slot only when a refresh is due.
+            let spawn = expired && !self.in_flight.swap(true, Ordering::SeqCst);
+            (value, spawn)
+        };
+        if spawn {
+            let spawned = std::thread::Builder::new()
+                .name("default-route".to_string())
+                .spawn(move || {
+                    let found = probe();
+                    let mut state = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+                    *state = Some((std::time::Instant::now(), found));
+                    self.in_flight.store(false, Ordering::SeqCst);
+                });
+            if spawned.is_err() {
+                self.in_flight.store(false, Ordering::SeqCst);
             }
         }
+        value
     }
-    #[cfg(target_os = "linux")]
-    let found = std::fs::read_to_string("/proc/net/route")
-        .ok()
-        .and_then(|table| {
-            table.lines().skip(1).find_map(|line| {
-                let mut parts = line.split_whitespace();
-                let iface = parts.next()?;
-                let destination = parts.next()?;
-                (destination == "00000000").then(|| iface.to_string())
-            })
-        });
-    #[cfg(target_os = "macos")]
-    let found = std::process::Command::new("route")
+}
+
+/// The macOS default-route read: `route -n get 0.0.0.0` names the interface
+/// a phone's traffic would come back on.
+#[cfg(target_os = "macos")]
+fn macos_default_route_interface() -> Option<String> {
+    std::process::Command::new("route")
         .args(["-n", "get", "0.0.0.0"])
         .output()
         .ok()
@@ -129,13 +153,128 @@ fn default_route_interface() -> Option<String> {
                         .map(|name| name.to_string())
                 })
             })
-        });
+        })
+}
+
+/// The interface of the default route, best effort and cached: a phone can
+/// only reach the page the way the computer itself sends traffic out. None
+/// where the route cannot be read; the ranking then falls back to the
+/// adapter names. The macOS read shells out, so it refreshes in the
+/// background and never blocks the caller; the Linux read is a plain
+/// `/proc` file.
+fn default_route_interface() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let found = {
+        static CACHE: BackgroundCache<String> = BackgroundCache {
+            entry: std::sync::Mutex::new(None),
+            in_flight: std::sync::atomic::AtomicBool::new(false),
+        };
+        CACHE.get(macos_default_route_interface)
+    };
+    #[cfg(target_os = "linux")]
+    let found = {
+        static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>> =
+            std::sync::Mutex::new(None);
+        if let Ok(guard) = CACHE.lock() {
+            if let Some((when, cached)) = &*guard {
+                if when.elapsed() < std::time::Duration::from_secs(30) {
+                    return cached.clone();
+                }
+            }
+        }
+        let found = std::fs::read_to_string("/proc/net/route")
+            .ok()
+            .and_then(|table| {
+                table.lines().skip(1).find_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let iface = parts.next()?;
+                    let destination = parts.next()?;
+                    (destination == "00000000").then(|| iface.to_string())
+                })
+            });
+        if let Ok(mut guard) = CACHE.lock() {
+            *guard = Some((std::time::Instant::now(), found.clone()));
+        }
+        found
+    };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let found: Option<String> = None;
-    if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((std::time::Instant::now(), found.clone()));
-    }
     found
+}
+
+/// Parse `route print -4 0.0.0.0` output on Windows and return the local
+/// IPv4 address of the lowest-metric active default route (`0.0.0.0/0`).
+/// Matches purely on the 5-column numeric row shape so it works on any
+/// Windows display language.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_windows_route_print(text: &str) -> Option<IpAddr> {
+    let mut best: Option<(u32, std::net::Ipv4Addr)> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(dest), Some(mask), Some(_gateway), Some(iface), Some(metric), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if dest != "0.0.0.0" || mask != "0.0.0.0" {
+            continue;
+        }
+        // Persistent routes only have 4 columns so they never match a valid
+        // IPv4 `iface` + integer `metric`.
+        let Ok(ip) = iface.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        if ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        let Ok(metric) = metric.parse::<u32>() else {
+            continue;
+        };
+        let is_better = match best {
+            None => true,
+            Some((m, _)) => metric < m,
+        };
+        if is_better {
+            best = Some((metric, ip));
+        }
+    }
+    best.map(|(_, ip)| IpAddr::V4(ip))
+}
+
+/// The Windows default-route read: `route print -4 0.0.0.0` names the local
+/// IPv4 address of the lowest-metric active default route.
+#[cfg(target_os = "windows")]
+fn windows_default_route_ip() -> Option<IpAddr> {
+    std::process::Command::new("route")
+        .args(["print", "-4", "0.0.0.0"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_windows_route_print(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The local IPv4 address of the default route on Windows. The read shells
+/// out, so it never blocks the caller: the last value is served at once and
+/// the probe refreshes in the background, at most every
+/// [`BackgroundCache::TTL`]. None on other platforms (which use
+/// [`default_route_interface`] by name).
+#[cfg(target_os = "windows")]
+fn default_route_ip() -> Option<IpAddr> {
+    static CACHE: BackgroundCache<IpAddr> = BackgroundCache {
+        entry: std::sync::Mutex::new(None),
+        in_flight: std::sync::atomic::AtomicBool::new(false),
+    };
+    CACHE.get(windows_default_route_ip)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn default_route_ip() -> Option<IpAddr> {
+    None
 }
 
 /// The addresses another device on the home network can use, best first, each
@@ -144,7 +283,20 @@ fn default_route_interface() -> Option<String> {
 /// default route's adapter comes first, then the real LAN adapters, then the
 /// virtual and link-local ones.
 pub fn usable_addresses(raw: &[(String, IpAddr)]) -> Vec<(String, IpAddr)> {
-    let default = default_route_interface();
+    rank_addresses(
+        raw,
+        default_route_interface().as_deref(),
+        default_route_ip(),
+    )
+}
+
+/// Pure ranking helper behind [`usable_addresses`], testable with sample
+/// default-route data on any platform.
+fn rank_addresses(
+    raw: &[(String, IpAddr)],
+    default_iface: Option<&str>,
+    default_ip: Option<IpAddr>,
+) -> Vec<(String, IpAddr)> {
     let mut out: Vec<(String, IpAddr)> = raw
         .iter()
         .filter(|(_, ip)| {
@@ -162,8 +314,9 @@ pub fn usable_addresses(raw: &[(String, IpAddr)]) -> Vec<(String, IpAddr)> {
             IpAddr::V6(ip) if ip.is_unicast_link_local() => 1,
             _ => 0,
         };
+        let is_default = default_ip == Some(*ip) || default_iface == Some(name);
         (
-            u8::from(default.as_deref() != Some(name)),
+            u8::from(!is_default),
             u8::from(virtual_adapter(name)),
             link_local,
             address_rank(ip),
@@ -459,5 +612,147 @@ mod tests {
             &headers("192.168.1.2:8099", Some("http://192.168.1.2:8099")),
             true
         ));
+    }
+
+    #[test]
+    fn windows_route_print_picks_lowest_metric_default_route() {
+        let sample = "\
+===========================================================================
+Interface List
+ 12...aa bb cc dd ee ff ......Realtek PCIe GbE Family Controller
+  7...11 22 33 44 55 66 ......Intel(R) Wi-Fi 6 AX201 160MHz
+  1...........................Software Loopback Interface 1
+===========================================================================
+
+IPv4 Route Table
+===========================================================================
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0         10.0.0.1       10.0.0.25    281
+          0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.50     35
+          0.0.0.0          0.0.0.0        127.0.0.1       127.0.0.1      1
+===========================================================================
+Persistent Routes:
+  Network Address          Netmask  Gateway Address  Metric
+          0.0.0.0          0.0.0.0      172.16.0.1       1
+===========================================================================
+";
+        assert_eq!(
+            parse_windows_route_print(sample),
+            Some("192.168.1.50".parse().unwrap())
+        );
+
+        let localized = "\
+Aktive Routen:
+Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik
+          0.0.0.0          0.0.0.0      192.168.10.1    192.168.10.42     25
+";
+        assert_eq!(
+            parse_windows_route_print(localized),
+            Some("192.168.10.42".parse().unwrap())
+        );
+        assert_eq!(parse_windows_route_print("Persistent Routes:\n  None\n"), None);
+    }
+
+    #[test]
+    fn rank_addresses_puts_default_route_ip_first() {
+        let raw = vec![
+            (
+                "Ethernet 2".to_string(),
+                "172.24.16.1".parse::<IpAddr>().unwrap(),
+            ),
+            (
+                "Wi-Fi".to_string(),
+                "192.168.1.50".parse::<IpAddr>().unwrap(),
+            ),
+            (
+                "Loopback".to_string(),
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+            ),
+        ];
+        let ranked = rank_addresses(&raw, None, Some("192.168.1.50".parse().unwrap()));
+        assert_eq!(
+            ranked.first().map(|(n, ip)| (n.as_str(), *ip)),
+            Some(("Wi-Fi", "192.168.1.50".parse().unwrap()))
+        );
+        assert_eq!(ranked.len(), 2, "loopback excluded");
+    }
+
+    /// The Settings page must never wait on the default-route probe: the
+    /// first look has no answer yet and starts one background probe, calls
+    /// while it run return at once and spawn nothing more, and the answer
+    /// lands in the cache afterwards — a stale value keeps being served
+    /// while a refresh runs.
+    #[test]
+    fn the_background_cache_never_blocks_the_caller() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static CACHE: BackgroundCache<String> = BackgroundCache {
+            entry: std::sync::Mutex::new(None),
+            in_flight: std::sync::atomic::AtomicBool::new(false),
+        };
+        let probe = || {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            STARTED.store(true, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !RELEASE.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Some("default-route".to_string())
+        };
+
+        // Nothing cached yet: no answer at once, one probe starts.
+        let t0 = std::time::Instant::now();
+        assert_eq!(CACHE.get(probe), None, "the first look never blocks");
+        assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+        let wait = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !STARTED.load(Ordering::SeqCst) && std::time::Instant::now() < wait {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(STARTED.load(Ordering::SeqCst), "the probe never started");
+
+        // While the probe runs: no answer, and no second probe.
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            assert_eq!(CACHE.get(probe), None);
+            assert!(t.elapsed() < std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "one probe in flight at a time"
+        );
+
+        // Release: the answer lands and is served at once from then on.
+        RELEASE.store(true, Ordering::SeqCst);
+        let wait = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut got: Option<String> = None;
+        while std::time::Instant::now() < wait {
+            got = CACHE.get(probe);
+            if got.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(got.as_deref(), Some("default-route"));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "a fresh cache spawns nothing");
+
+        // After the TTL the stale value is served at once while a refresh
+        // runs.
+        {
+            let mut state = CACHE.entry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((when, _)) = &mut *state {
+                *when = std::time::Instant::now() - BackgroundCache::<String>::TTL
+                    - std::time::Duration::from_secs(1);
+            }
+        }
+        STARTED.store(false, Ordering::SeqCst);
+        RELEASE.store(false, Ordering::SeqCst);
+        let t_stale = std::time::Instant::now();
+        assert_eq!(CACHE.get(probe).as_deref(), Some("default-route"));
+        assert!(t_stale.elapsed() < std::time::Duration::from_millis(100));
+        RELEASE.store(true, Ordering::SeqCst);
     }
 }

@@ -163,6 +163,17 @@ adds allows **only your home network** (the chosen address's subnet) on that
 themselves when the page first listens, so the app never touches their
 firewalls.
 
+On **Windows**, if a phone (including **Android Chrome**) cannot connect:
+
+- Check **Windows Defender Firewall** -> **Allow an app through firewall** and
+  make sure **MLM2PRO-BT-APP** is allowed on **Private networks**.
+- On a PC with more than one network adapter, pick your main LAN/Wi-Fi address
+  under **Page Address** if needed (the default **Auto (best)** follows the
+  Windows default route).
+- If the phone warns about the self-signed certificate, choose **Advanced** →
+  **Proceed** (on Android Chrome, or the matching option in your browser), or
+  switch to **HTTP** in **Settings -> Phone & Tablet Page**.
+
 Manually, the same rule is:
 
 ```bash

@@ -52,8 +52,21 @@ pub struct Status {
 type Runner = fn(&str, &[String]) -> io::Result<std::process::Output>;
 
 static RUNNER: std::sync::Mutex<Option<Runner>> = std::sync::Mutex::new(None);
-static CACHE: std::sync::Mutex<Option<(std::time::Instant, u16, Status)>> =
-    std::sync::Mutex::new(None);
+
+/// The detection cache: the last answer, whether a probe is in flight, and
+/// a generation [`invalidate`] bumps so a probe that was already running
+/// when the rules changed never lands its now-stale answer.
+struct DetectCache {
+    entry: Option<(std::time::Instant, u16, Status)>,
+    in_flight: bool,
+    generation: u64,
+}
+
+static CACHE: std::sync::Mutex<DetectCache> = std::sync::Mutex::new(DetectCache {
+    entry: None,
+    in_flight: false,
+    generation: 0,
+});
 /// The last allow/remove outcome, shown on the row until the next click.
 static LAST_ACTION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// Set while a worker thread waits for the password prompt, so the row can
@@ -181,20 +194,80 @@ fn firewalld_rule_state(port: u16, subnet: Option<&str>) -> RuleState {
 }
 
 /// The cached detection: read-only, and never more often than every 30
-/// seconds, because the Settings page redraws often.
-pub fn status(port: u16, subnet: Option<&str>) -> Status {
-    if let Ok(guard) = CACHE.lock() {
-        if let Some((when, cached_port, cached)) = &*guard {
-            if *cached_port == port && when.elapsed() < std::time::Duration::from_secs(30) {
-                return cached.clone();
+/// seconds, because the Settings page redraws often. It never blocks the
+/// caller either — the probes (`systemctl`, `firewall-cmd`) can take a
+/// moment and the Settings page runs on the window's thread: the last
+/// answer for this port is served at once, and a missing or stale one
+/// starts a background re-detection, at most one in flight at a time.
+/// `None` means "no answer yet"; [`detecting`] says whether one is running.
+pub fn status(port: u16, subnet: Option<&str>) -> Option<Status> {
+    let subnet = subnet.map(str::to_string);
+    let (value, gen) = {
+        let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = match &state.entry {
+            Some((when, cached_port, _)) => {
+                *cached_port == port && when.elapsed() < std::time::Duration::from_secs(30)
+            }
+            None => false,
+        };
+        let value = state
+            .entry
+            .as_ref()
+            .filter(|(_, cached_port, _)| *cached_port == port)
+            .map(|(_, _, status)| status.clone());
+        // Claim the one in-flight slot only when a re-detection is due.
+        let gen = if !fresh && !state.in_flight {
+            state.in_flight = true;
+            Some(state.generation)
+        } else {
+            None
+        };
+        (value, gen)
+    };
+    if let Some(gen) = gen {
+        spawn_detect(port, subnet, gen);
+    }
+    value
+}
+
+fn spawn_detect(port: u16, subnet: Option<String>, gen: u64) {
+    struct ClearInFlight(u64);
+    impl Drop for ClearInFlight {
+        fn drop(&mut self) {
+            let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation == self.0 {
+                state.in_flight = false;
             }
         }
     }
-    let status = detect_now(port, subnet);
-    if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((std::time::Instant::now(), port, status.clone()));
+
+    let spawned = std::thread::Builder::new()
+        .name("firewall-detect".to_string())
+        .spawn(move || {
+            // Drops last on every path, unwind included: the row never
+            // stops redrawing for a detection that cannot land.
+            let _clear = ClearInFlight(gen);
+            let found = detect_now(port, subnet.as_deref());
+            let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation == gen {
+                state.entry = Some((std::time::Instant::now(), port, found));
+            }
+        });
+    if spawned.is_err() {
+        let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation == gen {
+            state.in_flight = false;
+        }
     }
-    status
+}
+
+/// True while a background detection is in flight, so the Settings row can
+/// keep redrawing until the answer lands.
+pub fn detecting() -> bool {
+    CACHE
+        .lock()
+        .map(|state| state.in_flight)
+        .unwrap_or(false)
 }
 
 fn detect_now(port: u16, subnet: Option<&str>) -> Status {
@@ -216,10 +289,13 @@ fn detect_now(port: u16, subnet: Option<&str>) -> Status {
     }
 }
 
-/// Forget the cache after a change, so the row re-detects.
+/// Forget the cache after a change, so the row re-detects: a probe that was
+/// already running when this lands never writes its now-stale answer.
 pub fn invalidate() {
-    if let Ok(mut guard) = CACHE.lock() {
-        *guard = None;
+    if let Ok(mut state) = CACHE.lock() {
+        state.entry = None;
+        state.in_flight = false;
+        state.generation = state.generation.wrapping_add(1);
     }
 }
 
@@ -460,7 +536,7 @@ mod tests {
         let _lock = TEST_LOCK.lock().unwrap();
         reset();
         respond("systemctl", "active\n", true);
-        let status = status(8090, None);
+        let status = detect_now(8090, None);
         // The config file decides first: with the fake service answering
         // "active", a conf that enables ufw means detection says ufw and
         // the service was asked; anything else means no firewall and the
@@ -562,7 +638,7 @@ mod tests {
         // Exits 0, says nothing.
         reset();
         respond("firewall-cmd", "", true);
-        let s = status(8099, None);
+        let s = detect_now(8099, None);
         assert_ne!(
             s.firewall,
             Some(Firewall::Firewalld),
@@ -571,12 +647,91 @@ mod tests {
         // Exits 0 and says a word --state never prints.
         reset();
         respond("firewall-cmd", "active\n", true);
-        let s = status(8099, None);
+        let s = detect_now(8099, None);
         assert_ne!(
             s.firewall,
             Some(Firewall::Firewalld),
             "\"active\" is systemctl's word, not --state's"
         );
+    }
+
+    /// The Settings page runs on the window's thread and must never wait on
+    /// the detection: the first look has no answer yet and starts one
+    /// background probe, repeated calls while it runs return at once and
+    /// spawn nothing more, and the answer lands in the cache afterwards.
+    #[test]
+    fn status_never_blocks_and_detects_in_the_background() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        // The fake probe holds every call until the test releases it, so
+        // "in flight" is deterministic instead of a race with a fast fake.
+        fn holding_runner(program: &str, args: &[String]) -> io::Result<std::process::Output> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            STARTED.store(true, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !RELEASE.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            runner(program, args)
+        }
+
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        respond("systemctl", "active\n", true);
+        RELEASE.store(false, Ordering::SeqCst);
+        STARTED.store(false, Ordering::SeqCst);
+        CALLS.store(0, Ordering::SeqCst);
+        set_runner(Some(holding_runner));
+
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            status(8090, None),
+            None,
+            "the first look has no answer yet and never blocks"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "the window must not freeze on the detection"
+        );
+        assert!(detecting(), "a background probe is in flight");
+
+        // Wait for the probe to actually start, then hold: while it runs,
+        // repeated calls return at once and spawn nothing more.
+        let wait_start = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !STARTED.load(Ordering::SeqCst) && std::time::Instant::now() < wait_start {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(STARTED.load(Ordering::SeqCst), "the probe never started");
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            assert_eq!(status(8090, None), None);
+            assert!(t.elapsed() < std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "at most one detection in flight at a time"
+        );
+
+        // Release: the answer lands and is served at once from then on.
+        RELEASE.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got = None;
+        while std::time::Instant::now() < deadline {
+            got = status(8090, None);
+            if got.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(got.is_some(), "the background detection never landed");
+        // Still within the 30 s TTL: no second probe.
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        set_runner(None);
+        invalidate();
     }
 
     fn scan(dir: &std::path::Path, root: &std::path::Path, needles: &[&str], out: &mut Vec<String>) {

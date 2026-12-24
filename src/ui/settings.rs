@@ -2252,6 +2252,16 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             note(ui, "The pairing code appears when the page is running.");
         }
 
+        // Windows only: point the user at the Firewall and certificate prompt
+        // without changing system state or adding buttons.
+        #[cfg(target_os = "windows")]
+        note(
+            ui,
+            "Phone can't connect? Allow MLM2PRO-BT-APP through Windows Firewall \
+             (Private networks), and if the phone warns about the certificate \
+             choose Advanced → Proceed, or switch to HTTP.",
+        );
+
         // Linux only: the firewall the page may sit behind, and the one
         // click that allows the home network through it. Windows and macOS
         // ask the user themselves, so nothing is offered here.
@@ -2434,6 +2444,16 @@ fn render_firewall_row(
     let scope = host.and_then(crate::web::net::subnet_of);
     let status =
         firewall::status(port, scope.as_ref().map(|(subnet, _)| subnet.as_str()));
+    if firewall::detecting() {
+        // A background detection is running or landing: keep repainting so
+        // the row shows the answer without another click. The detection
+        // never runs on this thread, so the window never freezes on it.
+        ui.ctx().request_repaint();
+    }
+    let Some(status) = status else {
+        note(ui, "Checking the firewall…");
+        return;
+    };
     let Some(kind) = status.firewall else {
         return; // No firewall on this machine: nothing to say.
     };

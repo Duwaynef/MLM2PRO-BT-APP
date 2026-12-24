@@ -320,9 +320,11 @@ chrome.
   secure half can answer), and the Wi-Fi password is write-only — it is never
   sent back. **Do not** port-forward the page or expose it to the internet.
 - **Windows firewall.** The first time the page runs, Windows Firewall may ask
-  whether to allow the app. Tick it for **private networks** so tablets can reach
-  it. If a tablet cannot connect, check that the app is allowed through the
-  firewall on the private network.
+  whether to allow the app. Tick it for **private networks** so phones and
+  tablets can reach it. If a phone (including **Android Chrome**) cannot
+  connect, allow **MLM2PRO-BT-APP** through Windows Firewall (**Private
+  networks**), and if it warns about the self-signed certificate choose
+  **Advanced** → **Proceed**, or switch to **HTTP**.
 - **Screen sleep.** A web page cannot reliably keep a tablet awake. If the device
   locks its screen, the page pauses and reconnects by itself when you wake it;
   buttons stay disabled while it is disconnected. For a long session, keep the
