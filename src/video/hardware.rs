@@ -335,7 +335,9 @@ pub fn ensure_detection(ctx: crate::state::SharedContext, force: bool) {
 
 /// The `ffmpeg` version's first line, the identity the stored result carries.
 fn ffmpeg_version(exe: &Path) -> String {
-    let output = std::process::Command::new(exe)
+    let mut cmd = std::process::Command::new(exe);
+    crate::process::no_console(&mut cmd);
+    let output = cmd
         .arg("-version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

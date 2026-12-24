@@ -16,6 +16,7 @@ mod measurement;
 #[cfg(test)]
 mod offline_integration_tests;
 mod open_connect;
+mod process;
 mod pureplay;
 mod putting;
 mod putting_tracker;

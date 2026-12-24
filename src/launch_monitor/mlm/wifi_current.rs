@@ -59,7 +59,9 @@ fn spawn(args: &[String]) -> Option<String> {
             if cfg!(test) {
                 return None;
             }
-            Command::new(&args[0]).args(&args[1..]).output()
+            let mut cmd = Command::new(&args[0]);
+            crate::process::no_console(&mut cmd);
+            cmd.args(&args[1..]).output()
         }
     };
     match out {

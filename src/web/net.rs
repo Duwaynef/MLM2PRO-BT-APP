@@ -250,8 +250,9 @@ pub(crate) fn parse_windows_route_print(text: &str) -> Option<IpAddr> {
 /// IPv4 address of the lowest-metric active default route.
 #[cfg(target_os = "windows")]
 fn windows_default_route_ip() -> Option<IpAddr> {
-    std::process::Command::new("route")
-        .args(["print", "-4", "0.0.0.0"])
+    let mut cmd = std::process::Command::new("route");
+    crate::process::no_console(&mut cmd);
+    cmd.args(["print", "-4", "0.0.0.0"])
         .output()
         .ok()
         .filter(|out| out.status.success())
@@ -491,10 +492,9 @@ pub(crate) fn own_hostnames() -> BTreeSet<String> {
 
 /// Run a tiny hostname command, returning its first line or nothing.
 fn host_command(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new(program);
+    crate::process::no_console(&mut cmd);
+    let output = cmd.args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
