@@ -19,14 +19,19 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use crate::logger::AppLogger;
+
 /// Chosen values by [`CameraControl::key`].
 pub type ControlValues = BTreeMap<String, i64>;
 
-/// Switches to manual or automatic, which decide what else can be set.
-const MODE_SWITCHES: [&str; 3] = [
+/// Switches to manual or automatic, which decide what else can be set. The last
+/// ones are the Kiyo Pro Ultra's (`kiyo::SWITCHES`).
+const MODE_SWITCHES: [&str; 5] = [
     AUTO_EXPOSURE,
     "focus_automatic_continuous",
     "white_balance_automatic",
+    "kiyo_ultra_hdr",
+    "kiyo_ultra_quality_mode",
 ];
 pub const AUTO_EXPOSURE: &str = "auto_exposure";
 /// [`AUTO_EXPOSURE`] value for manual.
@@ -88,6 +93,17 @@ trait ControlDevice: Send {
     fn set(&mut self, key: &str, value: i64) -> Result<(), ControlError>;
     /// Store the model's own settings in the camera.
     fn save_to_camera(&mut self) -> Result<(), ControlError>;
+    /// Tells this plug-in of the camera from the next one: a replugged camera
+    /// forgets what it was sent. Empty if unknown.
+    fn connection(&self) -> String {
+        String::new()
+    }
+    /// A setting the camera only uses from the next start of its stream.
+    fn restarts_stream(&self, _key: &str) -> bool {
+        false
+    }
+    /// The camera already has `value` for `key`: count it as sent.
+    fn assume(&mut self, _key: &str, _value: i64) {}
 }
 
 #[cfg(target_os = "linux")]
@@ -116,6 +132,9 @@ pub struct ControlState {
     /// When something was last sent.
     pub changed_at: Option<Instant>,
     pub saved_to_camera: bool,
+    /// Counts the changes that need a restart of the stream
+    /// ([`ControlDevice::restarts_stream`]). Kept across cameras.
+    pub restart_requests: u64,
 }
 
 enum Command {
@@ -140,12 +159,18 @@ impl CameraControls {
 
     /// `repaint` is called when the state changed.
     pub fn new(repaint: impl Fn() + Send + 'static) -> Self {
-        Self::with_devices(open_device, repaint)
+        Self::with_devices(open_device, repaint, None)
+    }
+
+    /// Like [`Self::new`], and writes every request and failure to `logger`.
+    pub fn logged(repaint: impl Fn() + Send + 'static, logger: AppLogger) -> Self {
+        Self::with_devices(open_device, repaint, Some(logger))
     }
 
     fn with_devices(
         open: impl Fn(u32) -> Result<Box<dyn ControlDevice>, ControlError> + Send + 'static,
         repaint: impl Fn() + Send + 'static,
+        logger: Option<AppLogger>,
     ) -> Self {
         let (commands, received) = mpsc::channel();
         let state = Arc::new(Mutex::new(ControlState::default()));
@@ -153,6 +178,8 @@ impl CameraControls {
             state: state.clone(),
             device: None,
             last_set: None,
+            in_stream: (String::new(), ControlValues::new()),
+            logger,
         };
         let spawned = std::thread::Builder::new()
             .name("camera-controls".into())
@@ -224,6 +251,11 @@ struct Worker {
     /// Last control set since the camera was opened. A camera may accept a value
     /// and only then hang, so that the next request fails, whatever it is.
     last_set: Option<String>,
+    /// [`ControlDevice::connection`] and the values of settings that restart the
+    /// stream which the camera already has, so that reopening it after the
+    /// restart does not send them again (and restart again).
+    in_stream: (String, ControlValues),
+    logger: Option<AppLogger>,
 }
 
 impl Worker {
@@ -251,21 +283,33 @@ impl Worker {
             Command::Open { index, profiles } => {
                 self.device = None;
                 self.last_set = None;
-                let harmful = std::mem::take(&mut lock(&self.state).harmful);
-                *lock(&self.state) = ControlState {
-                    harmful,
-                    ..ControlState::default()
-                };
+                {
+                    let mut state = lock(&self.state);
+                    *state = ControlState {
+                        harmful: std::mem::take(&mut state.harmful),
+                        restart_requests: state.restart_requests,
+                        ..ControlState::default()
+                    };
+                }
                 match open(index) {
                     Ok(device) => {
                         let identity = device.identity();
+                        let connection = device.connection();
+                        if connection.is_empty() || connection != self.in_stream.0 {
+                            self.in_stream = (connection, ControlValues::new());
+                        }
+                        let values = profiles.get(&identity).cloned().unwrap_or_default();
+                        self.log(format!(
+                            "Camera controls: opened camera {index} ({identity}), {} saved \
+                             setting(s) to apply",
+                            values.len()
+                        ));
                         {
                             let mut state = lock(&self.state);
                             state.identity.clone_from(&identity);
                             state.model = device.model();
                         }
                         self.device = Some(device);
-                        let values = profiles.get(&identity).cloned().unwrap_or_default();
                         self.apply(&values);
                         self.refresh();
                     }
@@ -290,7 +334,10 @@ impl Worker {
                     return;
                 };
                 match device.save_to_camera() {
-                    Ok(()) => lock(&self.state).saved_to_camera = true,
+                    Ok(()) => {
+                        lock(&self.state).saved_to_camera = true;
+                        self.log("Camera controls: saved in the camera".to_string());
+                    }
                     Err(e) => self.report(None, e),
                 }
             }
@@ -331,6 +378,15 @@ impl Worker {
                 else {
                     continue;
                 };
+                // Already in effect since the last restart of the stream.
+                if let Some(device) = self.device.as_mut() {
+                    if device.restarts_stream(&control.key)
+                        && self.in_stream.1.get(&control.key) == Some(&value)
+                    {
+                        device.assume(&control.key, value);
+                        continue;
+                    }
+                }
                 if control.value != Some(value)
                     && !self.send(&control.key, value)
                     && self.device.is_none()
@@ -348,11 +404,22 @@ impl Worker {
         };
         match device.set(key, value) {
             Ok(()) => {
+                let restart = device.restarts_stream(key);
                 self.last_set = Some(key.to_string());
-                let mut state = lock(&self.state);
-                state.error = None;
-                state.changed_at = Some(Instant::now());
-                state.saved_to_camera = false;
+                {
+                    let mut state = lock(&self.state);
+                    state.error = None;
+                    state.changed_at = Some(Instant::now());
+                    state.saved_to_camera = false;
+                    if restart {
+                        state.restart_requests += 1;
+                    }
+                }
+                if restart {
+                    self.in_stream.1.insert(key.to_string(), value);
+                }
+                let then = if restart { ", restarting the stream" } else { "" };
+                self.log(format!("Camera controls: set {key} = {value}{then}"));
                 true
             }
             Err(e) => {
@@ -372,7 +439,17 @@ impl Worker {
         }
     }
 
+    fn log(&self, text: String) {
+        if let Some(logger) = &self.logger {
+            logger.info(text);
+        }
+    }
+
     fn report(&mut self, key: Option<&str>, error: ControlError) {
+        if let Some(logger) = &self.logger {
+            let what = key.map_or(String::new(), |key| format!(" ({key})"));
+            logger.error(format!("Camera controls{what}: {error:?}"));
+        }
         let mut state = lock(&self.state);
         match error {
             ControlError::Refused(e) => {
@@ -414,7 +491,13 @@ mod tests {
         /// Accepts this one, but answers nothing afterwards.
         hangs_after: Option<&'static str>,
         saves: usize,
+        /// See [`ControlDevice::connection`].
+        connection: String,
+        assumed: Vec<(String, i64)>,
     }
+
+    /// The fake's setting that needs a restart of the stream.
+    const HDR: &str = "hdr";
 
     struct FakeDevice(Arc<Mutex<Fake>>);
 
@@ -459,6 +542,7 @@ mod tests {
                 focus,
                 control("brightness", range(255), 100, &fake),
                 focus_auto,
+                control(HDR, ControlKind::Toggle, 0, &fake),
             ])
         }
 
@@ -476,11 +560,30 @@ mod tests {
             self.0.lock().unwrap().saves += 1;
             Ok(())
         }
+
+        fn connection(&self) -> String {
+            self.0.lock().unwrap().connection.clone()
+        }
+
+        fn restarts_stream(&self, key: &str) -> bool {
+            key == HDR
+        }
+
+        fn assume(&mut self, key: &str, value: i64) {
+            let mut fake = self.0.lock().unwrap();
+            fake.assumed.push((key.to_string(), value));
+            // The camera has it.
+            fake.values.insert(key.to_string(), value);
+        }
     }
 
     fn fake_controls(fake: &Arc<Mutex<Fake>>) -> CameraControls {
         let fake = fake.clone();
-        CameraControls::with_devices(move |_| Ok(Box::new(FakeDevice(fake.clone()))), || {})
+        CameraControls::with_devices(
+            move |_| Ok(Box::new(FakeDevice(fake.clone()))),
+            || {},
+            None,
+        )
     }
 
     fn wait(controls: &CameraControls, done: impl Fn(&ControlState) -> bool) -> ControlState {
@@ -560,6 +663,51 @@ mod tests {
         wait(&controls, |s| s.lost);
         let cause = "focus_automatic_continuous".to_string();
         assert_eq!(controls.take_harmful(), [("cam".to_string(), cause)]);
+    }
+
+    #[test]
+    fn a_setting_for_the_next_stream_asks_once_for_a_restart() {
+        let fake = Arc::new(Mutex::new(Fake {
+            connection: "3-6".to_string(),
+            ..Fake::default()
+        }));
+        let controls = fake_controls(&fake);
+        controls.open(0, BTreeMap::new());
+        wait(&controls, |s| !s.controls.is_empty());
+        assert_eq!(controls.state().restart_requests, 0);
+        controls.set(HDR, 1);
+        wait(&controls, |s| s.restart_requests == 1);
+        controls.set("brightness", 50);
+        wait(&controls, |s| s.controls[1].value == Some(50));
+        assert_eq!(controls.state().restart_requests, 1, "only for HDR");
+
+        // The restarted stream: a fresh device that does not know what was sent.
+        let forget = |fake: &Arc<Mutex<Fake>>| {
+            let mut fake = fake.lock().unwrap();
+            fake.values.clear();
+            fake.log.clear();
+        };
+        forget(&fake);
+        controls.open(0, profile(&[(HDR, 1)]));
+        for _ in 0..500 {
+            if !fake.lock().unwrap().assumed.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state = wait(&controls, |s| !s.controls.is_empty());
+        assert_eq!(state.restart_requests, 1, "the count survives and nothing restarts");
+        let fake_now = fake.lock().unwrap();
+        assert!(fake_now.log.is_empty(), "{:?}", fake_now.log);
+        assert_eq!(fake_now.assumed, [(HDR.to_string(), 1)]);
+        drop(fake_now);
+
+        // Replugged: the camera forgot it, so it is sent and restarted again.
+        forget(&fake);
+        fake.lock().unwrap().connection = "3-7".to_string();
+        controls.open(0, profile(&[(HDR, 1)]));
+        wait(&controls, |s| s.restart_requests == 2);
+        assert_eq!(fake.lock().unwrap().log, [(HDR.to_string(), 1)]);
     }
 
     #[test]

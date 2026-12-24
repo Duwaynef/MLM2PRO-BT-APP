@@ -1,7 +1,8 @@
 //! Settings only the Razer Kiyo Pro Ultra (USB 1532:0e08) has: 8-byte commands
 //! for its UVC extension unit. Razer does not document them. They were captured
 //! by owners, see <https://github.com/soyersoyer/cameractrls/issues/19> and
-//! <https://github.com/f0ns/kiyo-control>. Never send guessed ones.
+//! <https://github.com/f0ns/kiyo-control>; HDR, its room and the picture quality
+//! come from Synapse captures of 2026-12-23. Never send guessed ones.
 //!
 //! The camera cannot tell the current values.
 
@@ -27,11 +28,25 @@ pub const SAVE: [Command; 2] = [
 /// it hang until it was replugged. Razer's shutter and ISO replace both.
 pub const UNSAFE_STANDARD: [&str; 2] = ["exposure_time_absolute", "gain"];
 
-/// Standard control that owners found to be its HDR. No Razer command for it is
-/// known. It does not change the frame rate.
-pub const HDR: &str = "backlight_compensation";
-pub const HDR_LABEL: &str = "HDR";
-pub const HDR_HOVER: &str = "Brightens shadows and keeps bright areas (backlight compensation)";
+const HDR: &str = "kiyo_ultra_hdr";
+const HDR_ROOM: &str = "kiyo_ultra_hdr_room";
+const QUALITY_MODE: &str = "kiyo_ultra_quality_mode";
+const QUALITY: &str = "kiyo_ultra_quality";
+/// [`QUALITY_MODE`] values: the mode byte of Synapse's command, 0 for manual.
+const QUALITY_MANUAL: i64 = 0;
+const QUALITY_PERFORMANCE: i64 = 5;
+const QUALITY_BEST: i64 = 7;
+/// Synapse's manual quality range, its lowest and highest.
+const QUALITY_MIN: i64 = 10;
+const QUALITY_MAX: i64 = 90;
+/// Settings the camera only uses from the next start of its stream (measured
+/// 2026-12-23). Sent while it streams, HDR also froze the automatic exposure
+/// until the next start, so the stream is restarted after them.
+pub const RESTARTS_STREAM: [&str; 2] = [HDR, HDR_ROOM];
+/// Switches that decide whether [`HDR_ROOM`] and [`QUALITY`] apply. They are in
+/// `MODE_SWITCHES`, so that saved values are applied after them.
+#[cfg(test)]
+const SWITCHES: [&str; 2] = [HDR, QUALITY_MODE];
 
 const SHUTTER: &str = "kiyo_ultra_shutter";
 const ISO: &str = "kiyo_ultra_iso";
@@ -70,7 +85,51 @@ pub fn controls(sent: &ControlValues, manual_exposure: bool) -> Vec<CameraContro
     };
     let speeds = SHUTTER_SPEEDS.map(|s| (1_000_000 / s, format!("1/{s} s")));
     let isos = (1..=7).map(|i| (i, format!("ISO {}", 50 << i)));
+    let hdr_on = sent.get(HDR) == Some(&1);
+    let quality_manual = sent.get(QUALITY_MODE) == Some(&QUALITY_MANUAL);
     vec![
+        control(
+            HDR,
+            "HDR",
+            off_on(),
+            None,
+            true,
+            "Razer's HDR: brightens shadows and keeps bright areas. Limits the camera to \
+             30 fps. The picture restarts to apply it.",
+        ),
+        control(
+            HDR_ROOM,
+            "HDR Lighting",
+            menu(&[(0, "Dark Room"), (1, "Light Room")]),
+            Some(0),
+            hdr_on,
+            "Needs HDR on. The kind of room the camera is in. The picture restarts to \
+             apply it.",
+        ),
+        control(
+            QUALITY_MODE,
+            "Picture Quality",
+            menu(&[
+                (QUALITY_PERFORMANCE, "Automatic: Performance"),
+                (QUALITY_BEST, "Automatic: Quality"),
+                (QUALITY_MANUAL, "Manual"),
+            ]),
+            None,
+            true,
+            "How much the camera compresses each frame",
+        ),
+        control(
+            QUALITY,
+            "Quality Level",
+            ControlKind::Slider {
+                min: QUALITY_MIN,
+                max: QUALITY_MAX,
+                step: 1,
+            },
+            Some(QUALITY_MAX),
+            quality_manual,
+            "Needs manual picture quality. Higher keeps the ball's edges sharper.",
+        ),
         control(
             SHUTTER,
             "Shutter Speed",
@@ -147,8 +206,45 @@ pub fn controls(sent: &ControlValues, manual_exposure: bool) -> Vec<CameraContro
     ]
 }
 
-/// The command that sets `key`, if it is one of this camera's own.
-pub fn command(key: &str, value: i64) -> Option<Command> {
+/// The commands that set `key`, if it is one of this camera's own, in the order
+/// Synapse sends them. `sent` is what was set so far. None of them for a value
+/// that only applies after its switch ([`SWITCHES`]): that one is kept and sent
+/// with the switch.
+pub fn commands(key: &str, value: i64, sent: &ControlValues) -> Option<Vec<Command>> {
+    let room = |value: i64| [0xFF, 0x07, u8::from(value != 0), 0, 0, 0, 0, 0];
+    let manual_quality = |value: i64| {
+        [
+            [0xC0, 0x0E, 0x09, 0, 0, 0, 0, 0],
+            [0xC0, 0x0E, 0x0B, value.clamp(QUALITY_MIN, QUALITY_MAX) as u8, 0, 0, 0, 0],
+        ]
+    };
+    let hdr_on = [0xFF, 0x02, 0x01, 0, 0, 0, 0, 0];
+    Some(match key {
+        HDR if value != 0 => vec![hdr_on, room(sent.get(HDR_ROOM).copied().unwrap_or(0))],
+        HDR => vec![[0xFF, 0x02, 0x00, 0, 0, 0, 0, 0]],
+        HDR_ROOM if sent.get(HDR) == Some(&1) => vec![hdr_on, room(value)],
+        HDR_ROOM => Vec::new(),
+        QUALITY_MODE if value == QUALITY_MANUAL => {
+            manual_quality(sent.get(QUALITY).copied().unwrap_or(QUALITY_MAX)).to_vec()
+        }
+        QUALITY_MODE => {
+            let mode = if value == QUALITY_BEST {
+                QUALITY_BEST
+            } else {
+                QUALITY_PERFORMANCE
+            };
+            vec![[0xC0, 0x0E, 0x09, 0x01, 0, 0, mode as u8, 0]]
+        }
+        QUALITY if sent.get(QUALITY_MODE) == Some(&QUALITY_MANUAL) => {
+            manual_quality(value).to_vec()
+        }
+        QUALITY => Vec::new(),
+        _ => vec![command(key, value)?],
+    })
+}
+
+/// The one command that sets `key`, for the settings that need no other.
+fn command(key: &str, value: i64) -> Option<Command> {
     let on = u8::from(value != 0);
     Some(match key {
         SHUTTER => {
@@ -207,11 +303,83 @@ mod tests {
             assert_eq!(hex(key, value), capture, "{key} {value}");
         }
         assert_eq!(command("brightness", 1), None);
+        assert_eq!(commands("brightness", 1, &ControlValues::new()), None);
+        for switch in SWITCHES {
+            assert!(super::super::MODE_SWITCHES.contains(&switch), "{switch}");
+        }
         assert_eq!(SAVE[1][..3], [0xC0, 0x03, 0xA8]);
+    }
+
+    fn hex_all(commands: Vec<Command>) -> Vec<String> {
+        let hex = |command: Command| command.map(|b| format!("{b:02x}")).concat();
+        commands.into_iter().map(hex).collect()
+    }
+
+    #[test]
+    fn hdr_and_quality_match_the_synapse_captures() {
+        let sent = |pairs: &[(&str, i64)]| -> ControlValues {
+            pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        let none = ControlValues::new();
+        let send = |key, value, sent: &ControlValues| hex_all(commands(key, value, sent).unwrap());
+        // HDR on in a dark room, then a light room, then off.
+        assert_eq!(
+            send(HDR, 1, &none),
+            ["ff02010000000000", "ff07000000000000"]
+        );
+        let hdr = sent(&[(HDR, 1)]);
+        assert_eq!(
+            send(HDR_ROOM, 1, &hdr),
+            ["ff02010000000000", "ff07010000000000"]
+        );
+        assert_eq!(send(HDR, 0, &hdr), ["ff02000000000000"]);
+        // HDR again remembers the room.
+        let light = sent(&[(HDR, 0), (HDR_ROOM, 1)]);
+        assert_eq!(send(HDR, 1, &light)[1], "ff07010000000000");
+        // The room alone never turns HDR on.
+        assert!(send(HDR_ROOM, 1, &none).is_empty());
+
+        // Automatic picture quality: performance, then quality.
+        assert_eq!(send(QUALITY_MODE, 5, &none), ["c00e090100000500"]);
+        assert_eq!(send(QUALITY_MODE, 7, &none), ["c00e090100000700"]);
+        // Manual at 80, 90 (highest) and 10 (lowest).
+        let manual = sent(&[(QUALITY_MODE, QUALITY_MANUAL)]);
+        for (value, capture) in [
+            (80, "c00e0b5000000000"),
+            (90, "c00e0b5a00000000"),
+            (10, "c00e0b0a00000000"),
+        ] {
+            assert_eq!(send(QUALITY, value, &manual), ["c00e090000000000", capture]);
+        }
+        // Switching to manual sends the kept level, the highest if none was set.
+        assert_eq!(send(QUALITY_MODE, 0, &none)[1], "c00e0b5a00000000");
+        let kept = sent(&[(QUALITY, 80)]);
+        assert_eq!(send(QUALITY_MODE, 0, &kept)[1], "c00e0b5000000000");
+        // A level in automatic mode is only kept.
+        assert!(send(QUALITY, 50, &none).is_empty());
+        assert!(send(QUALITY, 50, &sent(&[(QUALITY_MODE, 7)])).is_empty());
+    }
+
+    #[test]
+    fn the_dependent_settings_follow_their_switches() {
+        let active = |pairs: &[(&str, i64)], key: &str| {
+            let sent: ControlValues = pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+            let controls = controls(&sent, false);
+            controls.iter().find(|c| c.key == key).unwrap().active
+        };
+        assert!(!active(&[], HDR_ROOM) && active(&[(HDR, 1)], HDR_ROOM));
+        assert!(!active(&[(HDR, 0)], HDR_ROOM));
+        assert!(!active(&[], QUALITY) && !active(&[(QUALITY_MODE, 5)], QUALITY));
+        assert!(active(&[(QUALITY_MODE, QUALITY_MANUAL)], QUALITY));
     }
 
     #[test]
     fn every_offered_value_has_a_command_of_its_own() {
+        // With the switches on, so that every setting is sent.
+        let on: ControlValues = [(HDR, 1), (QUALITY_MODE, QUALITY_MANUAL)]
+            .iter()
+            .map(|(k, v)| (k.to_string(), *v))
+            .collect();
         for control in controls(&ControlValues::new(), true) {
             assert!(control.value.is_none() && control.model_only);
             let values: Vec<i64> = match &control.kind {
@@ -219,10 +387,11 @@ mod tests {
                 ControlKind::Slider { min, max, .. } => vec![*min, *max],
                 ControlKind::Toggle => vec![0, 1],
             };
-            let mut commands: Vec<Command> = values
+            let mut commands: Vec<Vec<Command>> = values
                 .iter()
-                .map(|value| command(&control.key, *value).expect("a command"))
+                .map(|value| commands(&control.key, *value, &on).expect("a command"))
                 .collect();
+            assert!(commands.iter().all(|c| !c.is_empty()), "{}", control.key);
             commands.dedup();
             assert_eq!(commands.len(), values.len(), "{}", control.key);
         }

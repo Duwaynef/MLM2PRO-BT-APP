@@ -317,7 +317,12 @@ fn render_inner(
     }
 
     let running = snap.running;
-    state.camera_controls.sync(app_ctx, &mut state.draft, &snap);
+    if state.camera_controls.sync(app_ctx, &mut state.draft, &snap) {
+        app_ctx
+            .logger
+            .info("Putting camera: restarting its stream for a changed camera setting");
+        tracker.restart_camera();
+    }
     let mut cfg_changed = false;
     let mut start_clicked = false;
     let mut stop_clicked = false;

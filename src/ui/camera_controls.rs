@@ -22,29 +22,37 @@ pub struct CameraControlsPanel {
     /// What to show in this frame.
     state: Option<ControlState>,
     running: bool,
+    /// [`ControlState::restart_requests`] already passed on.
+    restarts_seen: u64,
 }
 
 impl CameraControlsPanel {
-    /// Follow the camera: apply its saved settings when it starts.
+    /// Follow the camera: apply its saved settings when it starts. Returns
+    /// whether its stream has to be restarted for a setting to take effect.
     pub fn sync(
         &mut self,
         ctx: &SharedContext,
         cfg: &mut NativePuttingConfig,
         snap: &TrackerSnapshot,
-    ) {
+    ) -> bool {
         if !CameraControls::SUPPORTED {
-            return;
+            return false;
         }
         if snap.running && snap.opened != self.opened {
             self.opened = snap.opened;
             self.confirm_save = false;
             let worker = self.worker.get_or_insert_with(|| {
-                let ctx = ctx.clone();
-                CameraControls::new(move || ctx.request_repaint())
+                let repaint = ctx.clone();
+                CameraControls::logged(move || repaint.request_repaint(), ctx.logger.clone())
             });
             worker.open(snap.camera_index, cfg.camera_profiles.clone());
         }
-        let Some(worker) = &self.worker else { return };
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        let restarts = worker.state().restart_requests;
+        let restart = restarts != self.restarts_seen;
+        self.restarts_seen = restarts;
         let harmful = worker.take_harmful();
         if !harmful.is_empty() {
             let forget = |cfg: &mut NativePuttingConfig| {
@@ -59,6 +67,7 @@ impl CameraControlsPanel {
             ctx.logger
                 .error(format!("Camera stopped answering, forgot {harmful:?}"));
         }
+        restart && snap.running
     }
 
     /// Let go of the camera.
@@ -222,7 +231,7 @@ pub enum ControlGroup {
 }
 
 impl ControlGroup {
-    const EXPOSURE: [&str; 9] = [
+    const EXPOSURE: [&str; 11] = [
         AUTO_EXPOSURE,
         "kiyo_ultra_shutter",
         "kiyo_ultra_iso",
@@ -230,6 +239,8 @@ impl ControlGroup {
         "gain",
         "kiyo_ultra_metering",
         "kiyo_ultra_compensation",
+        "kiyo_ultra_hdr",
+        "kiyo_ultra_hdr_room",
         "backlight_compensation",
         "power_line_frequency",
     ];
@@ -243,7 +254,7 @@ impl ControlGroup {
         "tilt_absolute",
         "kiyo_ultra_mirror",
     ];
-    const COLOR: [&str; 8] = [
+    const COLOR: [&str; 10] = [
         "white_balance_automatic",
         "white_balance_temperature",
         "brightness",
@@ -252,6 +263,8 @@ impl ControlGroup {
         "sharpness",
         "kiyo_ultra_noise_3d",
         "kiyo_ultra_noise_2d",
+        "kiyo_ultra_quality_mode",
+        "kiyo_ultra_quality",
     ];
 
     /// Also finds a place for controls this app never heard of.

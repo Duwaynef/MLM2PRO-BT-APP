@@ -39,6 +39,9 @@ struct SessionGate {
     gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     my_gen: u64,
+    /// Counts the requests to restart the camera's stream
+    /// ([`NativePuttingTracker::restart_camera`]).
+    restarts: Arc<AtomicU64>,
 }
 
 impl SessionGate {
@@ -65,7 +68,8 @@ pub struct TrackerSnapshot {
     pub fps: f32,
     /// How many of them were tracked. Fewer if the computer is too slow.
     pub tracked_fps: f32,
-    /// Counts how often a camera was opened.
+    /// Counts how often a camera was opened, once its first frame arrived:
+    /// settings are not read or sent while it starts.
     pub opened: u64,
     /// The camera `modes` is about.
     pub camera_index: u32,
@@ -233,6 +237,8 @@ pub struct NativePuttingTracker {
     /// 1.0 while it is set (the putting window keeps it in step with the
     /// app state, so a connect or disconnect takes effect at once).
     pureplay_active: Arc<AtomicBool>,
+    /// See [`SessionGate::restarts`].
+    restarts: Arc<AtomicU64>,
 }
 
 impl Default for NativePuttingTracker {
@@ -258,6 +264,7 @@ impl NativePuttingTracker {
             logger: None,
             on_replay: None,
             pureplay_active: Arc::new(AtomicBool::new(false)),
+            restarts: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -319,6 +326,7 @@ impl NativePuttingTracker {
             gen: self.session_gen.clone(),
             running: self.running.clone(),
             my_gen,
+            restarts: self.restarts.clone(),
         };
         let shared_cfg = self.shared_cfg.clone();
         let snapshot = self.snapshot.clone();
@@ -356,6 +364,12 @@ impl NativePuttingTracker {
     /// never touched.
     pub fn set_pureplay_active(&self, active: bool) {
         self.pureplay_active.store(active, Ordering::SeqCst);
+    }
+
+    /// Closes and reopens the camera's stream, for settings the camera only
+    /// uses from the start of a stream.
+    pub fn restart_camera(&self) {
+        self.restarts.fetch_add(1, Ordering::SeqCst);
     }
 
     #[allow(dead_code)]
@@ -628,9 +642,11 @@ fn read_camera(
     let mut camera: Option<OpenCamera> = None;
     let mut opened_for = None;
     let mut last_preview: Option<Instant> = None;
+    // The camera was opened and its first frame has not arrived yet.
+    let mut starting = false;
     while gate.active() {
         let cfg = Arc::new(lock_unpoisoned(shared_cfg).clone());
-        let wanted = Some(cfg.camera_settings());
+        let wanted = Some((cfg.camera_settings(), gate.restarts.load(Ordering::SeqCst)));
         if camera.is_none() || opened_for != wanted {
             // Closed first, so that the OS releases the device.
             drop(camera.take());
@@ -640,7 +656,6 @@ fn read_camera(
                     // must never mark the snapshot running.
                     let mut snap = lock_unpoisoned(snapshot);
                     if gate.active() {
-                        snap.opened += 1;
                         snap.camera_index = cfg.camera_index;
                         snap.modes = Arc::new(open.modes.clone());
                         snap.mode = open.mode;
@@ -651,6 +666,7 @@ fn read_camera(
                     drop(snap);
                     camera = Some(open);
                     opened_for = wanted;
+                    starting = true;
                 }
                 Err(e) => {
                     let text = format!("failed to open camera {}: {e}", cfg.camera_index);
@@ -672,6 +688,12 @@ fn read_camera(
                 continue;
             }
         };
+        if std::mem::take(&mut starting) {
+            let mut snap = lock_unpoisoned(snapshot);
+            if gate.active() {
+                snap.opened += 1;
+            }
+        }
         let at = Instant::now();
         let preview = last_preview.is_none_or(|t| at.duration_since(t) >= PREVIEW_INTERVAL);
         let (reply, analysis) = mpsc::sync_channel(1);
@@ -1017,6 +1039,7 @@ mod tests {
             gen: tracker.session_gen.clone(),
             running: tracker.running.clone(),
             my_gen,
+            restarts: Arc::default(),
         };
         let snapshot = tracker.snapshot.clone();
         let published = Arc::new(AtomicBool::new(false));
@@ -1074,6 +1097,7 @@ mod tests {
             gen: tracker.session_gen.clone(),
             running: tracker.running.clone(),
             my_gen,
+            restarts: Arc::default(),
         };
 
         let published = publish_frame_snapshot(
@@ -1208,6 +1232,7 @@ mod tests {
             gen: tracker.session_gen.clone(),
             running: tracker.running.clone(),
             my_gen,
+            restarts: Arc::default(),
         };
         let putts = Arc::new(Mutex::new(Vec::new()));
         let sink = putts.clone();

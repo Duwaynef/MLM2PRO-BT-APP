@@ -180,6 +180,8 @@ pub struct V4lDevice {
     card: String,
     /// Extension unit of a Kiyo Pro Ultra.
     kiyo_unit: Option<u8>,
+    /// USB bus and device number, new at every plug-in.
+    connection: String,
     /// What was sent to it.
     sent: ControlValues,
     ids: Vec<(String, u32)>,
@@ -207,11 +209,16 @@ impl V4lDevice {
             .then(|| std::fs::read(usb.join("descriptors")).ok())
             .flatten()
             .and_then(|descriptors| extension_unit(&descriptors, &kiyo::UNIT_GUID));
+        let connection = id("busnum")
+            .zip(id("devnum"))
+            .map(|(bus, dev)| format!("{}-{}", bus.trim(), dev.trim()))
+            .unwrap_or_default();
         Ok(Self {
             file,
             usb_id,
             card: text(&capability.card),
             kiyo_unit,
+            connection,
             sent: ControlValues::new(),
             ids: Vec::new(),
         })
@@ -360,9 +367,6 @@ impl ControlDevice for V4lDevice {
             place.unwrap_or(ORDER.len())
         });
         if self.kiyo_unit.is_some() {
-            for c in controls.iter_mut().filter(|c| c.key == kiyo::HDR) {
-                (c.label, c.hover) = (kiyo::HDR_LABEL.to_string(), kiyo::HDR_HOVER);
-            }
             let manual = kiyo::is_manual(&controls);
             controls.extend(kiyo::controls(&self.sent, manual));
         }
@@ -370,8 +374,13 @@ impl ControlDevice for V4lDevice {
     }
 
     fn set(&mut self, key: &str, value: i64) -> Result<(), ControlError> {
-        if let (Some(unit), Some(command)) = (self.kiyo_unit, kiyo::command(key, value)) {
-            self.send_to_kiyo(unit, command)?;
+        let own = self
+            .kiyo_unit
+            .and_then(|unit| Some((unit, kiyo::commands(key, value, &self.sent)?)));
+        if let Some((unit, commands)) = own {
+            for command in commands {
+                self.send_to_kiyo(unit, command)?;
+            }
             self.sent.insert(key.to_string(), value);
             return Ok(());
         }
@@ -386,8 +395,9 @@ impl ControlDevice for V4lDevice {
         ioctl(&self.file, SET_CONTROL, &mut control)?;
         if let (Some(unit), AUTO_EXPOSURE, EXPOSURE_MANUAL) = (self.kiyo_unit, key, value) {
             for key in kiyo::MANUAL_ONLY {
-                let command = self.sent.get(key).and_then(|v| kiyo::command(key, *v));
-                if let Some(command) = command {
+                let value = self.sent.get(key).copied();
+                let commands = value.and_then(|v| kiyo::commands(key, v, &self.sent));
+                for command in commands.unwrap_or_default() {
                     self.send_to_kiyo(unit, command)?;
                 }
             }
@@ -402,6 +412,20 @@ impl ControlDevice for V4lDevice {
         kiyo::SAVE
             .into_iter()
             .try_for_each(|command| self.send_to_kiyo(unit, command))
+    }
+
+    fn connection(&self) -> String {
+        self.connection.clone()
+    }
+
+    fn restarts_stream(&self, key: &str) -> bool {
+        self.kiyo_unit.is_some() && kiyo::RESTARTS_STREAM.contains(&key)
+    }
+
+    fn assume(&mut self, key: &str, value: i64) {
+        if self.restarts_stream(key) {
+            self.sent.insert(key.to_string(), value);
+        }
     }
 }
 
