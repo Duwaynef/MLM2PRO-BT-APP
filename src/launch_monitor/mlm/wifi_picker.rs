@@ -2,8 +2,8 @@
 //! units' Settings sections draw (a unit that cannot scan lists the
 //! computer's own network instead): the unit's scan as a dropdown — strongest first,
 //! four signal bars, the computer's own network marked — with "Other
-//! network…" last for a hidden or unscanned name, and the scan button on
-//! the same row.
+//! network…" last for a hidden or unscanned name, the scan button and the
+//! Refresh of the computer's own network on the same row.
 //!
 //! Signal: the unit reports the strength as a positive number and the
 //! makers' app turns it into four bars without ever showing the number; it
@@ -134,8 +134,9 @@ impl PickerRow<'_> {
     }
 }
 
-/// The row: the "Wi-Fi Network:" dropdown with the scan button beside it.
-/// Returns what was picked and whether the scan button was clicked.
+/// The row: the "Wi-Fi Network:" dropdown with the scan button and the
+/// Refresh beside it. Returns what was picked and whether the scan button
+/// was clicked.
 #[allow(clippy::too_many_arguments)]
 pub fn row(
     ui: &mut egui::Ui,
@@ -182,7 +183,9 @@ pub fn picker_row(ui: &mut egui::Ui, row: &PickerRow<'_>) -> (Pick, bool) {
 
     let mut pick = Pick::None;
     let mut scan_clicked = false;
-    ui.horizontal(|ui| {
+    // Wrapped, not a plain horizontal row: the scan button and the Refresh
+    // fold under the combo on a narrow window instead of overflowing it.
+    ui.horizontal_wrapped(|ui| {
         form::combo(ui, row.id, &selected_text, form::MENU_WIDTH, |ui| {
             for (ssid, value) in &entries {
                 let mut label = ssid.clone();
@@ -227,6 +230,15 @@ pub fn picker_row(ui: &mut egui::Ui, row: &PickerRow<'_>) -> (Pick, bool) {
             {
                 scan_clicked = true;
             }
+        }
+        // The computer's own network, read again on demand: the picker marks
+        // it "(this computer)" and both panels' fields preselect it.
+        if ui
+            .button(egui::RichText::new("Refresh").small())
+            .on_hover_text("Read the network this computer is on again.")
+            .clicked()
+        {
+            super::wifi_current::refresh();
         }
     });
     (pick, scan_clicked)

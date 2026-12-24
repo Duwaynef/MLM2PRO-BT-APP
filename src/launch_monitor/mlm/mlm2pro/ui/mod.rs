@@ -239,6 +239,18 @@ impl Mlm2ProPanel {
         dirty |= shot_videos::reduce_live_video_row(ui, cx, draft, edit);
         dirty
     }
+
+    /// The open condition of the Wi-Fi prompt: Connect asks in Native-Wi-Fi
+    /// mode while nothing is configured and no RHost link is up. Checked
+    /// every frame the prompt is open — when it stops holding (the network
+    /// configured in Settings, the mode changed) the prompt is stale and
+    /// closes, so it cannot overwrite a network set up elsewhere.
+    fn wifi_prompt_condition(&self, cx: &MonitorUiContext<'_>) -> bool {
+        let settings = &cx.state.settings.monitors.mlm2pro;
+        settings.connection_mode == ConnectionMode::NativeWifi
+            && !settings.native_wifi.is_configured()
+            && !cx.state.mlm2pro().native_rhost_connected
+    }
 }
 
 impl MonitorUiPanel for Mlm2ProPanel {
@@ -423,11 +435,7 @@ impl MonitorUiPanel for Mlm2ProPanel {
     }
 
     fn intercept_connect(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) -> bool {
-        let settings = &cx.state.settings.monitors.mlm2pro;
-        if settings.connection_mode != ConnectionMode::NativeWifi
-            || settings.native_wifi.is_configured()
-            || cx.state.mlm2pro().native_rhost_connected
-        {
+        if !self.wifi_prompt_condition(cx) {
             return false;
         }
         self.wifi_prompt.get_or_insert_default();
@@ -550,15 +558,22 @@ impl MonitorUiPanel for Mlm2ProPanel {
     }
 
     fn windows(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) {
+        let prompt_needed = self.wifi_prompt_condition(cx);
         if let Some(prompt) = &mut self.wifi_prompt {
-            if !prompt.render(egui_ctx, cx) {
-                self.wifi_prompt = None;
-                // Not after Cancel, which leaves the Settings page alone.
-                let saved = |ui: &crate::state::UiState| {
-                    let mlm2pro = &ui.settings.monitors.mlm2pro;
-                    mlm2pro.native_wifi.is_configured()
-                };
-                self.wifi_saved = cx.ctx.read_ui(saved);
+            match wifi_prompt::frame(prompt, egui_ctx, cx, prompt_needed) {
+                wifi_prompt::PromptFrame::Open => {}
+                wifi_prompt::PromptFrame::Finished => {
+                    self.wifi_prompt = None;
+                    // Not after Cancel, which leaves the Settings page alone.
+                    let saved = |ui: &crate::state::UiState| {
+                        let mlm2pro = &ui.settings.monitors.mlm2pro;
+                        mlm2pro.native_wifi.is_configured()
+                    };
+                    self.wifi_saved = cx.ctx.read_ui(saved);
+                }
+                // Configured elsewhere or the mode changed: the stale prompt
+                // saved nothing and leaves the draft alone.
+                wifi_prompt::PromptFrame::Stale => self.wifi_prompt = None,
             }
         }
         if let Some(prompt) = &mut self.usb_bridge_prompt {
@@ -669,6 +684,82 @@ mod tests {
         // Alignment does not come back on the tab used last.
         let (_, open, tab) = click("Alignment");
         assert!(open && tab == VideoTab::Alignment);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A prompt that goes stale while it is open closes without saving: a
+    /// network configured elsewhere — or a connection-mode change — ends its
+    /// open condition, so it cannot overwrite what was set up in its place.
+    /// A prompt whose condition still holds stays open.
+    #[test]
+    fn a_stale_wifi_prompt_closes_instead_of_overwriting() {
+        let temp_guard = crate::testdirs::TempDirGuard::new("wifi-stale-prompt");
+        let dir = temp_guard.path().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.clone(), tx);
+        let egui_ctx = egui::Context::default();
+        let mut panel = Mlm2ProPanel::default();
+        // The panel frames read the process-wide Wi-Fi-name cache.
+        let _wifi_guard = crate::launch_monitor::mlm::wifi_current::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
+        });
+
+        let frames = |panel: &mut Mlm2ProPanel| {
+            let state = ctx.snapshot();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let _ = egui_ctx.run(input, |egui_ctx| {
+                panel.windows(egui_ctx, &MonitorUiContext {
+                    ctx: &ctx,
+                    state: &state,
+                });
+            });
+        };
+        let connect = |panel: &mut Mlm2ProPanel| {
+            let state = ctx.snapshot();
+            panel.intercept_connect(
+                &egui_ctx,
+                &MonitorUiContext {
+                    ctx: &ctx,
+                    state: &state,
+                },
+            )
+        };
+
+        // Connect opens it in Wi-Fi mode while nothing is configured, and it
+        // stays open while the condition holds.
+        assert!(connect(&mut panel));
+        frames(&mut panel);
+        assert!(panel.wifi_prompt.is_some(), "open while needed");
+
+        // A network set up in Settings ends the open prompt.
+        ctx.update_settings(|s| {
+            crate::launch_monitor::mlm::wifi_credentials::store(s, "HomeNet", "pw".into())
+        });
+        frames(&mut panel);
+        assert!(panel.wifi_prompt.is_none(), "a stale prompt closes");
+
+        // A mode change does the same: open again, switch mode, it closes.
+        ctx.update_settings(|s| {
+            crate::launch_monitor::mlm::wifi_credentials::store(s, "", String::new());
+        });
+        assert!(connect(&mut panel));
+        frames(&mut panel);
+        assert!(panel.wifi_prompt.is_some());
+        ctx.update_settings(|s| {
+            s.monitors.mlm2pro.connection_mode = ConnectionMode::ThirdPartyBle;
+        });
+        frames(&mut panel);
+        assert!(panel.wifi_prompt.is_none(), "a mode change ends the prompt");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

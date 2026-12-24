@@ -10,14 +10,15 @@
 use std::io;
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 type Runner = fn(&[String]) -> io::Result<std::process::Output>;
 
-const CACHE_TTL: Duration = Duration::from_secs(60);
-
 struct CacheState {
-    entry: Option<(Instant, Option<String>)>,
+    /// The last read's answer: `None` means never read, `Some(None)` means
+    /// read and the computer is on no Wi-Fi. A read happens when
+    /// [`cached`] finds nothing or [`refresh`] is asked for — never on a
+    /// timer.
+    entry: Option<Option<String>>,
     in_flight: bool,
     generation: u64,
 }
@@ -70,19 +71,15 @@ fn spawn(args: &[String]) -> Option<String> {
     }
 }
 
-/// The computer's Wi-Fi name, cached for a minute: never blocks the caller.
-/// Returns the last cached value immediately (`None` until the first check
-/// completes) and refreshes in a background thread when the 60 s TTL expires
-/// (at most one refresh in flight at a time).
+/// The computer's Wi-Fi name, read once and never on a timer: the answer
+/// is served immediately (`None` until the first read completes) and one
+/// background read starts when nothing was read yet. [`refresh`] reads
+/// again. Never blocks the caller.
 pub fn cached() -> Option<String> {
     let (value, spawn_gen) = {
         let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let expired = match &state.entry {
-            Some((when, _)) => when.elapsed() >= CACHE_TTL,
-            None => true,
-        };
-        let value = state.entry.as_ref().and_then(|(_, v)| v.clone());
-        let spawn_gen = if expired && !state.in_flight {
+        let value = state.entry.as_ref().and_then(|v| v.clone());
+        let spawn_gen = if state.entry.is_none() && !state.in_flight {
             state.in_flight = true;
             Some(state.generation)
         } else {
@@ -94,6 +91,21 @@ pub fn cached() -> Option<String> {
         spawn_refresh(gen);
     }
     value
+}
+
+/// Read the computer's network again: the answer drops, the read generation
+/// bumps — so a read still in flight can neither write the slot nor free it —
+/// and one background read starts. The next [`cached`] serves `None` until
+/// the new answer lands.
+pub fn refresh() {
+    let gen = {
+        let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.entry = None;
+        state.in_flight = true;
+        state.generation
+    };
+    spawn_refresh(gen);
 }
 
 fn spawn_refresh(gen: u64) {
@@ -114,7 +126,7 @@ fn spawn_refresh(gen: u64) {
             let found = detect();
             let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if state.generation == gen {
-                state.entry = Some((Instant::now(), found));
+                state.entry = Some(found);
             }
         });
     if spawned.is_err() {
@@ -203,6 +215,7 @@ pub fn parse_netsh(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     static SLOW_CALLS: AtomicUsize = AtomicUsize::new(0);
     static SLOW_STARTED: AtomicBool = AtomicBool::new(false);
@@ -279,15 +292,15 @@ mod tests {
 
     /// The Settings page must never wait on the detection. Two halves:
     ///
-    /// * the mechanism, pinned directly: an expired answer with the in-flight
-    ///   slot claimed is served at once, and no call — this test's or another
+    /// * the mechanism, pinned directly: an answer with the in-flight slot
+    ///   claimed is served at once, and no call — this test's or another
     ///   test's, running in parallel — spawns a second probe while the slot
     ///   is claimed. Every fake probe answers "SlowNet", so a stray probe
     ///   landing meanwhile cannot change the served value.
     /// * the real path: with nothing cached, the first look returns `None`
     ///   at once and one background probe starts; repeated calls while it
-    ///   runs return at once; the answer lands and is served from then on,
-    ///   stale-but-immediate across a TTL expiry while the refresh runs.
+    ///   runs return at once; the answer lands and is served from then on —
+    ///   read once, with no re-spawn while the answer stands.
     #[test]
     fn cached_returns_immediately_single_inflight_and_updates_on_completion() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,10 +314,7 @@ mod tests {
         set_runner(Some(slow_runner));
         {
             let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            state.entry = Some((
-                Instant::now() - CACHE_TTL - Duration::from_secs(1),
-                Some("SlowNet".to_string()),
-            ));
+            state.entry = Some(Some("SlowNet".to_string()));
             state.in_flight = true;
             state.generation = state.generation.wrapping_add(1);
         }
@@ -376,22 +386,70 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(got, Some("SlowNet".into()));
-        // Still within the 60 s TTL: no second refresh.
-        assert_eq!(SLOW_CALLS.load(Ordering::SeqCst), 1);
 
-        // Simulate TTL expiry: stale value is returned immediately while refreshing.
-        {
-            let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((when, _)) = &mut state.entry {
-                *when = Instant::now() - CACHE_TTL - Duration::from_secs(1);
-            }
+        // Read once: the answer stands until a refresh asks for another.
+        SLOW_CALLS.store(0, Ordering::SeqCst);
+        for _ in 0..3 {
+            let t = Instant::now();
+            assert_eq!(cached(), Some("SlowNet".into()));
+            assert!(t.elapsed() < Duration::from_millis(100));
         }
+        assert_eq!(
+            SLOW_CALLS.load(Ordering::SeqCst),
+            0,
+            "the answer is read once: no re-spawn while it stands"
+        );
+        set_runner(None);
+    }
+
+    /// [`refresh`] reads again: it drops the answer, the next [`cached`]
+    /// serves `None` until exactly one new background read lands.
+    #[test]
+    fn refresh_reads_again_and_lands_one_answer() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        wait_for_quiet_cache();
+        set_runner(Some(slow_runner));
+
+        // One read lands first.
+        SLOW_CALLS.store(0, Ordering::SeqCst);
         SLOW_STARTED.store(false, Ordering::SeqCst);
         SLOW_RELEASE.store(false, Ordering::SeqCst);
-        let t_stale = Instant::now();
-        assert_eq!(cached(), Some("SlowNet".into()));
-        assert!(t_stale.elapsed() < Duration::from_millis(100));
+        assert_eq!(cached(), None, "the first look returns at once");
+        let started = Instant::now() + Duration::from_secs(2);
+        while !SLOW_STARTED.load(Ordering::SeqCst) && Instant::now() < started {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(SLOW_STARTED.load(Ordering::SeqCst), "the read started");
         SLOW_RELEASE.store(true, Ordering::SeqCst);
+        let done = Instant::now() + Duration::from_secs(2);
+        while cached().is_none() && Instant::now() < done {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cached(), Some("SlowNet".into()));
+        assert_eq!(SLOW_CALLS.load(Ordering::SeqCst), 1);
+
+        // refresh(): the answer drops, one new read starts and lands.
+        SLOW_CALLS.store(0, Ordering::SeqCst);
+        SLOW_STARTED.store(false, Ordering::SeqCst);
+        SLOW_RELEASE.store(false, Ordering::SeqCst);
+        refresh();
+        assert_eq!(cached(), None, "the cleared entry serves nothing yet");
+        let started = Instant::now() + Duration::from_secs(2);
+        while !SLOW_STARTED.load(Ordering::SeqCst) && Instant::now() < started {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(SLOW_STARTED.load(Ordering::SeqCst), "the new read started");
+        SLOW_RELEASE.store(true, Ordering::SeqCst);
+        let done = Instant::now() + Duration::from_secs(2);
+        while cached().is_none() && Instant::now() < done {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cached(), Some("SlowNet".into()));
+        assert_eq!(
+            SLOW_CALLS.load(Ordering::SeqCst),
+            1,
+            "exactly one background read per refresh"
+        );
         set_runner(None);
     }
 }

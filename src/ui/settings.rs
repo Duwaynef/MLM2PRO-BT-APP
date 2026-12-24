@@ -5882,6 +5882,10 @@ mod tests {
             s.monitors.mlm2pro.connection_mode = ConnectionMode::NativeWifi;
         });
         assert!(has(&wifi, Page::LaunchMonitor, "Scan for Networks"), "open");
+        assert!(
+            has(&wifi, Page::LaunchMonitor, "Refresh"),
+            "the picker row re-reads the computer's network"
+        );
         assert!(has(&wifi, Page::Replay, "Require Alignment Before Session"));
     }
 

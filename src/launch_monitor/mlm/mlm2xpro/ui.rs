@@ -392,8 +392,18 @@ impl MonitorUiPanel for Mlm2xProPanel {
     }
 
     fn windows(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) {
+        let prompt_needed = needs_wifi_prompt(
+            cx.state.settings.monitors.mlm2xpro.connection_mode,
+            &cx.state.settings,
+        );
         if let Some(prompt) = &mut self.wifi_prompt {
-            if !prompt.render(egui_ctx, cx) {
+            // Finished (Save/Cancel/close) and stale (the network configured
+            // elsewhere or the mode changed) both end the prompt; a stale one
+            // saved nothing and cannot overwrite what replaced it.
+            if !matches!(
+                wifi_prompt::frame(prompt, egui_ctx, cx, prompt_needed),
+                wifi_prompt::PromptFrame::Open
+            ) {
                 self.wifi_prompt = None;
             }
         }
@@ -804,5 +814,73 @@ mod tests {
                 "missing {expected:?} in {texts:?}"
             );
         }
+    }
+
+    /// A prompt that goes stale while it is open closes without saving: the
+    /// shared network saved elsewhere — or a mode change — ends its open
+    /// condition, so it cannot overwrite what replaced it.
+    #[test]
+    fn a_stale_wifi_prompt_closes() {
+        let dir = crate::testdirs::TempDirGuard::new("xpro-wifi-stale");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = SharedContext::new_in_dir(dir.path().to_path_buf(), tx);
+        let egui_ctx = egui::Context::default();
+        let mut panel = Mlm2xProPanel::default();
+        // The panel frames read the process-wide Wi-Fi-name cache.
+        let _wifi_guard = crate::launch_monitor::mlm::wifi_current::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ctx.update_settings(|s| s.monitors.mlm2xpro.connection_mode = ConnectionMode::Wifi);
+
+        let frames = |panel: &mut Mlm2xProPanel| {
+            let state = ctx.snapshot();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let _ = egui_ctx.run(input, |egui_ctx| {
+                panel.windows(egui_ctx, &MonitorUiContext {
+                    ctx: &ctx,
+                    state: &state,
+                });
+            });
+        };
+        let ask = |panel: &mut Mlm2xProPanel| {
+            let state = ctx.snapshot();
+            panel.intercept_connect(
+                &egui_ctx,
+                &MonitorUiContext {
+                    ctx: &ctx,
+                    state: &state,
+                },
+            )
+        };
+
+        assert!(ask(&mut panel), "nothing saved: the popup opens");
+        frames(&mut panel);
+        assert!(panel.wifi_prompt.is_some(), "open while needed");
+
+        // Saved in Settings (the shared credentials): the open prompt is stale.
+        ctx.update_settings(|s| {
+            crate::launch_monitor::mlm::wifi_credentials::store(s, "HomeNet", "pw".into())
+        });
+        frames(&mut panel);
+        assert!(panel.wifi_prompt.is_none(), "a stale prompt closes");
+
+        // A mode change does the same: reopen, switch mode, it closes.
+        ctx.update_settings(|s| {
+            crate::launch_monitor::mlm::wifi_credentials::store(s, "", String::new());
+        });
+        assert!(ask(&mut panel));
+        frames(&mut panel);
+        assert!(panel.wifi_prompt.is_some());
+        ctx.update_settings(|s| {
+            s.monitors.mlm2xpro.connection_mode = ConnectionMode::Bluetooth;
+        });
+        frames(&mut panel);
+        assert!(panel.wifi_prompt.is_none(), "a mode change ends the prompt");
     }
 }

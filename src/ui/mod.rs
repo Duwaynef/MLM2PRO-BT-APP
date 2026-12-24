@@ -10380,6 +10380,10 @@ mod tests {
             main_exact_rect(&test, "Scan for Networks").is_some(),
             "opened"
         );
+        assert!(
+            main_exact_rect(&test, "Refresh").is_some(),
+            "the picker row carries the Refresh"
+        );
         // The Shot Videos (alignment) card is folded on its page too.
         settings::show_page(&test.egui_ctx, settings::Page::Replay);
         test.resize(1280.0, 1600.0);

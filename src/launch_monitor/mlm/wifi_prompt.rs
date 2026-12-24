@@ -62,6 +62,40 @@ pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("rapsodo_wifi_prompt")
 }
 
+/// One frame of an open prompt, the one lifecycle both panels share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptFrame {
+    /// Rendered, still open, and its open condition still holds.
+    Open,
+    /// The prompt finished itself: Save, Cancel or the window's close.
+    Finished,
+    /// Stale: the open condition stopped holding — the network was
+    /// configured elsewhere or the connection mode changed. The prompt
+    /// saved nothing; the caller drops it, so it cannot overwrite a
+    /// network set up in its place.
+    Stale,
+}
+
+/// Render `prompt` and say what its frame means. Both panels open the
+/// prompt from their intercept of Connect and re-check the open condition
+/// every frame (it differs per unit; the panels compute it and pass it in),
+/// so a prompt whose reason disappeared closes instead of overwriting a
+/// network set up elsewhere.
+pub fn frame(
+    prompt: &mut WifiPrompt,
+    egui_ctx: &egui::Context,
+    cx: &MonitorUiContext<'_>,
+    condition_holds: bool,
+) -> PromptFrame {
+    if !prompt.render(egui_ctx, cx) {
+        PromptFrame::Finished
+    } else if condition_holds {
+        PromptFrame::Open
+    } else {
+        PromptFrame::Stale
+    }
+}
+
 impl WifiPrompt {
     /// The MLM2XPRO's window: always a home network, typed.
     pub fn for_xpro() -> Self {
@@ -268,6 +302,9 @@ impl WifiPrompt {
     }
 
     fn save_and_connect(&mut self, ctx: &SharedContext) {
+        // Read the computer's network once more: the preselect started from
+        // the first read, when the window opened.
+        crate::launch_monitor::mlm::wifi_current::refresh();
         let Some(mode) = self.choice else { return };
         let xpro = self.unit == PromptUnit::Mlm2xPro;
         ctx.update_settings(|s| {
