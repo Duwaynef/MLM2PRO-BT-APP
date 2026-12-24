@@ -4889,6 +4889,17 @@ pub(super) fn open_dialog(
     Some(rx)
 }
 
+/// Record a program the user picked with Browse: it becomes the path in
+/// force and — for a named choice — its remembered entry too, so switching
+/// away and back keeps the pick. Auto and Custom remember nothing and keep
+/// the path in force.
+fn remember_picked_program(draft: &mut AppSettings, path: &str) {
+    let oc = &mut draft.open_connect;
+    oc.gs_pro_exe = path.to_string();
+    let choice = oc.simulator;
+    oc.simulator_slots.remember(choice, path, oc.gs_pro_port);
+}
+
 /// Take the file dialog result, if it has finished, as an unsaved edit.
 pub(super) fn poll_exe_picker(app: &mut AppShell) {
     let Some(rx) = &app.exe_picker else {
@@ -4897,7 +4908,8 @@ pub(super) fn poll_exe_picker(app: &mut AppShell) {
     match rx.try_recv() {
         Err(mpsc::TryRecvError::Empty) => return,
         Ok(Some(path)) => {
-            app.settings_draft.open_connect.gs_pro_exe = path.to_string_lossy().into_owned();
+            let picked = path.to_string_lossy().into_owned();
+            remember_picked_program(&mut app.settings_draft, &picked);
             // The dialog result is saved at once; any typed text is gone.
             app.text_edits.clear("sim_exe");
             app.settings_dirty = true;
@@ -5018,6 +5030,37 @@ mod tests {
     use crate::settings::AppSettings;
     use eframe::egui;
     use std::collections::BTreeSet;
+
+    /// A program picked with Browse becomes the path in force and — for a
+    /// named choice — its remembered entry too, so switching away and back
+    /// keeps the pick; Auto and Custom remember nothing.
+    #[test]
+    fn browsing_a_program_stores_it_in_the_current_choice_slot() {
+        use crate::settings::{RememberedSimulator, Simulator};
+        // A named choice: the pick is remembered for it as well.
+        let mut draft = AppSettings::default();
+        draft.open_connect.simulator = Simulator::MuniGolf;
+        draft.open_connect.gs_pro_port = 9210;
+        super::remember_picked_program(&mut draft, r"D:\muni\muni.exe");
+        assert_eq!(draft.open_connect.gs_pro_exe, r"D:\muni\muni.exe");
+        assert_eq!(
+            draft.open_connect.simulator_slots.get(Simulator::MuniGolf),
+            Some(&RememberedSimulator {
+                exe: r"D:\muni\muni.exe".into(),
+                port: 9210,
+            })
+        );
+        // Auto and Custom keep no memory: the path stays in force only.
+        let mut draft = AppSettings::default();
+        draft.open_connect.simulator = Simulator::Auto;
+        super::remember_picked_program(&mut draft, r"D:\muni\muni.exe");
+        assert_eq!(draft.open_connect.gs_pro_exe, r"D:\muni\muni.exe");
+        assert!(draft
+            .open_connect
+            .simulator_slots
+            .get(Simulator::Auto)
+            .is_none());
+    }
 
     /// The MLM2PRO chosen always means the MLM2PRO driver — an MLM2PRO on the
     /// V3 firmware included, which that driver runs on its V3 engine; an

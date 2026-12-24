@@ -2471,17 +2471,22 @@ impl AppSettings {
     /// path, an empty path for the others, the usual port). What is in force
     /// is remembered for the choice being left, so switching back restores
     /// it; Auto and Custom have no defaults of their own and keep whatever
-    /// is in force until the app has something to give them. Picking the
-    /// choice already in force changes nothing. The menu on the Simulator
-    /// page is the only place that applies it, and the phone page's
+    /// is in force until the app has something to give them. A first pick of
+    /// a named choice whose default path is empty carries a path the user
+    /// picked over instead of wiping it: a path that is not the choice being
+    /// left's default and not the app's default GSPro path survives (browsing
+    /// a program under Auto/Custom and then picking its simulator keeps it).
+    /// Picking the choice already in force changes nothing. The menu on the
+    /// Simulator page is the only place that applies it, and the phone page's
     /// simulator row goes through it too.
     pub fn apply_simulator(&mut self, kind: Simulator) {
         let oc = &mut self.open_connect;
         if oc.simulator == kind {
             return;
         }
+        let left = oc.simulator;
         oc.simulator_slots
-            .remember(oc.simulator, &oc.gs_pro_exe, oc.gs_pro_port);
+            .remember(left, &oc.gs_pro_exe, oc.gs_pro_port);
         oc.simulator = kind;
         if let Some(remembered) = oc.simulator_slots.get(kind).cloned() {
             oc.gs_pro_exe = remembered.exe;
@@ -2491,7 +2496,17 @@ impl AppSettings {
         // Nothing remembered for this choice yet: a named choice takes its
         // defaults; Auto and Custom keep the path and port in force.
         if !matches!(kind, Simulator::Auto | Simulator::Custom) {
-            oc.gs_pro_exe = kind.default_exe();
+            let default = kind.default_exe();
+            // A path the user picked — different from the choice being left's
+            // own default and from the app's default GSPro path — is carried
+            // over instead of wiped to empty; a stock or empty path takes the
+            // new choice's default.
+            let stock = oc.gs_pro_exe == left.default_exe()
+                || oc.gs_pro_exe == default_gspro_exe();
+            let carried = default.is_empty() && !oc.gs_pro_exe.is_empty() && !stock;
+            if !carried {
+                oc.gs_pro_exe = default;
+            }
         }
         if let Some(port) = kind.default_port() {
             oc.gs_pro_port = port;
@@ -4281,14 +4296,14 @@ mod tests {
         settings.apply_simulator(Simulator::MuniGolf);
         assert_eq!(settings.open_connect.gs_pro_port, 9210);
         assert_eq!(settings.open_connect.simulator, Simulator::MuniGolf);
-        // A first pick of MaxBogey takes its port and an empty program path:
-        // the path of the choice before it does not come along, and the app
-        // never invents a path for a simulator it does not know one for.
+        // A first pick of MaxBogey takes its port; the path the user picked
+        // under Muni Golf comes along (it is not Muni's default), and the
+        // app never invents a path for a simulator it does not know one for.
         settings.open_connect.gs_pro_exe = r"C:\keep\me.exe".to_string();
         settings.apply_simulator(Simulator::MaxBogey);
         assert_eq!(settings.open_connect.gs_pro_port, 921);
         assert_eq!(settings.open_connect.simulator, Simulator::MaxBogey);
-        assert_eq!(settings.open_connect.gs_pro_exe, "");
+        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\keep\me.exe");
         settings.apply_simulator(Simulator::GsPro);
         assert_eq!(settings.open_connect.gs_pro_port, 921);
         assert_eq!(settings.open_connect.simulator, Simulator::GsPro);
@@ -4371,15 +4386,43 @@ mod tests {
         settings.apply_simulator(Simulator::Custom);
         assert_eq!(settings.open_connect.gs_pro_exe, r"C:\typed\by\the\user.exe");
         assert_eq!(settings.open_connect.gs_pro_port, 4321);
-        // A named detour takes over while it is picked...
+        // A named detour takes over while it is picked... the path the user
+        // picked under Auto comes along (it is not Auto's, nor Muni's,
+        // default).
         settings.apply_simulator(Simulator::MuniGolf);
-        assert_eq!(settings.open_connect.gs_pro_exe, "");
+        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\typed\by\the\user.exe");
         assert_eq!(settings.open_connect.gs_pro_port, MUNI_GOLF_PORT);
         // ...and is still in force when the user comes back to Auto: Auto
         // has nothing to give them.
         settings.apply_simulator(Simulator::Auto);
-        assert_eq!(settings.open_connect.gs_pro_exe, "");
+        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\typed\by\the\user.exe");
         assert_eq!(settings.open_connect.gs_pro_port, MUNI_GOLF_PORT);
+    }
+
+    /// The tester's scenario: browse a program under Auto, then pick the
+    /// simulator it belongs to — the path must survive the first pick, not
+    /// be wiped to empty. A stock path (the choice being left's own default)
+    /// is not "picked": the first pick takes the new choice's default.
+    #[test]
+    fn a_picked_path_survives_a_first_pick_and_a_stock_path_does_not() {
+        // Auto with a browsed path -> the first pick of Muni Golf keeps it.
+        let mut settings = AppSettings::default();
+        settings.open_connect.gs_pro_exe = r"D:\muni\muni.exe".into();
+        settings.apply_simulator(Simulator::MuniGolf);
+        assert_eq!(settings.open_connect.gs_pro_exe, r"D:\muni\muni.exe");
+        assert_eq!(settings.open_connect.gs_pro_port, MUNI_GOLF_PORT);
+        // Leaving Muni remembers it for Muni; Auto keeps it in force, and
+        // picking Muni again restores the remembered entry.
+        settings.apply_simulator(Simulator::Auto);
+        assert_eq!(settings.open_connect.gs_pro_exe, r"D:\muni\muni.exe");
+        settings.apply_simulator(Simulator::MuniGolf);
+        assert_eq!(settings.open_connect.gs_pro_exe, r"D:\muni\muni.exe");
+        // A stock GSPro path takes Muni's empty default on the first pick.
+        let mut settings = AppSettings::default();
+        settings.apply_simulator(Simulator::GsPro);
+        assert_eq!(settings.open_connect.gs_pro_exe, default_gspro_exe());
+        settings.apply_simulator(Simulator::MuniGolf);
+        assert_eq!(settings.open_connect.gs_pro_exe, "");
     }
 
     /// The style and the layout default for old files, round-trip by name and

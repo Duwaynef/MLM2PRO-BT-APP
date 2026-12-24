@@ -482,7 +482,7 @@ pub(crate) async fn run_with_registry(
         if settings.open_connect.auto_start_gs_pro {
             let ctx_gs = ctx.clone();
             tokio::task::spawn_blocking(move || {
-                ctx_gs.send(if start_simulator_process(&ctx_gs) {
+                ctx_gs.send(if start_simulator_process(&ctx_gs).is_ok() {
                     BackendCommand::ConnectLaunchedGsPro
                 } else {
                     BackendCommand::ConnectGsPro
@@ -686,8 +686,15 @@ pub(crate) async fn run_with_registry(
             BackendCommand::StartGsPro => {
                 let ctx_gs = ctx.clone();
                 tokio::task::spawn_blocking(move || {
-                    if start_simulator_process(&ctx_gs) {
-                        ctx_gs.send(BackendCommand::ConnectLaunchedGsPro);
+                    match start_simulator_process(&ctx_gs) {
+                        Ok(()) => ctx_gs.send(BackendCommand::ConnectLaunchedGsPro),
+                        Err(failure) => {
+                            // The reason goes to the user, not only to the log:
+                            // without it a failed Start looks like a dead button.
+                            let message =
+                                failure.message(ctx_gs.get_settings().open_connect.simulator);
+                            ctx_gs.show_snackbar(message, 8);
+                        }
                     }
                 });
             }
@@ -1095,18 +1102,95 @@ fn attach_putt_replay(ctx: &SharedContext, clip: &PuttClip) {
     }
 }
 
-/// Returns whether it was started.
-fn start_simulator_process(ctx: &SharedContext) -> bool {
-    let exe_path = ctx.get_settings().open_connect.gs_pro_exe;
+/// Why starting the simulator program failed. The log and the snackbar
+/// share one text per reason, and every mapping here is pure so the Linux
+/// tests can pin them all (os error 740 included).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimulatorStartFailure {
+    /// The program path setting is empty.
+    EmptyPath,
+    /// The path points at nothing.
+    MissingFile,
+    /// A `.lnk`/`.url` shortcut: it cannot be started directly.
+    Shortcut,
+    /// The program asks for administrator rights (Windows os error 740).
+    NeedsAdmin,
+    /// Anything else that went wrong while starting it.
+    Other(String),
+}
+
+impl SimulatorStartFailure {
+    /// The text the user sees (and the log carries) for this failure.
+    pub fn message(&self, choice: crate::settings::Simulator) -> String {
+        let name = choice.label();
+        match self {
+            Self::EmptyPath => format!(
+                "The {name} application path is empty — pick the program file in Settings > Simulator."
+            ),
+            Self::MissingFile => format!(
+                "The {name} application does not exist — the path in Settings > Simulator points nowhere."
+            ),
+            Self::Shortcut => "Pick the simulator's .exe file, not a shortcut (Steam shortcuts can't be started directly)".to_string(),
+            Self::NeedsAdmin => "This simulator needs administrator rights — start it yourself or run this app as administrator.".to_string(),
+            Self::Other(error) => format!("Error starting the {name}: {error}"),
+        }
+    }
+}
+
+/// A Windows shell shortcut. CreateProcess cannot run `.lnk`/`.url` files,
+/// and the app never opens them through the shell (external opens go
+/// through [`crate::external`] only), so they are refused with a clear
+/// message instead of tried. The check is platform-neutral: a plain command
+/// cannot start a shortcut on any OS.
+fn is_shortcut(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some(ext) if ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url")
+    )
+}
+
+/// Maps a spawn error onto the failure the user should see: Windows
+/// `ERROR_ELEVATION_REQUIRED` (740) asks for admin rights, everything else
+/// reports the error itself.
+fn spawn_failure(error: &std::io::Error) -> SimulatorStartFailure {
+    if error.raw_os_error() == Some(740) {
+        SimulatorStartFailure::NeedsAdmin
+    } else {
+        SimulatorStartFailure::Other(error.to_string())
+    }
+}
+
+/// Returns whether it was started, or the reason it was not.
+fn start_simulator_process(ctx: &SharedContext) -> Result<(), SimulatorStartFailure> {
+    let settings = ctx.get_settings();
+    let choice = settings.open_connect.simulator;
+    let exe_path = settings.open_connect.gs_pro_exe.clone();
+    let name = choice.label();
     if exe_path.trim().is_empty() {
-        ctx.logger.warn("The GSPro application path is empty.");
-        return false;
+        let failure = SimulatorStartFailure::EmptyPath;
+        ctx.logger.warn(failure.message(choice));
+        return Err(failure);
     }
 
     let path = Path::new(&exe_path);
+    // The logger has no path-redaction helper, so only the file name and
+    // extension reach the log, never the user folder.
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<no file name>".to_string());
+    ctx.logger
+        .info(format!("Starting the {name} application: {file}"));
     if !path.exists() {
-        ctx.logger.warn("The GSPro application does not exist.");
-        return false;
+        let failure = SimulatorStartFailure::MissingFile;
+        ctx.logger.warn(failure.message(choice));
+        return Err(failure);
+    }
+    if is_shortcut(path) {
+        ctx.logger.warn(format!(
+            "The {name} application is a shortcut ({file}); it cannot be started directly."
+        ));
+        return Err(SimulatorStartFailure::Shortcut);
     }
 
     let mut cmd = Command::new(path);
@@ -1118,13 +1202,13 @@ fn start_simulator_process(ctx: &SharedContext) -> bool {
 
     match cmd.spawn() {
         Ok(_) => {
-            ctx.logger.info("GSPro Started");
-            true
+            ctx.logger.info(format!("{name} Started"));
+            Ok(())
         }
         Err(e) => {
             ctx.logger
-                .error(format!("Error starting the GSPro process: {e}"));
-            false
+                .error(format!("Error starting the {name} process: {e}"));
+            Err(spawn_failure(&e))
         }
     }
 }
@@ -2248,6 +2332,57 @@ mod tests {
                 .expect("run() must exit on Shutdown")
                 .unwrap();
         }
+    }
+
+    /// The failure texts name the choice (never a hardcoded "GSPro") and
+    /// give the reason the snackbar shows.
+    #[test]
+    fn start_failure_messages_name_the_choice_and_the_reason() {
+        use crate::settings::Simulator;
+        assert_eq!(
+            SimulatorStartFailure::EmptyPath.message(Simulator::MuniGolf),
+            "The Muni Golf application path is empty — pick the program file in Settings > Simulator."
+        );
+        assert_eq!(
+            SimulatorStartFailure::MissingFile.message(Simulator::GsPro),
+            "The GSPro application does not exist — the path in Settings > Simulator points nowhere."
+        );
+        assert_eq!(
+            SimulatorStartFailure::Shortcut.message(Simulator::Auto),
+            "Pick the simulator's .exe file, not a shortcut (Steam shortcuts can't be started directly)"
+        );
+        assert_eq!(
+            SimulatorStartFailure::NeedsAdmin.message(Simulator::Auto),
+            "This simulator needs administrator rights — start it yourself or run this app as administrator."
+        );
+        assert_eq!(
+            SimulatorStartFailure::Other("os error 5".into()).message(Simulator::Custom),
+            "Error starting the Custom: os error 5"
+        );
+    }
+
+    /// Windows `ERROR_ELEVATION_REQUIRED` (740) is the admin case; the code
+    /// is what matters and `from_raw_os_error` works on every platform.
+    #[test]
+    fn a_spawn_error_740_is_the_admin_case() {
+        assert_eq!(
+            spawn_failure(&std::io::Error::from_raw_os_error(740)),
+            SimulatorStartFailure::NeedsAdmin
+        );
+        assert!(matches!(
+            spawn_failure(&std::io::Error::from_raw_os_error(5)),
+            SimulatorStartFailure::Other(_)
+        ));
+    }
+
+    /// `.lnk`/`.url` shortcuts are refused before any spawn attempt.
+    #[test]
+    fn shortcuts_are_recognised_by_extension() {
+        assert!(is_shortcut(Path::new(r"C:\games\GSPro.lnk")));
+        assert!(is_shortcut(Path::new("/tmp/GSPro.LNK")));
+        assert!(is_shortcut(Path::new(r"C:\games\store.url")));
+        assert!(!is_shortcut(Path::new(r"C:\games\GSPro.exe")));
+        assert!(!is_shortcut(Path::new("GSPro")));
     }
 
     /// M5: `--disconnect-only` must not touch anything but the launch monitor.
