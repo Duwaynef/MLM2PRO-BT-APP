@@ -3,10 +3,8 @@
 //! sensor keep-alive. Both MLM2PRO and MLM2XPRO panels call these directly,
 //! choosing the device's own settings keys via [`V3Identity`].
 
+use crate::launch_monitor::mlm::fw6::alignment_window::{set_alignment_gate, AlignmentWindowState};
 use crate::launch_monitor::mlm::fw6::paths;
-use crate::launch_monitor::mlm::fw6::alignment_window::{
-    set_alignment_gate, AlignmentWindowState,
-};
 use crate::launch_monitor::mlm::v3::V3Identity;
 use crate::launch_monitor::{MonitorUiContext, SectionState};
 use crate::settings::AppSettings;
@@ -87,116 +85,116 @@ pub fn advanced_rows(
         .id_salt(format!("{}_advanced", identity.settings_prefix()))
         .default_open(false);
     let advanced = header.show(ui, |ui| {
-            // Each row takes its own fresh reference: a reference kept across
-            // the next row's `restore_in` would borrow the draft twice.
-            let barometer = identity.air_mut(draft).0;
-            let (_, slot) = setting_row(ui, "Air Pressure:", |ui| {
-                let inner = ui.add_enabled_ui(!tournament_on, |ui| {
-                    let resp = ui.add_sized(
-                        egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
-                        egui::DragValue::new(barometer)
-                            .suffix(" hPa")
-                            .update_while_editing(false),
-                    );
-                    if resp.changed() {
-                        dirty = true;
-                    }
-                });
-                inner.response.on_disabled_hover_text(TOURNAMENT_AIR_HINT);
-            });
-            restore_in(
-                ui,
-                slot,
-                cx.ctx,
-                &cx.state.settings,
-                edit.json,
-                draft,
-                edit.undo,
-                &[row.barometer],
-                " hPa",
-            );
-            let temperature = identity.air_mut(draft).1;
-            let (_, slot) = setting_row(ui, "Temperature:", |ui| {
-                let inner = ui.add_enabled_ui(!tournament_on, |ui| {
-                    let resp = ui.add_sized(
-                        egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
-                        egui::DragValue::new(temperature)
-                            .suffix(" °C")
-                            .update_while_editing(false),
-                    );
-                    if resp.changed() {
-                        dirty = true;
-                    }
-                });
-                inner.response.on_disabled_hover_text(TOURNAMENT_AIR_HINT);
-            });
-            restore_in(
-                ui,
-                slot,
-                cx.ctx,
-                &cx.state.settings,
-                edit.json,
-                draft,
-                edit.undo,
-                &[row.temperature],
-                " °C",
-            );
-            let sleep_seconds = identity.sleep_seconds_mut(draft).0;
-            let (_, slot) = setting_row(ui, "Sleep After:", |ui| {
+        // Each row takes its own fresh reference: a reference kept across
+        // the next row's `restore_in` would borrow the draft twice.
+        let barometer = identity.air_mut(draft).0;
+        let (_, slot) = setting_row(ui, "Air Pressure:", |ui| {
+            let inner = ui.add_enabled_ui(!tournament_on, |ui| {
                 let resp = ui.add_sized(
                     egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
-                    egui::DragValue::new(sleep_seconds)
-                        .range(0..=60_000)
-                        .suffix(" s")
+                    egui::DragValue::new(barometer)
+                        .suffix(" hPa")
                         .update_while_editing(false),
                 );
                 if resp.changed() {
                     dirty = true;
                 }
             });
-            restore_in(
-                ui,
-                slot,
-                cx.ctx,
-                &cx.state.settings,
-                edit.json,
-                draft,
-                edit.undo,
-                &[row.sleep],
-                " s",
-            );
-            let turn_off_seconds = identity.sleep_seconds_mut(draft).1;
-            let (_, slot) = setting_row(ui, "Switch Off After:", |ui| {
+            inner.response.on_disabled_hover_text(TOURNAMENT_AIR_HINT);
+        });
+        restore_in(
+            ui,
+            slot,
+            cx.ctx,
+            &cx.state.settings,
+            edit.json,
+            draft,
+            edit.undo,
+            &[row.barometer],
+            " hPa",
+        );
+        let temperature = identity.air_mut(draft).1;
+        let (_, slot) = setting_row(ui, "Temperature:", |ui| {
+            let inner = ui.add_enabled_ui(!tournament_on, |ui| {
                 let resp = ui.add_sized(
                     egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
-                    egui::DragValue::new(turn_off_seconds)
-                        .range(0..=60_000)
-                        .suffix(" s")
+                    egui::DragValue::new(temperature)
+                        .suffix(" °C")
                         .update_while_editing(false),
                 );
                 if resp.changed() {
                     dirty = true;
                 }
             });
-            restore_in(
-                ui,
-                slot,
-                cx.ctx,
-                &cx.state.settings,
-                edit.json,
-                draft,
-                edit.undo,
-                &[row.turn_off],
-                " s",
+            inner.response.on_disabled_hover_text(TOURNAMENT_AIR_HINT);
+        });
+        restore_in(
+            ui,
+            slot,
+            cx.ctx,
+            &cx.state.settings,
+            edit.json,
+            draft,
+            edit.undo,
+            &[row.temperature],
+            " °C",
+        );
+        let sleep_seconds = identity.sleep_seconds_mut(draft).0;
+        let (_, slot) = setting_row(ui, "Sleep After:", |ui| {
+            let resp = ui.add_sized(
+                egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
+                egui::DragValue::new(sleep_seconds)
+                    .range(0..=60_000)
+                    .suffix(" s")
+                    .update_while_editing(false),
             );
-            note(ui, "Times are only sent when both are above zero.");
-            if fw6_only {
-                note(ui, FW6_ONLY_NOTE);
-            }
-            if tournament_on {
-                note(ui, TOURNAMENT_AIR_HINT);
+            if resp.changed() {
+                dirty = true;
             }
         });
+        restore_in(
+            ui,
+            slot,
+            cx.ctx,
+            &cx.state.settings,
+            edit.json,
+            draft,
+            edit.undo,
+            &[row.sleep],
+            " s",
+        );
+        let turn_off_seconds = identity.sleep_seconds_mut(draft).1;
+        let (_, slot) = setting_row(ui, "Switch Off After:", |ui| {
+            let resp = ui.add_sized(
+                egui::vec2(form::NUMBER_WIDTH, form::ROW_HEIGHT),
+                egui::DragValue::new(turn_off_seconds)
+                    .range(0..=60_000)
+                    .suffix(" s")
+                    .update_while_editing(false),
+            );
+            if resp.changed() {
+                dirty = true;
+            }
+        });
+        restore_in(
+            ui,
+            slot,
+            cx.ctx,
+            &cx.state.settings,
+            edit.json,
+            draft,
+            edit.undo,
+            &[row.turn_off],
+            " s",
+        );
+        note(ui, "Times are only sent when both are above zero.");
+        if fw6_only {
+            note(ui, FW6_ONLY_NOTE);
+        }
+        if tournament_on {
+            note(ui, TOURNAMENT_AIR_HINT);
+        }
+    });
     if fw6_only {
         advanced.header_response.on_hover_text(FW6_ONLY_HINT);
     }

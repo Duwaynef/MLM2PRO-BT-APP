@@ -7,9 +7,15 @@ mod debug_tool;
 mod settings_sections;
 mod usb_bridge_prompt;
 
+use crate::launch_monitor::mlm::connected_unit;
 use crate::launch_monitor::mlm::fw6;
 use crate::launch_monitor::mlm::fw6::alignment_window;
+use crate::launch_monitor::mlm::fw6::alignment_window::{
+    set_alignment_gate, AlignmentWindowState, VideoTab, WindowOutcome,
+};
 use crate::launch_monitor::mlm::v3::V3Identity;
+use crate::launch_monitor::mlm::wifi_fields::WifiFields;
+use crate::launch_monitor::mlm::wifi_prompt::{self, WifiPrompt};
 use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProView};
 use crate::launch_monitor::{
     ConnectionSlot, EmbeddedNav, EmbeddedPage, LaunchMonitorKind, MonitorSettingsSection,
@@ -18,15 +24,9 @@ use crate::launch_monitor::{
 use crate::settings::AppSettings;
 use crate::state::{SharedContext, UiState};
 use crate::ui::shot_videos;
-use crate::launch_monitor::mlm::fw6::alignment_window::{
-    set_alignment_gate, AlignmentWindowState, VideoTab, WindowOutcome,
-};
 use debug_tool::DebugTool;
 use eframe::egui;
 use usb_bridge_prompt::UsbBridgePrompt;
-use crate::launch_monitor::mlm::connected_unit;
-use crate::launch_monitor::mlm::wifi_fields::WifiFields;
-use crate::launch_monitor::mlm::wifi_prompt::{self, WifiPrompt};
 
 const SECTIONS: [MonitorSettingsSection; 3] = [
     MonitorSettingsSection {
@@ -288,12 +288,7 @@ impl MonitorUiPanel for Mlm2ProPanel {
         self.close_alignment(cx.ctx, false);
     }
 
-    fn draw_embedded(
-        &mut self,
-        ui: &mut egui::Ui,
-        cx: &MonitorUiContext<'_>,
-        page: EmbeddedPage,
-    ) {
+    fn draw_embedded(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, page: EmbeddedPage) {
         let tab = match page {
             EmbeddedPage::Replays => VideoTab::Replay,
             EmbeddedPage::Alignment => VideoTab::Alignment,
@@ -449,10 +444,7 @@ impl MonitorUiPanel for Mlm2ProPanel {
             draft.clone_from(saved);
         }
         if std::mem::take(&mut self.usb_bridge_saved) {
-            let (draft, saved) = (
-                &mut draft.monitors.mlm2pro.usb,
-                &saved.monitors.mlm2pro.usb,
-            );
+            let (draft, saved) = (&mut draft.monitors.mlm2pro.usb, &saved.monitors.mlm2pro.usb);
             draft.clone_from(saved);
         }
     }
@@ -464,8 +456,7 @@ impl MonitorUiPanel for Mlm2ProPanel {
         draft: &mut AppSettings,
         edit: &mut SectionState<'_>,
     ) -> bool {
-        let edited =
-            settings_sections::connection_mode(ui, cx, &mut draft.monitors.mlm2pro, edit);
+        let edited = settings_sections::connection_mode(ui, cx, &mut draft.monitors.mlm2pro, edit);
         // On macOS the USB link needs a user-space bridge: the mode becoming
         // USB opens the choice window, whichever way it got there.
         self.sync_usb_bridge_prompt(ui, draft.monitors.mlm2pro.connection_mode);

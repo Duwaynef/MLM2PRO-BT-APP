@@ -4,7 +4,7 @@
 
 use crate::launch_monitor::{MonitorLinkState, MonitorRegistry};
 use crate::settings::AppSettings;
-use crate::state::{SimulatorPhase, SharedContext, Tournament, UiState};
+use crate::state::{SharedContext, SimulatorPhase, Tournament, UiState};
 use crate::ui::theme;
 use serde::Serialize;
 
@@ -122,7 +122,11 @@ pub struct MetricsDto {
 
 /// A measured quantity above zero, or nothing.
 fn measured(value: f64) -> Option<f64> {
-    if value > 0.0 { Some(value) } else { None }
+    if value > 0.0 {
+        Some(value)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -481,7 +485,9 @@ fn remote_dto(state: &crate::state::UiState) -> RemoteDto {
         cards::{CardColor, CardSize, HoldMode},
         defs::{SimDef, Template},
         icons::list_icons,
-        preview::{builtin_marker, custom_marker, default_key, preview, AimPlacement, PREVIEW_SLOTS},
+        preview::{
+            builtin_marker, custom_marker, default_key, preview, AimPlacement, PREVIEW_SLOTS,
+        },
         settings::RemoteSettings,
     };
     let settings: &RemoteSettings = &state.settings.remote;
@@ -682,7 +688,9 @@ pub fn snapshot(ctx: &SharedContext) -> PageDto {
         .is_some_and(|link| link == MonitorLinkState::Connected);
     let armed = status.as_ref().map(|s| s.armed).unwrap_or(false);
     let mon_bar = crate::status::MonitorBar::from(
-        state.monitor_link.or_else(|| status.as_ref().map(|s| s.link)),
+        state
+            .monitor_link
+            .or_else(|| status.as_ref().map(|s| s.link)),
         armed,
         state.arm_unconfirmed,
     );
@@ -711,9 +719,8 @@ pub fn snapshot(ctx: &SharedContext) -> PageDto {
         .map(|shot| shot_dto(&state.settings, shot, &ctx.shots_dir()))
         .collect();
     let last_shot = shots.first().cloned();
-    let (tournament_on, pureplay_on) = ctx.read_ui(|ui| {
-        (ui.tournament.active(), ui.pureplay_simulator_active())
-    });
+    let (tournament_on, pureplay_on) =
+        ctx.read_ui(|ui| (ui.tournament.active(), ui.pureplay_simulator_active()));
     let test_shot_allowed = !(tournament_on || pureplay_on);
     PageDto {
         theme: theme_dto(&state.settings),
@@ -757,11 +764,14 @@ fn update_dto(state: &UiState) -> UpdateDto {
     };
     UpdateDto {
         installed: crate::updates::current_version_display(),
-        available: state.available_update.as_ref().map(|update| UpdateOfferDto {
-            tag: update.tag_name.clone(),
-            notes: update.body.clone().unwrap_or_default(),
-            prerelease: update.is_prerelease,
-        }),
+        available: state
+            .available_update
+            .as_ref()
+            .map(|update| UpdateOfferDto {
+                tag: update.tag_name.clone(),
+                notes: update.body.clone().unwrap_or_default(),
+                prerelease: update.is_prerelease,
+            }),
         state: state_word,
         progress,
         can_install: state
@@ -878,8 +888,7 @@ pub fn video_line(
     auto_download: bool,
     shots: &std::path::Path,
 ) -> [VideoDto; 2] {
-    let downloading = stored.video == crate::shot_store::VideoFlag::Expected
-        && auto_download;
+    let downloading = stored.video == crate::shot_store::VideoFlag::Expected && auto_download;
     let failed = stored.video == crate::shot_store::VideoFlag::Failed;
     let video = |angle: u8, label| VideoDto {
         angle,
@@ -903,7 +912,11 @@ pub fn video_line(
     [video(1, "Shot Vision"), video(2, "Impact Vision")]
 }
 
-fn angle_available(stored: &crate::shot_store::StoredShot, angle: u8, shots: &std::path::Path) -> bool {
+fn angle_available(
+    stored: &crate::shot_store::StoredShot,
+    angle: u8,
+    shots: &std::path::Path,
+) -> bool {
     match angle {
         1 | 2 => stored.clip_available(shots, angle),
         _ => false,
@@ -1132,7 +1145,11 @@ fn hex(color: egui::Color32) -> String {
 
 fn safe_text(value: &str, max: usize) -> String {
     limited(value, max, |b| {
-        b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'.' | b':' | b',' | b'(' | b')' | b'/' | b'%')
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b' ' | b'-' | b'_' | b'.' | b':' | b',' | b'(' | b')' | b'/' | b'%'
+            )
     })
 }
 
@@ -1151,11 +1168,7 @@ mod tests {
     use std::time::SystemTime;
 
     fn shot(video: VideoFlag) -> StoredShot {
-        let mut s = StoredShot::new(
-            "t".into(),
-            SystemTime::UNIX_EPOCH,
-            ShotRecord::default(),
-        );
+        let mut s = StoredShot::new("t".into(), SystemTime::UNIX_EPOCH, ShotRecord::default());
         s.video = video;
         s
     }
@@ -1169,7 +1182,6 @@ mod tests {
         assert_eq!(stored.video, VideoFlag::None);
     }
 
-
     /// A shots directory with the given shot's clip files really in it.
     /// The guard and the path together: the guard removes the folder when
     /// the test drops it, panics included.
@@ -1178,8 +1190,7 @@ mod tests {
         shot: &StoredShot,
         files: &[&str],
     ) -> (crate::testdirs::TempDirGuard, std::path::PathBuf) {
-        let temp_guard =
-            crate::testdirs::TempDirGuard::new(&format!("dto-shots-{name}"));
+        let temp_guard = crate::testdirs::TempDirGuard::new(&format!("dto-shots-{name}"));
         let root = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         let dir = root.join(name);

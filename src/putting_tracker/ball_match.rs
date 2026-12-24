@@ -134,7 +134,10 @@ fn circular_hue_stats(hues: &[u8]) -> (f32, f32, f32, f32) {
         sy += a.sin();
     }
     let mean = sy.atan2(sx).rem_euclid(std::f32::consts::TAU) * 90.0 / std::f32::consts::PI;
-    let mut signed: Vec<f32> = hues.iter().map(|&h| hue_signed_diff(mean, h as f32)).collect();
+    let mut signed: Vec<f32> = hues
+        .iter()
+        .map(|&h| hue_signed_diff(mean, h as f32))
+        .collect();
     signed.sort_by(|a, b| a.total_cmp(b));
     let mut abs_devs: Vec<f32> = signed.iter().map(|d| d.abs()).collect();
     abs_devs.sort_by(|a, b| a.total_cmp(b));
@@ -244,7 +247,11 @@ fn build_hsv_range(samples: &[[u8; 3]]) -> Option<HsvRange> {
             255
         };
         let v_min = p05_v.saturating_sub(45).max(55);
-        ([lo, s_min, v_min], [hi, s_max, 255], mean_h.round().rem_euclid(180.0) as u8)
+        (
+            [lo, s_min, v_min],
+            [hi, s_max, 255],
+            mean_h.round().rem_euclid(180.0) as u8,
+        )
     };
 
     Some((hsv_min, hsv_max, white, [med_h, med_s, med_v]))
@@ -343,7 +350,10 @@ fn widen_to_rim(
         percentile_u8(&v, p)
     };
     let admitted = |min: &[u8; 3], max: &[u8; 3]| {
-        background.iter().filter(|p| hsv_in_range(**p, *min, *max)).count()
+        background
+            .iter()
+            .filter(|p| hsv_in_range(**p, *min, *max))
+            .count()
     };
     // A step may neither let in more background than the budget nor take in
     // another ball's typical colour (one already inside is the separation's
@@ -549,7 +559,10 @@ fn separate_from_other_balls(
             }
         }
         let kept = |(min, max): &([u8; 3], [u8; 3])| {
-            disc_samples.iter().filter(|p| hsv_in_range(**p, *min, *max)).count()
+            disc_samples
+                .iter()
+                .filter(|p| hsv_in_range(**p, *min, *max))
+                .count()
         };
         let best = cuts
             .into_iter()
@@ -579,9 +592,8 @@ fn segment_and_fit_around(
     let x1 = (cx + SEARCH_HALF).min(w as i32 - 1);
     let y1 = (cy + SEARCH_HALF).min(h as i32 - 1);
     let (bw, bh) = ((x1 - x0 + 1) as usize, (y1 - y0 + 1) as usize);
-    let matches = |x: i32, y: i32| {
-        hsv_in_range(pixel_hsv(rgba, w, x as usize, y as usize), hsv_min, hsv_max)
-    };
+    let matches =
+        |x: i32, y: i32| hsv_in_range(pixel_hsv(rgba, w, x as usize, y as usize), hsv_min, hsv_max);
 
     let start = (cy - SAMPLE_HALF..=cy + SAMPLE_HALF)
         .flat_map(|y| (cx - SAMPLE_HALF..=cx + SAMPLE_HALF).map(move |x| (x, y)))
@@ -628,18 +640,22 @@ fn segment_and_fit_around(
     if touches_edge {
         // The area before the pixels move into the result.
         let area = pixels.len();
-        return Some((pixels, super::vision::BlobMetrics {
-            area,
-            perimeter: 0.0,
-            circularity: 0.0,
-            enclosing_fill: 0.0,
-            bbox_fill: 0.0,
-            aspect: 0.0,
-            cx: cx as f32,
-            cy: cy as f32,
-            radius_px: 0.0,
-            circle_rmse: f32::INFINITY,
-        }, true));
+        return Some((
+            pixels,
+            super::vision::BlobMetrics {
+                area,
+                perimeter: 0.0,
+                circularity: 0.0,
+                enclosing_fill: 0.0,
+                bbox_fill: 0.0,
+                aspect: 0.0,
+                cx: cx as f32,
+                cy: cy as f32,
+                radius_px: 0.0,
+                circle_rmse: f32::INFINITY,
+            },
+            true,
+        ));
     }
 
     let lw = (max_x - min_x + 1) as usize;
@@ -651,14 +667,7 @@ fn segment_and_fit_around(
     let mut fill_stack = Vec::new();
     fill_holes_in_local_mask(&mut local, lw, lh, &mut fill_stack);
     let mut boundary = Vec::new();
-    let metrics = compute_blob_metrics(
-        &local,
-        lw,
-        lh,
-        min_x as f32,
-        min_y as f32,
-        &mut boundary,
-    )?;
+    let metrics = compute_blob_metrics(&local, lw, lh, min_x as f32, min_y as f32, &mut boundary)?;
     Some((pixels, metrics, false))
 }
 
@@ -771,7 +780,14 @@ fn rescue_by_brightness(
         return None;
     }
     // The whole disc's colour is the ball's range: shading, highlight and all.
-    let disc = ring_hsv(rgba, w, h, (m.cx, m.cy, m.radius_px), (0.0, RIM_RING.1), &[]);
+    let disc = ring_hsv(
+        rgba,
+        w,
+        h,
+        (m.cx, m.cy, m.radius_px),
+        (0.0, RIM_RING.1),
+        &[],
+    );
     let (rmin, rmax, rwhite, _) = build_hsv_range(&disc)?;
     // The disc's range re-segmented around the disc's centre. When it finds no
     // seed there — the range matches no pixel under the click — the brightness
@@ -801,7 +817,13 @@ fn rescue_by_brightness(
             && b.circularity >= MIN_MATCH_CIRCULARITY
             && (0.6..=1.67).contains(&b.aspect)
     };
-    let accepted = if round(&rm) { rm } else if round(&m) { m } else { return None };
+    let accepted = if round(&rm) {
+        rm
+    } else if round(&m) {
+        m
+    } else {
+        return None;
+    };
     Some((rmin, rmax, rwhite, accepted))
 }
 
@@ -865,8 +887,16 @@ fn loosen_hsv_range(
     sv_margin: u8,
     hue_margin: u8,
 ) -> ([u8; 3], [u8; 3]) {
-    let mut lo = [min[0], min[1].saturating_sub(sv_margin), min[2].saturating_sub(sv_margin)];
-    let mut hi = [max[0], max[1].saturating_add(sv_margin), max[2].saturating_add(sv_margin)];
+    let mut lo = [
+        min[0],
+        min[1].saturating_sub(sv_margin),
+        min[2].saturating_sub(sv_margin),
+    ];
+    let mut hi = [
+        max[0],
+        max[1].saturating_add(sv_margin),
+        max[2].saturating_add(sv_margin),
+    ];
     if !white {
         let width = (max[0] as i32 - min[0] as i32).rem_euclid(180);
         if width + 2 * i32::from(hue_margin) < 178 {
@@ -1183,8 +1213,10 @@ fn move_keeps_ball_envelope(
     env: (u8, u8, u8, u8, u8, u8, bool),
 ) -> bool {
     let (v_lo, v_hi, s_lo, s_hi, h_lo, h_hi, h_wraps) = env;
-    let touches_sv =
-        cmin[1] != hsv_min[1] || cmax[1] != hsv_max[1] || cmin[2] != hsv_min[2] || cmax[2] != hsv_max[2];
+    let touches_sv = cmin[1] != hsv_min[1]
+        || cmax[1] != hsv_max[1]
+        || cmin[2] != hsv_min[2]
+        || cmax[2] != hsv_max[2];
     if touches_sv
         && (i32::from(v_hi) - i32::from(v_lo) >= CLEAN_ENVELOPE_MAX_WIDTH
             || i32::from(s_hi) - i32::from(s_lo) >= CLEAN_ENVELOPE_MAX_WIDTH)
@@ -1192,10 +1224,7 @@ fn move_keeps_ball_envelope(
         return false;
     }
     let touches_h = cmin[0] != hsv_min[0] || cmax[0] != hsv_max[0];
-    if touches_h
-        && (h_wraps
-            || i32::from(h_hi) - i32::from(h_lo) >= CLEAN_ENVELOPE_MAX_WIDTH)
-    {
+    if touches_h && (h_wraps || i32::from(h_hi) - i32::from(h_lo) >= CLEAN_ENVELOPE_MAX_WIDTH) {
         return false;
     }
     if cmin[2] > hsv_min[2] && i32::from(cmin[2]) > i32::from(v_lo) - CLEAN_ENV_MARGIN {
@@ -1325,8 +1354,16 @@ fn clean_background(
                 }
                 cfg.hsv_min = cmin;
                 cfg.hsv_max = cmax;
-                let (cs, cd, bcirc, ok) =
-                    measure_mask_for_clean(&frames_rgb, w, h, &cfg, ball, others, true, &mut scratch);
+                let (cs, cd, bcirc, ok) = measure_mask_for_clean(
+                    &frames_rgb,
+                    w,
+                    h,
+                    &cfg,
+                    ball,
+                    others,
+                    true,
+                    &mut scratch,
+                );
                 if !ok || cd < min_disc || cs >= cur_stray {
                     continue;
                 }
@@ -1336,12 +1373,10 @@ fn clean_background(
                 let removed = cur_stray - cs;
                 let lost = cur_disc.saturating_sub(cd);
                 let score = removed as f32 / (lost as f32 + 1.0);
-                if best.is_none_or(|(bs, b_stray, b_disc, _, _)| {
-                    match score.total_cmp(&bs) {
-                        std::cmp::Ordering::Greater => true,
-                        std::cmp::Ordering::Equal => cs < b_stray || (cs == b_stray && cd > b_disc),
-                        std::cmp::Ordering::Less => false,
-                    }
+                if best.is_none_or(|(bs, b_stray, b_disc, _, _)| match score.total_cmp(&bs) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => cs < b_stray || (cs == b_stray && cd > b_disc),
+                    std::cmp::Ordering::Less => false,
                 }) {
                     best = Some((score, cs, cd, cmin, cmax));
                 }
@@ -1362,8 +1397,13 @@ fn clean_background(
     // Phase 2: noise-robustness margin so frame-to-frame jitter stays clean.
     if cur_stray == 0 {
         for _ in 0..MAX_CLEAN_ITERS {
-            let (lo_min, lo_max) =
-                loosen_hsv_range(*hsv_min, *hsv_max, white, CLEAN_ROBUST_SV_MARGIN, CLEAN_ROBUST_HUE_MARGIN);
+            let (lo_min, lo_max) = loosen_hsv_range(
+                *hsv_min,
+                *hsv_max,
+                white,
+                CLEAN_ROBUST_SV_MARGIN,
+                CLEAN_ROBUST_HUE_MARGIN,
+            );
             cfg.hsv_min = lo_min;
             cfg.hsv_max = lo_max;
             let (lo_stray, _, _, _) =
@@ -1380,34 +1420,51 @@ fn clean_background(
                     }
                     cfg.hsv_min = cmin;
                     cfg.hsv_max = cmax;
-                    let (cs, cd, bcirc, ok) =
-                        measure_mask_for_clean(&frames_rgb, w, h, &cfg, ball, others, true, &mut scratch);
+                    let (cs, cd, bcirc, ok) = measure_mask_for_clean(
+                        &frames_rgb,
+                        w,
+                        h,
+                        &cfg,
+                        ball,
+                        others,
+                        true,
+                        &mut scratch,
+                    );
                     if !ok || cd < min_disc || cs > 0 {
                         continue;
                     }
                     if bcirc.is_none_or(|c| c < circ_floor) {
                         continue;
                     }
-                    let (cl_min, cl_max) =
-                        loosen_hsv_range(cmin, cmax, white, CLEAN_ROBUST_SV_MARGIN, CLEAN_ROBUST_HUE_MARGIN);
+                    let (cl_min, cl_max) = loosen_hsv_range(
+                        cmin,
+                        cmax,
+                        white,
+                        CLEAN_ROBUST_SV_MARGIN,
+                        CLEAN_ROBUST_HUE_MARGIN,
+                    );
                     cfg.hsv_min = cl_min;
                     cfg.hsv_max = cl_max;
-                    let (cls, _, _, _) =
-                        measure_mask_for_clean(&frames_rgb, w, h, &cfg, ball, others, false, &mut scratch);
+                    let (cls, _, _, _) = measure_mask_for_clean(
+                        &frames_rgb,
+                        w,
+                        h,
+                        &cfg,
+                        ball,
+                        others,
+                        false,
+                        &mut scratch,
+                    );
                     if cls >= lo_stray {
                         continue;
                     }
                     let removed = lo_stray - cls;
                     let lost = cur_disc.saturating_sub(cd);
                     let score = removed as f32 / (lost as f32 + 1.0);
-                    if best.is_none_or(|(bs, b_cls, b_disc, _, _)| {
-                        match score.total_cmp(&bs) {
-                            std::cmp::Ordering::Greater => true,
-                            std::cmp::Ordering::Equal => {
-                                cls < b_cls || (cls == b_cls && cd > b_disc)
-                            }
-                            std::cmp::Ordering::Less => false,
-                        }
+                    if best.is_none_or(|(bs, b_cls, b_disc, _, _)| match score.total_cmp(&bs) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => cls < b_cls || (cls == b_cls && cd > b_disc),
+                        std::cmp::Ordering::Less => false,
                     }) {
                         best = Some((score, cls, cd, cmin, cmax));
                     }
@@ -1446,8 +1503,7 @@ pub fn auto_match_ball(
     click_y: f32,
     current: &NativePuttingConfig,
 ) -> Option<BallMatchResult> {
-    if w == 0 || h == 0 || rgba.len() != w * h * 4 || !click_x.is_finite() || !click_y.is_finite()
-    {
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 || !click_x.is_finite() || !click_y.is_finite() {
         return None;
     }
     let (cx, cy) = (click_x.floor() as i32, click_y.floor() as i32);
@@ -1467,8 +1523,7 @@ pub fn auto_match_ball(
     let (mut hsv_min, mut hsv_max, mut white, _) = build_hsv_range(&samples)?;
 
     // 2. First segmentation pass around the click.
-    let (pixels1, metrics1, edge1) =
-        segment_and_fit_around(rgba, w, h, cx, cy, hsv_min, hsv_max)?;
+    let (pixels1, metrics1, edge1) = segment_and_fit_around(rgba, w, h, cx, cy, hsv_min, hsv_max)?;
     if edge1 {
         return None;
     }
@@ -1486,9 +1541,15 @@ pub fn auto_match_ball(
     }
     let mut final_metrics = metrics1;
     if let Some((min2, max2, white2, _)) = build_hsv_range(&interior) {
-        if let Some((_, metrics2, edge2)) =
-            segment_and_fit_around(rgba, w, h, metrics1.cx.round() as i32, metrics1.cy.round() as i32, min2, max2)
-        {
+        if let Some((_, metrics2, edge2)) = segment_and_fit_around(
+            rgba,
+            w,
+            h,
+            metrics1.cx.round() as i32,
+            metrics1.cy.round() as i32,
+            min2,
+            max2,
+        ) {
             if !edge2
                 && metrics2.radius_px >= MIN_MATCH_RADIUS
                 && metrics2.circularity >= 0.65
@@ -1552,8 +1613,10 @@ pub fn auto_match_ball(
                 > (final_metrics.radius_px * 2.5).max(12.0)
         })
         .collect();
-    let other_discs: Vec<(f32, f32, f32)> =
-        other_balls.iter().map(|c| (c.cx, c.cy, c.radius_px)).collect();
+    let other_discs: Vec<(f32, f32, f32)> = other_balls
+        .iter()
+        .map(|c| (c.cx, c.cy, c.radius_px))
+        .collect();
     widen_to_rim(
         rgba,
         w,
@@ -1713,7 +1776,8 @@ fn discover_candidates(
     h: usize,
     cfg: &NativePuttingConfig,
 ) -> Vec<DiscoveredCandidate> {
-    if w == 0 || h == 0 || rgba.len() != w * h * 4 || w > u16::MAX as usize || h > u16::MAX as usize {
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 || w > u16::MAX as usize || h > u16::MAX as usize
+    {
         return Vec::new();
     }
     let (y0, y1) = roi_rows(cfg, h);
@@ -1757,7 +1821,14 @@ fn discover_candidates(
 
     let mut tmp = vec![0u8; roi_len];
     let mut eroded = vec![0u8; roi_len];
-    morphological_open_scaled(&mut mask, &mut tmp, &mut eroded, w, roi_h, cfg.min_radius_px);
+    morphological_open_scaled(
+        &mut mask,
+        &mut tmp,
+        &mut eroded,
+        w,
+        roi_h,
+        cfg.min_radius_px,
+    );
 
     let min_r = cfg.min_radius_px.max(MIN_MATCH_RADIUS);
     let max_r = cfg.max_radius_px.max(min_r + 2.0);
@@ -1964,30 +2035,29 @@ pub fn auto_calibrate_sequence(
     }
 
     let n_frames = frames.len() as f32;
-    let best_idx = (0..tracks.len())
-        .max_by(|&a, &b| {
-            let track_score = |t: &Track| -> f32 {
-                let persistence = t.count as f32 / n_frames;
-                let mcx = t.sum_cx / t.count as f32;
-                let mcy = t.sum_cy / t.count as f32;
-                let jitter = if t.positions.len() > 1 {
-                    let var: f32 = t
-                        .positions
-                        .iter()
-                        .map(|&(px, py)| (px - mcx).powi(2) + (py - mcy).powi(2))
-                        .sum::<f32>()
-                        / t.positions.len() as f32;
-                    var.sqrt()
-                } else {
-                    0.0
-                };
-                let stability = 1.0 / (1.0 + jitter * 0.25);
-                let mean_q = t.sum_score / t.count as f32;
-                let start_boost = if t.in_start_zone { 1.15 } else { 1.0 };
-                mean_q * persistence * stability * start_boost
+    let best_idx = (0..tracks.len()).max_by(|&a, &b| {
+        let track_score = |t: &Track| -> f32 {
+            let persistence = t.count as f32 / n_frames;
+            let mcx = t.sum_cx / t.count as f32;
+            let mcy = t.sum_cy / t.count as f32;
+            let jitter = if t.positions.len() > 1 {
+                let var: f32 = t
+                    .positions
+                    .iter()
+                    .map(|&(px, py)| (px - mcx).powi(2) + (py - mcy).powi(2))
+                    .sum::<f32>()
+                    / t.positions.len() as f32;
+                var.sqrt()
+            } else {
+                0.0
             };
-            track_score(&tracks[a]).total_cmp(&track_score(&tracks[b]))
-        })?;
+            let stability = 1.0 / (1.0 + jitter * 0.25);
+            let mean_q = t.sum_score / t.count as f32;
+            let start_boost = if t.in_start_zone { 1.15 } else { 1.0 };
+            mean_q * persistence * stability * start_boost
+        };
+        track_score(&tracks[a]).total_cmp(&track_score(&tracks[b]))
+    })?;
 
     let other_meds: Vec<[u8; 3]> = tracks
         .iter()
@@ -2022,7 +2092,14 @@ pub fn auto_calibrate_sequence(
         &mut hsv_max,
         white,
     );
-    let disc = ring_hsv(frames[0], w, h, (cx, cy, radius_px), (0.0, RIM_RING.1), &other_discs);
+    let disc = ring_hsv(
+        frames[0],
+        w,
+        h,
+        (cx, cy, radius_px),
+        (0.0, RIM_RING.1),
+        &other_discs,
+    );
     separate_from_other_balls(
         &mut hsv_min,
         &mut hsv_max,
@@ -2162,7 +2239,11 @@ mod tests {
         let found = detect_ball(&rgb_of(&rgba), W, H, &tuned).expect("ball not detected");
         assert!((found.cx - centre.0 as f32).abs() < 2.0, "cx {}", found.cx);
         assert!((found.cy - centre.1 as f32).abs() < 2.0, "cy {}", found.cy);
-        assert!((found.radius_px - r as f32).abs() < 2.5, "r {}", found.radius_px);
+        assert!(
+            (found.radius_px - r as f32).abs() < 2.5,
+            "r {}",
+            found.radius_px
+        );
     }
 
     #[test]
@@ -2279,14 +2360,20 @@ mod tests {
                 let d2 = (x - cx).pow(2) + (y - cy).pow(2);
                 if d2 <= r * r {
                     let t = ((x - (cx - r)) as f32 / (2 * r) as f32).clamp(0.0, 1.0);
-                    let hue = ball_hue_from as f32 + (ball_hue_to as f32 - ball_hue_from as f32) * t;
+                    let hue =
+                        ball_hue_from as f32 + (ball_hue_to as f32 - ball_hue_from as f32) * t;
                     let mut shade = 1.0f32;
                     if shade_left {
                         // Darker towards the left (the shadow side).
                         shade = 1.0 - 0.30 * (((cx - x) as f32) / (r as f32)).max(0.0);
                     }
                     let mut px = [0u8; 3];
-                    hsv_to_rgb_opencv(hue, ball_sv[0], ((ball_sv[1] as f32) * shade) as u8, &mut px);
+                    hsv_to_rgb_opencv(
+                        hue,
+                        ball_sv[0],
+                        ((ball_sv[1] as f32) * shade) as u8,
+                        &mut px,
+                    );
                     rgb = px;
                 }
                 let i = (y as usize * W + x as usize) * 4;
@@ -2333,12 +2420,7 @@ mod tests {
         let cfg = NativePuttingConfig::default();
         // Carpet: dark grey-brown, speckled. Ball: light yellow sweeping to
         // yellow-green across the disc, darker to the left, shadow lower left.
-        let rgba = shaded_scene(
-            [70, 60, 50],
-            22, 55, [200, 235],
-            (170, 95), 20,
-            true, true,
-        );
+        let rgba = shaded_scene([70, 60, 50], 22, 55, [200, 235], (170, 95), 20, true, true);
         let m = auto_match_ball(&rgba, W, H, 176.0, 92.0, &cfg)
             .expect("shadowed ball on textured carpet not found");
         assert!(
@@ -2369,14 +2451,9 @@ mod tests {
     fn ball_in_a_dim_scene_is_found() {
         let cfg = NativePuttingConfig::default();
         // Dim grey-green floor (V ~ 55), a white-ish ball (V ~ 170) r 18.
-        let rgba = shaded_scene(
-            [40, 50, 42],
-            0, 0, [40, 170],
-            (160, 90), 18,
-            false, false,
-        );
-        let m = auto_match_ball(&rgba, W, H, 162.0, 88.0, &cfg)
-            .expect("ball in a dim scene not found");
+        let rgba = shaded_scene([40, 50, 42], 0, 0, [40, 170], (160, 90), 18, false, false);
+        let m =
+            auto_match_ball(&rgba, W, H, 162.0, 88.0, &cfg).expect("ball in a dim scene not found");
         assert!(
             (m.radius_px - 18.0).abs() <= 4.0,
             "radius {} vs 18",
@@ -2482,7 +2559,12 @@ mod tests {
                 if d2 <= r * r {
                     let shade = 1.0 - 0.18 * (d2 as f32 / (r * r) as f32);
                     let mut px = [0u8; 3];
-                    hsv_to_rgb_opencv(ball_hue as f32, ball_s, (ball_v as f32 * shade) as u8, &mut px);
+                    hsv_to_rgb_opencv(
+                        ball_hue as f32,
+                        ball_s,
+                        (ball_v as f32 * shade) as u8,
+                        &mut px,
+                    );
                     let i = (y as usize * W + x as usize) * 4;
                     out[i..i + 3].copy_from_slice(&px);
                 }
@@ -2507,8 +2589,8 @@ mod tests {
             ..NativePuttingConfig::default()
         };
         let cal_frame = noisy_yellow_brown_carpet_scene(29, 225, 245, (160, 90), 14, 1, 3, 212);
-        let m = auto_match_ball(&cal_frame, W, H, 160.0, 90.0, &base)
-            .expect("yellow ball not matched");
+        let m =
+            auto_match_ball(&cal_frame, W, H, 160.0, 90.0, &base).expect("yellow ball not matched");
         assert_eq!(m.stray_px_after, 0, "calibration left stray pixels: {m:?}");
 
         let mut tuned = base.clone();
@@ -2519,7 +2601,11 @@ mod tests {
             let rgba = noisy_yellow_brown_carpet_scene(29, 225, 245, (160, 90), 14, seed, 3, 212);
             let rgb = rgb_of(&rgba);
             let det = crate::putting_tracker::vision::detect_ball_with_scratch(
-                &rgb, W, H, &tuned, &mut scratch,
+                &rgb,
+                W,
+                H,
+                &tuned,
+                &mut scratch,
             )
             .unwrap_or_else(|| panic!("ball not detected on seed {seed}"));
             let stray = crate::putting_tracker::vision::count_stray_mask_stats(
@@ -2529,7 +2615,11 @@ mod tests {
                 scratch.roi_y1,
                 Some((det.cx, det.cy, det.radius_px)),
             );
-            assert_eq!(stray.pixels, 0, "seed {seed}: stray={stray:?} range={:?}..{:?}", m.hsv_min, m.hsv_max);
+            assert_eq!(
+                stray.pixels, 0,
+                "seed {seed}: stray={stray:?} range={:?}..{:?}",
+                m.hsv_min, m.hsv_max
+            );
             let metrics = ball_blob_metrics_in_mask(
                 &scratch.mask,
                 W,
@@ -2563,8 +2653,7 @@ mod tests {
             ..NativePuttingConfig::default()
         };
         let rgba = noisy_yellow_brown_carpet_scene(12, 235, 245, (160, 90), 14, 1, 16, 218);
-        let m = auto_match_ball(&rgba, W, H, 160.0, 90.0, &base)
-            .expect("orange ball not matched");
+        let m = auto_match_ball(&rgba, W, H, 160.0, 90.0, &base).expect("orange ball not matched");
         assert_eq!(m.stray_px_after, 0, "orange left stray pixels: {m:?}");
         assert!(
             ((m.radius_px - 14.0) / 14.0).abs() <= 0.03,
@@ -2607,8 +2696,7 @@ mod tests {
             ..NativePuttingConfig::default()
         };
         let rgba = noisy_yellow_brown_carpet_scene(29, 225, 245, (160, 90), 14, 7, 16, 218);
-        let m = auto_match_ball(&rgba, W, H, 160.0, 90.0, &base)
-            .expect("yellow ball not matched");
+        let m = auto_match_ball(&rgba, W, H, 160.0, 90.0, &base).expect("yellow ball not matched");
         // Zero stray: the blocks — too big for the drop — are gone, so the
         // tightening removed them.
         assert_eq!(m.stray_px_after, 0, "big speck blocks survived: {m:?}");
@@ -2671,10 +2759,14 @@ mod tests {
         // (175 + 5) mod 180 = 0: crossed 0, landed outside the envelope —
         // but 2 units from its low edge, inside the jitter margin.
         let cmin = [((175 + 5) % 180) as u8, 100, 100];
-        assert!(!move_keeps_ball_envelope(cmin, hsv_max, hsv_min, hsv_max, env));
+        assert!(!move_keeps_ball_envelope(
+            cmin, hsv_max, hsv_min, hsv_max, env
+        ));
         // (175 + 13) mod 180 = 8: inside the envelope.
         let cmin = [((175 + 13) % 180) as u8, 100, 100];
-        assert!(!move_keeps_ball_envelope(cmin, hsv_max, hsv_min, hsv_max, env));
+        assert!(!move_keeps_ball_envelope(
+            cmin, hsv_max, hsv_min, hsv_max, env
+        ));
         // A valid step on the wrapped side: min 170 → 171, still 11 units
         // around the circle from the envelope's low edge (2).
         let (min2, max2) = ([170u8, 100, 100], [5u8, 200, 200]);

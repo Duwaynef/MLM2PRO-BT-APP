@@ -33,10 +33,10 @@ use self::gatt::{gatt_is_connected, NativeDeviceChars, SearchingGuard};
 pub(crate) use self::gatt::NATIVE_SUBSCRIBE_UUIDS;
 #[allow(unused_imports)]
 pub use self::gatt::{
-    NATIVE_AP_MODE_UUID, NATIVE_ACTIVATION_UUID, NATIVE_AVAILABLE_NETS_UUID, NATIVE_CHANGE_DEV_CONN_UUID,
-    NATIVE_CLIENT_IP_UUID, NATIVE_CONNECT_NETWORK_UUID, NATIVE_DEV_CONN_UUID,
-    NATIVE_SESSION_UUID, NATIVE_INFO_ALERTS_UUID, NATIVE_SERIAL_UUID, NATIVE_SERVICE_UUID,
-    NATIVE_SIGNAL_STRENGTH_UUID, NATIVE_VERSION_BATTERY_UUID,
+    NATIVE_ACTIVATION_UUID, NATIVE_AP_MODE_UUID, NATIVE_AVAILABLE_NETS_UUID,
+    NATIVE_CHANGE_DEV_CONN_UUID, NATIVE_CLIENT_IP_UUID, NATIVE_CONNECT_NETWORK_UUID,
+    NATIVE_DEV_CONN_UUID, NATIVE_INFO_ALERTS_UUID, NATIVE_SERIAL_UUID, NATIVE_SERVICE_UUID,
+    NATIVE_SESSION_UUID, NATIVE_SIGNAL_STRENGTH_UUID, NATIVE_VERSION_BATTERY_UUID,
 };
 #[allow(unused_imports)]
 pub(crate) use self::handshake::resolve_connect_ip;
@@ -575,11 +575,12 @@ impl NativeWifiManager {
         // still connecting, never a red NOT CONNECTED in between.
         if !self.v3_takeover.is_requested()
             && failed_connect_needs_disconnected(
-            &status,
-            self.any_transport_connected(),
-            ble_connected,
-            self.is_cancelled_for(my_gen),
-        ) {
+                &status,
+                self.any_transport_connected(),
+                ble_connected,
+                self.is_cancelled_for(my_gen),
+            )
+        {
             self.ctx.set_lm_status("NOT CONNECTED");
         }
     }
@@ -779,13 +780,43 @@ mod tests {
 
     #[test]
     fn failed_manual_connect_leaves_connecting_banner() {
-        assert!(failed_connect_needs_disconnected("CONNECTING: MLM2PRO", false, false, false));
-        assert!(failed_connect_needs_disconnected("LOOKING FOR DEVICES", false, false, false));
+        assert!(failed_connect_needs_disconnected(
+            "CONNECTING: MLM2PRO",
+            false,
+            false,
+            false
+        ));
+        assert!(failed_connect_needs_disconnected(
+            "LOOKING FOR DEVICES",
+            false,
+            false,
+            false
+        ));
         // Connected, cancelled or a different failure text stay untouched.
-        assert!(!failed_connect_needs_disconnected("CONNECTING: X", false, true, false));
-        assert!(!failed_connect_needs_disconnected("CONNECTING: X", true, false, false));
-        assert!(!failed_connect_needs_disconnected("CONNECTING: X", false, false, true));
-        assert!(!failed_connect_needs_disconnected("WI-FI CONNECTION FAILED", false, false, false));
+        assert!(!failed_connect_needs_disconnected(
+            "CONNECTING: X",
+            false,
+            true,
+            false
+        ));
+        assert!(!failed_connect_needs_disconnected(
+            "CONNECTING: X",
+            true,
+            false,
+            false
+        ));
+        assert!(!failed_connect_needs_disconnected(
+            "CONNECTING: X",
+            false,
+            false,
+            true
+        ));
+        assert!(!failed_connect_needs_disconnected(
+            "WI-FI CONNECTION FAILED",
+            false,
+            false,
+            false
+        ));
     }
 
     #[test]

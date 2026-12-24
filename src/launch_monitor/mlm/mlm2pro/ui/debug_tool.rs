@@ -1,8 +1,8 @@
 //! "Advanced Debug" window: scramble and unscramble captured 3rd-party BLE packets.
 
 use crate::launch_monitor::mlm2pro::packets::{
-    bytes_to_upper_hex, unscramble_slice, scramble_slice,
-    extract_seed_from_handshake_request, hex_to_bytes_lenient,
+    bytes_to_upper_hex, extract_seed_from_handshake_request, hex_to_bytes_lenient, scramble_slice,
+    unscramble_slice,
 };
 use crate::launch_monitor::MonitorUiContext;
 use crate::ui::theme;
@@ -105,7 +105,9 @@ fn render_inner(tool: &mut DebugTool, cx: &MonitorUiContext<'_>, ui: &mut egui::
                                 {
                                     Ok(plain) => {
                                         let hex_out = bytes_to_upper_hex(&plain);
-                                        cx.ctx.logger.debug(format!("Unscrambled Bytes: {hex_out}"));
+                                        cx.ctx
+                                            .logger
+                                            .debug(format!("Unscrambled Bytes: {hex_out}"));
                                         tool.output.push_str(&hex_out);
                                         tool.output.push('\n');
                                         tool.output.push_str(&String::from_utf8_lossy(&plain));

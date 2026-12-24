@@ -1,8 +1,6 @@
 //! 3rd-party vendor API client for fetching the user's session code.
 
-use crate::launch_monitor::mlm2pro::packets::{
-    unscramble, hex_to_bytes_lenient, APP_SEED,
-};
+use crate::launch_monitor::mlm2pro::packets::{hex_to_bytes_lenient, unscramble, APP_SEED};
 use crate::logger::AppLogger;
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
@@ -134,7 +132,8 @@ pub fn token_time_left(expire_epoch: i64, now_epoch: i64) -> String {
     } else if left > 0 {
         "Token valid \u{2014} less than a minute left".to_string()
     } else if left > -60 {
-        "Token expired less than a minute ago \u{2014} reconnect over Bluetooth to renew".to_string()
+        "Token expired less than a minute ago \u{2014} reconnect over Bluetooth to renew"
+            .to_string()
     } else {
         format!(
             "Token expired {} ago \u{2014} reconnect over Bluetooth to renew",
@@ -154,10 +153,22 @@ mod tests {
             token_time_left(now + 5 * 3600 + 12 * 60 + 30, now),
             "Token valid \u{2014} 5 h 12 min left"
         );
-        assert_eq!(token_time_left(now + 14 * 60, now), "Token valid \u{2014} 14 min left");
-        assert_eq!(token_time_left(now + 2 * 3600, now), "Token valid \u{2014} 2 h left");
-        assert_eq!(token_time_left(now + 59, now), "Token valid \u{2014} less than a minute left");
-        assert_eq!(token_time_left(now + 60, now), "Token valid \u{2014} 1 min left");
+        assert_eq!(
+            token_time_left(now + 14 * 60, now),
+            "Token valid \u{2014} 14 min left"
+        );
+        assert_eq!(
+            token_time_left(now + 2 * 3600, now),
+            "Token valid \u{2014} 2 h left"
+        );
+        assert_eq!(
+            token_time_left(now + 59, now),
+            "Token valid \u{2014} less than a minute left"
+        );
+        assert_eq!(
+            token_time_left(now + 60, now),
+            "Token valid \u{2014} 1 min left"
+        );
     }
 
     #[test]

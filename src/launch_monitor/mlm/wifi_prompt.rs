@@ -365,8 +365,7 @@ mod tests {
             let wifi_guard = crate::launch_monitor::mlm::wifi_current::TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let temp_guard =
-                crate::testdirs::TempDirGuard::new(&format!("wifi-prompt-{tag}"));
+            let temp_guard = crate::testdirs::TempDirGuard::new(&format!("wifi-prompt-{tag}"));
             let dir = temp_guard.path().to_path_buf();
             std::fs::create_dir_all(&dir).unwrap();
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -424,7 +423,10 @@ mod tests {
                     _ => {}
                 }
             }
-            output.shapes.iter().for_each(|s| walk(&s.shape, &mut texts));
+            output
+                .shapes
+                .iter()
+                .for_each(|s| walk(&s.shape, &mut texts));
             texts
         }
 
@@ -458,14 +460,10 @@ mod tests {
                 out: &mut Vec<(String, egui::Rect, egui::Rect)>,
             ) {
                 match shape {
-                    egui::Shape::Text(t) => out.push((
-                        t.galley.text().to_string(),
-                        t.visual_bounding_rect(),
-                        clip,
-                    )),
-                    egui::Shape::Vec(shapes) => {
-                        shapes.iter().for_each(|s| walk(s, clip, out))
+                    egui::Shape::Text(t) => {
+                        out.push((t.galley.text().to_string(), t.visual_bounding_rect(), clip))
                     }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip, out)),
                     _ => {}
                 }
             }
@@ -612,10 +610,7 @@ mod tests {
         assert_eq!(draft.monitors.mlm2pro.native_wifi, wifi);
         draft.monitors.mlm2pro.native_wifi.wifi_ssid = "Edited later".into();
         t.panel.sync_draft(&mut draft, &t.ctx.get_settings());
-        assert_eq!(
-            draft.monitors.mlm2pro.native_wifi.wifi_ssid,
-            "Edited later"
-        );
+        assert_eq!(draft.monitors.mlm2pro.native_wifi.wifi_ssid, "Edited later");
     }
 
     /// The computer's own network is preselected when the scan has it, so
@@ -667,7 +662,10 @@ mod tests {
     fn the_xpro_window_saves_the_one_shared_network() {
         let mut t = Test::new("xpro-save");
         let mut prompt = WifiPrompt::for_xpro();
-        assert_eq!(prompt.problem(), Some("Enter the name of your Wi-Fi network."));
+        assert_eq!(
+            prompt.problem(),
+            Some("Enter the name of your Wi-Fi network.")
+        );
         prompt.ssid = " XproNet ".into();
         prompt.phrase = "xpro-pass".into();
         assert_eq!(prompt.problem(), None);
@@ -680,7 +678,10 @@ mod tests {
         assert_eq!(wifi.wifi_mode, NativeWifiSettings::default().wifi_mode);
         assert!(!wifi.auto_provision_wifi, "the MLM2PRO's switch is its own");
         let saved = crate::launch_monitor::mlm::wifi_credentials::load(&t.ctx.get_settings());
-        assert_eq!((saved.ssid.as_str(), saved.phrase.as_str()), ("XproNet", "xpro-pass"));
+        assert_eq!(
+            (saved.ssid.as_str(), saved.phrase.as_str()),
+            ("XproNet", "xpro-pass")
+        );
         let file = std::fs::read_to_string(t.dir.join("Settings.json")).unwrap();
         assert!(!file.contains("xpro-pass"), "{file}");
         // Saved under the MLM2PRO's old keys, so existing files keep working.
@@ -695,9 +696,7 @@ mod tests {
         let mut t = Test::new("menu16");
         assert!(t.connect());
         t.click("Home Wi-Fi");
-        let nets: Vec<(String, i32)> = (0..16)
-            .map(|i| (format!("Net{i:02}"), 90 - i))
-            .collect();
+        let nets: Vec<(String, i32)> = (0..16).map(|i| (format!("Net{i:02}"), 90 - i)).collect();
         t.ctx.set_wifi_scan_results(nets);
         t.shows("Wi-Fi Password:"); // a couple of frames; the picker runs in them
         t.click("Select network…");

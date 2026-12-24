@@ -61,8 +61,7 @@ pub fn big_stats(
         HeroSize::Tile => 100.0,
     };
     let inner_w = (width - 12.0).max(40.0);
-    let (hero_rect, _) =
-        ui.allocate_exact_size(egui::vec2(inner_w, hero_h), egui::Sense::hover());
+    let (hero_rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, hero_h), egui::Sense::hover());
     let mut hero_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(hero_rect)
@@ -104,12 +103,7 @@ pub fn big_stats(
 /// The shots' landing grid: the recent shots as dots, the shown one ringed.
 /// `key` is the shown shot's store key (or live key); without one the newest
 /// is ringed.
-pub fn distribution(
-    ui: &mut egui::Ui,
-    ui_state: &UiState,
-    key: Option<&str>,
-    rect: egui::Rect,
-) {
+pub fn distribution(ui: &mut egui::Ui, ui_state: &UiState, key: Option<&str>, rect: egui::Rect) {
     let list = layouts::entries(ui_state);
     let selected = key
         .and_then(|k| list.iter().position(|e| e.key == k))

@@ -39,22 +39,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
-use windows::core::{w, implement, interface, IUnknown, IUnknown_Vtbl, GUID, HRESULT, Interface};
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, E_NOTIMPL};
+use windows::core::{implement, interface, w, IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
+use windows::Win32::Foundation::{E_NOTIMPL, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::DirectShow::{
-    IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder, IAMStreamConfig,
+    IAMStreamConfig, IBaseFilter, ICaptureGraphBuilder2, ICreateDevEnum, IGraphBuilder,
     IMediaControl, IPin, VIDEO_STREAM_CONFIG_CAPS,
 };
 use windows::Win32::Media::MediaFoundation::{
-    AM_MEDIA_TYPE, CLSID_CaptureGraphBuilder2, CLSID_FilterGraph, CLSID_SystemDeviceEnum,
+    CLSID_CaptureGraphBuilder2, CLSID_FilterGraph, CLSID_SystemDeviceEnum,
     CLSID_VideoInputDeviceCategory, FORMAT_VideoInfo, FORMAT_VideoInfo2, MEDIATYPE_Video,
-    PIN_CATEGORY_CAPTURE, PIN_CATEGORY_PREVIEW, VIDEOINFOHEADER, VIDEOINFOHEADER2,
+    AM_MEDIA_TYPE, PIN_CATEGORY_CAPTURE, PIN_CATEGORY_PREVIEW, VIDEOINFOHEADER, VIDEOINFOHEADER2,
 };
+use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, IBindCtx,
     IEnumMoniker, IErrorLog, IMoniker, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
 use windows::Win32::System::Variant::{VariantClear, VariantInit, VT_BSTR};
 
 /// The qedit classes and interfaces the windows-rs metadata does not carry.
@@ -156,15 +156,12 @@ pub struct DshowDevice {
 pub fn enumerate() -> Result<Vec<DshowDevice>, String> {
     // COM on this thread for the enumeration; the guard uninitializes at the end.
     let com = ComGuard::new()?;
-    let enum_dev: ICreateDevEnum = unsafe {
-        CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER)
-    }
-    .map_err(|e| format!("the system device enumerator is unavailable: {e}"))?;
+    let enum_dev: ICreateDevEnum =
+        unsafe { CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("the system device enumerator is unavailable: {e}"))?;
     let mut monikers: Option<IEnumMoniker> = None;
-    unsafe {
-        enum_dev.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut monikers, 0)
-    }
-    .map_err(|e| format!("the video input device category cannot be enumerated: {e}"))?;
+    unsafe { enum_dev.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut monikers, 0) }
+        .map_err(|e| format!("the video input device category cannot be enumerated: {e}"))?;
     // An empty category comes back as no enumerator at all: no cameras.
     let Some(monikers) = monikers else {
         return Ok(Vec::new());
@@ -226,15 +223,12 @@ fn read_string(bag: &IPropertyBag, name: &str) -> Result<String, String> {
 /// Binds the device's moniker to its filter, finding it again by its
 /// `DevicePath` — or by name when the filter does not report one.
 fn bind_source(device: &DshowDevice) -> Result<IBaseFilter, String> {
-    let enum_dev: ICreateDevEnum = unsafe {
-        CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER)
-    }
-    .map_err(|e| format!("the system device enumerator is unavailable: {e}"))?;
+    let enum_dev: ICreateDevEnum =
+        unsafe { CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("the system device enumerator is unavailable: {e}"))?;
     let mut monikers: Option<IEnumMoniker> = None;
-    unsafe {
-        enum_dev.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut monikers, 0)
-    }
-    .map_err(|e| format!("the video input devices cannot be enumerated: {e}"))?;
+    unsafe { enum_dev.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut monikers, 0) }
+        .map_err(|e| format!("the video input devices cannot be enumerated: {e}"))?;
     let Some(monikers) = monikers else {
         return Err(format!("{} is no longer connected", device.name));
     };
@@ -369,14 +363,12 @@ impl DshowCamera {
     pub fn open(device: &DshowDevice, request: Request) -> Result<Self, String> {
         let com = ComGuard::new()?;
         let source = bind_source(device)?;
-        let graph: IGraphBuilder = unsafe {
-            CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER)
-        }
-        .map_err(|e| format!("the filter graph cannot be created: {e}"))?;
-        let builder: ICaptureGraphBuilder2 = unsafe {
-            CoCreateInstance(&CLSID_CaptureGraphBuilder2, None, CLSCTX_INPROC_SERVER)
-        }
-        .map_err(|e| format!("the capture graph builder cannot be created: {e}"))?;
+        let graph: IGraphBuilder =
+            unsafe { CoCreateInstance(&CLSID_FilterGraph, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| format!("the filter graph cannot be created: {e}"))?;
+        let builder: ICaptureGraphBuilder2 =
+            unsafe { CoCreateInstance(&CLSID_CaptureGraphBuilder2, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| format!("the capture graph builder cannot be created: {e}"))?;
         unsafe { builder.SetFiltergraph(&graph) }
             .map_err(|e| format!("the graph cannot take the builder: {e}"))?;
         unsafe { graph.AddFilter(&source, w!("capture source")) }
@@ -390,12 +382,11 @@ impl DshowCamera {
         let mode = set_mode(&config, offered[index], &mut caps[index])?;
 
         // The Sample Grabber and the null renderer the stream ends in.
-        let grabber_filter: IBaseFilter = unsafe {
-            CoCreateInstance(&CLSID_SAMPLE_GRABBER, None, CLSCTX_INPROC_SERVER)
-        }
-        .map_err(|e| {
-            format!("the Sample Grabber cannot be created (is qedit.dll available?): {e}")
-        })?;
+        let grabber_filter: IBaseFilter =
+            unsafe { CoCreateInstance(&CLSID_SAMPLE_GRABBER, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| {
+                    format!("the Sample Grabber cannot be created (is qedit.dll available?): {e}")
+                })?;
         unsafe { graph.AddFilter(&grabber_filter, w!("Sample Grabber")) }
             .map_err(|e| format!("the Sample Grabber cannot join the graph: {e}"))?;
         let grabber = grabber_filter
@@ -418,12 +409,10 @@ impl DshowCamera {
         unsafe { grabber.SetBufferSamples(1) }
             .ok()
             .map_err(|e| format!("the grabber refuses buffered samples: {e}"))?;
-        let null_renderer: IBaseFilter = unsafe {
-            CoCreateInstance(&CLSID_NULL_RENDERER, None, CLSCTX_INPROC_SERVER)
-        }
-        .map_err(|e| {
-            format!("the null renderer cannot be created (is qedit.dll available?): {e}")
-        })?;
+        let null_renderer: IBaseFilter =
+            unsafe { CoCreateInstance(&CLSID_NULL_RENDERER, None, CLSCTX_INPROC_SERVER) }.map_err(
+                |e| format!("the null renderer cannot be created (is qedit.dll available?): {e}"),
+            )?;
         unsafe { graph.AddFilter(&null_renderer, w!("null renderer")) }
             .map_err(|e| format!("the null renderer cannot join the graph: {e}"))?;
 
@@ -511,9 +500,9 @@ impl DshowCamera {
                 "the camera delivered no frame for {} seconds",
                 FRAME_TIMEOUT.as_secs()
             ))),
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(NokhwaError::ReadFrameError("the capture graph stopped".to_string()))
-            }
+            Err(RecvTimeoutError::Disconnected) => Err(NokhwaError::ReadFrameError(
+                "the capture graph stopped".to_string(),
+            )),
         }
     }
 
@@ -537,12 +526,10 @@ fn camera_modes(modes: &[Mode]) -> Vec<CameraMode> {
     let mut out: Vec<CameraMode> = modes
         .iter()
         .filter(|m| m.width > 0 && m.height > 0 && m.frame_interval > 0)
-        .map(|m| {
-            CameraMode {
-                width: m.width,
-                height: m.height,
-                fps: modes::interval_to_fps(m.frame_interval),
-            }
+        .map(|m| CameraMode {
+            width: m.width,
+            height: m.height,
+            fps: modes::interval_to_fps(m.frame_interval),
         })
         .filter(|m| m.fps > 0)
         .collect();
@@ -842,8 +829,7 @@ unsafe fn free_media_type(media: &mut AM_MEDIA_TYPE) {
             media.cbFormat = 0;
         }
         // Releasing the extension unknown, if there is one.
-        let extension =
-            std::mem::replace(&mut media.pUnk, std::mem::ManuallyDrop::new(None));
+        let extension = std::mem::replace(&mut media.pUnk, std::mem::ManuallyDrop::new(None));
         drop(std::mem::ManuallyDrop::into_inner(extension));
     }
 }

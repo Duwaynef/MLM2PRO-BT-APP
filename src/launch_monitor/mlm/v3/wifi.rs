@@ -66,13 +66,19 @@ impl JoinOutcome {
     /// The advice shown for the join error codes.
     pub fn advice(code: i32) -> &'static str {
         match code {
-            14 => "The unit rejected the encryption key it was sent. It may have been re-keyed \
-                   or may need activation by Rapsodo; power-cycle it and try again.",
+            14 => {
+                "The unit rejected the encryption key it was sent. It may have been re-keyed \
+                   or may need activation by Rapsodo; power-cycle it and try again."
+            }
             18 => "The Wi-Fi password is wrong.",
-            19 => "That Wi-Fi network name was not found. Check the spelling and that the \
-                   unit is in range of the router.",
-            20 => "The unit could not associate with the network. Check the signal and the \
-                   router's band (2.4 GHz only).",
+            19 => {
+                "That Wi-Fi network name was not found. Check the spelling and that the \
+                   unit is in range of the router."
+            }
+            20 => {
+                "The unit could not associate with the network. Check the signal and the \
+                   router's band (2.4 GHz only)."
+            }
             _ => "The unit could not join the Wi-Fi network.",
         }
     }
@@ -92,8 +98,9 @@ pub fn encrypt_wifi_password_with(phrase: &str, salt: &str, key: &[u8; 32]) -> R
         return Ok(String::new());
     }
     let plain = [phrase, salt].concat();
-    let coded = crate::transform::scramble_with_offset(plain.as_bytes(), key, &protocol::COMM_OFFSET)
-        .context("encrypting the Wi-Fi password")?;
+    let coded =
+        crate::transform::scramble_with_offset(plain.as_bytes(), key, &protocol::COMM_OFFSET)
+            .context("encrypting the Wi-Fi password")?;
     use base64::Engine as _;
     Ok(base64::engine::general_purpose::STANDARD.encode(coded))
 }
@@ -134,7 +141,8 @@ fn static_comm_key() -> Result<[u8; 32]> {
     let text = String::from_utf8(ids::unscramble_embedded(ids::STATIC_COMM_SEED_HEX)?)?;
     use base64::Engine as _;
     let key = base64::engine::general_purpose::STANDARD.decode(text)?;
-    key.try_into().map_err(|_| anyhow!("the static comm key has the wrong size"))
+    key.try_into()
+        .map_err(|_| anyhow!("the static comm key has the wrong size"))
 }
 
 /// The `ConnectNetwork` request body.
@@ -202,9 +210,7 @@ fn status_reply_line(data: &Value) -> String {
         .as_deref()
         .map(trace_loggable)
         .unwrap_or_else(|| "<none>".to_string());
-    format!(
-        "the unit is on \"<wifi name hidden, {ssid_chars} chars>\" (mode {mode}), address {ip}"
-    )
+    format!("the unit is on \"<wifi name hidden, {ssid_chars} chars>\" (mode {mode}), address {ip}")
 }
 
 /// Run the vendor's pre-join handshake over an open V3 Bluetooth link,
@@ -235,10 +241,11 @@ pub async fn provision(
         .await
         .map_err(|e| anyhow!("{e}"))
         .context("could not subscribe to the unit's events")?;
-    let mut notifications = tokio::time::timeout(Duration::from_secs(8), peripheral.notifications())
-        .await
-        .context("timed out opening the notification stream")?
-        .context("could not open the notification stream")?;
+    let mut notifications =
+        tokio::time::timeout(Duration::from_secs(8), peripheral.notifications())
+            .await
+            .context("timed out opening the notification stream")?
+            .context("could not open the notification stream")?;
 
     // Subscribe to the heartbeat (0004) and write 0x01 to it before the first
     // command: the unit answers no V3 command until that write succeeds. The
@@ -259,7 +266,11 @@ pub async fn provision(
                 .await;
         if let Some((warn, line)) = super::link::encryption_log_line(&wrote) {
             trace.log(
-                if warn { LogLevel::Warning } else { LogLevel::Info },
+                if warn {
+                    LogLevel::Warning
+                } else {
+                    LogLevel::Info
+                },
                 &format!("heartbeat: {line}"),
             );
         }
@@ -372,7 +383,15 @@ pub async fn provision(
         decoded: Some(&shape),
         reply_ms: None,
     });
-    write_framed(peripheral, &command, &message, trace, logger, "join request").await?;
+    write_framed(
+        peripheral,
+        &command,
+        &message,
+        trace,
+        logger,
+        "join request",
+    )
+    .await?;
 
     let join_answer = wait_for_join_result(
         &mut notifications,
@@ -461,7 +480,11 @@ pub async fn provision(
         }
     }
     // After a successful 1008 the iOS app unsubscribes from 0003 and 0004.
-    if matches!(outcome, JoinOutcome::Joined { .. } | JoinOutcome::JoinedNoIp) && join_answered {
+    if matches!(
+        outcome,
+        JoinOutcome::Joined { .. } | JoinOutcome::JoinedNoIp
+    ) && join_answered
+    {
         let mut subscribed = vec![&event];
         subscribed.extend(heartbeat.as_ref());
         unsubscribe_characteristics(peripheral, &subscribed, Duration::from_secs(3)).await;
@@ -548,8 +571,15 @@ async fn run_prejoin(
                 command.uuid
             ),
         );
-        if let Err(e) =
-            write_framed(peripheral, command, &message, trace, logger, "pre-join request").await
+        if let Err(e) = write_framed(
+            peripheral,
+            command,
+            &message,
+            trace,
+            logger,
+            "pre-join request",
+        )
+        .await
         {
             trace.log(
                 LogLevel::Error,
@@ -738,7 +768,9 @@ fn data_summary(data: &Value) -> String {
                         Value::String(text) if lower.contains("ip") || lower.contains("addr") => {
                             trace_loggable(text)
                         }
-                        Value::String(text) if lower.contains("status") || lower.contains("state") => {
+                        Value::String(text)
+                            if lower.contains("status") || lower.contains("state") =>
+                        {
                             format!("{:?}", text.chars().take(32).collect::<String>())
                         }
                         Value::String(text) => format!("<{} chars>", text.len()),
@@ -809,7 +841,11 @@ async fn write_framed(
                 packets.len(),
                 packet.len(),
                 command.uuid,
-                if plan.without_response { "without response" } else { "with response" }
+                if plan.without_response {
+                    "without response"
+                } else {
+                    "with response"
+                }
             ),
         );
         let outcome = write_characteristic_with_fallback(
@@ -1007,11 +1043,10 @@ pub(crate) async fn wait_for_result(
         if envelope.event_id != event::COMMAND_RESULT {
             continue;
         }
-        let result: protocol::CommandResult =
-            match serde_json::from_value(envelope.data.clone()) {
-                Ok(result) => result,
-                Err(_) => continue,
-            };
+        let result: protocol::CommandResult = match serde_json::from_value(envelope.data.clone()) {
+            Ok(result) => result,
+            Err(_) => continue,
+        };
         if !protocol::result_matches(&result, number, command) {
             continue;
         }
@@ -1039,7 +1074,10 @@ pub async fn learn_ip(
     for attempt in 1..=MDNS_ATTEMPTS {
         match wifi_dns::browse_service_ip(MDNS_SERVICE, MDNS_WINDOW, serial).await {
             Ok(ip) => {
-                step.ok_with(format!("found {} after {attempt} attempt(s)", trace_loggable(&ip.to_string())));
+                step.ok_with(format!(
+                    "found {} after {attempt} attempt(s)",
+                    trace_loggable(&ip.to_string())
+                ));
                 return Some(ip.to_string());
             }
             Err(e) => {
@@ -1094,10 +1132,17 @@ mod tests {
         };
         assert!(join_answer_line(4, &silent).contains("<no message>"));
         assert!(line.contains("data: <none>"), "{line}");
-        let shaped = serde_json::json!({"IP": "192.168.1.77", "Status": "ok", "Key": "abcdef", "Code": 3});
+        let shaped =
+            serde_json::json!({"IP": "192.168.1.77", "Status": "ok", "Key": "abcdef", "Code": 3});
         let summary = data_summary(&shaped);
-        assert!(summary.contains("IP=") && !summary.contains("192.168.1.77"), "{summary}");
-        assert!(summary.contains("Status=\"ok\"") && summary.contains("Key=<6 chars>"), "{summary}");
+        assert!(
+            summary.contains("IP=") && !summary.contains("192.168.1.77"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Status=\"ok\"") && summary.contains("Key=<6 chars>"),
+            "{summary}"
+        );
         assert!(!summary.contains("abcdef"), "{summary}");
     }
 
@@ -1116,14 +1161,12 @@ mod tests {
     fn the_password_round_trips_under_the_static_key() {
         let coded = encrypt_wifi_password("hunter2phrase", "SALT").unwrap();
         use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(&coded).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&coded)
+            .unwrap();
         let key = static_comm_key().unwrap();
-        let plain = crate::transform::unscramble_with_offset(
-            &bytes,
-            &key,
-            &protocol::COMM_OFFSET,
-        )
-        .unwrap();
+        let plain =
+            crate::transform::unscramble_with_offset(&bytes, &key, &protocol::COMM_OFFSET).unwrap();
         assert_eq!(String::from_utf8(plain).unwrap(), "hunter2phraseSALT");
     }
 
@@ -1146,7 +1189,9 @@ mod tests {
         let key = factory_comm_key().expect("the factory comm key");
         let coded = encrypt_wifi_password_with("hunter2phrase", "SALT", &key).unwrap();
         use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(&coded).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&coded)
+            .unwrap();
         let plain =
             crate::transform::unscramble_with_offset(&bytes, &key, &protocol::COMM_OFFSET).unwrap();
         assert_eq!(String::from_utf8(plain).unwrap(), "hunter2phraseSALT");
@@ -1204,10 +1249,7 @@ mod tests {
         let plaintext_auth = numbering.take();
         let join = numbering.take();
         let status = numbering.take();
-        assert_eq!(
-            (encrypted_auth, plaintext_auth, join, status),
-            (4, 5, 6, 7)
-        );
+        assert_eq!((encrypted_auth, plaintext_auth, join, status), (4, 5, 6, 7));
         // Without the partner id the pre-join holds two steps, so the
         // first command after it is number 3.
         let mut numbering = JoinNumbering::after_prejoin(2);
@@ -1246,7 +1288,11 @@ mod tests {
             "no address field"
         );
         assert_eq!(join_reply_ip(&json!({"IpAddress": ""})), None, "empty");
-        assert_eq!(join_reply_ip(&json!({"IpAddress": "nope"})), None, "not an address");
+        assert_eq!(
+            join_reply_ip(&json!({"IpAddress": "nope"})),
+            None,
+            "not an address"
+        );
     }
 
     /// The reply as it may be logged: the network name hidden behind its
@@ -1258,7 +1304,10 @@ mod tests {
         }));
         assert!(!line.contains("HomeNetSecret"), "the name leaks: {line}");
         assert!(line.contains("13 chars"), "the length stands in: {line}");
-        assert!(line.contains("*.*.*.50"), "the home address is masked: {line}");
+        assert!(
+            line.contains("*.*.*.50"),
+            "the home address is masked: {line}"
+        );
         // The unit's own documented address keeps its full form, and a
         // reply without one says so.
         let full = status_reply_line(&json!({"Mode": "CLIENT", "IpAddress": "192.168.35.9"}));

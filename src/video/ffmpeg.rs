@@ -649,9 +649,16 @@ mod tests {
 
     #[test]
     fn file_args_omits_seek_at_zero_or_non_finite() {
-        assert!(!file_args("/tmp/clip.mp4", 0.0, 160, 90, 10, true, "rgb24").contains(&"-ss".to_string()));
-        assert!(!file_args("/tmp/clip.mp4", -1.0, 160, 90, 10, true, "rgb24").contains(&"-ss".to_string()));
-        assert!(!file_args("/tmp/clip.mp4", f64::NAN, 160, 90, 10, true, "rgb24").contains(&"-ss".to_string()));
+        assert!(!file_args("/tmp/clip.mp4", 0.0, 160, 90, 10, true, "rgb24")
+            .contains(&"-ss".to_string()));
+        assert!(
+            !file_args("/tmp/clip.mp4", -1.0, 160, 90, 10, true, "rgb24")
+                .contains(&"-ss".to_string())
+        );
+        assert!(
+            !file_args("/tmp/clip.mp4", f64::NAN, 160, 90, 10, true, "rgb24")
+                .contains(&"-ss".to_string())
+        );
         assert!(
             !file_args("/tmp/clip.mp4", f64::INFINITY, 160, 90, 10, true, "rgb24")
                 .contains(&"-ss".to_string())

@@ -190,7 +190,10 @@ mod tests {
                 (model == RapsodoModel::Auto).then_some(RapsodoModel::Mlm2Pro)
             );
             // Still connecting: no red NOT CONNECTED in between.
-            assert_eq!(ctx.read_ui(|ui| ui.lm_status.clone()), LM_STATUS_V3_FIRMWARE);
+            assert_eq!(
+                ctx.read_ui(|ui| ui.lm_status.clone()),
+                LM_STATUS_V3_FIRMWARE
+            );
         }
     }
 
@@ -203,7 +206,10 @@ mod tests {
         let mut old = fw_6_0_9();
         old.extend([nb::NATIVE_ACTIVATION_UUID, nb::NATIVE_SESSION_UUID]);
         assert!(!adopt_v3_unit(&ctx, &old, &takeover));
-        assert!(!adopt_v3_unit(&ctx, &fw_6_0_9()[3..], &takeover), "third-party only");
+        assert!(
+            !adopt_v3_unit(&ctx, &fw_6_0_9()[3..], &takeover),
+            "third-party only"
+        );
         assert!(!takeover.take());
         assert_eq!(ctx.get_settings().monitors.rapsodo_detected, None);
     }
@@ -241,7 +247,10 @@ mod tests {
     fn only_a_silent_v3_unit_over_usb_is_handed_off() {
         assert!(is_v3_usb_unit(false, true));
         assert!(!is_v3_usb_unit(true, true), "a V2 session was announced");
-        assert!(!is_v3_usb_unit(false, false), "a V2 unit holding an old session");
+        assert!(
+            !is_v3_usb_unit(false, false),
+            "a V2 unit holding an old session"
+        );
         assert!(!is_v3_usb_unit(true, false));
 
         let (_dir, ctx) = ctx("v3-adopt-usb");
@@ -260,10 +269,17 @@ mod tests {
         assert!(adopt_v3_usb_unit(&ctx, false, true, &takeover));
         assert!(takeover.take(), "the request waits for the driver");
         let s = ctx.get_settings();
-        assert_eq!(s.monitors.active_monitor, LaunchMonitorKind::Mlm2Pro, "stays an MLM2PRO");
+        assert_eq!(
+            s.monitors.active_monitor,
+            LaunchMonitorKind::Mlm2Pro,
+            "stays an MLM2PRO"
+        );
         assert_eq!(s.monitors.rapsodo_detected, Some(RapsodoModel::Mlm2Pro));
         assert_eq!(ctx.read_ui(|ui| ui.auto_switch_request), None, "no switch");
-        assert_eq!(ctx.read_ui(|ui| ui.lm_status.clone()), LM_STATUS_V3_FIRMWARE);
+        assert_eq!(
+            ctx.read_ui(|ui| ui.lm_status.clone()),
+            LM_STATUS_V3_FIRMWARE
+        );
     }
 
     #[tokio::test]

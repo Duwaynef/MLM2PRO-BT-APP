@@ -298,7 +298,9 @@ async fn fetch_seed(ip: &str, port: u16, len: ReplyLen) -> Result<(String, SeedF
         reply_frames += usize::from(!frame.body.is_empty());
         reply.extend_from_slice(&frame.body);
         if reply.len() > ZMTP_MASK_LEN * 4 {
-            return Err(BootstrapError::UnexpectedResponse("zmtp reply size".to_string()));
+            return Err(BootstrapError::UnexpectedResponse(
+                "zmtp reply size".to_string(),
+            ));
         }
         if frame.flags & zmtp::ZMTP_FLAG_MORE == 0 {
             break; // final frame of the message
@@ -396,9 +398,7 @@ pub(crate) mod tests {
     }
 
     /// Accept one client up to its mask.
-    async fn accept_key_request(
-        listener: &tokio::net::TcpListener,
-    ) -> (ZmtpStream, Vec<u8>) {
+    async fn accept_key_request(listener: &tokio::net::TcpListener) -> (ZmtpStream, Vec<u8>) {
         let (sock, _) = listener.accept().await.unwrap();
         let mut peer = ZmtpStream::new(sock);
 
@@ -473,9 +473,7 @@ pub(crate) mod tests {
             send_key(&mut peer, &mask, expected_key).await;
         });
 
-        let got = fetch_server_seed_on_port("127.0.0.1", port)
-            .await
-            .unwrap();
+        let got = fetch_server_seed_on_port("127.0.0.1", port).await.unwrap();
         assert_eq!(got, expected_key);
         server.await.unwrap();
     }
@@ -569,7 +567,9 @@ pub(crate) mod tests {
             peer.write_frame(0x00, &reply).await.unwrap();
         });
 
-        let err = fetch_server_seed_on_port("127.0.0.1", port).await.unwrap_err();
+        let err = fetch_server_seed_on_port("127.0.0.1", port)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("zmtp reply len 41"), "{err}");
         server.await.unwrap();
     }
@@ -586,7 +586,9 @@ pub(crate) mod tests {
             // Our NULL greeting may arrive first; the probe does not wait
             // for it to be answered.
             let _ = peer.read_greeting().await;
-            peer.write_all(&zmtp::build_greeting_for(b"NULL")).await.unwrap();
+            peer.write_all(&zmtp::build_greeting_for(b"NULL"))
+                .await
+                .unwrap();
         });
 
         let (mechanism, version) = probe_peer_greeting("127.0.0.1", port).await.unwrap();

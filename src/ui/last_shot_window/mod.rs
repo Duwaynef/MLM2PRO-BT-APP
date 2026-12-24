@@ -214,9 +214,13 @@ fn header_reserve(ui: &egui::Ui, browsing: bool, new_shot_arrived: bool, fullscr
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
     let text_w = |ui: &egui::Ui, text: &str, size: f32| -> f32 {
         ui.fonts(|f| {
-            f.layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), theme::measure_text())
-                .size()
-                .x
+            f.layout_no_wrap(
+                text.to_owned(),
+                egui::FontId::proportional(size),
+                theme::measure_text(),
+            )
+            .size()
+            .x
         })
     };
     let button = |ui: &egui::Ui, text: &str| -> f32 {
@@ -243,7 +247,14 @@ fn header_reserve(ui: &egui::Ui, browsing: bool, new_shot_arrived: bool, fullscr
     }
     // The right group: Close, Full Screen / Windowed, Customize, Details.
     w += button(ui, "Close")
-        + button(ui, if fullscreen { "Windowed" } else { "Full Screen" })
+        + button(
+            ui,
+            if fullscreen {
+                "Windowed"
+            } else {
+                "Full Screen"
+            },
+        )
         + button(ui, "Customize")
         + button(ui, "Details");
     // +3 for the gaps inside the right group, +6 slack.
@@ -294,9 +305,7 @@ fn header_right_group(
     let full = ui.button(label).on_hover_text(hover);
     if full.clicked() {
         state.fullscreen = !state.fullscreen;
-        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-            state.fullscreen,
-        ));
+        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(state.fullscreen));
     }
     let customize = ui
         .button("Customize")
@@ -377,7 +386,11 @@ fn render_body(
     // Decide up front, from the same galleys the widgets use, whether the right
     // group fits beside the pill; when it does not, the group takes its own row
     // and the pill keeps its full width on the first.
-    let right_label = if state.fullscreen { "Windowed" } else { "Full Screen" };
+    let right_label = if state.fullscreen {
+        "Windowed"
+    } else {
+        "Full Screen"
+    };
     let right_w = header_right_group_width(ui, right_label);
     let mut second_row = false;
     let mut details_clicked = false;
@@ -400,10 +413,14 @@ fn render_body(
                 |ui| {
                     ui.horizontal(|ui| {
                         if !title.is_empty() {
-                            ui.add(egui::Label::new(egui::RichText::new(&title).strong()).truncate());
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&title).strong()).truncate(),
+                            );
                         }
                         if labels.show_result {
-                            ui.add(egui::Label::new(egui::RichText::new(&s.result).weak()).truncate());
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&s.result).weak()).truncate(),
+                            );
                         }
                     });
                 },
@@ -473,8 +490,9 @@ fn render_body(
                 let (rects, details) = header_right_group(ui, state, vp_ctx, right_label);
                 #[cfg(test)]
                 vp_ctx.data_mut(|d| {
-                    let mut old =
-                        d.get_temp::<Vec<egui::Rect>>(egui::Id::new("ls_header_rects")).unwrap_or_default();
+                    let mut old = d
+                        .get_temp::<Vec<egui::Rect>>(egui::Id::new("ls_header_rects"))
+                        .unwrap_or_default();
                     old.extend(rects);
                     d.insert_temp(egui::Id::new("ls_header_rects"), old);
                 });
@@ -524,12 +542,11 @@ fn render_body(
         // rect ever turns negative or empty — a degenerate rect here is what
         // left the window painting nothing at all.
         let panel_x = (body_rect.max.x - customize::PANEL_W).max(body_rect.min.x + 150.0);
-        let panel_rect = egui::Rect::from_min_max(
-            egui::pos2(panel_x, body_rect.min.y),
-            body_rect.max,
-        );
+        let panel_rect =
+            egui::Rect::from_min_max(egui::pos2(panel_x, body_rect.min.y), body_rect.max);
         let main_right = (panel_rect.min.x - 12.0).max(body_rect.min.x + 60.0);
-        let main_rect = egui::Rect::from_min_max(body_rect.min, egui::pos2(main_right, body_rect.max.y));
+        let main_rect =
+            egui::Rect::from_min_max(body_rect.min, egui::pos2(main_right, body_rect.max.y));
         (main_rect, Some(panel_rect))
     } else {
         (body_rect, None)
@@ -641,10 +658,10 @@ fn render_body(
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(strip));
         child.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.weak(egui::RichText::new(
-                "Make the Last Shot window larger to show the Shot Optimizer.",
-            )
-            .size(12.0));
+            ui.weak(
+                egui::RichText::new("Make the Last Shot window larger to show the Shot Optimizer.")
+                    .size(12.0),
+            );
         });
     }
     // --- the dividers between the areas: drag them, the ratio is written on
@@ -707,13 +724,11 @@ fn show_videos_here(
         return;
     }
     let shots_dir = ctx.shots_dir();
-    state.player.set_overlays(ctx.get_settings().video.overlay_toggles());
+    state
+        .player
+        .set_overlays(ctx.get_settings().video.overlay_toggles());
     state.player.show_bare(
-        ui,
-        *rect,
-        shot,
-        &shots_dir,
-        layout,
+        ui, *rect, shot, &shots_dir, layout,
         // The held space reads as video space: a soft frame while a pane
         // has no picture, and "No video" in every pane when the shot has
         // none at all — the same rectangles loading and loaded lay. No
@@ -743,10 +758,9 @@ fn setup_for_new_shot(
     // The window opens on its first shot and follows the newest one while
     // it stays open: both endings are logged, with the shot's id.
     match state.shown.as_deref() {
-        Some(was) => crate::crash::log_info(&format!(
-            "Last Shot: switched to {} (was {})",
-            shot.id, was
-        )),
+        Some(was) => {
+            crate::crash::log_info(&format!("Last Shot: switched to {} (was {})", shot.id, was))
+        }
         None => crate::crash::log_info(&format!("Last Shot: opening {}", shot.id)),
     }
     state.shown = Some(shot.id.clone());
@@ -899,9 +913,10 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(
-                |line| line == "Last Shot: switched to last-shot-log-two (was last-shot-log-one)"
-            ),
+            lines
+                .iter()
+                .any(|line| line
+                    == "Last Shot: switched to last-shot-log-two (was last-shot-log-one)"),
             "{lines:?}"
         );
         assert_eq!(
@@ -953,8 +968,7 @@ mod tests {
     /// what there is, and never waits for a clip that will not come.
     #[test]
     fn the_last_shot_wait_gives_up_and_plays_what_there_is() {
-        let _wait =
-            crate::ui::shorten_video_wait_for_tests(std::time::Duration::from_millis(10));
+        let _wait = crate::ui::shorten_video_wait_for_tests(std::time::Duration::from_millis(10));
         let guard = crate::testdirs::TempDirGuard::new("last-shot-give-up");
         let dir = guard.path().to_path_buf();
         let shot_dir = dir.join("shot-1");
@@ -1002,7 +1016,12 @@ mod tests {
         );
         assert_eq!(saved_endless.plays_left, None, "a saved 0 stays endless");
         let mut state = LastShotWindowState::new();
-        setup_for_new_shot(&mut state, &next, &VideoSettings::default(), std::path::Path::new("/no-shots-here"));
+        setup_for_new_shot(
+            &mut state,
+            &next,
+            &VideoSettings::default(),
+            std::path::Path::new("/no-shots-here"),
+        );
         assert_eq!(state.plays_left, Some(0), "the default is one play");
         assert_eq!(state.shown.as_deref(), Some("shot-10"));
     }
@@ -1084,7 +1103,10 @@ mod tests {
                             egui::Shape::Vec(vs) => {
                                 for s in vs {
                                     if let egui::Shape::Text(t) = s {
-                                        texts.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                                        texts.push((
+                                            t.galley.text().to_string(),
+                                            t.visual_bounding_rect(),
+                                        ));
                                     }
                                 }
                             }
@@ -1128,7 +1150,6 @@ mod tests {
         }
     }
 
-
     /// A new shot is the one the player has not shown yet.
     #[test]
     fn a_new_shot_is_the_one_the_player_has_not_shown() {
@@ -1138,18 +1159,33 @@ mod tests {
             std::time::UNIX_EPOCH,
             crate::measurement::ShotRecord::default(),
         );
-        setup_for_new_shot(&mut state, &first, &VideoSettings::default(), std::path::Path::new("/no-shots-here"));
+        setup_for_new_shot(
+            &mut state,
+            &first,
+            &VideoSettings::default(),
+            std::path::Path::new("/no-shots-here"),
+        );
         assert_eq!(state.shown.as_deref(), Some("shot-1"));
         // The same shot again changes nothing.
         let before = state.shown.clone();
-        setup_for_new_shot(&mut state, &first, &VideoSettings::default(), std::path::Path::new("/no-shots-here"));
+        setup_for_new_shot(
+            &mut state,
+            &first,
+            &VideoSettings::default(),
+            std::path::Path::new("/no-shots-here"),
+        );
         assert_eq!(state.shown, before);
         let second = StoredShot::new(
             "shot-2".into(),
             std::time::UNIX_EPOCH,
             crate::measurement::ShotRecord::default(),
         );
-        setup_for_new_shot(&mut state, &second, &VideoSettings::default(), std::path::Path::new("/no-shots-here"));
+        setup_for_new_shot(
+            &mut state,
+            &second,
+            &VideoSettings::default(),
+            std::path::Path::new("/no-shots-here"),
+        );
         assert_eq!(state.shown.as_deref(), Some("shot-2"));
     }
 

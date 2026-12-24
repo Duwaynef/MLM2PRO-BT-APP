@@ -24,8 +24,8 @@
 //! never arms and the roll would report no putt however good the calibration.
 
 use super::ball_match::{auto_calibrate_sequence, auto_match_ball};
-use super::capture::shrink_rgb;
 use super::camera::TRACKING_HEIGHT;
+use super::capture::shrink_rgb;
 use super::eval::{load_frame_rgba, rgba_to_rgb};
 use super::state_machine::{PuttResult, PuttTrackerState};
 use super::vision::{
@@ -110,7 +110,10 @@ fn frame_paths(dir: &Path) -> Result<Vec<(usize, PathBuf)>, String> {
         .filter_map(|p| frame_number_from_name(&p).map(|number| (number, p)))
         .collect();
     if paths.is_empty() {
-        return Err(format!("no numbered PNG/JPG frames found in {}", dir.display()));
+        return Err(format!(
+            "no numbered PNG/JPG frames found in {}",
+            dir.display()
+        ));
     }
     paths.sort_by_key(|(number, _)| *number);
     for pair in paths.windows(2) {
@@ -142,7 +145,10 @@ fn load_times(path: &Path, numbers: &[usize]) -> Result<Vec<f32>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(_) => {
-            println!("note: no times.csv at {}; assuming {FALLBACK_FPS:.0} fps", path.display());
+            println!(
+                "note: no times.csv at {}; assuming {FALLBACK_FPS:.0} fps",
+                path.display()
+            );
             return Ok(numbers
                 .iter()
                 .enumerate()
@@ -158,20 +164,29 @@ fn load_times(path: &Path, numbers: &[usize]) -> Result<Vec<f32>, String> {
         }
         let mut parts = line.split(',');
         let (Some(index), Some(secs), None) = (parts.next(), parts.next(), parts.next()) else {
-            return Err(format!("times.csv line {}: want <frame_number>,<secs>", n + 1));
+            return Err(format!(
+                "times.csv line {}: want <frame_number>,<secs>",
+                n + 1
+            ));
         };
         let (index, secs) = (index.trim(), secs.trim());
-        let index: usize = index.parse().map_err(|_| {
-            format!("times.csv line {}: {index:?} is not a frame number", n + 1)
-        })?;
+        let index: usize = index
+            .parse()
+            .map_err(|_| format!("times.csv line {}: {index:?} is not a frame number", n + 1))?;
         let secs: f32 = secs
             .parse()
             .map_err(|_| format!("times.csv line {}: {secs:?} is not a number", n + 1))?;
         if !secs.is_finite() || secs < 0.0 || secs > MAX_SECS {
-            return Err(format!("times.csv line {}: {secs} is not a time in seconds", n + 1));
+            return Err(format!(
+                "times.csv line {}: {secs} is not a time in seconds",
+                n + 1
+            ));
         }
         if by_number.insert(index, secs).is_some() {
-            return Err(format!("times.csv line {}: frame {index} has two times", n + 1));
+            return Err(format!(
+                "times.csv line {}: frame {index} has two times",
+                n + 1
+            ));
         }
     }
     let mut times = Vec::with_capacity(numbers.len());
@@ -266,11 +281,19 @@ pub fn parse_replay_clicks(text: &str) -> Result<Vec<ReplayClick>, String> {
             ));
         }
         let frame: usize = parts[1].parse().map_err(|_| {
-            format!("replay.txt line {}: {:?} is not a frame number", n + 1, parts[1])
+            format!(
+                "replay.txt line {}: {:?} is not a frame number",
+                n + 1,
+                parts[1]
+            )
         })?;
         let end: Option<usize> = if parts.len() == 5 {
             Some(parts[4].parse().map_err(|_| {
-                format!("replay.txt line {}: {:?} is not a frame number", n + 1, parts[4])
+                format!(
+                    "replay.txt line {}: {:?} is not a frame number",
+                    n + 1,
+                    parts[4]
+                )
             })?)
         } else {
             None
@@ -280,9 +303,7 @@ pub fn parse_replay_clicks(text: &str) -> Result<Vec<ReplayClick>, String> {
                 .parse::<f32>()
                 .ok()
                 .filter(|v| v.is_finite())
-                .ok_or_else(|| {
-                    format!("replay.txt line {}: {:?} is not a number", n + 1, parts[i])
-                })
+                .ok_or_else(|| format!("replay.txt line {}: {:?} is not a number", n + 1, parts[i]))
         };
         clicks.push(ReplayClick {
             name: parts[0].to_string(),
@@ -359,7 +380,11 @@ fn click_calibrations(
                     click.name,
                     frames[*segment.start()].number,
                     frames[*segment.end()].number,
-                    if right_to_left { "right-to-left" } else { "left-to-right" }
+                    if right_to_left {
+                        "right-to-left"
+                    } else {
+                        "left-to-right"
+                    }
                 );
                 out.push(Calibration {
                     name: click.name.clone(),
@@ -386,7 +411,11 @@ fn click_calibrations(
 fn track(
     frames: &[ReplayFrame],
     cfg: &NativePuttingConfig,
-) -> (Vec<Option<DetectedBall>>, Vec<PuttResult>, Vec<StrayMaskStats>) {
+) -> (
+    Vec<Option<DetectedBall>>,
+    Vec<PuttResult>,
+    Vec<StrayMaskStats>,
+) {
     let mut machine = PuttTrackerState::new();
     machine.set_pureplay_active(false);
     let mut scratch = VisionScratch::default();
@@ -446,9 +475,8 @@ fn longest_missed_run(detections: &[Option<DetectedBall>], radius: f32) -> usize
         return 0;
     };
     let origin = detections[first].as_ref().map(|b| (b.cx, b.cy));
-    let moved = |b: &DetectedBall| {
-        origin.is_some_and(|(x, y)| (b.cx - x).hypot(b.cy - y) > 3.0 * radius)
-    };
+    let moved =
+        |b: &DetectedBall| origin.is_some_and(|(x, y)| (b.cx - x).hypot(b.cy - y) > 3.0 * radius);
     // The first detection clearly off the resting spot. None: the ball never
     // moved, and its misses are flicker, not a lost putt.
     let Some(moved_at) = detections[first..=last]
@@ -667,13 +695,19 @@ mod tests {
         // recording keeps its full times.
         std::fs::write(&path, "0,0.0\n7,0.5\n1,0.033\n").unwrap();
         let times = load_times(&path, &[0, 1]).unwrap();
-        assert!(times[0].abs() < 1e-6 && (times[1] - 0.033).abs() < 1e-6, "{times:?}");
+        assert!(
+            times[0].abs() < 1e-6 && (times[1] - 0.033).abs() < 1e-6,
+            "{times:?}"
+        );
         // Bad lines are errors, not panics.
         for bad in [
             "0", "0,1,2", "x,1", "0,x", "-1,0.5", "0,-1", "0,1\n0,2", "0,nan", "0,inf",
         ] {
             std::fs::write(&path, bad).unwrap();
-            assert!(load_times(&path, &[0, 1, 5]).is_err(), "{bad:?} was accepted");
+            assert!(
+                load_times(&path, &[0, 1, 5]).is_err(),
+                "{bad:?} was accepted"
+            );
         }
     }
 
@@ -698,7 +732,13 @@ mod tests {
         assert_eq!(clicks.len(), 3);
         assert_eq!(
             clicks[0],
-            ReplayClick { name: "orange".into(), frame: 0, x: 10.0, y: 20.0, end: None }
+            ReplayClick {
+                name: "orange".into(),
+                frame: 0,
+                x: 10.0,
+                y: 20.0,
+                end: None
+            }
         );
         assert_eq!(clicks[1].frame, 12);
         assert!((clicks[1].x - 1.5).abs() < 1e-6);
@@ -706,7 +746,13 @@ mod tests {
         // The optional end frame.
         assert_eq!(
             clicks[2],
-            ReplayClick { name: "light_yellow".into(), frame: 1008, x: 186.0, y: 258.0, end: Some(1082) }
+            ReplayClick {
+                name: "light_yellow".into(),
+                frame: 1008,
+                x: 186.0,
+                y: 258.0,
+                end: Some(1082)
+            }
         );
         for bad in [
             "orange 0 10",
@@ -727,11 +773,29 @@ mod tests {
     #[test]
     fn replay_txt_end_frame_is_validated() {
         let frames = vec![
-            ReplayFrame { rgba: vec![0u8; 4 * 4 * 4], w: 4, h: 4, t_secs: 0.0, number: 0 },
-            ReplayFrame { rgba: vec![0u8; 4 * 4 * 4], w: 4, h: 4, t_secs: 1.0 / 30.0, number: 1 },
+            ReplayFrame {
+                rgba: vec![0u8; 4 * 4 * 4],
+                w: 4,
+                h: 4,
+                t_secs: 0.0,
+                number: 0,
+            },
+            ReplayFrame {
+                rgba: vec![0u8; 4 * 4 * 4],
+                w: 4,
+                h: 4,
+                t_secs: 1.0 / 30.0,
+                number: 1,
+            },
         ];
         let base = NativePuttingConfig::default();
-        let click = |frame, end| ReplayClick { name: "a".into(), frame, x: 1.0, y: 1.0, end };
+        let click = |frame, end| ReplayClick {
+            name: "a".into(),
+            frame,
+            x: 1.0,
+            y: 1.0,
+            end,
+        };
         let err = click_calibrations(&frames, &base, &[click(0, Some(5))]).unwrap_err();
         assert!(err.contains("past the recording's last frame 1"), "{err}");
         let err = click_calibrations(&frames, &base, &[click(1, Some(0))]).unwrap_err();
@@ -755,7 +819,13 @@ mod tests {
         };
         let frames = vec![frame(0), frame(1), frame(2), frame(10), frame(11)];
         let base = NativePuttingConfig::default();
-        let click = |frame, end| ReplayClick { name: "a".into(), frame, x: 30.0, y: 20.0, end };
+        let click = |frame, end| ReplayClick {
+            name: "a".into(),
+            frame,
+            x: 30.0,
+            y: 20.0,
+            end,
+        };
         // A click on frame 10: the ball is under the click on every frame, so
         // a calibration that lands at all means it read the frame numbered 10
         // — and its segment starts at that frame's position.
@@ -799,10 +869,16 @@ mod tests {
         assert_eq!(longest_missed_run(&[None, None], 10.0), 0);
         // At rest, however many flickers: the ball never moved more than
         // 3 radii, so no run counts.
-        assert_eq!(longest_missed_run(&[ball_at(100.0), None, None, ball_at(102.0), None], 10.0), 0);
+        assert_eq!(
+            longest_missed_run(&[ball_at(100.0), None, None, ball_at(102.0), None], 10.0),
+            0
+        );
         // The ball moves (100 px > 3 radii) and is lost for 3 frames before
         // reappearing: the run is 3.
-        assert_eq!(longest_missed_run(&[ball_at(100.0), None, None, None, ball_at(200.0)], 10.0), 3);
+        assert_eq!(
+            longest_missed_run(&[ball_at(100.0), None, None, None, ball_at(200.0)], 10.0),
+            3
+        );
         // The longest of the runs wins; the miss before the ball moved does
         // not count.
         assert_eq!(
@@ -836,7 +912,15 @@ mod tests {
         assert_eq!(jump_count(&[ball_at(100.0), None, ball_at(300.0)], 10.0), 0);
         // Two jumps in one sequence.
         assert_eq!(
-            jump_count(&[ball_at(10.0), ball_at(200.0), ball_at(210.0), ball_at(400.0)], 10.0),
+            jump_count(
+                &[
+                    ball_at(10.0),
+                    ball_at(200.0),
+                    ball_at(210.0),
+                    ball_at(400.0)
+                ],
+                10.0
+            ),
             2
         );
     }

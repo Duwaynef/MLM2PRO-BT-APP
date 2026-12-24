@@ -93,7 +93,12 @@ mod tests {
         );
     }
 
-    fn scan(dir: &std::path::Path, root: &std::path::Path, needles: &[&str], out: &mut Vec<String>) {
+    fn scan(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+        needles: &[&str],
+        out: &mut Vec<String>,
+    ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };

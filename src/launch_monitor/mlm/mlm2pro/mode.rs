@@ -139,7 +139,11 @@ mod tests {
     fn connection_mode_roundtrips_through_its_variant_name() {
         for mode in ConnectionMode::ALL {
             let json = serde_json::to_string(&mode).unwrap();
-            assert_eq!(json, format!("\"{:?}\"", mode), "{mode:?} serializes as its name");
+            assert_eq!(
+                json,
+                format!("\"{:?}\"", mode),
+                "{mode:?} serializes as its name"
+            );
             let parsed: ConnectionMode = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, mode);
         }
@@ -147,14 +151,25 @@ mod tests {
 
     #[test]
     fn usb_mode_is_the_stored_form() {
-        assert_eq!(serde_json::to_string(&ConnectionMode::Usb).unwrap(), "\"Usb\"");
+        assert_eq!(
+            serde_json::to_string(&ConnectionMode::Usb).unwrap(),
+            "\"Usb\""
+        );
         let parsed: ConnectionMode = serde_json::from_str("\"Usb\"").unwrap();
         assert_eq!(parsed, ConnectionMode::Usb);
     }
 
     #[test]
     fn a_null_or_unknown_mode_falls_back_instead_of_failing_the_file() {
-        for raw in ["null", "\"nonsense\"", "42", "\"\"", "\"usb\"", "\"USB\"", "\"Usb\""] {
+        for raw in [
+            "null",
+            "\"nonsense\"",
+            "42",
+            "\"\"",
+            "\"usb\"",
+            "\"USB\"",
+            "\"Usb\"",
+        ] {
             let parsed: ConnectionMode = serde_json::from_str(raw).unwrap();
             let expected = if raw.to_ascii_lowercase().contains("usb") {
                 ConnectionMode::Usb

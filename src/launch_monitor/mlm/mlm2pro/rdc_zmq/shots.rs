@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::launch_monitor::mlm2pro::{file_transfer, riff, settings::BallType, Mlm2ProContext};
 use crate::flight_path::FlightPath;
+use crate::launch_monitor::mlm2pro::{file_transfer, riff, settings::BallType, Mlm2ProContext};
 use crate::logger::LogLevel;
-use crate::measurement::{round1, some_if_measured, M_TO_YD, MS_TO_MPH};
+use crate::measurement::{round1, some_if_measured, MS_TO_MPH, M_TO_YD};
 use crate::open_connect::{
     unit_angle_provenance, unit_spin_provenance, BallData, ClubData, LmShotExtras,
     OpenConnectApiMessage, Provenance, ShotProvenance,
@@ -352,8 +352,11 @@ pub fn build_rdc_open_connect_shot(
     // VLA 0 or negative when topped — so any finite angle is the unit's
     // measurement. The same rule as the Bluetooth path
     // (`unit_angle_provenance`), with the ball speed as its gate.
-    let (vla_p, hla_p) =
-        unit_angle_provenance(provenance.ball_speed, shot.launch_angle, shot.launch_direction);
+    let (vla_p, hla_p) = unit_angle_provenance(
+        provenance.ball_speed,
+        shot.launch_angle,
+        shot.launch_direction,
+    );
     provenance.vla = vla_p;
     provenance.hla = hla_p;
     // Spin: measured only with an RPT ball; zero total spin is missing, and
@@ -384,17 +387,18 @@ pub fn build_rdc_open_connect_shot(
     // is an estimate; the shot's own payload fields are the unit's
     // measurement.
     let est = club.and_then(|c| c.club_data_est_type);
-    let value_provenance = |via_club: Option<f64>, via_shot: Option<f64>| match (club_source, via_club) {
-        (ClubSource::Event, Some(_)) => est_type_provenance(est),
-        (ClubSource::Held, Some(_)) => Provenance::Estimated,
-        _ => {
-            if via_shot.is_some() {
-                Provenance::Measured
-            } else {
-                Provenance::Missing
+    let value_provenance =
+        |via_club: Option<f64>, via_shot: Option<f64>| match (club_source, via_club) {
+            (ClubSource::Event, Some(_)) => est_type_provenance(est),
+            (ClubSource::Held, Some(_)) => Provenance::Estimated,
+            _ => {
+                if via_shot.is_some() {
+                    Provenance::Measured
+                } else {
+                    Provenance::Missing
+                }
             }
-        }
-    };
+        };
     provenance.attack_angle = value_provenance(
         club.and_then(|c| c.attack_angle),
         shot.attack_angle.or(shot.club_aoa),
@@ -550,10 +554,7 @@ impl RdcZmqClient {
                 .and_then(|(at, club)| (at.elapsed() <= Duration::from_secs(2)).then_some(club));
             guard.next_token = guard.next_token.wrapping_add(1);
             let token = guard.next_token;
-            let displaced = guard
-                .pending_shot
-                .take()
-                .map(|(_, prev, at)| (prev, at));
+            let displaced = guard.pending_shot.take().map(|(_, prev, at)| (prev, at));
             if fresh_club.is_none() && !split && wait {
                 guard.pending_shot = Some((token, shot.clone(), event_at));
             }
@@ -1110,9 +1111,9 @@ impl RdcZmqClient {
                 let overlay = match riff::parse_riff_overlay(&zip_for_task) {
                     Ok(overlay) => Some(overlay),
                     Err(e) => {
-                        ctx_for_task
-                            .logger
-                            .warn(format!("RDC: Impact Vision {stem_for_task} extras not read: {e}"));
+                        ctx_for_task.logger.warn(format!(
+                            "RDC: Impact Vision {stem_for_task} extras not read: {e}"
+                        ));
                         None
                     }
                 };
@@ -1165,10 +1166,9 @@ impl RdcZmqClient {
                         details,
                     }));
                 }
-                Ok(Err(e)) => {
-                    ctx.logger
-                        .error(format!("RDC: Impact Vision {stem} generation failed: {e}"))
-                }
+                Ok(Err(e)) => ctx
+                    .logger
+                    .error(format!("RDC: Impact Vision {stem} generation failed: {e}")),
                 Err(e) => ctx.logger.error(format!(
                     "RDC: Impact Vision {stem} generation task failed: {e}"
                 )),
@@ -1262,7 +1262,10 @@ mod finish_riff_zip_tests {
         ctx.update_settings(|s| s.video.save_impact_zip = true);
         drain(&mut rx);
         finish_riff_zip(&ctx, Some("shot-2".into()), &zip_on);
-        assert!(zip_on.exists(), "temp zip must stay until backend copies it");
+        assert!(
+            zip_on.exists(),
+            "temp zip must stay until backend copies it"
+        );
         match rx.try_recv().expect("expected ShotImpactZipReady") {
             BackendCommand::ShotImpactZipReady { shot_id, path } => {
                 assert_eq!(shot_id.as_deref(), Some("shot-2"));

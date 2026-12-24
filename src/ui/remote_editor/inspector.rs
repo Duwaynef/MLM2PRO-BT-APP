@@ -4,7 +4,10 @@
 
 use eframe::egui::{self, Pos2, Rect, Vec2};
 
-use crate::remote::cards::{CardColor, CardSize, DoubleTap, HoldMode, ResolvedCard, DEFAULT_DOUBLE_TAP_INTERVAL_MS, DEFAULT_HOLD_DELAY_MS};
+use crate::remote::cards::{
+    CardColor, CardSize, DoubleTap, HoldMode, ResolvedCard, DEFAULT_DOUBLE_TAP_INTERVAL_MS,
+    DEFAULT_HOLD_DELAY_MS,
+};
 use crate::remote::defs::ICONS;
 use crate::remote::keys::{KeyCombo, KeyTok, Mod};
 use crate::remote::ops::{CardPatch, RemoteOp};
@@ -13,7 +16,7 @@ use crate::remote::settings::{DeviceSlot, RemoteSettings};
 use crate::ui::theme;
 
 use super::glyphs;
-use super::{switch_row, Picker, RemoteEditor, Selection, KeyField};
+use super::{switch_row, KeyField, Picker, RemoteEditor, Selection};
 
 /// The pickers' fixed width, so a long key list cannot widen the window.
 const PICKER_W: f32 = 300.0;
@@ -50,30 +53,33 @@ pub fn show(
                 .on_hover_text("Back to the definition's key, icon and looks.")
                 .clicked()
             {
-                state.push_op(RemoteOp::ResetCard { layout: layout.clone(), action: action.clone() });
+                state.push_op(RemoteOp::ResetCard {
+                    layout: layout.clone(),
+                    action: action.clone(),
+                });
             }
         });
     });
     // Reset (or delete) the whole layout.
-    ui.horizontal(|ui| {
-        match selection {
-            Selection::Builtin { .. } => {
-                if ui
-                    .add(egui::Button::new("Reset layout").small())
-                    .on_hover_text("Drop every stored change of this built-in.")
-                    .clicked()
-                {
-                    state.push_op(RemoteOp::ResetLayout { layout: layout.clone() });
-                }
+    ui.horizontal(|ui| match selection {
+        Selection::Builtin { .. } => {
+            if ui
+                .add(egui::Button::new("Reset layout").small())
+                .on_hover_text("Drop every stored change of this built-in.")
+                .clicked()
+            {
+                state.push_op(RemoteOp::ResetLayout {
+                    layout: layout.clone(),
+                });
             }
-            Selection::Custom(id) => {
-                if ui
-                    .add(egui::Button::new("Delete layout").small())
-                    .on_hover_text("Delete this layout and its changes.")
-                    .clicked()
-                {
-                    state.push_op(RemoteOp::DeleteLayout { id: id.clone() });
-                }
+        }
+        Selection::Custom(id) => {
+            if ui
+                .add(egui::Button::new("Delete layout").small())
+                .on_hover_text("Delete this layout and its changes.")
+                .clicked()
+            {
+                state.push_op(RemoteOp::DeleteLayout { id: id.clone() });
             }
         }
     });
@@ -350,7 +356,12 @@ fn selected_card(preview: &PreviewLayout, action: Option<&str>) -> Option<Resolv
 }
 
 fn patch(layout: String, action: String, p: CardPatch) -> RemoteOp {
-    RemoteOp::SetCard { layout, action, patch: p, slot: None }
+    RemoteOp::SetCard {
+        layout,
+        action,
+        patch: p,
+        slot: None,
+    }
 }
 
 /// A size change: a custom layout carries its sizes per version, so it names
@@ -365,7 +376,10 @@ fn size_patch(
     RemoteOp::SetCard {
         layout,
         action,
-        patch: CardPatch { size: Some(size), ..Default::default() },
+        patch: CardPatch {
+            size: Some(size),
+            ..Default::default()
+        },
         slot: matches!(selection, Selection::Custom(_)).then_some(slot),
     }
 }
@@ -425,7 +439,10 @@ fn key_picker(
     });
     ui.horizontal(|ui| {
         for (i, m) in [Mod::Control, Mod::Alt, Mod::Shift].iter().enumerate() {
-            if ui.selectable_label(picker_mods(state)[i], m.name()).clicked() {
+            if ui
+                .selectable_label(picker_mods(state)[i], m.name())
+                .clicked()
+            {
                 toggle_picker_mod(state, i);
             }
         }
@@ -444,16 +461,16 @@ fn key_picker(
                 ui.weak(head);
                 ui.horizontal_wrapped(|ui| {
                     for tok in keys {
-                        if ui
-                            .add(egui::Button::new(tok.name()).small())
-                            .clicked()
-                        {
+                        if ui.add(egui::Button::new(tok.name()).small()).clicked() {
                             if let Ok(combo) = KeyCombo::new(&chosen, *tok) {
                                 let op = match field {
                                     KeyField::CardKey => patch(
                                         layout.clone(),
                                         card.action.clone(),
-                                        CardPatch { key: Some(Some(combo)), ..Default::default() },
+                                        CardPatch {
+                                            key: Some(Some(combo)),
+                                            ..Default::default()
+                                        },
                                     ),
                                     KeyField::HoldKey => {
                                         let delay = match card.hold {
@@ -464,7 +481,10 @@ fn key_picker(
                                             layout.clone(),
                                             card.action.clone(),
                                             CardPatch {
-                                                hold: Some(HoldMode::SendAfter { delay_ms: delay, key: combo }),
+                                                hold: Some(HoldMode::SendAfter {
+                                                    delay_ms: delay,
+                                                    key: combo,
+                                                }),
                                                 ..Default::default()
                                             },
                                         )
@@ -481,12 +501,7 @@ fn key_picker(
 }
 
 /// The icon picker: the built-in names, the user's own, and the folder.
-fn icon_picker(
-    ui: &mut egui::Ui,
-    state: &mut RemoteEditor,
-    card: &ResolvedCard,
-    layout: String,
-) {
+fn icon_picker(ui: &mut egui::Ui, state: &mut RemoteEditor, card: &ResolvedCard, layout: String) {
     ui.horizontal(|ui| {
         ui.strong("Choose icon");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -541,14 +556,14 @@ fn icon_button(
     layout: &str,
     name: &str,
 ) -> bool {
-    if ui
-        .add(egui::Button::new(name).small())
-        .clicked()
-    {
+    if ui.add(egui::Button::new(name).small()).clicked() {
         state.push_op(patch(
             layout.to_string(),
             card.action.clone(),
-            CardPatch { icon: Some(Some(name.to_string())), ..Default::default() },
+            CardPatch {
+                icon: Some(Some(name.to_string())),
+                ..Default::default()
+            },
         ));
         state.picker = None;
         return true;
@@ -606,7 +621,10 @@ mod tests {
         };
         assert_eq!(picker_mods(&state), [true, false, false]);
         toggle_picker_mod(&mut state, 1);
-        assert_eq!(state.picker, Some(Picker::Key(KeyField::CardKey, [true, true, false])));
+        assert_eq!(
+            state.picker,
+            Some(Picker::Key(KeyField::CardKey, [true, true, false]))
+        );
         assert_eq!(picker_mods(&state), [true, true, false]);
         toggle_picker_mod(&mut state, 0);
         toggle_picker_mod(&mut state, 0);

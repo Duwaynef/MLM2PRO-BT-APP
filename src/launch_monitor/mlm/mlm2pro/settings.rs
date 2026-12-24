@@ -1,7 +1,9 @@
 //! MLM2PRO settings, stored as `Monitors.Mlm2Pro` in `Settings.json`.
 
+use crate::launch_monitor::mlm::profile::{
+    link_cache_coded_values_mut, scramble_values, unscramble_values,
+};
 use crate::launch_monitor::mlm2pro::{ConnectionMode, WifiMode};
-use crate::launch_monitor::mlm::profile::{link_cache_coded_values_mut, scramble_values, unscramble_values};
 use crate::settings::deserialize_null_default;
 use crate::ui::window_place::SavedPlace;
 use anyhow::Result;
@@ -69,7 +71,8 @@ impl Mlm2ProSettings {
     /// The close delay within its range, whatever the file says.
     pub fn ball_video_close_delay(&self) -> f64 {
         if self.ball_video_close_delay.is_finite() {
-            self.ball_video_close_delay.clamp(0.0, MAX_BALL_VIDEO_CLOSE_DELAY)
+            self.ball_video_close_delay
+                .clamp(0.0, MAX_BALL_VIDEO_CLOSE_DELAY)
         } else {
             DEFAULT_BALL_VIDEO_CLOSE_DELAY
         }
@@ -149,7 +152,9 @@ impl Mlm2ProSettings {
             &mut self.web_api.web_api_code,
         ]
         .into_iter()
-        .chain(link_cache_coded_values_mut(&mut self.native_wifi.link_cache))
+        .chain(link_cache_coded_values_mut(
+            &mut self.native_wifi.link_cache,
+        ))
     }
 
     /// Turn every coded value into its on-disk `enc:<hex>` form.
@@ -273,7 +278,11 @@ pub struct NativeWifiSettings {
     pub wifi_phrase: String,
     pub algo_mode: i32,
     pub auto_provision_wifi: bool,
-    #[serde(rename = "KmsCache", default, deserialize_with = "deserialize_null_default")]
+    #[serde(
+        rename = "KmsCache",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub link_cache: BTreeMap<String, LinkProfile>,
 }
 
@@ -422,7 +431,10 @@ mod tests {
         assert_eq!(restored.sleep_seconds, 0);
         assert_eq!(restored.turn_off_seconds, 0);
         assert!(!restored.show_ball_position_video);
-        assert_eq!(restored.ball_video_close_delay, DEFAULT_BALL_VIDEO_CLOSE_DELAY);
+        assert_eq!(
+            restored.ball_video_close_delay,
+            DEFAULT_BALL_VIDEO_CLOSE_DELAY
+        );
         assert!(!restored.ball_video_stay_open);
     }
 }

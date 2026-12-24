@@ -2,14 +2,14 @@
 //! notification loop dispatch.
 
 use crate::ble::{
-    open_link_with, peripheral_local_name, peripheral_name, read_gap_name, FreshNameWait,
-    LinkSpec, Needed, ScanOptions,
+    open_link_with, peripheral_local_name, peripheral_name, read_gap_name, FreshNameWait, LinkSpec,
+    Needed, ScanOptions,
 };
-use crate::launch_monitor::mlm::gatt_table::NATIVE_OR_V3;
 use crate::launch_monitor::mlm::auto;
+use crate::launch_monitor::mlm::gatt_table::NATIVE_OR_V3;
 use crate::launch_monitor::mlm2pro::filter::native_wifi_filter;
 use crate::launch_monitor::mlm2pro::native_format::{
-    derive_native_session_seed, native_unscramble_bytes, native_scramble_bytes, parse_ble_alert,
+    derive_native_session_seed, native_scramble_bytes, native_unscramble_bytes, parse_ble_alert,
     parse_client_ip_address, parse_dev_conn, parse_legacy_wifi_scan, parse_nul_terminated_ascii,
     parse_signal_strength, parse_version_and_battery, BleAlert, ConnectionType,
 };
@@ -159,8 +159,7 @@ impl NativeWifiManager {
         let filter = native_wifi_filter(&self.ctx.get_settings().monitors.mlm2pro);
         // MLM Auto: the other model is detected and remembered, never
         // handshaked. The sightings track what the scan saw, by name.
-        let auto_scan =
-            self.ctx.get_settings().monitors.rapsodo_model == RapsodoModel::Auto;
+        let auto_scan = self.ctx.get_settings().monitors.rapsodo_model == RapsodoModel::Auto;
         let mut sightings = auto::Sightings::default();
 
         // A `BlueZ*` GAP name alone never short-circuits the scan; see `MatchStrength`.
@@ -182,8 +181,7 @@ impl NativeWifiManager {
             self.ctx
                 .logger
                 .info(format!("Native BLE: Found known device: {name}"));
-            if auto_scan && auto::screen_known(&self.ctx, &p, &name, RapsodoModel::Mlm2Pro).await
-            {
+            if auto_scan && auto::screen_known(&self.ctx, &p, &name, RapsodoModel::Mlm2Pro).await {
                 continue;
             }
             if self.connect_and_setup(p, session_gen).await {
@@ -435,9 +433,9 @@ impl NativeWifiManager {
         if advertised_name.is_none() {
             advertised_name = read_gap_device_name(&p).await;
             if advertised_name.is_some() {
-                self.ctx.logger.info(
-                    "Native BLE: session key derived from the GATT GAP Device Name (0x2A00)",
-                );
+                self.ctx
+                    .logger
+                    .info("Native BLE: session key derived from the GATT GAP Device Name (0x2A00)");
             }
         }
         let Some(advertised_name) = advertised_name else {
@@ -545,7 +543,9 @@ impl NativeWifiManager {
         // 5. Resolve device serial: prefer scrambled 0x003a reply, falling back
         // to the advertised BLE local name.
         let name_serial =
-            crate::launch_monitor::mlm2pro::bootstrap::extract_serial_from_device_name(&advertised_name);
+            crate::launch_monitor::mlm2pro::bootstrap::extract_serial_from_device_name(
+                &advertised_name,
+            );
         let resolved_serial = handshake_serial.or(name_serial);
         if let Some(s) = resolved_serial {
             self.lock_session().connected_serial = Some(s.clone());
@@ -603,7 +603,13 @@ impl NativeWifiManager {
         // 7. Direct Connect (MLM2PRO hotspot) replaces the whole home-Wi-Fi
         // flow: switch the unit to AP mode, read its hotspot phrase, join
         // it from this computer, and only then dial `192.168.35.1`.
-        let wifi_mode = self.ctx.get_settings().monitors.mlm2pro.native_wifi.wifi_mode;
+        let wifi_mode = self
+            .ctx
+            .get_settings()
+            .monitors
+            .mlm2pro
+            .native_wifi
+            .wifi_mode;
         let action = direct_ap_action(wifi_mode, dev_conn_mode);
         if action != DirectApAction::LocalNetwork {
             return self
@@ -666,8 +672,7 @@ impl NativeWifiManager {
             self.ctx.logger.warn(format!(
                 "Native BLE: device is in AP mode and there are {saved} saved Wi-Fi networks - not dialing the direct-AP address; configure Wi-Fi in Settings",
             ));
-            self.ctx
-                .set_lm_status("WI-FI SETUP NEEDED, OPEN SETTINGS");
+            self.ctx.set_lm_status("WI-FI SETUP NEEDED, OPEN SETTINGS");
             self.ctx.show_snackbar(hint, 8);
             return true;
         }
@@ -791,10 +796,11 @@ impl NativeWifiManager {
             )
             .await;
         } else {
-            self.ctx
-                .set_lm_status("WI-FI SETUP NEEDED, OPEN SETTINGS");
-            self.ctx
-                .show_snackbar("The MLM2PRO is connected by Bluetooth. Choose your Wi-Fi network in Settings.", 5);
+            self.ctx.set_lm_status("WI-FI SETUP NEEDED, OPEN SETTINGS");
+            self.ctx.show_snackbar(
+                "The MLM2PRO is connected by Bluetooth. Choose your Wi-Fi network in Settings.",
+                5,
+            );
         }
 
         true
@@ -1017,18 +1023,23 @@ impl NativeWifiManager {
                     .logger
                     .error("Native BLE Alert: EN_CHANGE_WIFI_FAIL");
                 self.provisioning_in_flight.store(false, Ordering::SeqCst);
-                self.ctx.set_lm_status("WI-FI FAILED, CHECK NAME AND PASSWORD");
                 self.ctx
-                    .show_snackbar("The MLM2PRO could not join your Wi-Fi. Check the network name and password.", 5);
+                    .set_lm_status("WI-FI FAILED, CHECK NAME AND PASSWORD");
+                self.ctx.show_snackbar(
+                    "The MLM2PRO could not join your Wi-Fi. Check the network name and password.",
+                    5,
+                );
             }
             BleAlert::ScrambleFail => {
-                self.ctx.set_lm_status("BLUETOOTH ERROR, RESTART THE MLM2PRO");
+                self.ctx
+                    .set_lm_status("BLUETOOTH ERROR, RESTART THE MLM2PRO");
                 self.ctx
                     .logger
                     .error("Native BLE Alert: EN_ENCRYPTION_FAIL");
             }
             BleAlert::HandshakeFail => {
-                self.ctx.set_lm_status("CONNECTION FAILED, RESTART THE MLM2PRO");
+                self.ctx
+                    .set_lm_status("CONNECTION FAILED, RESTART THE MLM2PRO");
                 self.ctx
                     .logger
                     .error("Native BLE Alert: EN_AUTHENTICATION_FAIL");
@@ -1037,10 +1048,12 @@ impl NativeWifiManager {
                 self.ctx.show_snackbar("The MLM2PRO battery is low.", 4);
             }
             BleAlert::BatteryCritical => {
-                self.ctx.show_snackbar("The MLM2PRO battery is almost empty. Charge it now.", 5);
+                self.ctx
+                    .show_snackbar("The MLM2PRO battery is almost empty. Charge it now.", 5);
             }
             BleAlert::TemperatureWarning => {
-                self.ctx.show_snackbar("The MLM2PRO is too hot. Let it cool down.", 5);
+                self.ctx
+                    .show_snackbar("The MLM2PRO is too hot. Let it cool down.", 5);
             }
             BleAlert::SleepMode => {
                 self.ctx.set_lm_status("DEVICE SLEEPING");
@@ -1072,7 +1085,8 @@ mod tests {
 
         let static_pid =
             crate::launch_monitor::mlm2pro::bootstrap::static_peer_id().expect("static partner id");
-        let demo_pid = crate::launch_monitor::mlm2pro::bootstrap::peer_id().expect("demo partner id");
+        let demo_pid =
+            crate::launch_monitor::mlm2pro::bootstrap::peer_id().expect("demo partner id");
         assert_eq!(embedded, static_pid, "must embed STATIC_PARTNER_ID");
         assert_ne!(demo_pid, static_pid, "demo id must differ from static id");
         assert_ne!(embedded, demo_pid, "must not embed the DEMO partner id");
@@ -1128,7 +1142,10 @@ mod tests {
             Some(ConnectionType::Ap),
             Some("192.0.2.10")
         ));
-        assert!(!ap_mode_needs_wifi_setup(Some(ConnectionType::Client), None));
+        assert!(!ap_mode_needs_wifi_setup(
+            Some(ConnectionType::Client),
+            None
+        ));
         assert!(!ap_mode_needs_wifi_setup(None, None));
         // Empty join data is never sent.
         assert!(!should_auto_provision_from_ap(

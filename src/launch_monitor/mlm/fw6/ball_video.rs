@@ -7,15 +7,11 @@
 //! (processing), a disarm and a disconnect, whatever the user pinned, until a
 //! hit test proves streaming does not hurt shot capture. Off by default.
 
+use crate::launch_monitor::mlm::fw6::alignment_window::overlay::{paint_gs_overlay, TileOverlay};
+use crate::launch_monitor::mlm::fw6::alignment_window::pumps::{stream_dims, CameraStartGate};
 use crate::launch_monitor::mlm::fw6::paths;
 use crate::launch_monitor::mlm::mlm2pro::alignment::{
     BallPositionSample, CAMERA_GS, GS_SENSOR_H, GS_SENSOR_W,
-};
-use crate::launch_monitor::mlm::fw6::alignment_window::overlay::{
-    paint_gs_overlay, TileOverlay,
-};
-use crate::launch_monitor::mlm::fw6::alignment_window::pumps::{
-    stream_dims, CameraStartGate,
 };
 use crate::launch_monitor::mlm::mlm2pro::{Mlm2ProCommand, Mlm2ProView};
 use crate::launch_monitor::mlm::v3::V3Identity;
@@ -196,7 +192,8 @@ pub(crate) struct OverlayPlan {
 /// lies inside the 480x640 picture (a unit being moved sends values far
 /// outside, even negative ones).
 pub(crate) fn sample_in_picture(sample: &BallPositionSample) -> bool {
-    let inside = |(x, y): (i32, i32)| (0..=GS_SENSOR_W).contains(&x) && (0..=GS_SENSOR_H).contains(&y);
+    let inside =
+        |(x, y): (i32, i32)| (0..=GS_SENSOR_W).contains(&x) && (0..=GS_SENSOR_H).contains(&y);
     sample.gs.is_some_and(|quad| quad.into_iter().all(inside))
 }
 
@@ -356,12 +353,15 @@ impl BallVideo {
             .and_then(Option::as_deref)
             .map(str::to_string);
         let mut pin_clicked = false;
-        let Self { pump, tex, size, .. } = self;
+        let Self {
+            pump, tex, size, ..
+        } = self;
         let still_open = theme::show_window(egui_ctx, id, builder, scale_percent, |ctx, ui| {
             save(window.track(ctx));
             let palette = theme::Palette::of(ctx);
             let rect = ui.available_rect_before_wrap();
-            ui.painter().rect_filled(rect, 0.0, theme::video_bg(&palette));
+            ui.painter()
+                .rect_filled(rect, 0.0, theme::video_bg(&palette));
             if let Some(frame) = pump.next_frame() {
                 upload_texture(ctx, vp_key, tex, size, &frame);
             }
@@ -376,7 +376,13 @@ impl BallVideo {
                         theme::image_tint(),
                     );
                     if let Some(sample) = sample.as_ref() {
-                        paint_overlay(&ui.painter().with_clip_rect(stage), stage, sample, &plan, &palette);
+                        paint_overlay(
+                            &ui.painter().with_clip_rect(stage),
+                            stage,
+                            sample,
+                            &plan,
+                            &palette,
+                        );
                     }
                 }
                 None => {
@@ -426,10 +432,16 @@ impl BallVideo {
     fn sync_camera(&mut self, cx: &MonitorUiContext<'_>, open: bool) {
         if open && !self.camera_on {
             self.camera_on = true;
-            cx.ctx.send(MonitorCommand::from(Mlm2ProCommand::BallViewCamera { start: true }));
+            cx.ctx
+                .send(MonitorCommand::from(Mlm2ProCommand::BallViewCamera {
+                    start: true,
+                }));
         } else if !open && self.camera_on {
             self.camera_on = false;
-            cx.ctx.send(MonitorCommand::from(Mlm2ProCommand::BallViewCamera { start: false }));
+            cx.ctx
+                .send(MonitorCommand::from(Mlm2ProCommand::BallViewCamera {
+                    start: false,
+                }));
         }
         if !open {
             self.stop_decoder();
@@ -459,7 +471,9 @@ impl BallVideo {
         self.pump.fail_if_silent_start(now);
         if !self.pump.is_running() && self.gate.allow(now) {
             self.was_failed = false;
-            let _ = self.pump.start_live_with(&url, w, h, fps, RtspTransport::Tcp);
+            let _ = self
+                .pump
+                .start_live_with(&url, w, h, fps, RtspTransport::Tcp);
             self.started = want;
         } else if self.pump.produced() > 0 {
             self.gate.reset();
@@ -532,7 +546,13 @@ fn paint_overlay(
     }
 }
 
-fn paint_pill(ui: &egui::Ui, stage: egui::Rect, text: &str, tone: PillTone, palette: &theme::Palette) {
+fn paint_pill(
+    ui: &egui::Ui,
+    stage: egui::Rect,
+    text: &str,
+    tone: PillTone,
+    palette: &theme::Palette,
+) {
     let fill = match tone {
         PillTone::Error => palette.error,
         PillTone::Warning => palette.warning,
@@ -547,11 +567,18 @@ fn paint_pill(ui: &egui::Ui, stage: egui::Rect, text: &str, tone: PillTone, pale
     );
     let pad = egui::vec2(font * 0.8, font * 0.35);
     let rect = egui::Rect::from_center_size(
-        egui::pos2(stage.center().x, stage.top() + pad.y + galley.size().y * 0.5 + font * 0.4),
+        egui::pos2(
+            stage.center().x,
+            stage.top() + pad.y + galley.size().y * 0.5 + font * 0.4,
+        ),
         galley.size() + pad * 2.0,
     );
     ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
-    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, theme::text_on(fill));
+    ui.painter().galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        theme::text_on(fill),
+    );
 }
 
 #[cfg(test)]

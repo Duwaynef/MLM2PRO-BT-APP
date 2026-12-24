@@ -114,7 +114,10 @@ pub enum RefusalKind {
 
 impl Refusal {
     pub fn new(kind: RefusalKind, reason: impl Into<String>) -> Self {
-        Self { kind, reason: reason.into() }
+        Self {
+            kind,
+            reason: reason.into(),
+        }
     }
 
     /// A refusal of the value or the card.
@@ -143,7 +146,9 @@ pub struct InjectError {
 
 impl InjectError {
     pub fn new(reason: impl Into<String>) -> Self {
-        Self { reason: reason.into() }
+        Self {
+            reason: reason.into(),
+        }
     }
 }
 
@@ -496,7 +501,9 @@ impl<C: Clock> RemoteEngine<C> {
         if let Some(action) = self.expire() {
             return Err(Refusal::new(
                 RefusalKind::MaxHold,
-                format!("\"{action}\" was held past its limit and has been released. Press it again."),
+                format!(
+                    "\"{action}\" was held past its limit and has been released. Press it again."
+                ),
             ));
         }
         let combo = Self::card_key(card)?;
@@ -527,7 +534,9 @@ impl<C: Clock> RemoteEngine<C> {
         if let Some(action) = self.expire() {
             return Err(Refusal::new(
                 RefusalKind::MaxHold,
-                format!("\"{action}\" was held past its limit and has been released. Press it again."),
+                format!(
+                    "\"{action}\" was held past its limit and has been released. Press it again."
+                ),
             ));
         }
         let combo = Self::card_key(card)?;
@@ -577,10 +586,7 @@ impl<C: Clock> RemoteEngine<C> {
     /// holds is not an error — and not a silent success for a key that is
     /// down either: there is no such key.
     pub fn release_action(&mut self, action: &str, gate: &Gate) -> Result<(), Refusal> {
-        let matches = self
-            .held
-            .as_ref()
-            .is_some_and(|h| h.action == action);
+        let matches = self.held.as_ref().is_some_and(|h| h.action == action);
         if !matches {
             return Ok(());
         }
@@ -608,7 +614,9 @@ impl<C: Clock> RemoteEngine<C> {
     pub fn tick(&mut self, gate: &Gate) {
         self.expire();
         let now = self.clock.now_ms();
-        let Some(held) = self.held.as_ref() else { return };
+        let Some(held) = self.held.as_ref() else {
+            return;
+        };
         if held.mode == HoldState::Waiting
             && !held.fired
             && self
@@ -1040,7 +1048,10 @@ mod tests {
         let send = card(
             "aim",
             Some("up"),
-            HoldMode::SendAfter { delay_ms: 500, key: KeyCombo::parse("down").unwrap() },
+            HoldMode::SendAfter {
+                delay_ms: 500,
+                key: KeyCombo::parse("down").unwrap(),
+            },
         );
         // The press goes through with a healthy gate.
         engine.press(&send, &base_gate()).unwrap();
@@ -1053,7 +1064,10 @@ mod tests {
         engine.tick(&gated);
         // The SendAfter key was not sent: the gate refused before the send.
         assert!(
-            !events.steps().iter().any(|(s, _)| *s == KeyStep::Key(KeyTok::Down)),
+            !events
+                .steps()
+                .iter()
+                .any(|(s, _)| *s == KeyStep::Key(KeyTok::Down)),
             "the gated SendAfter key went out anyway"
         );
     }
@@ -1076,7 +1090,10 @@ mod tests {
         assert_eq!(e.kind, RefusalKind::BringToFront);
         // The quick-release tap never went out.
         assert!(
-            !events.steps().iter().any(|(s, up)| *s == KeyStep::Key(KeyTok::T) && !*up),
+            !events
+                .steps()
+                .iter()
+                .any(|(s, up)| *s == KeyStep::Key(KeyTok::T) && !*up),
             "the gated release tap went out anyway"
         );
     }
@@ -1123,7 +1140,9 @@ mod tests {
         );
         // An action nothing holds: not an error, nothing sent.
         let before = events.steps().len();
-        engine.release_action("never_pressed", &base_gate()).unwrap();
+        engine
+            .release_action("never_pressed", &base_gate())
+            .unwrap();
         assert_eq!(events.steps().len(), before);
         // After the max-hold rule released the key by itself, a release by
         // action still reports no key down.

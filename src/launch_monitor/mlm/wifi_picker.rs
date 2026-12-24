@@ -60,7 +60,8 @@ fn paint_bars(ui: &egui::Ui, row: &egui::Rect, filled: usize) {
             egui::pos2(x, row.center().y - height / 2.0),
             egui::pos2(x + bar_w, row.center().y + height / 2.0),
         );
-        ui.painter().rect_filled(rect, 1.0, if i < filled { strong } else { weak });
+        ui.painter()
+            .rect_filled(rect, 1.0, if i < filled { strong } else { weak });
     }
 }
 
@@ -211,7 +212,11 @@ pub fn picker_row(ui: &mut egui::Ui, row: &PickerRow<'_>) -> (Pick, bool) {
             }
         });
         if let Some(scan_allowed) = row.scan_allowed {
-            let scan_label = if row.scanning { "Scanning..." } else { "Scan for Networks" };
+            let scan_label = if row.scanning {
+                "Scanning..."
+            } else {
+                "Scan for Networks"
+            };
             if ui
                 .add_enabled(scan_allowed && !row.scanning, egui::Button::new(scan_label))
                 .on_hover_text(format!(
@@ -242,10 +247,7 @@ mod tests {
         let sorted = sorted(&scan);
         assert_eq!(
             sorted,
-            vec![
-                ("HomeNet".to_string(), 71),
-                ("Weak".to_string(), 10),
-            ]
+            vec![("HomeNet".to_string(), 71), ("Weak".to_string(), 10),]
         );
     }
 

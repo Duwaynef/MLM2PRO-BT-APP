@@ -128,7 +128,10 @@ mod tests {
         assert_eq!((s.align_x, s.align_y), (None, None));
         assert_eq!(s.rs, [(1022, 1120), (912, 1121), (923, 1085), (1010, 1084)]);
         assert_eq!(s.rs_narrow.unwrap()[0], (1017, 1104));
-        assert_eq!(crate::launch_monitor::mlm2pro::alignment::rs_center_line_x(&s), 966);
+        assert_eq!(
+            crate::launch_monitor::mlm2pro::alignment::rs_center_line_x(&s),
+            966
+        );
         let (at, _, _) = line_in_stage(&s);
         assert!((at - 0.5).abs() < 0.03, "line at {at} of the stage");
     }

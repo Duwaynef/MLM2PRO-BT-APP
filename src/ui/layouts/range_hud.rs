@@ -167,11 +167,7 @@ fn drawer(app: &mut AppShell, ctx: &egui::Context, state: &UiState) {
                 ui.set_width(DRAWER_WIDTH);
                 ui.set_height(height);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Shot History")
-                            .strong()
-                            .size(18.0),
-                    );
+                    ui.label(egui::RichText::new("Shot History").strong().size(18.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Close").clicked() {
                             app.layout.drawer = Drawer::Closed;

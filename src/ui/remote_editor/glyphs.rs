@@ -78,7 +78,10 @@ const SVG_PATHS: &[(&str, &str, &str)] = &[
 
 /// One number of an SVG path: separators skipped, then sign, digits, one dot.
 fn svg_num(d: &[u8], i: &mut usize) -> f32 {
-    while d.get(*i).is_some_and(|c| c.is_ascii_whitespace() || *c == b',') {
+    while d
+        .get(*i)
+        .is_some_and(|c| c.is_ascii_whitespace() || *c == b',')
+    {
         *i += 1;
     }
     let start = *i;
@@ -106,8 +109,14 @@ fn cubic(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)) -> Vec<
             let t = k as f32 / steps as f32;
             let u = 1.0 - t;
             (
-                u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0,
-                u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1,
+                u * u * u * p0.0
+                    + 3.0 * u * u * t * p1.0
+                    + 3.0 * u * t * t * p2.0
+                    + t * t * t * p3.0,
+                u * u * u * p0.1
+                    + 3.0 * u * u * t * p1.1
+                    + 3.0 * u * t * t * p2.1
+                    + t * t * t * p3.1,
             )
         })
         .collect()
@@ -345,11 +354,7 @@ pub fn glyph(ui: &egui::Ui, icon: &str, color: Color32, size: f32, rect: Rect) {
         }
     };
     let circle = |c: (f32, f32), r: f32| {
-        painter.add(Shape::circle_stroke(
-            pt(c.0, c.1),
-            r * half,
-            stroke,
-        ));
+        painter.add(Shape::circle_stroke(pt(c.0, c.1), r * half, stroke));
     };
     match icon {
         // The icons the mockup does not carry keep their hand drawing.
@@ -449,7 +454,10 @@ pub fn has_glyph(icon: &str) -> bool {
 /// The colour token a card's `CardColor` resolves to in this theme. The
 /// default is the theme's full-strength text: the mockup's icons and labels
 /// read white on dark, and the plain `text` tone is the app's soft grey.
-pub fn tint(color: crate::remote::cards::CardColor, palette: &crate::ui::theme::Palette) -> Color32 {
+pub fn tint(
+    color: crate::remote::cards::CardColor,
+    palette: &crate::ui::theme::Palette,
+) -> Color32 {
     use crate::remote::cards::CardColor;
     match color {
         CardColor::None => palette.strong,
@@ -469,7 +477,12 @@ mod tests {
         for def in crate::remote::defs::SIM_DEFS {
             for group in def.groups() {
                 for button in group.buttons {
-                    assert!(has_glyph(button.icon), "{} has no glyph for {}", def.id, button.icon);
+                    assert!(
+                        has_glyph(button.icon),
+                        "{} has no glyph for {}",
+                        def.id,
+                        button.icon
+                    );
                 }
             }
         }
@@ -491,7 +504,10 @@ mod tests {
         // An arc ends where the mockup says it ends.
         let subs = svg_subpaths("M4 12a8 8 0 1 0 3-6.2");
         let last = subs[0].last().copied().expect("points");
-        assert!((last.0 - 7.0).abs() < 0.01 && (last.1 - 5.8).abs() < 0.01, "{last:?}");
+        assert!(
+            (last.0 - 7.0).abs() < 0.01 && (last.1 - 5.8).abs() < 0.01,
+            "{last:?}"
+        );
     }
 
     #[test]
@@ -509,9 +525,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("{id} has no arc"));
             let xs = arc.iter().map(|p| p.0).collect::<Vec<f32>>();
             let ys = arc.iter().map(|p| p.1).collect::<Vec<f32>>();
-            let w = xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min);
-            let h = ys.iter().cloned().fold(f32::MIN, f32::max) - ys.iter().cloned().fold(f32::MAX, f32::min);
-            assert!(w > 12.0 && h > 12.0, "{id} arc bbox is {w:.1}x{h:.1}, not a ring");
+            let w = xs.iter().cloned().fold(f32::MIN, f32::max)
+                - xs.iter().cloned().fold(f32::MAX, f32::min);
+            let h = ys.iter().cloned().fold(f32::MIN, f32::max)
+                - ys.iter().cloned().fold(f32::MAX, f32::min);
+            assert!(
+                w > 12.0 && h > 12.0,
+                "{id} arc bbox is {w:.1}x{h:.1}, not a ring"
+            );
         }
     }
 }

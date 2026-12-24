@@ -112,8 +112,7 @@ fn run() -> Result<(), String> {
 
     if unsafe { libc::geteuid() } != 0 {
         return Err(
-            "the feth/BPF side needs root - run with sudo (only --list works without)"
-                .to_string(),
+            "the feth/BPF side needs root - run with sudo (only --list works without)".to_string(),
         );
     }
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -165,7 +164,9 @@ fn run() -> Result<(), String> {
     };
     println!(
         "network: {} <-> {} (BPF on {}), unit at 192.168.36.1",
-        pair.system, pair.driver, link.driver_if()
+        pair.system,
+        pair.driver,
+        link.driver_if()
     );
     if dhcp {
         println!("waiting for the unit's DHCP server (may take up to a minute)...");
@@ -179,12 +180,7 @@ fn run() -> Result<(), String> {
     //    and a signal may arrive at any moment.
     let source = link.clone();
     let sink = link.clone();
-    let result = bridge::run_bridge(
-        &mut device,
-        source,
-        sink,
-        std::sync::Arc::clone(&shutdown),
-    );
+    let result = bridge::run_bridge(&mut device, source, sink, std::sync::Arc::clone(&shutdown));
 
     // 4. Teardown, in the order that cannot wedge: stop the data paths,
     //    close BPF, destroy the feth pair, then RNDIS filter=0 + HALT.
@@ -203,6 +199,9 @@ fn run() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn hex_arg(args: &[String], flag: &str) -> Option<u16> {
-    let value = args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1))?;
+    let value = args
+        .iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))?;
     u16::from_str_radix(value.trim_start_matches("0x"), 16).ok()
 }

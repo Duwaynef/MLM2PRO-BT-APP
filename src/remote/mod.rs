@@ -72,8 +72,8 @@ pub use keys::{KeyCombo, KeyTok, Mod};
 pub use ops::{CardPatch, RemoteOp};
 #[allow(unused_imports)]
 pub use settings::{
-    RemoteSettings, ResolvedLayout, BuiltinOverride, CardOverride, CardPlacement, CustomLayout,
-    DeviceSlot, LayoutVersion, MAX_CARDS_PER_VERSION, MAX_CUSTOM_LAYOUTS, MAX_LAYOUT_NAME,
+    BuiltinOverride, CardOverride, CardPlacement, CustomLayout, DeviceSlot, LayoutVersion,
+    RemoteSettings, ResolvedLayout, MAX_CARDS_PER_VERSION, MAX_CUSTOM_LAYOUTS, MAX_LAYOUT_NAME,
     MAX_LAYOUT_VERSIONS,
 };
 // The shared layout resolution: the phone tab (part 2) and the PC editor
@@ -81,8 +81,8 @@ pub use settings::{
 #[allow(unused_imports)]
 pub use preview::{
     aim_placement, builtin_marker, custom_marker, default_key, group_label_for, preview,
-    publishes_no_keys, AimPlacement, LayoutMarker, PreviewGroup, PreviewLayout, PREVIEW_SLOTS,
-    AIM_GROUP,
+    publishes_no_keys, AimPlacement, LayoutMarker, PreviewGroup, PreviewLayout, AIM_GROUP,
+    PREVIEW_SLOTS,
 };
 
 use std::net::IpAddr;
@@ -99,9 +99,7 @@ pub fn resolve_active_layout(
     found: Option<FoundSimulator>,
     slot: DeviceSlot,
 ) -> ResolvedLayout {
-    let def = found
-        .map(SimDef::for_found)
-        .unwrap_or_else(defs::generic);
+    let def = found.map(SimDef::for_found).unwrap_or_else(defs::generic);
     settings.resolve_active(def, slot)
 }
 
@@ -211,7 +209,11 @@ fn worker(injector: Box<dyn KeyInjector>, rx: Receiver<Cmd>) {
             Cmd::Held { reply } => {
                 let _ = reply.send(engine.held_action().map(str::to_string));
             }
-            Cmd::Update { enabled, bring_to_front, connection } => {
+            Cmd::Update {
+                enabled,
+                bring_to_front,
+                connection,
+            } => {
                 // A held key never survives the switch going off or the
                 // target moving (a different simulator, another computer,
                 // or nothing connected): release everything first.
@@ -224,7 +226,10 @@ fn worker(injector: Box<dyn KeyInjector>, rx: Receiver<Cmd>) {
                 gate.enabled = enabled;
                 gate.bring_to_front = bring_to_front;
                 gate.connected = connection.as_ref().map(|c| c.local);
-                gate.target = connection.map(|c| TargetInfo { pid: c.pid, label: c.label.clone() });
+                gate.target = connection.map(|c| TargetInfo {
+                    pid: c.pid,
+                    label: c.label.clone(),
+                });
             }
             Cmd::Shutdown => break,
         }
@@ -261,10 +266,11 @@ impl RemoteController {
         let handle = std::thread::Builder::new()
             .name("hotkey-remote".to_string())
             .spawn(move || worker(injector, rx))
-            .map_err(|e| {
-                Refusal::platform(format!("The injection thread could not start: {e}"))
-            })?;
-        Ok(Self { tx: Some(tx), handle: Some(handle) })
+            .map_err(|e| Refusal::platform(format!("The injection thread could not start: {e}")))?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
     }
 
     /// Keep the gates current: the enabled/BringToFront switches and the
@@ -299,17 +305,26 @@ impl RemoteController {
 
     /// Tap a card.
     pub fn tap(&self, card: &ResolvedCard) -> Result<(), Refusal> {
-        self.send_card(|reply| Cmd::Tap { card: card.clone(), reply })
+        self.send_card(|reply| Cmd::Tap {
+            card: card.clone(),
+            reply,
+        })
     }
 
     /// Start a card's hold.
     pub fn press(&self, card: &ResolvedCard) -> Result<(), Refusal> {
-        self.send_card(|reply| Cmd::Press { card: card.clone(), reply })
+        self.send_card(|reply| Cmd::Press {
+            card: card.clone(),
+            reply,
+        })
     }
 
     /// End a card's hold.
     pub fn release(&self, card: &ResolvedCard) -> Result<(), Refusal> {
-        self.send_card(|reply| Cmd::Release { card: card.clone(), reply })
+        self.send_card(|reply| Cmd::Release {
+            card: card.clone(),
+            reply,
+        })
     }
 
     /// End a card's hold by its action id alone. The release must go through
@@ -317,7 +332,10 @@ impl RemoteController {
     /// changed or the simulator went away while the card was held), so the
     /// caller never has to resolve the card first.
     pub fn release_action(&self, action: &str) -> Result<(), Refusal> {
-        self.send_card(|reply| Cmd::ReleaseAction { action: action.to_string(), reply })
+        self.send_card(|reply| Cmd::ReleaseAction {
+            action: action.to_string(),
+            reply,
+        })
     }
 
     /// Release every held key — call it when the simulator disconnects.
@@ -337,7 +355,10 @@ impl RemoteController {
         if tx.send(Cmd::Held { reply: reply_tx }).is_err() {
             return None;
         }
-        reply_rx.recv_timeout(Duration::from_secs(10)).ok().flatten()
+        reply_rx
+            .recv_timeout(Duration::from_secs(10))
+            .ok()
+            .flatten()
     }
 }
 
@@ -489,7 +510,10 @@ fn hold_once(engine: &mut RemoteEngine<RealClock>, gate: &Gate, card: &ResolvedC
         }
     }
     if auto {
-        println!("auto-released by the max-hold rule after {:?}", start.elapsed());
+        println!(
+            "auto-released by the max-hold rule after {:?}",
+            start.elapsed()
+        );
     } else {
         match engine.release(card, gate) {
             Ok(()) => println!("released: {} after {:?}", card.action, start.elapsed()),
@@ -552,20 +576,31 @@ mod tests {
         let controller = RemoteController::spawn(Box::new(inj)).expect("thread");
         // Off by default: every send is refused, nothing is sent.
         let settings = RemoteSettings::default();
-        controller.update(&settings, Some(&ConnectionInfo {
-            local: true,
-            pid: 42,
-            label: "GSPro".to_string(),
-        }));
-        let e = controller.tap(&card("mulligan", Some("ctrl+m"))).unwrap_err();
+        controller.update(
+            &settings,
+            Some(&ConnectionInfo {
+                local: true,
+                pid: 42,
+                label: "GSPro".to_string(),
+            }),
+        );
+        let e = controller
+            .tap(&card("mulligan", Some("ctrl+m")))
+            .unwrap_err();
         assert_eq!(e.kind, RefusalKind::Off);
         // On: the tap goes through.
-        let settings = RemoteSettings { enabled: true, ..Default::default() };
-        controller.update(&settings, Some(&ConnectionInfo {
-            local: true,
-            pid: 42,
-            label: "GSPro".to_string(),
-        }));
+        let settings = RemoteSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        controller.update(
+            &settings,
+            Some(&ConnectionInfo {
+                local: true,
+                pid: 42,
+                label: "GSPro".to_string(),
+            }),
+        );
         // Give the update time to arrive before the tap (the channel is
         // ordered, so the tap sees it; this sleep is only for the fake's
         // sake — the assertion below is the real check).
@@ -580,14 +615,22 @@ mod tests {
         let clock = FakeClock::default();
         let inj = FakeInjector::new(clock.clone());
         let controller = RemoteController::spawn(Box::new(inj)).expect("thread");
-        let settings = RemoteSettings { enabled: true, ..Default::default() };
-        controller.update(&settings, Some(&ConnectionInfo {
-            local: false,
-            pid: 0,
-            label: "GSPro".to_string(),
-        }));
+        let settings = RemoteSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        controller.update(
+            &settings,
+            Some(&ConnectionInfo {
+                local: false,
+                pid: 0,
+                label: "GSPro".to_string(),
+            }),
+        );
         std::thread::sleep(Duration::from_millis(50));
-        let e = controller.tap(&card("mulligan", Some("ctrl+m"))).unwrap_err();
+        let e = controller
+            .tap(&card("mulligan", Some("ctrl+m")))
+            .unwrap_err();
         assert_eq!(e.kind, RefusalKind::NotLocal);
     }
 
@@ -596,12 +639,18 @@ mod tests {
         let clock = FakeClock::default();
         let inj = FakeInjector::new(clock.clone());
         let controller = RemoteController::spawn(Box::new(inj)).expect("thread");
-        let settings = RemoteSettings { enabled: true, ..Default::default() };
-        controller.update(&settings, Some(&ConnectionInfo {
-            local: true,
-            pid: 42,
-            label: "GSPro".to_string(),
-        }));
+        let settings = RemoteSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        controller.update(
+            &settings,
+            Some(&ConnectionInfo {
+                local: true,
+                pid: 42,
+                label: "GSPro".to_string(),
+            }),
+        );
         std::thread::sleep(Duration::from_millis(50));
         let hold = ResolvedCard {
             hold: HoldMode::KeepDown,
@@ -633,10 +682,7 @@ mod tests {
 
     #[test]
     fn the_local_check_follows_the_address_not_the_pid() {
-        let own = vec![
-            "192.168.1.50".parse().unwrap(),
-            "fd00::1".parse().unwrap(),
-        ];
+        let own = vec!["192.168.1.50".parse().unwrap(), "fd00::1".parse().unwrap()];
         // Loopback (v4, v6) and "localhost" are this computer.
         assert!(target_is_local("127.0.0.1", &own));
         assert!(target_is_local("127.5.5.5", &own));
@@ -668,7 +714,11 @@ mod tests {
     }
 
     fn conn(pid: u32, label: &str) -> ConnectionInfo {
-        ConnectionInfo { local: true, pid, label: label.to_string() }
+        ConnectionInfo {
+            local: true,
+            pid,
+            label: label.to_string(),
+        }
     }
 
     #[test]
@@ -677,7 +727,10 @@ mod tests {
         let inj = FakeInjector::new(clock.clone());
         let events = inj.events();
         let controller = RemoteController::spawn(Box::new(inj)).expect("thread");
-        let settings = RemoteSettings { enabled: true, ..Default::default() };
+        let settings = RemoteSettings {
+            enabled: true,
+            ..Default::default()
+        };
         controller.update(&settings, Some(&conn(42, "GSPro")));
         drained(&controller);
         let hold = ResolvedCard {
@@ -689,12 +742,18 @@ mod tests {
         assert_eq!(controller.held_action().as_deref(), Some("fast_forward"));
 
         // The switch goes off: the held key is released, not kept down.
-        let off = RemoteSettings { enabled: false, ..Default::default() };
+        let off = RemoteSettings {
+            enabled: false,
+            ..Default::default()
+        };
         controller.update(&off, Some(&conn(42, "GSPro")));
         drained(&controller);
         assert_eq!(controller.held_action(), None);
         assert!(
-            events.steps().iter().any(|(step, up)| *up && *step == KeyStep::Key(KeyTok::Space)),
+            events
+                .steps()
+                .iter()
+                .any(|(step, up)| *up && *step == KeyStep::Key(KeyTok::Space)),
             "the space key was never released: {:?}",
             events.steps()
         );
@@ -728,7 +787,10 @@ mod tests {
         let inj = FakeInjector::new(clock.clone());
         let events = inj.events();
         let controller = RemoteController::spawn(Box::new(inj)).expect("thread");
-        let settings = RemoteSettings { enabled: true, ..Default::default() };
+        let settings = RemoteSettings {
+            enabled: true,
+            ..Default::default()
+        };
         controller.update(&settings, Some(&conn(42, "GSPro")));
         drained(&controller);
         let hold = ResolvedCard {

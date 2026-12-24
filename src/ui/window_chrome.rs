@@ -84,8 +84,7 @@ pub fn mark_sub_window_shown(parent_ctx: &egui::Context, viewport_id: egui::View
 
 /// Forget a frame's start: the shown list is rebuilt while the frame draws.
 pub fn begin_hide_title_bar_sweep(parent_ctx: &egui::Context) {
-    parent_ctx
-        .data_mut(|d| d.remove::<Vec<egui::Id>>(shown_this_frame_key()));
+    parent_ctx.data_mut(|d| d.remove::<Vec<egui::Id>>(shown_this_frame_key()));
 }
 
 /// Clear the hide-title-bar latch of every sub-window that was not shown in
@@ -94,10 +93,10 @@ pub fn begin_hide_title_bar_sweep(parent_ctx: &egui::Context) {
 /// up the current setting instead of a stale latch. Call once per frame,
 /// after the sub-windows have drawn.
 pub fn sweep_closed_sub_windows(parent_ctx: &egui::Context) {
-    let shown: Vec<egui::Id> = parent_ctx
-        .data(|d| d.get_temp(shown_this_frame_key()).unwrap_or_default());
-    let latched: Vec<egui::Id> = parent_ctx
-        .data(|d| d.get_temp(latched_ids_key()).unwrap_or_default());
+    let shown: Vec<egui::Id> =
+        parent_ctx.data(|d| d.get_temp(shown_this_frame_key()).unwrap_or_default());
+    let latched: Vec<egui::Id> =
+        parent_ctx.data(|d| d.get_temp(latched_ids_key()).unwrap_or_default());
     let keep: Vec<egui::Id> = latched
         .iter()
         .filter(|id| shown.contains(id))
@@ -106,8 +105,7 @@ pub fn sweep_closed_sub_windows(parent_ctx: &egui::Context) {
     parent_ctx.data_mut(|d| d.insert_temp(latched_ids_key(), keep));
     for id in &latched {
         if !shown.contains(id) {
-            parent_ctx
-                .data_mut(|d| d.remove::<bool>(sub_window_hide_id(egui::ViewportId(*id))));
+            parent_ctx.data_mut(|d| d.remove::<bool>(sub_window_hide_id(egui::ViewportId(*id))));
         }
     }
 }
@@ -153,10 +151,7 @@ pub fn sub_window_hide_title_bar(
 
 /// Forget a closed sub-window's latched "Hide the title bar" value so its
 /// next open picks up the current setting.
-pub fn clear_sub_window_hide_title_bar(
-    parent_ctx: &egui::Context,
-    viewport_id: egui::ViewportId,
-) {
+pub fn clear_sub_window_hide_title_bar(parent_ctx: &egui::Context, viewport_id: egui::ViewportId) {
     parent_ctx.data_mut(|d| d.remove::<bool>(sub_window_hide_id(viewport_id)));
 }
 
@@ -236,11 +231,26 @@ impl Edge {
         let h = screen.height();
         match self {
             Edge::North => egui::Rect::from_min_size(screen.min, egui::vec2(w, t)),
-            Edge::NorthEast => egui::Rect::from_min_size(egui::pos2(screen.max.x - t, screen.min.y), egui::vec2(t, t)),
-            Edge::East => egui::Rect::from_min_size(egui::pos2(screen.max.x - t, screen.min.y), egui::vec2(t, h)),
-            Edge::SouthEast => egui::Rect::from_min_size(egui::pos2(screen.max.x - t, screen.max.y - t), egui::vec2(t, t)),
-            Edge::South => egui::Rect::from_min_size(egui::pos2(screen.min.x, screen.max.y - t), egui::vec2(w, t)),
-            Edge::SouthWest => egui::Rect::from_min_size(egui::pos2(screen.min.x, screen.max.y - t), egui::vec2(t, t)),
+            Edge::NorthEast => egui::Rect::from_min_size(
+                egui::pos2(screen.max.x - t, screen.min.y),
+                egui::vec2(t, t),
+            ),
+            Edge::East => egui::Rect::from_min_size(
+                egui::pos2(screen.max.x - t, screen.min.y),
+                egui::vec2(t, h),
+            ),
+            Edge::SouthEast => egui::Rect::from_min_size(
+                egui::pos2(screen.max.x - t, screen.max.y - t),
+                egui::vec2(t, t),
+            ),
+            Edge::South => egui::Rect::from_min_size(
+                egui::pos2(screen.min.x, screen.max.y - t),
+                egui::vec2(w, t),
+            ),
+            Edge::SouthWest => egui::Rect::from_min_size(
+                egui::pos2(screen.min.x, screen.max.y - t),
+                egui::vec2(t, t),
+            ),
             Edge::West => egui::Rect::from_min_size(screen.min, egui::vec2(t, h)),
             Edge::NorthWest => egui::Rect::from_min_size(screen.min, egui::vec2(t, t)),
         }
@@ -382,10 +392,12 @@ fn grab_offset(ctx: &egui::Context) -> Option<egui::Vec2> {
 /// Where the window's outer top left goes while dragging with `grab` held:
 /// the pointer's absolute place minus the grab, in points.
 fn drag_target(ctx: &egui::Context, grab: egui::Vec2) -> Option<egui::Pos2> {
-    ctx.input(|i| match (i.pointer.latest_pos(), i.viewport().inner_rect) {
-        (Some(pointer), Some(inner)) => Some(pointer + inner.min.to_vec2() - grab),
-        _ => None,
-    })
+    ctx.input(
+        |i| match (i.pointer.latest_pos(), i.viewport().inner_rect) {
+            (Some(pointer), Some(inner)) => Some(pointer + inner.min.to_vec2() - grab),
+            _ => None,
+        },
+    )
 }
 
 /// Actions returned by [`draw_caption_buttons`].
@@ -491,7 +503,9 @@ pub fn sub_window_title_bar(
                     ),
                 );
                 let grab_key = viewport_id.0.with("chrome_drag_grab");
-                let mut grab = vp_ctx.data(|d| d.get_temp::<Option<egui::Vec2>>(grab_key)).flatten();
+                let mut grab = vp_ctx
+                    .data(|d| d.get_temp::<Option<egui::Vec2>>(grab_key))
+                    .flatten();
                 drag_region(
                     vp_ctx,
                     ui,
@@ -508,7 +522,11 @@ pub fn sub_window_title_bar(
                 });
 
                 // Title text on the left (small / weak, dimmed when unfocused).
-                let title_color = if focused { palette.muted } else { theme::mix(palette.panel, palette.muted, 0.7) };
+                let title_color = if focused {
+                    palette.muted
+                } else {
+                    theme::mix(palette.panel, palette.muted, 0.7)
+                };
                 let title_rect = egui::Rect::from_min_max(
                     egui::pos2(bar_rect.min.x + 12.0, bar_rect.min.y),
                     egui::pos2(drag_rect.max.x - 8.0, bar_rect.max.y),
@@ -543,11 +561,7 @@ pub fn sub_window_title_bar(
                 // macOS: keep native traffic lights at left, show title.
                 ui.horizontal_centered(|ui| {
                     ui.add_space(MACOS_TRAFFIC_LIGHTS);
-                    ui.label(
-                        egui::RichText::new(title)
-                            .size(12.0)
-                            .color(palette.muted),
-                    );
+                    ui.label(egui::RichText::new(title).size(12.0).color(palette.muted));
                 });
             }
 
@@ -616,52 +630,50 @@ fn draw_caption_buttons(
     let glyph_rest = if focused { palette.text } else { palette.muted };
     let painter = ui.painter();
 
-    let paint_btn = |rect: egui::Rect,
-                     resp: &egui::Response,
-                     is_close: bool,
-                     icon: WindowButtonIcon| {
-        let hovered = resp.hovered();
-        let pressed = resp.is_pointer_button_down_on();
-        let fill = if is_close {
-            if pressed {
-                Some(palette.caption_close_pressed)
+    let paint_btn =
+        |rect: egui::Rect, resp: &egui::Response, is_close: bool, icon: WindowButtonIcon| {
+            let hovered = resp.hovered();
+            let pressed = resp.is_pointer_button_down_on();
+            let fill = if is_close {
+                if pressed {
+                    Some(palette.caption_close_pressed)
+                } else if hovered {
+                    Some(palette.caption_close_hover)
+                } else {
+                    None
+                }
+            } else if pressed {
+                Some(palette.caption_pressed)
             } else if hovered {
-                Some(palette.caption_close_hover)
+                Some(palette.caption_hover)
             } else {
                 None
+            };
+            if let Some(fill) = fill {
+                painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
             }
-        } else if pressed {
-            Some(palette.caption_pressed)
-        } else if hovered {
-            Some(palette.caption_hover)
-        } else {
-            None
+            let icon_color = if is_close && (hovered || pressed) {
+                palette.on_caption_close
+            } else {
+                glyph_rest
+            };
+            if palette.high_contrast && (hovered || pressed) {
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(
+                        1.0_f32,
+                        if is_close {
+                            palette.on_caption_close
+                        } else {
+                            palette.border
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            draw_window_button_icon(painter, rect, icon_color, icon);
         };
-        if let Some(fill) = fill {
-            painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
-        }
-        let icon_color = if is_close && (hovered || pressed) {
-            palette.on_caption_close
-        } else {
-            glyph_rest
-        };
-        if palette.high_contrast && (hovered || pressed) {
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(
-                    1.0_f32,
-                    if is_close {
-                        palette.on_caption_close
-                    } else {
-                        palette.border
-                    },
-                ),
-                egui::StrokeKind::Inside,
-            );
-        }
-        draw_window_button_icon(painter, rect, icon_color, icon);
-    };
 
     paint_btn(min_rect, &min_resp, false, WindowButtonIcon::Minimize);
     paint_btn(
@@ -831,9 +843,7 @@ pub fn edge_resize_zones(ctx: &egui::Context) {
         // from here (a modal resize loop on Windows and X11), so the drag
         // never has to be followed.
         if ctx.input(|i| i.pointer.any_pressed()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(
-                edge.resize_direction(),
-            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(edge.resize_direction()));
         }
     }
 }
@@ -937,12 +947,11 @@ mod tests {
             let long = "MLM2PRO — Last Shot · shot-20261222-221301-1";
             short_fits = title_fitting(ctx, short, font.clone(), 1000.0) == short;
             room = title_fitting(ctx, long, font.clone(), 120.0);
-            wide = ctx
-                .fonts(|f| {
-                    f.layout_no_wrap(room.clone(), font.clone(), egui::Color32::WHITE)
-                        .size()
-                        .x
-                });
+            wide = ctx.fonts(|f| {
+                f.layout_no_wrap(room.clone(), font.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            });
         });
         assert!(short_fits, "a title that fits stays untouched");
         assert!(room.ends_with('…'), "{room}");
@@ -951,7 +960,9 @@ mod tests {
     }
 
     fn long_chars() -> usize {
-        "MLM2PRO — Last Shot · shot-20261222-221301-1".chars().count()
+        "MLM2PRO — Last Shot · shot-20261222-221301-1"
+            .chars()
+            .count()
     }
 
     /// The 1 px inside stroke draws around the window when the title bar is
@@ -960,7 +971,10 @@ mod tests {
     #[test]
     fn the_window_border_draws_unless_maximized_or_fullscreen() {
         assert!(border_wanted(true, false, false));
-        assert!(!border_wanted(false, false, false), "needs the hidden title bar");
+        assert!(
+            !border_wanted(false, false, false),
+            "needs the hidden title bar"
+        );
         assert!(!border_wanted(true, true, false), "maximized skips it");
         assert!(!border_wanted(true, false, true), "fullscreen skips it");
 
@@ -969,8 +983,14 @@ mod tests {
         assert_eq!(drawn[0].stroke.width, 1.0);
         assert_eq!(drawn[0].stroke_kind, egui::StrokeKind::Inside);
         assert_eq!(drawn[0].rect.max, egui::pos2(800.0, 600.0));
-        assert!(border_shapes(true, false).is_empty(), "maximized draws none");
-        assert!(border_shapes(false, true).is_empty(), "fullscreen draws none");
+        assert!(
+            border_shapes(true, false).is_empty(),
+            "maximized draws none"
+        );
+        assert!(
+            border_shapes(false, true).is_empty(),
+            "fullscreen draws none"
+        );
     }
 
     /// Focused is brighter than unfocused.
@@ -1045,11 +1065,12 @@ mod tests {
                     rect.width()
                 };
                 assert!(
-                    (along - (if edge == Edge::North || edge == Edge::South {
-                        screen.width()
-                    } else {
-                        screen.height()
-                    }))
+                    (along
+                        - (if edge == Edge::North || edge == Edge::South {
+                            screen.width()
+                        } else {
+                            screen.height()
+                        }))
                     .abs()
                         < 0.01,
                     "{edge:?} does not span its side: {rect:?}"
@@ -1061,21 +1082,18 @@ mod tests {
             }
         }
         // The corners sit at the corners they are named after.
-        assert_eq!(
-            Edge::NorthWest.rect(screen).min,
-            egui::pos2(100.0, 50.0)
-        );
-        assert_eq!(
-            Edge::SouthEast.rect(screen).max,
-            egui::pos2(900.0, 650.0)
-        );
+        assert_eq!(Edge::NorthWest.rect(screen).min, egui::pos2(100.0, 50.0));
+        assert_eq!(Edge::SouthEast.rect(screen).max, egui::pos2(900.0, 650.0));
     }
 
     /// The eight zones carry their cursors and resize directions: the edges
     /// share four cursor shapes, and every edge resizes its own way.
     #[test]
     fn the_edges_have_their_cursors_and_directions() {
-        let mut cursors: Vec<_> = Edge::ALL.iter().map(|e| format!("{:?}", e.cursor())).collect();
+        let mut cursors: Vec<_> = Edge::ALL
+            .iter()
+            .map(|e| format!("{:?}", e.cursor()))
+            .collect();
         cursors.sort();
         cursors.dedup();
         assert_eq!(cursors.len(), 4, "the edges share four cursor shapes");

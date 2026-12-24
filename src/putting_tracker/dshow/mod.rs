@@ -26,9 +26,9 @@
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub mod convert;
+#[cfg(target_os = "windows")]
+pub mod graph;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub mod merge;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub mod modes;
-#[cfg(target_os = "windows")]
-pub mod graph;

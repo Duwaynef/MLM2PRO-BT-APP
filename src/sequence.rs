@@ -314,7 +314,10 @@ pub fn format_summary_table(records: &[StepRecord]) -> String {
 
 /// Return `true` only when every recorded step passed (and there was at least one).
 pub fn all_passed(records: &[StepRecord]) -> bool {
-    !records.is_empty() && records.iter().all(|r| matches!(r.outcome, StepOutcome::Pass))
+    !records.is_empty()
+        && records
+            .iter()
+            .all(|r| matches!(r.outcome, StepOutcome::Pass))
 }
 
 /// Check whether `status` confirms completion of `step`.
@@ -499,9 +502,9 @@ fn transport_mismatch(mode: SequenceMode, transport: Option<TransportKind>) -> O
         SequenceMode::Usb => TransportKind::Usb,
     };
     match transport {
-        Some(TransportKind::Usb) if mode == SequenceMode::Wifi => Some(
-            "the link came up on the USB cable address while Wi-Fi was asked for".to_string(),
-        ),
+        Some(TransportKind::Usb) if mode == SequenceMode::Wifi => {
+            Some("the link came up on the USB cable address while Wi-Fi was asked for".to_string())
+        }
         Some(actual) if actual != want => Some(format!(
             "the link rode {actual:?} while the {} block asked for {want:?}",
             mode.as_str()
@@ -811,13 +814,9 @@ pub async fn run_sequence<D: SequenceDriver>(
                 if cancel.borrow().is_some() {
                     aborted = true;
                 } else {
-                    let _ = try_disconnect(
-                        driver,
-                        disconnect_timeout,
-                        config.poll_interval,
-                        cancel,
-                    )
-                    .await;
+                    let _ =
+                        try_disconnect(driver, disconnect_timeout, config.poll_interval, cancel)
+                            .await;
                 }
             }
         }
@@ -1096,13 +1095,15 @@ mod tests {
         assert_eq!(records.len(), 8);
         assert_eq!(driver.switched_to, vec![SequenceMode::Wifi]);
         let summary = format_summary_table(&records);
-        assert!(summary.contains("Total: 8 passed, 0 failed, 0 skipped"), "{summary}");
+        assert!(
+            summary.contains("Total: 8 passed, 0 failed, 0 skipped"),
+            "{summary}"
+        );
     }
 
     #[tokio::test]
     async fn run_sequence_disconnects_skips_rest_of_mode_and_continues() {
-        let plan =
-            parse_plan("ble:connect,arm,disarm,disconnect;usb:connect,disconnect").unwrap();
+        let plan = parse_plan("ble:connect,arm,disarm,disconnect;usb:connect,disconnect").unwrap();
         let (mut driver, _guard) = MockDriver::new(ConnectionMode::ThirdPartyBle);
         driver.ignore_arm = true;
         let (_tx, mut rx) = watch::channel(None);
@@ -1122,7 +1123,9 @@ mod tests {
         assert!(driver.commands.contains(&"disconnect".to_string()));
         let logs = driver.logs.lock().unwrap();
         assert!(logs.iter().any(|l| l.contains("SEQ [ble 2/4] arm: FAIL:")));
-        assert!(logs.iter().any(|l| l.contains("SEQ [ble 3/4] disarm: SKIPPED")));
+        assert!(logs
+            .iter()
+            .any(|l| l.contains("SEQ [ble 3/4] disarm: SKIPPED")));
     }
 
     #[tokio::test]

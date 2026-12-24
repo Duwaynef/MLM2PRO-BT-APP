@@ -143,9 +143,7 @@ impl SimulatorBar {
     pub fn tone(self) -> Tone {
         match self {
             SimulatorBar::NotConnected => Tone::Warning,
-            SimulatorBar::Looking | SimulatorBar::Choosing | SimulatorBar::Connecting => {
-                Tone::Idle
-            }
+            SimulatorBar::Looking | SimulatorBar::Choosing | SimulatorBar::Connecting => Tone::Idle,
             SimulatorBar::Connected => Tone::Good,
         }
     }
@@ -186,9 +184,7 @@ impl PuttingBar {
     pub fn tone(self) -> Tone {
         match self {
             PuttingBar::Disconnected => Tone::Warning,
-            PuttingBar::Connected | PuttingBar::Ready | PuttingBar::PutterNotSelected => {
-                Tone::Good
-            }
+            PuttingBar::Connected | PuttingBar::Ready | PuttingBar::PutterNotSelected => Tone::Good,
             PuttingBar::None
             | PuttingBar::Off
             | PuttingBar::ProgramMissing
@@ -271,11 +267,31 @@ mod tests {
             assert_eq!(bar.tone(), tone);
         }
         let simulator = [
-            (SimulatorBar::from(SimulatorPhase::Idle), "NOT CONNECTED", Tone::Warning),
-            (SimulatorBar::from(SimulatorPhase::Looking), "LOOKING", Tone::Idle),
-            (SimulatorBar::from(SimulatorPhase::Choosing), "CHOOSE A SIMULATOR", Tone::Idle),
-            (SimulatorBar::from(SimulatorPhase::Connecting), "CONNECTING", Tone::Idle),
-            (SimulatorBar::from(SimulatorPhase::Connected), "CONNECTED", Tone::Good),
+            (
+                SimulatorBar::from(SimulatorPhase::Idle),
+                "NOT CONNECTED",
+                Tone::Warning,
+            ),
+            (
+                SimulatorBar::from(SimulatorPhase::Looking),
+                "LOOKING",
+                Tone::Idle,
+            ),
+            (
+                SimulatorBar::from(SimulatorPhase::Choosing),
+                "CHOOSE A SIMULATOR",
+                Tone::Idle,
+            ),
+            (
+                SimulatorBar::from(SimulatorPhase::Connecting),
+                "CONNECTING",
+                Tone::Idle,
+            ),
+            (
+                SimulatorBar::from(SimulatorPhase::Connected),
+                "CONNECTED",
+                Tone::Good,
+            ),
         ];
         for (bar, phrase, tone) in simulator {
             assert_eq!(bar.phrase(), phrase);
@@ -287,8 +303,16 @@ mod tests {
             (PuttingBar::Disconnected, "DISCONNECTED", Tone::Warning),
             (PuttingBar::Connected, "CONNECTED", Tone::Good),
             (PuttingBar::Ready, "CONNECTED, READY", Tone::Good),
-            (PuttingBar::PutterNotSelected, "CONNECTED, PUTTER NOT SELECTED", Tone::Good),
-            (PuttingBar::ProgramMissing, "PUTTING PROGRAM NOT FOUND", Tone::Idle),
+            (
+                PuttingBar::PutterNotSelected,
+                "CONNECTED, PUTTER NOT SELECTED",
+                Tone::Good,
+            ),
+            (
+                PuttingBar::ProgramMissing,
+                "PUTTING PROGRAM NOT FOUND",
+                Tone::Idle,
+            ),
             (PuttingBar::PuttReceived, "PUTT RECEIVED", Tone::Idle),
             (PuttingBar::ShotSent, "SHOT SENT", Tone::Idle),
         ];
@@ -297,9 +321,18 @@ mod tests {
             assert_eq!(bar.tone(), tone);
         }
         // In progress reads as in progress, on every bar.
-        assert_ne!(MonitorBar::from(Some(MonitorLinkState::Connecting), false, false).phrase(), "NOT CONNECTED");
-        assert_ne!(SimulatorBar::from(SimulatorPhase::Looking).phrase(), "NOT CONNECTED");
-        assert_ne!(SimulatorBar::from(SimulatorPhase::Connecting).phrase(), "NOT CONNECTED");
+        assert_ne!(
+            MonitorBar::from(Some(MonitorLinkState::Connecting), false, false).phrase(),
+            "NOT CONNECTED"
+        );
+        assert_ne!(
+            SimulatorBar::from(SimulatorPhase::Looking).phrase(),
+            "NOT CONNECTED"
+        );
+        assert_ne!(
+            SimulatorBar::from(SimulatorPhase::Connecting).phrase(),
+            "NOT CONNECTED"
+        );
         // The wire keys are the closed set the phone's CSS knows.
         for tone in [Tone::Good, Tone::Warning, Tone::Idle] {
             assert!(matches!(tone.key(), "good" | "warning" | "idle"));

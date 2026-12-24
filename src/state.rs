@@ -168,27 +168,22 @@ pub enum ShotSource {
 /// With the setting on, only the made-up shots are off; everything else goes
 /// out exactly as with the mode off. A recorded round requires measured
 /// values, so anything that is not a raw measurement of the unit stays out.
-pub fn tournament_source_rejection(
-    state: Tournament,
-    source: ShotSource,
-) -> Option<&'static str> {
+pub fn tournament_source_rejection(state: Tournament, source: ShotSource) -> Option<&'static str> {
     match state {
         Tournament::Off => None,
         Tournament::On => match source {
-            ShotSource::TestShot => Some(
-                "Test shots are off in Tournament Mode. You can turn it off in the settings.",
-            ),
+            ShotSource::TestShot => {
+                Some("Test shots are off in Tournament Mode. You can turn it off in the settings.")
+            }
             _ => None,
         },
         Tournament::Locked => match source {
             ShotSource::LaunchMonitor => None,
             ShotSource::BuiltInPutting(true) => None,
-            ShotSource::BuiltInPutting(false) => Some(
-                "Pureplay tournament rounds need the putting speed multiplier at 1.0.",
-            ),
-            ShotSource::TestShot => {
-                Some("Test shots are off during a Pureplay tournament round.")
+            ShotSource::BuiltInPutting(false) => {
+                Some("Pureplay tournament rounds need the putting speed multiplier at 1.0.")
             }
+            ShotSource::TestShot => Some("Test shots are off during a Pureplay tournament round."),
             ShotSource::Relay => {
                 Some("Shots from relay clients are off during a Pureplay tournament round.")
             }
@@ -345,7 +340,9 @@ pub enum BackendCommand {
     /// The same install, asked for from the phone page: `version` is the tag
     /// the page saw, and the backend refuses it when what is available moved
     /// on. A successful install leaves the one-run web marker (K3).
-    PhoneInstallUpdate { version: String },
+    PhoneInstallUpdate {
+        version: String,
+    },
     /// Turn off the one-run web override a phone-triggered update left, from
     /// the desktop's Phone & Tablet Page section.
     ClearWebOverride,
@@ -661,9 +658,7 @@ fn run_shot_store_worker(ctx: SharedContext, rx: Receiver<ShotStoreJob>) {
             ShotStoreJob::AttachClubSearch { number, club } => {
                 ctx.attach_club_search_to_disk(number, &club)
             }
-            ShotStoreJob::Rewrite(stored) => {
-                ctx.rewrite_stored_to_disk(&stored)
-            }
+            ShotStoreJob::Rewrite(stored) => ctx.rewrite_stored_to_disk(&stored),
             ShotStoreJob::Barrier(reply) => {
                 let _ = reply.send(());
             }
@@ -676,11 +671,7 @@ fn run_shot_store_worker(ctx: SharedContext, rx: Receiver<ShotStoreJob>) {
 /// and sort with the time, so the folder listing yields the few candidates
 /// and only those are read. `None` when no candidate matches — the caller
 /// then falls back to the full load for ids of an older format.
-fn find_stored_by_number(
-    shots_dir: &Path,
-    session: &str,
-    shot_number: i32,
-) -> Option<StoredShot> {
+fn find_stored_by_number(shots_dir: &Path, session: &str, shot_number: i32) -> Option<StoredShot> {
     let mut ids: Vec<String> = Vec::new();
     // Grouped layout: the session's own folder, one json per shot.
     let session_dir = shot_store::shot_dir(shots_dir, session);
@@ -712,15 +703,11 @@ fn find_stored_by_number(
     ids.reverse(); // the ids sort with the time: newest first
     for id in ids {
         let matches = |s: &StoredShot| {
-            s.id == id
-                && s.shot.shot_number == shot_number
-                && s.shot.result != RELAYED_RESULT
+            s.id == id && s.shot.shot_number == shot_number && s.shot.result != RELAYED_RESULT
         };
         // The grouped meta first, then the ungrouped folder.
-        if let Some(stored) =
-            shot_store::read_shot(&session_dir.join(format!("{id}.json"))).filter(|s| {
-                matches(s) && s.session == session
-            })
+        if let Some(stored) = shot_store::read_shot(&session_dir.join(format!("{id}.json")))
+            .filter(|s| matches(s) && s.session == session)
         {
             return Some(stored.in_session(session, true));
         }
@@ -808,15 +795,15 @@ pub struct WebOverride {
     pub tls: crate::settings::WebTlsMode,
 }
 
-    /// The optional payloads a clip brings with it: the overlay side car
-    /// and the details record. Both are optional inside, so the struct is
-    /// always passed and its fields say what came.
-    pub struct ClipExtras<'a> {
-        /// The overlay side car to save beside the shot's clips.
-        pub overlay: Option<&'a crate::impact_overlay::ImpactOverlay>,
-        /// The compact record to store in the shot's own JSON.
-        pub details: Option<&'a crate::shot_details::ShotDetails>,
-    }
+/// The optional payloads a clip brings with it: the overlay side car
+/// and the details record. Both are optional inside, so the struct is
+/// always passed and its fields say what came.
+pub struct ClipExtras<'a> {
+    /// The overlay side car to save beside the shot's clips.
+    pub overlay: Option<&'a crate::impact_overlay::ImpactOverlay>,
+    /// The compact record to store in the shot's own JSON.
+    pub details: Option<&'a crate::shot_details::ShotDetails>,
+}
 
 impl SharedContext {
     pub fn new(cmd_tx: UnboundedSender<BackendCommand>) -> Self {
@@ -1312,8 +1299,7 @@ impl SharedContext {
             // mirrors a driver's StatusChanged right after this, so a
             // driver that reports its own telemetry never loses it here.
             let clears = !next.starts_with("CONNECTED");
-            charging_cleared =
-                clears && guard.lm_charging != ChargeState::default();
+            charging_cleared = clears && guard.lm_charging != ChargeState::default();
             if clears
                 && (!guard.lm_battery.is_empty()
                     || guard.lm_charging != ChargeState::default()
@@ -1503,9 +1489,7 @@ impl SharedContext {
         // An "expected" clip of a previous run will not arrive any more:
         // the wait ends with the restart, and the shot reads as no video.
         for st in loaded.iter_mut() {
-            if st.video == crate::shot_store::VideoFlag::Expected
-                && st.angle1.is_none()
-            {
+            if st.video == crate::shot_store::VideoFlag::Expected && st.angle1.is_none() {
                 st.video = crate::shot_store::VideoFlag::None;
             }
         }
@@ -1533,8 +1517,7 @@ impl SharedContext {
         // The recording mode decides whether a clip may still arrive: the
         // per-mode capability is the truth at record time, so a later mode
         // switch can never turn this shot into a "waiting" one.
-        let video = if self
-            .read_ui(|ui| ui.monitor_capabilities.shot_video_download)
+        let video = if self.read_ui(|ui| ui.monitor_capabilities.shot_video_download)
             && self.get_settings().video.auto_download_shot_videos
         {
             crate::shot_store::VideoFlag::Expected
@@ -1636,7 +1619,8 @@ impl SharedContext {
         let report = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
             Ok(report) => report,
             Err(_) => {
-                self.logger.error("ShotStore: retention cleanup failed (panic)");
+                self.logger
+                    .error("ShotStore: retention cleanup failed (panic)");
                 return;
             }
         };
@@ -1692,9 +1676,7 @@ impl SharedContext {
     /// One shot's clip will not arrive after all (the download gave up):
     /// the lists and the JSON on disk follow.
     pub fn mark_shot_video_failed(&self, shot_id: &str) {
-        self.mark_videos_failed(|st| {
-            st.id == shot_id && st.angle1.is_none()
-        });
+        self.mark_videos_failed(|st| st.id == shot_id && st.angle1.is_none());
     }
 
     /// The same, by shot number: the XPRO driver knows the number, not the
@@ -1714,9 +1696,7 @@ impl SharedContext {
     /// of waiting for ever.
     pub fn mark_session_videos_failed(&self) {
         let session = self.session_id.to_string();
-        self.mark_videos_failed(|st| {
-            st.session == session && st.angle1.is_none()
-        });
+        self.mark_videos_failed(|st| st.session == session && st.angle1.is_none());
     }
 
     /// The shared half: every listed shot the predicate picks that a clip
@@ -2239,8 +2219,10 @@ impl SharedContext {
             // The compact record rides in the shot's own JSON: the store
             // saves it with the clip below.
             stored.details = Some(details.clone());
-            self.logger
-                .debug(format!("ShotStore: stored the shot's details record for {}", stored.id));
+            self.logger.debug(format!(
+                "ShotStore: stored the shot's details record for {}",
+                stored.id
+            ));
         }
         let attached = match shot_store::attach_shot_video(
             &shots_dir,
@@ -2459,12 +2441,7 @@ impl SharedContext {
     /// connected simulator. Called after every settings write and every
     /// connection move, so a tap can never run against a stale gate.
     pub fn remote_sync(&self) {
-        let Some(ctrl) = self
-            .remote_ctrl
-            .lock()
-            .expect("remote lock")
-            .clone()
-        else {
+        let Some(ctrl) = self.remote_ctrl.lock().expect("remote lock").clone() else {
             return;
         };
         let settings = self.get_settings();
@@ -2648,8 +2625,10 @@ impl SharedContext {
         // Any program can post to the putting port: a recorded round takes
         // the built-in camera only.
         if !s.putting.use_native_putting {
-            parts.push("Pureplay recorded rounds need the built-in putting camera. You can \
-                select it in the putting settings.");
+            parts.push(
+                "Pureplay recorded rounds need the built-in putting camera. You can \
+                select it in the putting settings.",
+            );
         }
         parts.join(" ")
     }
@@ -2715,7 +2694,10 @@ impl SharedContext {
     pub fn tournament_notice(&self, text: &str) -> bool {
         let now = Instant::now();
         let due = {
-            let mut guard = self.tournament_notice.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .tournament_notice
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             match *guard {
                 Some(last) if now.saturating_duration_since(last) < Duration::from_secs(10) => {
                     false
@@ -2927,7 +2909,17 @@ mod tests {
 
         let clip = dir.join("clip4.mp4");
         std::fs::write(&clip, b"clip").unwrap();
-        ctx.attach_shot_video(None, 15, &clip, Some(1), None, ClipExtras { overlay: None, details: None });
+        ctx.attach_shot_video(
+            None,
+            15,
+            &clip,
+            Some(1),
+            None,
+            ClipExtras {
+                overlay: None,
+                details: None,
+            },
+        );
         ctx.drain_shot_store();
 
         let shot = ctx.read_ui(|ui| ui.shot_store[0].clone());
@@ -3010,10 +3002,8 @@ mod tests {
         });
         let current = ctx.session_id.to_string();
         assert!(
-            flags.iter().any(
-                |(session, video)| *session == current
-                    && *video == crate::shot_store::VideoFlag::Failed
-            ),
+            flags.iter().any(|(session, video)| *session == current
+                && *video == crate::shot_store::VideoFlag::Failed),
             "the current session's shot turns failed: {flags:?}"
         );
         assert_eq!(
@@ -3062,8 +3052,32 @@ mod tests {
         let ctx1 = ctx.clone();
         let ctx2 = ctx.clone();
         let (c1_for_task, c2_for_task) = (c1.clone(), c2.clone());
-        let t1 = std::thread::spawn(move || ctx1.attach_shot_video(None, 30, &c1_for_task, Some(1), None, ClipExtras { overlay: None, details: None }));
-        let t2 = std::thread::spawn(move || ctx2.attach_shot_video(None, 30, &c2_for_task, Some(2), None, ClipExtras { overlay: None, details: None }));
+        let t1 = std::thread::spawn(move || {
+            ctx1.attach_shot_video(
+                None,
+                30,
+                &c1_for_task,
+                Some(1),
+                None,
+                ClipExtras {
+                    overlay: None,
+                    details: None,
+                },
+            )
+        });
+        let t2 = std::thread::spawn(move || {
+            ctx2.attach_shot_video(
+                None,
+                30,
+                &c2_for_task,
+                Some(2),
+                None,
+                ClipExtras {
+                    overlay: None,
+                    details: None,
+                },
+            )
+        });
         t1.join().unwrap();
         t2.join().unwrap();
 
@@ -3074,7 +3088,6 @@ mod tests {
         assert!(snap.shot_store[0].angle2.is_some());
         // The temporary downloads are gone: `shots/` holds the only copies.
         assert!(!c1.exists() && !c2.exists());
-
     }
 
     /// The id path does no disk checks at all: the in-memory lists hold
@@ -3131,7 +3144,17 @@ mod tests {
 
         let clip = dir.join("clip.mp4");
         std::fs::write(&clip, b"video").unwrap();
-        let attached = ctx.attach_shot_video(Some(&first), 40, &clip, Some(1), None, ClipExtras { overlay: None, details: None });
+        let attached = ctx.attach_shot_video(
+            Some(&first),
+            40,
+            &clip,
+            Some(1),
+            None,
+            ClipExtras {
+                overlay: None,
+                details: None,
+            },
+        );
         assert_eq!(attached.as_ref(), Some(&first));
         let videos = |id: &str| {
             let store = ctx.snapshot().shot_store;
@@ -3142,7 +3165,20 @@ mod tests {
 
         // Its shot was deleted: the clip must not end up on another one.
         std::fs::write(&clip, b"video").unwrap();
-        assert_eq!(ctx.attach_shot_video(Some("gone"), 40, &clip, Some(1), None, ClipExtras { overlay: None, details: None }), None);
+        assert_eq!(
+            ctx.attach_shot_video(
+                Some("gone"),
+                40,
+                &clip,
+                Some(1),
+                None,
+                ClipExtras {
+                    overlay: None,
+                    details: None
+                }
+            ),
+            None
+        );
         assert!(!clip.exists());
         assert_eq!(videos(&ctx.latest_shot_id().unwrap()), 0);
     }
@@ -3158,7 +3194,12 @@ mod tests {
         ctx.drain_shot_store();
         let first = ctx.latest_shot_id().expect("recorded");
         let created = ctx
-            .read_ui(|ui| ui.shot_store.iter().find(|s| s.id == first).map(|s| s.created_at))
+            .read_ui(|ui| {
+                ui.shot_store
+                    .iter()
+                    .find(|s| s.id == first)
+                    .map(|s| s.created_at)
+            })
             .expect("A stored");
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(created as u64);
         // ...and then shot B: B is the newest shot when the zip lands.
@@ -3185,7 +3226,11 @@ mod tests {
         let b = stored.iter().find(|s| s.id == newest).expect("B stored");
         let zip_name = format!("{first}_impact.zip");
         assert_eq!(a.impact_zip.as_deref(), Some(zip_name.as_str()));
-        assert!(ctx.shots_dir().join(&*ctx.session_id).join(&zip_name).is_file());
+        assert!(ctx
+            .shots_dir()
+            .join(&*ctx.session_id)
+            .join(&zip_name)
+            .is_file());
         assert!(b.impact_zip.is_none(), "the newest shot keeps no zip");
         assert!(!zip.exists(), "the temporary zip is deleted");
 
@@ -3350,14 +3395,20 @@ mod tests {
 
         let check = |shot: &ShotRecord| {
             assert_eq!((shot.club_speed, shot.smash_factor), (90.0, 1.3));
-            assert_eq!((shot.attack_angle, shot.club_path), (Some(-4.48), Some(1.5)));
+            assert_eq!(
+                (shot.attack_angle, shot.club_path),
+                (Some(-4.48), Some(1.5))
+            );
             assert_eq!(shot.ball_speed, 117.3);
         };
         let snap = ctx.snapshot();
         let listed = snap.shot_store.iter().find(|s| s.id == id).unwrap();
         check(&listed.shot);
         check(&snap.shots[2]);
-        assert_eq!((&snap.shots[0], &snap.shots[1]), (&sample_record(2), &relayed));
+        assert_eq!(
+            (&snap.shots[0], &snap.shots[1]),
+            (&sample_record(2), &relayed)
+        );
         let on_disk = shot_store::load_shots(&ctx.shots_dir());
         check(&on_disk.iter().find(|s| s.id == id).unwrap().shot);
         let csv_file = ctx.shots_dir().join(&*ctx.session_id).join("shots.csv");
@@ -3479,9 +3530,7 @@ mod tests {
     }
 
     /// A context whose `shots/` folder has an earlier session with one shot.
-    fn ctx_with_history(
-        tag: &str,
-    ) -> (crate::testdirs::TempDirGuard, SharedContext, PathBuf) {
+    fn ctx_with_history(tag: &str) -> (crate::testdirs::TempDirGuard, SharedContext, PathBuf) {
         let (guard, ctx, dir) = test_ctx(tag);
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let old = StoredShot::new("shot-001700000000-9".into(), at, sample_record(9))
@@ -3514,7 +3563,10 @@ mod tests {
 
         ctx.set_lm_status("DISCONNECTED");
         let state = ctx.snapshot();
-        assert!(state.lm_battery.is_empty(), "stale battery after disconnect");
+        assert!(
+            state.lm_battery.is_empty(),
+            "stale battery after disconnect"
+        );
         assert_eq!(
             state.lm_charging,
             crate::launch_monitor::ChargeState::default()
@@ -3627,7 +3679,17 @@ mod tests {
         assert_eq!(std::fs::read_dir(ctx.shots_dir()).unwrap().count(), 0);
 
         // No clip for a shot that is gone.
-        ctx.attach_shot_video(None, 30, &clip.path, None, None, ClipExtras { overlay: None, details: None });
+        ctx.attach_shot_video(
+            None,
+            30,
+            &clip.path,
+            None,
+            None,
+            ClipExtras {
+                overlay: None,
+                details: None,
+            },
+        );
         assert!(listed(&ctx).is_empty());
     }
 
@@ -3754,24 +3816,59 @@ mod tests {
     fn tournament_source_rules_per_state() {
         use super::ShotSource as S;
         // Off: nothing is refused.
-        for source in [S::LaunchMonitor, S::BuiltInPutting(true), S::BuiltInPutting(false), S::TestShot, S::Relay, S::ExternalPutting] {
-            assert_eq!(tournament_source_rejection(Tournament::Off, source), None, "{source:?}");
+        for source in [
+            S::LaunchMonitor,
+            S::BuiltInPutting(true),
+            S::BuiltInPutting(false),
+            S::TestShot,
+            S::Relay,
+            S::ExternalPutting,
+        ] {
+            assert_eq!(
+                tournament_source_rejection(Tournament::Off, source),
+                None,
+                "{source:?}"
+            );
         }
         // On: only the made-up test shots.
-        assert_eq!(tournament_source_rejection(Tournament::On, S::TestShot),
-            Some("Test shots are off in Tournament Mode. You can turn it off in the settings."));
-        for source in [S::LaunchMonitor, S::BuiltInPutting(true), S::BuiltInPutting(false), S::Relay, S::ExternalPutting] {
-            assert_eq!(tournament_source_rejection(Tournament::On, source), None, "{source:?}");
+        assert_eq!(
+            tournament_source_rejection(Tournament::On, S::TestShot),
+            Some("Test shots are off in Tournament Mode. You can turn it off in the settings.")
+        );
+        for source in [
+            S::LaunchMonitor,
+            S::BuiltInPutting(true),
+            S::BuiltInPutting(false),
+            S::Relay,
+            S::ExternalPutting,
+        ] {
+            assert_eq!(
+                tournament_source_rejection(Tournament::On, source),
+                None,
+                "{source:?}"
+            );
         }
         // Locked: the raw-measurement rules.
-        assert_eq!(tournament_source_rejection(Tournament::Locked, S::LaunchMonitor), None);
-        assert_eq!(tournament_source_rejection(Tournament::Locked, S::BuiltInPutting(true)), None);
-        assert_eq!(tournament_source_rejection(Tournament::Locked, S::BuiltInPutting(false)),
-            Some("Pureplay tournament rounds need the putting speed multiplier at 1.0."));
-        assert_eq!(tournament_source_rejection(Tournament::Locked, S::TestShot),
-            Some("Test shots are off during a Pureplay tournament round."));
-        assert_eq!(tournament_source_rejection(Tournament::Locked, S::Relay),
-            Some("Shots from relay clients are off during a Pureplay tournament round."));
+        assert_eq!(
+            tournament_source_rejection(Tournament::Locked, S::LaunchMonitor),
+            None
+        );
+        assert_eq!(
+            tournament_source_rejection(Tournament::Locked, S::BuiltInPutting(true)),
+            None
+        );
+        assert_eq!(
+            tournament_source_rejection(Tournament::Locked, S::BuiltInPutting(false)),
+            Some("Pureplay tournament rounds need the putting speed multiplier at 1.0.")
+        );
+        assert_eq!(
+            tournament_source_rejection(Tournament::Locked, S::TestShot),
+            Some("Test shots are off during a Pureplay tournament round.")
+        );
+        assert_eq!(
+            tournament_source_rejection(Tournament::Locked, S::Relay),
+            Some("Shots from relay clients are off during a Pureplay tournament round.")
+        );
         assert_eq!(tournament_source_rejection(Tournament::Locked, S::ExternalPutting),
             Some("Pureplay tournament rounds need the built-in putting camera. You can select it in the putting settings."));
     }
@@ -3794,7 +3891,11 @@ mod tests {
             pureplay_source_rejection(S::ExternalPutting),
             Some("External putting is not sent to Pureplay. Select the built-in putting camera in the putting settings.")
         );
-        for source in [S::LaunchMonitor, S::BuiltInPutting(true), S::BuiltInPutting(false)] {
+        for source in [
+            S::LaunchMonitor,
+            S::BuiltInPutting(true),
+            S::BuiltInPutting(false),
+        ] {
             assert_eq!(pureplay_source_rejection(source), None, "{source:?}");
         }
     }
@@ -3871,7 +3972,11 @@ mod tests {
         // Turning the setting off during the round takes effect at its end.
         ctx.update_settings(|s| s.open_connect.tournament_mode = true);
         ctx.refresh_tournament();
-        assert_eq!(ctx.snapshot().tournament, Tournament::Locked, "the round holds it");
+        assert_eq!(
+            ctx.snapshot().tournament,
+            Tournament::Locked,
+            "the round holds it"
+        );
         ctx.tournament_round_ended();
         assert_eq!(ctx.snapshot().tournament, Tournament::On);
 
@@ -3902,7 +4007,6 @@ mod tests {
         ctx.update_settings(|s| s.open_connect.enable_api_relay = false);
         ctx.refresh_relay_unverified();
         assert!(!ctx.snapshot().relay_unverified);
-
     }
 
     /// Repeated refusals stay refused, but are reported at most once per ten

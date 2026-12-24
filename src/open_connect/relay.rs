@@ -396,7 +396,13 @@ impl OpenConnectRelay {
                     {
                         Some(task_handles)
                     } else {
-                        guard.insert(client_id, RelayClient { tx: tx.clone(), task_handles });
+                        guard.insert(
+                            client_id,
+                            RelayClient {
+                                tx: tx.clone(),
+                                task_handles,
+                            },
+                        );
                         None
                     }
                 } else {
@@ -453,7 +459,10 @@ mod tests {
         // The guard is returned first so callers bind it first: it drops
         // last, after the context that uses the folder.
         let guard = crate::testdirs::TempDirGuard::new("relay-test");
-        let relay = OpenConnectRelay::new(SharedContext::new_in_dir(guard.path().to_path_buf(), cmd_tx));
+        let relay = OpenConnectRelay::new(SharedContext::new_in_dir(
+            guard.path().to_path_buf(),
+            cmd_tx,
+        ));
         (guard, relay, cmd_rx)
     }
 

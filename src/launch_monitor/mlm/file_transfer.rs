@@ -511,7 +511,10 @@ impl ChunkLog for PlainChunkLog<'_> {
 
 async fn best_effort_stop(log: &dyn ChunkLog, dealer: &mut CurveDealer, chunk_index: u64) {
     let stop = encode_stop_transfer(chunk_index);
-    log.log(LogLevel::Debug, &format!("FileTransfer: sending stop {stop}"));
+    log.log(
+        LogLevel::Debug,
+        &format!("FileTransfer: sending stop {stop}"),
+    );
     match tokio::time::timeout(STOP_SEND_TIMEOUT, dealer.send(&[stop.as_bytes()])).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => log.log(
@@ -646,12 +649,15 @@ impl ShotClipSource for ZmqClipSource {
         clip: ShotVideoAnnouncement,
         dest: PathBuf,
     ) -> VideoFuture<anyhow::Result<ShotClipDownload>> {
-        let (ctx, ip, ports, log) =
-            (self.ctx.clone(), self.ip.clone(), self.ports, self.log.clone());
+        let (ctx, ip, ports, log) = (
+            self.ctx.clone(),
+            self.ip.clone(),
+            self.ports,
+            self.log.clone(),
+        );
         Box::pin(async move {
             let bytes =
-                download_file(&ctx, log.as_deref(), &ip, &clip.file_name, &dest, ports)
-                    .await?;
+                download_file(&ctx, log.as_deref(), &ip, &clip.file_name, &dest, ports).await?;
             Ok(ShotClipDownload {
                 path: dest,
                 bytes,
@@ -681,27 +687,31 @@ async fn run_download(
         .map(|ip: std::net::IpAddr| SocketAddr::new(ip, ports.data))
         .map_err(|e| TransferError::Protocol(format!("bad device IP {ip}: {e}")))?;
 
-    log.log(LogLevel::Info, &format!(
-        "FileTransfer: started {device_path} from {addr} -> {}",
-        dest.display()
-    ));
+    log.log(
+        LogLevel::Info,
+        &format!(
+            "FileTransfer: started {device_path} from {addr} -> {}",
+            dest.display()
+        ),
+    );
 
-    let server_key = crate::launch_monitor::mlm::bootstrap::fetch_server_seed_on_port(
-        ip,
-        ports.seed,
-    )
-    .await
-    .map_err(|e| TransferError::Key(e.to_string()))?;
+    let server_key =
+        crate::launch_monitor::mlm::bootstrap::fetch_server_seed_on_port(ip, ports.seed)
+            .await
+            .map_err(|e| TransferError::Key(e.to_string()))?;
     let keys = generate_curve_client_pair().map_err(|e| TransferError::Key(e.to_string()))?;
 
     let mut dealer = CurveDealer::connect_with_keys(addr, &server_key, HANDSHAKE_TIMEOUT, keys)
         .await
         .map_err(|e| TransferError::Handshake(e.to_string()))?;
 
-    log.log(LogLevel::Debug, &format!(
-        "FileTransfer: connected to {addr} in {} ms",
-        started.elapsed().as_millis()
-    ));
+    log.log(
+        LogLevel::Debug,
+        &format!(
+            "FileTransfer: connected to {addr} in {} ms",
+            started.elapsed().as_millis()
+        ),
+    );
 
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent)
@@ -719,7 +729,10 @@ async fn run_download(
         .map_err(|e| TransferError::Io(format!("{}: {e}", part_path.display())))?;
 
     let init = encode_init_download(device_path, DOWNLOAD_CHUNK_SIZE);
-    log.log(LogLevel::Debug, &format!("FileTransfer: init request {init}"));
+    log.log(
+        LogLevel::Debug,
+        &format!("FileTransfer: init request {init}"),
+    );
     let transfer_started = Instant::now();
     dealer
         .send(&[init.as_bytes()])
@@ -737,10 +750,9 @@ async fn run_download(
         }
 
         let req = encode_request_chunk(index);
-        dealer
-            .send(&[req.as_bytes()])
-            .await
-            .map_err(|e| TransferError::Interrupted(format!("chunk {index} request failed: {e}")))?;
+        dealer.send(&[req.as_bytes()]).await.map_err(|e| {
+            TransferError::Interrupted(format!("chunk {index} request failed: {e}"))
+        })?;
 
         let limit = match index {
             0 => FIRST_CHUNK_TIMEOUT,
@@ -760,9 +772,13 @@ async fn run_download(
                 let throughput = format_throughput(written, transfer_started.elapsed());
                 log.log(
                     LogLevel::Warning,
-                    &format!("FileTransfer: {device_path} chunk {index} timed out after {throughput}"),
+                    &format!(
+                        "FileTransfer: {device_path} chunk {index} timed out after {throughput}"
+                    ),
                 );
-                return Err(TransferError::Interrupted(format!("chunk {index} timed out")));
+                return Err(TransferError::Interrupted(format!(
+                    "chunk {index} timed out"
+                )));
             }
         };
 
@@ -771,21 +787,29 @@ async fn run_download(
         let (info, blob) = match extract_chunk_parts(&parts) {
             Ok(parsed) => parsed,
             Err(reason) => {
-                log.log(LogLevel::Warning, &format!(
-                    "FileTransfer: unexpected reply to chunk {index} ({} frames): {reason}",
-                    parts.len()
-                ));
+                log.log(
+                    LogLevel::Warning,
+                    &format!(
+                        "FileTransfer: unexpected reply to chunk {index} ({} frames): {reason}",
+                        parts.len()
+                    ),
+                );
                 best_effort_stop(log, &mut dealer, index).await;
-                return Err(TransferError::Interrupted(format!("chunk {index}: {reason}")));
+                return Err(TransferError::Interrupted(format!(
+                    "chunk {index}: {reason}"
+                )));
             }
         };
 
         let outcome = accept_chunk(index, &info, blob);
         if let ChunkOutcome::Abort(reason) = outcome {
-            log.log(LogLevel::Warning, &format!(
-                "FileTransfer: rejected chunk {index} ({info:?}, {} blob bytes)",
-                blob.len()
-            ));
+            log.log(
+                LogLevel::Warning,
+                &format!(
+                    "FileTransfer: rejected chunk {index} ({info:?}, {} blob bytes)",
+                    blob.len()
+                ),
+            );
             best_effort_stop(log, &mut dealer, index).await;
             return Err(TransferError::Interrupted(reason));
         }
@@ -805,17 +829,23 @@ async fn run_download(
             .map_err(|e| TransferError::Io(e.to_string()))?;
         written = next_written;
         if index == 0 {
-            log.log(LogLevel::Debug, &format!(
-                "FileTransfer: first reply {info:?}, {} blob bytes, after {} ms",
-                blob.len(),
-                transfer_started.elapsed().as_millis()
-            ));
+            log.log(
+                LogLevel::Debug,
+                &format!(
+                    "FileTransfer: first reply {info:?}, {} blob bytes, after {} ms",
+                    blob.len(),
+                    transfer_started.elapsed().as_millis()
+                ),
+            );
         }
-        log.log(LogLevel::Trace, &format!(
-            "FileTransfer: chunk {index} ok, {} bytes, {written} total, last={}",
-            blob.len(),
-            info.last_chunk
-        ));
+        log.log(
+            LogLevel::Trace,
+            &format!(
+                "FileTransfer: chunk {index} ok, {} bytes, {written} total, last={}",
+                blob.len(),
+                info.last_chunk
+            ),
+        );
 
         if outcome == ChunkOutcome::Finish {
             best_effort_stop(log, &mut dealer, index).await;
@@ -842,20 +872,29 @@ async fn run_download(
     temp_guard.disarm();
 
     if written == 0 {
-        log.log(LogLevel::Warning, &format!("FileTransfer: {device_path} is empty (0 bytes)"));
+        log.log(
+            LogLevel::Warning,
+            &format!("FileTransfer: {device_path} is empty (0 bytes)"),
+        );
     }
     let transfer_elapsed = transfer_started.elapsed();
     let throughput = format_throughput(written, transfer_elapsed);
-    log.log(LogLevel::Debug, &format!(
-        "FileTransfer: {} chunks, transfer {} ms, total {} ms",
-        index + 1,
-        transfer_elapsed.as_millis(),
-        started.elapsed().as_millis()
-    ));
-    log.log(LogLevel::Info, &format!(
-        "FileTransfer: completed {device_path} -> {} ({written} bytes, {throughput})",
-        dest.display()
-    ));
+    log.log(
+        LogLevel::Debug,
+        &format!(
+            "FileTransfer: {} chunks, transfer {} ms, total {} ms",
+            index + 1,
+            transfer_elapsed.as_millis(),
+            started.elapsed().as_millis()
+        ),
+    );
+    log.log(
+        LogLevel::Info,
+        &format!(
+            "FileTransfer: completed {device_path} -> {} ({written} bytes, {throughput})",
+            dest.display()
+        ),
+    );
     Ok(written)
 }
 

@@ -52,9 +52,7 @@ pub fn merge(mf: &[KnownCamera], dshow: &[KnownCamera]) -> Vec<MergedCamera> {
         })
         .collect();
     for device in dshow {
-        let listed = mf
-            .iter()
-            .any(|camera| same_device(camera, device));
+        let listed = mf.iter().any(|camera| same_device(camera, device));
         if !listed {
             out.push(MergedCamera {
                 name: device.name.clone(),
@@ -107,7 +105,10 @@ mod tests {
     #[test]
     fn the_path_comparison_ignores_case_and_whitespace() {
         let mf = [camera("Anything", Some("\\\\?\\USB#vid_ABCD&pid_1234"))];
-        let dshow = [camera("Something else", Some(" \\\\?\\usb#vid_abcd&pid_1234 "))];
+        let dshow = [camera(
+            "Something else",
+            Some(" \\\\?\\usb#vid_abcd&pid_1234 "),
+        )];
         let merged = merge(&mf, &dshow);
         assert_eq!(merged.len(), 1, "the same symbolic link is the same device");
     }
@@ -133,9 +134,12 @@ mod tests {
         let dshow = [camera("Web Cam", Some("\\\\?\\usb#vid_2222"))];
         let merged = merge(&mf, &dshow);
         assert_eq!(merged.len(), 2, "two devices, however alike they are named");
-        assert_eq!(merged[1].source, Source::DirectShow {
-            path: "\\\\?\\usb#vid_2222".to_string()
-        });
+        assert_eq!(
+            merged[1].source,
+            Source::DirectShow {
+                path: "\\\\?\\usb#vid_2222".to_string()
+            }
+        );
     }
 
     #[test]
@@ -175,10 +179,7 @@ mod tests {
 
     #[test]
     fn the_mf_order_does_not_move_and_empty_lists_merge() {
-        let mf = [
-            camera("A", Some("\\\\?\\a")),
-            camera("B", Some("\\\\?\\b")),
-        ];
+        let mf = [camera("A", Some("\\\\?\\a")), camera("B", Some("\\\\?\\b"))];
         let dshow = [camera("C", Some("\\\\?\\c"))];
         let merged = merge(&mf, &dshow);
         let names: Vec<&str> = merged.iter().map(|m| m.name.as_str()).collect();

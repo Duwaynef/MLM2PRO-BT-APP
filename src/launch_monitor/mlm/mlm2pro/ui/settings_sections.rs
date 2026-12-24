@@ -5,6 +5,7 @@ use super::usb_bridge_prompt;
 use super::Mlm2ProPanel;
 use crate::launch_monitor::mlm::fw6;
 use crate::launch_monitor::mlm::v3::V3Identity;
+use crate::launch_monitor::mlm::wifi_fields::{WifiFieldsSpec, PHRASE_FIELD, SSID_FIELD};
 use crate::launch_monitor::mlm2pro::settings::{BallType, Mlm2ProSettings};
 use crate::launch_monitor::mlm2pro::{ConnectionMode, Mlm2ProCommand, Mlm2ProView, WifiMode};
 use crate::launch_monitor::{
@@ -12,7 +13,6 @@ use crate::launch_monitor::{
     WifiJoinInput,
 };
 use crate::settings::{write_path, AppSettings};
-use crate::launch_monitor::mlm::wifi_fields::{WifiFieldsSpec, PHRASE_FIELD, SSID_FIELD};
 use crate::ui::form::{
     self, check_row, combo, note, read_only_field, record_undo, restore_in, setting_row,
     two_columns,
@@ -172,7 +172,10 @@ fn wifi_mode_selector(
     setting_row(ui, "Wi-Fi Mode:", |ui| {
         combo(ui, "mlm2pro_wifi_mode", &label, form::MENU_WIDTH, |ui| {
             for candidate in WifiMode::ALL {
-                if ui.selectable_value(&mut selected, candidate, candidate.label()).changed() {
+                if ui
+                    .selectable_value(&mut selected, candidate, candidate.label())
+                    .changed()
+                {
                     picked = true;
                 }
             }
@@ -209,8 +212,7 @@ impl Mlm2ProPanel {
         let device = cx.state.mlm2pro();
         // Direct Connect replaces the home-Wi-Fi flow: the unit runs its own
         // hotspot, so the saved join data is neither needed nor sent.
-        let direct_ap =
-            draft.monitors.mlm2pro.native_wifi.wifi_mode == WifiMode::DirectAp;
+        let direct_ap = draft.monitors.mlm2pro.native_wifi.wifi_mode == WifiMode::DirectAp;
         let mut payload = (draft, edit);
         let mut dirty_l = false;
         let mut dirty_r = false;
@@ -225,8 +227,7 @@ impl Mlm2ProPanel {
                     &mut draft.monitors.mlm2pro.native_wifi.wifi_mode,
                     edit,
                 );
-                let direct_ap =
-                    draft.monitors.mlm2pro.native_wifi.wifi_mode == WifiMode::DirectAp;
+                let direct_ap = draft.monitors.mlm2pro.native_wifi.wifi_mode == WifiMode::DirectAp;
                 if direct_ap {
                     self.direct_ap_hotspot(left, cx);
                 }
@@ -267,10 +268,10 @@ impl Mlm2ProPanel {
                     left.add_space(4.0);
                     setting_row(left, "", |ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        if !cx.state.monitor_capabilities.wifi_provisioning {
-                            return;
-                        }
-                        if ui
+                            if !cx.state.monitor_capabilities.wifi_provisioning {
+                                return;
+                            }
+                            if ui
                             .button("Send Wi-Fi to MLM2PRO")
                             .on_hover_text(
                                 "Send your Wi-Fi network name and password to the MLM2PRO over \
@@ -366,7 +367,10 @@ impl Mlm2ProPanel {
                 } else {
                     &device.native_wifi_ip
                 };
-                note(right, &format!("Firmware: {fw_disp} | IP Address: {ip_disp}"));
+                note(
+                    right,
+                    &format!("Firmware: {fw_disp} | IP Address: {ip_disp}"),
+                );
                 setting_row(right, "", |ui| {
                     if device.native_rhost_connected {
                         theme::pill(ui, "Wi-Fi Connected", theme::good(ui.ctx()));
@@ -419,9 +423,7 @@ impl Mlm2ProPanel {
             ui.add_space(4.0);
             if ui
                 .button("USB Bridge Setup...")
-                .on_hover_text(
-                    "Choose how this computer provides the MLM2PRO's USB network link",
-                )
+                .on_hover_text("Choose how this computer provides the MLM2PRO's USB network link")
                 .clicked()
             {
                 self.usb_bridge_prompt.get_or_insert_default();
@@ -443,7 +445,8 @@ impl Mlm2ProPanel {
         if !state.direct_ap_status.is_empty() {
             ui.small(&state.direct_ap_status);
         }
-        let Some(ssid) = (!state.direct_ap_ssid.is_empty()).then_some(state.direct_ap_ssid.as_str())
+        let Some(ssid) =
+            (!state.direct_ap_ssid.is_empty()).then_some(state.direct_ap_ssid.as_str())
         else {
             // Not read yet: the app asks the unit for it while connecting.
             ui.label(
@@ -522,7 +525,8 @@ impl Mlm2ProPanel {
                             )
                             .clicked()
                         {
-                            cx.ctx.send(MonitorCommand::from(Mlm2ProCommand::TestWebApi));
+                            cx.ctx
+                                .send(MonitorCommand::from(Mlm2ProCommand::TestWebApi));
                         }
                     });
                 }

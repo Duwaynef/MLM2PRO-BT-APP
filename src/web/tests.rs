@@ -21,12 +21,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 /// Poll a video URL until the background worker has it ready (not 503).
 async fn wait_video_ready(client: &reqwest::Client, cookie: &str, url: &str) -> reqwest::Response {
     for _ in 0..400 {
-        let response = client
-            .get(url)
-            .header(COOKIE, cookie)
-            .send()
-            .await
-            .unwrap();
+        let response = client.get(url).header(COOKIE, cookie).send().await.unwrap();
         if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
             return response;
         }
@@ -106,10 +101,7 @@ fn context(
     (ctx, rx, guard)
 }
 
-async fn start_harness(
-    tag: &str,
-    header_timeout: Duration,
-) -> Harness {
+async fn start_harness(tag: &str, header_timeout: Duration) -> Harness {
     let (ctx, rx, guard) = context(tag);
     harness_from(ctx, rx, guard, header_timeout).await
 }
@@ -251,7 +243,11 @@ async fn wrong_codes_are_rate_limited() {
     let harness = start_harness("rate", Duration::from_secs(5)).await;
     let client = client();
     let code = harness.runtime.pairing_code_for_section().unwrap();
-    let wrong = if code == "00000000" { "11111111" } else { "00000000" };
+    let wrong = if code == "00000000" {
+        "11111111"
+    } else {
+        "00000000"
+    };
     for _ in 0..5 {
         let response = client
             .post(harness.url("/api/pair"))
@@ -315,7 +311,10 @@ async fn host_and_origin_are_checked() {
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong_type.status(), reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        wrong_type.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 
@@ -335,12 +334,7 @@ async fn number_writes_land_and_side_effects_go_through_the_same_functions() {
             .header(ORIGIN, &base)
             .json(&payload)
     };
-    let before = harness
-        .ctx
-        .get_settings()
-        .putting
-        .native_putting
-        .hsv_min;
+    let before = harness.ctx.get_settings().putting.native_putting.hsv_min;
     assert_eq!(
         post(serde_json::json!({
             "action": "setSetting", "id": "popupLinger", "value": { "number": 10.0 }
@@ -404,10 +398,34 @@ async fn every_action_and_refusal_follows_desktop_state() {
     };
 
     // Simulator: idle can connect; the other buttons wait for their phase.
-    assert_eq!(post(serde_json::json!({ "action": "simulatorConnect" })).send().await.unwrap().status(), 200);
-    assert!(matches!(harness.rx.try_recv(), Ok(BackendCommand::ConnectGsPro)));
-    assert_eq!(post(serde_json::json!({ "action": "simulatorCancel" })).send().await.unwrap().status(), 409);
-    assert_eq!(post(serde_json::json!({ "action": "simulatorDisconnect" })).send().await.unwrap().status(), 409);
+    assert_eq!(
+        post(serde_json::json!({ "action": "simulatorConnect" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(matches!(
+        harness.rx.try_recv(),
+        Ok(BackendCommand::ConnectGsPro)
+    ));
+    assert_eq!(
+        post(serde_json::json!({ "action": "simulatorCancel" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        post(serde_json::json!({ "action": "simulatorDisconnect" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
 
     harness.ctx.update_ui(|ui| {
         ui.simulator_link = SimulatorLink {
@@ -422,24 +440,61 @@ async fn every_action_and_refusal_follows_desktop_state() {
             owner_pid: 0,
         }];
     });
-    assert_eq!(post(serde_json::json!({ "action": "simulatorChoose", "index": 9 })).send().await.unwrap().status(), 409);
-    assert_eq!(post(serde_json::json!({ "action": "simulatorChoose", "index": 0 })).send().await.unwrap().status(), 200);
-    assert!(matches!(harness.rx.try_recv(), Ok(BackendCommand::CancelSimulatorChoice | BackendCommand::ChooseSimulator(_))));
+    assert_eq!(
+        post(serde_json::json!({ "action": "simulatorChoose", "index": 9 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        post(serde_json::json!({ "action": "simulatorChoose", "index": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(matches!(
+        harness.rx.try_recv(),
+        Ok(BackendCommand::CancelSimulatorChoice | BackendCommand::ChooseSimulator(_))
+    ));
 
     harness.ctx.update_ui(|ui| {
         ui.simulator_link.phase = SimulatorPhase::Connected;
     });
-    assert_eq!(post(serde_json::json!({ "action": "simulatorDisconnect" })).send().await.unwrap().status(), 200);
-    assert!(matches!(harness.rx.try_recv(), Ok(BackendCommand::DisconnectGsPro)));
+    assert_eq!(
+        post(serde_json::json!({ "action": "simulatorDisconnect" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(matches!(
+        harness.rx.try_recv(),
+        Ok(BackendCommand::DisconnectGsPro)
+    ));
 
     // Launch monitor: the generic buttons go through the backend command path.
     for (action, expected) in [
         ("monitorConnect", MonitorCommand::Connect),
         ("monitorDisconnect", MonitorCommand::Disconnect),
-        ("monitorArm", MonitorCommand::Arm(crate::launch_monitor::ArmIntent::User)),
+        (
+            "monitorArm",
+            MonitorCommand::Arm(crate::launch_monitor::ArmIntent::User),
+        ),
         ("monitorDisarm", MonitorCommand::Disarm),
     ] {
-        assert_eq!(post(serde_json::json!({ "action": action })).send().await.unwrap().status(), 200);
+        assert_eq!(
+            post(serde_json::json!({ "action": action }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
         let command = harness.rx.try_recv().unwrap();
         assert!(
             matches!(command, BackendCommand::Monitor(ref cmd) if format!("{cmd:?}") == format!("{expected:?}")),
@@ -448,13 +503,26 @@ async fn every_action_and_refusal_follows_desktop_state() {
     }
 
     // Settings go through the table: one write by id, validated by the row.
-    assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "nope", "value": { "text": "x" } })).send().await.unwrap().status(), 400);
+    assert_eq!(
+        post(serde_json::json!({ "action": "setSetting", "id": "nope", "value": { "text": "x" } }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     // Custom is on the page now, with its address and port rows behind HTTPS.
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "simulator", "value": { "text": "Custom" } })).send().await.unwrap().status(), 200);
-    assert_eq!(harness.ctx.get_settings().open_connect.simulator, Simulator::Custom);
+    assert_eq!(
+        harness.ctx.get_settings().open_connect.simulator,
+        Simulator::Custom
+    );
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "simulator", "value": { "text": "Neon" } })).send().await.unwrap().status(), 400);
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "simulator", "value": { "text": "GsPro" } })).send().await.unwrap().status(), 200);
-    assert_eq!(harness.ctx.get_settings().open_connect.simulator, Simulator::GsPro);
+    assert_eq!(
+        harness.ctx.get_settings().open_connect.simulator,
+        Simulator::GsPro
+    );
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "autoConnect", "value": { "bool": false } })).send().await.unwrap().status(), 200);
     assert!(!harness.ctx.get_settings().open_connect.auto_connect);
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "tournamentMode", "value": { "bool": false } })).send().await.unwrap().status(), 200);
@@ -468,15 +536,35 @@ async fn every_action_and_refusal_follows_desktop_state() {
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "sgoSpin", "value": { "text": "Measured" } })).send().await.unwrap().status(), 409);
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "mlm2proTracking", "value": { "text": "Outdoor" } })).send().await.unwrap().status(), 409);
     harness.ctx.update_settings(|s| {
-        s.monitors.mlm2pro.connection_mode = crate::launch_monitor::mlm2pro::ConnectionMode::NativeWifi;
+        s.monitors.mlm2pro.connection_mode =
+            crate::launch_monitor::mlm2pro::ConnectionMode::NativeWifi;
     });
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "mlm2proTracking", "value": { "text": "Outdoor" } })).send().await.unwrap().status(), 200);
-    assert_eq!(harness.ctx.get_settings().monitors.mlm2pro.native_wifi.algo_mode, 1);
+    assert_eq!(
+        harness
+            .ctx
+            .get_settings()
+            .monitors
+            .mlm2pro
+            .native_wifi
+            .algo_mode,
+        1
+    );
     // The Rapsodo Model row: the app's own list, stored under its own name.
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "rapsodoModel", "value": { "text": "Nope" } })).send().await.unwrap().status(), 400);
     assert_eq!(post(serde_json::json!({ "action": "setSetting", "id": "rapsodoModel", "value": { "text": "Mlm2xPro" } })).send().await.unwrap().status(), 200);
-    assert_eq!(harness.ctx.get_settings().monitors.rapsodo_model, crate::settings::RapsodoModel::Mlm2xPro);
-    assert_eq!(post(serde_json::json!({ "action": "notAnAction" })).send().await.unwrap().status(), 400);
+    assert_eq!(
+        harness.ctx.get_settings().monitors.rapsodo_model,
+        crate::settings::RapsodoModel::Mlm2xPro
+    );
+    assert_eq!(
+        post(serde_json::json!({ "action": "notAnAction" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 
@@ -505,7 +593,10 @@ async fn tablet_settings_reach_the_desktop_draft_and_back() {
     let diff = crate::settings::undo_diff(&new, &old);
     assert_eq!(
         diff,
-        vec![("/OpenConnect/AutoConnect".to_string(), serde_json::json!(false))]
+        vec![(
+            "/OpenConnect/AutoConnect".to_string(),
+            serde_json::json!(false)
+        )]
     );
 
     // A dirty desktop draft takes the outside change without losing its own.
@@ -530,7 +621,10 @@ async fn tablet_settings_reach_the_desktop_draft_and_back() {
         .flat_map(|section| &section.fields)
         .find(|field| field.id == "mlm2proBall")
         .expect("ball field");
-    assert_eq!(ball.value, Some(super::dto::FieldValue::Text("Range".into())));
+    assert_eq!(
+        ball.value,
+        Some(super::dto::FieldValue::Text("Range".into()))
+    );
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 
@@ -730,8 +824,7 @@ async fn dto_never_carries_made_up_secrets() {
     assert!(text.contains("MLM2PRO"));
     // The settings model on its own keeps the same promise: over plain HTTP
     // the HTTPS-only rows carry no value, and nothing excluded is a row.
-    let settings_text =
-        serde_json::to_string(&super::dto::settings_snapshot(&ctx, false)).unwrap();
+    let settings_text = serde_json::to_string(&super::dto::settings_snapshot(&ctx, false)).unwrap();
     for secret in [
         "WIFI-SSID-SECRET",
         "WIFI-PASS-SECRET",
@@ -766,7 +859,10 @@ async fn the_appearance_table_carries_every_theme_at_every_level() {
     let levels: Vec<&str> = appearance.levels.iter().map(|l| l.id).collect();
     assert_eq!(
         levels,
-        ContrastLevel::ALL.iter().map(|l| l.name()).collect::<Vec<_>>()
+        ContrastLevel::ALL
+            .iter()
+            .map(|l| l.name())
+            .collect::<Vec<_>>()
     );
     // Every built-in theme, dark and light, at every level: the very
     // palettes the desktop paints for the same choice.
@@ -776,8 +872,9 @@ async fn the_appearance_table_carries_every_theme_at_every_level() {
         assert_eq!(entry.label, theme.name());
         assert_eq!(entry.dark.len(), ContrastLevel::ALL.len());
         assert_eq!(entry.light.len(), ContrastLevel::ALL.len());
-        for (level, (dark, light)) in
-            ContrastLevel::ALL.iter().zip(entry.dark.iter().zip(&entry.light))
+        for (level, (dark, light)) in ContrastLevel::ALL
+            .iter()
+            .zip(entry.dark.iter().zip(&entry.light))
         {
             assert_eq!(
                 *dark,
@@ -892,8 +989,7 @@ async fn the_device_look_falls_back_and_auto_follows_the_device() {
         ))
     );
     // Auto on a device that reports prefers-contrast: more: Enhanced.
-    let (_, _, level) =
-        mirrored_resolve(&appearance, "pc", "dark", "auto", true).unwrap();
+    let (_, _, level) = mirrored_resolve(&appearance, "pc", "dark", "auto", true).unwrap();
     assert_eq!(level, "Enhanced");
     // A picked level ignores the preference and the computer both.
     let (palette, dark, level) =
@@ -902,11 +998,7 @@ async fn the_device_look_falls_back_and_auto_follows_the_device() {
     assert!(!dark);
     assert_eq!(
         palette,
-        super::dto::palette_dto(&Palette::new(
-            AppTheme::Fairway,
-            false,
-            ContrastLevel::High
-        ))
+        super::dto::palette_dto(&Palette::new(AppTheme::Fairway, false, ContrastLevel::High))
     );
     // The built-in theme's own dark or light choice.
     let (palette, dark, _) =
@@ -936,14 +1028,17 @@ async fn the_device_look_falls_back_and_auto_follows_the_device() {
         ))
     );
     // A level the read model no longer carries falls back to Auto.
-    let (_, _, level) =
-        mirrored_resolve(&appearance, "pc", "dark", "Ultra", false).unwrap();
+    let (_, _, level) = mirrored_resolve(&appearance, "pc", "dark", "Ultra", false).unwrap();
     assert_eq!(level, "Standard");
     // A custom slot, by its name, at any level.
     let (palette, _, level) =
         mirrored_resolve(&appearance, "Custom1", "dark", "Softer", false).unwrap();
     assert_eq!(level, "Softer");
-    let colors = settings.application_settings.custom_theme(0).unwrap().base_colors();
+    let colors = settings
+        .application_settings
+        .custom_theme(0)
+        .unwrap()
+        .base_colors();
     assert_eq!(
         palette,
         super::dto::palette_dto(&Palette::from_custom(&colors, ContrastLevel::Softer))
@@ -984,7 +1079,10 @@ fn the_test_shot_button_is_offered_only_when_test_shots_are_allowed() {
     };
     // Tournament Mode is on by default (also after updating), so the button
     // starts hidden and comes back with the round.
-    assert!(!allowed(), "on by default: Tournament Mode hides the button");
+    assert!(
+        !allowed(),
+        "on by default: Tournament Mode hides the button"
+    );
     ctx.update_ui(|ui| ui.tournament = Tournament::Off);
     assert!(allowed(), "off: the button is offered");
     ctx.update_ui(|ui| ui.tournament = Tournament::On);
@@ -1056,9 +1154,16 @@ async fn video_ranges_and_traversal_are_safe() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1), None)
-        .unwrap()
-        .expect("clip attached");
+    shot_store::attach_shot_video(
+        &harness.ctx.shots_dir(),
+        &mut stored,
+        10,
+        &clip,
+        Some(1),
+        None,
+    )
+    .unwrap()
+    .expect("clip attached");
     harness.ctx.load_shot_store();
     let client = client();
     let cookie = pair(&harness).await;
@@ -1118,7 +1223,10 @@ async fn video_ranges_and_traversal_are_safe() {
         .unwrap();
     assert_eq!(traversal.status(), reqwest::StatusCode::BAD_REQUEST);
     let service = video::VideoService::new(harness.ctx.clone());
-    assert!(matches!(service.prepare("..", 1, false).await, video::Clip::Failed(_)));
+    assert!(matches!(
+        service.prepare("..", 1, false).await,
+        video::Clip::Failed(_)
+    ));
     let _ = std::fs::remove_file(&clip);
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
@@ -1138,9 +1246,16 @@ async fn incomplete_clip_is_never_ready() {
     // A zero-length "clip" (as a still-being-written file would be).
     let empty = harness.dir.join("empty.mp4");
     std::fs::write(&empty, []).unwrap();
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &empty, Some(1), None)
-        .unwrap()
-        .expect("attached");
+    shot_store::attach_shot_video(
+        &harness.ctx.shots_dir(),
+        &mut stored,
+        10,
+        &empty,
+        Some(1),
+        None,
+    )
+    .unwrap()
+    .expect("attached");
     harness.ctx.load_shot_store();
     assert!(
         matches!(
@@ -1176,9 +1291,16 @@ async fn incomplete_clip_is_never_ready() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(3),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut partial, 10, &junk, Some(1), None)
-        .unwrap()
-        .expect("attached");
+    shot_store::attach_shot_video(
+        &harness.ctx.shots_dir(),
+        &mut partial,
+        10,
+        &junk,
+        Some(1),
+        None,
+    )
+    .unwrap()
+    .expect("attached");
     harness.ctx.load_shot_store();
     let mut saw_preparing = false;
     for _ in 0..200 {
@@ -1217,9 +1339,16 @@ async fn timeout_failure_offers_one_manual_retry() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 15, &clip, Some(1), None)
-        .unwrap()
-        .expect("clip attached");
+    shot_store::attach_shot_video(
+        &harness.ctx.shots_dir(),
+        &mut stored,
+        15,
+        &clip,
+        Some(1),
+        None,
+    )
+    .unwrap()
+    .expect("clip attached");
     harness.ctx.load_shot_store();
     // Force every conversion to run out of time, and keep the first-request
     // wait shorter than anything: this test pins the queued-then-timed-out
@@ -1296,7 +1425,13 @@ async fn the_first_request_answers_a_clip_that_needs_no_re_encode() {
         .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
         .arg("testsrc2=size=320x240:rate=15:duration=1")
         .args([
-            "-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-movflags",
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p",
+            "-tag:v",
+            "hvc1",
+            "-movflags",
             "+faststart",
         ])
         .arg(&swing)
@@ -1310,9 +1445,16 @@ async fn the_first_request_answers_a_clip_that_needs_no_re_encode() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &swing, Some(1), None)
-        .unwrap()
-        .expect("clip attached");
+    shot_store::attach_shot_video(
+        &harness.ctx.shots_dir(),
+        &mut stored,
+        10,
+        &swing,
+        Some(1),
+        None,
+    )
+    .unwrap()
+    .expect("clip attached");
     harness.ctx.load_shot_store();
 
     // The first request, on a device that asked for HEVC: Ready at once.
@@ -1336,9 +1478,16 @@ async fn the_first_request_answers_a_clip_that_needs_no_re_encode() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(2),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut convert, 10, &swing, Some(1), None)
-        .unwrap()
-        .expect("clip attached");
+    shot_store::attach_shot_video(
+        &harness.ctx.shots_dir(),
+        &mut convert,
+        10,
+        &swing,
+        Some(1),
+        None,
+    )
+    .unwrap()
+    .expect("clip attached");
     harness.ctx.load_shot_store();
     harness.videos.set_first_answer(Duration::from_millis(1));
     assert!(
@@ -1375,7 +1524,11 @@ async fn shared_snapshot_is_built_once_per_change_with_500_shots() {
         let _ = app.current_snapshot();
     }
     let idle = start.elapsed();
-    assert_eq!(app.snapshots_built(), 1, "no rebuild while state is unchanged");
+    assert_eq!(
+        app.snapshots_built(),
+        1,
+        "no rebuild while state is unchanged"
+    );
 
     // A state change rebuilds exactly once more.
     ctx.update_settings(|s| s.open_connect.gs_pro_port = 1235);
@@ -1440,8 +1593,7 @@ fn the_three_status_bars_carry_the_shared_table_s_words_and_tones() {
     // The same words the desktop banners take from the same table.
     assert_eq!(
         json["monitor"]["status"],
-        crate::status::MonitorBar::from(Some(MonitorLinkState::Connecting), false, false)
-            .phrase()
+        crate::status::MonitorBar::from(Some(MonitorLinkState::Connecting), false, false).phrase()
     );
     assert_eq!(
         json["simulator"]["status"],
@@ -1512,7 +1664,9 @@ fn the_release_fetch_survives_the_page_going_away() {
         "the action fetch passes keepalive through to fetch"
     );
     assert!(
-        js.contains(r#"action({ action: "remoteRelease", card: held, slot: remoteSlotName() }, true, true)"#),
+        js.contains(
+            r#"action({ action: "remoteRelease", card: held, slot: remoteSlotName() }, true, true)"#
+        ),
         "the remote release is sent with keepalive"
     );
 }
@@ -1588,10 +1742,7 @@ async fn state_response_is_no_store() {
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        response.headers().get("cache-control").unwrap(),
-        "no-store"
-    );
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 
@@ -1600,8 +1751,7 @@ async fn state_response_is_no_store() {
 #[tokio::test]
 async fn parallel_range_requests_probe_once_and_serve_all_206() {
     let harness = start_harness("video-par", Duration::from_secs(5)).await;
-    let Some(clip) =
-        crate::video::clip_tests::sample_clip(&harness.dir, "web-par", "64x64", 5, 10)
+    let Some(clip) = crate::video::clip_tests::sample_clip(&harness.dir, "web-par", "64x64", 5, 10)
     else {
         eprintln!("skipped: no ffmpeg for the sample clip");
         return;
@@ -1611,9 +1761,16 @@ async fn parallel_range_requests_probe_once_and_serve_all_206() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1), None)
-        .unwrap()
-        .expect("clip attached");
+    shot_store::attach_shot_video(
+        &harness.ctx.shots_dir(),
+        &mut stored,
+        10,
+        &clip,
+        Some(1),
+        None,
+    )
+    .unwrap()
+    .expect("clip attached");
     harness.ctx.load_shot_store();
     let client = client();
     let cookie = pair(&harness).await;
@@ -1676,7 +1833,9 @@ async fn two_tablets_get_events_and_forgetting_closes_them() {
 
     // The banner's words come from the typed link now, so the state move
     // that makes a patch is the link's, not the driver's free text.
-    harness.ctx.update_ui(|ui| ui.monitor_link = Some(MonitorLinkState::Connected));
+    harness
+        .ctx
+        .update_ui(|ui| ui.monitor_link = Some(MonitorLinkState::Connected));
     harness.ctx.set_lm_status("CONNECTED, READY");
     let patch = read_sse_until(&mut first_stream, "event: patch").await;
     assert!(patch.contains("event: patch"), "{patch}");
@@ -1684,17 +1843,14 @@ async fn two_tablets_get_events_and_forgetting_closes_them() {
 
     assert_eq!(harness.runtime.forget_all(), 2);
     for stream in [&mut first_stream, &mut second_stream] {
-        let closed = tokio::time::timeout(
-            Duration::from_secs(3),
-            async {
-                loop {
-                    match stream.chunk().await {
-                        Ok(Some(_)) => continue,
-                        _ => return,
-                    }
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match stream.chunk().await {
+                    Ok(Some(_)) => continue,
+                    _ => return,
                 }
-            },
-        )
+            }
+        })
         .await;
         assert!(closed.is_ok(), "SSE stream did not close after Forget All");
     }
@@ -1718,7 +1874,11 @@ async fn event_streams_are_capped_and_a_reloaded_page_frees_its_slot() {
             .send()
             .await
             .unwrap();
-        assert_eq!(s.status(), reqwest::StatusCode::OK, "stream should open while under the cap");
+        assert_eq!(
+            s.status(),
+            reqwest::StatusCode::OK,
+            "stream should open while under the cap"
+        );
         streams.push(s);
     }
     // The next one is refused with 503.
@@ -1764,21 +1924,19 @@ async fn server_lifecycle_follows_settings_and_reports_taken_ports() {
     let client = client();
     // The old listener closes when its task is aborted, which takes a scheduling
     // round, so poll briefly with a raw socket rather than assume it is instant.
-    let closed = |port: u16| {
-        async move {
-            for _ in 0..100 {
-                let probe = tokio::time::timeout(
-                    Duration::from_millis(200),
-                    tokio::net::TcpStream::connect(("127.0.0.1", port)),
-                )
-                .await;
-                if !matches!(probe, Ok(Ok(_))) {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+    let closed = |port: u16| async move {
+        for _ in 0..100 {
+            let probe = tokio::time::timeout(
+                Duration::from_millis(200),
+                tokio::net::TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await;
+            if !matches!(probe, Ok(Ok(_))) {
+                return true;
             }
-            false
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        false
     };
     let mut manager = WebManager::with_bind_ip(ctx.clone(), Some(IpAddr::from([127, 0, 0, 1])));
     let first_port = free();
@@ -1789,7 +1947,12 @@ async fn server_lifecycle_follows_settings_and_reports_taken_ports() {
     assert!(manager.sync().is_none());
     assert_eq!(manager.bound_port(), Some(first_port));
     assert_eq!(
-        client.get(format!("http://127.0.0.1:{first_port}/")).send().await.unwrap().status(),
+        client
+            .get(format!("http://127.0.0.1:{first_port}/"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         reqwest::StatusCode::OK
     );
 
@@ -1799,7 +1962,12 @@ async fn server_lifecycle_follows_settings_and_reports_taken_ports() {
     assert_eq!(manager.bound_port(), Some(second_port));
     assert!(closed(first_port).await, "the old port stayed open");
     assert_eq!(
-        client.get(format!("http://127.0.0.1:{second_port}/")).send().await.unwrap().status(),
+        client
+            .get(format!("http://127.0.0.1:{second_port}/"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         reqwest::StatusCode::OK
     );
 
@@ -1827,8 +1995,7 @@ async fn server_lifecycle_follows_settings_and_reports_taken_ports() {
 async fn stopping_closes_authenticated_streams() {
     let (ctx, _rx, _guard) = context("stop-streams");
     let dir = _guard.path().to_path_buf();
-    let mut manager =
-        WebManager::with_bind_ip(ctx.clone(), Some(IpAddr::from([127, 0, 0, 1])));
+    let mut manager = WebManager::with_bind_ip(ctx.clone(), Some(IpAddr::from([127, 0, 0, 1])));
     ctx.update_settings(|s| {
         s.web.enabled = true;
         s.web.port = 0;
@@ -1857,8 +2024,7 @@ async fn stopping_closes_authenticated_streams() {
 async fn forget_all_closes_every_devices_stream() {
     let (ctx, _rx, _guard) = context("forget-streams");
     let dir = _guard.path().to_path_buf();
-    let mut manager =
-        WebManager::with_bind_ip(ctx.clone(), Some(IpAddr::from([127, 0, 0, 1])));
+    let mut manager = WebManager::with_bind_ip(ctx.clone(), Some(IpAddr::from([127, 0, 0, 1])));
     ctx.update_settings(|s| {
         s.web.enabled = true;
         s.web.port = 0;
@@ -2004,16 +2170,16 @@ async fn the_heartbeat_is_an_event_the_page_can_see() {
 #[tokio::test]
 async fn slow_and_broken_clients_cannot_stall_the_server() {
     let harness = start_harness("slow", Duration::from_millis(200)).await;
-    let address: SocketAddr = harness
-        .base
-        .trim_start_matches("http://")
-        .parse()
-        .unwrap();
+    let address: SocketAddr = harness.base.trim_start_matches("http://").parse().unwrap();
     let mut stream = TcpStream::connect(address).await.unwrap();
-    stream.write_all(b"GET /api/state HTTP/1.1\r\n").await.unwrap();
+    stream
+        .write_all(b"GET /api/state HTTP/1.1\r\n")
+        .await
+        .unwrap();
     let started = Instant::now();
     let mut response = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response)).await;
+    let read =
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response)).await;
     assert!(read.is_ok(), "slow header client was not closed");
     assert!(response.is_empty());
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -2073,7 +2239,12 @@ fn session_survives_a_runtime_restart() {
     let runtime = super::runtime::WebRuntime::new(&dir);
     runtime.set_section_open(true);
     let code = runtime.pairing_code_for_section().unwrap();
-    let token = match runtime.pair(&code, std::net::IpAddr::from([10, 0, 0, 9]), Some("iphone"), false) {
+    let token = match runtime.pair(
+        &code,
+        std::net::IpAddr::from([10, 0, 0, 9]),
+        Some("iphone"),
+        false,
+    ) {
         super::runtime::PairOutcome::Paired(token) => token,
         other => panic!("pair failed: {other:?}"),
     };
@@ -2095,14 +2266,20 @@ fn usable_addresses_drop_loopback_and_pick_one_family() {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let raw = vec![
         ("lo".to_string(), IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        ("eth0".to_string(), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))),
+        (
+            "eth0".to_string(),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+        ),
         ("eth0".to_string(), IpAddr::V6(Ipv6Addr::LOCALHOST)),
         ("eth0".to_string(), IpAddr::V6("fd00::5".parse().unwrap())),
         ("wlan0".to_string(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
     ];
     let out = super::net::usable_addresses(&raw);
     assert!(!out.iter().any(|(_, ip)| ip.is_loopback()), "{out:?}");
-    assert!(out.iter().all(|(_, ip)| ip.is_ipv4()), "IPv6 goes while IPv4 exists: {out:?}");
+    assert!(
+        out.iter().all(|(_, ip)| ip.is_ipv4()),
+        "IPv6 goes while IPv4 exists: {out:?}"
+    );
     let mut ips: Vec<_> = out.iter().map(|(_, ip)| *ip).collect();
     ips.sort();
     assert_eq!(
@@ -2130,7 +2307,12 @@ fn paired_devices_carry_kind_name_and_forget_one_by_one() {
     runtime.set_section_open(true);
 
     let code = runtime.pairing_code_for_section().unwrap();
-    let outcome = runtime.pair(&code, std::net::IpAddr::from([10, 0, 0, 2]), Some("ipad"), false);
+    let outcome = runtime.pair(
+        &code,
+        std::net::IpAddr::from([10, 0, 0, 2]),
+        Some("ipad"),
+        false,
+    );
     let token = match outcome {
         super::runtime::PairOutcome::Paired(token) => token,
         other => panic!("pair failed: {other:?}"),
@@ -2142,7 +2324,12 @@ fn paired_devices_carry_kind_name_and_forget_one_by_one() {
 
     // An unknown type falls back to computer.
     let code = runtime.pairing_code_for_section().unwrap();
-    let second = match runtime.pair(&code, std::net::IpAddr::from([10, 0, 0, 3]), Some("tablet"), false) {
+    let second = match runtime.pair(
+        &code,
+        std::net::IpAddr::from([10, 0, 0, 3]),
+        Some("tablet"),
+        false,
+    ) {
         super::runtime::PairOutcome::Paired(token) => token,
         other => panic!("pair failed: {other:?}"),
     };
@@ -2337,7 +2524,8 @@ async fn e2e_web_server_harness() {
         // with a second source in the clips dir the two angles differ.
         if i == 0 {
             let second = sources.get(1).unwrap_or(source);
-            let _ = shot_store::attach_shot_video(&shots_dir, &mut stored, 15, second, Some(2), None);
+            let _ =
+                shot_store::attach_shot_video(&shots_dir, &mut stored, 15, second, Some(2), None);
         }
         shot_store::save_shot(&shots_dir, &stored).unwrap();
         shot_ids.push(stored.id.clone());
@@ -2373,7 +2561,10 @@ async fn e2e_web_server_harness() {
         }
         file.write_all(json.to_string().as_bytes()).unwrap();
     }
-    eprintln!("E2E ready: port {port} code {code} shots {}", shot_ids.len());
+    eprintln!(
+        "E2E ready: port {port} code {code} shots {}",
+        shot_ids.len()
+    );
 
     // Command loop.
     let start = Instant::now();
@@ -2391,10 +2582,7 @@ async fn e2e_web_server_harness() {
                             eprintln!("E2E forget_all ({n})");
                         }
                         Some("status") => {
-                            let s = cmd
-                                .get("lm_status")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("");
+                            let s = cmd.get("lm_status").and_then(|s| s.as_str()).unwrap_or("");
                             ctx.set_lm_status(s);
                         }
                         Some("battery") => {
@@ -2405,15 +2593,23 @@ async fn e2e_web_server_harness() {
                             // The computer's own look: the theme name, the
                             // dark mode and the contrast level. The device's
                             // "Same as PC" and its Auto rule follow these.
-                            let theme = cmd.get("theme").and_then(|t| t.as_str()).unwrap_or("Default");
+                            let theme = cmd
+                                .get("theme")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("Default");
                             let dark = cmd.get("dark").and_then(|d| d.as_bool()).unwrap_or(true);
-                            let level = cmd.get("level").and_then(|l| l.as_str()).unwrap_or("Standard");
+                            let level = cmd
+                                .get("level")
+                                .and_then(|l| l.as_str())
+                                .unwrap_or("Standard");
                             ctx.update_settings(|s| {
-                                s.application_settings.theme = serde_json::from_value(serde_json::json!(theme))
-                                    .unwrap_or_default();
+                                s.application_settings.theme =
+                                    serde_json::from_value(serde_json::json!(theme))
+                                        .unwrap_or_default();
                                 s.application_settings.dark_theme = dark;
                                 s.application_settings.contrast_level =
-                                    serde_json::from_value(serde_json::json!(level)).unwrap_or_default();
+                                    serde_json::from_value(serde_json::json!(level))
+                                        .unwrap_or_default();
                             });
                             eprintln!("E2E pc theme={theme} dark={dark} level={level}");
                         }
@@ -2421,16 +2617,23 @@ async fn e2e_web_server_harness() {
                             // A custom slot's name and colours (the eight
                             // PascalCase keys); the device picks the slot by
                             // its name.
-                            let slot = cmd.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            let slot =
+                                cmd.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                             ctx.update_settings(|s| {
-                                if let Some(slot_theme) = s.application_settings.custom_themes.get_mut(slot) {
+                                if let Some(slot_theme) =
+                                    s.application_settings.custom_themes.get_mut(slot)
+                                {
                                     if let Some(name) = cmd.get("name").and_then(|v| v.as_str()) {
                                         slot_theme.name = name.to_string();
                                     }
-                                    if let Some(colors) = cmd.get("colors").and_then(|v| v.as_object()) {
-                                        if let Ok(parsed) = serde_json::from_value::<crate::settings::CustomColors>(
-                                            serde_json::json!(colors),
-                                        ) {
+                                    if let Some(colors) =
+                                        cmd.get("colors").and_then(|v| v.as_object())
+                                    {
+                                        if let Ok(parsed) =
+                                            serde_json::from_value::<crate::settings::CustomColors>(
+                                                serde_json::json!(colors),
+                                            )
+                                        {
                                             slot_theme.colors = parsed;
                                         }
                                     }
@@ -2490,13 +2693,15 @@ async fn e2e_web_server_harness() {
                             // browser stays on the page until its async boot
                             // finishes: {"cmd":"hold","ms":N}.
                             let ms = cmd.get("ms").and_then(|v| v.as_u64()).unwrap_or(2500);
-                            ctx.boot_hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+                            ctx.boot_hold_ms
+                                .store(ms, std::sync::atomic::Ordering::SeqCst);
                             eprintln!("E2E hold {ms}ms");
                         }
                         Some("remote") => {
                             // The hotkey remote's own switch: the page shows
                             // its cards only while it runs.
-                            let enabled = cmd.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                            let enabled =
+                                cmd.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
                             ctx.update_settings(|s| s.remote.enabled = enabled);
                             eprintln!("E2E remote enabled={enabled}");
                         }
@@ -2504,8 +2709,15 @@ async fn e2e_web_server_harness() {
                             // The simulator the Remote tab resolves its
                             // definition against (and the bring-to-front
                             // target): the connected one, by kind.
-                            let kind = cmd.get("simulator").and_then(|v| v.as_str()).unwrap_or("GsPro");
-                            let label = cmd.get("label").and_then(|v| v.as_str()).unwrap_or("GSPro").to_string();
+                            let kind = cmd
+                                .get("simulator")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("GsPro");
+                            let label = cmd
+                                .get("label")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("GSPro")
+                                .to_string();
                             let pid = cmd.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                             let found = match kind {
                                 "PureplayConnect" => FoundSimulator::PureplayConnect,
@@ -2561,11 +2773,9 @@ async fn e2e_web_server_harness() {
                                 .unwrap_or(false);
                             ctx.update_ui(|ui| {
                                 let copy = match &source {
-                                    Some(want) => ui
-                                        .shot_store
-                                        .iter()
-                                        .find(|shot| shot.id == *want)
-                                        .cloned(),
+                                    Some(want) => {
+                                        ui.shot_store.iter().find(|shot| shot.id == *want).cloned()
+                                    }
                                     None => ui.shot_store.first().cloned(),
                                 };
                                 // An emptied store (a clearshots run): a fresh
@@ -2612,7 +2822,9 @@ async fn e2e_web_server_harness() {
                             }
                             match cmd.get("tournament").and_then(|v| v.as_str()) {
                                 Some("on") => ctx.update_ui(|ui| ui.tournament = Tournament::On),
-                                Some("locked") => ctx.update_ui(|ui| ui.tournament = Tournament::Locked),
+                                Some("locked") => {
+                                    ctx.update_ui(|ui| ui.tournament = Tournament::Locked)
+                                }
                                 Some("off") => ctx.update_ui(|ui| ui.tournament = Tournament::Off),
                                 _ => {}
                             }
@@ -2681,16 +2893,32 @@ async fn both_schemes_share_the_port_and_never_share_sessions() {
 
     // Neither scheme answers without a session, and neither leaks data.
     assert_eq!(
-        plain.get(harness.url("/api/state")).send().await.unwrap().status(),
+        plain
+            .get(harness.url("/api/state"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        secure.get(format!("{tbase}/api/state")).send().await.unwrap().status(),
+        secure
+            .get(format!("{tbase}/api/state"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
 
     // Pair over HTTPS: the cookie is the __Host- one, Secure.
-    let secure_cookie = pair_on(&secure, &tbase, &format!("https://127.0.0.1:{}", harness.server.port), &harness).await;
+    let secure_cookie = pair_on(
+        &secure,
+        &tbase,
+        &format!("https://127.0.0.1:{}", harness.server.port),
+        &harness,
+    )
+    .await;
     assert!(secure_cookie.starts_with(crate::web::runtime::COOKIE_NAME_SECURE));
     // And over plain HTTP, the ordinary name.
     let plain_cookie = pair_on(&plain, &harness.base, &harness.base, &harness).await;
@@ -2763,8 +2991,14 @@ async fn garbage_and_stalled_first_bytes_never_reach_the_page() {
         }
     }
     let text = String::from_utf8_lossy(&answered).to_string();
-    assert!(!text.contains("theme"), "the garbage connection got the page: {text}");
-    assert!(!text.contains("200"), "the garbage connection got a 200: {text}");
+    assert!(
+        !text.contains("theme"),
+        "the garbage connection got the page: {text}"
+    );
+    assert!(
+        !text.contains("200"),
+        "the garbage connection got a 200: {text}"
+    );
 
     // A stalled first byte: the handshake budget ends it, again with nothing.
     let mut stalled = TcpStream::connect(("127.0.0.1", addr)).await.unwrap();
@@ -2824,7 +3058,9 @@ async fn the_connection_choice_switches_schemes_without_a_restart() {
     let tbase = tls_base(&harness);
 
     // HTTPS only: plain HTTP gets the hint page and no data of any kind.
-    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsOnly);
+    harness
+        .ctx
+        .update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsOnly);
     let hint = plain.get(harness.url("/")).send().await.unwrap();
     assert_eq!(hint.status(), reqwest::StatusCode::OK);
     let body = hint.text().await.unwrap();
@@ -2834,12 +3070,19 @@ async fn the_connection_choice_switches_schemes_without_a_restart() {
     assert!(state.text().await.unwrap().contains("HTTPS only"));
     // TLS keeps working.
     assert_eq!(
-        secure.get(format!("{tbase}/api/state")).send().await.unwrap().status(),
+        secure
+            .get(format!("{tbase}/api/state"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
 
     // HTTP only: the page answers plain and a TLS handshake is dropped.
-    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpOnly);
+    harness
+        .ctx
+        .update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpOnly);
     let page = plain.get(harness.url("/")).send().await.unwrap();
     assert_eq!(page.status(), reqwest::StatusCode::OK);
     let mut stream = TcpStream::connect(("127.0.0.1", harness.server.port))
@@ -2857,8 +3100,14 @@ async fn the_connection_choice_switches_schemes_without_a_restart() {
         }
     }
     let text = String::from_utf8_lossy(&answered).to_string();
-    assert!(!text.contains("theme"), "HTTP only served the page to TLS: {text}");
-    assert!(!text.contains(" 200 "), "HTTP only served a 200 to TLS: {text}");
+    assert!(
+        !text.contains("theme"),
+        "HTTP only served the page to TLS: {text}"
+    );
+    assert!(
+        !text.contains(" 200 "),
+        "HTTP only served a 200 to TLS: {text}"
+    );
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
 
@@ -2881,22 +3130,24 @@ async fn https_only_mid_session_closes_plain_streams_and_refuses_api_calls() {
     read_sse_until(&mut stream, "event: snapshot").await;
 
     // The choice moves to HTTPS only.
-    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsOnly);
+    harness
+        .ctx
+        .update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsOnly);
 
     // The plain stream closes instead of carrying on in the clear.
-    let closed = tokio::time::timeout(
-        Duration::from_secs(3),
-        async {
-            loop {
-                match stream.chunk().await {
-                    Ok(Some(_)) => continue,
-                    _ => return,
-                }
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match stream.chunk().await {
+                Ok(Some(_)) => continue,
+                _ => return,
             }
-        },
-    )
+        }
+    })
     .await;
-    assert!(closed.is_ok(), "the plain event stream stayed open after HTTPS only");
+    assert!(
+        closed.is_ok(),
+        "the plain event stream stayed open after HTTPS only"
+    );
 
     // A plain API call gets a refusal, never a 200 hint.
     let action = plain
@@ -2956,7 +3207,9 @@ async fn the_connection_choice_reaches_a_listener_started_in_either_scheme() {
     // same port answers TLS — the paired device keeps its session over it.
     // A fresh client, because a pooled connection never re-runs the scheme
     // check: new connections are what the choice reaches.
-    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsFallback);
+    harness
+        .ctx
+        .update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsFallback);
     let plain2 = client();
     assert_eq!(
         plain2.get(harness.url("/")).send().await.unwrap().status(),
@@ -2986,12 +3239,16 @@ async fn the_connection_choice_reaches_a_listener_started_in_either_scheme() {
     );
 
     // HTTPS only: plain gets the hint page, TLS the page.
-    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsOnly);
+    harness
+        .ctx
+        .update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpsOnly);
     let hint = plain.get(harness.url("/")).send().await.unwrap();
     assert!(hint.text().await.unwrap().contains("HTTPS only"));
 
     // And back to plain: TLS is dropped again, plain answers, same port.
-    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpOnly);
+    harness
+        .ctx
+        .update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpOnly);
     assert_eq!(
         plain.get(harness.url("/")).send().await.unwrap().status(),
         reqwest::StatusCode::OK
@@ -3026,7 +3283,13 @@ async fn secure_only_values_stay_behind_https() {
     let plain = client();
     let secure = tls_client(&harness);
     let tbase = tls_base(&harness);
-    let secure_cookie = pair_on(&secure, &tbase, &format!("https://127.0.0.1:{}", harness.server.port), &harness).await;
+    let secure_cookie = pair_on(
+        &secure,
+        &tbase,
+        &format!("https://127.0.0.1:{}", harness.server.port),
+        &harness,
+    )
+    .await;
     let plain_cookie = pair_on(&plain, &harness.base, &harness.base, &harness).await;
 
     // Over HTTPS the name shows; the password never does, only "Saved". The
@@ -3041,7 +3304,10 @@ async fn secure_only_values_stay_behind_https() {
         .await
         .unwrap();
     let tls_json = serde_json::to_string(&tls_state).unwrap();
-    assert!(tls_json.contains("SECRET-SSID"), "the name is editable over HTTPS");
+    assert!(
+        tls_json.contains("SECRET-SSID"),
+        "the name is editable over HTTPS"
+    );
     assert!(!tls_json.contains("SECRET-PHRASE"), "the password went out");
 
     // Over HTTP: values absent, rows present with the reason, writes refused.
@@ -3109,7 +3375,13 @@ async fn secure_only_values_stay_behind_https() {
         .unwrap();
     assert_eq!(accepted.status(), reqwest::StatusCode::OK);
     assert_eq!(
-        harness.ctx.get_settings().monitors.mlm2pro.native_wifi.wifi_ssid,
+        harness
+            .ctx
+            .get_settings()
+            .monitors
+            .mlm2pro
+            .native_wifi
+            .wifi_ssid,
         "OTHER"
     );
 
@@ -3157,13 +3429,26 @@ async fn video_ranges_work_over_https_too() {
         std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         shot_record(1),
     );
-    shot_store::attach_shot_video(&harness.ctx.shots_dir(), &mut stored, 10, &clip, Some(1), None)
-        .unwrap()
-        .expect("clip attached");
+    shot_store::attach_shot_video(
+        &harness.ctx.shots_dir(),
+        &mut stored,
+        10,
+        &clip,
+        Some(1),
+        None,
+    )
+    .unwrap()
+    .expect("clip attached");
     harness.ctx.load_shot_store();
     let secure = tls_client(&harness);
     let tbase = tls_base(&harness);
-    let cookie = pair_on(&secure, &tbase, &format!("https://127.0.0.1:{}", harness.server.port), &harness).await;
+    let cookie = pair_on(
+        &secure,
+        &tbase,
+        &format!("https://127.0.0.1:{}", harness.server.port),
+        &harness,
+    )
+    .await;
     let url = format!("{tbase}/api/video/shot-tls-range/1");
     let full = wait_video_ready(&secure, &cookie, &url).await;
     assert_eq!(full.status(), reqwest::StatusCode::OK);
@@ -3191,7 +3476,13 @@ async fn forget_all_closes_both_kinds_of_streams() {
     let secure = tls_client(&harness);
     let tbase = tls_base(&harness);
     let plain_cookie = pair_on(&plain, &harness.base, &harness.base, &harness).await;
-    let secure_cookie = pair_on(&secure, &tbase, &format!("https://127.0.0.1:{}", harness.server.port), &harness).await;
+    let secure_cookie = pair_on(
+        &secure,
+        &tbase,
+        &format!("https://127.0.0.1:{}", harness.server.port),
+        &harness,
+    )
+    .await;
 
     let plain_stream = plain
         .get(harness.url("/events"))
@@ -3272,7 +3563,10 @@ async fn the_update_card_is_https_only_and_plain_http_gets_no_version() {
     assert_eq!(body["update"]["state"], "https-only");
     assert_eq!(body["update"]["installed"], "");
     assert!(body["update"]["available"].is_null());
-    assert_eq!(body["update"]["can_install"], serde_json::Value::Bool(false));
+    assert_eq!(
+        body["update"]["can_install"],
+        serde_json::Value::Bool(false)
+    );
 
     // The actions themselves refuse the plain scheme, with the reason.
     let refusal = post_update_action(
@@ -3302,7 +3596,10 @@ async fn the_update_card_is_https_only_and_plain_http_gets_no_version() {
     assert_ne!(body["update"]["installed"], "");
     assert_eq!(body["update"]["state"], "idle");
     assert!(body["update"]["available"].is_null());
-    assert_eq!(body["update"]["can_install"], serde_json::Value::Bool(false));
+    assert_eq!(
+        body["update"]["can_install"],
+        serde_json::Value::Bool(false)
+    );
     // No check has run yet: no outcome, and nothing to say about one.
     assert!(body["update"]["outcome"].is_null());
     let _ = std::fs::remove_dir_all(&harness.dir);
@@ -3332,10 +3629,13 @@ async fn the_update_card_says_when_the_channel_is_empty() {
     }
     // The stable channel with no full release: the page's "No stable
     // release yet" case, carried as "no-release".
-    harness.ctx.update_ui(|ui| {
-        ui.update_outcome = Some(crate::state::UpdateOutcome::NoReleaseOnChannel)
-    });
-    assert_eq!(outcome(&secure, &tbase, &cookie).await, serde_json::json!("no-release"));
+    harness
+        .ctx
+        .update_ui(|ui| ui.update_outcome = Some(crate::state::UpdateOutcome::NoReleaseOnChannel));
+    assert_eq!(
+        outcome(&secure, &tbase, &cookie).await,
+        serde_json::json!("no-release")
+    );
     // Up to date on the channel: carried as "up-to-date".
     harness
         .ctx
@@ -3360,13 +3660,11 @@ async fn update_install_refuses_with_a_reason_and_waits_for_busy_work() {
     let tbase = tls_base(&harness);
     let origin = format!("https://127.0.0.1:{}", harness.server.port);
     let cookie = pair_on(&secure, &tbase, &origin, &harness).await;
-    let install = |version: &str| {
-        serde_json::json!({ "action": "updateInstall", "version": version })
-    };
+    let install =
+        |version: &str| serde_json::json!({ "action": "updateInstall", "version": version });
 
     // Nothing available yet: refused with the reason, not a silent no.
-    let refusal =
-        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    let refusal = post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
     assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
     assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
         .as_str()
@@ -3377,8 +3675,7 @@ async fn update_install_refuses_with_a_reason_and_waits_for_busy_work() {
     harness
         .ctx
         .update_ui(|ui| ui.available_update = Some(update_offer(Some("archive.tar.gz"))));
-    let refusal =
-        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.8")).await;
+    let refusal = post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.8")).await;
     assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
     assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
         .as_str()
@@ -3389,8 +3686,7 @@ async fn update_install_refuses_with_a_reason_and_waits_for_busy_work() {
     harness
         .ctx
         .update_ui(|ui| ui.available_update = Some(update_offer(None)));
-    let refusal =
-        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    let refusal = post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
     assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
     assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
         .as_str()
@@ -3405,18 +3701,18 @@ async fn update_install_refuses_with_a_reason_and_waits_for_busy_work() {
             total: None,
         };
     });
-    let refusal =
-        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    let refusal = post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
     assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
     assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
         .as_str()
         .unwrap()
         .contains("already running"));
 
-    harness.ctx.update_ui(|ui| ui.update_install_state = Default::default());
+    harness
+        .ctx
+        .update_ui(|ui| ui.update_install_state = Default::default());
     harness.ctx.shot_download_started();
-    let refusal =
-        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    let refusal = post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
     assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
     assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
         .as_str()
@@ -3425,8 +3721,7 @@ async fn update_install_refuses_with_a_reason_and_waits_for_busy_work() {
     harness.ctx.shot_download_finished();
 
     harness.ctx.set_putt_in_progress(true);
-    let refusal =
-        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    let refusal = post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
     assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
     assert!(refusal.json::<serde_json::Value>().await.unwrap()["error"]
         .as_str()
@@ -3445,8 +3740,7 @@ async fn update_install_refuses_with_a_reason_and_waits_for_busy_work() {
     harness
         .ctx
         .update_ui(|ui| ui.update_install_state = crate::state::UpdateInstallState::Installing);
-    let refusal =
-        post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
+    let refusal = post_update_action(&secure, &tbase, &origin, &cookie, install("v9.9.9")).await;
     assert_eq!(refusal.status(), reqwest::StatusCode::CONFLICT);
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
@@ -3470,7 +3764,10 @@ fn the_phone_marker_sits_next_to_the_device_file_and_serves_one_run() {
     crate::backend::write_marker_for_phone(&ctx, "v9.9.9");
     let written = std::fs::read_to_string(crate::update_marker::path(&dir)).unwrap();
     assert!(written.contains("v9.9.9"));
-    assert!(dir.join("web-tablet.json").exists(), "device file untouched");
+    assert!(
+        dir.join("web-tablet.json").exists(),
+        "device file untouched"
+    );
 
     // The run after the restart takes it once, and only for its own version.
     let taken = crate::update_marker::take_valid(&dir, "v9.9.8");
@@ -3515,7 +3812,10 @@ fn noisy_numbers_round_to_the_value_the_desktop_shows() {
     assert_eq!(crate::web::specs::round_value(2600.0), 2600.0);
 
     let specs = crate::web::specs::specs();
-    let angle = specs.iter().find(|spec| spec.id == "sgoTargetAngle").unwrap();
+    let angle = specs
+        .iter()
+        .find(|spec| spec.id == "sgoTargetAngle")
+        .unwrap();
     let noisy = crate::web::actions::ActionValue {
         text: None,
         bool: None,
@@ -3547,8 +3847,12 @@ fn every_id_the_page_script_uses_exists_in_the_page() {
             if prev.is_ascii_alphanumeric() || prev == '_' || prev == '$' {
                 continue;
             }
-            let Some(rest) = line.get(i + 2..) else { continue };
-            let Some(inner) = rest.strip_prefix('"') else { continue };
+            let Some(rest) = line.get(i + 2..) else {
+                continue;
+            };
+            let Some(inner) = rest.strip_prefix('"') else {
+                continue;
+            };
             let Some(end) = inner.find('"') else { continue };
             let id = &inner[..end];
             if !html.contains(&format!("id=\"{id}\"")) {
@@ -3570,8 +3874,8 @@ fn the_page_scripts_never_inject_markup() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     for asset in ["src/web/assets/app.js", "src/web/assets/boot-error.js"] {
         let path = root.join(asset);
-        let src = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let src =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         for forbidden in [
             ".innerHTML",
             ".outerHTML",
@@ -3622,18 +3926,21 @@ fn the_safe_areas_reach_every_edge_and_every_page() {
     assert!(css.contains("padding-top: max(10px, var(--safe-top));"));
     assert!(css.contains("padding-left: max(10px, var(--safe-left));"));
     assert!(css.contains("padding-right: max(10px, var(--safe-right));"));
-    assert!(
-        css.contains("padding-bottom: calc(max(12px, var(--safe-bottom)) + var(--tabbar));")
-    );
+    assert!(css.contains("padding-bottom: calc(max(12px, var(--safe-bottom)) + var(--tabbar));"));
     assert!(css.contains("overflow: hidden;\n  display: flex;"));
     // Every tab scrolls inside itself, so nothing scrolls under the status
     // area; the settings panes do the same, and the Back bar sticks inside
     // the padded detail pane.
     assert!(css.contains(".page { flex: 1 1 auto; min-height: 0; overflow-y: auto; }"));
     assert!(css.contains(".settings-pane { min-width: 0; overflow-y: auto; min-height: 0; }"));
-    let nav_at = css.find(".settings-nav {").expect("the settings nav is styled");
+    let nav_at = css
+        .find(".settings-nav {")
+        .expect("the settings nav is styled");
     let nav = &css[nav_at..nav_at + 200];
-    assert!(nav.contains("position: sticky;"), "the Back bar is not sticky");
+    assert!(
+        nav.contains("position: sticky;"),
+        "the Back bar is not sticky"
+    );
     // The fixed bottom bar and the full-viewport layers use all four.
     assert!(css.contains(
         "padding: 6px max(10px, var(--safe-right)) max(6px, var(--safe-bottom)) max(10px, var(--safe-left));"
@@ -3659,7 +3966,10 @@ fn the_bottom_bar_reaches_the_bottom_edge_and_the_installed_app_follows_100vh() 
     let bar_at = css.find(".tabbar {").expect("the bottom bar is styled");
     let bar = &css[bar_at..bar_at + 400];
     assert!(bar.contains("position: fixed;"), "the bar is fixed");
-    assert!(bar.contains("bottom: 0;"), "the bar sits on the bottom edge");
+    assert!(
+        bar.contains("bottom: 0;"),
+        "the bar sits on the bottom edge"
+    );
     assert!(
         bar.contains("background: var(--panel);"),
         "the bar's own background reaches the edge"
@@ -3710,7 +4020,10 @@ fn the_short_tile_runs_one_line_and_the_value_keeps_priority() {
         .find(".metric.tight {")
         .expect("the tight tile is styled");
     let tight = &css[tight_at..tight_at + 300];
-    assert!(tight.contains("display: flex;"), "the tight tile is one line");
+    assert!(
+        tight.contains("display: flex;"),
+        "the tight tile is one line"
+    );
     assert!(
         tight.contains("align-items: center;"),
         "the line is vertically centred"
@@ -3883,7 +4196,10 @@ fn the_page_reloads_once_when_the_server_serves_a_new_script() {
     let start = js
         .find("async function fetchState()")
         .expect("fetchState exists");
-    let end = start + js[start..].find("function closeEvents").expect("closeEvents");
+    let end = start
+        + js[start..]
+            .find("function closeEvents")
+            .expect("closeEvents");
     assert!(
         js[start..end].contains("reloadOnceForNewScript();"),
         "the reload check belongs inside fetchState, on boot and on reconnect"
@@ -3916,7 +4232,10 @@ fn a_preparing_clip_is_retried_quickly_then_slower_and_the_pair_never_waits() {
     let start = js
         .find("async function openVideoAuto(shot, want")
         .expect("openVideoAuto exists");
-    let end = start + js[start..].find("function render()").expect("render exists");
+    let end = start
+        + js[start..]
+            .find("function render()")
+            .expect("render exists");
     let pair_section = &js[start..end];
     assert!(
         pair_section.contains("const setClip = async (index, angle)"),
@@ -3989,9 +4308,15 @@ fn the_video_window_swipes_closed_and_taps_toggle_play() {
             .find("\n}")
             .expect("the guard function closes");
     let guard = &js[guard_start..guard_end];
-    assert!(guard.contains("#video-bottom"), "no swipe may start on the control bar");
+    assert!(
+        guard.contains("#video-bottom"),
+        "no swipe may start on the control bar"
+    );
     assert!(guard.contains("button"), "no swipe may start on a button");
-    assert!(guard.contains("input"), "no swipe may start on the scrubber");
+    assert!(
+        guard.contains("input"),
+        "no swipe may start on the scrubber"
+    );
 
     // The tap is the play button's path, and the pair stays in step.
     assert!(
@@ -4017,8 +4342,10 @@ fn the_video_window_swipes_closed_and_taps_toggle_play() {
     // touch-action none sits on the swipe surfaces (picture, pair, title) and
     // deliberately not on the control bar, so the scrubber still drags.
     assert!(
-        css.contains(".video-modal video,") && css.contains(".video-pair,")
-            && css.contains(".video-title {") && css.contains("touch-action: none;"),
+        css.contains(".video-modal video,")
+            && css.contains(".video-pair,")
+            && css.contains(".video-title {")
+            && css.contains("touch-action: none;"),
         "the picture, pair and title must carry touch-action none"
     );
     assert!(
@@ -4146,7 +4473,10 @@ fn the_https_handoff_opens_only_when_the_secure_side_answers() {
         js.contains("self-signed certificate"),
         "the one-time certificate warning is noted beside the link"
     );
-    assert!(css.contains(".https-handoff"), "the page styles the handoff link");
+    assert!(
+        css.contains(".https-handoff"),
+        "the page styles the handoff link"
+    );
 
     // The fragment is distinct from the pairing code's digits, is spent only
     // on the secure scheme, and leaves the address before anything runs.
@@ -4158,9 +4488,7 @@ fn the_https_handoff_opens_only_when_the_secure_side_answers() {
         js.contains("location.protocol === \"https:\""),
         "the fragment is spent only on the secure scheme"
     );
-    let boot_start = js
-        .find("(async () => {")
-        .expect("the page boots");
+    let boot_start = js.find("(async () => {").expect("the page boots");
     let boot = &js[boot_start..boot_start + js[boot_start..].find("})()").unwrap()];
     let replace = boot
         .find("history.replaceState")
@@ -4244,7 +4572,11 @@ async fn the_handoff_continues_a_plain_session_over_https() {
         .unwrap();
     assert_eq!(state.status(), reqwest::StatusCode::OK);
     assert!(
-        state.text().await.unwrap().contains("\"https_available\":true"),
+        state
+            .text()
+            .await
+            .unwrap()
+            .contains("\"https_available\":true"),
         "the plain page is told HTTPS is available"
     );
 
@@ -4270,7 +4602,11 @@ async fn the_handoff_continues_a_plain_session_over_https() {
     assert_eq!(issued.status(), reqwest::StatusCode::OK);
     let body: serde_json::Value = issued.json().await.unwrap();
     let code = body["code"].as_str().expect("the code");
-    assert_eq!(code.len(), 64, "the code is high-entropy, not a pairing code");
+    assert_eq!(
+        code.len(),
+        64,
+        "the code is high-entropy, not a pairing code"
+    );
     assert!(
         code.bytes().all(|b| b.is_ascii_hexdigit()),
         "the code is hex, unlike the pairing digits"
@@ -4356,7 +4692,9 @@ async fn the_handoff_continues_a_plain_session_over_https() {
 
     // With the connection choice on HTTP-only, the offer disappears: the
     // page is never told HTTPS is available.
-    harness.ctx.update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpOnly);
+    harness
+        .ctx
+        .update_settings(|s| s.web.tls = crate::settings::WebTlsMode::HttpOnly);
     let fresh = client();
     let plain_state = fresh
         .get(harness.url("/api/state"))
@@ -4366,7 +4704,11 @@ async fn the_handoff_continues_a_plain_session_over_https() {
         .unwrap();
     assert_eq!(plain_state.status(), reqwest::StatusCode::OK);
     assert!(
-        plain_state.text().await.unwrap().contains("\"https_available\":false"),
+        plain_state
+            .text()
+            .await
+            .unwrap()
+            .contains("\"https_available\":false"),
         "HTTP-only mode offers no handoff"
     );
 }
@@ -4411,7 +4753,10 @@ fn the_remote_press_captures_and_the_release_waits_for_it() {
     let start = js
         .find("function remotePressStart(card, pointerId)")
         .expect("remotePressStart exists");
-    let end = start + js[start..].find("function remoteDragStart").expect("the block ends");
+    let end = start
+        + js[start..]
+            .find("function remoteDragStart")
+            .expect("the block ends");
     let body = &js[start..end];
     assert!(
         body.contains("remoteHolds.set(pointerId, entry)"),
@@ -4434,15 +4779,21 @@ fn the_remote_press_captures_and_the_release_waits_for_it() {
     let card_btn = js
         .find("function remoteCardButton(r, card, group)")
         .expect("remoteCardButton exists");
-    let card_btn_end = card_btn + js[card_btn..].find("function remoteGroup").expect("it ends");
+    let card_btn_end = card_btn
+        + js[card_btn..]
+            .find("function remoteGroup")
+            .expect("it ends");
     let handler = &js[card_btn..card_btn_end];
     let press_at = handler
         .find("remotePressStart(card, ev.pointerId);")
         .expect("the non-edit press handler exists");
     let before = &handler[..press_at];
     assert!(
-        before.rfind("btn.setPointerCapture(ev.pointerId);").is_some()
-            && before.rfind("btn.setPointerCapture(ev.pointerId);") > before.rfind("ev.preventDefault();"),
+        before
+            .rfind("btn.setPointerCapture(ev.pointerId);")
+            .is_some()
+            && before.rfind("btn.setPointerCapture(ev.pointerId);")
+                > before.rfind("ev.preventDefault();"),
         "the press captures the pointer so the release always lands"
     );
 }
@@ -4455,14 +4806,21 @@ fn the_remote_press_captures_and_the_release_waits_for_it() {
 fn the_remote_edits_name_a_layout_and_the_modifiers_stick() {
     let js = include_str!("assets/app.js").replace("\r\n", "\n");
     let js = js.as_str();
-    let start = js.find("function remoteLayoutId(r)").expect("remoteLayoutId exists");
-    let end = start + js[start..].find("function remoteCardPatch").expect("it ends");
+    let start = js
+        .find("function remoteLayoutId(r)")
+        .expect("remoteLayoutId exists");
+    let end = start
+        + js[start..]
+            .find("function remoteCardPatch")
+            .expect("it ends");
     assert!(
         js[start..end].contains("r.follow_id"),
         "follow mode edits against the resolved built-in id, not \"\""
     );
     // The key sheet reads and writes the shared toggle list.
-    let start = js.find("function renderKeySheet(sheet, r)").expect("renderKeySheet exists");
+    let start = js
+        .find("function renderKeySheet(sheet, r)")
+        .expect("renderKeySheet exists");
     let end = start + js[start..].find("\n}\n").expect("it ends");
     let body = js[start..end].replace("\r\n", "\n");
     assert!(
@@ -4601,8 +4959,13 @@ fn the_collapsed_shot_row_has_pill_and_stats_and_the_meta_is_expanded_only() {
     let at = js.find("function fillShotStats(").expect("fillShotStats");
     let stats = js[at..].split("\nfunction ").next().unwrap_or("");
     assert!(!stats.contains("shot.number") && !stats.contains("toLocaleTimeString"));
-    assert!(js.contains("`Shot #${shot.number} · ${new Date(shot.created_at * 1000).toLocaleTimeString()}`"));
-    assert!(!js.contains("row.sub.textContent"), "the old sub line is gone");
+    assert!(js.contains(
+        "`Shot #${shot.number} · ${new Date(shot.created_at * 1000).toLocaleTimeString()}`"
+    ));
+    assert!(
+        !js.contains("row.sub.textContent"),
+        "the old sub line is gone"
+    );
     assert!(css.contains(".club-pill") && css.contains(".shot-meta[hidden]"));
 }
 
@@ -4624,7 +4987,10 @@ fn the_scrub_bar_maps_onto_the_playable_duration_and_clamps() {
     ] {
         assert!(js.contains(needle), "app.js lacks {needle:?}");
     }
-    assert!(!js.contains("(frame + 0.5) / clipFps()"), "old fps-only seek maths is back");
+    assert!(
+        !js.contains("(frame + 0.5) / clipFps()"),
+        "old fps-only seek maths is back"
+    );
 }
 
 #[tokio::test]
@@ -4647,7 +5013,10 @@ async fn the_design_style_travels_in_the_appearance_table() {
         let appearance = super::dto::appearance_dto(&settings);
         let json = serde_json::to_value(&appearance).unwrap();
         assert_eq!(json["pc"]["designStyle"], slug);
-        assert!(js.contains(&format!("id: \"{slug}\"")), "{slug} missing in app.js");
+        assert!(
+            js.contains(&format!("id: \"{slug}\"")),
+            "{slug} missing in app.js"
+        );
     }
 }
 
@@ -4661,9 +5030,18 @@ fn the_styles_and_the_liquid_glass_are_live_css_with_a_solid_fallback() {
         "soft-studio",
         "tactical-pro",
     ] {
-        assert!(css.contains(&format!("html[data-style=\"{slug}\"]")), "{slug}");
+        assert!(
+            css.contains(&format!("html[data-style=\"{slug}\"]")),
+            "{slug}"
+        );
     }
-    for token in ["--glass-bg:", "--glass-bg-strong:", "--glass-edge:", "--glass-blur:", "--glass-saturate:"] {
+    for token in [
+        "--glass-bg:",
+        "--glass-bg-strong:",
+        "--glass-edge:",
+        "--glass-blur:",
+        "--glass-saturate:",
+    ] {
         assert!(css.contains(token), "{token}");
     }
     assert!(css.contains("html[data-glass=\"1\"] .tabbar"));
@@ -4674,7 +5052,9 @@ fn the_styles_and_the_liquid_glass_are_live_css_with_a_solid_fallback() {
         .nth(1)
         .expect("reduced-transparency fallback");
     let reduced = &reduced[..reduced.find("@supports").unwrap_or(reduced.len())];
-    assert!(reduced.contains("--glass-bg: var(--card)") && reduced.contains("backdrop-filter: none"));
+    assert!(
+        reduced.contains("--glass-bg: var(--card)") && reduced.contains("backdrop-filter: none")
+    );
     assert!(css.contains("@supports not ((backdrop-filter: blur(1px))"));
 }
 
@@ -4691,7 +5071,8 @@ fn the_page_css_outside_the_root_block_has_no_colour_literals() {
         let b = t.as_bytes();
         let hex = (0..b.len()).any(|i| {
             b[i] == b'#'
-                && b.get(i + 1..i + 4).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+                && b.get(i + 1..i + 4)
+                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
                 && t.contains(':')
                 && !t.starts_with('#')
                 && !t[..i].ends_with(|c: char| c.is_alphanumeric())
@@ -4727,7 +5108,10 @@ fn the_phone_follows_the_pc_style_or_keeps_its_own() {
     assert!(html.contains("id=\"device-style\"") && html.contains("id=\"device-style-value\""));
     // The device's choice lives in the device-look store, never in a PC write.
     let block = js.split("function resolveStyle").nth(1).unwrap();
-    let block = &block[..block.find("function saveDeviceLook").unwrap_or(block.len()).min(900)];
+    let block = &block[..block
+        .find("function saveDeviceLook")
+        .unwrap_or(block.len())
+        .min(900)];
     assert!(!block.contains("action("));
 }
 
@@ -4741,9 +5125,17 @@ fn the_tablet_home_and_settings_stay_compact_and_clip_with_an_ellipsis() {
     assert!(css.contains(".last-shot.empty .metrics { min-height: 0;"));
     assert!(js.contains("classList.toggle(\"empty\", !last)"));
     // Long settings values end in an ellipsis, never mid-word.
-    let plain = css.split(".set-plain {").nth(1).expect("the plain value rule");
+    let plain = css
+        .split(".set-plain {")
+        .nth(1)
+        .expect("the plain value rule");
     let plain = plain.split('}').next().unwrap();
-    for needle in ["overflow: hidden", "text-overflow: ellipsis", "white-space: nowrap", "min-width: 0"] {
+    for needle in [
+        "overflow: hidden",
+        "text-overflow: ellipsis",
+        "white-space: nowrap",
+        "min-width: 0",
+    ] {
         assert!(plain.contains(needle), "{needle}");
     }
     // The This Phone subtitle names the resolved brightness for Follow PC.
@@ -4764,13 +5156,18 @@ fn the_remote_page_has_its_cards_with_no_simulator_connected() {
     assert_eq!(remote.views.len(), 4);
     for view in &remote.views {
         let cards: usize = view.groups.iter().map(|g| g.cards.len()).sum();
-        assert!(cards > 0, "{} has no cards with nothing connected", view.slot);
+        assert!(
+            cards > 0,
+            "{} has no cards with nothing connected",
+            view.slot
+        );
     }
     // The layout menu's rows are there too.
     assert!(!remote.layouts.is_empty());
     // A press refuses with the state reason, never a press of a guessed key.
-    let refusal = super::actions::remote_card(&ctx, crate::remote::DeviceSlot::PhonePortrait, "club_up")
-        .expect_err("a press with nothing connected is refused");
+    let refusal =
+        super::actions::remote_card(&ctx, crate::remote::DeviceSlot::PhonePortrait, "club_up")
+            .expect_err("a press with nothing connected is refused");
     assert!(
         refusal.message.contains("No simulator"),
         "unexpected refusal: {}",
@@ -4791,11 +5188,20 @@ fn remote_shape(remote: &super::dto::RemoteDto) -> Vec<String> {
     for view in &remote.views {
         shape.push(format!("view {} {}", view.slot, view.aim));
         for group in &view.groups {
-            shape.push(format!("group {} {} {}", group.id, group.label, group.is_aim));
+            shape.push(format!(
+                "group {} {} {}",
+                group.id, group.label, group.is_aim
+            ));
             for card in &group.cards {
                 shape.push(format!(
                     "card {} {} {} {} {} {} {}",
-                    card.action, card.label, card.icon, card.size, card.color, card.show_label, card.changed
+                    card.action,
+                    card.label,
+                    card.icon,
+                    card.size,
+                    card.color,
+                    card.show_label,
+                    card.changed
                 ));
             }
         }
@@ -4863,7 +5269,11 @@ fn a_card_without_a_key_on_the_connected_simulator_is_disabled_not_hidden() {
     let remote = super::dto::snapshot(&ctx).remote;
     let club_up = card(&remote, "club_up");
     assert!(!club_up.has_key);
-    assert!(club_up.disabled_reason.as_deref().unwrap().contains("Connect"));
+    assert!(club_up
+        .disabled_reason
+        .as_deref()
+        .unwrap()
+        .contains("Connect"));
     // GSPro has a key for club up, MaxBogey has none (same card, disabled).
     ctx.set_simulator(Some(simulator_target(FoundSimulator::GsPro)));
     let remote = super::dto::snapshot(&ctx).remote;
@@ -4874,7 +5284,11 @@ fn a_card_without_a_key_on_the_connected_simulator_is_disabled_not_hidden() {
     let remote = super::dto::snapshot(&ctx).remote;
     let club_up = card(&remote, "club_up");
     assert!(!club_up.has_key);
-    assert!(club_up.disabled_reason.as_deref().unwrap().contains("no keyboard shortcut"));
+    assert!(club_up
+        .disabled_reason
+        .as_deref()
+        .unwrap()
+        .contains("no keyboard shortcut"));
     assert_eq!(card(&remote, "mulligan").key.as_deref(), Some("m"));
     // Infinite Tees publishes none: every card is disabled and says so.
     ctx.set_simulator(Some(simulator_target(FoundSimulator::InfiniteTees)));
@@ -4882,7 +5296,11 @@ fn a_card_without_a_key_on_the_connected_simulator_is_disabled_not_hidden() {
     for view in &remote.views {
         for card in view.groups.iter().flat_map(|g| g.cards.iter()) {
             assert!(!card.has_key, "{}", card.action);
-            assert!(card.disabled_reason.as_deref().unwrap().contains("publishes no keyboard shortcuts"));
+            assert!(card
+                .disabled_reason
+                .as_deref()
+                .unwrap()
+                .contains("publishes no keyboard shortcuts"));
         }
     }
 }
@@ -4896,16 +5314,56 @@ fn a_press_on_the_page_sends_the_connected_simulators_key() {
     use crate::remote::inject::KeyStep;
     use crate::remote::keys::{KeyTok, Mod};
     let table: &[(FoundSimulator, &str, &[KeyStep])] = &[
-        (FoundSimulator::GsPro, "mulligan", &[KeyStep::Mod(Mod::Control), KeyStep::Key(KeyTok::M)]),
-        (FoundSimulator::MaxBogey, "mulligan", &[KeyStep::Key(KeyTok::M)]),
-        (FoundSimulator::MuniGolf, "mulligan", &[KeyStep::Key(KeyTok::M)]),
-        (FoundSimulator::PureplayConnect, "mulligan", &[KeyStep::Mod(Mod::Control), KeyStep::Key(KeyTok::M)]),
-        (FoundSimulator::GsPro, "scorecard", &[KeyStep::Key(KeyTok::T)]),
-        (FoundSimulator::MuniGolf, "scorecard", &[KeyStep::Key(KeyTok::S)]),
-        (FoundSimulator::PureplayConnect, "scorecard", &[KeyStep::Key(KeyTok::T)]),
-        (FoundSimulator::MaxBogey, "hit_shot", &[KeyStep::Key(KeyTok::Space)]),
-        (FoundSimulator::MuniGolf, "aim_reset", &[KeyStep::Key(KeyTok::R)]),
-        (FoundSimulator::GsPro, "aim_reset", &[KeyStep::Key(KeyTok::A)]),
+        (
+            FoundSimulator::GsPro,
+            "mulligan",
+            &[KeyStep::Mod(Mod::Control), KeyStep::Key(KeyTok::M)],
+        ),
+        (
+            FoundSimulator::MaxBogey,
+            "mulligan",
+            &[KeyStep::Key(KeyTok::M)],
+        ),
+        (
+            FoundSimulator::MuniGolf,
+            "mulligan",
+            &[KeyStep::Key(KeyTok::M)],
+        ),
+        (
+            FoundSimulator::PureplayConnect,
+            "mulligan",
+            &[KeyStep::Mod(Mod::Control), KeyStep::Key(KeyTok::M)],
+        ),
+        (
+            FoundSimulator::GsPro,
+            "scorecard",
+            &[KeyStep::Key(KeyTok::T)],
+        ),
+        (
+            FoundSimulator::MuniGolf,
+            "scorecard",
+            &[KeyStep::Key(KeyTok::S)],
+        ),
+        (
+            FoundSimulator::PureplayConnect,
+            "scorecard",
+            &[KeyStep::Key(KeyTok::T)],
+        ),
+        (
+            FoundSimulator::MaxBogey,
+            "hit_shot",
+            &[KeyStep::Key(KeyTok::Space)],
+        ),
+        (
+            FoundSimulator::MuniGolf,
+            "aim_reset",
+            &[KeyStep::Key(KeyTok::R)],
+        ),
+        (
+            FoundSimulator::GsPro,
+            "aim_reset",
+            &[KeyStep::Key(KeyTok::A)],
+        ),
     ];
     let refused: &[(FoundSimulator, &str)] = &[
         (FoundSimulator::MaxBogey, "club_up"),
@@ -4957,15 +5415,24 @@ fn a_press_on_the_page_sends_the_connected_simulators_key() {
 #[test]
 fn a_disabled_remote_card_shows_its_reason_and_starts_no_press() {
     let js = include_str!("assets/app.js").replace("\r\n", "\n");
-    let start = js.find("function remoteCardButton(r, card, group)").expect("remoteCardButton");
+    let start = js
+        .find("function remoteCardButton(r, card, group)")
+        .expect("remoteCardButton");
     let end = start + js[start..].find("function remoteGroup").expect("it ends");
     let body = &js[start..end];
     assert!(body.contains("card.disabled_reason"));
     assert!(body.contains("aria-disabled"));
     assert!(body.contains("btn.title = card.disabled_reason"));
-    let disabled_branch = body.find("else if (card.disabled_reason)").expect("a branch for it");
-    let press = body.find("remotePressStart(card, ev.pointerId)").expect("the press");
-    assert!(disabled_branch < press, "the disabled branch is taken before the press handler");
+    let disabled_branch = body
+        .find("else if (card.disabled_reason)")
+        .expect("a branch for it");
+    let press = body
+        .find("remotePressStart(card, ev.pointerId)")
+        .expect("the press");
+    assert!(
+        disabled_branch < press,
+        "the disabled branch is taken before the press handler"
+    );
     assert!(body[disabled_branch..press].contains("remoteShowNotice(card.disabled_reason)"));
 }
 
@@ -4976,9 +5443,14 @@ fn a_disabled_remote_card_shows_its_reason_and_starts_no_press() {
 fn the_settings_back_button_goes_up_one_level_not_through_history() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let js = std::fs::read_to_string(root.join("src/web/assets/app.js")).unwrap();
-    let start = js.find("$(\"settings-back\").addEventListener").expect("back handler");
+    let start = js
+        .find("$(\"settings-back\").addEventListener")
+        .expect("back handler");
     let handler = &js[start..js[start..].find("function renderSettingsTab").unwrap() + start];
-    assert!(handler.contains("openSettingsPage(parent.id, true)"), "{handler}");
+    assert!(
+        handler.contains("openSettingsPage(parent.id, true)"),
+        "{handler}"
+    );
     let before_parent = &handler[..handler.find("openSettingsPage(parent.id").unwrap()];
     assert!(
         !before_parent.contains("history.back()"),
@@ -5018,7 +5490,10 @@ fn the_text_size_is_a_per_device_scale_on_every_font_size() {
     }
     assert!(html.contains("id=\"device-fontsize\""));
     assert!(js.contains("setProperty(\"--font-scale\""));
-    assert!(js.contains("size: raw && FONT_SIZES.some"), "the size is stored with the device look");
+    assert!(
+        js.contains("size: raw && FONT_SIZES.some"),
+        "the size is stored with the device look"
+    );
 }
 
 /// W4/W5: the shot values share the row's width, and the remote sheet is
@@ -5103,19 +5578,16 @@ async fn the_status_api_answers_without_pairing() {
         response.headers()[hyper::header::CONTENT_TYPE],
         "application/json"
     );
-    assert_eq!(
-        response.headers()[hyper::header::CACHE_CONTROL],
-        "no-store"
-    );
-    assert_eq!(
-        response.headers()["access-control-allow-origin"],
-        "*"
-    );
+    assert_eq!(response.headers()[hyper::header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["apiVersion"], 1);
     // The clock travels in RFC3339: a date, a time and a zone.
     let time = body["time"].as_str().expect("a time");
-    assert!(time.contains('T') && (time.contains('+') || time.ends_with('Z')), "{time}");
+    assert!(
+        time.contains('T') && (time.contains('+') || time.ends_with('Z')),
+        "{time}"
+    );
     assert!(body["simulator"].is_object());
     assert!(body["launchMonitor"].is_object());
     assert!(body["putting"].is_object());
@@ -5141,7 +5613,14 @@ async fn the_status_api_field_set_is_pinned() {
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(
         key_set(&body),
-        vec!["apiVersion", "lastShot", "launchMonitor", "putting", "simulator", "time"]
+        vec![
+            "apiVersion",
+            "lastShot",
+            "launchMonitor",
+            "putting",
+            "simulator",
+            "time"
+        ]
     );
     assert_eq!(key_set(&body["simulator"]), vec!["name", "state"]);
     assert_eq!(
@@ -5272,8 +5751,7 @@ async fn the_status_api_follows_the_driver_states() {
     });
     assert_eq!(status().await["launchMonitor"]["connection"], "wifi");
     ctx.update_settings(|s| {
-        s.monitors.mlm2pro.connection_mode =
-            crate::launch_monitor::mlm2pro::ConnectionMode::Usb;
+        s.monitors.mlm2pro.connection_mode = crate::launch_monitor::mlm2pro::ConnectionMode::Usb;
     });
     assert_eq!(status().await["launchMonitor"]["connection"], "usb");
     ctx.update_settings(|s| {
@@ -5330,9 +5808,7 @@ async fn the_status_api_follows_the_driver_states() {
 async fn the_status_api_off_is_a_404_and_on_again_works() {
     let harness = start_harness("status-switch", Duration::from_secs(5)).await;
     let client = client();
-    harness
-        .ctx
-        .update_settings(|s| s.web.status_api = false);
+    harness.ctx.update_settings(|s| s.web.status_api = false);
     for path in ["/api/v1/status", "/api/v1/stream"] {
         let response = client.get(harness.url(path)).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
@@ -5368,20 +5844,28 @@ async fn the_status_api_is_get_only() {
             .send()
             .await
             .unwrap();
-        assert_eq!(post.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED, "POST {path}");
+        assert_eq!(
+            post.status(),
+            reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            "POST {path}"
+        );
         let put = client
             .put(harness.url(path))
             .body("{}")
             .send()
             .await
             .unwrap();
-        assert_eq!(put.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED, "PUT {path}");
-        let head = client
-            .head(harness.url(path))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(head.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED, "HEAD {path}");
+        assert_eq!(
+            put.status(),
+            reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            "PUT {path}"
+        );
+        let head = client.head(harness.url(path)).send().await.unwrap();
+        assert_eq!(
+            head.status(),
+            reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            "HEAD {path}"
+        );
     }
     let _ = std::fs::remove_dir_all(&harness.dir);
 }
@@ -5414,10 +5898,7 @@ async fn the_status_api_stream_carries_status_shot_and_keepalive() {
         response.headers()[hyper::header::CONTENT_TYPE],
         "text/event-stream"
     );
-    assert_eq!(
-        response.headers()["access-control-allow-origin"],
-        "*"
-    );
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
     // The first event is the full document.
     let first = read_sse_until(&mut response, "event: status").await;
     assert!(first.contains("\"apiVersion\":1"), "{first}");
@@ -5438,7 +5919,10 @@ async fn the_status_api_stream_carries_status_shot_and_keepalive() {
             }
         }
     }
-    assert!(seen_keepalive, "the stream must keep itself warm with comments");
+    assert!(
+        seen_keepalive,
+        "the stream must keep itself warm with comments"
+    );
     let _ = server.shutdown.send(true);
     server.task.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -5509,9 +5993,7 @@ async fn the_status_api_stream_ends_when_the_setting_goes_off() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
-    harness
-        .ctx
-        .update_settings(|s| s.web.status_api = false);
+    harness.ctx.update_settings(|s| s.web.status_api = false);
     // Nudge the state so the producer's next tick re-checks the switch.
     harness.ctx.set_lm_status("CONNECTED, READY");
     assert!(

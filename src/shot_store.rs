@@ -546,7 +546,13 @@ pub fn apply_retention(
     let mut ordered: Vec<(i64, String, Vec<StoredShot>)> = rounds
         .into_iter()
         .filter(|(key, _)| Some(key.as_str()) != active)
-        .map(|(key, list)| (list.iter().map(|s| s.created_at).max().unwrap_or(0), key, list))
+        .map(|(key, list)| {
+            (
+                list.iter().map(|s| s.created_at).max().unwrap_or(0),
+                key,
+                list,
+            )
+        })
         .collect();
     ordered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
@@ -596,7 +602,9 @@ pub fn apply_retention(
         let removed = delete_shots(shots, &list);
         if removed > 0 {
             report.rounds_removed += 1;
-            report.shots_removed.extend(list.iter().map(|s| s.id.clone()));
+            report
+                .shots_removed
+                .extend(list.iter().map(|s| s.id.clone()));
         }
     }
     report
@@ -701,12 +709,10 @@ fn summarize(shots: &Path, id: String, stored: &[StoredShot]) -> (i64, SessionSu
     let files = stored.iter().flat_map(|s| {
         let clips = [1, 2].into_iter();
         let clips = clips.filter_map(|slot| shot_video_path(shots, s, slot));
-        clips
-            .chain(shot_impact_zip_path(shots, s))
-            .chain([
-                crate::impact_overlay::side_car_path(shots, s),
-                s.meta_path(shots),
-            ])
+        clips.chain(shot_impact_zip_path(shots, s)).chain([
+            crate::impact_overlay::side_car_path(shots, s),
+            s.meta_path(shots),
+        ])
     });
     let summary = SessionSummary {
         label: if first.session.is_empty() {
@@ -934,8 +940,7 @@ mod tests {
     /// The guard and the path together: the guard removes the folder when
     /// the test drops it, panics included.
     fn temp_shots_dir(tag: &str) -> (crate::testdirs::TempDirGuard, PathBuf) {
-        let temp_guard =
-            crate::testdirs::TempDirGuard::new(&format!("shot-store-test-{tag}"));
+        let temp_guard = crate::testdirs::TempDirGuard::new(&format!("shot-store-test-{tag}"));
         let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).expect("temp dir");
         (temp_guard, dir)
@@ -997,7 +1002,9 @@ mod tests {
     fn max_saved_rounds_keeps_the_newest_and_the_active_round() {
         let (_keep, dir) = temp_shots_dir("retention-rounds");
         let shots = shots_dir(&dir);
-        let rounds: Vec<String> = (1..=5).map(|d| make_round(&shots, &dir, d, 1, 10)).collect();
+        let rounds: Vec<String> = (1..=5)
+            .map(|d| make_round(&shots, &dir, d, 1, 10))
+            .collect();
         // Day 5 is the active round; keep the newest two others.
         let report = apply_retention(&shots, 2, 0, Some(&rounds[4]), false);
         assert_eq!(report.rounds_removed, 2);
@@ -1052,7 +1059,9 @@ mod tests {
     fn videos_only_max_saved_rounds_keeps_shot_data() {
         let (_keep, dir) = temp_shots_dir("retention-rounds-videos");
         let shots = shots_dir(&dir);
-        let rounds: Vec<String> = (1..=4).map(|d| make_round(&shots, &dir, d, 2, 10)).collect();
+        let rounds: Vec<String> = (1..=4)
+            .map(|d| make_round(&shots, &dir, d, 2, 10))
+            .collect();
         let report = apply_retention(&shots, 1, 0, Some(&rounds[3]), true);
         assert_eq!(report.rounds_removed, 0);
         assert_eq!(report.videos_removed, 4);
@@ -1401,9 +1410,11 @@ mod tests {
         // A third clip is ignored (two angles max per shot).
         let clip3 = cache.join("SWING_C.mp4");
         std::fs::write(&clip3, b"fake-clip-three").unwrap();
-        assert!(attach_shot_video(&shots, &mut stored, 30, &clip3, None, None)
-            .expect("attach 3")
-            .is_none());
+        assert!(
+            attach_shot_video(&shots, &mut stored, 30, &clip3, None, None)
+                .expect("attach 3")
+                .is_none()
+        );
         assert_eq!(stored.video_count(), 2);
 
         // Both clips exist on disk inside the shot folder and resolve.
@@ -1449,10 +1460,15 @@ mod tests {
         assert_eq!(stored.clip_fps, 40, "the rate of the swing video");
 
         // A duplicate swing clip is ignored, not written over angle 1.
-        assert!(attach_shot_video(&shots, &mut stored, 40, &swing, Some(1), None)
-            .expect("attach dup")
-            .is_none());
-        assert_eq!(std::fs::read(shot_video_path(&shots, &stored, 1).unwrap()).unwrap(), b"swing");
+        assert!(
+            attach_shot_video(&shots, &mut stored, 40, &swing, Some(1), None)
+                .expect("attach dup")
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read(shot_video_path(&shots, &stored, 1).unwrap()).unwrap(),
+            b"swing"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1467,7 +1483,8 @@ mod tests {
         save_shot(&shots, &stored).expect("save");
         let clip = dir.join("RIFF_x.mp4");
         std::fs::write(&clip, b"clip").unwrap();
-        let mut attach = |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle, None);
+        let mut attach =
+            |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle, None);
 
         assert!(attach(40, Some(1)).unwrap().is_some());
         assert!(attach(40, Some(1)).unwrap().is_none());
@@ -1489,7 +1506,8 @@ mod tests {
         let clip = dir.join("RIFF_x.mp4");
         std::fs::write(&clip, b"clip").unwrap();
         assert_eq!(stored.angle2_clip_fps, None, "a fresh shot has none");
-        let mut attach = |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle, None);
+        let mut attach =
+            |fps, angle| attach_shot_video(&shots, &mut stored, fps, &clip, angle, None);
 
         assert!(attach(40, Some(1)).unwrap().is_some());
         assert!(attach(3, Some(2)).unwrap().is_some());
@@ -1514,8 +1532,15 @@ mod tests {
         let shots = shots_dir(&dir);
         let mut stored = sample_shot(11, 1);
         save_shot(&shots, &stored).expect("save");
-        let err = attach_shot_video(&shots, &mut stored, 15, Path::new("/nonexistent/x.mp4"), None, None)
-            .expect_err("must fail");
+        let err = attach_shot_video(
+            &shots,
+            &mut stored,
+            15,
+            Path::new("/nonexistent/x.mp4"),
+            None,
+            None,
+        )
+        .expect_err("must fail");
         assert!(err.contains("not a file"), "{err}");
         assert!(stored.angle1.is_none());
         std::fs::remove_dir_all(&dir).ok();
@@ -1536,9 +1561,11 @@ mod tests {
         // The swing clip (slot 1) with its announced frame.
         let swing = dir.join("RIFF_x.mp4");
         std::fs::write(&swing, b"swing").unwrap();
-        assert!(attach_shot_video(&shots, &mut stored, 40, &swing, Some(1), Some(121))
-            .unwrap()
-            .is_some());
+        assert!(
+            attach_shot_video(&shots, &mut stored, 40, &swing, Some(1), Some(121))
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(stored.swing_impact_frame, Some(121));
 
         // It survives the file.
@@ -1563,16 +1590,23 @@ mod tests {
         save_shot(&shots2, &stored2).expect("save");
         let impact = dir2.join("RIFF_x_impact.mp4");
         std::fs::write(&impact, b"impact").unwrap();
-        assert!(attach_shot_video(&shots2, &mut stored2, 3, &impact, Some(2), Some(7))
-            .unwrap()
-            .is_some());
+        assert!(
+            attach_shot_video(&shots2, &mut stored2, 3, &impact, Some(2), Some(7))
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(stored2.swing_impact_frame, None, "slot 2 takes no frame");
         let swing2 = dir2.join("RIFF_y.mp4");
         std::fs::write(&swing2, b"swing").unwrap();
-        assert!(attach_shot_video(&shots2, &mut stored2, 40, &swing2, Some(1), None)
-            .unwrap()
-            .is_some());
-        assert_eq!(stored2.swing_impact_frame, None, "no announcement, no frame");
+        assert!(
+            attach_shot_video(&shots2, &mut stored2, 40, &swing2, Some(1), None)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            stored2.swing_impact_frame, None,
+            "no announcement, no frame"
+        );
         std::fs::remove_dir_all(&dir2).ok();
     }
 
@@ -1613,7 +1647,11 @@ mod tests {
     #[test]
     fn impact_zip_and_overlay_delete_strip_and_bytes_grouped_and_ungrouped() {
         for grouped in [true, false] {
-            let (_keep, dir) = temp_shots_dir(if grouped { "zip-grouped" } else { "zip-ungrouped" });
+            let (_keep, dir) = temp_shots_dir(if grouped {
+                "zip-grouped"
+            } else {
+                "zip-ungrouped"
+            });
             let shots = shots_dir(&dir);
             let mut stored = sample_shot(1, 0).in_session("session-20261222-120000", grouped);
             save_shot(&shots, &stored).expect("save");
@@ -1638,7 +1676,10 @@ mod tests {
             assert!(zip_path.is_file());
 
             // Saving again does not overwrite.
-            assert_eq!(attach_shot_impact_zip(&shots, &mut stored, &zip_src).unwrap(), None);
+            assert_eq!(
+                attach_shot_impact_zip(&shots, &mut stored, &zip_src).unwrap(),
+                None
+            );
 
             // Overlay sidecar (impact.json / <id>_impact.json).
             let overlay = crate::impact_overlay::ImpactOverlay::default();
@@ -1648,7 +1689,10 @@ mod tests {
             let overlay_len = std::fs::metadata(&overlay_path).unwrap().len();
 
             // Accounting includes clip + zip (+ overlay for round_bytes and session summary).
-            assert_eq!(video_bytes(&shots, std::slice::from_ref(&stored)), 100 + 250);
+            assert_eq!(
+                video_bytes(&shots, std::slice::from_ref(&stored)),
+                100 + 250
+            );
             let meta_len = std::fs::metadata(stored.meta_path(&shots)).unwrap().len();
             let rb = round_bytes(&shots, std::slice::from_ref(&stored));
             assert_eq!(rb, 100 + 250 + overlay_len + meta_len);

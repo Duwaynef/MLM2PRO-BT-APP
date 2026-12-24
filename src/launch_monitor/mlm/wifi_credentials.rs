@@ -45,7 +45,13 @@ mod tests {
         assert!(!load(&s).is_set());
         store(&mut s, "  HomeNet ", "pw1".into());
         let seen = load(&s);
-        assert_eq!(seen, SavedWifi { ssid: "HomeNet".into(), phrase: "pw1".into() });
+        assert_eq!(
+            seen,
+            SavedWifi {
+                ssid: "HomeNet".into(),
+                phrase: "pw1".into()
+            }
+        );
         // The MLM2PRO's own fields are the store, under the old keys.
         assert_eq!(s.monitors.mlm2pro.native_wifi.wifi_ssid, "HomeNet");
         let json = serde_json::to_value(&s).unwrap();
@@ -64,7 +70,10 @@ mod tests {
         let loaded = load_settings(&path);
         assert_eq!(
             load(&loaded),
-            SavedWifi { ssid: "SimNet".into(), phrase: "hunter2".into() }
+            SavedWifi {
+                ssid: "SimNet".into(),
+                phrase: "hunter2".into()
+            }
         );
     }
 }

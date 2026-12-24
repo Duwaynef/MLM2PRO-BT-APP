@@ -76,9 +76,7 @@ pub fn fps_to_interval(fps: u32) -> Interval {
 #[must_use]
 pub fn pick(modes: &[Mode], request: Request) -> Option<usize> {
     let usable = |m: &Mode| m.width > 0 && m.height > 0 && m.frame_interval > 0;
-    let mut candidates: Vec<usize> = (0..modes.len())
-        .filter(|i| usable(&modes[*i]))
-        .collect();
+    let mut candidates: Vec<usize> = (0..modes.len()).filter(|i| usable(&modes[*i])).collect();
     if candidates.is_empty() {
         return None;
     }
@@ -86,15 +84,20 @@ pub fn pick(modes: &[Mode], request: Request) -> Option<usize> {
         let sized: Vec<usize> = candidates
             .iter()
             .copied()
-            .filter(|i| {
-                modes[*i].width == request.width && modes[*i].height == request.height
-            })
+            .filter(|i| modes[*i].width == request.width && modes[*i].height == request.height)
             .collect();
         if !sized.is_empty() {
             candidates = sized;
         }
     }
-    if request.fps > 0 {
+    if request.fps == crate::putting_tracker::UNLIMITED_FPS {
+        // The highest rate this size has, whatever the rate classes below say.
+        let top = candidates
+            .iter()
+            .map(|i| interval_to_fps(modes[*i].frame_interval))
+            .max();
+        candidates.retain(|i| Some(interval_to_fps(modes[*i].frame_interval)) == top);
+    } else if request.fps > 0 {
         let rated: Vec<usize> = candidates
             .iter()
             .copied()
@@ -150,6 +153,28 @@ mod tests {
         assert_eq!(interval_to_fps(0), 0);
         assert_eq!(interval_to_fps(-5), 0);
         assert_eq!(fps_to_interval(0), 0);
+    }
+
+    #[test]
+    fn unlimited_picks_the_highest_rate_at_the_size() {
+        let modes = [
+            mode(1920, 1080, Subtype::Mjpg, 60),
+            mode(1920, 1080, Subtype::Mjpg, 30),
+            mode(1920, 1080, Subtype::Yuy2, 5),
+            mode(640, 480, Subtype::Mjpg, 240),
+        ];
+        let request = Request {
+            width: 1920,
+            height: 1080,
+            fps: crate::putting_tracker::UNLIMITED_FPS,
+        };
+        assert_eq!(pick(&modes, request), Some(0));
+        let any = Request {
+            width: 0,
+            height: 0,
+            ..request
+        };
+        assert_eq!(pick(&modes, any), Some(3));
     }
 
     /// The SV305 Pro's case: 800x600 offered at several rates — the quick

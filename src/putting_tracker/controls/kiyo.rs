@@ -240,14 +240,27 @@ pub fn commands(key: &str, value: i64, sent: &ControlValues) -> Option<Vec<Comma
     let manual_quality = |value: i64| {
         [
             [0xC0, 0x0E, 0x09, 0, 0, 0, 0, 0],
-            [0xC0, 0x0E, 0x0B, value.clamp(QUALITY_MIN, QUALITY_MAX) as u8, 0, 0, 0, 0],
+            [
+                0xC0,
+                0x0E,
+                0x0B,
+                value.clamp(QUALITY_MIN, QUALITY_MAX) as u8,
+                0,
+                0,
+                0,
+                0,
+            ],
         ]
     };
     let hdr_on = [0xFF, 0x02, 0x01, 0, 0, 0, 0, 0];
     // Focus mode and lighting are one command, c00a01 <mode> 000000 <lighting>,
     // so the other one's value is kept.
     let focus_byte = |k: &str| {
-        let value = if k == key { Some(value) } else { sent.get(k).copied() };
+        let value = if k == key {
+            Some(value)
+        } else {
+            sent.get(k).copied()
+        };
         u8::from(value.unwrap_or(0) != 0)
     };
     Some(match key {

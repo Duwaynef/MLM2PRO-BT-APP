@@ -219,8 +219,7 @@ fn doc_index(page: HelpPage) -> Option<usize> {
 /// showing it.
 #[cfg(test)]
 pub(crate) fn help_doc_paths() -> Vec<&'static str> {
-    DOCS
-        .iter()
+    DOCS.iter()
         .map(|d| d.path)
         .filter(|p| p.starts_with("docs/"))
         .collect()
@@ -1051,10 +1050,7 @@ fn render_about(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.weak(egui::RichText::new("App icon by").small());
-            if ui
-                .link(egui::RichText::new("Icons8").small())
-                .clicked()
-            {
+            if ui.link(egui::RichText::new("Icons8").small()).clicked() {
                 let _ = crate::external::open_url(Some(&app.ctx.logger), ICONS8_URL);
             }
         });
@@ -1128,7 +1124,8 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
             });
         }
         None if *install_state == UpdateInstallState::Idle
-            && state.update_outcome == Some(UpdateOutcome::NoReleaseOnChannel) => {
+            && state.update_outcome == Some(UpdateOutcome::NoReleaseOnChannel) =>
+        {
             // The channel is empty, which is not "up to date": the app says
             // what the channel holds.
             ui.horizontal_wrapped(|ui| {
@@ -1157,9 +1154,7 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
             total: Some(total @ 1..),
         } => {
             ui.add_space(6.0);
-            ui.add(egui::ProgressBar::new(
-                *downloaded as f32 / *total as f32,
-            ));
+            ui.add(egui::ProgressBar::new(*downloaded as f32 / *total as f32));
             ui.label(update_progress_label(install_state));
         }
         _ => {
@@ -1179,7 +1174,10 @@ fn render_updates(app: &AppShell, ui: &mut egui::Ui, state: &UiState) {
     ui.add_space(6.0);
     // The channel is picked in Settings -> Application; the check there and
     // here both read the value in force.
-    let effective = state.settings.application_settings.effective_update_channel();
+    let effective = state
+        .settings
+        .application_settings
+        .effective_update_channel();
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Update channel: {}", effective.name()));
         ui.weak("Change it in Settings \u{2192} Application.");
@@ -1222,7 +1220,11 @@ mod tests {
             let file = root.join(doc.path);
             let text =
                 std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", doc.path));
-            for link in text.split("](").skip(1).map(|t| t.split(')').next().unwrap_or("")) {
+            for link in text
+                .split("](")
+                .skip(1)
+                .map(|t| t.split(')').next().unwrap_or(""))
+            {
                 let link = link.trim();
                 if link.is_empty()
                     || link.starts_with("http://")

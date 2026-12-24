@@ -260,7 +260,10 @@ fn set_simulator_choice(document: &mut Document) {
         Some(9210) => "MuniGolf",
         _ => "Custom",
     };
-    open_connect.insert("Simulator".to_string(), Value::String(simulator.to_string()));
+    open_connect.insert(
+        "Simulator".to_string(),
+        Value::String(simulator.to_string()),
+    );
 }
 
 /// "Require Alignment Before Session" used to be off by default, and every file
@@ -493,8 +496,7 @@ mod tests {
     /// The guard and the path together: the guard removes the folder when
     /// the test drops it, panics included.
     fn temp_file(tag: &str) -> (crate::testdirs::TempDirGuard, PathBuf) {
-        let temp_guard =
-            crate::testdirs::TempDirGuard::new(&format!("settings-upgrade-{tag}"));
+        let temp_guard = crate::testdirs::TempDirGuard::new(&format!("settings-upgrade-{tag}"));
         let dir = temp_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         (temp_guard, dir.join("Settings.json"))
@@ -580,7 +582,10 @@ mod tests {
             ]
         );
         assert!(
-            text.starts_with(&format!("{{\n  \"SettingsVersion\": {},", super::CURRENT_VERSION)),
+            text.starts_with(&format!(
+                "{{\n  \"SettingsVersion\": {},",
+                super::CURRENT_VERSION
+            )),
             "{text}"
         );
         // The old keys are gone from the document. ("Accent" is checked by
@@ -592,10 +597,16 @@ mod tests {
             .keys()
             .collect::<Vec<_>>();
         assert!(
-            !app_keys.iter().any(|key| key.eq_ignore_ascii_case("Accent")),
+            !app_keys
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case("Accent")),
             "{app_keys:?}"
         );
-        for gone in ["UseBackupManager", "LogSquareGolfHeartbeatMessages", "plain-code"] {
+        for gone in [
+            "UseBackupManager",
+            "LogSquareGolfHeartbeatMessages",
+            "plain-code",
+        ] {
             assert!(!text.contains(gone), "{gone}");
         }
         assert_eq!(text.matches("\"WebApiToken\": \"enc:").count(), 1);
@@ -655,7 +666,12 @@ mod tests {
         let (mut settings, _) = load_settings_with_warning(&path);
         settings.video.alignment_gate_enabled = false;
         crate::settings::save_settings(&path, &settings).unwrap();
-        assert!(!load_settings_with_warning(&path).0.video.alignment_gate_enabled);
+        assert!(
+            !load_settings_with_warning(&path)
+                .0
+                .video
+                .alignment_gate_enabled
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -683,7 +699,8 @@ mod tests {
     fn the_nordic_theme_rename_is_applied_once() {
         let theme = |version: u64, stored: Value| {
             let (_keep, path) = temp_file("theme");
-            let file = json!({ "SettingsVersion": version, "ApplicationSettings": { "Theme": stored } });
+            let file =
+                json!({ "SettingsVersion": version, "ApplicationSettings": { "Theme": stored } });
             std::fs::write(&path, file.to_string()).unwrap();
             let (settings, warning) = load_settings_with_warning(&path);
             assert_eq!(warning, None);
@@ -716,7 +733,8 @@ mod tests {
             if let Some(hc) = hc {
                 app.insert("HighContrast".to_string(), hc);
             }
-            let file = json!({ "SettingsVersion": version, "ApplicationSettings": Value::Object(app) });
+            let file =
+                json!({ "SettingsVersion": version, "ApplicationSettings": Value::Object(app) });
             std::fs::write(&path, file.to_string()).unwrap();
             let (settings, warning) = load_settings_with_warning(&path);
             assert_eq!(warning, None);
@@ -776,13 +794,20 @@ mod tests {
         // The switch on: the channel becomes Preview, the switch is gone.
         let (channel, saved) = migrated(4, Some(json!(true)));
         assert_eq!(channel, Some(UpdateChannel::Preview));
-        assert_eq!(saved["ApplicationSettings"]["UpdateChannel"], json!("Preview"));
-        assert!(saved["ApplicationSettings"].get("CheckPreviewUpdates").is_none());
+        assert_eq!(
+            saved["ApplicationSettings"]["UpdateChannel"],
+            json!("Preview")
+        );
+        assert!(saved["ApplicationSettings"]
+            .get("CheckPreviewUpdates")
+            .is_none());
         // The switch off: nothing is written, the channel stays unset.
         let (channel, saved) = migrated(4, Some(json!(false)));
         assert_eq!(channel, None);
         assert!(saved["ApplicationSettings"].get("UpdateChannel").is_none());
-        assert!(saved["ApplicationSettings"].get("CheckPreviewUpdates").is_none());
+        assert!(saved["ApplicationSettings"]
+            .get("CheckPreviewUpdates")
+            .is_none());
         // No switch at all: the channel stays unset.
         let (channel, saved) = migrated(0, None);
         assert_eq!(channel, None);
@@ -881,7 +906,10 @@ mod tests {
         // The old default, exactly: moves to the new one, in the file.
         let (values, saved) = migrated(3, Some(ids(&old_default)));
         assert_eq!(values, new_default);
-        assert_eq!(saved["HomePanels"]["ShotsTable"]["Values"], ids(&new_default));
+        assert_eq!(
+            saved["HomePanels"]["ShotsTable"]["Values"],
+            ids(&new_default)
+        );
         // A customised list — a subset — stays, even inside the file.
         let custom = vec![MetricId::Carry, MetricId::BallSpeed];
         let (values, saved) = migrated(3, Some(ids(&custom)));
@@ -944,7 +972,10 @@ mod tests {
 
         // Known ports keep their simulator; the address and port stay.
         let (simulator, ip, port) = choice(1, json!({ "GsProIp": "192.0.2.50", "GsProPort": 921 }));
-        assert_eq!((simulator, ip.as_str(), port), (Simulator::GsPro, "192.0.2.50", 921));
+        assert_eq!(
+            (simulator, ip.as_str(), port),
+            (Simulator::GsPro, "192.0.2.50", 921)
+        );
         let (simulator, _, port) = choice(2, json!({ "GsProPort": 999 }));
         assert_eq!((simulator, port), (Simulator::InfiniteTees, 999));
         let (simulator, _, port) = choice(2, json!({ "GsProIp": "localhost", "GsProPort": 9210 }));
@@ -995,16 +1026,27 @@ mod tests {
             doc.as_object().unwrap().clone()
         };
         let hidden_of = |doc: &Document, key: &str| -> String {
-            doc["Remote"]["Overrides"][key]["Hidden"][0].as_str().unwrap_or("").to_string()
+            doc["Remote"]["Overrides"][key]["Hidden"][0]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
         };
         // The last pick in the remote wins.
         let mut d = doc("general/maxbogey", Some("GsPro"));
         upgrade(&mut d);
         assert_eq!(hidden_of(&d, "general"), "from_maxbogey");
-        assert_eq!(hidden_of(&d, "putting"), "putting_muni", "the only stored one");
+        assert_eq!(
+            hidden_of(&d, "putting"),
+            "putting_muni",
+            "the only stored one"
+        );
         assert_eq!(d["Remote"]["ActiveLayout"], "general");
         assert!(d["Remote"].get("AutoSelect").is_none());
-        assert_eq!(d["Remote"]["CustomLayouts"].as_array().unwrap().len(), 2, "no custom layout lost");
+        assert_eq!(
+            d["Remote"]["CustomLayouts"].as_array().unwrap().len(),
+            2,
+            "no custom layout lost"
+        );
         assert_eq!(d["Remote"]["CustomLayouts"][0]["From"], "general");
         assert_eq!(d["Remote"]["CustomLayouts"][1]["From"], "putting");
         // No pick: the simulator chosen in Settings.

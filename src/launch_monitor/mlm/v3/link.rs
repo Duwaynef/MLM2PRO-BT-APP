@@ -41,9 +41,14 @@ pub enum LinkCommand {
     CancelPendingArm,
     /// Start (`10009`) or stop (`10010`) one camera's RTSP stream. Only the
     /// LAN modes carry the streams; over Bluetooth it is dropped.
-    Camera { start: bool, camera_id: u8 },
+    Camera {
+        start: bool,
+        camera_id: u8,
+    },
     /// The ball position video's impact camera: may start while armed.
-    BallViewCamera { start: bool },
+    BallViewCamera {
+        start: bool,
+    },
 }
 
 pub struct Characteristics {
@@ -816,9 +821,15 @@ mod tests {
         assert_eq!(tried, [WITH]);
         assert!(!result.ok() && result.encryption_required && !result.link_closed);
         let text = result.describe(CharPropFlags::WRITE | CharPropFlags::WRITE_WITHOUT_RESPONSE);
-        assert!(text.starts_with("failed, the unit needs a paired"), "{text}");
+        assert!(
+            text.starts_with("failed, the unit needs a paired"),
+            "{text}"
+        );
         // Other refusals still fall back.
-        let (result, _) = run([WITH, WITHOUT], &[(WITH, Err(("Write Not Permitted", false)))]);
+        let (result, _) = run(
+            [WITH, WITHOUT],
+            &[(WITH, Err(("Write Not Permitted", false)))],
+        );
         assert!(!result.encryption_required && result.written == Some(WITHOUT));
     }
 
@@ -887,7 +898,9 @@ mod tests {
         assert_eq!(result.pairing, Some(Ok(PairOutcome::Paired)));
         let (warn, line) = encryption_log_line(&result).expect("a line");
         assert!(!warn && line.contains("now paired"), "{line}");
-        assert!(result.describe(CharPropFlags::WRITE).contains("pairing -> Paired"));
+        assert!(result
+            .describe(CharPropFlags::WRITE)
+            .contains("pairing -> Paired"));
     }
 
     #[test]
@@ -902,7 +915,10 @@ mod tests {
         assert!(!result.ok() && matches!(result.pairing, Some(Err(_))));
         let (warn, line) = encryption_log_line(&result).expect("a line");
         assert!(warn && line.contains("timed out"), "{line}");
-        assert!(line.contains("pair this unit in Windows Bluetooth settings"), "{line}");
+        assert!(
+            line.contains("pair this unit in Windows Bluetooth settings"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -920,8 +936,11 @@ mod tests {
 
     #[test]
     fn no_pairing_when_not_allowed_or_not_needed() {
-        let (result, tried, pairs) =
-            run_paired(false, &[(WITH, Err((ENCRYPTION, false)))], Ok(PairOutcome::Paired));
+        let (result, tried, pairs) = run_paired(
+            false,
+            &[(WITH, Err((ENCRYPTION, false)))],
+            Ok(PairOutcome::Paired),
+        );
         assert_eq!((pairs, tried), (0, vec![WITH]));
         assert!(result.pairing.is_none());
         let (warn, line) = encryption_log_line(&result).expect("the hint");

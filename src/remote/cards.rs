@@ -230,16 +230,34 @@ mod tests {
         assert!(HoldMode::Off.is_valid());
         assert!(HoldMode::KeepDown.is_valid());
         let combo = KeyCombo::parse("m").unwrap();
-        assert!(HoldMode::SendAfter { delay_ms: 500, key: combo }.is_valid());
-        assert!(!HoldMode::SendAfter { delay_ms: 10, key: combo }.is_valid());
+        assert!(HoldMode::SendAfter {
+            delay_ms: 500,
+            key: combo
+        }
+        .is_valid());
+        assert!(!HoldMode::SendAfter {
+            delay_ms: 10,
+            key: combo
+        }
+        .is_valid());
         // The upper bound keeps a huge delay off the worker.
-        assert!(!HoldMode::SendAfter { delay_ms: MAX_HOLD_DELAY_MS + 1, key: combo }.is_valid());
-        assert!(HoldMode::SendAfter { delay_ms: MAX_HOLD_DELAY_MS, key: combo }.is_valid());
+        assert!(!HoldMode::SendAfter {
+            delay_ms: MAX_HOLD_DELAY_MS + 1,
+            key: combo
+        }
+        .is_valid());
+        assert!(HoldMode::SendAfter {
+            delay_ms: MAX_HOLD_DELAY_MS,
+            key: combo
+        }
+        .is_valid());
     }
 
     #[test]
     fn double_tap_defaults_to_300_ms_and_rejects_tiny_intervals() {
-        let d = DoubleTap { interval_ms: DoubleTap::DEFAULT_INTERVAL_MS };
+        let d = DoubleTap {
+            interval_ms: DoubleTap::DEFAULT_INTERVAL_MS,
+        };
         assert!(d.is_valid());
         assert!(!DoubleTap { interval_ms: 5 }.is_valid());
     }
@@ -248,10 +266,23 @@ mod tests {
     fn double_tap_and_hold_delays_are_capped() {
         // A paired device hand-rolling a request must not be able to park the
         // worker with u64::MAX: both bounds refuse it.
-        assert!(!DoubleTap { interval_ms: u64::MAX }.is_valid());
-        assert!(!DoubleTap { interval_ms: MAX_DOUBLE_TAP_INTERVAL_MS + 1 }.is_valid());
-        assert!(DoubleTap { interval_ms: MAX_DOUBLE_TAP_INTERVAL_MS }.is_valid());
+        assert!(!DoubleTap {
+            interval_ms: u64::MAX
+        }
+        .is_valid());
+        assert!(!DoubleTap {
+            interval_ms: MAX_DOUBLE_TAP_INTERVAL_MS + 1
+        }
+        .is_valid());
+        assert!(DoubleTap {
+            interval_ms: MAX_DOUBLE_TAP_INTERVAL_MS
+        }
+        .is_valid());
         let combo = KeyCombo::parse("m").unwrap();
-        assert!(!HoldMode::SendAfter { delay_ms: u64::MAX, key: combo }.is_valid());
+        assert!(!HoldMode::SendAfter {
+            delay_ms: u64::MAX,
+            key: combo
+        }
+        .is_valid());
     }
 }

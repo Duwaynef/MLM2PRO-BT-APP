@@ -75,8 +75,7 @@ impl BleCentral {
     /// The one adapter cache of the app: every driver that shares it opens
     /// one `btleplug` manager between them instead of one each.
     pub fn shared() -> std::sync::Arc<BleCentral> {
-        static SHARED: std::sync::OnceLock<std::sync::Arc<BleCentral>> =
-            std::sync::OnceLock::new();
+        static SHARED: std::sync::OnceLock<std::sync::Arc<BleCentral>> = std::sync::OnceLock::new();
         std::sync::Arc::clone(SHARED.get_or_init(Default::default))
     }
 
@@ -293,7 +292,9 @@ trait BleLink {
     }
     /// Windows only: remove the system's pairing with the unit. `Ok(true)`
     /// when one was removed.
-    fn remove_stale_pairing(&self) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+    fn remove_stale_pairing(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
         Box::pin(async { Ok(false) })
     }
 }
@@ -325,7 +326,11 @@ impl BleLink for BleLinkPeripheral<'_> {
     }
 
     fn known_characteristics(&self) -> Vec<Uuid> {
-        self.0.characteristics().into_iter().map(|c| c.uuid).collect()
+        self.0
+            .characteristics()
+            .into_iter()
+            .map(|c| c.uuid)
+            .collect()
     }
 
     #[cfg(windows)]
@@ -376,14 +381,20 @@ impl BleLink for BleLinkPeripheral<'_> {
     }
 
     #[cfg(windows)]
-    fn remove_stale_pairing(&self) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+    fn remove_stale_pairing(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
         Box::pin(async move {
             let mac = self.0.address().into_inner();
-            let task = tokio::task::spawn_blocking(move || super::bond::unpair_ble_device_blocking(mac));
+            let task =
+                tokio::task::spawn_blocking(move || super::bond::unpair_ble_device_blocking(mac));
             match timeout(super::win_diag::UNPAIR_LIMIT, task).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(e)) => Err(format!("the unpair task ended unexpectedly: {e}")),
-                Err(_) => Err(format!("timed out after {} s", super::win_diag::UNPAIR_LIMIT.as_secs())),
+                Err(_) => Err(format!(
+                    "timed out after {} s",
+                    super::win_diag::UNPAIR_LIMIT.as_secs()
+                )),
             }
         })
     }
@@ -407,7 +418,10 @@ impl Needed<'_> {
     /// (for [`Needed::AnyOf`], of the set that is closest to complete).
     fn missing(&self, found: &[Uuid]) -> Option<Vec<Uuid>> {
         let missing_of = |set: &[Uuid]| -> Vec<Uuid> {
-            set.iter().filter(|uuid| !found.contains(uuid)).copied().collect()
+            set.iter()
+                .filter(|uuid| !found.contains(uuid))
+                .copied()
+                .collect()
         };
         let missing = match self {
             Self::All(required) => missing_of(required),
@@ -641,7 +655,9 @@ async fn connect_awaited<L: BleLink>(
             // A stale Windows pairing makes the system refuse the link; remove
             // it once, on the first call of a connect only, then retry.
             let mut removed = false;
-            if attempt == 1 && super::win_diag::should_remove_pairing(super::bond_policy::policy(), paired) {
+            if attempt == 1
+                && super::win_diag::should_remove_pairing(super::bond_policy::policy(), paired)
+            {
                 match p.remove_stale_pairing().await {
                     Ok(true) => {
                         removed = true;
@@ -649,7 +665,9 @@ async fn connect_awaited<L: BleLink>(
                         sleep(super::win_diag::AFTER_UNPAIR_DELAY).await;
                     }
                     Ok(false) => logger.debug("BLE: no Windows pairing to remove"),
-                    Err(e) => logger.warn(format!("BLE: could not remove the Windows pairing: {e}")),
+                    Err(e) => {
+                        logger.warn(format!("BLE: could not remove the Windows pairing: {e}"))
+                    }
                 }
             }
             sleep(SETTLE_DELAY).await;
@@ -879,7 +897,9 @@ mod tests {
     #[test]
     fn service_discovery_timeout_is_recognised() {
         assert!(is_service_discovery_timeout("Service discovery timed out"));
-        assert!(is_service_discovery_timeout("discover_services timed out after 15s"));
+        assert!(is_service_discovery_timeout(
+            "discover_services timed out after 15s"
+        ));
         assert!(!is_service_discovery_timeout("connect timed out after 20s"));
         assert!(!is_service_discovery_timeout("the device dropped the link"));
     }
@@ -985,7 +1005,8 @@ mod tests {
             &self,
             _what: &'static str,
             _elapsed_ms: u128,
-        ) -> Pin<Box<dyn Future<Output = Option<super::super::win_diag::FailureReport>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Option<super::super::win_diag::FailureReport>> + Send + '_>>
+        {
             Box::pin(async move {
                 Some(super::super::win_diag::FailureReport {
                     line: "fake diagnostic".to_string(),
@@ -994,7 +1015,9 @@ mod tests {
             })
         }
 
-        fn remove_stale_pairing(&self) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+        fn remove_stale_pairing(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
             Box::pin(async move {
                 self.unpairs.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
@@ -1048,13 +1071,13 @@ mod tests {
             })
         }
 
-        fn discover_services(&self) -> Pin<Box<dyn Future<Output = btleplug::Result<()>> + Send + '_>> {
+        fn discover_services(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = btleplug::Result<()>> + Send + '_>> {
             Box::pin(async move {
                 match next_step(&self.discover_script, &self.discover_index) {
                     None | Some(DiscoverStep::NotConnected) => Err(btleplug::Error::NotConnected),
-                    Some(DiscoverStep::Err) => {
-                        Err(btleplug::Error::Other("gatt error".into()))
-                    }
+                    Some(DiscoverStep::Err) => Err(btleplug::Error::Other("gatt error".into())),
                     Some(DiscoverStep::EmptyOk) => Ok(()),
                     Some(DiscoverStep::OkWith(uuids)) => {
                         self.characteristics.lock().unwrap().extend(uuids);
@@ -1075,9 +1098,14 @@ mod tests {
     #[tokio::test]
     async fn a_connect_slower_than_a_second_is_not_abandoned_off_linux() {
         let (_guard, logger) = test_logger("ble-slow-connect");
-        let link = FakeLink::new(vec![ConnectStep::SlowOk(Duration::from_millis(1400))], vec![]);
+        let link = FakeLink::new(
+            vec![ConnectStep::SlowOk(Duration::from_millis(1400))],
+            vec![],
+        );
         let start = Instant::now();
-        connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.expect("connect");
+        connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT)
+            .await
+            .expect("connect");
         assert!(
             start.elapsed() >= Duration::from_millis(1300),
             "the call was waited out, not abandoned at the 1 s poll"
@@ -1093,16 +1121,24 @@ mod tests {
     async fn a_failed_connect_is_closed_and_retried_once_off_linux() {
         let (_guard, logger) = test_logger("ble-retry");
         let link = FakeLink::new(vec![ConnectStep::Err, ConnectStep::Ok], vec![]);
-        connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.expect("retry succeeds");
+        connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT)
+            .await
+            .expect("retry succeeds");
         assert_eq!(link.connects.load(Ordering::SeqCst), 2);
-        assert_eq!(link.disconnects.load(Ordering::SeqCst), 1, "closed before the retry");
+        assert_eq!(
+            link.disconnects.load(Ordering::SeqCst),
+            1,
+            "closed before the retry"
+        );
     }
 
     #[tokio::test]
     async fn two_failed_connects_return_the_error_off_linux() {
         let (_guard, logger) = test_logger("ble-two-failures");
         let link = FakeLink::new(vec![ConnectStep::Err], vec![]);
-        let e = connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.unwrap_err();
+        let e = connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT)
+            .await
+            .unwrap_err();
         assert!(format!("{e:#}").contains("could not connect"), "{e:#}");
         assert_eq!(link.connects.load(Ordering::SeqCst), 2, "exactly one retry");
     }
@@ -1112,7 +1148,9 @@ mod tests {
         let (_guard, logger) = test_logger("ble-unpair");
         let mut link = FakeLink::new(vec![ConnectStep::Err, ConnectStep::Ok], vec![]);
         link.paired = Some(true);
-        connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.expect("retry succeeds");
+        connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT)
+            .await
+            .expect("retry succeeds");
         assert_eq!(link.unpairs.load(Ordering::SeqCst), 1);
     }
 
@@ -1121,13 +1159,20 @@ mod tests {
         let (_guard, logger) = test_logger("ble-unpair-twice");
         let mut link = FakeLink::new(vec![ConnectStep::Err], vec![]);
         link.paired = Some(true);
-        let e = connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.unwrap_err();
-        assert!(format!("{e:#}").contains("Windows refused the Bluetooth connection"), "{e:#}");
+        let e = connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("Windows refused the Bluetooth connection"),
+            "{e:#}"
+        );
         assert_eq!(link.unpairs.load(Ordering::SeqCst), 1);
         // A reconnect inside discovery (attempt > 1) never unpairs again.
         let mut again = FakeLink::new(vec![ConnectStep::Err, ConnectStep::Ok], vec![]);
         again.paired = Some(true);
-        connect_awaited(&again, &logger, 2, CONNECT_TIMEOUT).await.expect("retry");
+        connect_awaited(&again, &logger, 2, CONNECT_TIMEOUT)
+            .await
+            .expect("retry");
         assert_eq!(again.unpairs.load(Ordering::SeqCst), 0);
     }
 
@@ -1137,7 +1182,9 @@ mod tests {
         for paired in [Some(false), None] {
             let mut link = FakeLink::new(vec![ConnectStep::Err], vec![]);
             link.paired = paired;
-            let e = connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT).await.unwrap_err();
+            let e = connect_awaited(&link, &logger, 1, CONNECT_TIMEOUT)
+                .await
+                .unwrap_err();
             assert!(format!("{e:#}").contains("could not connect"), "{e:#}");
             assert_eq!(link.unpairs.load(Ordering::SeqCst), 0);
         }
@@ -1151,7 +1198,9 @@ mod tests {
             vec![ConnectStep::Ok],
             vec![DiscoverStep::OkWith(required.to_vec())],
         );
-        open_link_via(&link, &required, &logger).await.expect("open_link_via");
+        open_link_via(&link, &required, &logger)
+            .await
+            .expect("open_link_via");
         assert_eq!(link.connects.load(Ordering::SeqCst), 1);
         assert_eq!(link.disconnects.load(Ordering::SeqCst), 0);
     }
@@ -1162,9 +1211,14 @@ mod tests {
         let required = req();
         let link = FakeLink::new(
             vec![ConnectStep::Ok],
-            vec![DiscoverStep::NotConnected, DiscoverStep::OkWith(required.to_vec())],
+            vec![
+                DiscoverStep::NotConnected,
+                DiscoverStep::OkWith(required.to_vec()),
+            ],
         );
-        open_link_via(&link, &required, &logger).await.expect("recovers");
+        open_link_via(&link, &required, &logger)
+            .await
+            .expect("recovers");
         assert_eq!(link.connects.load(Ordering::SeqCst), 2);
         assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
     }
@@ -1185,7 +1239,11 @@ mod tests {
             format!("{e:#}").contains("still reports Not connected"),
             "{e:#}"
         );
-        assert_eq!(link.connects.load(Ordering::SeqCst), 2, "one reconnect, then give up");
+        assert_eq!(
+            link.connects.load(Ordering::SeqCst),
+            2,
+            "one reconnect, then give up"
+        );
     }
 
     #[tokio::test]
@@ -1203,7 +1261,9 @@ mod tests {
             reconnect_on_empty: true,
         };
         let start = Instant::now();
-        let e = discover(&link, &Needed::All(&required), &logger, &policy).await.unwrap_err();
+        let e = discover(&link, &Needed::All(&required), &logger, &policy)
+            .await
+            .unwrap_err();
         assert!(format!("{e:#}").contains("does not offer"), "{e:#}");
         assert!(start.elapsed() < Duration::from_secs(3));
         assert_eq!(
@@ -1225,7 +1285,11 @@ mod tests {
         let required = req();
         // The device offers two characteristics, one of them twice, and
         // neither is required: discovery runs to its deadline and gives up.
-        let offered = [Uuid::from_u128(11), Uuid::from_u128(10), Uuid::from_u128(10)];
+        let offered = [
+            Uuid::from_u128(11),
+            Uuid::from_u128(10),
+            Uuid::from_u128(10),
+        ];
         let policy = DiscoverPolicy {
             deadline: Duration::from_millis(400),
             connect_timeout: CONNECT_TIMEOUT,
@@ -1237,12 +1301,13 @@ mod tests {
             vec![DiscoverStep::OkWith(offered.to_vec())],
         );
         link.connected.store(true, Ordering::SeqCst);
-        let e = discover(&link, &Needed::All(&required), &logger, &policy).await.unwrap_err();
+        let e = discover(&link, &Needed::All(&required), &logger, &policy)
+            .await
+            .unwrap_err();
         assert!(format!("{e:#}").contains("does not offer"), "{e:#}");
         // The file thread writes asynchronously: flush before reading.
         logger.flush_now();
-        let text =
-            std::fs::read_to_string(guard.path().join("appLog.log")).unwrap_or_default();
+        let text = std::fs::read_to_string(guard.path().join("appLog.log")).unwrap_or_default();
         assert!(
             text.contains("00000000-0000-0000-0000-00000000000a")
                 && text.contains("00000000-0000-0000-0000-00000000000b"),
@@ -1284,7 +1349,10 @@ mod tests {
         let legacy = [Uuid::from_u128(1), Uuid::from_u128(2)];
         let v3 = [Uuid::from_u128(5)];
         let sets: [&[Uuid]; 2] = [&legacy, &v3];
-        let link = FakeLink::new(vec![ConnectStep::Ok], vec![DiscoverStep::OkWith(v3.to_vec())]);
+        let link = FakeLink::new(
+            vec![ConnectStep::Ok],
+            vec![DiscoverStep::OkWith(v3.to_vec())],
+        );
         let spec = LinkSpec {
             needed: Needed::AnyOf(&sets),
             connect_timeout: CONNECT_TIMEOUT,
@@ -1331,7 +1399,9 @@ mod tests {
         fn is_connected(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
             Box::pin(async { true })
         }
-        fn discover_services(&self) -> Pin<Box<dyn Future<Output = btleplug::Result<()>> + Send + '_>> {
+        fn discover_services(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = btleplug::Result<()>> + Send + '_>> {
             Box::pin(std::future::pending())
         }
         fn known_characteristics(&self) -> Vec<Uuid> {
@@ -1366,7 +1436,10 @@ mod tests {
         };
         let link = FakeLink::new(
             vec![ConnectStep::Ok],
-            vec![DiscoverStep::EmptyOk, DiscoverStep::OkWith(required.to_vec())],
+            vec![
+                DiscoverStep::EmptyOk,
+                DiscoverStep::OkWith(required.to_vec()),
+            ],
         );
         link.connected.store(true, Ordering::SeqCst);
         discover(&link, &Needed::All(&required), &logger, &policy)
@@ -1388,7 +1461,10 @@ mod tests {
         };
         let link = FakeLink::new(
             vec![ConnectStep::Ok],
-            vec![DiscoverStep::EmptyOk, DiscoverStep::OkWith(required.to_vec())],
+            vec![
+                DiscoverStep::EmptyOk,
+                DiscoverStep::OkWith(required.to_vec()),
+            ],
         );
         link.connected.store(true, Ordering::SeqCst);
         discover(&link, &Needed::All(&required), &logger, &policy)
@@ -1424,7 +1500,11 @@ mod tests {
         discover(&link, &Needed::All(&required), &logger, &policy)
             .await
             .expect("recovers");
-        assert_eq!(link.connects.load(Ordering::SeqCst), 1, "exactly one reconnect");
+        assert_eq!(
+            link.connects.load(Ordering::SeqCst),
+            1,
+            "exactly one reconnect"
+        );
         assert_eq!(link.disconnects.load(Ordering::SeqCst), 1);
     }
 
@@ -1438,7 +1518,9 @@ mod tests {
         let mut link = FakeLink::new(vec![ConnectStep::Hangs], vec![]);
         link.hang_flag_after = Some(Duration::from_millis(1100));
         let start = Instant::now();
-        connect_step(&link, &logger, 1, CONNECT_TIMEOUT).await.expect("watcher");
+        connect_step(&link, &logger, 1, CONNECT_TIMEOUT)
+            .await
+            .expect("watcher");
         assert!(start.elapsed() >= Duration::from_secs(1));
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(
@@ -1464,7 +1546,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            format!("{err:#}").to_ascii_lowercase().contains("service discovery failed"),
+            format!("{err:#}")
+                .to_ascii_lowercase()
+                .contains("service discovery failed"),
             "{err:#}"
         );
     }
@@ -1475,7 +1559,9 @@ mod tests {
         let (_guard, logger) = test_logger("ble-linux-fallback");
         let link = FakeLink::new(vec![ConnectStep::Err], vec![]);
         link.connected.store(true, Ordering::SeqCst);
-        connect_step(&link, &logger, 1, CONNECT_TIMEOUT).await.expect("unchanged fallback");
+        connect_step(&link, &logger, 1, CONNECT_TIMEOUT)
+            .await
+            .expect("unchanged fallback");
         assert_eq!(link.connects.load(Ordering::SeqCst), 1, "no retry on Linux");
     }
 }

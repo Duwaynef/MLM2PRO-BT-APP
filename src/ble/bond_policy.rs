@@ -224,7 +224,11 @@ pub fn trust_before_connect(policy: BondPolicy, ctl: &dyn Ctl, mac: &str, logger
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(mac.to_string());
-    log_run(Some(logger), "trust", ctl.run(&["trust", mac], Duration::from_secs(3)));
+    log_run(
+        Some(logger),
+        "trust",
+        ctl.run(&["trust", mac], Duration::from_secs(3)),
+    );
 }
 
 /// After a disconnect: undo trust and bond, when `policy` says so.
@@ -239,20 +243,32 @@ pub fn undo_after_disconnect(
     if !policy.undoes_after() {
         return;
     }
-    log_run(logger, "untrust", ctl.run(&["untrust", mac], Duration::from_secs(3)));
-    log_run(logger, "remove", ctl.run(&["remove", mac], Duration::from_secs(5)));
+    log_run(
+        logger,
+        "untrust",
+        ctl.run(&["untrust", mac], Duration::from_secs(3)),
+    );
+    log_run(
+        logger,
+        "remove",
+        ctl.run(&["remove", mac], Duration::from_secs(5)),
+    );
     if let Some(logger) = logger {
         logger.info(format!(
-        "BLE bond policy UndoAfter: untrusted and removed {} (BlueZ)",
-        redact_value(mac)
-    ));
+            "BLE bond policy UndoAfter: untrusted and removed {} (BlueZ)",
+            redact_value(mac)
+        ));
     }
 }
 
 /// The stale-bond recovery's removal. Every policy allows it: it removes a
 /// bond, it never adds one.
 pub fn remove_for_stale_bond(ctl: &dyn Ctl, mac: &str, logger: &AppLogger) {
-    log_run(Some(logger), "remove", ctl.run(&["remove", mac], Duration::from_secs(5)));
+    log_run(
+        Some(logger),
+        "remove",
+        ctl.run(&["remove", mac], Duration::from_secs(5)),
+    );
 }
 
 // --- the platform wrappers every connect path calls -----------------------
@@ -315,9 +331,10 @@ pub fn undo_all_at_exit(logger: &AppLogger) {
     if !policy().undoes_after() {
         return;
     }
-    let linux: Vec<String> = std::mem::take(&mut *touched().lock().unwrap_or_else(|e| e.into_inner()))
-        .into_iter()
-        .collect();
+    let linux: Vec<String> =
+        std::mem::take(&mut *touched().lock().unwrap_or_else(|e| e.into_inner()))
+            .into_iter()
+            .collect();
     let windows: Vec<String> = paired_by_app()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -339,7 +356,10 @@ fn format_mac(mac: [u8; 6]) -> String {
 #[cfg(target_os = "linux")]
 fn undo_platform(mac: &str, logger: Option<&AppLogger>) {
     undo_after_disconnect(policy(), &BluetoothCtl, mac, logger);
-    touched().lock().unwrap_or_else(|e| e.into_inner()).remove(mac);
+    touched()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(mac);
 }
 
 #[cfg(target_os = "windows")]
@@ -417,7 +437,10 @@ mod tests {
         );
         // A bad environment value is not rescued by nothing; a good flag is
         // not spoiled by a bad environment value.
-        assert_eq!(resolve(Some("no-trust"), Some("junk")), Ok(BondPolicy::NoTrust));
+        assert_eq!(
+            resolve(Some("no-trust"), Some("junk")),
+            Ok(BondPolicy::NoTrust)
+        );
         assert!(resolve(None, Some("junk")).unwrap_err().contains(ENV_VAR));
         assert!(resolve(Some("junk"), None)
             .unwrap_err()
@@ -484,7 +507,9 @@ mod tests {
         assert!(!BondPolicy::NoBond.allows_pairing());
         assert_eq!(
             pairing_refusal(BondPolicy::NoBond, "the heartbeat write").as_deref(),
-            Some("the unit requires pairing for the heartbeat write; bond policy NoBond forbids it")
+            Some(
+                "the unit requires pairing for the heartbeat write; bond policy NoBond forbids it"
+            )
         );
         assert_eq!(pairing_refusal(BondPolicy::Current, "x"), None);
     }

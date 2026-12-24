@@ -15,14 +15,12 @@
 
 use eframe::egui::{self, Pos2, Rect, Vec2};
 
-use crate::remote::cards::{CardSize, ResolvedCard};
 #[cfg(test)]
 use crate::remote::cards::CardColor;
+use crate::remote::cards::{CardSize, ResolvedCard};
 use crate::remote::defs::{SimDef, Template};
 use crate::remote::ops::{CardPatch, RemoteOp};
-use crate::remote::preview::{
-    self, AimPlacement, PreviewLayout, PREVIEW_SLOTS,
-};
+use crate::remote::preview::{self, AimPlacement, PreviewLayout, PREVIEW_SLOTS};
 use crate::remote::settings::{DeviceSlot, RemoteSettings, ResolvedLayout};
 use crate::state::{SharedContext, UiState};
 use crate::ui::theme;
@@ -102,8 +100,15 @@ pub enum Picker {
 /// A card drag or corner resize in flight.
 #[derive(Debug, Clone)]
 pub enum Drag {
-    Move { action: String, pos: Pos2 },
-    Resize { action: String, start: Pos2, current: Pos2 },
+    Move {
+        action: String,
+        pos: Pos2,
+    },
+    Resize {
+        action: String,
+        start: Pos2,
+        current: Pos2,
+    },
 }
 
 /// The editor's own state; the settings stay in the app's settings.
@@ -129,7 +134,9 @@ pub struct RemoteEditor {
 impl Default for RemoteEditor {
     fn default() -> Self {
         Self {
-            selection: Selection::Builtin { template: Template::General },
+            selection: Selection::Builtin {
+                template: Template::General,
+            },
             slot: 0,
             preview_scroll: 0.0,
             card: None,
@@ -209,32 +216,38 @@ pub fn render(
     // selection, so showing the active layout would preview the wrong cards.
     let preview = PreviewLayout::from_resolved(selection.resolve(settings, def, slot), def, slot);
 
-    let still_open = theme::show_window(egui_ctx, viewport_id(), builder, scale_percent, |vp_ctx, ui| {
-        // The window's own surface comes from theme::show_window; the two
-        // rails take the panel token, as every other rail and tree in the app
-        // does — on the page surface they made the whole window read as one
-        // darker sheet with no surface hierarchy.
-        let rail = egui::Frame::new()
-            .fill(theme::Palette::of(vp_ctx).panel)
-            .inner_margin(egui::Margin::same(10));
-        egui::SidePanel::left("remote_editor_left")
-            .resizable(false)
-            .default_width(LEFT_W)
-            .frame(rail)
-            .show_inside(ui, |ui| {
-                left_panel(ctx, vp_ctx, ui, state, settings, &selection, def);
+    let still_open = theme::show_window(
+        egui_ctx,
+        viewport_id(),
+        builder,
+        scale_percent,
+        |vp_ctx, ui| {
+            // The window's own surface comes from theme::show_window; the two
+            // rails take the panel token, as every other rail and tree in the app
+            // does — on the page surface they made the whole window read as one
+            // darker sheet with no surface hierarchy.
+            let rail = egui::Frame::new()
+                .fill(theme::Palette::of(vp_ctx).panel)
+                .inner_margin(egui::Margin::same(10));
+            egui::SidePanel::left("remote_editor_left")
+                .resizable(false)
+                .default_width(LEFT_W)
+                .frame(rail)
+                .show_inside(ui, |ui| {
+                    left_panel(ctx, vp_ctx, ui, state, settings, &selection, def);
+                });
+            egui::SidePanel::right("remote_editor_right")
+                .resizable(false)
+                .default_width(RIGHT_W)
+                .frame(rail)
+                .show_inside(ui, |ui| {
+                    inspector::show(vp_ctx, ui, state, settings, &selection, def, &preview, slot);
+                });
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                center_panel(vp_ctx, ui, state, settings, slot, &preview, &selection);
             });
-        egui::SidePanel::right("remote_editor_right")
-            .resizable(false)
-            .default_width(RIGHT_W)
-            .frame(rail)
-            .show_inside(ui, |ui| {
-                inspector::show(vp_ctx, ui, state, settings, &selection, def, &preview, slot);
-            });
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            center_panel(vp_ctx, ui, state, settings, slot, &preview, &selection);
-        });
-    });
+        },
+    );
     state.apply_ops(ctx);
     still_open
 }
@@ -263,7 +276,8 @@ fn left_panel(
             ui.weak("One layout for every simulator: the keys come from the connected one.");
             section_head(ui, "Layouts");
             for template in Template::ALL {
-                let selected = matches!(selection, Selection::Builtin { template: t } if *t == template);
+                let selected =
+                    matches!(selection, Selection::Builtin { template: t } if *t == template);
                 let marker = if template == Template::General {
                     preview::builtin_marker(settings, def).label()
                 } else {
@@ -274,7 +288,14 @@ fn left_panel(
                     state.card = None;
                 });
             }
-            section_head(ui, &format!("My layouts · {} of {}", settings.custom_layouts.len(), crate::remote::settings::MAX_CUSTOM_LAYOUTS));
+            section_head(
+                ui,
+                &format!(
+                    "My layouts · {} of {}",
+                    settings.custom_layouts.len(),
+                    crate::remote::settings::MAX_CUSTOM_LAYOUTS
+                ),
+            );
             for layout in &settings.custom_layouts {
                 let marker = preview::custom_marker(settings, &layout.id);
                 let selected = matches!(selection, Selection::Custom(id) if *id == layout.id);
@@ -284,8 +305,7 @@ fn left_panel(
                 });
             }
             ui.add_space(6.0);
-            let full = settings.custom_layouts.len()
-                >= crate::remote::settings::MAX_CUSTOM_LAYOUTS;
+            let full = settings.custom_layouts.len() >= crate::remote::settings::MAX_CUSTOM_LAYOUTS;
             let builtin_id = match selection {
                 Selection::Builtin { .. } => selection.id(settings),
                 Selection::Custom(_) => String::new(),
@@ -301,7 +321,10 @@ fn left_panel(
                 && !builtin_id.is_empty()
             {
                 let name = unique_name(settings, "New layout");
-                state.push_op(RemoteOp::NewLayout { name, from: builtin_id.clone() });
+                state.push_op(RemoteOp::NewLayout {
+                    name,
+                    from: builtin_id.clone(),
+                });
             }
             if let Selection::Custom(id) = selection {
                 let name = settings
@@ -314,7 +337,10 @@ fn left_panel(
                     .clicked()
                 {
                     let clone_name = unique_name(settings, &name);
-                    state.push_op(RemoteOp::CloneLayout { source: id.clone(), name: clone_name });
+                    state.push_op(RemoteOp::CloneLayout {
+                        source: id.clone(),
+                        name: clone_name,
+                    });
                 }
             }
             ui.add_space(4.0);
@@ -324,7 +350,9 @@ fn left_panel(
                 .on_hover_text("The phone uses the active layout.")
                 .clicked()
             {
-                state.push_op(RemoteOp::SetActiveLayout { layout: selection.id(settings) });
+                state.push_op(RemoteOp::SetActiveLayout {
+                    layout: selection.id(settings),
+                });
             }
             if active {
                 ui.weak("The phone uses this layout.");
@@ -384,7 +412,11 @@ fn list_row(
         let response = ui.selectable_label(selected, label);
         if !marker.is_empty() {
             ui.colored_label(
-                if marker == "changed" { palette.warning } else { palette.muted },
+                if marker == "changed" {
+                    palette.warning
+                } else {
+                    palette.muted
+                },
                 marker,
             );
         }
@@ -444,7 +476,9 @@ fn center_panel(
     let avail_rect = ui.available_rect_before_wrap();
     let (aw, ah) = frame_aspect(slot);
     let hint_h = 24.0;
-    let scale = (available.x / aw).min(((available.y - hint_h).max(0.0)) / ah).min(1.6);
+    let scale = (available.x / aw)
+        .min(((available.y - hint_h).max(0.0)) / ah)
+        .min(1.6);
     // A preview needs a minimum of room: in a narrower window the side
     // panels leave the middle with garbage geometry (or none), so say so
     // instead of laying cards out around (or outside) the frame.
@@ -460,7 +494,10 @@ fn center_panel(
         return;
     }
     let frame = Rect::from_center_size(
-        Pos2::new(avail_rect.center().x, avail_rect.min.y + (avail_rect.height() - hint_h) / 2.0),
+        Pos2::new(
+            avail_rect.center().x,
+            avail_rect.min.y + (avail_rect.height() - hint_h) / 2.0,
+        ),
         Vec2::new(aw * scale, ah * scale),
     );
     let boxes = layout_preview(preview, frame);
@@ -481,7 +518,12 @@ fn center_panel(
     let painter = ui.painter();
     let palette = theme::Palette::of(ctx);
     // The device frame.
-    painter.add(egui::Shape::rect_stroke(frame, 18.0, egui::Stroke::new(3.0_f32, palette.border), egui::StrokeKind::Middle));
+    painter.add(egui::Shape::rect_stroke(
+        frame,
+        18.0,
+        egui::Stroke::new(3.0_f32, palette.border),
+        egui::StrokeKind::Middle,
+    ));
     // The flow content, clipped to its area and lifted by the scroll.
     let flow_painter = ui.painter().with_clip_rect(boxes.flow_area);
     for band in &boxes.bands {
@@ -521,7 +563,13 @@ fn center_panel(
         );
     }
     if overflow > 0.0 {
-        draw_scrollbar(&flow_painter, boxes.flow_area, overflow, state.preview_scroll, &palette);
+        draw_scrollbar(
+            &flow_painter,
+            boxes.flow_area,
+            overflow,
+            state.preview_scroll,
+            &palette,
+        );
     }
     // The hint sits below the frame, centred like the mockup, never over it.
     painter.text(
@@ -535,15 +583,7 @@ fn center_panel(
         boxes: &boxes,
         scroll: state.preview_scroll,
     };
-    handle_drags(
-        ui,
-        state,
-        &space,
-        preview,
-        selection,
-        settings,
-        slot,
-    );
+    handle_drags(ui, state, &space, preview, selection, settings, slot);
 }
 
 /// The preview's drawn geometry and how far its flow content is scrolled:
@@ -568,7 +608,9 @@ fn draw_scrollbar(
     );
     painter.add(egui::Shape::rect_filled(track, 2.0, palette.border));
     let view = area.height();
-    let thumb_h = (track.height() * (view / (view + overflow))).max(20.0).min(track.height());
+    let thumb_h = (track.height() * (view / (view + overflow)))
+        .max(20.0)
+        .min(track.height());
     let y = track.min.y + (track.height() - thumb_h) * (scroll / overflow);
     painter.add(egui::Shape::rect_filled(
         Rect::from_min_size(Pos2::new(track.min.x, y), Vec2::new(track.width(), thumb_h)),
@@ -691,7 +733,10 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
     // an aim pad.
     let pad = 10.0;
     let flow_area = if sideways && aim.is_some() {
-        Rect::from_two_pos(frame.min, Pos2::new(frame.center().x - pad / 2.0, frame.max.y))
+        Rect::from_two_pos(
+            frame.min,
+            Pos2::new(frame.center().x - pad / 2.0, frame.max.y),
+        )
     } else {
         Rect::from_two_pos(
             frame.min + Vec2::new(pad, pad),
@@ -715,7 +760,10 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
     };
     // Upright: the flow stops above the aim strip.
     let flow_area = if matches!(preview.aim, AimPlacement::BottomStrip) && aim.is_some() {
-        Rect::from_two_pos(flow_area.min, Pos2::new(flow_area.right(), aim_area.top() - 4.0))
+        Rect::from_two_pos(
+            flow_area.min,
+            Pos2::new(flow_area.right(), aim_area.top() - 4.0),
+        )
     } else {
         flow_area
     };
@@ -730,7 +778,10 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
     let total_rows: usize = rows_per_group.iter().map(|r| r.len()).sum();
     let gap = 6.0;
     let head_h = 14.0;
-    let avail_h = (flow_area.height() - gap * flow_groups.len().max(1) as f32 - head_h * flow_groups.len() as f32).max(0.0);
+    let avail_h = (flow_area.height()
+        - gap * flow_groups.len().max(1) as f32
+        - head_h * flow_groups.len() as f32)
+        .max(0.0);
     let row_h = if total_rows == 0 {
         0.0
     } else {
@@ -741,9 +792,15 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
     for (bi, &g) in flow_groups.iter().enumerate() {
         let rows = &rows_per_group[bi];
         let band_h = rows.len() as f32 * row_h;
-        let band = Rect::from_two_pos(Pos2::new(flow_area.left(), y), Pos2::new(flow_area.right(), y + band_h));
+        let band = Rect::from_two_pos(
+            Pos2::new(flow_area.left(), y),
+            Pos2::new(flow_area.right(), y + band_h),
+        );
         y += band_h + gap + head_h;
-        bands.push(Band { group: g, rect: band });
+        bands.push(Band {
+            group: g,
+            rect: band,
+        });
         // The cards within the band.
         let mut row_y = band.top() + head_h;
         for row in rows {
@@ -754,7 +811,11 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
                 .iter()
                 .map(|&i| col_span(preview.groups[g].cards[i].size).min(COLS))
                 .sum();
-            let factor = if sum == 0 { 1.0 } else { COLS as f32 / sum as f32 };
+            let factor = if sum == 0 {
+                1.0
+            } else {
+                COLS as f32 / sum as f32
+            };
             let mut x = band.left();
             for &i in row {
                 let card = &preview.groups[g].cards[i];
@@ -791,8 +852,14 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
                 _ => (1, 2),
             };
             Rect::from_two_pos(
-                Pos2::new(aim_area.left() + col as f32 * cw + 1.0, aim_area.top() + row as f32 * ch + 1.0),
-                Pos2::new(aim_area.left() + (col as f32 + 1.0) * cw - 1.0, aim_area.top() + (row as f32 + 1.0) * ch - 1.0),
+                Pos2::new(
+                    aim_area.left() + col as f32 * cw + 1.0,
+                    aim_area.top() + row as f32 * ch + 1.0,
+                ),
+                Pos2::new(
+                    aim_area.left() + (col as f32 + 1.0) * cw - 1.0,
+                    aim_area.top() + (row as f32 + 1.0) * ch - 1.0,
+                ),
             )
         };
         let cards = &preview.groups[g].cards;
@@ -833,12 +900,7 @@ pub fn layout_preview(preview: &PreviewLayout, frame: Rect) -> PreviewBoxes {
 /// iOS-style switch at the right (accent track when on, card track with a
 /// border when off, the theme's text colour as the knob). Returns whether
 /// the user flipped the switch; the caller writes the new value.
-pub fn switch_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    on: bool,
-    palette: &theme::Palette,
-) -> bool {
+pub fn switch_row(ui: &mut egui::Ui, label: &str, on: bool, palette: &theme::Palette) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
         ui.label(label);
@@ -856,7 +918,11 @@ pub fn switch_row(
                     egui::StrokeKind::Middle,
                 );
             }
-            let cx = if on { rect.right() - 11.0 } else { rect.left() + 11.0 };
+            let cx = if on {
+                rect.right() - 11.0
+            } else {
+                rect.left() + 11.0
+            };
             ui.painter()
                 .circle_filled(egui::pos2(cx, rect.center().y), 9.0, palette.strong);
             clicked = response.clicked();
@@ -875,14 +941,23 @@ fn draw_card(
     card: &ResolvedCard,
     selected: bool,
 ) {
-    let fill = if selected { palette.hover } else { palette.card };
+    let fill = if selected {
+        palette.hover
+    } else {
+        palette.card
+    };
     painter.add(egui::Shape::rect_filled(rect, 10.0, fill));
     let stroke = if selected {
         egui::Stroke::new(2.0_f32, palette.accent)
     } else {
         egui::Stroke::new(1.0_f32, palette.border)
     };
-    painter.add(egui::Shape::rect_stroke(rect, 10.0, stroke, egui::StrokeKind::Middle));
+    painter.add(egui::Shape::rect_stroke(
+        rect,
+        10.0,
+        stroke,
+        egui::StrokeKind::Middle,
+    ));
     let tint = glyphs::tint(card.color, palette);
     let icon_size = rect.height().min(26.0);
     let label_space = if card.show_label { 12.0 } else { 0.0 };
@@ -925,9 +1000,11 @@ fn draw_card(
         // be narrower than the word, and the galley is truncated to the
         // card with an ellipsis rather than painted over the neighbour.
         let mut label = card.label.clone();
-        let mut g = ui
-            .painter()
-            .layout_no_wrap(label.clone(), egui::FontId::proportional(10.0), theme::measure_text());
+        let mut g = ui.painter().layout_no_wrap(
+            label.clone(),
+            egui::FontId::proportional(10.0),
+            theme::measure_text(),
+        );
         let max_w = (rect.width() - 4.0).max(8.0);
         while g.size().x > max_w && label.chars().count() > 1 {
             label.pop();
@@ -1000,8 +1077,8 @@ fn handle_drags(
     settings: &RemoteSettings,
     slot: DeviceSlot,
 ) {
-    let pointer = ui.ctx().pointer_interact_pos().unwrap_or(Pos2::ZERO)
-        + Vec2::new(0.0, space.scroll);
+    let pointer =
+        ui.ctx().pointer_interact_pos().unwrap_or(Pos2::ZERO) + Vec2::new(0.0, space.scroll);
     let released = ui.input(|i| i.pointer.primary_released());
     if let Some(Drag::Move { pos, .. }) = &mut state.drag {
         *pos = pointer;
@@ -1020,7 +1097,13 @@ fn handle_drags(
                 Rect::from_min_max(c.rect.min - off, c.rect.max - off),
             )
         })
-        .chain(space.boxes.aim_cells.iter().map(|c| (c.action.clone(), c.rect)))
+        .chain(
+            space
+                .boxes
+                .aim_cells
+                .iter()
+                .map(|c| (c.action.clone(), c.rect)),
+        )
         .collect();
     for (action, rect) in placed {
         let id = egui::Id::new("remote_card").with(action.as_str());
@@ -1040,7 +1123,10 @@ fn handle_drags(
                 current: pointer,
             });
         } else if body.drag_started() {
-            state.drag = Some(Drag::Move { action: action.clone(), pos: pointer });
+            state.drag = Some(Drag::Move {
+                action: action.clone(),
+                pos: pointer,
+            });
         }
     }
     // The drag in flight finishes when the pointer is released: the move
@@ -1067,7 +1153,11 @@ fn handle_drags(
                 });
             }
         }
-        Drag::Resize { action, start, current } => {
+        Drag::Resize {
+            action,
+            start,
+            current,
+        } => {
             let diagonal = (current.x - start.x) + (current.y - start.y);
             let step = if diagonal > 8.0 {
                 1
@@ -1083,7 +1173,10 @@ fn handle_drags(
                     state.push_op(RemoteOp::SetCard {
                         layout,
                         action,
-                        patch: CardPatch { size: Some(size), ..Default::default() },
+                        patch: CardPatch {
+                            size: Some(size),
+                            ..Default::default()
+                        },
                         slot: version_slot,
                     });
                 }
@@ -1130,7 +1223,10 @@ pub fn drop_target(boxes: &PreviewBoxes, preview: &PreviewLayout, pointer: Pos2)
         // pointer come first.
         let mut idx = 0;
         for cell in boxes.flow_cards.iter().filter(|c| {
-            preview.groups[g].cards.iter().any(|card| card.action == c.action)
+            preview.groups[g]
+                .cards
+                .iter()
+                .any(|card| card.action == c.action)
         }) {
             if cell.rect.center().x < pointer.x {
                 idx += 1;
@@ -1157,8 +1253,12 @@ mod tests {
             assert!(w > 0.0 && h > 0.0);
         }
         // Upright is taller than wide, sideways wider than tall.
-        assert!(frame_aspect(DeviceSlot::PhonePortrait).1 > frame_aspect(DeviceSlot::PhonePortrait).0);
-        assert!(frame_aspect(DeviceSlot::PhoneLandscape).0 > frame_aspect(DeviceSlot::PhoneLandscape).1);
+        assert!(
+            frame_aspect(DeviceSlot::PhonePortrait).1 > frame_aspect(DeviceSlot::PhonePortrait).0
+        );
+        assert!(
+            frame_aspect(DeviceSlot::PhoneLandscape).0 > frame_aspect(DeviceSlot::PhoneLandscape).1
+        );
     }
 
     #[test]
@@ -1167,10 +1267,12 @@ mod tests {
         let settings = RemoteSettings::default();
         let def = crate::remote::defs::gspro();
         let slot = DeviceSlot::PhonePortrait;
-        let preview =
-            PreviewLayout::from_resolved(settings.resolve_active(def, slot), def, slot);
+        let preview = PreviewLayout::from_resolved(settings.resolve_active(def, slot), def, slot);
         let (aw, ah) = frame_aspect(slot);
-        let boxes = layout_preview(&preview, Rect::from_center_size(Pos2::ZERO, Vec2::new(aw, 300.0)));
+        let boxes = layout_preview(
+            &preview,
+            Rect::from_center_size(Pos2::ZERO, Vec2::new(aw, 300.0)),
+        );
         assert!(
             boxes.flow_overflow > 0.0,
             "a short surface must offer scroll, not squeeze"
@@ -1210,7 +1312,11 @@ mod tests {
         };
         let cards = vec![card(CardSize::Small); 4];
         assert_eq!(pack_rows(&cards), vec![vec![0, 1, 2, 3]]);
-        let cards = vec![card(CardSize::Small), card(CardSize::Wide), card(CardSize::Wide)];
+        let cards = vec![
+            card(CardSize::Small),
+            card(CardSize::Wide),
+            card(CardSize::Wide),
+        ];
         // Small(1) + Wide(2) = 3; the second Wide(2) does not fit: a new row.
         assert_eq!(pack_rows(&cards), vec![vec![0, 1], vec![2]]);
         let cards: Vec<ResolvedCard> = Vec::new();
@@ -1234,8 +1340,12 @@ mod tests {
         // The rows and "Use as active layout" name the full built-in id;
         // after the pick, exactly that row is the active one.
         let mut settings = RemoteSettings::default();
-        let general = Selection::Builtin { template: Template::General };
-        let putting = Selection::Builtin { template: Template::Putting };
+        let general = Selection::Builtin {
+            template: Template::General,
+        };
+        let putting = Selection::Builtin {
+            template: Template::Putting,
+        };
         assert!(!general.is_active(&settings), "nothing is active at first");
         settings.active_layout = "general".to_string();
         assert!(general.is_active(&settings));
@@ -1277,7 +1387,11 @@ mod tests {
         let selected = Selection::Custom("cl-x".to_string());
         let resolved = selected.resolve(&settings, def, DeviceSlot::PhonePortrait);
         let actions: Vec<&str> = resolved.cards.iter().map(|c| c.action.as_str()).collect();
-        assert_eq!(actions, ["mulligan"], "the editor previews the selected layout");
+        assert_eq!(
+            actions,
+            ["mulligan"],
+            "the editor previews the selected layout"
+        );
 
         // The active layout (what the phone shows) is still the full built-in.
         let active = settings.resolve_active(def, DeviceSlot::PhonePortrait);
@@ -1293,7 +1407,10 @@ mod tests {
         let boxes = layout_preview(&upright, frame);
         assert!(!boxes.aim_cells.is_empty());
         for cell in &boxes.aim_cells {
-            assert!(cell.rect.bottom() > frame.center().y, "upright aim sits at the bottom");
+            assert!(
+                cell.rect.bottom() > frame.center().y,
+                "upright aim sits at the bottom"
+            );
         }
         // At the phone's own size the built-in's rows floor at the readable
         // height: the flow scrolls instead of squeezing above the aim pad.
@@ -1307,7 +1424,10 @@ mod tests {
         let sframe = Rect::from_center_size(Pos2::new(400.0, 200.0), Vec2::new(844.0, 390.0));
         let boxes = layout_preview(&sideways, sframe);
         for cell in &boxes.aim_cells {
-            assert!(cell.rect.left() >= sframe.center().x, "sideways aim sits on the right");
+            assert!(
+                cell.rect.left() >= sframe.center().x,
+                "sideways aim sits on the right"
+            );
         }
         for band in &boxes.bands {
             assert!(band.rect.right() <= sframe.center().x + 6.0);

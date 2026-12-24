@@ -19,7 +19,10 @@ pub struct LinkProfile {
     pub exchange_blob: String,
     #[serde(rename = "SessionKey", deserialize_with = "deserialize_null_default")]
     pub session_seed_a: String,
-    #[serde(rename = "SessionSecret", deserialize_with = "deserialize_null_default")]
+    #[serde(
+        rename = "SessionSecret",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub session_seed_b: String,
     pub coap_sent: bool,
     /// Internal-only: last LAN IP that unscrambled cleanly for this serial.

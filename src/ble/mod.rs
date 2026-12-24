@@ -22,9 +22,9 @@ pub use bond::{
 };
 #[allow(unused_imports)]
 pub use connect::{
-    clear_bluez_cache, close_link, close_link_within, is_connected, is_service_discovery_timeout, open_link,
-    open_link_with, BleCentral, FoundDevice, FreshNameWait, LinkSpec, Needed, ScanOptions,
-    StaleBondRetry, STALE_BOND_HINT,
+    clear_bluez_cache, close_link, close_link_within, is_connected, is_service_discovery_timeout,
+    open_link, open_link_with, BleCentral, FoundDevice, FreshNameWait, LinkSpec, Needed,
+    ScanOptions, StaleBondRetry, STALE_BOND_HINT,
 };
 pub use filter::{DeviceFilter, ManufacturerDataMatch, MatchStrength};
 pub use gatt::{

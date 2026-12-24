@@ -27,8 +27,10 @@ impl TempDirGuard {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir()
-            .join(format!("mlm2pro-{tag}-{}-{seq}-{nanos}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "mlm2pro-{tag}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path).expect("failed to create the test temp folder");
         Self { path }
     }

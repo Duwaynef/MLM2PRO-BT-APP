@@ -25,7 +25,7 @@ pub fn probe() -> Result<Box<dyn KeyInjector>, Refusal> {
 
 impl MacInjector {
     fn key(&mut self, step: KeyStep, direction: enigo::Direction) -> Result<(), InjectError> {
-        use enigo::{Keyboard as _, Key};
+        use enigo::{Key, Keyboard as _};
         let key = match step {
             KeyStep::Mod(m) => match m {
                 Mod::Control => Key::Control,

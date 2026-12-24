@@ -114,12 +114,7 @@ impl Detection {
 const DECODE_CANDIDATES: [&str; 4] = ["d3d11va", "videotoolbox", "vaapi", "cuda"];
 
 /// The hardware encoders, in the order they are tried.
-const ENCODE_CANDIDATES: [&str; 4] = [
-    "h264_nvenc",
-    "h264_qsv",
-    "h264_amf",
-    "h264_videotoolbox",
-];
+const ENCODE_CANDIDATES: [&str; 4] = ["h264_nvenc", "h264_qsv", "h264_amf", "h264_videotoolbox"];
 
 /// The software baseline, in the order the app encodes with them: the first
 /// that answers is the baseline the hardware is measured against, and both
@@ -209,7 +204,10 @@ pub fn register_context(ctx: crate::state::SharedContext) {
 /// A stored name that is not one of the fixed candidates: it answers nothing,
 /// so software stands in.
 fn static_name(name: &str, candidates: &[&'static str]) -> Option<&'static str> {
-    candidates.iter().copied().find(|candidate| *candidate == name)
+    candidates
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == name)
 }
 
 /// What the decode accelerator is now: the user's choice over what detection
@@ -236,8 +234,9 @@ pub fn decode_accel() -> DecodeAccel {
         _ => detection.and_then(|d| d.decode.hardware.as_deref()),
     };
     match measured {
-        Some(hw) => static_name(hw, &DECODE_CANDIDATES)
-            .map_or(DecodeAccel::Software, DecodeAccel::Hardware),
+        Some(hw) => {
+            static_name(hw, &DECODE_CANDIDATES).map_or(DecodeAccel::Software, DecodeAccel::Hardware)
+        }
         None if detection.is_some() => DecodeAccel::Software,
         None => DecodeAccel::Undetected,
     }
@@ -364,7 +363,11 @@ fn detect(ctx: crate::state::SharedContext, force: bool) {
     let stored = ctx.get_settings().video.hw_detection.clone();
     if !force {
         if let Some(stored) = &stored {
-            let current = stored.matches(env!("CARGO_PKG_VERSION"), &exe.display().to_string(), &version);
+            let current = stored.matches(
+                env!("CARGO_PKG_VERSION"),
+                &exe.display().to_string(),
+                &version,
+            );
             if current && !stored.software_only() {
                 // The stored answer stands: nothing changed under it.
                 state().running = false;
@@ -388,7 +391,11 @@ fn detect(ctx: crate::state::SharedContext, force: bool) {
         result.decode.hardware.as_deref().unwrap_or("software"),
         result.decode.software_ms,
         ms_note(result.decode.hardware_ms),
-        result.impact_encode.hardware.as_deref().unwrap_or("software"),
+        result
+            .impact_encode
+            .hardware
+            .as_deref()
+            .unwrap_or("software"),
         result.impact_encode.software_ms,
         ms_note(result.impact_encode.hardware_ms),
         result.reencode.hardware.as_deref().unwrap_or("software"),
@@ -530,7 +537,16 @@ fn best_of_two(
 }
 
 fn measure_decode(exe: &Path, clip: &str, logger: &crate::logger::AppLogger) -> JobResult {
-    let plain = ["-hide_banner", "-loglevel", "error", "-i", clip, "-f", "null", "-"];
+    let plain = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        clip,
+        "-f",
+        "null",
+        "-",
+    ];
     let Some(software) = best_of_two(exe, &plain, crate::video::memtrace::Job::Probe, clip) else {
         // The baseline itself fails: the decode jobs fall back to the
         // platform default, and there is nothing to measure against.
@@ -806,13 +822,7 @@ mod tests {
             "test",
         );
         assert_eq!(tied.hardware.as_deref(), Some("h264_nvenc"));
-        let nothing = finish(
-            JobResult::software(100),
-            software,
-            None,
-            &logger,
-            "test",
-        );
+        let nothing = finish(JobResult::software(100), software, None, &logger, "test");
         assert_eq!(nothing.hardware, None);
         assert_eq!(
             nothing.best_responding, None,
@@ -830,7 +840,11 @@ mod tests {
         let _state = set_state_for_tests(HwAccelChoice::Auto, HwAccelChoice::Auto, Some(stored));
         assert_eq!(decode_accel(), DecodeAccel::Hardware("d3d11va"));
         assert_eq!(encode_front(Job::ImpactEncode), Some("h264_nvenc"));
-        assert_eq!(encode_front(Job::Reencode), None, "no hardware won the re-encode");
+        assert_eq!(
+            encode_front(Job::Reencode),
+            None,
+            "no hardware won the re-encode"
+        );
         assert_eq!(
             encode_candidates(Job::ImpactEncode),
             vec!["h264_nvenc", "libopenh264", "libx264"],
@@ -866,7 +880,11 @@ mod tests {
         // aside, the answering candidate is what "Graphics card" uses.
         let mut stored = detection(None, Some("h264_nvenc"), None);
         stored.decode.best_responding = Some("d3d11va".to_string());
-        let _state = set_state_for_tests(HwAccelChoice::GraphicsCard, HwAccelChoice::Auto, Some(stored));
+        let _state = set_state_for_tests(
+            HwAccelChoice::GraphicsCard,
+            HwAccelChoice::Auto,
+            Some(stored),
+        );
         assert_eq!(decode_accel(), DecodeAccel::Hardware("d3d11va"));
 
         // The same measurement under Auto still prefers software: the choice
@@ -880,7 +898,11 @@ mod tests {
         // `best_responding` existed, and for a result where the hardware
         // won outright both fields name the same decoder.
         let stored = detection(Some("vaapi"), None, None);
-        let _state = set_state_for_tests(HwAccelChoice::GraphicsCard, HwAccelChoice::Auto, Some(stored));
+        let _state = set_state_for_tests(
+            HwAccelChoice::GraphicsCard,
+            HwAccelChoice::Auto,
+            Some(stored),
+        );
         assert_eq!(decode_accel(), DecodeAccel::Hardware("vaapi"));
 
         // Detection that found no decoder that answered: software, never
@@ -899,7 +921,8 @@ mod tests {
         // "Software" never uses hardware, Graphics card or not.
         let mut stored = detection(Some("d3d11va"), None, None);
         stored.decode.best_responding = Some("d3d11va".to_string());
-        let _state = set_state_for_tests(HwAccelChoice::Software, HwAccelChoice::Auto, Some(stored));
+        let _state =
+            set_state_for_tests(HwAccelChoice::Software, HwAccelChoice::Auto, Some(stored));
         assert_eq!(decode_accel(), DecodeAccel::Software);
 
         // Encode stays on its own choice: "Graphics card" on decode leaves

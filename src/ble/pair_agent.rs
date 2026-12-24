@@ -82,7 +82,12 @@ pub fn path_is_device(path: &str, mac: &str) -> bool {
 
 /// The one rule: accept only what the app itself is connecting to, only for
 /// requests that need no input from a person, and never under `NoBond`.
-pub fn decide(policy: BondPolicy, target_mac: &str, device_path: &str, request: Request) -> Decision {
+pub fn decide(
+    policy: BondPolicy,
+    target_mac: &str,
+    device_path: &str,
+    request: Request,
+) -> Decision {
     if !policy.allows_pairing()
         || request == Request::Input
         || !path_is_device(device_path, target_mac)
@@ -325,13 +330,15 @@ mod bluez {
         fn release(&self) {}
 
         fn request_pin_code(&self, device: ObjectPath<'_>) -> Result<String, AgentError> {
-            self.answer("RequestPinCode", &device, Request::Input).map(|()| String::new())
+            self.answer("RequestPinCode", &device, Request::Input)
+                .map(|()| String::new())
         }
 
         fn display_pin_code(&self, _device: ObjectPath<'_>, _pincode: String) {}
 
         fn request_passkey(&self, device: ObjectPath<'_>) -> Result<u32, AgentError> {
-            self.answer("RequestPasskey", &device, Request::Input).map(|()| 0)
+            self.answer("RequestPasskey", &device, Request::Input)
+                .map(|()| 0)
         }
 
         fn display_passkey(&self, _device: ObjectPath<'_>, _passkey: u32, _entered: u16) {}
@@ -404,7 +411,10 @@ mod bluez {
                 .await?;
             // Without the default role BlueZ asks the desktop's agent. If
             // this is refused the agent is taken away again at once.
-            if let Err(e) = manager.call::<_, _, ()>("RequestDefaultAgent", &(&path,)).await {
+            if let Err(e) = manager
+                .call::<_, _, ()>("RequestDefaultAgent", &(&path,))
+                .await
+            {
                 let _ = manager.call::<_, _, ()>("UnregisterAgent", &(&path,)).await;
                 return Err(e);
             }
@@ -473,7 +483,11 @@ mod tests {
 
     #[test]
     fn it_accepts_only_the_target_and_never_under_no_bond() {
-        for policy in [BondPolicy::NoTrust, BondPolicy::Current, BondPolicy::UndoAfter] {
+        for policy in [
+            BondPolicy::NoTrust,
+            BondPolicy::Current,
+            BondPolicy::UndoAfter,
+        ] {
             for request in [
                 Request::Confirmation,
                 Request::Authorization,
@@ -483,10 +497,20 @@ mod tests {
                 assert_eq!(decide(policy, MAC, OTHER, request), Decision::Reject);
             }
             // Anything that needs a person's input is refused.
-            assert_eq!(decide(policy, MAC, TARGET, Request::Input), Decision::Reject);
+            assert_eq!(
+                decide(policy, MAC, TARGET, Request::Input),
+                Decision::Reject
+            );
         }
-        for request in [Request::Confirmation, Request::Authorization, Request::AuthorizeService] {
-            assert_eq!(decide(BondPolicy::NoBond, MAC, TARGET, request), Decision::Reject);
+        for request in [
+            Request::Confirmation,
+            Request::Authorization,
+            Request::AuthorizeService,
+        ] {
+            assert_eq!(
+                decide(BondPolicy::NoBond, MAC, TARGET, request),
+                Decision::Reject
+            );
         }
     }
 
@@ -509,7 +533,10 @@ mod tests {
         let code = source.split("#[cfg(test)]").next().unwrap();
         let forbidden = ["Trusted", "\"Set\"", "set_trusted"];
         for word in forbidden {
-            let hits = code.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(word));
+            let hits = code
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .any(|l| l.contains(word));
             // The word may only appear in comments and in this test.
             assert!(!hits, "{word} is used outside comments");
         }
@@ -549,7 +576,12 @@ mod tests {
 
     fn session_parts() -> (TempDirGuard, AppLogger, Arc<Fake>, Arc<Sessions>) {
         let (g, log) = logger();
-        (g, log, Arc::new(Fake::default()), Arc::new(Sessions::default()))
+        (
+            g,
+            log,
+            Arc::new(Fake::default()),
+            Arc::new(Sessions::default()),
+        )
     }
 
     async fn settle(fake: &Fake, want: usize) {
@@ -567,7 +599,11 @@ mod tests {
     async fn the_agent_lives_through_the_session_and_ends_on_close() {
         let (_g, log, fake, sessions) = session_parts();
         let registrar: Arc<dyn Registrar> = fake.clone();
-        assert!(sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await);
+        assert!(
+            sessions
+                .open(MAC, registrar, &log, Duration::from_secs(60))
+                .await
+        );
         assert_eq!(fake.registers.load(Ordering::SeqCst), 1);
         // The discovery is over and the writes happen: still registered.
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -582,7 +618,9 @@ mod tests {
     async fn the_agent_ends_when_its_guard_is_dropped() {
         let (_g, log, fake, sessions) = session_parts();
         let registrar: Arc<dyn Registrar> = fake.clone();
-        sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await;
+        sessions
+            .open(MAC, registrar, &log, Duration::from_secs(60))
+            .await;
         drop(sessions);
         settle(&fake, 1).await;
         assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
@@ -593,7 +631,9 @@ mod tests {
     async fn the_safety_cap_ends_the_session() {
         let (_g, log, fake, sessions) = session_parts();
         let registrar: Arc<dyn Registrar> = fake.clone();
-        sessions.open(MAC, registrar, &log, Duration::from_millis(30)).await;
+        sessions
+            .open(MAC, registrar, &log, Duration::from_millis(30))
+            .await;
         settle(&fake, 1).await;
         assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
     }
@@ -603,10 +643,16 @@ mod tests {
     async fn encryption_ends_the_session_after_the_margin() {
         let (_g, log, fake, sessions) = session_parts();
         let registrar: Arc<dyn Registrar> = fake.clone();
-        sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await;
+        sessions
+            .open(MAC, registrar, &log, Duration::from_secs(60))
+            .await;
         sessions.encrypted(MAC, Duration::from_millis(80));
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 0, "not before the margin");
+        assert_eq!(
+            fake.unregisters.load(Ordering::SeqCst),
+            0,
+            "not before the margin"
+        );
         settle(&fake, 1).await;
         assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
     }
@@ -617,7 +663,9 @@ mod tests {
         let (_g, log, fake, sessions) = session_parts();
         for _ in 0..2 {
             let registrar: Arc<dyn Registrar> = fake.clone();
-            sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await;
+            sessions
+                .open(MAC, registrar, &log, Duration::from_secs(60))
+                .await;
         }
         assert_eq!(fake.registers.load(Ordering::SeqCst), 2);
         assert_eq!(fake.unregisters.load(Ordering::SeqCst), 1);
@@ -634,8 +682,16 @@ mod tests {
         });
         let sessions = Arc::new(Sessions::default());
         let registrar: Arc<dyn Registrar> = fake.clone();
-        assert!(!sessions.open(MAC, registrar, &log, Duration::from_secs(60)).await);
+        assert!(
+            !sessions
+                .open(MAC, registrar, &log, Duration::from_secs(60))
+                .await
+        );
         sessions.end(MAC, "the link closed").await;
-        assert_eq!(fake.unregisters.load(Ordering::SeqCst), 0, "nothing was registered");
+        assert_eq!(
+            fake.unregisters.load(Ordering::SeqCst),
+            0,
+            "nothing was registered"
+        );
     }
 }

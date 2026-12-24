@@ -127,7 +127,10 @@ mod tests {
 
     #[test]
     fn gap_name_is_trimmed_and_empty_is_none() {
-        assert_eq!(decode_gap_name(b"MLM2-M2P0001\0\0").as_deref(), Some("MLM2-M2P0001"));
+        assert_eq!(
+            decode_gap_name(b"MLM2-M2P0001\0\0").as_deref(),
+            Some("MLM2-M2P0001")
+        );
         assert_eq!(decode_gap_name(b"  MLM2X \0").as_deref(), Some("MLM2X"));
         assert_eq!(decode_gap_name(b"\0\0"), None);
         assert_eq!(decode_gap_name(b""), None);

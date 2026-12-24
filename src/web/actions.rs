@@ -18,7 +18,9 @@ pub enum Action {
     SimulatorConnect,
     SimulatorCancel,
     SimulatorDisconnect,
-    SimulatorChoose { index: usize },
+    SimulatorChoose {
+        index: usize,
+    },
     MonitorConnect,
     MonitorDisconnect,
     MonitorArm,
@@ -41,12 +43,19 @@ pub enum Action {
     /// saw. `version` is the tag the page showed; the backend refuses it when
     /// what is available moved on (K1), and the refusals below keep a live
     /// shot, download or putt out of the restart (K2).
-    UpdateInstall { version: String },
+    UpdateInstall {
+        version: String,
+    },
     /// One write by the table's id, validated by the table's row.
-    SetSetting { id: String, value: ActionValue },
+    SetSetting {
+        id: String,
+        value: ActionValue,
+    },
     /// One typed remote operation — the card and layout edits the Remote
     /// tab makes, through the same validation the desktop editor uses.
-    RemoteApply { op: crate::remote::RemoteOp },
+    RemoteApply {
+        op: crate::remote::RemoteOp,
+    },
     /// Start a card: a tap card sends on the touch; a hold card stays down
     /// until the matching release.
     RemotePress {
@@ -149,13 +158,20 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
         }
         Action::SimulatorChoose { index } => {
             let target = ctx.read_ui(|ui| {
-                (ui.simulator_link.phase, ui.simulator_choices.get(index).cloned())
+                (
+                    ui.simulator_link.phase,
+                    ui.simulator_choices.get(index).cloned(),
+                )
             });
             if target.0 != SimulatorPhase::Choosing {
-                return Err(Refusal::conflict("The simulator search is not waiting for a pick."));
+                return Err(Refusal::conflict(
+                    "The simulator search is not waiting for a pick.",
+                ));
             }
             let Some(target) = target.1 else {
-                return Err(Refusal::conflict("That simulator is no longer in the list."));
+                return Err(Refusal::conflict(
+                    "That simulator is no longer in the list.",
+                ));
             };
             ctx.send(BackendCommand::ChooseSimulator(target));
             Ok(())
@@ -209,9 +225,8 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
         Action::TestShot => {
             // The same refusals the desktop's greyed-out button carries, with
             // the same words; the backend refuses them too.
-            let (tournament, pureplay) = ctx.read_ui(|ui| {
-                (ui.tournament.active(), ui.pureplay_simulator_active())
-            });
+            let (tournament, pureplay) =
+                ctx.read_ui(|ui| (ui.tournament.active(), ui.pureplay_simulator_active()));
             if tournament {
                 return Err(Refusal::conflict(crate::ui::home::TOURNAMENT_OFF_HINT));
             }
@@ -299,9 +314,8 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
                     message: "Open this page over HTTPS to change this.".to_string(),
                 });
             }
-            let (active, pureplay) = ctx.read_ui(|ui| {
-                (ui.active_monitor, ui.pureplay_simulator_active())
-            });
+            let (active, pureplay) =
+                ctx.read_ui(|ui| (ui.active_monitor, ui.pureplay_simulator_active()));
             let settings = ctx.get_settings();
             crate::web::specs::check(spec, &settings, active, pureplay)?;
             let value = crate::web::specs::validate(spec, &value)?;
@@ -358,9 +372,7 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
                                     && serde_json::to_value(place).ok().as_ref() == Some(&value)
                             });
                         if clash {
-                            return Err(Refusal::conflict(
-                                "That area already takes another slot.",
-                            ));
+                            return Err(Refusal::conflict("That area already takes another slot."));
                         }
                         drop(settings);
                         write_path_value(ctx, spec.path, value)?;
@@ -375,7 +387,8 @@ pub fn apply(ctx: &SharedContext, action: Action, secure: bool) -> Result<(), Re
         Action::RemoteApply { op } => {
             {
                 let settings = ctx.get_settings();
-                crate::remote::ops::validate(&op, &settings.remote).map_err(|e| remote_refusal(&e))?;
+                crate::remote::ops::validate(&op, &settings.remote)
+                    .map_err(|e| remote_refusal(&e))?;
             }
             ctx.update_settings(|s| {
                 // Validated above; the apply cannot fail on a value that
@@ -422,7 +435,11 @@ pub(super) fn remote_card(
 ) -> Result<crate::remote::ResolvedCard, Refusal> {
     let settings = ctx.get_settings();
     let found = ctx.read_ui(|ui| ui.simulator.as_ref().map(|t| t.simulator));
-    if found.map(crate::remote::defs::SimDef::for_found).unwrap_or_else(crate::remote::defs::generic).is_generic() {
+    if found
+        .map(crate::remote::defs::SimDef::for_found)
+        .unwrap_or_else(crate::remote::defs::generic)
+        .is_generic()
+    {
         return Err(Refusal::conflict(
             "No simulator with a remote is connected, so there is nothing to press.",
         ));
@@ -452,11 +469,7 @@ fn same_value(live: &Value, expected: &Value) -> bool {
     }
 }
 
-fn write_path_value(
-    ctx: &SharedContext,
-    path: &'static str,
-    value: Value,
-) -> Result<(), Refusal> {
+fn write_path_value(ctx: &SharedContext, path: &'static str, value: Value) -> Result<(), Refusal> {
     // Recompute under the settings lock, as the desktop switches do: a driver
     // write that lands in between stays.
     ctx.update_settings(|settings| {

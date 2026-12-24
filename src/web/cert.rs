@@ -16,9 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rcgen::{
-    CertificateParams, KeyPair, KeyUsagePurpose, SanType, PKCS_ECDSA_P256_SHA256,
-};
+use rcgen::{CertificateParams, KeyPair, KeyUsagePurpose, SanType, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::CertificateDer;
 
 pub const CERT_FILE: &str = "web-tls-cert.pem";
@@ -79,8 +77,7 @@ impl CertStore {
         let cert_der = pem_to_der(&cert_pem, "CERTIFICATE")?;
         let key_der = pem_to_der(&key_pem, "PRIVATE KEY")?;
         let side: Side =
-            serde_json::from_str(&std::fs::read_to_string(self.dir.join(SIDE_FILE)).ok()?)
-                .ok()?;
+            serde_json::from_str(&std::fs::read_to_string(self.dir.join(SIDE_FILE)).ok()?).ok()?;
         // Stable while every address is still covered and the certificate
         // is not near its end.
         if side.not_after - now() <= RENEW_BEFORE_SECS {
@@ -96,8 +93,8 @@ impl CertStore {
     fn make(&self, sans: &[SanType]) -> Result<Arc<CertState>, String> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|e| format!("The page's key could not be made: {e}"))?;
-        let mut params =
-            CertificateParams::new(Vec::new()).map_err(|e| format!("The page's certificate could not be made: {e}"))?;
+        let mut params = CertificateParams::new(Vec::new())
+            .map_err(|e| format!("The page's certificate could not be made: {e}"))?;
         params.subject_alt_names = sans.to_vec();
         params.is_ca = rcgen::IsCa::NoCa;
         params.key_usages = vec![
@@ -236,8 +233,13 @@ fn pem_to_der(pem: &[u8], label: &str) -> Option<Vec<u8>> {
     if stop <= start {
         return None;
     }
-    let body: String = text[start..stop].chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+    let body: String = text[start..stop]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()?;
     Some(bytes)
 }
 
@@ -281,7 +283,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join(KEY_FILE)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.join(KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600, "the key file is world-readable");
         }
         // A fresh store over the same folder loads the same certificate.
@@ -301,10 +306,6 @@ mod tests {
         let fresh = CertStore::new(&dir).refresh().expect("loaded");
         assert_eq!(fresh.fingerprint, state.fingerprint);
         // The corrupt files are gone: a real pair is on disk now.
-        assert!(pem_to_der(
-            &std::fs::read(dir.join(CERT_FILE)).unwrap(),
-            "CERTIFICATE"
-        )
-        .is_some());
+        assert!(pem_to_der(&std::fs::read(dir.join(CERT_FILE)).unwrap(), "CERTIFICATE").is_some());
     }
 }

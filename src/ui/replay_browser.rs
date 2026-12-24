@@ -108,7 +108,8 @@ impl ReplayBrowser {
     /// The playback hamburger menu (video RAM / scrub preload, Lossless) for
     /// the host window's top bar.
     pub fn render_playback_menu(&mut self, ui: &mut egui::Ui) {
-        self.player.render_playback_menu(ui, "playback_menu_shot_replays");
+        self.player
+            .render_playback_menu(ui, "playback_menu_shot_replays");
     }
 
     /// See [`ReplayPlayer::take_picked_preload`].
@@ -201,8 +202,8 @@ impl ReplayBrowser {
             .filter(|s| s.id != shot.id)
             .collect();
         let mut compare_with = self.compare_with.clone();
-        let mut compare_ui = |ui: &mut egui::Ui| {
-            match crate::ui::replay_player::render_compare_button(
+        let mut compare_ui =
+            |ui: &mut egui::Ui| match crate::ui::replay_player::render_compare_button(
                 ui,
                 &others,
                 compare_with.as_deref(),
@@ -211,8 +212,7 @@ impl ReplayBrowser {
                 crate::ui::replay_player::ComparePick::Start(id) => compare_with = Some(id),
                 crate::ui::replay_player::ComparePick::Stop => compare_with = None,
                 crate::ui::replay_player::ComparePick::None => {}
-            }
-        };
+            };
         self.player.show_with(
             ui,
             shot,
@@ -272,7 +272,9 @@ fn shot_picker(ui: &mut egui::Ui, shots: &[&StoredShot], current: usize) -> usiz
 pub(crate) fn saved_in_link(ui: &mut egui::Ui, shots_dir: &Path) -> egui::Response {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let color = ui.visuals().weak_text_color();
-    let galley = ui.painter().layout_no_wrap("Saved in".to_string(), font, color);
+    let galley = ui
+        .painter()
+        .layout_no_wrap("Saved in".to_string(), font, color);
     let icon_w = 16.0;
     let size = egui::vec2(icon_w + 4.0 + galley.size().x, galley.size().y.max(16.0));
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -305,7 +307,10 @@ pub(crate) fn saved_in_link(ui: &mut egui::Ui, shots_dir: &Path) -> egui::Respon
     );
     let resp = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("Shot videos are saved in {}\nClick to open the folder", shots_dir.display()));
+        .on_hover_text(format!(
+            "Shot videos are saved in {}\nClick to open the folder",
+            shots_dir.display()
+        ));
     if resp.clicked() {
         let _ = crate::external::open_path(None, shots_dir);
     }
@@ -344,7 +349,6 @@ mod tests {
         shot.angle2 = (clips > 1).then(|| "angle_2.mp4".to_string());
         shot
     }
-
 
     /// Write the clip files a record lists, so a listed clip is really there.
     fn put_clip_files(shots: &[crate::shot_store::StoredShot], root: &std::path::Path) {
@@ -475,7 +479,10 @@ mod tests {
         // Also before there is any shot.
         state.shot_store = Vec::new().into();
         browser.player.set_ffmpeg_missing(true);
-        has(&draw(&mut browser, &state, None), &["No shot replays yet.", notice]);
+        has(
+            &draw(&mut browser, &state, None),
+            &["No shot replays yet.", notice],
+        );
         browser.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -561,61 +568,59 @@ mod tests {
         // one frame after it opens, so the clicks land on odd frames: the
         // first on `targets[0]`, the next on `targets[1]`, and so on.
         // Returns the last frame's texts.
-        let flow = |browser: &mut ReplayBrowser,
-                    state: &UiState,
-                    targets: &[&str]|
-         -> Vec<String> {
-            let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
-            for pass in 0..6 {
-                let target = (pass >= 1 && pass % 2 == 1)
-                    .then(|| targets.get((pass - 1) / 2).copied())
-                    .flatten();
-                let at = target.and_then(|label| {
-                    texts
-                        .iter()
-                        .find(|(t, _)| t.contains(label))
-                        .map(|(_, p)| *p)
-                });
-                let button = |pos, pressed| egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Default::default(),
-                };
-                let events = at.map_or(Vec::new(), |at| {
-                    vec![
-                        egui::Event::PointerMoved(at),
-                        button(at, true),
-                        button(at, false),
-                    ]
-                });
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1080.0, 760.0),
-                    )),
-                    events,
-                    ..Default::default()
-                };
-                let output = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        browser.ui(ui, state, &dir);
+        let flow =
+            |browser: &mut ReplayBrowser, state: &UiState, targets: &[&str]| -> Vec<String> {
+                let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
+                for pass in 0..6 {
+                    let target = (pass >= 1 && pass % 2 == 1)
+                        .then(|| targets.get((pass - 1) / 2).copied())
+                        .flatten();
+                    let at = target.and_then(|label| {
+                        texts
+                            .iter()
+                            .find(|(t, _)| t.contains(label))
+                            .map(|(_, p)| *p)
                     });
-                });
-                texts = output
-                    .shapes
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::Text(t) => Some((
-                            t.galley.text().to_string(),
-                            t.visual_bounding_rect().center(),
+                    let button = |pos, pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    };
+                    let events = at.map_or(Vec::new(), |at| {
+                        vec![
+                            egui::Event::PointerMoved(at),
+                            button(at, true),
+                            button(at, false),
+                        ]
+                    });
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1080.0, 760.0),
                         )),
-                        _ => None,
-                    })
-                    .collect();
-            }
-            texts.into_iter().map(|(t, _)| t).collect()
-        };
+                        events,
+                        ..Default::default()
+                    };
+                    let output = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            browser.ui(ui, state, &dir);
+                        });
+                    });
+                    texts = output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) => Some((
+                                t.galley.text().to_string(),
+                                t.visual_bounding_rect().center(),
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                }
+                texts.into_iter().map(|(t, _)| t).collect()
+            };
         let has = |texts: &[String], wanted: &[&str]| {
             for text in wanted {
                 assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
@@ -633,10 +638,7 @@ mod tests {
         let texts = flow(&mut browser, &state, &["Stop comparing"]);
         assert!(!browser.comparing());
         has(&texts, &["Compare"]);
-        assert!(
-            !texts.iter().any(|t| t == "Stop comparing"),
-            "{texts:?}"
-        );
+        assert!(!texts.iter().any(|t| t == "Stop comparing"), "{texts:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -698,11 +700,21 @@ mod tests {
             out
         };
         let all = run(&mut browser, false);
-        for wanted in ["Older", "Newer", "1 of 2", "Saved in", "Compare", "Shot Vision"] {
+        for wanted in [
+            "Older",
+            "Newer",
+            "1 of 2",
+            "Saved in",
+            "Compare",
+            "Shot Vision",
+        ] {
             assert!(all.iter().any(|t| t == wanted), "{wanted}: {all:?}");
         }
         for gone in ["Lossless", "Saved in:", "Shot:"] {
-            assert!(!all.iter().any(|t| t == gone), "{gone} is not on the page: {all:?}");
+            assert!(
+                !all.iter().any(|t| t == gone),
+                "{gone} is not on the page: {all:?}"
+            );
         }
         // The hamburger menu carries them.
         let open = run(&mut browser, true);

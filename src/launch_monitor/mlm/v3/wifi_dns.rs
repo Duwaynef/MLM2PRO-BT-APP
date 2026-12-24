@@ -245,9 +245,7 @@ pub async fn browse_service_ip(
     window: Duration,
     serial: &str,
 ) -> Result<Ipv4Addr, NoAnswer> {
-    let socket = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|_| NoAnswer)?;
+    let socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|_| NoAnswer)?;
     let _ = socket.set_broadcast(true);
     let query = build_query(rand::random::<u16>(), service, TYPE_PTR).ok_or(NoAnswer)?;
     for _ in 0..2 {

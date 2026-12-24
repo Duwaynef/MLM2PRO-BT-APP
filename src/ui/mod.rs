@@ -2,8 +2,8 @@
 //! shares. Whatever only one of them needs comes from its [`MonitorUiPanel`].
 
 use crate::launch_monitor::{
-    unit_is_up, EmbeddedNav, EmbeddedPage, MonitorCommand, LaunchMonitorKind, MonitorDescriptor, MonitorRegistry, MonitorUiContext,
-    MonitorUiPanel, SwitchPick,
+    unit_is_up, EmbeddedNav, EmbeddedPage, LaunchMonitorKind, MonitorCommand, MonitorDescriptor,
+    MonitorRegistry, MonitorUiContext, MonitorUiPanel, SwitchPick,
 };
 use eframe::egui;
 
@@ -24,35 +24,35 @@ mod ffmpeg_notice;
 pub(crate) mod home;
 mod last_shot_window;
 mod layouts;
-pub mod metric_picker;
 mod log_export_window;
-mod onboarding;
+pub mod metric_picker;
 mod network_search;
+mod onboarding;
 mod panel;
 mod putting_settings;
 mod putting_window;
 mod quality_badge;
+mod remote_editor;
 pub mod replay_player;
 mod replay_popup;
 pub(crate) mod replay_stats;
-mod remote_editor;
 mod sessions;
+mod settings;
+mod settings_transfer;
 pub(crate) mod shot_details_window;
 pub(crate) mod shot_filters;
 pub(crate) mod shot_metrics;
 pub(crate) mod shot_videos;
-mod settings;
-mod settings_transfer;
 mod simulator_chooser;
 mod test_shot;
 mod tester_window;
 
 use self::replay_player::ReplayAngle;
 use self::window_place::WindowMemory;
-use crate::tray;
 use crate::settings::{write_path, SettingsJsonCache};
 use crate::shot_store::StoredShot;
 use crate::state::{BackendCommand, SharedContext, SimulatorPhase, UiState, UpdateInstallState};
+use crate::tray;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -651,8 +651,7 @@ impl AppShell {
     fn sync_shot_details_request(&mut self, egui_ctx: &egui::Context) {
         let shot_id = self.ctx.update_ui(|ui| ui.details_request.take());
         if let Some(shot_id) = shot_id {
-            self.shot_details_window =
-                Some(shot_details_window::ShotDetailsWindow::new(shot_id));
+            self.shot_details_window = Some(shot_details_window::ShotDetailsWindow::new(shot_id));
             theme::focus_window(egui_ctx, shot_details_window::viewport_id());
         }
     }
@@ -850,9 +849,10 @@ impl AppShell {
         // The popup that was showing moves to the new shot: both the change
         // and the opening are logged, with the shot's id.
         if let Some(was) = was.filter(|was| *was != shot.id) {
-            self.ctx
-                .logger
-                .info(format!("Shot Replay: popup switched from {was} to {}", shot.id));
+            self.ctx.logger.info(format!(
+                "Shot Replay: popup switched from {was} to {}",
+                shot.id
+            ));
         }
         self.ctx
             .logger
@@ -914,9 +914,7 @@ impl AppShell {
                     // The user's edit at this setting wins over the outside one.
                     let draft = crate::settings::settings_document(&self.settings_draft);
                     if draft.pointer(&path) == before.pointer(&path) {
-                        if let Some(updated) =
-                            write_path(&self.settings_draft, &path, &value)
-                        {
+                        if let Some(updated) = write_path(&self.settings_draft, &path, &value) {
                             self.settings_draft = updated;
                         }
                     }
@@ -1069,10 +1067,7 @@ impl AppShell {
                         ui.label("Switch now? This disconnects your launch monitor.");
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .add(theme::accent_button(egui_ctx, "Switch"))
-                                .clicked()
-                            {
+                            if ui.add(theme::accent_button(egui_ctx, "Switch")).clicked() {
                                 answer = Some(true);
                             }
                             if ui.button("Cancel").clicked() {
@@ -1099,7 +1094,9 @@ impl AppShell {
         // the user stays and fixes it instead of losing the text.
         let problem = self
             .text_edits
-            .unsaved_problem(&crate::settings::settings_document(&self.ctx.get_settings()));
+            .unsaved_problem(&crate::settings::settings_document(
+                &self.ctx.get_settings(),
+            ));
         let mut answer = None;
         egui::Modal::new(egui::Id::new("unsaved_text_dialog"))
             .frame(egui::Frame::new())
@@ -1112,10 +1109,7 @@ impl AppShell {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(
-                                problem.is_none(),
-                                theme::accent_button(egui_ctx, "Save"),
-                            )
+                            .add_enabled(problem.is_none(), theme::accent_button(egui_ctx, "Save"))
                             .clicked()
                         {
                             answer = Some(0);
@@ -1352,9 +1346,8 @@ impl eframe::App for AppShell {
         // unsaved text: it is discarded.
         self.sync_tray(egui_ctx, &ui_state);
         let tray_quit = self.tray.as_ref().is_some_and(|t| t.quit_requested());
-        let forced_exit = ui_state.should_exit
-            || ui_state.update_install_state.is_installing()
-            || tray_quit;
+        let forced_exit =
+            ui_state.should_exit || ui_state.update_install_state.is_installing() || tray_quit;
         let hides = tray::hides_to_tray(
             &ui_state.settings.application_settings,
             self.tray.as_ref().is_some_and(|t| t.is_active()),
@@ -1461,254 +1454,258 @@ impl eframe::App for AppShell {
         window_chrome::begin_hide_title_bar_sweep(egui_ctx);
         let layout = ui_state.settings.application_settings.ui_layout;
         if layout == crate::settings::UiLayout::Classic {
-        egui::TopBottomPanel::top("top_toolbar")
-            .exact_height(nav_height)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::panel_fill(egui_ctx))
-                    .inner_margin(egui::Margin::symmetric(
-                        window_chrome::BAR_MARGIN.left,
-                        window_chrome::BAR_MARGIN.top,
-                    )),
-            )
-            .show(egui_ctx, |ui| {
-                // The frameless main window: the bar's empty space drags the
-                // window and a double click on it maximizes or restores. The
-                // drag rect sits behind every widget of the bar, so the
-                // buttons keep their own clicks.
-                if chrome_on && window_chrome::draws_window_buttons() {
-                    window_chrome::bar_interactions(self, egui_ctx, ui);
-                }
-                // Horizontal scroll so the many toolbar buttons never
-                // overflow the window at high UI scales.
-                egui::ScrollArea::horizontal()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            // macOS keeps its native traffic lights inside
-                            // the bar: the left-side buttons start after
-                            // them, so nothing sits under them.
-                            if chrome_on && cfg!(target_os = "macos") {
-                                ui.add_space(window_chrome::MACOS_TRAFFIC_LIGHTS);
-                            }
-                            let exit_resp = ui.add(
-                                theme::toolbar_button("", None)
-                                    .min_size(egui::vec2(30.0, theme::TOOLBAR_HEIGHT)),
-                            );
-                            let icon_color = egui_ctx.style().visuals.strong_text_color();
-                            theme::draw_power_icon(ui.painter(), exit_resp.rect, icon_color);
-                            if exit_resp.on_hover_text("Shut down and exit").clicked()
-                                && self.unsaved.is_none()
-                            {
-                                if self.has_unsaved_text(&ui_state) {
-                                    self.open_unsaved_dialog(UnsavedThen::PowerOff);
-                                } else {
-                                    self.ctx.send(BackendCommand::Shutdown);
-                                    egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            egui::TopBottomPanel::top("top_toolbar")
+                .exact_height(nav_height)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::panel_fill(egui_ctx))
+                        .inner_margin(egui::Margin::symmetric(
+                            window_chrome::BAR_MARGIN.left,
+                            window_chrome::BAR_MARGIN.top,
+                        )),
+                )
+                .show(egui_ctx, |ui| {
+                    // The frameless main window: the bar's empty space drags the
+                    // window and a double click on it maximizes or restores. The
+                    // drag rect sits behind every widget of the bar, so the
+                    // buttons keep their own clicks.
+                    if chrome_on && window_chrome::draws_window_buttons() {
+                        window_chrome::bar_interactions(self, egui_ctx, ui);
+                    }
+                    // Horizontal scroll so the many toolbar buttons never
+                    // overflow the window at high UI scales.
+                    egui::ScrollArea::horizontal()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                // macOS keeps its native traffic lights inside
+                                // the bar: the left-side buttons start after
+                                // them, so nothing sits under them.
+                                if chrome_on && cfg!(target_os = "macos") {
+                                    ui.add_space(window_chrome::MACOS_TRAFFIC_LIGHTS);
                                 }
-                            }
-                            ui.add_space(6.0);
-
-                            // The Home cards' state is a saved setting this
-                            // button cycles through: drawn, collapsed, or in
-                            // the top bar. On other pages it is invisible but
-                            // still takes its exact space, so the tabs never
-                            // move; the chips keep their own space after the
-                            // tabs for the same reason.
-                            let cards_state = ui_state.settings.home_panels.cards_state;
-                            let cycle_resp = ui.add(
-                                theme::toolbar_button("", None)
-                                    .min_size(egui::vec2(28.0, theme::TOOLBAR_HEIGHT)),
-                            );
-                            draw_cards_state_icon(
-                                ui.painter(),
-                                cycle_resp.rect,
-                                egui_ctx.style().visuals.strong_text_color(),
-                                cards_state,
-                            );
-                            let hover = format!(
-                                "Cards: {} — click for {}",
-                                cards_state.label(),
-                                cards_state.next().label()
-                            );
-                            if cycle_resp.clone().on_hover_text(hover).clicked() {
-                                let next = cards_state.next();
-                                self.ctx.update_settings(|s| s.home_panels.cards_state = next);
-                            }
-                            if cycle_resp.secondary_clicked() {
-                                egui_ctx.data_mut(|d| {
-                                    d.insert_temp(
-                                        egui::Id::new("home_cards_menu"),
-                                        cycle_resp.rect,
-                                    )
-                                });
-                            }
-                            if let Some(anchor) = egui_ctx.data(|d| {
-                                d.get_temp::<egui::Rect>(egui::Id::new("home_cards_menu"))
-                            }) {
-                                let mut chosen = None;
-                                let mut close = false;
-                                let mut menu_rect = egui::Rect::NOTHING;
-                                egui::Area::new(egui::Id::new("home_cards_menu"))
-                                    .fixed_pos(egui::pos2(anchor.min.x, anchor.max.y + 4.0))
-                                    .order(egui::Order::Tooltip)
-                                    .show(egui_ctx, |ui| {
-                                        menu_rect = egui::Frame::popup(&egui_ctx.style())
-                                            .show(ui, |ui| {
-                                                ui.set_width(170.0);
-                                                for option in crate::settings::HomeCardsState::ALL
-                                                {
-                                                    if ui
-                                                        .selectable_label(
-                                                            option == cards_state,
-                                                            option.label(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        chosen = Some(option);
-                                                        close = true;
-                                                    }
-                                                }
-                                            })
-                                            .response
-                                            .rect
-                                    });
-                                // Close only when the click *completes* outside
-                                // the menu: closing on the press frame would
-                                // swallow every option click — an option is
-                                // clicked on release, a frame or two after its
-                                // press. The same rule the Compare menu follows.
-                                let outside = egui_ctx.input(|i| {
-                                    let pos = i
-                                        .pointer
-                                        .interact_pos()
-                                        .unwrap_or(egui::pos2(-99.0, -99.0));
-                                    i.key_pressed(egui::Key::Escape)
-                                        || (i.pointer.any_released()
-                                            && !anchor.contains(pos)
-                                            && !menu_rect.contains(pos))
-                                });
-                                if close {
-                                    if let Some(option) = chosen {
-                                        self.ctx
-                                            .update_settings(|s| s.home_panels.cards_state = option);
+                                let exit_resp = ui.add(
+                                    theme::toolbar_button("", None)
+                                        .min_size(egui::vec2(30.0, theme::TOOLBAR_HEIGHT)),
+                                );
+                                let icon_color = egui_ctx.style().visuals.strong_text_color();
+                                theme::draw_power_icon(ui.painter(), exit_resp.rect, icon_color);
+                                if exit_resp.on_hover_text("Shut down and exit").clicked()
+                                    && self.unsaved.is_none()
+                                {
+                                    if self.has_unsaved_text(&ui_state) {
+                                        self.open_unsaved_dialog(UnsavedThen::PowerOff);
+                                    } else {
+                                        self.ctx.send(BackendCommand::Shutdown);
+                                        egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
                                 }
-                                if close || outside {
+                                ui.add_space(6.0);
+
+                                // The Home cards' state is a saved setting this
+                                // button cycles through: drawn, collapsed, or in
+                                // the top bar. On other pages it is invisible but
+                                // still takes its exact space, so the tabs never
+                                // move; the chips keep their own space after the
+                                // tabs for the same reason.
+                                let cards_state = ui_state.settings.home_panels.cards_state;
+                                let cycle_resp = ui.add(
+                                    theme::toolbar_button("", None)
+                                        .min_size(egui::vec2(28.0, theme::TOOLBAR_HEIGHT)),
+                                );
+                                draw_cards_state_icon(
+                                    ui.painter(),
+                                    cycle_resp.rect,
+                                    egui_ctx.style().visuals.strong_text_color(),
+                                    cards_state,
+                                );
+                                let hover = format!(
+                                    "Cards: {} — click for {}",
+                                    cards_state.label(),
+                                    cards_state.next().label()
+                                );
+                                if cycle_resp.clone().on_hover_text(hover).clicked() {
+                                    let next = cards_state.next();
+                                    self.ctx
+                                        .update_settings(|s| s.home_panels.cards_state = next);
+                                }
+                                if cycle_resp.secondary_clicked() {
                                     egui_ctx.data_mut(|d| {
-                                        d.remove::<egui::Rect>(egui::Id::new("home_cards_menu"))
+                                        d.insert_temp(
+                                            egui::Id::new("home_cards_menu"),
+                                            cycle_resp.rect,
+                                        )
                                     });
                                 }
-                            }
-                            ui.add_space(6.0);
-
-                            // Pill tab group. Leaving the Settings page with
-                            // text still being typed asks first.
-                            if theme::pill_tab_button(
-                                ui,
-                                "Home",
-                                self.page == ActivePage::Home,
-                                theme::TOOLBAR_HEIGHT,
-                            )
-                            .clicked()
-                            {
-                                self.goto_page(ActivePage::Home, &ui_state);
-                            }
-                            if theme::pill_tab_button(
-                                ui,
-                                "Settings",
-                                self.page == ActivePage::Settings,
-                                theme::TOOLBAR_HEIGHT,
-                            )
-                            .clicked()
-                            {
-                                self.goto_page(ActivePage::Settings, &ui_state);
-                            }
-                            if theme::pill_tab_button(
-                                ui,
-                                "Help",
-                                self.page == ActivePage::Help,
-                                theme::TOOLBAR_HEIGHT,
-                            )
-                            .clicked()
-                            {
-                                self.goto_page(ActivePage::Help, &ui_state);
-                            }
-
-                            // The LM / SIM / Putting chips live on the toolbar
-                            // in every HomeCardsState (Expanded, Collapsed,
-                            // TopBar) on Home; other pages take them only with
-                            // room to spare, so the minimum window never
-                            // scrolls to the dots, and the tabs never move.
-                            let chips_fit = self.page == ActivePage::Home
-                                || egui_ctx.screen_rect().width() >= 1000.0;
-                            if chips_fit {
-                                // The chips decide the Ko-fi icon stage for
-                                // this frame and size themselves against it.
-                                home::chips(self, egui_ctx, ui, &ui_state);
-                            } else {
-                                // No chips in the bar to shrink: the Ko-fi
-                                // icon stage is the bar's only shrinker, or
-                                // at the minimum width the right group's
-                                // buttons reach over the tabs.
-                                let kofi_on = home::kofi_icon_stage(ui, egui_ctx);
-                                egui_ctx
-                                    .data_mut(|d| d.insert_temp(egui::Id::new("home_kofi_icon"), kofi_on));
-                            }
-
-                            // The real width of the right button group,
-                            // measured as it draws; the Home chips size
-                            // themselves against it on the next frame.
-                            let mut right_w_measured = 0.0_f32;
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                                    // Reserve space for the flush top-right
-                                    // caption buttons (rendered outside the
-                                    // horizontal scroll area below so they
-                                    // stay pinned to the window corner).
-                                    if chrome_on && window_chrome::draws_window_buttons() {
-                                        ui.add_space(
-                                            (window_chrome::CAPTION_BUTTONS_WIDTH
-                                                - window_chrome::BAR_MARGIN.right as f32)
-                                                .max(0.0),
-                                        );
-                                    }
-
-                                    update_button(&self.ctx, ui, &ui_state);
-                                    welcome_button(self, egui_ctx, ui, &ui_state);
-
-                                    if trace_logging_active(&self.ctx) {
-                                        let warn = theme::warn(egui_ctx);
-                                        let resp = ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("\u{26A0} Trace Log")
-                                                        .color(theme::on_status(egui_ctx, warn))
-                                                        .strong(),
-                                                )
-                                                .fill(warn)
-                                                .corner_radius(14.0),
-                                            )
-                                            .on_hover_text(TRACE_WARNING_HOVER);
-                                        if resp.clicked() {
-                                            self.goto_page(ActivePage::Settings, &ui_state);
-                                            if self.page == ActivePage::Settings {
-                                                settings::show_log_level(self, egui_ctx);
-                                            }
+                                if let Some(anchor) = egui_ctx.data(|d| {
+                                    d.get_temp::<egui::Rect>(egui::Id::new("home_cards_menu"))
+                                }) {
+                                    let mut chosen = None;
+                                    let mut close = false;
+                                    let mut menu_rect = egui::Rect::NOTHING;
+                                    egui::Area::new(egui::Id::new("home_cards_menu"))
+                                        .fixed_pos(egui::pos2(anchor.min.x, anchor.max.y + 4.0))
+                                        .order(egui::Order::Tooltip)
+                                        .show(egui_ctx, |ui| {
+                                            menu_rect = egui::Frame::popup(&egui_ctx.style())
+                                                .show(ui, |ui| {
+                                                    ui.set_width(170.0);
+                                                    for option in
+                                                        crate::settings::HomeCardsState::ALL
+                                                    {
+                                                        if ui
+                                                            .selectable_label(
+                                                                option == cards_state,
+                                                                option.label(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            chosen = Some(option);
+                                                            close = true;
+                                                        }
+                                                    }
+                                                })
+                                                .response
+                                                .rect
+                                        });
+                                    // Close only when the click *completes* outside
+                                    // the menu: closing on the press frame would
+                                    // swallow every option click — an option is
+                                    // clicked on release, a frame or two after its
+                                    // press. The same rule the Compare menu follows.
+                                    let outside = egui_ctx.input(|i| {
+                                        let pos = i
+                                            .pointer
+                                            .interact_pos()
+                                            .unwrap_or(egui::pos2(-99.0, -99.0));
+                                        i.key_pressed(egui::Key::Escape)
+                                            || (i.pointer.any_released()
+                                                && !anchor.contains(pos)
+                                                && !menu_rect.contains(pos))
+                                    });
+                                    if close {
+                                        if let Some(option) = chosen {
+                                            self.ctx.update_settings(|s| {
+                                                s.home_panels.cards_state = option
+                                            });
                                         }
                                     }
+                                    if close || outside {
+                                        egui_ctx.data_mut(|d| {
+                                            d.remove::<egui::Rect>(egui::Id::new("home_cards_menu"))
+                                        });
+                                    }
+                                }
+                                ui.add_space(6.0);
 
-                                    last_shot_button(self, egui_ctx, ui);
+                                // Pill tab group. Leaving the Settings page with
+                                // text still being typed asks first.
+                                if theme::pill_tab_button(
+                                    ui,
+                                    "Home",
+                                    self.page == ActivePage::Home,
+                                    theme::TOOLBAR_HEIGHT,
+                                )
+                                .clicked()
+                                {
+                                    self.goto_page(ActivePage::Home, &ui_state);
+                                }
+                                if theme::pill_tab_button(
+                                    ui,
+                                    "Settings",
+                                    self.page == ActivePage::Settings,
+                                    theme::TOOLBAR_HEIGHT,
+                                )
+                                .clicked()
+                                {
+                                    self.goto_page(ActivePage::Settings, &ui_state);
+                                }
+                                if theme::pill_tab_button(
+                                    ui,
+                                    "Help",
+                                    self.page == ActivePage::Help,
+                                    theme::TOOLBAR_HEIGHT,
+                                )
+                                .clicked()
+                                {
+                                    self.goto_page(ActivePage::Help, &ui_state);
+                                }
 
-                                    let putting_label = if self.show_putting_window {
-                                        "Putting Cam (open)"
-                                    } else {
-                                        "Putting Cam"
-                                    };
-                                    if ui
+                                // The LM / SIM / Putting chips live on the toolbar
+                                // in every HomeCardsState (Expanded, Collapsed,
+                                // TopBar) on Home; other pages take them only with
+                                // room to spare, so the minimum window never
+                                // scrolls to the dots, and the tabs never move.
+                                let chips_fit = self.page == ActivePage::Home
+                                    || egui_ctx.screen_rect().width() >= 1000.0;
+                                if chips_fit {
+                                    // The chips decide the Ko-fi icon stage for
+                                    // this frame and size themselves against it.
+                                    home::chips(self, egui_ctx, ui, &ui_state);
+                                } else {
+                                    // No chips in the bar to shrink: the Ko-fi
+                                    // icon stage is the bar's only shrinker, or
+                                    // at the minimum width the right group's
+                                    // buttons reach over the tabs.
+                                    let kofi_on = home::kofi_icon_stage(ui, egui_ctx);
+                                    egui_ctx.data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("home_kofi_icon"), kofi_on)
+                                    });
+                                }
+
+                                // The real width of the right button group,
+                                // measured as it draws; the Home chips size
+                                // themselves against it on the next frame.
+                                let mut right_w_measured = 0.0_f32;
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                                        // Reserve space for the flush top-right
+                                        // caption buttons (rendered outside the
+                                        // horizontal scroll area below so they
+                                        // stay pinned to the window corner).
+                                        if chrome_on && window_chrome::draws_window_buttons() {
+                                            ui.add_space(
+                                                (window_chrome::CAPTION_BUTTONS_WIDTH
+                                                    - window_chrome::BAR_MARGIN.right as f32)
+                                                    .max(0.0),
+                                            );
+                                        }
+
+                                        update_button(&self.ctx, ui, &ui_state);
+                                        welcome_button(self, egui_ctx, ui, &ui_state);
+
+                                        if trace_logging_active(&self.ctx) {
+                                            let warn = theme::warn(egui_ctx);
+                                            let resp = ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("\u{26A0} Trace Log")
+                                                            .color(theme::on_status(egui_ctx, warn))
+                                                            .strong(),
+                                                    )
+                                                    .fill(warn)
+                                                    .corner_radius(14.0),
+                                                )
+                                                .on_hover_text(TRACE_WARNING_HOVER);
+                                            if resp.clicked() {
+                                                self.goto_page(ActivePage::Settings, &ui_state);
+                                                if self.page == ActivePage::Settings {
+                                                    settings::show_log_level(self, egui_ctx);
+                                                }
+                                            }
+                                        }
+
+                                        last_shot_button(self, egui_ctx, ui);
+
+                                        let putting_label = if self.show_putting_window {
+                                            "Putting Cam (open)"
+                                        } else {
+                                            "Putting Cam"
+                                        };
+                                        if ui
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new(putting_label).strong(),
@@ -1723,54 +1720,82 @@ impl eframe::App for AppShell {
                                         self.open_putting_window(egui_ctx);
                                     }
 
-                                    let cx = MonitorUiContext {
-                                        ctx: &self.ctx,
-                                        state: &ui_state,
-                                    };
-                                    self.monitor_panel.toolbar(ui, &cx);
+                                        let cx = MonitorUiContext {
+                                            ctx: &self.ctx,
+                                            state: &ui_state,
+                                        };
+                                        self.monitor_panel.toolbar(ui, &cx);
 
-                                    ui.add_space(4.0);
+                                        ui.add_space(4.0);
 
-                                    // With the chips in the bar and the room
-                                    // tight, Ko-fi becomes a small cup icon —
-                                    // still a button, still never removed.
-                                    let kofi_icon = egui_ctx
-                                        .data(|d| {
-                                            d.get_temp::<bool>(egui::Id::new("home_kofi_icon"))
-                                        })
-                                        .unwrap_or(false);
-                                    if kofi_icon {
-                                        let resp = ui.add(
-                                            egui::Button::new("")
+                                        // With the chips in the bar and the room
+                                        // tight, Ko-fi becomes a small cup icon —
+                                        // still a button, still never removed.
+                                        let kofi_icon = egui_ctx
+                                            .data(|d| {
+                                                d.get_temp::<bool>(egui::Id::new("home_kofi_icon"))
+                                            })
+                                            .unwrap_or(false);
+                                        if kofi_icon {
+                                            let resp = ui.add(
+                                                egui::Button::new("")
+                                                    .fill(KOFI_BLUE)
+                                                    .corner_radius(theme::TOOLBAR_CORNER_RADIUS)
+                                                    .min_size(egui::vec2(
+                                                        28.0,
+                                                        theme::TOOLBAR_HEIGHT,
+                                                    )),
+                                            );
+                                            let c = resp.rect.center();
+                                            let white = theme::on_status(egui_ctx, KOFI_BLUE);
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_center_size(
+                                                    c + egui::vec2(-1.5, 0.0),
+                                                    egui::vec2(11.0, 8.0),
+                                                ),
+                                                egui::CornerRadius::same(2),
+                                                white,
+                                            );
+                                            ui.painter().circle_stroke(
+                                                c + egui::vec2(5.5, -0.5),
+                                                3.0,
+                                                egui::Stroke::new(1.5_f32, white),
+                                            );
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_center_size(
+                                                    c + egui::vec2(-1.0, 5.5),
+                                                    egui::vec2(14.0, 2.0),
+                                                ),
+                                                egui::CornerRadius::same(1),
+                                                white,
+                                            );
+                                            if resp
+                                                .on_hover_text(
+                                                    "Tip your devs so they keep the lights on",
+                                                )
+                                                .clicked()
+                                            {
+                                                let _ = crate::external::open_url(
+                                                    Some(&self.ctx.logger),
+                                                    "https://ko-fi.com/D1D8VL7RV",
+                                                );
+                                            }
+                                        } else if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Buy me a coffee")
+                                                        .color(theme::on_status(
+                                                            egui_ctx, KOFI_BLUE,
+                                                        ))
+                                                        .strong(),
+                                                )
                                                 .fill(KOFI_BLUE)
                                                 .corner_radius(theme::TOOLBAR_CORNER_RADIUS)
-                                                .min_size(egui::vec2(28.0, theme::TOOLBAR_HEIGHT)),
-                                        );
-                                        let c = resp.rect.center();
-                                        let white = theme::on_status(egui_ctx, KOFI_BLUE);
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_center_size(
-                                                c + egui::vec2(-1.5, 0.0),
-                                                egui::vec2(11.0, 8.0),
-                                            ),
-                                            egui::CornerRadius::same(2),
-                                            white,
-                                        );
-                                        ui.painter().circle_stroke(
-                                            c + egui::vec2(5.5, -0.5),
-                                            3.0,
-                                            egui::Stroke::new(1.5_f32, white),
-                                        );
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_center_size(
-                                                c + egui::vec2(-1.0, 5.5),
-                                                egui::vec2(14.0, 2.0),
-                                            ),
-                                            egui::CornerRadius::same(1),
-                                            white,
-                                        );
-                                        if resp
-                                            .on_hover_text("Tip your devs so they keep the lights on")
+                                                .min_size(egui::vec2(0.0, theme::TOOLBAR_HEIGHT)),
+                                            )
+                                            .on_hover_text(
+                                                "Tip your devs so they keep the lights on",
+                                            )
                                             .clicked()
                                         {
                                             let _ = crate::external::open_url(
@@ -1778,68 +1803,48 @@ impl eframe::App for AppShell {
                                                 "https://ko-fi.com/D1D8VL7RV",
                                             );
                                         }
-                                    } else if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Buy me a coffee")
-                                                    .color(theme::on_status(egui_ctx, KOFI_BLUE))
-                                                    .strong(),
-                                            )
-                                            .fill(KOFI_BLUE)
-                                            .corner_radius(theme::TOOLBAR_CORNER_RADIUS)
-                                            .min_size(egui::vec2(0.0, theme::TOOLBAR_HEIGHT)),
-                                        )
-                                        .on_hover_text("Tip your devs so they keep the lights on")
-                                        .clicked()
-                                    {
-                                        let _ = crate::external::open_url(
-                                            Some(&self.ctx.logger),
-                                            "https://ko-fi.com/D1D8VL7RV",
-                                        );
-                                    }
-                                    right_w_measured = ui.max_rect().max.x - ui.min_rect().min.x;
-                                },
-                            );
-                            // The full width with the coffee text, so the
-                            // chips' icon-stage decision does not flap
-                            // between the two right-group widths. The saving
-                            // is measured outside the data lock: it reads the
-                            // style, and a read inside the write would
-                            // deadlock the same thread.
-                            let kofi_now = egui_ctx
-                                .data(|d| {
-                                    d.get_temp::<bool>(egui::Id::new("home_kofi_icon"))
-                                })
-                                .unwrap_or(false);
-                            let saving = if kofi_now { home::kofi_saving(ui) } else { 0.0 };
-                            egui_ctx.data_mut(|d| {
-                                d.insert_temp(egui::Id::new("home_right_w"), right_w_measured);
-                                d.insert_temp(
-                                    egui::Id::new("home_right_w_full"),
-                                    right_w_measured + saving,
+                                        right_w_measured =
+                                            ui.max_rect().max.x - ui.min_rect().min.x;
+                                    },
                                 );
+                                // The full width with the coffee text, so the
+                                // chips' icon-stage decision does not flap
+                                // between the two right-group widths. The saving
+                                // is measured outside the data lock: it reads the
+                                // style, and a read inside the write would
+                                // deadlock the same thread.
+                                let kofi_now = egui_ctx
+                                    .data(|d| d.get_temp::<bool>(egui::Id::new("home_kofi_icon")))
+                                    .unwrap_or(false);
+                                let saving = if kofi_now { home::kofi_saving(ui) } else { 0.0 };
+                                egui_ctx.data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("home_right_w"), right_w_measured);
+                                    d.insert_temp(
+                                        egui::Id::new("home_right_w_full"),
+                                        right_w_measured + saving,
+                                    );
+                                });
                             });
                         });
-                    });
-            });
+                });
             if chrome_on && window_chrome::draws_window_buttons() {
                 window_chrome::caption_buttons_area(self, egui_ctx);
             }
         }
 
         if layout == crate::settings::UiLayout::Classic {
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(egui_ctx.style().visuals.panel_fill)
-                    // Small breathing room between the toolbar and the page
-                    // content so the cards never sit flush under the top bar.
-                    .inner_margin(egui::Margin {
-                        top: 8,
-                        ..egui::Margin::ZERO
-                    }),
-            )
-            .show(egui_ctx, |ui| self.show_page(ui, &ui_state));
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(egui_ctx.style().visuals.panel_fill)
+                        // Small breathing room between the toolbar and the page
+                        // content so the cards never sit flush under the top bar.
+                        .inner_margin(egui::Margin {
+                            top: 8,
+                            ..egui::Margin::ZERO
+                        }),
+                )
+                .show(egui_ctx, |ui| self.show_page(ui, &ui_state));
         } else {
             layouts::show(self, egui_ctx, &ui_state, layout);
         }
@@ -2047,7 +2052,12 @@ pub(crate) enum NavIcon {
     Alignment,
 }
 
-pub(crate) fn draw_nav_icon(painter: &egui::Painter, rect: egui::Rect, icon: NavIcon, color: egui::Color32) {
+pub(crate) fn draw_nav_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    icon: NavIcon,
+    color: egui::Color32,
+) {
     let c = rect.center();
     let r = rect.height().min(rect.width()) * 0.42;
     let stroke = egui::Stroke::new(1.6_f32, color);
@@ -2139,10 +2149,11 @@ pub(crate) fn nav_item(
     } else {
         fill
     };
-    ui.painter()
-        .rect_filled(rect, tokens.button_corner(), fill);
-    let icon_rect =
-        egui::Rect::from_center_size(rect.left_center() + egui::vec2(20.0, 0.0), egui::vec2(18.0, 18.0));
+    ui.painter().rect_filled(rect, tokens.button_corner(), fill);
+    let icon_rect = egui::Rect::from_center_size(
+        rect.left_center() + egui::vec2(20.0, 0.0),
+        egui::vec2(18.0, 18.0),
+    );
     draw_nav_icon(ui.painter(), icon_rect, icon, fg);
     ui.painter().galley(
         egui::pos2(rect.min.x + 38.0, rect.center().y - galley.size().y / 2.0),
@@ -2308,7 +2319,6 @@ fn load_kofi_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     Some(ctx.load_texture("kofi_btn", color_image, egui::TextureOptions::LINEAR))
 }
-
 
 /// The shape of the bars icon the Home cards' state button and the replay
 /// windows' stats size toggle draw: three bars, one bar, or a bar with the
@@ -2503,7 +2513,10 @@ mod tests {
     async fn an_auto_switch_request_waits_while_the_asking_driver_is_still_connecting() {
         use crate::launch_monitor::MonitorLinkState as L;
         use LaunchMonitorKind as K;
-        assert_eq!(auto_switch_action(K::Mlm2xPro, K::Mlm2Pro, None), AutoSwitch::Pick);
+        assert_eq!(
+            auto_switch_action(K::Mlm2xPro, K::Mlm2Pro, None),
+            AutoSwitch::Pick
+        );
         assert_eq!(
             auto_switch_action(K::Mlm2xPro, K::Mlm2Pro, Some(L::Disconnected)),
             AutoSwitch::Pick
@@ -2549,7 +2562,11 @@ mod tests {
         ctx.request_rapsodo_switch(K::Mlm2xPro);
         app.consume_auto_switch();
         assert!(app.pending_switch.is_none(), "not while connecting");
-        assert_eq!(ctx.read_ui(|ui| ui.auto_switch_request), Some(K::Mlm2xPro), "kept");
+        assert_eq!(
+            ctx.read_ui(|ui| ui.auto_switch_request),
+            Some(K::Mlm2xPro),
+            "kept"
+        );
         ctx.set_lm_status("NOT CONNECTED");
         app.consume_auto_switch();
         assert_eq!(
@@ -2617,7 +2634,9 @@ mod tests {
         );
 
         // Unit up: a request for the other driver is dropped, never queued.
-        mock.execute(MonitorCommand::Connect).expect("connect").await;
+        mock.execute(MonitorCommand::Connect)
+            .expect("connect")
+            .await;
         assert!(unit_is_up(&ctx), "the mock is connected");
         ctx.request_rapsodo_switch_and_connect(LaunchMonitorKind::Mlm2xPro);
         app.consume_auto_switch();
@@ -2627,9 +2646,10 @@ mod tests {
         );
         // The request is consumed either way: nothing stale stays queued,
         // and a dropped request takes its connect along.
-        assert!(ctx
-            .read_ui(|ui| ui.auto_switch_request)
-            .is_none(), "no stale request");
+        assert!(
+            ctx.read_ui(|ui| ui.auto_switch_request).is_none(),
+            "no stale request"
+        );
         assert!(
             ctx.read_ui(|ui| ui.auto_switch_connect).is_none(),
             "no stale connect for a later manual switch"
@@ -2691,7 +2711,10 @@ mod tests {
         assert_eq!(app.page, ActivePage::Settings, "held for the question");
         let question = app.unsaved.as_ref().expect("the question is open");
         assert!(
-            question.names.iter().any(|name| name == "Simulator IP Address:"),
+            question
+                .names
+                .iter()
+                .any(|name| name == "Simulator IP Address:"),
             "{:?}",
             question.names
         );
@@ -2758,12 +2781,8 @@ mod tests {
     fn text_center(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
         fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
             match shape {
-                egui::Shape::Vec(shapes) => {
-                    shapes.iter().find_map(|s| walk(s, text))
-                }
-                egui::Shape::Text(t) if t.galley.text() == text => {
-                    Some(t.visual_bounding_rect())
-                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
                 _ => None,
             }
         }
@@ -2875,7 +2894,10 @@ mod tests {
         assert!(click(&mut app, "Cancel"));
         assert!(app.unsaved.is_none());
         assert!(app.pending_switch.is_none(), "the pick is dropped");
-        assert_eq!(ctx.get_settings().monitors.active_monitor, LaunchMonitorKind::Mlm2Pro);
+        assert_eq!(
+            ctx.get_settings().monitors.active_monitor,
+            LaunchMonitorKind::Mlm2Pro
+        );
 
         // A usable text: Save applies the already confirmed switch, once.
         app.text_edits.fill("sim_ip", "192.0.2.55");
@@ -2935,7 +2957,8 @@ mod tests {
         app.text_edits.fill("wifi_ssid", "HomeNet");
         let live = crate::settings::settings_document(&ctx.get_settings());
         assert!(
-            app.text_edits.unsaved(&live)
+            app.text_edits
+                .unsaved(&live)
                 .iter()
                 .any(|(_, section)| matches!(section, form::TextSection::Monitor(_))),
             "the Wi-Fi name is unsaved"
@@ -3021,7 +3044,10 @@ mod tests {
             .shrink2(egui::vec2(96.0, 54.0));
         let size = egui::vec2(560.0, 420.0);
         let shape = |test: &WindowTest| -> Option<(Option<egui::Pos2>, egui::Vec2)> {
-            test.app.putting_popup.as_ref().and_then(|p| p.shape_for_test())
+            test.app
+                .putting_popup
+                .as_ref()
+                .and_then(|p| p.shape_for_test())
         };
         // Classic: the popup at the top left, and no full window behind it.
         ctx.set_gspro_club("PT");
@@ -3030,7 +3056,12 @@ mod tests {
         assert_eq!(shape(&test), Some((Some(area.min), size)), "TopLeft");
         // The popup is the video only: no camera or settings controls in it.
         let (_, popup) = test.window("MLM2PRO Putting");
-        for forbidden in ["Start Camera", "Stop Camera", "<< Show Settings", "Hide Settings >>"] {
+        for forbidden in [
+            "Start Camera",
+            "Stop Camera",
+            "<< Show Settings",
+            "Hide Settings >>",
+        ] {
             assert!(
                 !popup.iter().any(|d| d.text == forbidden),
                 "{forbidden} is configuration, not video"
@@ -3042,7 +3073,10 @@ mod tests {
         });
         ctx.set_gspro_club("DR");
         test.frame(Vec::new());
-        assert!(shape(&test).is_none(), "leaving the putter closes the popup");
+        assert!(
+            shape(&test).is_none(),
+            "leaving the putter closes the popup"
+        );
         ctx.set_gspro_club("PT");
         test.frame(Vec::new());
         assert_eq!(
@@ -3107,10 +3141,7 @@ mod tests {
         });
         app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
         assert!(app.monitor_panel.replays_open());
-        assert_eq!(
-            app.monitor_panel.replays_shot(),
-            Some(shot_id.as_str())
-        );
+        assert_eq!(app.monitor_panel.replays_shot(), Some(shot_id.as_str()));
 
         // The Impact clip of the same shot: stays open (the player picks the
         // new angle up on its own), a repeated prompt does nothing.
@@ -3153,11 +3184,11 @@ mod tests {
         let newest = ctx.snapshot().shot_store[0].id.clone();
         app.open_last_shot_replay(&egui_ctx);
         assert!(app.monitor_panel.replays_open());
-        assert!(app.last_shot_state.is_none(), "no standalone Last Shot window");
-        assert_eq!(
-            app.monitor_panel.replays_shot(),
-            Some(newest.as_str())
+        assert!(
+            app.last_shot_state.is_none(),
+            "no standalone Last Shot window"
         );
+        assert_eq!(app.monitor_panel.replays_shot(), Some(newest.as_str()));
         ctx.drain_shot_store();
     }
 
@@ -3248,8 +3279,18 @@ mod tests {
             ui.shot_store = std::sync::Arc::new(shots);
         });
         let store = ctx.snapshot();
-        let shot_a = store.shot_store.iter().find(|s| s.id == first).cloned().unwrap();
-        let shot_b = store.shot_store.iter().find(|s| s.id == second).cloned().unwrap();
+        let shot_a = store
+            .shot_store
+            .iter()
+            .find(|s| s.id == first)
+            .cloned()
+            .unwrap();
+        let shot_b = store
+            .shot_store
+            .iter()
+            .find(|s| s.id == second)
+            .cloned()
+            .unwrap();
         app.open_shot_replay(&shot_a, &egui_ctx);
         app.open_shot_replay(&shot_b, &egui_ctx);
         let logged = ctx.logger.snapshot_arc().to_string();
@@ -3301,13 +3342,19 @@ mod tests {
         use ReplayAngle::{Angle1, Angle2, SideBySide};
         let first = shot("7I", [true, false]);
         let both = shot("7I", [true, true]);
-        assert!(has_wanted_videos(&first, SideBySide, false, None), "at once");
+        assert!(
+            has_wanted_videos(&first, SideBySide, false, None),
+            "at once"
+        );
         assert!(!has_wanted_videos(&first, SideBySide, true, None));
         assert!(has_wanted_videos(&both, SideBySide, true, None));
         assert!(has_wanted_videos(&first, Angle1, true, None));
         assert!(!has_wanted_videos(&first, Angle2, false, None));
         let putt = shot("PT", [true, false]);
-        assert!(has_wanted_videos(&putt, SideBySide, true, None), "has only one");
+        assert!(
+            has_wanted_videos(&putt, SideBySide, true, None),
+            "has only one"
+        );
     }
 
     /// A single video choice waits for its video and opens with nothing
@@ -3351,13 +3398,23 @@ mod tests {
         });
         let shot_id = ctx.snapshot().shot_store[0].id.clone();
         // The down-the-line clip is there; the impact clip is not.
-        let Some(swing) = crate::video::clip_tests::sample_clip(
-            &dir, "single-swing", "320x240", 10, 25,
-        ) else {
+        let Some(swing) =
+            crate::video::clip_tests::sample_clip(&dir, "single-swing", "320x240", 10, 25)
+        else {
             ctx.drain_shot_store();
             return;
         };
-        ctx.attach_shot_video(Some(&shot_id), 25, &swing, Some(1), None, crate::state::ClipExtras { overlay: None, details: None });
+        ctx.attach_shot_video(
+            Some(&shot_id),
+            25,
+            &swing,
+            Some(1),
+            None,
+            crate::state::ClipExtras {
+                overlay: None,
+                details: None,
+            },
+        );
 
         // The wait runs out quickly, so the give-up path is reached in-test.
         let _wait = shorten_video_wait_for_tests(Duration::from_millis(10));
@@ -3369,7 +3426,10 @@ mod tests {
             app.sync_shot_replay_prompt(&egui_ctx, &ctx.snapshot());
         };
         prompt(&mut app);
-        assert!(!app.monitor_panel.replays_open(), "the window waits for the impact clip");
+        assert!(
+            !app.monitor_panel.replays_open(),
+            "the window waits for the impact clip"
+        );
 
         // The wait is over and the clip never came: still closed — no
         // substitute, no empty window, and the reason is logged.
@@ -3382,19 +3442,29 @@ mod tests {
 
         // The impact clip turns up later: the window opens then — the shot
         // was not blocked, and a later shot prompts as usual.
-        let Some(impact) = crate::video::clip_tests::sample_clip(
-            &dir, "single-impact", "240x320", 6, 3,
-        ) else {
+        let Some(impact) =
+            crate::video::clip_tests::sample_clip(&dir, "single-impact", "240x320", 6, 3)
+        else {
             ctx.drain_shot_store();
             return;
         };
-        ctx.attach_shot_video(Some(&shot_id), 3, &impact, Some(2), None, crate::state::ClipExtras { overlay: None, details: None });
-        prompt(&mut app);
-        assert!(app.monitor_panel.replays_open(), "the clip that came opens the window");
-        assert_eq!(
-            app.monitor_panel.replays_shot(),
-            Some(shot_id.as_str())
+        ctx.attach_shot_video(
+            Some(&shot_id),
+            3,
+            &impact,
+            Some(2),
+            None,
+            crate::state::ClipExtras {
+                overlay: None,
+                details: None,
+            },
         );
+        prompt(&mut app);
+        assert!(
+            app.monitor_panel.replays_open(),
+            "the clip that came opens the window"
+        );
+        assert_eq!(app.monitor_panel.replays_shot(), Some(shot_id.as_str()));
 
         // The logged reason for the shot that stayed closed.
         ctx.logger.flush_now();
@@ -3441,15 +3511,12 @@ mod tests {
         fn all(output: &egui::FullOutput) -> Vec<Self> {
             fn add(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<Framed>) {
                 match shape {
-                    egui::Shape::Vec(shapes) => {
-                        shapes.iter().for_each(|s| add(s, clip, out))
-                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add(s, clip, out)),
                     egui::Shape::Rect(rect) => out.push(Framed {
                         rect: rect.rect,
                         clip,
                         fill: rect.fill,
-                        stroke: rect.fill == egui::Color32::TRANSPARENT
-                            && rect.stroke.width > 0.0,
+                        stroke: rect.fill == egui::Color32::TRANSPARENT && rect.stroke.width > 0.0,
                     }),
                     _ => {}
                 }
@@ -3609,18 +3676,54 @@ mod tests {
             use crate::settings::LastShotValuePick;
             use crate::ui::shot_metrics::MetricId;
             s.video.last_shot_layout.values = vec![
-                LastShotValuePick { id: MetricId::Carry, big: true },
-                LastShotValuePick { id: MetricId::Total, big: true },
-                LastShotValuePick { id: MetricId::BallSpeed, big: true },
-                LastShotValuePick { id: MetricId::SpinRate, big: true },
-                LastShotValuePick { id: MetricId::ClubSpeed, big: false },
-                LastShotValuePick { id: MetricId::Smash, big: false },
-                LastShotValuePick { id: MetricId::LaunchV, big: false },
-                LastShotValuePick { id: MetricId::LaunchH, big: false },
-                LastShotValuePick { id: MetricId::SpinAxis, big: false },
-                LastShotValuePick { id: MetricId::Apex, big: false },
-                LastShotValuePick { id: MetricId::Attack, big: false },
-                LastShotValuePick { id: MetricId::ClubPath, big: false },
+                LastShotValuePick {
+                    id: MetricId::Carry,
+                    big: true,
+                },
+                LastShotValuePick {
+                    id: MetricId::Total,
+                    big: true,
+                },
+                LastShotValuePick {
+                    id: MetricId::BallSpeed,
+                    big: true,
+                },
+                LastShotValuePick {
+                    id: MetricId::SpinRate,
+                    big: true,
+                },
+                LastShotValuePick {
+                    id: MetricId::ClubSpeed,
+                    big: false,
+                },
+                LastShotValuePick {
+                    id: MetricId::Smash,
+                    big: false,
+                },
+                LastShotValuePick {
+                    id: MetricId::LaunchV,
+                    big: false,
+                },
+                LastShotValuePick {
+                    id: MetricId::LaunchH,
+                    big: false,
+                },
+                LastShotValuePick {
+                    id: MetricId::SpinAxis,
+                    big: false,
+                },
+                LastShotValuePick {
+                    id: MetricId::Apex,
+                    big: false,
+                },
+                LastShotValuePick {
+                    id: MetricId::Attack,
+                    big: false,
+                },
+                LastShotValuePick {
+                    id: MetricId::ClubPath,
+                    big: false,
+                },
             ];
         });
         test.ctx.load_shot_store();
@@ -3638,14 +3741,20 @@ mod tests {
                 .fold(0.0_f32, f32::max);
             let sz = crate::ui::last_shot_window::cards::last_sizes()
                 .unwrap_or_else(|| panic!("{w}x{h}: no values drawn"));
-            let (big_goal, normal_goal) = if w > 1600.0 { (90.0, 52.0) } else { (52.0, 32.0) };
+            let (big_goal, normal_goal) = if w > 1600.0 {
+                (90.0, 52.0)
+            } else {
+                (52.0, 32.0)
+            };
             assert!(
                 sz.big_font >= big_goal,
-                "{w}x{h}: big number only {:.0}", sz.big_font
+                "{w}x{h}: big number only {:.0}",
+                sz.big_font
             );
             assert!(
                 sz.font >= normal_goal,
-                "{w}x{h}: normal number only {:.0}", sz.font
+                "{w}x{h}: normal number only {:.0}",
+                sz.font
             );
             assert!(
                 tallest >= big_goal,
@@ -3689,11 +3798,8 @@ mod tests {
             club_num_gs_obs: None,
             club_proj_error: None,
         };
-        let stored = crate::shot_store::StoredShot::new(
-            "shot-arr-click".into(),
-            std::time::UNIX_EPOCH,
-            max,
-        );
+        let stored =
+            crate::shot_store::StoredShot::new("shot-arr-click".into(), std::time::UNIX_EPOCH, max);
         let mut test = WindowTest::new("ls-arr-click");
         crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
         test.ctx
@@ -3796,11 +3902,8 @@ mod tests {
             club_num_gs_obs: None,
             club_proj_error: None,
         };
-        let stored = crate::shot_store::StoredShot::new(
-            "shot-gaps".into(),
-            std::time::UNIX_EPOCH,
-            max,
-        );
+        let stored =
+            crate::shot_store::StoredShot::new("shot-gaps".into(), std::time::UNIX_EPOCH, max);
         let mut test = WindowTest::new("gapsprobe");
         crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
         test.ctx
@@ -3922,8 +4025,15 @@ mod tests {
                         "{w}x{h}: squashed picture {d:?}"
                     );
                 }
-                let direction = drawn.iter().find(|d| d.note.is_some()).expect("the direction");
-                assert_eq!(direction.legend_parts.len(), 3, "{w}x{h}: a legend row is missing");
+                let direction = drawn
+                    .iter()
+                    .find(|d| d.note.is_some())
+                    .expect("the direction");
+                assert_eq!(
+                    direction.legend_parts.len(),
+                    3,
+                    "{w}x{h}: a legend row is missing"
+                );
                 assert!(
                     direction.picture.height() >= 90.0,
                     "{w}x{h}: no room for the arrows {direction:?}"
@@ -4014,11 +4124,8 @@ mod tests {
             club_num_gs_obs: None,
             club_proj_error: None,
         };
-        let stored = crate::shot_store::StoredShot::new(
-            "shot-pad".into(),
-            std::time::UNIX_EPOCH,
-            max,
-        );
+        let stored =
+            crate::shot_store::StoredShot::new("shot-pad".into(), std::time::UNIX_EPOCH, max);
         let mut test = WindowTest::new("padprobe");
         crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
         test.ctx
@@ -4038,17 +4145,27 @@ mod tests {
                     assert!(
                         text.rect.min.x >= stripe.max.x + 14.0 - 1.0,
                         "{}x{}: {:?} sits on the stripe {:?} of {:?}",
-                        w, h, text.text, stripe, card
+                        w,
+                        h,
+                        text.text,
+                        stripe,
+                        card
                     );
                     assert!(
                         text.rect.min.y >= card.min.y + 10.0 - 1.0,
                         "{}x{}: {:?} inside the top inset of {:?}",
-                        w, h, text.text, card
+                        w,
+                        h,
+                        text.text,
+                        card
                     );
                     assert!(
                         card.max.y - text.rect.max.y >= 10.0 - 1.0,
                         "{}x{}: {:?} inside the bottom inset of {:?}",
-                        w, h, text.text, card
+                        w,
+                        h,
+                        text.text,
+                        card
                     );
                 }
             }
@@ -4096,11 +4213,8 @@ mod tests {
             club_proj_error: None,
         };
         // No clip attached: with the videos on, every pane reads "No video".
-        let stored = crate::shot_store::StoredShot::new(
-            "shot-fits".into(),
-            std::time::UNIX_EPOCH,
-            max,
-        );
+        let stored =
+            crate::shot_store::StoredShot::new("shot-fits".into(), std::time::UNIX_EPOCH, max);
         // The two smallest sizes the user reviews at. Under a title bar on
         // Wayland the client dips below 640x480 — the minimum inner size is
         // not enforced there — and the tight-slot path keeps every frame
@@ -4188,9 +4302,9 @@ mod tests {
                                 "{at}: no pane carries its \"No video\" label"
                             );
                             for (index, label) in &labels {
-                                let tile = tiles
-                                    .get(*index)
-                                    .unwrap_or_else(|| panic!("{at}: label for missing tile {index}"));
+                                let tile = tiles.get(*index).unwrap_or_else(|| {
+                                    panic!("{at}: label for missing tile {index}")
+                                });
                                 assert!(
                                     tile.min.x - 0.5 <= label.min.x
                                         && label.max.x <= tile.max.x + 0.5
@@ -4274,7 +4388,10 @@ mod tests {
         let (_, drawn) = test.window(MAIN);
         let has = |t: &str| drawn.iter().any(|d| d.text == t);
         assert!(has("Carry (LM)"), "the panel keeps its picks");
-        assert!(!has("Ball Speed"), "a dropped value is gone from both cards");
+        assert!(
+            !has("Ball Speed"),
+            "a dropped value is gone from both cards"
+        );
         assert!(!has("Spin Axis"), "a dropped column is gone");
         let pos = |t: &str| {
             drawn
@@ -4417,7 +4534,8 @@ mod tests {
                 );
                 // The cards button's three states never move it.
                 for other in crate::settings::HomeCardsState::ALL {
-                    test.ctx.update_settings(|s| s.home_panels.cards_state = other);
+                    test.ctx
+                        .update_settings(|s| s.home_panels.cards_state = other);
                     test.resize(1280.0, 720.0);
                     assert_eq!(
                         test.ctx.get_settings().home_panels.last_shot_panel.level,
@@ -4457,14 +4575,20 @@ mod tests {
                 .expect("the Shot Data card is drawn");
             let mut ys: Vec<i32> = Vec::new();
             let mut cards = 0;
-            for d in drawn.iter().filter(|d| d.rect.min.y < limit && labels.contains(&d.text.as_str())) {
+            for d in drawn
+                .iter()
+                .filter(|d| d.rect.min.y < limit && labels.contains(&d.text.as_str()))
+            {
                 cards += 1;
                 let y = d.rect.min.y.round() as i32;
                 if !ys.iter().any(|v| (v - y).abs() <= 2) {
                     ys.push(y);
                 }
             }
-            let title = drawn.iter().find(|d| d.text == "Last Shot").map(|d| d.rect.min.y);
+            let title = drawn
+                .iter()
+                .find(|d| d.text == "Last Shot")
+                .map(|d| d.rect.min.y);
             let first_card = drawn
                 .iter()
                 .filter(|d| d.rect.min.y < limit && labels.contains(&d.text.as_str()))
@@ -4497,19 +4621,34 @@ mod tests {
                 );
             } else {
                 assert!(title.is_some(), "{level:?} draws the \"Last Shot\" title");
-                assert!(first_card > top + 10.0, "{level:?}: tiles sit under the header row");
+                assert!(
+                    first_card > top + 10.0,
+                    "{level:?}: tiles sit under the header row"
+                );
             }
             (ys.len(), cards, bottom - top)
         };
-        let (rows_x, cards_x, high_x) = measure(&mut test, LastShotLevel::Expanded, HomeDensity::Compact);
-        let (rows_s, cards_s, high_s) = measure(&mut test, LastShotLevel::Standard, HomeDensity::Compact);
-        let (rows_c, cards_c, high_c) = measure(&mut test, LastShotLevel::Compact, HomeDensity::Compact);
-        assert!(cards_x > 0 && cards_s > 0 && cards_c > 0, "every level draws cards");
+        let (rows_x, cards_x, high_x) =
+            measure(&mut test, LastShotLevel::Expanded, HomeDensity::Compact);
+        let (rows_s, cards_s, high_s) =
+            measure(&mut test, LastShotLevel::Standard, HomeDensity::Compact);
+        let (rows_c, cards_c, high_c) =
+            measure(&mut test, LastShotLevel::Compact, HomeDensity::Compact);
+        assert!(
+            cards_x > 0 && cards_s > 0 && cards_c > 0,
+            "every level draws cards"
+        );
         assert_eq!(rows_s, 1, "Standard is one row");
         assert_eq!(rows_c, 1, "Compact is one row");
         assert!(rows_x >= rows_s, "Expanded never has fewer rows");
-        assert!(cards_x >= cards_s, "Expanded shows at least as many cards as Standard");
-        assert!(high_s > high_c, "Compact is slimmer than Standard: {high_s} vs {high_c}");
+        assert!(
+            cards_x >= cards_s,
+            "Expanded shows at least as many cards as Standard"
+        );
+        assert!(
+            high_s > high_c,
+            "Compact is slimmer than Standard: {high_s} vs {high_c}"
+        );
         assert!(high_x >= high_s, "Expanded is at least as tall as Standard");
         // The Customize size is honoured at every level.
         for level in LastShotLevel::ALL {
@@ -4522,7 +4661,10 @@ mod tests {
         test.ctx
             .update_settings(|s| s.home_panels.last_shot_panel.level = None);
         let state = test.ctx.snapshot();
-        assert_eq!(home::last_shot_level(&state, 720.0), LastShotLevel::Expanded);
+        assert_eq!(
+            home::last_shot_level(&state, 720.0),
+            LastShotLevel::Expanded
+        );
         assert_eq!(home::last_shot_level(&state, 600.0), LastShotLevel::Compact);
     }
 
@@ -4548,10 +4690,7 @@ mod tests {
         let screen = |test: &WindowTest| -> Vec<(String, egui::Rect)> {
             let s = test.screen.borrow();
             let (_, drawn, _) = &s.windows[MAIN];
-            drawn
-                .iter()
-                .map(|d| (d.text.clone(), d.rect))
-                .collect()
+            drawn.iter().map(|d| (d.text.clone(), d.rect)).collect()
         };
         let at = |test: &WindowTest, needle: &str| -> egui::Rect {
             screen(test)
@@ -4566,7 +4705,10 @@ mod tests {
         test.resize(1280.0, 720.0);
         // Home: the top bar carries the window button beside the others and
         // the panel no longer carries its own.
-        assert!(!has(&test, "Shot Window"), "the top bar has no Shot Window button");
+        assert!(
+            !has(&test, "Shot Window"),
+            "the top bar has no Shot Window button"
+        );
         assert!(has(&test, "Putting Cam"), "beside the other window buttons");
         assert!(
             at(&test, "Alignment").min.x < at(&test, "Shot Replays").min.x,
@@ -4580,10 +4722,14 @@ mod tests {
         let level_is = |test: &WindowTest| -> Option<crate::settings::LastShotLevel> {
             test.ctx.get_settings().home_panels.last_shot_panel.level
         };
-        test.ctx
-            .update_settings(|s| s.home_panels.last_shot_panel.level = Some(crate::settings::LastShotLevel::Expanded));
+        test.ctx.update_settings(|s| {
+            s.home_panels.last_shot_panel.level = Some(crate::settings::LastShotLevel::Expanded)
+        });
         test.resize(1280.0, 720.0);
-        assert!(!has(&test, "v") && !has(&test, "-") && !has(&test, "^"), "no chevron button");
+        assert!(
+            !has(&test, "v") && !has(&test, "-") && !has(&test, "^"),
+            "no chevron button"
+        );
         assert!(has(&test, "Last Shot"), "Expanded has the title");
         let pos = at(&test, "Last Shot").center();
         click_at(&mut test, pos);
@@ -4609,16 +4755,26 @@ mod tests {
             "the title cycles back to Expanded"
         );
         // Every page the other window buttons are on carries it too.
-        { let pos = at(&test, "Settings").center(); click_at(&mut test, pos); }
+        {
+            let pos = at(&test, "Settings").center();
+            click_at(&mut test, pos);
+        }
         assert!(!has(&test, "Shot Window"), "the Settings page has none");
-        { let pos = at(&test, "Help").center(); click_at(&mut test, pos); }
+        {
+            let pos = at(&test, "Help").center();
+            click_at(&mut test, pos);
+        }
         assert!(!has(&test, "Shot Window"), "the Help page has none");
-        { let pos = at(&test, "Home").center(); click_at(&mut test, pos); }
+        {
+            let pos = at(&test, "Home").center();
+            click_at(&mut test, pos);
+        }
         // The minimum window in every cards state: one toolbar row, nothing
         // pushed out of it.
         test.resize(960.0, 560.0);
         for state in crate::settings::HomeCardsState::ALL {
-            test.ctx.update_settings(|s| s.home_panels.cards_state = state);
+            test.ctx
+                .update_settings(|s| s.home_panels.cards_state = state);
             test.resize(960.0, 560.0);
             let bar = screen(&test);
             for needle in ["Putting Cam", "Home"] {
@@ -4669,20 +4825,21 @@ mod tests {
         // Off: the top bar is exactly today's — no window buttons.
         let mut test = WindowTest::new("chrome-off");
         test.resize(1280.0, 720.0);
-        assert!(
-            button_rects(&test).is_none(),
-            "off draws no window buttons"
-        );
+        assert!(button_rects(&test).is_none(), "off draws no window buttons");
 
         // On: the shell starts with the setting, as it does in the app.
         let mut test = WindowTest::new("chrome-on");
         test.ctx
             .update_settings(|s| s.application_settings.hide_title_bar = true);
         test.app.hide_title_bar = true;
-        test.viewport.inner_rect =
-            Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
-        test.viewport.outer_rect =
-            Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 752.0)));
+        test.viewport.inner_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 720.0),
+        ));
+        test.viewport.outer_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 752.0),
+        ));
         test.resize(1280.0, 720.0);
 
         // The three buttons at the right end of the bar, in their order:
@@ -4795,9 +4952,10 @@ mod tests {
         );
         test.frame(vec![press(egui::pos2(1277.0, 360.0))]);
         assert!(
-            test.view_cmds().contains(&egui::ViewportCommand::BeginResize(
-                egui::viewport::ResizeDirection::East
-            )),
+            test.view_cmds()
+                .contains(&egui::ViewportCommand::BeginResize(
+                    egui::viewport::ResizeDirection::East
+                )),
             "the east edge resizes: {:?}",
             test.view_cmds()
         );
@@ -4810,9 +4968,10 @@ mod tests {
         );
         test.frame(vec![press(egui::pos2(1277.0, 3.0))]);
         assert!(
-            test.view_cmds().contains(&egui::ViewportCommand::BeginResize(
-                egui::viewport::ResizeDirection::NorthEast
-            )),
+            test.view_cmds()
+                .contains(&egui::ViewportCommand::BeginResize(
+                    egui::viewport::ResizeDirection::NorthEast
+                )),
             "the corner resizes: {:?}",
             test.view_cmds()
         );
@@ -4821,7 +4980,8 @@ mod tests {
         // window buttons inside it, and nothing pushed out of it.
         test.resize(960.0, 560.0);
         for state in crate::settings::HomeCardsState::ALL {
-            test.ctx.update_settings(|s| s.home_panels.cards_state = state);
+            test.ctx
+                .update_settings(|s| s.home_panels.cards_state = state);
             test.resize(960.0, 560.0);
             let rects = button_rects(&test).expect("the window buttons were drawn");
             for r in rects {
@@ -4894,8 +5054,7 @@ mod tests {
             let (_, texts, _) = &screen.windows[MAIN];
             texts.iter().find(|d| d.text == needle).map(|d| d.rect)
         };
-        let card_rects =
-            || crate::ui::home::HOME_CARDS.with(|c| c.borrow().clone());
+        let card_rects = || crate::ui::home::HOME_CARDS.with(|c| c.borrow().clone());
 
         // Collapsed: every name is a clickable target with its arrow, no
         // body shows. The arrow is painted, not text, so the clickable
@@ -4921,10 +5080,7 @@ mod tests {
             t.iter().any(|x| x == "Start Simulator"),
             "the popup carries the simulator card's controls"
         );
-        assert!(
-            t.iter().any(|x| x == "×"),
-            "the popup has its X"
-        );
+        assert!(t.iter().any(|x| x == "×"), "the popup has its X");
         // The popup holds its size: a right-to-left row drawn straight in
         // the Area's content ui fed its inherited rect back into the
         // layout and grew the popup a row every repaint; the X must stay
@@ -5055,8 +5211,7 @@ mod tests {
         test.resize(1280.0, 720.0);
         // Open the menu under a known anchor, as the toolbar button does: the
         // menu draws below the anchor, so an option is never inside it.
-        let anchor =
-            egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(28.0, 28.0));
+        let anchor = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(28.0, 28.0));
         test.egui_ctx
             .data_mut(|d| d.insert_temp(egui::Id::new("home_cards_menu"), anchor));
         // The Area needs a frame to register before its content is drawn.
@@ -5091,8 +5246,7 @@ mod tests {
         test.frame(vec![button(true)]);
         assert!(
             test.egui_ctx
-                .data(|d| d
-                    .get_temp::<egui::Rect>(egui::Id::new("home_cards_menu")))
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_cards_menu")))
                 .is_some(),
             "the press closed the menu before the option's click completed"
         );
@@ -5102,8 +5256,7 @@ mod tests {
         assert_eq!(test.ctx.get_settings().home_panels.cards_state, *target);
         assert!(
             test.egui_ctx
-                .data(|d| d
-                    .get_temp::<egui::Rect>(egui::Id::new("home_cards_menu")))
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_cards_menu")))
                 .is_none(),
             "the menu closes once the pick is applied"
         );
@@ -5113,7 +5266,10 @@ mod tests {
     fn main_text_rect(test: &WindowTest, needle: &str) -> Option<egui::Rect> {
         let screen = test.screen.borrow();
         let (_, texts, _) = &screen.windows[MAIN];
-        texts.iter().find(|d| d.text.contains(needle)).map(|d| d.rect)
+        texts
+            .iter()
+            .find(|d| d.text.contains(needle))
+            .map(|d| d.rect)
     }
 
     /// Trace logging is flagged in the top bar, and only Trace.
@@ -5140,7 +5296,10 @@ mod tests {
         test.frame(Vec::new());
         test.frame(Vec::new());
         let rect = main_text_rect(&test, "Trace Log").expect("Trace shows the warning");
-        assert!(rect.max.y <= 54.0, "the warning sits in the top bar: {rect:?}");
+        assert!(
+            rect.max.y <= 54.0,
+            "the warning sits in the top bar: {rect:?}"
+        );
         // Back below Trace: it goes away again.
         test.ctx.logger.set_level(LogLevel::Info);
         test.frame(Vec::new());
@@ -5222,7 +5381,10 @@ mod tests {
                 .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("top_last_shot_button")))
                 .expect("the top bar draws the Last Shot button");
             let help = main_exact_rect(&test, "Help").expect("the Help tab is drawn");
-            assert!(rect.min.x > help.max.x, "{w}x{h}: right of the tabs ({rect:?})");
+            assert!(
+                rect.min.x > help.max.x,
+                "{w}x{h}: right of the tabs ({rect:?})"
+            );
             assert!(rect.max.x <= w, "{w}x{h}: inside the window ({rect:?})");
             assert!(rect.max.y <= 60.0, "{w}x{h}: in the top bar ({rect:?})");
         }
@@ -5232,9 +5394,15 @@ mod tests {
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("top_last_shot_button")))
             .expect("drawn");
         click_at(&mut test, rect.center());
-        assert!(test.app.last_shot_state.is_some(), "the click opens the Last Shot window");
+        assert!(
+            test.app.last_shot_state.is_some(),
+            "the click opens the Last Shot window"
+        );
         click_at(&mut test, rect.center());
-        assert!(test.app.last_shot_state.is_some(), "a second click keeps it open");
+        assert!(
+            test.app.last_shot_state.is_some(),
+            "a second click keeps it open"
+        );
     }
 
     fn set_layout(test: &mut WindowTest, layout: crate::settings::UiLayout) {
@@ -5314,7 +5482,11 @@ mod tests {
     fn a_ticker_row_picks_the_shot() {
         use crate::settings::UiLayout;
         let mut test = WindowTest::new("layouts-pick");
-        test.store_shots(&[("a", "7I", "Good", 1), ("b", "PW", "Good", 2), ("c", "9I", "Good", 3)]);
+        test.store_shots(&[
+            ("a", "7I", "Good", 1),
+            ("b", "PW", "Good", 2),
+            ("c", "9I", "Good", 3),
+        ]);
         set_layout(&mut test, UiLayout::Cockpit);
         test.resize(1280.0, 720.0);
         assert_eq!(test.app.layout.selected, None);
@@ -5327,14 +5499,16 @@ mod tests {
     /// again and by Escape, and the Settings drawer jumps to the page.
     #[test]
     fn the_range_hud_drawer_toggles() {
-        use crate::settings::UiLayout;
         use super::layouts::Drawer;
+        use crate::settings::UiLayout;
         let mut test = WindowTest::new("layouts-hud");
         test.store_shots(&[("a", "7I", "Good", 1), ("b", "PW", "Good", 2)]);
         set_layout(&mut test, UiLayout::RangeHud);
         test.resize(1280.0, 720.0);
         assert_eq!(test.app.layout.drawer, Drawer::Closed);
-        let pos = main_exact_rect(&test, "History").expect("History button").center();
+        let pos = main_exact_rect(&test, "History")
+            .expect("History button")
+            .center();
         click_at(&mut test, pos);
         assert_eq!(test.app.layout.drawer, Drawer::History);
         assert!(main_has(&test, "Shot History"));
@@ -5373,12 +5547,18 @@ mod tests {
                 .center();
             click_at(&mut test, pos);
             assert_eq!(test.app.page, page, "{label}");
-            assert_eq!(test.app.layout.drawer, super::layouts::Drawer::Closed, "{label}");
+            assert_eq!(
+                test.app.layout.drawer,
+                super::layouts::Drawer::Closed,
+                "{label}"
+            );
             assert!(!main_has(&test, "Open Settings"), "no popup after {label}");
             assert!(!main_has(&test, "Open Help"), "no popup after {label}");
         }
         // The Settings page carries the layout row the popup used to offer.
-        let pos = main_exact_rect(&test, "Settings").expect("Settings").center();
+        let pos = main_exact_rect(&test, "Settings")
+            .expect("Settings")
+            .center();
         click_at(&mut test, pos);
         assert_eq!(test.app.page, ActivePage::Settings);
         assert!(
@@ -5409,7 +5589,9 @@ mod tests {
     }
 
     /// The nav labels of one inline layout: (Replays, Alignment, Putting).
-    fn inline_labels(layout: crate::settings::UiLayout) -> (&'static str, &'static str, &'static str) {
+    fn inline_labels(
+        layout: crate::settings::UiLayout,
+    ) -> (&'static str, &'static str, &'static str) {
         match layout {
             crate::settings::UiLayout::RangeHud => ("Replays", "Alignment", "Putting"),
             _ => ("Shot Replays", "Alignment", "Putting Cam"),
@@ -5470,7 +5652,14 @@ mod tests {
                     "{layout:?} {label}: no window of its own"
                 );
                 // The page's own header carries its title and the pop-out.
-                assert!(main_has(&test, if page == ActivePage::Putting { "Putting Cam" } else { label }));
+                assert!(main_has(
+                    &test,
+                    if page == ActivePage::Putting {
+                        "Putting Cam"
+                    } else {
+                        label
+                    }
+                ));
                 let _ = pop_out_rect(&test);
             }
             test.app.close_putting();
@@ -5484,7 +5673,11 @@ mod tests {
     fn the_pop_out_button_moves_a_page_to_its_window_and_bring_back_returns_it() {
         use crate::settings::UiLayout;
         for layout in [UiLayout::Cockpit, UiLayout::Canvas, UiLayout::RangeHud] {
-            for page in [ActivePage::Replays, ActivePage::Alignment, ActivePage::Putting] {
+            for page in [
+                ActivePage::Replays,
+                ActivePage::Alignment,
+                ActivePage::Putting,
+            ] {
                 let mut test = WindowTest::new("pop-out");
                 set_layout(&mut test, layout);
                 test.resize(1280.0, 720.0);
@@ -5494,7 +5687,9 @@ mod tests {
                     ActivePage::Alignment => alignment,
                     _ => putting,
                 };
-                let pos = main_rightmost_rect(&test, label).expect("nav entry").center();
+                let pos = main_rightmost_rect(&test, label)
+                    .expect("nav entry")
+                    .center();
                 click_at(&mut test, pos);
                 test.resize(1280.0, 720.0);
                 assert!(!main_shows(&test, "Bring back"), "{layout:?} {page:?}");
@@ -5517,7 +5712,10 @@ mod tests {
                     open_window_titles(&mut test).is_empty(),
                     "{layout:?} {page:?}: the window is gone after Bring back"
                 );
-                assert!(!main_shows(&test, "Bring back"), "{layout:?} {page:?}: inline again");
+                assert!(
+                    !main_shows(&test, "Bring back"),
+                    "{layout:?} {page:?}: inline again"
+                );
                 assert_eq!(test.app.page, page);
                 test.app.close_putting();
             }
@@ -5542,28 +5740,46 @@ mod tests {
         test.app.open_shot_replay(&older, &test.egui_ctx);
         test.resize(1280.0, 720.0);
         assert_eq!(test.app.page, ActivePage::Replays);
-        assert_eq!(test.app.monitor_panel.replays_shot(), Some(older.id.as_str()));
-        assert!(open_window_titles(&mut test).is_empty(), "inline, no window");
+        assert_eq!(
+            test.app.monitor_panel.replays_shot(),
+            Some(older.id.as_str())
+        );
+        assert!(
+            open_window_titles(&mut test).is_empty(),
+            "inline, no window"
+        );
 
         // The Cockpit's own button, from Home, on the picked shot.
         test.app.goto_page(ActivePage::Home, &test.ctx.snapshot());
         test.app.layout.selected = Some(newest.id.clone());
         test.resize(1280.0, 720.0);
-        let button = main_exact_rect(&test, "Open Shot Replays").expect("button").center();
+        let button = main_exact_rect(&test, "Open Shot Replays")
+            .expect("button")
+            .center();
         click_at(&mut test, button);
         test.resize(1280.0, 720.0);
         assert_eq!(test.app.page, ActivePage::Replays);
-        assert_eq!(test.app.monitor_panel.replays_shot(), Some(newest.id.as_str()));
+        assert_eq!(
+            test.app.monitor_panel.replays_shot(),
+            Some(newest.id.as_str())
+        );
 
         // Popped out: the opener raises the window on that shot.
         let at = pop_out_rect(&test).center();
-                click_at(&mut test, at);
+        click_at(&mut test, at);
         assert_eq!(open_window_titles(&mut test).len(), 1);
         test.app.goto_page(ActivePage::Home, &test.ctx.snapshot());
         test.app.open_shot_replay(&older, &test.egui_ctx);
         test.resize(1280.0, 720.0);
-        assert_eq!(open_window_titles(&mut test).len(), 1, "still the one window");
-        assert_eq!(test.app.monitor_panel.replays_shot(), Some(older.id.as_str()));
+        assert_eq!(
+            open_window_titles(&mut test).len(),
+            1,
+            "still the one window"
+        );
+        assert_eq!(
+            test.app.monitor_panel.replays_shot(),
+            Some(older.id.as_str())
+        );
         assert_eq!(test.app.page, ActivePage::Home, "the page did not move");
 
         // Classic keeps its window.
@@ -5619,9 +5835,19 @@ mod tests {
         let mut test = WindowTest::new("rail-collapse");
         set_layout(&mut test, UiLayout::Cockpit);
         test.resize(1280.0, 720.0);
-        assert!(!test.ctx.snapshot().settings.application_settings.cockpit_rail_collapsed);
+        assert!(
+            !test
+                .ctx
+                .snapshot()
+                .settings
+                .application_settings
+                .cockpit_rail_collapsed
+        );
         for label in ["Home", "Settings", "Help", "Putting Cam", "Putting"] {
-            assert!(main_has(&test, label) || main_shows(&test, label), "expanded shows {label}");
+            assert!(
+                main_has(&test, label) || main_shows(&test, label),
+                "expanded shows {label}"
+            );
         }
 
         let toggle = test
@@ -5633,7 +5859,14 @@ mod tests {
         let settings = test.ctx.snapshot().settings.clone();
         assert!(settings.application_settings.cockpit_rail_collapsed);
         // Labels and the Putting chip are gone; the icons carry tooltips.
-        for label in ["Home", "Settings", "Help", "Shot Replays", "Putting Cam", "Putting"] {
+        for label in [
+            "Home",
+            "Settings",
+            "Help",
+            "Shot Replays",
+            "Putting Cam",
+            "Putting",
+        ] {
             assert!(!main_has(&test, label), "collapsed hides {label}");
         }
         let rail_right = main_texts(&test).len();
@@ -5658,10 +5891,18 @@ mod tests {
         };
         let at = dot(&test, 1).center();
         click_at(&mut test, at);
-        assert_eq!(popup(&test), Some(home::HomeChip::Monitor), "LM dot opens its card");
+        assert_eq!(
+            popup(&test),
+            Some(home::HomeChip::Monitor),
+            "LM dot opens its card"
+        );
         let at = dot(&test, 0).center();
         click_at(&mut test, at);
-        assert_eq!(popup(&test), Some(home::HomeChip::Simulator), "SIM dot opens its card");
+        assert_eq!(
+            popup(&test),
+            Some(home::HomeChip::Simulator),
+            "SIM dot opens its card"
+        );
         let at = dot(&test, 0).center();
         click_at(&mut test, at);
         assert_eq!(popup(&test), None, "the dot again closes it");
@@ -5683,7 +5924,14 @@ mod tests {
             .unwrap();
         click_at(&mut test, toggle.center());
         test.resize(1280.0, 720.0);
-        assert!(!test.ctx.snapshot().settings.application_settings.cockpit_rail_collapsed);
+        assert!(
+            !test
+                .ctx
+                .snapshot()
+                .settings
+                .application_settings
+                .cockpit_rail_collapsed
+        );
         assert!(main_has(&test, "Home"));
     }
 
@@ -5713,8 +5961,7 @@ mod tests {
 
     impl WindowTest {
         fn new(tag: &str) -> Self {
-            let temp_guard =
-                crate::testdirs::TempDirGuard::new(&format!("ui-windows-{tag}"));
+            let temp_guard = crate::testdirs::TempDirGuard::new(&format!("ui-windows-{tag}"));
             let dir = temp_guard.path().to_path_buf();
             let (tx, cmds) = tokio::sync::mpsc::unbounded_channel();
             let ctx = SharedContext::new_in_dir(dir.clone(), tx);
@@ -6034,8 +6281,8 @@ mod tests {
             self.ctx
                 .update_settings(|s| s.video.auto_load_shot_history = true);
             for (id, club, result, number) in shots {
-                let at = std::time::UNIX_EPOCH
-                    + Duration::from_secs(1_700_000_000 + *number as u64);
+                let at =
+                    std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + *number as u64);
                 let shot = crate::measurement::ShotRecord {
                     shot_number: *number,
                     result: (*result).into(),
@@ -6058,10 +6305,7 @@ mod tests {
                     return;
                 }
                 self.frame(vec![
-                    egui::Event::PointerMoved(egui::pos2(
-                        drawn.x / 2.0,
-                        drawn.y / 2.0,
-                    )),
+                    egui::Event::PointerMoved(egui::pos2(drawn.x / 2.0, drawn.y / 2.0)),
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, -120.0),
@@ -6270,7 +6514,11 @@ mod tests {
             found
         };
         let rows = arrows(&test);
-        assert_eq!(rows.len(), 2, "one \">\" per shot, the disabled one drawn too");
+        assert_eq!(
+            rows.len(),
+            2,
+            "one \">\" per shot, the disabled one drawn too"
+        );
         // Newest first: clip-b (no clips) on top, clip-a below.
         click_at(&mut test, rows[0].center());
         test.draw();
@@ -6335,7 +6583,11 @@ mod tests {
             for _ in 0..3 {
                 test.draw();
             }
-            assert!(test.app.replay_popup.as_ref().is_some_and(|p| p.is_adjusting()));
+            assert!(test
+                .app
+                .replay_popup
+                .as_ref()
+                .is_some_and(|p| p.is_adjusting()));
             let label = if save { "Save" } else { "Cancel" };
             let at = window_text_rect(&test, "Shot Video", label)
                 .unwrap_or_else(|| panic!("no {label} button"))
@@ -6354,7 +6606,10 @@ mod tests {
                     .set_chosen_for_test(new);
             }
             click_in_windows(&mut test, at);
-            assert!(test.app.replay_popup.is_none(), "{label} ends the placement");
+            assert!(
+                test.app.replay_popup.is_none(),
+                "{label} ends the placement"
+            );
             let saved = test.ctx.get_settings().video.popup_window;
             if save {
                 assert_eq!(saved.position, Some([321.0, 123.0]), "Save stores it");
@@ -6482,16 +6737,8 @@ mod tests {
             };
 
             for (chip_name, expected_chip, expected_text) in [
-                (
-                    "Simulator",
-                    crate::ui::home::HomeChip::Simulator,
-                    "Connect",
-                ),
-                (
-                    "MLM2PRO",
-                    crate::ui::home::HomeChip::Monitor,
-                    "Connect",
-                ),
+                ("Simulator", crate::ui::home::HomeChip::Simulator, "Connect"),
+                ("MLM2PRO", crate::ui::home::HomeChip::Monitor, "Connect"),
                 ("Putting", crate::ui::home::HomeChip::Putting, "Putting"),
             ] {
                 let rect = find_chip(&test, chip_name);
@@ -6564,8 +6811,7 @@ mod tests {
         // A three-area arrangement whose shown places hold no optimizer: the
         // optimizer stays parked in the hidden fourth place.
         test.ctx.update_settings(|s| {
-            s.video.last_shot_layout.arrangement =
-                crate::settings::LastShotArrangement::LargeTop;
+            s.video.last_shot_layout.arrangement = crate::settings::LastShotArrangement::LargeTop;
             s.video.last_shot_layout.places = [
                 LastShotArea::Values,
                 LastShotArea::Video,
@@ -6621,10 +6867,7 @@ mod tests {
     #[test]
     fn the_last_shot_window_previous_next_and_latest_browse_shots() {
         let mut test = WindowTest::new("last-shot-browse");
-        test.store_shots(&[
-            ("s1", "PW", "Short", 1),
-            ("s2", "7I", "Good", 2),
-        ]);
+        test.store_shots(&[("s1", "PW", "Short", 1), ("s2", "7I", "Good", 2)]);
         test.app.open_last_shot_window(&test.egui_ctx);
         test.resize(1000.0, 700.0);
 
@@ -6647,14 +6890,23 @@ mod tests {
         let prev = window_text_rect(&test, "Last Shot", "Previous").expect("Previous button");
         click_in_windows(&mut test, prev.center());
         assert!(ls_has_text(&test, "Shot 1"), "Previous shows older shot");
-        assert!(ls_has_text(&test, "Latest"), "Latest button appears when browsing");
+        assert!(
+            ls_has_text(&test, "Latest"),
+            "Latest button appears when browsing"
+        );
 
         // A new shot arrives while browsing: view must stay on Shot 1.
         test.store_shots(&[("s3", "DR", "Long", 3)]);
         test.draw();
         test.draw();
-        assert!(ls_has_text(&test, "Shot 1"), "new shot does not yank while browsing");
-        assert!(ls_has_text(&test, "New shot"), "shows New shot cue while browsing");
+        assert!(
+            ls_has_text(&test, "Shot 1"),
+            "new shot does not yank while browsing"
+        );
+        assert!(
+            ls_has_text(&test, "New shot"),
+            "shows New shot cue while browsing"
+        );
 
         // Clicking Next steps toward newer (Shot 2).
         let next = window_text_rect(&test, "Last Shot", "Next").expect("Next button");
@@ -6671,7 +6923,10 @@ mod tests {
         test.store_shots(&[("s4", "5I", "Pure", 4)]);
         test.draw();
         test.draw();
-        assert!(ls_has_text(&test, "Shot 4"), "new shot replaces newest immediately");
+        assert!(
+            ls_has_text(&test, "Shot 4"),
+            "new shot replaces newest immediately"
+        );
     }
 
     /// The stat tiles of one row are a grid: every tile of a row shares its
@@ -6696,14 +6951,18 @@ mod tests {
         ] {
             for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (960.0, 560.0)] {
                 let mut test = WindowTest::with_shots("tiles-grid");
-                test.ctx.update_settings(|s| s.application_settings.ui_layout = layout);
+                test.ctx
+                    .update_settings(|s| s.application_settings.ui_layout = layout);
                 test.resize(w, h);
                 let (_, drawn) = test.window(MAIN);
                 // Group the tiles by the row they sit in: same line of text.
                 let mut rows: Vec<(f32, Vec<f32>)> = Vec::new();
                 for label in labels {
                     if let Some(d) = drawn.iter().find(|d| d.text == label) {
-                        match rows.iter_mut().find(|(y, _)| (y - d.rect.min.y).abs() < 6.0) {
+                        match rows
+                            .iter_mut()
+                            .find(|(y, _)| (y - d.rect.min.y).abs() < 6.0)
+                        {
                             Some((_, tops)) => tops.push(d.rect.min.y),
                             None => rows.push((d.rect.min.y, vec![d.rect.min.y])),
                         }
@@ -6737,23 +6996,24 @@ mod tests {
                 ("c2", "7I", "Good", 2),
                 ("c3", "PT", "Bad", 1),
             ]);
-            test.ctx.update_settings(|s| s.application_settings.ui_layout = crate::settings::UiLayout::Canvas);
+            test.ctx.update_settings(|s| {
+                s.application_settings.ui_layout = crate::settings::UiLayout::Canvas
+            });
             test.resize(w, h);
             let (size, drawn) = test.window(MAIN);
             let frames = test.screen.borrow().windows.get(MAIN).unwrap().2.clone();
-            let widest = frames
-                .iter()
-                .map(|f| f.rect.max.x)
-                .fold(0.0, f32::max);
+            let widest = frames.iter().map(|f| f.rect.max.x).fold(0.0, f32::max);
             assert!(
                 widest <= size.x + 0.5,
                 "{w}x{h}: the grid runs to {widest:.1} in a {size:?} window"
             );
-            let rows: Vec<_> = drawn
-                .iter()
-                .filter(|d| d.text.starts_with('#'))
-                .collect();
-            assert_eq!(rows.len(), 3, "{w}x{h}: the feed lists {} shots", rows.len());
+            let rows: Vec<_> = drawn.iter().filter(|d| d.text.starts_with('#')).collect();
+            assert_eq!(
+                rows.len(),
+                3,
+                "{w}x{h}: the feed lists {} shots",
+                rows.len()
+            );
             let same_x = rows[0].rect.min.x;
             assert!(
                 rows.iter().all(|d| (d.rect.min.x - same_x).abs() < 0.5),
@@ -6767,443 +7027,521 @@ mod tests {
         }
     }
 
-/// The shot labels follow the date setting on every list: with it off (the
-/// default) the number alone, however many shots share a unit number — the
-/// space saving the user asked for; with it on, every label carries its
-/// created date and no two rows look identical. The table and the layouts'
-/// ticker label their rows the same way.
-#[test]
-fn the_shot_table_labels_follow_the_date_setting() {
-    let mut test = WindowTest::new("shot-labels");
-    // Two shots of the same number, from two created times, and one of
-    // its own: the store's order is newest first.
-    let shots = [
-        ("lab-a", 1, 1_700_000_010i64),
-        ("lab-b", 1, 1_700_000_020),
-        ("lab-c", 2, 1_700_000_030),
-    ];
-    test.ctx
-        .update_settings(|s| s.video.auto_load_shot_history = true);
-    for (id, number, at) in shots {
-        let shot = crate::measurement::ShotRecord {
-            shot_number: number,
-            result: "Good".into(),
-            club: "7I".into(),
-            ball_speed: 148.0,
-            ..Default::default()
-        };
-        let stored = crate::shot_store::StoredShot::new(
-            id.into(),
-            std::time::UNIX_EPOCH + std::time::Duration::from_secs(at as u64),
-            shot,
-        );
-        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
-    }
-    test.ctx.load_shot_store();
-    let labels_of = |test: &WindowTest| -> Vec<String> {
-        test.window(MAIN)
-            .1
-            .iter()
-            .filter(|d| d.text.starts_with('#'))
-            .map(|d| d.text.clone())
-            .collect()
-    };
-    let ticker_labels = |test: &WindowTest| -> Vec<String> {
-        labels_of(test)
-            .iter()
-            .map(|t| t.split("   ").next().unwrap_or(t).to_string())
-            .collect()
-    };
-    test.ctx.update_settings(|s| {
-        s.application_settings.ui_layout = crate::settings::UiLayout::Classic
-    });
-    test.resize(1280.0, 900.0);
-    test.scroll_to_shot_table();
-    let mut table = labels_of(&test);
-    assert_eq!(table.len(), 3, "the table shows {table:?}");
-    // Date off (the default): the number alone, duplicates and all.
-    table.sort();
-    assert_eq!(table, vec!["#1", "#1", "#2"], "the table shows {table:?}");
-
-    // The ticker labels its rows the same way: number alone, for now.
-    test.ctx.update_settings(|s| {
-        s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit
-    });
-    test.resize(1280.0, 900.0);
-    let mut ticker = ticker_labels(&test);
-    assert_eq!(ticker.len(), 3, "the ticker shows {ticker:?}");
-    ticker.sort();
-    assert_eq!(ticker, vec!["#1", "#1", "#2"], "the ticker shows {ticker:?}");
-
-    // Date on: both lists carry the date, unique, and they agree.
-    test.ctx.update_settings(|s| {
-        s.home_panels.show_date = true;
-        s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
-    });
-    test.resize(1280.0, 900.0);
-    test.scroll_to_shot_table();
-    let mut dated = labels_of(&test);
-    assert_eq!(dated.len(), 3, "the table shows {dated:?}");
-    assert!(
-        dated.iter().all(|t| t.contains(" · ")),
-        "the labels carry no date: {dated:?}"
-    );
-    assert!(
-        dated.iter().collect::<std::collections::HashSet<_>>().len() == 3,
-        "the table's rows look identical: {dated:?}"
-    );
-    test.ctx.update_settings(|s| {
-        s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit
-    });
-    test.resize(1280.0, 900.0);
-    let mut dated_ticker = ticker_labels(&test);
-    assert_eq!(dated_ticker.len(), 3, "the ticker shows {dated_ticker:?}");
-    assert!(
-        dated_ticker.iter().collect::<std::collections::HashSet<_>>().len() == 3,
-        "the ticker's rows look identical: {dated_ticker:?}"
-    );
-    dated.sort();
-    dated_ticker.sort();
-    assert_eq!(dated, dated_ticker, "the table and the ticker disagree");
-}
-
-/// The Home Last Shot tiles' size sets spacing and type together: each size
-/// (picked in the popup's own Size menu by clicks) changes the tile's insets,
-/// the gap between tiles, the tile height AND the fonts; the value grows with
-/// the size and is the biggest text of the tile; the tiles fill the row; the
-/// label reads in the clear label colour at every contrast level; and the
-/// Customize popup opens under the panel, on screen, off the tiles.
-#[test]
-fn the_last_shot_tiles_size_sets_spacing_and_type_together() {
-    use crate::settings::{HomeDensity, LastShotLevel};
-    use crate::ui::last_shot_window::cards;
-    let mut test = WindowTest::new("tile-sizes");
-    test.store_shots(&[("s1", "7I", "Good", 1)]);
-    test.ctx.update_settings(|s| {
-        s.home_panels.last_shot_panel.level = Some(LastShotLevel::Expanded);
-        // This test pins the packing and the type, not the hide: every
-        // picked value draws, dashed or measured.
-        s.home_panels.auto_hide_empty = false;
-    });
-    test.resize(1280.0, 800.0);
-
-    struct Measured {
-        per_row: usize,
-        tile_h: f32,
-        tile_w: f32,
-        gap_x: f32,
-        gap_y: f32,
-        pad_top: f32,
-        pad_left: f32,
-        value_h: f32,
-        label_h: f32,
-        label_paint: egui::Color32,
-        card: egui::Color32,
-        right_gap: f32,
-    }
-    let measure = |test: &mut WindowTest| -> Measured {
-        cards::clear_card_rects();
-        test.frame(Vec::new());
-        let tiles: Vec<egui::Rect> = cards::last_card_rects().into_iter().map(|(c, _)| c).collect();
-        let drawn = test.window(MAIN).1;
-        let first_y = tiles.iter().map(|t| t.min.y).fold(f32::MAX, f32::min);
-        let row: Vec<egui::Rect> = tiles
-            .iter()
-            .copied()
-            .filter(|t| (t.min.y - first_y).abs() < 1.0)
-            .collect();
-        let mut row_sorted = row.clone();
-        row_sorted.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
-        let gap_x = row_sorted[1].min.x - row_sorted[0].max.x;
-        let second_y = tiles
-            .iter()
-            .map(|t| t.min.y)
-            .filter(|y| *y > first_y + 1.0)
-            .fold(f32::MAX, f32::min);
-        let gap_y = second_y - row_sorted[0].max.y;
-        // The Ball Speed tile: the one holding the shot's 148.0.
-        let ball = *tiles
-            .iter()
-            .find(|t| drawn.iter().any(|d| d.text == "148.0" && t.contains_rect(d.rect)))
-            .expect("the Ball Speed tile");
-        let inside: Vec<&Drawn> = drawn.iter().filter(|d| ball.contains_rect(d.rect)).collect();
-        let value = inside.iter().find(|d| d.text == "148.0").unwrap();
-        let label = inside.iter().find(|d| d.text == "Ball Speed").unwrap();
-        let panel = test
-            .egui_ctx
-            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
-            .expect("the panel's rect");
-        let right = row_sorted.last().unwrap().max.x;
-        // One width for every tile of the row, as the packing promises.
-        for r in row.iter() {
-            assert!(
-                (r.width() - row[0].width()).abs() < 1.0,
-                "tiles differ in width {:?} vs {:?}",
-                r.width(),
-                row[0].width()
-            );
-        }
-        let palette = theme::Palette::of(&test.egui_ctx);
-        Measured {
-            per_row: row.len(),
-            tile_h: ball.height(),
-            tile_w: row[0].width(),
-            gap_x,
-            gap_y,
-            pad_top: label.rect.min.y - ball.min.y,
-            pad_left: label.rect.min.x - ball.min.x,
-            value_h: value.rect.height(),
-            label_h: label.rect.height(),
-            label_paint: label.paint,
-            card: palette.card,
-            right_gap: panel.max.x - right,
-        }
-    };
-    let pick_size = |test: &mut WindowTest, density: HomeDensity| {
-        // The popup's own Size menu, by clicks.
-        if !main_has(test, "Size:") {
-            let custom = test
-                .window(MAIN)
-                .1
-                .iter()
-                .filter(|d| d.text == "Customize")
-                .min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
-                .expect("the panel's Customize button")
-                .rect
-                .center();
-            click_in_windows(test, custom);
-            test.frame(Vec::new());
-        }
-        let current = test.ctx.snapshot().settings.home_panels.last_shot_panel.density;
-        if current != density {
-            let menu = window_text_rect(test, MAIN, current.label()).expect("the Size menu");
-            click_in_windows(test, menu.center());
-            test.frame(Vec::new());
-            let option = test
-                .window(MAIN)
-                .1
-                .iter()
-                .filter(|d| d.text == density.label())
-                .max_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
-                .expect("the size option")
-                .rect
-                .center();
-            click_in_windows(test, option);
-            test.frame(Vec::new());
-        }
-        assert_eq!(
-            test.ctx.snapshot().settings.home_panels.last_shot_panel.density,
-            density
-        );
-    };
-
-    let mut by_size = Vec::new();
-    for density in HomeDensity::ALL {
-        pick_size(&mut test, density);
-        // Close the popup while measuring: Escape.
-        let m = measure(&mut test);
-        let look = cards::TileLook::of(density);
-        // The table is the one source: the drawn gap and insets are its own.
-        // The row is justified to the panel's width: the drawn gap is the
-        // size's own gap plus the even share of the row's leftover, so it is
-        // never less than the size's gap (and the leftovers no longer pile
-        // up at the row's end).
-        assert!(
-            m.gap_x >= look.gap - 0.5,
-            "{density:?} gap {} below its own {}",
-            m.gap_x,
-            look.gap
-        );
-        assert!((m.gap_y - look.gap).abs() < 1.5, "{density:?} row gap {}", m.gap_y);
-        assert!((m.pad_left - look.pad_x).abs() < 2.0, "{density:?} left inset {}", m.pad_left);
-        assert!(m.pad_top >= look.pad_y - 1.0, "{density:?} top inset {}", m.pad_top);
-        // The value is the focus: the biggest text of the tile, near its font.
-        assert!(m.value_h > m.label_h * 1.1, "{density:?} value {} vs label {}", m.value_h, m.label_h);
-        assert!(m.value_h >= look.value * 0.7, "{density:?} value text {} for font {}", m.value_h, look.value);
-        // The justified row runs out to the panel's right edge, so only the
-        // card's own margin is left past the last tile — never a whole tile's
-        // worth of empty row.
-        assert!(
-            m.right_gap <= m.tile_w + look.gap + 1.5,
-            "{density:?}: {} empty at the right of the first row",
-            m.right_gap
-        );
-        by_size.push(m);
-    }
-    let (c, f, s) = (&by_size[0], &by_size[1], &by_size[2]);
-    // Every metric moves with the size, together.
-    assert!(c.gap_x < f.gap_x && f.gap_x < s.gap_x, "the gap grows");
-    assert!(c.pad_left < f.pad_left && f.pad_left < s.pad_left, "the side inset grows");
-    assert!(c.pad_top < f.pad_top && f.pad_top < s.pad_top, "the top inset grows");
-    assert!(c.tile_h < f.tile_h && f.tile_h < s.tile_h, "the tile grows");
-    assert!(c.value_h < f.value_h && f.value_h < s.value_h, "the value grows");
-    assert!(c.label_h < f.label_h && f.label_h < s.label_h, "the label grows");
-    // Compact packs the most tiles per row, Spacious the fewest.
-    assert!(c.per_row > s.per_row && c.per_row >= f.per_row && f.per_row >= s.per_row);
-
-    // The label's colour: the clear token at every contrast level, held to
-    // its floor on the card, and never the soft muted one.
-    pick_size(&mut test, HomeDensity::Comfortable);
-    for level in theme::ContrastLevel::ALL {
+    /// The shot labels follow the date setting on every list: with it off (the
+    /// default) the number alone, however many shots share a unit number — the
+    /// space saving the user asked for; with it on, every label carries its
+    /// created date and no two rows look identical. The table and the layouts'
+    /// ticker label their rows the same way.
+    #[test]
+    fn the_shot_table_labels_follow_the_date_setting() {
+        let mut test = WindowTest::new("shot-labels");
+        // Two shots of the same number, from two created times, and one of
+        // its own: the store's order is newest first.
+        let shots = [
+            ("lab-a", 1, 1_700_000_010i64),
+            ("lab-b", 1, 1_700_000_020),
+            ("lab-c", 2, 1_700_000_030),
+        ];
         test.ctx
-            .update_settings(move |s| s.application_settings.contrast_level = level);
-        let m = measure(&mut test);
-        let palette = theme::Palette::of(&test.egui_ctx);
-        assert_eq!(m.label_paint, cards::label_color(&palette), "{level:?}: the label token");
-        assert!(
-            theme::contrast(m.label_paint, m.card) >= cards::LABEL_CONTRAST - 0.05,
-            "{level:?}: label contrast {}",
-            theme::contrast(m.label_paint, m.card)
-        );
-        if level == theme::ContrastLevel::Standard {
-            assert_ne!(m.label_paint, palette.muted, "not the soft muted colour");
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        for (id, number, at) in shots {
+            let shot = crate::measurement::ShotRecord {
+                shot_number: number,
+                result: "Good".into(),
+                club: "7I".into(),
+                ball_speed: 148.0,
+                ..Default::default()
+            };
+            let stored = crate::shot_store::StoredShot::new(
+                id.into(),
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(at as u64),
+                shot,
+            );
+            crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
         }
-    }
-    test.ctx
-        .update_settings(|s| s.application_settings.contrast_level = theme::ContrastLevel::Standard);
+        test.ctx.load_shot_store();
+        let labels_of = |test: &WindowTest| -> Vec<String> {
+            test.window(MAIN)
+                .1
+                .iter()
+                .filter(|d| d.text.starts_with('#'))
+                .map(|d| d.text.clone())
+                .collect()
+        };
+        let ticker_labels = |test: &WindowTest| -> Vec<String> {
+            labels_of(test)
+                .iter()
+                .map(|t| t.split("   ").next().unwrap_or(t).to_string())
+                .collect()
+        };
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic
+        });
+        test.resize(1280.0, 900.0);
+        test.scroll_to_shot_table();
+        let mut table = labels_of(&test);
+        assert_eq!(table.len(), 3, "the table shows {table:?}");
+        // Date off (the default): the number alone, duplicates and all.
+        table.sort();
+        assert_eq!(table, vec!["#1", "#1", "#2"], "the table shows {table:?}");
 
-    // The Customize popup sits under the panel: on screen, off the tiles.
-    let mut checked = 0;
-    for (w, h) in [(1280.0f32, 720.0f32), (1100.0, 760.0), (1920.0, 1080.0)] {
-        for density in HomeDensity::ALL {
-            test.resize(w, h);
-            pick_size(&mut test, density);
+        // The ticker labels its rows the same way: number alone, for now.
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit
+        });
+        test.resize(1280.0, 900.0);
+        let mut ticker = ticker_labels(&test);
+        assert_eq!(ticker.len(), 3, "the ticker shows {ticker:?}");
+        ticker.sort();
+        assert_eq!(
+            ticker,
+            vec!["#1", "#1", "#2"],
+            "the ticker shows {ticker:?}"
+        );
+
+        // Date on: both lists carry the date, unique, and they agree.
+        test.ctx.update_settings(|s| {
+            s.home_panels.show_date = true;
+            s.application_settings.ui_layout = crate::settings::UiLayout::Classic;
+        });
+        test.resize(1280.0, 900.0);
+        test.scroll_to_shot_table();
+        let mut dated = labels_of(&test);
+        assert_eq!(dated.len(), 3, "the table shows {dated:?}");
+        assert!(
+            dated.iter().all(|t| t.contains(" · ")),
+            "the labels carry no date: {dated:?}"
+        );
+        assert!(
+            dated.iter().collect::<std::collections::HashSet<_>>().len() == 3,
+            "the table's rows look identical: {dated:?}"
+        );
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = crate::settings::UiLayout::Cockpit
+        });
+        test.resize(1280.0, 900.0);
+        let mut dated_ticker = ticker_labels(&test);
+        assert_eq!(dated_ticker.len(), 3, "the ticker shows {dated_ticker:?}");
+        assert!(
+            dated_ticker
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == 3,
+            "the ticker's rows look identical: {dated_ticker:?}"
+        );
+        dated.sort();
+        dated_ticker.sort();
+        assert_eq!(dated, dated_ticker, "the table and the ticker disagree");
+    }
+
+    /// The Home Last Shot tiles' size sets spacing and type together: each size
+    /// (picked in the popup's own Size menu by clicks) changes the tile's insets,
+    /// the gap between tiles, the tile height AND the fonts; the value grows with
+    /// the size and is the biggest text of the tile; the tiles fill the row; the
+    /// label reads in the clear label colour at every contrast level; and the
+    /// Customize popup opens under the panel, on screen, off the tiles.
+    #[test]
+    fn the_last_shot_tiles_size_sets_spacing_and_type_together() {
+        use crate::settings::{HomeDensity, LastShotLevel};
+        use crate::ui::last_shot_window::cards;
+        let mut test = WindowTest::new("tile-sizes");
+        test.store_shots(&[("s1", "7I", "Good", 1)]);
+        test.ctx.update_settings(|s| {
+            s.home_panels.last_shot_panel.level = Some(LastShotLevel::Expanded);
+            // This test pins the packing and the type, not the hide: every
+            // picked value draws, dashed or measured.
+            s.home_panels.auto_hide_empty = false;
+        });
+        test.resize(1280.0, 800.0);
+
+        struct Measured {
+            per_row: usize,
+            tile_h: f32,
+            tile_w: f32,
+            gap_x: f32,
+            gap_y: f32,
+            pad_top: f32,
+            pad_left: f32,
+            value_h: f32,
+            label_h: f32,
+            label_paint: egui::Color32,
+            card: egui::Color32,
+            right_gap: f32,
+        }
+        let measure = |test: &mut WindowTest| -> Measured {
             cards::clear_card_rects();
             test.frame(Vec::new());
-            test.frame(Vec::new());
-            let tiles: Vec<egui::Rect> =
-                cards::last_card_rects().into_iter().map(|(c, _)| c).collect();
-            let title = window_text_rect(&test, MAIN, "Customize — Last Shot panel")
-                .expect("the popup's title");
-            let done = window_text_rect(&test, MAIN, "Done").expect("the popup's Done");
-            // A capped panel scrolls its tiles: only what shows counts.
+            let tiles: Vec<egui::Rect> = cards::last_card_rects()
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect();
+            let drawn = test.window(MAIN).1;
+            let first_y = tiles.iter().map(|t| t.min.y).fold(f32::MAX, f32::min);
+            let row: Vec<egui::Rect> = tiles
+                .iter()
+                .copied()
+                .filter(|t| (t.min.y - first_y).abs() < 1.0)
+                .collect();
+            let mut row_sorted = row.clone();
+            row_sorted.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+            let gap_x = row_sorted[1].min.x - row_sorted[0].max.x;
+            let second_y = tiles
+                .iter()
+                .map(|t| t.min.y)
+                .filter(|y| *y > first_y + 1.0)
+                .fold(f32::MAX, f32::min);
+            let gap_y = second_y - row_sorted[0].max.y;
+            // The Ball Speed tile: the one holding the shot's 148.0.
+            let ball = *tiles
+                .iter()
+                .find(|t| {
+                    drawn
+                        .iter()
+                        .any(|d| d.text == "148.0" && t.contains_rect(d.rect))
+                })
+                .expect("the Ball Speed tile");
+            let inside: Vec<&Drawn> = drawn
+                .iter()
+                .filter(|d| ball.contains_rect(d.rect))
+                .collect();
+            let value = inside.iter().find(|d| d.text == "148.0").unwrap();
+            let label = inside.iter().find(|d| d.text == "Ball Speed").unwrap();
             let panel = test
                 .egui_ctx
                 .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
                 .expect("the panel's rect");
-            let tiles_bottom = tiles
-                .iter()
-                .filter(|t| t.min.y < panel.max.y)
-                .map(|t| t.max.y.min(panel.max.y))
-                .fold(0.0, f32::max);
-            // Under the panel when the screen has the room for the popup
-            // (about 190 px); in a window where the capped panel already
-            // reaches the bottom there is none, and it stays on screen.
-            if h - panel.max.y >= 190.0 {
-                checked += 1;
+            let right = row_sorted.last().unwrap().max.x;
+            // One width for every tile of the row, as the packing promises.
+            for r in row.iter() {
                 assert!(
+                    (r.width() - row[0].width()).abs() < 1.0,
+                    "tiles differ in width {:?} vs {:?}",
+                    r.width(),
+                    row[0].width()
+                );
+            }
+            let palette = theme::Palette::of(&test.egui_ctx);
+            Measured {
+                per_row: row.len(),
+                tile_h: ball.height(),
+                tile_w: row[0].width(),
+                gap_x,
+                gap_y,
+                pad_top: label.rect.min.y - ball.min.y,
+                pad_left: label.rect.min.x - ball.min.x,
+                value_h: value.rect.height(),
+                label_h: label.rect.height(),
+                label_paint: label.paint,
+                card: palette.card,
+                right_gap: panel.max.x - right,
+            }
+        };
+        let pick_size = |test: &mut WindowTest, density: HomeDensity| {
+            // The popup's own Size menu, by clicks.
+            if !main_has(test, "Size:") {
+                let custom = test
+                    .window(MAIN)
+                    .1
+                    .iter()
+                    .filter(|d| d.text == "Customize")
+                    .min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
+                    .expect("the panel's Customize button")
+                    .rect
+                    .center();
+                click_in_windows(test, custom);
+                test.frame(Vec::new());
+            }
+            let current = test
+                .ctx
+                .snapshot()
+                .settings
+                .home_panels
+                .last_shot_panel
+                .density;
+            if current != density {
+                let menu = window_text_rect(test, MAIN, current.label()).expect("the Size menu");
+                click_in_windows(test, menu.center());
+                test.frame(Vec::new());
+                let option = test
+                    .window(MAIN)
+                    .1
+                    .iter()
+                    .filter(|d| d.text == density.label())
+                    .max_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
+                    .expect("the size option")
+                    .rect
+                    .center();
+                click_in_windows(test, option);
+                test.frame(Vec::new());
+            }
+            assert_eq!(
+                test.ctx
+                    .snapshot()
+                    .settings
+                    .home_panels
+                    .last_shot_panel
+                    .density,
+                density
+            );
+        };
+
+        let mut by_size = Vec::new();
+        for density in HomeDensity::ALL {
+            pick_size(&mut test, density);
+            // Close the popup while measuring: Escape.
+            let m = measure(&mut test);
+            let look = cards::TileLook::of(density);
+            // The table is the one source: the drawn gap and insets are its own.
+            // The row is justified to the panel's width: the drawn gap is the
+            // size's own gap plus the even share of the row's leftover, so it is
+            // never less than the size's gap (and the leftovers no longer pile
+            // up at the row's end).
+            assert!(
+                m.gap_x >= look.gap - 0.5,
+                "{density:?} gap {} below its own {}",
+                m.gap_x,
+                look.gap
+            );
+            assert!(
+                (m.gap_y - look.gap).abs() < 1.5,
+                "{density:?} row gap {}",
+                m.gap_y
+            );
+            assert!(
+                (m.pad_left - look.pad_x).abs() < 2.0,
+                "{density:?} left inset {}",
+                m.pad_left
+            );
+            assert!(
+                m.pad_top >= look.pad_y - 1.0,
+                "{density:?} top inset {}",
+                m.pad_top
+            );
+            // The value is the focus: the biggest text of the tile, near its font.
+            assert!(
+                m.value_h > m.label_h * 1.1,
+                "{density:?} value {} vs label {}",
+                m.value_h,
+                m.label_h
+            );
+            assert!(
+                m.value_h >= look.value * 0.7,
+                "{density:?} value text {} for font {}",
+                m.value_h,
+                look.value
+            );
+            // The justified row runs out to the panel's right edge, so only the
+            // card's own margin is left past the last tile — never a whole tile's
+            // worth of empty row.
+            assert!(
+                m.right_gap <= m.tile_w + look.gap + 1.5,
+                "{density:?}: {} empty at the right of the first row",
+                m.right_gap
+            );
+            by_size.push(m);
+        }
+        let (c, f, s) = (&by_size[0], &by_size[1], &by_size[2]);
+        // Every metric moves with the size, together.
+        assert!(c.gap_x < f.gap_x && f.gap_x < s.gap_x, "the gap grows");
+        assert!(
+            c.pad_left < f.pad_left && f.pad_left < s.pad_left,
+            "the side inset grows"
+        );
+        assert!(
+            c.pad_top < f.pad_top && f.pad_top < s.pad_top,
+            "the top inset grows"
+        );
+        assert!(c.tile_h < f.tile_h && f.tile_h < s.tile_h, "the tile grows");
+        assert!(
+            c.value_h < f.value_h && f.value_h < s.value_h,
+            "the value grows"
+        );
+        assert!(
+            c.label_h < f.label_h && f.label_h < s.label_h,
+            "the label grows"
+        );
+        // Compact packs the most tiles per row, Spacious the fewest.
+        assert!(c.per_row > s.per_row && c.per_row >= f.per_row && f.per_row >= s.per_row);
+
+        // The label's colour: the clear token at every contrast level, held to
+        // its floor on the card, and never the soft muted one.
+        pick_size(&mut test, HomeDensity::Comfortable);
+        for level in theme::ContrastLevel::ALL {
+            test.ctx
+                .update_settings(move |s| s.application_settings.contrast_level = level);
+            let m = measure(&mut test);
+            let palette = theme::Palette::of(&test.egui_ctx);
+            assert_eq!(
+                m.label_paint,
+                cards::label_color(&palette),
+                "{level:?}: the label token"
+            );
+            assert!(
+                theme::contrast(m.label_paint, m.card) >= cards::LABEL_CONTRAST - 0.05,
+                "{level:?}: label contrast {}",
+                theme::contrast(m.label_paint, m.card)
+            );
+            if level == theme::ContrastLevel::Standard {
+                assert_ne!(m.label_paint, palette.muted, "not the soft muted colour");
+            }
+        }
+        test.ctx.update_settings(|s| {
+            s.application_settings.contrast_level = theme::ContrastLevel::Standard
+        });
+
+        // The Customize popup sits under the panel: on screen, off the tiles.
+        let mut checked = 0;
+        for (w, h) in [(1280.0f32, 720.0f32), (1100.0, 760.0), (1920.0, 1080.0)] {
+            for density in HomeDensity::ALL {
+                test.resize(w, h);
+                pick_size(&mut test, density);
+                cards::clear_card_rects();
+                test.frame(Vec::new());
+                test.frame(Vec::new());
+                let tiles: Vec<egui::Rect> = cards::last_card_rects()
+                    .into_iter()
+                    .map(|(c, _)| c)
+                    .collect();
+                let title = window_text_rect(&test, MAIN, "Customize — Last Shot panel")
+                    .expect("the popup's title");
+                let done = window_text_rect(&test, MAIN, "Done").expect("the popup's Done");
+                // A capped panel scrolls its tiles: only what shows counts.
+                let panel = test
+                    .egui_ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
+                    .expect("the panel's rect");
+                let tiles_bottom = tiles
+                    .iter()
+                    .filter(|t| t.min.y < panel.max.y)
+                    .map(|t| t.max.y.min(panel.max.y))
+                    .fold(0.0, f32::max);
+                // Under the panel when the screen has the room for the popup
+                // (about 190 px); in a window where the capped panel already
+                // reaches the bottom there is none, and it stays on screen.
+                if h - panel.max.y >= 190.0 {
+                    checked += 1;
+                    assert!(
                     title.min.y >= tiles_bottom,
                     "{w}x{h} {density:?}: the popup ({}) covers the tiles (bottom {tiles_bottom})",
                     title.min.y
                 );
+                }
+                assert!(
+                    done.max.y <= h && done.max.x <= w,
+                    "{w}x{h} {density:?}: the popup leaves the screen: {done:?}"
+                );
             }
+        }
+        assert!(
+            checked >= 5,
+            "the no-cover rule was checked in {checked} windows"
+        );
+    }
+
+    /// A Last Shot size that cannot show two full tile rows in the band's room
+    /// steps the drawn metrics down the ladder until two do: Spacious at 1280x720
+    /// and at 960x560 still shows two rows, and at 1920x1080 nothing steps —
+    /// Spacious' own gap is drawn. The settings keep the chosen size.
+    #[test]
+    fn the_last_shot_tiles_step_down_to_keep_two_rows() {
+        use crate::settings::{HomeDensity, LastShotLevel};
+        use crate::ui::last_shot_window::cards;
+        let mut test = WindowTest::new("tile-step");
+        test.store_shots(&[("s1", "7I", "Good", 1)]);
+        test.ctx.update_settings(|s| {
+            s.home_panels.last_shot_panel.level = Some(LastShotLevel::Expanded);
+            s.home_panels.last_shot_panel.density = HomeDensity::Spacious;
+            // The ladder steps on the drawn tile count, so none hides.
+            s.home_panels.auto_hide_empty = false;
+        });
+        let row_count = |test: &mut WindowTest| -> usize {
+            cards::clear_card_rects();
+            test.frame(Vec::new());
+            let mut ys: Vec<f32> = cards::last_card_rects()
+                .into_iter()
+                .map(|(c, _)| c.min.y)
+                .collect();
+            ys.sort_by(|a, b| a.total_cmp(b));
+            let mut rows = 0usize;
+            let mut last = f32::NEG_INFINITY;
+            for y in ys {
+                if (y - last).abs() > 1.0 {
+                    rows += 1;
+                    last = y;
+                }
+            }
+            rows
+        };
+        for (w, h) in [(1280.0f32, 720.0), (960.0, 560.0)] {
+            test.resize(w, h);
+            assert_eq!(
+                test.ctx
+                    .snapshot()
+                    .settings
+                    .home_panels
+                    .last_shot_panel
+                    .density,
+                HomeDensity::Spacious,
+                "the drawn step-down never touches the settings"
+            );
             assert!(
-                done.max.y <= h && done.max.x <= w,
-                "{w}x{h} {density:?}: the popup leaves the screen: {done:?}"
+                row_count(&mut test) >= 2,
+                "Spacious at {w}x{h} shows fewer than two tile rows"
             );
         }
-    }
-    assert!(checked >= 5, "the no-cover rule was checked in {checked} windows");
-}
-
-/// A Last Shot size that cannot show two full tile rows in the band's room
-/// steps the drawn metrics down the ladder until two do: Spacious at 1280x720
-/// and at 960x560 still shows two rows, and at 1920x1080 nothing steps —
-/// Spacious' own gap is drawn. The settings keep the chosen size.
-#[test]
-fn the_last_shot_tiles_step_down_to_keep_two_rows() {
-    use crate::settings::{HomeDensity, LastShotLevel};
-    use crate::ui::last_shot_window::cards;
-    let mut test = WindowTest::new("tile-step");
-    test.store_shots(&[("s1", "7I", "Good", 1)]);
-    test.ctx.update_settings(|s| {
-        s.home_panels.last_shot_panel.level = Some(LastShotLevel::Expanded);
-        s.home_panels.last_shot_panel.density = HomeDensity::Spacious;
-        // The ladder steps on the drawn tile count, so none hides.
-        s.home_panels.auto_hide_empty = false;
-    });
-    let row_count = |test: &mut WindowTest| -> usize {
+        test.resize(1920.0, 1080.0);
         cards::clear_card_rects();
         test.frame(Vec::new());
-        let mut ys: Vec<f32> = cards::last_card_rects()
+        let tiles: Vec<egui::Rect> = cards::last_card_rects()
             .into_iter()
-            .map(|(c, _)| c.min.y)
+            .map(|(c, _)| c)
             .collect();
-        ys.sort_by(|a, b| a.total_cmp(b));
-        let mut rows = 0usize;
-        let mut last = f32::NEG_INFINITY;
-        for y in ys {
-            if (y - last).abs() > 1.0 {
-                rows += 1;
-                last = y;
-            }
-        }
-        rows
-    };
-    for (w, h) in [(1280.0f32, 720.0), (960.0, 560.0)] {
-        test.resize(w, h);
-        assert_eq!(
-            test.ctx.snapshot().settings.home_panels.last_shot_panel.density,
-            HomeDensity::Spacious,
-            "the drawn step-down never touches the settings"
-        );
+        let first_y = tiles.iter().map(|t| t.min.y).fold(f32::MAX, f32::min);
+        let mut row: Vec<egui::Rect> = tiles
+            .iter()
+            .copied()
+            .filter(|t| (t.min.y - first_y).abs() < 1.0)
+            .collect();
+        row.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        let gap_x = row[1].min.x - row[0].max.x;
+        // The row is justified, so the drawn gap is the Spacious size's own gap
+        // plus the even share of the leftover — never below the size's gap.
         assert!(
-            row_count(&mut test) >= 2,
-            "Spacious at {w}x{h} shows fewer than two tile rows"
+            gap_x >= cards::TileLook::of(HomeDensity::Spacious).gap - 0.5,
+            "1920x1080 steps Spacious down: drawn gap {gap_x}"
         );
     }
-    test.resize(1920.0, 1080.0);
-    cards::clear_card_rects();
-    test.frame(Vec::new());
-    let tiles: Vec<egui::Rect> = cards::last_card_rects()
-        .into_iter()
-        .map(|(c, _)| c)
-        .collect();
-    let first_y = tiles.iter().map(|t| t.min.y).fold(f32::MAX, f32::min);
-    let mut row: Vec<egui::Rect> = tiles
-        .iter()
-        .copied()
-        .filter(|t| (t.min.y - first_y).abs() < 1.0)
-        .collect();
-    row.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
-    let gap_x = row[1].min.x - row[0].max.x;
-    // The row is justified, so the drawn gap is the Spacious size's own gap
-    // plus the even share of the leftover — never below the size's gap.
-    assert!(
-        gap_x >= cards::TileLook::of(HomeDensity::Spacious).gap - 0.5,
-        "1920x1080 steps Spacious down: drawn gap {gap_x}"
-    );
-}
 
-/// One tile of the packing tests: the metric's own id with a plausible
-/// measured value, so the content measures like a real shot's tile.
-fn sample_metric(id: crate::ui::shot_metrics::MetricId) -> crate::ui::shot_metrics::ShotMetric {
-    crate::ui::shot_metrics::ShotMetric {
-        id: Some(id),
-        label: crate::ui::shot_metrics::label_of(id),
-        value: "45.0".to_string(),
-        unit: "mph",
-        hover: None,
+    /// One tile of the packing tests: the metric's own id with a plausible
+    /// measured value, so the content measures like a real shot's tile.
+    fn sample_metric(id: crate::ui::shot_metrics::MetricId) -> crate::ui::shot_metrics::ShotMetric {
+        crate::ui::shot_metrics::ShotMetric {
+            id: Some(id),
+            label: crate::ui::shot_metrics::label_of(id),
+            value: "45.0".to_string(),
+            unit: "mph",
+            hover: None,
+        }
     }
-}
 
-/// The Home Last Shot tiles share one width — the widest content shown — in
-/// both forms (the one-row slim bar and the open panel's rows) and at every
-/// width: as many equal tiles as the row holds, the leftover at its end, and
-/// the "+N" counting what the row could not hold.
-#[test]
-fn the_home_tiles_share_one_width_from_the_widest_shown() {
-    use crate::settings::HomeDensity;
-    use crate::ui::last_shot_window::cards;
-    use crate::ui::replay_stats::Sizing;
-    let values = crate::settings::HomePanelsSettings::default()
-        .last_shot_panel
-        .values;
-    assert!(values.len() >= 8, "the default field set is long enough");
-    let ctx = egui::Context::default();
-    for density in HomeDensity::ALL {
-        let sizing = Sizing::Tile(cards::TileLook::of(density));
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+    /// The Home Last Shot tiles share one width — the widest content shown — in
+    /// both forms (the one-row slim bar and the open panel's rows) and at every
+    /// width: as many equal tiles as the row holds, the leftover at its end, and
+    /// the "+N" counting what the row could not hold.
+    #[test]
+    fn the_home_tiles_share_one_width_from_the_widest_shown() {
+        use crate::settings::HomeDensity;
+        use crate::ui::last_shot_window::cards;
+        use crate::ui::replay_stats::Sizing;
+        let values = crate::settings::HomePanelsSettings::default()
+            .last_shot_panel
+            .values;
+        assert!(values.len() >= 8, "the default field set is long enough");
+        let ctx = egui::Context::default();
+        for density in HomeDensity::ALL {
+            let sizing = Sizing::Tile(cards::TileLook::of(density));
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let cards: Vec<crate::ui::replay_stats::StatCard> = values
                     .iter()
@@ -7285,873 +7623,882 @@ fn the_home_tiles_share_one_width_from_the_widest_shown() {
                 }
             });
         });
+        }
     }
-}
 
-/// The slim row on the Home page draws the content-sized tiles end to end:
-/// at 1920 px the one row holds at least eight of the default values.
-#[test]
-fn the_home_slim_row_draws_content_sized_tiles() {
-    use crate::settings::{HomeDensity, LastShotLevel};
-    let mut test = WindowTest::new("slim-row-tiles");
-    test.store_shots(&[("s1", "7I", "Good", 1)]);
-    test.ctx.update_settings(|s| {
-        s.home_panels.last_shot_panel.level = Some(LastShotLevel::Compact);
-        s.home_panels.last_shot_panel.density = HomeDensity::Compact;
-        // The row's tile count is what this test pins, so none hides.
-        s.home_panels.auto_hide_empty = false;
-    });
-    test.resize(1920.0, 1080.0);
-    crate::ui::last_shot_window::cards::clear_card_rects();
-    test.frame(Vec::new());
-    let rects: Vec<egui::Rect> = crate::ui::last_shot_window::cards::last_card_rects()
-        .into_iter()
-        .map(|(c, _)| c)
-        .collect();
-    assert!(!rects.is_empty(), "the slim row draws tiles");
-    // The row: the tiles sharing the first line of tops, all one width.
-    let first_y = rects.iter().map(|r| r.min.y).fold(f32::MAX, f32::min);
-    let row: Vec<egui::Rect> = rects
-        .iter()
-        .copied()
-        .filter(|r| (r.min.y - first_y).abs() < 1.0)
-        .collect();
-    assert!(!row.is_empty(), "the slim row draws tiles");
-    for r in &row[1..] {
-        assert!(
-            (r.width() - row[0].width()).abs() < 1.0,
-            "the slim row's tiles differ in width {:?} vs {:?}",
-            r.width(),
-            row[0].width()
-        );
-    }
-    assert!(row.len() >= 6, "the slim row holds {row:?}");
-}
-
-/// The Customize popups' Done sits in the title row at the top right, right
-/// aligned with the popup, and closes it on click — for the Last Shot panel
-/// and the Shot Data alike.
-#[test]
-fn the_customize_popup_done_sits_in_the_title_row_and_closes() {
-    use crate::ui::home::HomeCard;
-    let mut test = WindowTest::new("customize-done");
-    test.store_shots(&[("s1", "7I", "Good", 1)]);
-    test.resize(1280.0, 720.0);
-    let check_and_close = |test: &mut WindowTest, which: HomeCard| {
-        let popup = test
-            .egui_ctx
-            .data(|d| {
-                d.get_temp::<egui::Rect>(egui::Id::new(("home_customize_popup_rect", which)))
-            })
-            .unwrap_or_else(|| panic!("the {which:?} popup is open"));
-        let done = test
-            .window(MAIN)
-            .1
+    /// The slim row on the Home page draws the content-sized tiles end to end:
+    /// at 1920 px the one row holds at least eight of the default values.
+    #[test]
+    fn the_home_slim_row_draws_content_sized_tiles() {
+        use crate::settings::{HomeDensity, LastShotLevel};
+        let mut test = WindowTest::new("slim-row-tiles");
+        test.store_shots(&[("s1", "7I", "Good", 1)]);
+        test.ctx.update_settings(|s| {
+            s.home_panels.last_shot_panel.level = Some(LastShotLevel::Compact);
+            s.home_panels.last_shot_panel.density = HomeDensity::Compact;
+            // The row's tile count is what this test pins, so none hides.
+            s.home_panels.auto_hide_empty = false;
+        });
+        test.resize(1920.0, 1080.0);
+        crate::ui::last_shot_window::cards::clear_card_rects();
+        test.frame(Vec::new());
+        let rects: Vec<egui::Rect> = crate::ui::last_shot_window::cards::last_card_rects()
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        assert!(!rects.is_empty(), "the slim row draws tiles");
+        // The row: the tiles sharing the first line of tops, all one width.
+        let first_y = rects.iter().map(|r| r.min.y).fold(f32::MAX, f32::min);
+        let row: Vec<egui::Rect> = rects
             .iter()
-            .find(|d| d.text == "Done")
-            .unwrap_or_else(|| panic!("the Done button is drawn"))
-            .rect;
-        assert!(
-            done.min.y >= popup.min.y && done.max.y <= popup.min.y + 44.0,
-            "{which:?}: Done is not in the title row: {done:?} in {popup:?}"
-        );
-        assert!(
-            done.max.x >= popup.max.x - 24.0,
-            "{which:?}: Done is not right-aligned: {done:?} in {popup:?}"
-        );
-        click_in_windows(test, done.center());
-        test.frame(Vec::new());
-        test.frame(Vec::new());
-        assert!(
-            test.egui_ctx
-                .data(|d| d
-                    .get_temp::<egui::Rect>(egui::Id::new((
+            .copied()
+            .filter(|r| (r.min.y - first_y).abs() < 1.0)
+            .collect();
+        assert!(!row.is_empty(), "the slim row draws tiles");
+        for r in &row[1..] {
+            assert!(
+                (r.width() - row[0].width()).abs() < 1.0,
+                "the slim row's tiles differ in width {:?} vs {:?}",
+                r.width(),
+                row[0].width()
+            );
+        }
+        assert!(row.len() >= 6, "the slim row holds {row:?}");
+    }
+
+    /// The Customize popups' Done sits in the title row at the top right, right
+    /// aligned with the popup, and closes it on click — for the Last Shot panel
+    /// and the Shot Data alike.
+    #[test]
+    fn the_customize_popup_done_sits_in_the_title_row_and_closes() {
+        use crate::ui::home::HomeCard;
+        let mut test = WindowTest::new("customize-done");
+        test.store_shots(&[("s1", "7I", "Good", 1)]);
+        test.resize(1280.0, 720.0);
+        let check_and_close = |test: &mut WindowTest, which: HomeCard| {
+            let popup = test
+                .egui_ctx
+                .data(|d| {
+                    d.get_temp::<egui::Rect>(egui::Id::new(("home_customize_popup_rect", which)))
+                })
+                .unwrap_or_else(|| panic!("the {which:?} popup is open"));
+            let done = test
+                .window(MAIN)
+                .1
+                .iter()
+                .find(|d| d.text == "Done")
+                .unwrap_or_else(|| panic!("the Done button is drawn"))
+                .rect;
+            assert!(
+                done.min.y >= popup.min.y && done.max.y <= popup.min.y + 44.0,
+                "{which:?}: Done is not in the title row: {done:?} in {popup:?}"
+            );
+            assert!(
+                done.max.x >= popup.max.x - 24.0,
+                "{which:?}: Done is not right-aligned: {done:?} in {popup:?}"
+            );
+            click_in_windows(test, done.center());
+            test.frame(Vec::new());
+            test.frame(Vec::new());
+            assert!(
+                test.egui_ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new((
                         "home_customize_popup_rect",
                         which
                     ))))
-                .is_none(),
-            "{which:?}: Done did not close the popup"
-        );
-    };
-    // The Last Shot panel's popup, from its Customize button.
-    let btn = test
-        .egui_ctx
-        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_customize_button")))
-        .expect("the panel's Customize button")
-        .center();
-    click_in_windows(&mut test, btn);
-    test.frame(Vec::new());
-    test.frame(Vec::new());
-    check_and_close(&mut test, HomeCard::Panel);
-    // The Shot Data table's popup, from its own Customize button.
-    let burger = crate::ui::home::SHOT_MENU_BUTTON
-        .with(|b| *b.borrow())
-        .expect("the hamburger button was drawn");
-    let customize = test
-        .window(MAIN)
-        .1
-        .iter()
-        .find(|d| {
-            d.text == "Customize"
-                && (d.rect.center().y - burger.center().y).abs() < 6.0
-                && d.rect.max.x <= burger.min.x
-        })
-        .expect("the table's Customize button")
-        .rect
-        .center();
-    click_in_windows(&mut test, customize);
-    test.frame(Vec::new());
-    test.frame(Vec::new());
-    check_and_close(&mut test, HomeCard::Table);
-}
-
-/// A shot the unit gave no club data for: ball speed only, so the club
-/// columns have nothing to show.
-fn store_shot_without_club(test: &mut WindowTest) {
-    test.ctx
-        .update_settings(|s| s.video.auto_load_shot_history = true);
-    let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_019);
-    let shot = crate::measurement::ShotRecord {
-        shot_number: 19,
-        result: "Success".into(),
-        club: "7I".into(),
-        ball_speed: 45.0,
-        ..Default::default()
-    };
-    let stored = crate::shot_store::StoredShot::new("hc-19".into(), at, shot);
-    crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
-    test.ctx.load_shot_store();
-}
-
-/// The same club once the unit sent club data: the club columns get
-/// something to show again.
-fn store_shot_with_club(test: &mut WindowTest) {
-    test.ctx
-        .update_settings(|s| s.video.auto_load_shot_history = true);
-    let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_020);
-    let shot = crate::measurement::ShotRecord {
-        shot_number: 20,
-        result: "Success".into(),
-        club: "7I".into(),
-        ball_speed: 46.0,
-        club_speed: 36.9,
-        smash_factor: 1.22,
-        ..Default::default()
-    };
-    let stored = crate::shot_store::StoredShot::new("hc-20".into(), at, shot);
-    crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
-    test.ctx.load_shot_store();
-}
-
-/// With auto-hide on — the default — a Shot Data column no shown shot
-/// carries a value for is left out at draw time, while its box stays
-/// ticked in the list and its place in it; it comes back with the data.
-/// Off, the column shows as it always did.
-#[test]
-fn the_shot_table_hides_the_columns_the_shown_shots_lack() {
-    let texts = |test: &WindowTest| -> Vec<String> {
-        test.window(MAIN)
+                    .is_none(),
+                "{which:?}: Done did not close the popup"
+            );
+        };
+        // The Last Shot panel's popup, from its Customize button.
+        let btn = test
+            .egui_ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_customize_button")))
+            .expect("the panel's Customize button")
+            .center();
+        click_in_windows(&mut test, btn);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        check_and_close(&mut test, HomeCard::Panel);
+        // The Shot Data table's popup, from its own Customize button.
+        let burger = crate::ui::home::SHOT_MENU_BUTTON
+            .with(|b| *b.borrow())
+            .expect("the hamburger button was drawn");
+        let customize = test
+            .window(MAIN)
             .1
             .iter()
-            .map(|d| d.text.clone())
-            .collect()
-    };
-    let mut test = WindowTest::new("auto-hide-table");
-    store_shot_without_club(&mut test);
-    test.resize(1280.0, 720.0);
-    test.scroll_to_shot_table();
-    let drawn = texts(&test);
-    assert!(
-        drawn.iter().any(|t| t == "Ball Speed"),
-        "a column the shot carries stays"
-    );
-    assert!(
-        !drawn.iter().any(|t| t == "Club Speed" || t == "Smash"),
-        "the club columns the shot lacks are hidden at draw time"
-    );
-    // The boxes stay ticked and the order untouched: the setting still
-    // lists them, and the option is on.
-    let settings = test.ctx.get_settings();
-    assert!(settings.home_panels.auto_hide_empty);
-    assert!(settings
-        .home_panels
-        .shots_table
-        .values
-        .contains(&crate::ui::shot_metrics::MetricId::ClubSpeed));
-    assert!(settings
-        .home_panels
-        .shots_table
-        .values
-        .contains(&crate::ui::shot_metrics::MetricId::Smash));
-    // The data arrives: the columns come back.
-    store_shot_with_club(&mut test);
-    test.frame(Vec::new());
-    test.frame(Vec::new());
-    let drawn = texts(&test);
-    assert!(
-        drawn.iter().any(|t| t == "Club Speed") && drawn.iter().any(|t| t == "Smash"),
-        "the club columns come back with the data"
-    );
-    // Off: a club-less shot's columns show again, with their dashes.
-    test.ctx
-        .update_settings(|s| s.home_panels.auto_hide_empty = false);
-    test.frame(Vec::new());
-    test.frame(Vec::new());
-    let drawn = texts(&test);
-    assert!(
-        drawn.iter().any(|t| t == "Club Speed" || t == "Smash"),
-        "with the option off the columns show"
-    );
-}
-
-/// The Last Shot panel hides, at draw time, the tiles the current shot
-/// has no value for while the option is on — and keeps the dashes when
-/// it is off.
-#[test]
-fn the_last_shot_panel_hides_the_tiles_the_shot_lacks() {
-    let texts = |test: &WindowTest| -> Vec<String> {
-        test.window(MAIN)
-            .1
-            .iter()
-            .map(|d| d.text.clone())
-            .collect()
-    };
-    let mut test = WindowTest::new("auto-hide-panel");
-    store_shot_without_club(&mut test);
-    test.resize(1280.0, 720.0);
-    test.frame(Vec::new());
-    test.frame(Vec::new());
-    let drawn = texts(&test);
-    assert!(
-        drawn.iter().any(|t| t == "Ball Speed"),
-        "the tile the shot carries stays"
-    );
-    assert!(
-        !drawn.iter().any(|t| t == "Carry (LM)" || t == "Total (LM)"),
-        "the tiles the shot lacks are hidden at draw time"
-    );
-    test.ctx
-        .update_settings(|s| s.home_panels.auto_hide_empty = false);
-    test.frame(Vec::new());
-    test.frame(Vec::new());
-    let drawn = texts(&test);
-    assert!(
-        drawn.iter().any(|t| t == "Carry (LM)"),
-        "with the option off the dashed tiles show as they did"
-    );
-}
-
-/// The big stats' groups follow the layout's Values list: the marked
-/// values are the heroes in list order and the rest the tiles; toggling
-/// a mark moves the hero; with none marked the first two of the list
-/// stand in; unticked values never appear; a value the shot lacks hides
-/// while the auto-hide-empty option is on and stays (as a dash) when it
-/// is off.
-#[test]
-fn the_big_stats_groups_follow_the_values_list() {
-    use crate::settings::LastShotValuePick;
-    use crate::ui::shot_metrics::{tiles, MetricId};
-    let shot = crate::measurement::ShotRecord {
-        shot_number: 19,
-        club: "7I".into(),
-        result: "Success".into(),
-        ball_speed: 45.0,
-        carry: Some(33.0),
-        total: Some(47.0),
-        ..Default::default()
-    };
-    let t = tiles(&shot);
-    let mut layout = crate::settings::LastShotLayout::cockpit_home();
-    layout.values = vec![
-        LastShotValuePick {
-            id: MetricId::BallSpeed,
-            big: true,
-        },
-        LastShotValuePick {
-            id: MetricId::Carry,
-            big: false,
-        },
-        LastShotValuePick {
-            id: MetricId::Total,
-            big: false,
-        },
-    ];
-    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
-    assert_eq!(heroes, vec![MetricId::BallSpeed], "the marked one is the hero");
-    assert_eq!(rest, vec![MetricId::Carry, MetricId::Total], "list order");
-    layout.values[1].big = true;
-    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
-    assert_eq!(heroes, vec![MetricId::BallSpeed, MetricId::Carry]);
-    assert_eq!(rest, vec![MetricId::Total]);
-    for v in layout.values.iter_mut() {
-        v.big = false;
+            .find(|d| {
+                d.text == "Customize"
+                    && (d.rect.center().y - burger.center().y).abs() < 6.0
+                    && d.rect.max.x <= burger.min.x
+            })
+            .expect("the table's Customize button")
+            .rect
+            .center();
+        click_in_windows(&mut test, customize);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        check_and_close(&mut test, HomeCard::Table);
     }
-    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
-    assert_eq!(
-        heroes,
-        vec![MetricId::BallSpeed, MetricId::Carry],
-        "none marked: the first two stand in"
-    );
-    assert_eq!(rest, vec![MetricId::Total]);
-    layout.values.retain(|v| v.id != MetricId::Total);
-    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
-    assert!(!heroes.contains(&MetricId::Total) && !rest.contains(&MetricId::Total));
-    layout.values = vec![
-        LastShotValuePick {
-            id: MetricId::Carry,
-            big: true,
-        },
-        LastShotValuePick {
-            id: MetricId::Apex,
-            big: false,
-        },
-    ];
-    let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
-    assert_eq!(heroes, vec![MetricId::Carry]);
-    assert!(rest.is_empty(), "the value the shot lacks hides");
-    let (_heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, false);
-    assert_eq!(rest, vec![MetricId::Apex], "off keeps it as a dash");
-}
 
-/// Cockpit Home's Big stats draws from the layout's Values list — the
-/// hero the marked (or, with none, the first two) values and the rest as
-/// tiles — unticked values nowhere in the area, and the area filled to
-/// its bottom at 1920x1080 and 1280x720.
-/// The collapsed Last Shot row is one line: the title, the Customize
-/// button, the tiles and the "+N" share its centre; inside a tile the
-/// label, the number and the unit sit on one baseline; the justified
-/// tiles and the "+N" end at the panel's right inner padding, and the
-/// panel spans the window's width like the other Home cards. The full
-/// panel justifies every row but the last to that padding.
-#[test]
-fn the_last_shot_row_is_centred_and_justified() {
-    use crate::settings::{HomeDensity, LastShotLevel};
-    for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
-        for density in [HomeDensity::Compact, HomeDensity::Comfortable] {
-            for level in [
-                LastShotLevel::Compact,
-                LastShotLevel::Standard,
-                LastShotLevel::Expanded,
-            ] {
-                let mut test = WindowTest::new("row-align");
-                store_shots_with_carry(&mut test);
-                test.ctx.update_settings(|s| {
-                    s.home_panels.last_shot_panel.level = Some(level);
-                    s.home_panels.last_shot_panel.density = density;
-                });
-                test.resize(w, h);
-                crate::ui::last_shot_window::cards::clear_card_rects();
-                crate::ui::last_shot_window::cards::clear_tile_baselines();
-                test.frame(Vec::new());
-                let (size, drawn) = test.window(MAIN);
-                let panel = test
-                    .egui_ctx
-                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
-                    .expect("the panel's rect");
-                // The panel spans the window's width: the same outer
-                // margin at both edges, like the other Home cards.
-                let left = panel.min.x;
-                assert!(
-                    (size.x - panel.max.x - left).abs() < 1.5,
-                    "{w}x{h} {level:?} {density:?}: margins {left} vs {} panel {panel:?}",
-                    size.x - panel.max.x
-                );
-                assert!(left > 2.0, "{w}x{h}: the panel has an outer margin");
-                let inner_right =
-                    panel.max.x - crate::ui::theme::card_chrome(&test.egui_ctx) / 2.0;
-                let tiles: Vec<egui::Rect> =
-                    crate::ui::last_shot_window::cards::last_card_rects()
-                        .into_iter()
-                        .map(|(c, _)| c)
-                        .collect();
-                let tile_cy = tiles[0].center().y;
-                let near = |text: &str| -> Option<f32> {
-                    drawn
-                        .iter()
-                        .find(|d| d.text == text && (d.rect.center().y - tile_cy).abs() < 60.0)
-                        .map(|d| d.rect.center().y)
-                };
-                if level != LastShotLevel::Expanded {
-                    // One centre line for the row. Compact shares it with the
-                    // title and Customize; Standard's tiles and "+N" share the
-                    // tile row's line (its title sits in the header above).
-                    let mut centres: Vec<f32> = tiles.iter().map(|t| t.center().y).collect();
-                    if level == LastShotLevel::Compact {
-                        for needle in ["Last Shot", "Customize"] {
-                            if let Some(c) = near(needle) {
-                                centres.push(c);
-                            }
-                        }
-                    }
-                    if let Some(d) = drawn.iter().find(|d| {
-                        d.text.starts_with('+') && (d.rect.center().y - tile_cy).abs() < 60.0
-                    }) {
-                        centres.push(d.rect.center().y);
-                    }
-                    assert!(centres.len() >= 2, "{w}x{h}: the row's parts draw");
-                    for c in &centres[1..] {
-                        assert!(
-                            (c - centres[0]).abs() < 1.5,
-                            "{w}x{h} {density:?}: centre line broken: {centres:?}"
-                        );
-                    }
-                    // One baseline inside every slim tile: the number never
-                    // descends, so its glyph bottom IS the line; the label
-                    // and the unit sit on that same line and only their own
-                    // descenders hang below it. (The full tiles of the
-                    // Standard and Expanded levels stack their label over the
-                    // value, so this is the collapsed row's own check.)
-                    if level == LastShotLevel::Compact {
-                        let baselines =
-                            crate::ui::last_shot_window::cards::last_tile_baselines();
-                        assert_eq!(
-                            baselines.len(),
-                            tiles.len(),
-                            "{w}x{h}: a baseline recorded per tile"
-                        );
-                        for (t, &baseline) in tiles.iter().zip(baselines.iter()) {
-                            let parts: Vec<(String, f32)> = drawn
-                                .iter()
-                                .filter(|d| t.contains_rect(d.rect))
-                                .map(|d| (d.text.clone(), d.rect.max.y))
-                                .collect();
-                            assert!(!parts.is_empty(), "{w}x{h}: the tile draws its texts");
-                            for (text, bottom) in &parts {
-                                if text == "°" {
-                                    continue; // the degree sign is a superscript
-                                }
-                                assert!(
-                                    *bottom >= baseline - 1.5 && *bottom <= baseline + 5.5,
-                                    "{w}x{h} {density:?}: {text:?} sits at {bottom}, off the \
-                                     tile's baseline {baseline} in {t:?}"
-                                );
-                            }
-                        }
-                    }
-                    // The row's last element ends at the inner padding.
-                    let last_right = crate::ui::home::last_collapse_row_end();
+    /// A shot the unit gave no club data for: ball speed only, so the club
+    /// columns have nothing to show.
+    fn store_shot_without_club(test: &mut WindowTest) {
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_019);
+        let shot = crate::measurement::ShotRecord {
+            shot_number: 19,
+            result: "Success".into(),
+            club: "7I".into(),
+            ball_speed: 45.0,
+            ..Default::default()
+        };
+        let stored = crate::shot_store::StoredShot::new("hc-19".into(), at, shot);
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        test.ctx.load_shot_store();
+    }
+
+    /// The same club once the unit sent club data: the club columns get
+    /// something to show again.
+    fn store_shot_with_club(test: &mut WindowTest) {
+        test.ctx
+            .update_settings(|s| s.video.auto_load_shot_history = true);
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_020);
+        let shot = crate::measurement::ShotRecord {
+            shot_number: 20,
+            result: "Success".into(),
+            club: "7I".into(),
+            ball_speed: 46.0,
+            club_speed: 36.9,
+            smash_factor: 1.22,
+            ..Default::default()
+        };
+        let stored = crate::shot_store::StoredShot::new("hc-20".into(), at, shot);
+        crate::shot_store::save_shot(&test.ctx.shots_dir(), &stored).unwrap();
+        test.ctx.load_shot_store();
+    }
+
+    /// With auto-hide on — the default — a Shot Data column no shown shot
+    /// carries a value for is left out at draw time, while its box stays
+    /// ticked in the list and its place in it; it comes back with the data.
+    /// Off, the column shows as it always did.
+    #[test]
+    fn the_shot_table_hides_the_columns_the_shown_shots_lack() {
+        let texts = |test: &WindowTest| -> Vec<String> {
+            test.window(MAIN).1.iter().map(|d| d.text.clone()).collect()
+        };
+        let mut test = WindowTest::new("auto-hide-table");
+        store_shot_without_club(&mut test);
+        test.resize(1280.0, 720.0);
+        test.scroll_to_shot_table();
+        let drawn = texts(&test);
+        assert!(
+            drawn.iter().any(|t| t == "Ball Speed"),
+            "a column the shot carries stays"
+        );
+        assert!(
+            !drawn.iter().any(|t| t == "Club Speed" || t == "Smash"),
+            "the club columns the shot lacks are hidden at draw time"
+        );
+        // The boxes stay ticked and the order untouched: the setting still
+        // lists them, and the option is on.
+        let settings = test.ctx.get_settings();
+        assert!(settings.home_panels.auto_hide_empty);
+        assert!(settings
+            .home_panels
+            .shots_table
+            .values
+            .contains(&crate::ui::shot_metrics::MetricId::ClubSpeed));
+        assert!(settings
+            .home_panels
+            .shots_table
+            .values
+            .contains(&crate::ui::shot_metrics::MetricId::Smash));
+        // The data arrives: the columns come back.
+        store_shot_with_club(&mut test);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        let drawn = texts(&test);
+        assert!(
+            drawn.iter().any(|t| t == "Club Speed") && drawn.iter().any(|t| t == "Smash"),
+            "the club columns come back with the data"
+        );
+        // Off: a club-less shot's columns show again, with their dashes.
+        test.ctx
+            .update_settings(|s| s.home_panels.auto_hide_empty = false);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        let drawn = texts(&test);
+        assert!(
+            drawn.iter().any(|t| t == "Club Speed" || t == "Smash"),
+            "with the option off the columns show"
+        );
+    }
+
+    /// The Last Shot panel hides, at draw time, the tiles the current shot
+    /// has no value for while the option is on — and keeps the dashes when
+    /// it is off.
+    #[test]
+    fn the_last_shot_panel_hides_the_tiles_the_shot_lacks() {
+        let texts = |test: &WindowTest| -> Vec<String> {
+            test.window(MAIN).1.iter().map(|d| d.text.clone()).collect()
+        };
+        let mut test = WindowTest::new("auto-hide-panel");
+        store_shot_without_club(&mut test);
+        test.resize(1280.0, 720.0);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        let drawn = texts(&test);
+        assert!(
+            drawn.iter().any(|t| t == "Ball Speed"),
+            "the tile the shot carries stays"
+        );
+        assert!(
+            !drawn.iter().any(|t| t == "Carry (LM)" || t == "Total (LM)"),
+            "the tiles the shot lacks are hidden at draw time"
+        );
+        test.ctx
+            .update_settings(|s| s.home_panels.auto_hide_empty = false);
+        test.frame(Vec::new());
+        test.frame(Vec::new());
+        let drawn = texts(&test);
+        assert!(
+            drawn.iter().any(|t| t == "Carry (LM)"),
+            "with the option off the dashed tiles show as they did"
+        );
+    }
+
+    /// The big stats' groups follow the layout's Values list: the marked
+    /// values are the heroes in list order and the rest the tiles; toggling
+    /// a mark moves the hero; with none marked the first two of the list
+    /// stand in; unticked values never appear; a value the shot lacks hides
+    /// while the auto-hide-empty option is on and stays (as a dash) when it
+    /// is off.
+    #[test]
+    fn the_big_stats_groups_follow_the_values_list() {
+        use crate::settings::LastShotValuePick;
+        use crate::ui::shot_metrics::{tiles, MetricId};
+        let shot = crate::measurement::ShotRecord {
+            shot_number: 19,
+            club: "7I".into(),
+            result: "Success".into(),
+            ball_speed: 45.0,
+            carry: Some(33.0),
+            total: Some(47.0),
+            ..Default::default()
+        };
+        let t = tiles(&shot);
+        let mut layout = crate::settings::LastShotLayout::cockpit_home();
+        layout.values = vec![
+            LastShotValuePick {
+                id: MetricId::BallSpeed,
+                big: true,
+            },
+            LastShotValuePick {
+                id: MetricId::Carry,
+                big: false,
+            },
+            LastShotValuePick {
+                id: MetricId::Total,
+                big: false,
+            },
+        ];
+        let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+        assert_eq!(
+            heroes,
+            vec![MetricId::BallSpeed],
+            "the marked one is the hero"
+        );
+        assert_eq!(rest, vec![MetricId::Carry, MetricId::Total], "list order");
+        layout.values[1].big = true;
+        let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+        assert_eq!(heroes, vec![MetricId::BallSpeed, MetricId::Carry]);
+        assert_eq!(rest, vec![MetricId::Total]);
+        for v in layout.values.iter_mut() {
+            v.big = false;
+        }
+        let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+        assert_eq!(
+            heroes,
+            vec![MetricId::BallSpeed, MetricId::Carry],
+            "none marked: the first two stand in"
+        );
+        assert_eq!(rest, vec![MetricId::Total]);
+        layout.values.retain(|v| v.id != MetricId::Total);
+        let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+        assert!(!heroes.contains(&MetricId::Total) && !rest.contains(&MetricId::Total));
+        layout.values = vec![
+            LastShotValuePick {
+                id: MetricId::Carry,
+                big: true,
+            },
+            LastShotValuePick {
+                id: MetricId::Apex,
+                big: false,
+            },
+        ];
+        let (heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, true);
+        assert_eq!(heroes, vec![MetricId::Carry]);
+        assert!(rest.is_empty(), "the value the shot lacks hides");
+        let (_heroes, rest) = crate::ui::layouts::big_stats_groups(&layout, &t, false);
+        assert_eq!(rest, vec![MetricId::Apex], "off keeps it as a dash");
+    }
+
+    /// Cockpit Home's Big stats draws from the layout's Values list — the
+    /// hero the marked (or, with none, the first two) values and the rest as
+    /// tiles — unticked values nowhere in the area, and the area filled to
+    /// its bottom at 1920x1080 and 1280x720.
+    /// The collapsed Last Shot row is one line: the title, the Customize
+    /// button, the tiles and the "+N" share its centre; inside a tile the
+    /// label, the number and the unit sit on one baseline; the justified
+    /// tiles and the "+N" end at the panel's right inner padding, and the
+    /// panel spans the window's width like the other Home cards. The full
+    /// panel justifies every row but the last to that padding.
+    #[test]
+    fn the_last_shot_row_is_centred_and_justified() {
+        use crate::settings::{HomeDensity, LastShotLevel};
+        for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
+            for density in [HomeDensity::Compact, HomeDensity::Comfortable] {
+                for level in [
+                    LastShotLevel::Compact,
+                    LastShotLevel::Standard,
+                    LastShotLevel::Expanded,
+                ] {
+                    let mut test = WindowTest::new("row-align");
+                    store_shots_with_carry(&mut test);
+                    test.ctx.update_settings(|s| {
+                        s.home_panels.last_shot_panel.level = Some(level);
+                        s.home_panels.last_shot_panel.density = density;
+                    });
+                    test.resize(w, h);
+                    crate::ui::last_shot_window::cards::clear_card_rects();
+                    crate::ui::last_shot_window::cards::clear_tile_baselines();
+                    test.frame(Vec::new());
+                    let (size, drawn) = test.window(MAIN);
+                    let panel = test
+                        .egui_ctx
+                        .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("home_panel_rect")))
+                        .expect("the panel's rect");
+                    // The panel spans the window's width: the same outer
+                    // margin at both edges, like the other Home cards.
+                    let left = panel.min.x;
                     assert!(
+                        (size.x - panel.max.x - left).abs() < 1.5,
+                        "{w}x{h} {level:?} {density:?}: margins {left} vs {} panel {panel:?}",
+                        size.x - panel.max.x
+                    );
+                    assert!(left > 2.0, "{w}x{h}: the panel has an outer margin");
+                    let inner_right =
+                        panel.max.x - crate::ui::theme::card_chrome(&test.egui_ctx) / 2.0;
+                    let tiles: Vec<egui::Rect> =
+                        crate::ui::last_shot_window::cards::last_card_rects()
+                            .into_iter()
+                            .map(|(c, _)| c)
+                            .collect();
+                    let tile_cy = tiles[0].center().y;
+                    let near = |text: &str| -> Option<f32> {
+                        drawn
+                            .iter()
+                            .find(|d| d.text == text && (d.rect.center().y - tile_cy).abs() < 60.0)
+                            .map(|d| d.rect.center().y)
+                    };
+                    if level != LastShotLevel::Expanded {
+                        // One centre line for the row. Compact shares it with the
+                        // title and Customize; Standard's tiles and "+N" share the
+                        // tile row's line (its title sits in the header above).
+                        let mut centres: Vec<f32> = tiles.iter().map(|t| t.center().y).collect();
+                        if level == LastShotLevel::Compact {
+                            for needle in ["Last Shot", "Customize"] {
+                                if let Some(c) = near(needle) {
+                                    centres.push(c);
+                                }
+                            }
+                        }
+                        if let Some(d) = drawn.iter().find(|d| {
+                            d.text.starts_with('+') && (d.rect.center().y - tile_cy).abs() < 60.0
+                        }) {
+                            centres.push(d.rect.center().y);
+                        }
+                        assert!(centres.len() >= 2, "{w}x{h}: the row's parts draw");
+                        for c in &centres[1..] {
+                            assert!(
+                                (c - centres[0]).abs() < 1.5,
+                                "{w}x{h} {density:?}: centre line broken: {centres:?}"
+                            );
+                        }
+                        // One baseline inside every slim tile: the number never
+                        // descends, so its glyph bottom IS the line; the label
+                        // and the unit sit on that same line and only their own
+                        // descenders hang below it. (The full tiles of the
+                        // Standard and Expanded levels stack their label over the
+                        // value, so this is the collapsed row's own check.)
+                        if level == LastShotLevel::Compact {
+                            let baselines =
+                                crate::ui::last_shot_window::cards::last_tile_baselines();
+                            assert_eq!(
+                                baselines.len(),
+                                tiles.len(),
+                                "{w}x{h}: a baseline recorded per tile"
+                            );
+                            for (t, &baseline) in tiles.iter().zip(baselines.iter()) {
+                                let parts: Vec<(String, f32)> = drawn
+                                    .iter()
+                                    .filter(|d| t.contains_rect(d.rect))
+                                    .map(|d| (d.text.clone(), d.rect.max.y))
+                                    .collect();
+                                assert!(!parts.is_empty(), "{w}x{h}: the tile draws its texts");
+                                for (text, bottom) in &parts {
+                                    if text == "°" {
+                                        continue; // the degree sign is a superscript
+                                    }
+                                    assert!(
+                                        *bottom >= baseline - 1.5 && *bottom <= baseline + 5.5,
+                                        "{w}x{h} {density:?}: {text:?} sits at {bottom}, off the \
+                                     tile's baseline {baseline} in {t:?}"
+                                    );
+                                }
+                            }
+                        }
+                        // The row's last element ends at the inner padding.
+                        let last_right = crate::ui::home::last_collapse_row_end();
+                        assert!(
                         (last_right - inner_right).abs() < 3.0,
                         "{w}x{h} {density:?}: the row ends at {last_right}, inner right {inner_right}"
                     );
-                } else {
-                    // Every row but the last is justified; the last stays
-                    // left-aligned with the same gap.
-                    let first_y = tiles.iter().map(|r| r.min.y).fold(f32::MAX, f32::min);
-                    let last_y = tiles.iter().map(|r| r.min.y).fold(0.0, f32::max);
-                    let in_row = |y: f32| -> Vec<egui::Rect> {
-                        tiles
-                            .iter()
-                            .copied()
-                            .filter(|r| (r.min.y - y).abs() < 1.0)
-                            .collect()
-                    };
-                    let row0 = in_row(first_y);
-                    let rown = in_row(last_y);
-                    let right_of = |row: &Vec<egui::Rect>| {
-                        row.iter().map(|r| r.max.x).fold(0.0, f32::max)
-                    };
-                    assert!(
-                        (right_of(&row0) - inner_right).abs() < 3.0,
-                        "{w}x{h} {density:?}: the first row ends at {}, inner {inner_right}",
-                        right_of(&row0)
-                    );
-                    assert!(
-                        rown.len() == tiles.len() || right_of(&rown) < inner_right - 20.0,
-                        "{w}x{h} {density:?}: the last row is left-aligned"
-                    );
+                    } else {
+                        // Every row but the last is justified; the last stays
+                        // left-aligned with the same gap.
+                        let first_y = tiles.iter().map(|r| r.min.y).fold(f32::MAX, f32::min);
+                        let last_y = tiles.iter().map(|r| r.min.y).fold(0.0, f32::max);
+                        let in_row = |y: f32| -> Vec<egui::Rect> {
+                            tiles
+                                .iter()
+                                .copied()
+                                .filter(|r| (r.min.y - y).abs() < 1.0)
+                                .collect()
+                        };
+                        let row0 = in_row(first_y);
+                        let rown = in_row(last_y);
+                        let right_of =
+                            |row: &Vec<egui::Rect>| row.iter().map(|r| r.max.x).fold(0.0, f32::max);
+                        assert!(
+                            (right_of(&row0) - inner_right).abs() < 3.0,
+                            "{w}x{h} {density:?}: the first row ends at {}, inner {inner_right}",
+                            right_of(&row0)
+                        );
+                        assert!(
+                            rown.len() == tiles.len() || right_of(&rown) < inner_right - 20.0,
+                            "{w}x{h} {density:?}: the last row is left-aligned"
+                        );
+                    }
                 }
             }
         }
     }
-}
 
-#[test]
-fn the_cockpit_big_stats_fill_their_area_and_skip_unticked() {
-    use crate::settings::{LastShotArea, LastShotValuePick, UiLayout};
-    use crate::ui::shot_metrics::MetricId;
-    let mut test = WindowTest::new("bigstats-cockpit");
-    store_shots_with_carry(&mut test);
-    test.ctx.update_settings(|s| {
-        s.application_settings.ui_layout = UiLayout::Cockpit;
-        // The user's shape of the list: two marked, six plain, and
-        // Apex left unticked altogether.
-        s.home_panels.cockpit_home.values = [
-            (MetricId::Carry, true),
-            (MetricId::Total, true),
-            (MetricId::BallSpeed, false),
-            (MetricId::ClubSpeed, false),
-            (MetricId::Smash, false),
-            (MetricId::SpinRate, false),
-            (MetricId::LaunchH, false),
-            (MetricId::LaunchV, false),
-        ]
-        .into_iter()
-        .map(|(id, big)| LastShotValuePick { id, big })
-        .collect();
-    });
-    for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
-        test.resize(w, h);
-        test.frame(Vec::new());
-        test.frame(Vec::new());
-        let areas = crate::ui::layouts::last_home_areas();
-        let (_, rect) = areas
-            .iter()
-            .find(|(a, _)| *a == LastShotArea::BigStats)
-            .cloned()
-            .unwrap_or_else(|| panic!("{w}x{h}: the Cockpit Home places Big stats"));
-        let drawn = test.window(MAIN).1;
-        let inside: Vec<&Drawn> = drawn
-            .iter()
-            .filter(|d| rect.contains(d.rect.center()))
+    #[test]
+    fn the_cockpit_big_stats_fill_their_area_and_skip_unticked() {
+        use crate::settings::{LastShotArea, LastShotValuePick, UiLayout};
+        use crate::ui::shot_metrics::MetricId;
+        let mut test = WindowTest::new("bigstats-cockpit");
+        store_shots_with_carry(&mut test);
+        test.ctx.update_settings(|s| {
+            s.application_settings.ui_layout = UiLayout::Cockpit;
+            // The user's shape of the list: two marked, six plain, and
+            // Apex left unticked altogether.
+            s.home_panels.cockpit_home.values = [
+                (MetricId::Carry, true),
+                (MetricId::Total, true),
+                (MetricId::BallSpeed, false),
+                (MetricId::ClubSpeed, false),
+                (MetricId::Smash, false),
+                (MetricId::SpinRate, false),
+                (MetricId::LaunchH, false),
+                (MetricId::LaunchV, false),
+            ]
+            .into_iter()
+            .map(|(id, big)| LastShotValuePick { id, big })
             .collect();
-        assert!(
-            inside.iter().any(|d| d.text.contains("Carry (LM)")),
-            "{w}x{h}: a marked value is a hero"
-        );
-        assert!(
-            !inside.iter().any(|d| d.text.contains("Apex")),
-            "{w}x{h}: the unticked value draws nowhere"
-        );
-        // The area is filled by the cards it draws, not by their text: the
-        // hero block and every tile, from the top to the bottom.
-        let drawn_rects = crate::ui::last_shot_window::areas::last_big_stats_rects();
-        assert!(!drawn_rects.is_empty(), "{w}x{h}: the big stats draw cards");
-        let top = drawn_rects
-            .iter()
-            .map(|r| r.min.y)
-            .fold(f32::MAX, f32::min);
-        let bottom = drawn_rects
-            .iter()
-            .map(|r| r.max.y)
-            .fold(0.0, f32::max);
-        let used = (bottom - top) / rect.height();
-        assert!(
+        });
+        for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
+            test.resize(w, h);
+            test.frame(Vec::new());
+            test.frame(Vec::new());
+            let areas = crate::ui::layouts::last_home_areas();
+            let (_, rect) = areas
+                .iter()
+                .find(|(a, _)| *a == LastShotArea::BigStats)
+                .cloned()
+                .unwrap_or_else(|| panic!("{w}x{h}: the Cockpit Home places Big stats"));
+            let drawn = test.window(MAIN).1;
+            let inside: Vec<&Drawn> = drawn
+                .iter()
+                .filter(|d| rect.contains(d.rect.center()))
+                .collect();
+            assert!(
+                inside.iter().any(|d| d.text.contains("Carry (LM)")),
+                "{w}x{h}: a marked value is a hero"
+            );
+            assert!(
+                !inside.iter().any(|d| d.text.contains("Apex")),
+                "{w}x{h}: the unticked value draws nowhere"
+            );
+            // The area is filled by the cards it draws, not by their text: the
+            // hero block and every tile, from the top to the bottom.
+            let drawn_rects = crate::ui::last_shot_window::areas::last_big_stats_rects();
+            assert!(!drawn_rects.is_empty(), "{w}x{h}: the big stats draw cards");
+            let top = drawn_rects.iter().map(|r| r.min.y).fold(f32::MAX, f32::min);
+            let bottom = drawn_rects.iter().map(|r| r.max.y).fold(0.0, f32::max);
+            let used = (bottom - top) / rect.height();
+            assert!(
             used > 0.85,
             "{w}x{h}: the big stats area is only {:.0}% used (rect {rect:?} cards={drawn_rects:?})",
             used * 100.0
         );
-        // The tiles share one width, like the Home panel's: the first
-        // rectangle is the hero block, the rest the equal tiles.
-        let tiles = &drawn_rects[1..];
-        assert!(!tiles.is_empty(), "{w}x{h}: the tiles draw");
-        for t in &tiles[1..] {
+            // The tiles share one width, like the Home panel's: the first
+            // rectangle is the hero block, the rest the equal tiles.
+            let tiles = &drawn_rects[1..];
+            assert!(!tiles.is_empty(), "{w}x{h}: the tiles draw");
+            for t in &tiles[1..] {
+                assert!(
+                    (t.width() - tiles[0].width()).abs() < 1.0,
+                    "{w}x{h}: tiles differ in width {:?} vs {:?}",
+                    t.width(),
+                    tiles[0].width()
+                );
+            }
+            let row0 = tiles
+                .iter()
+                .filter(|t| (t.min.y - tiles[0].min.y).abs() < 1.0)
+                .count();
             assert!(
-                (t.width() - tiles[0].width()).abs() < 1.0,
-                "{w}x{h}: tiles differ in width {:?} vs {:?}",
-                t.width(),
-                tiles[0].width()
+                row0 as f32 * tiles[0].width() <= rect.width() + 0.5,
+                "{w}x{h}: the first row overflows"
             );
         }
-        let row0 = tiles.iter().filter(|t| (t.min.y - tiles[0].min.y).abs() < 1.0).count();
-        assert!(
-            row0 as f32 * tiles[0].width() <= rect.width() + 0.5,
-            "{w}x{h}: the first row overflows"
-        );
     }
-}
 
-/// The Shot Data table's Customize popup carries a Bold box on every column:
-/// Ball Speed, Carry and Total are bold by default, a click on a box toggles
-/// that column's weight in the table behind it and lands in the settings,
-/// and Reset to default brings the defaults back.
-#[test]
-fn the_shot_table_customize_popup_bolds_any_column() {
-    use crate::ui::shot_metrics::MetricId;
-    let mut test = WindowTest::new("table-bold");
-    test.store_shots(&[("s2", "7I", "Good", 2), ("s1", "PT", "Short", 1)]);
-    // The bold boxes pin every picked column's cell, so none hides.
-    test.ctx
-        .update_settings(|s| s.home_panels.auto_hide_empty = false);
-    test.resize(1280.0, 720.0);
-    test.scroll_to_shot_table();
-    assert_eq!(
-        test.ctx.snapshot().settings.home_panels.shots_table.bold,
-        vec![MetricId::BallSpeed, MetricId::Carry, MetricId::Total],
-        "the defaults"
-    );
-    // The first data cell under a header, as it was drawn.
-    let cell = |test: &WindowTest, header: &str| -> Drawn {
-        let drawn = test.window(MAIN).1;
-        let head = drawn
-            .iter()
-            .filter(|d| d.text == header)
-            .max_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
-            .unwrap_or_else(|| panic!("header {header}"))
-            .rect;
-        drawn
-            .iter()
-            .filter(|d| {
-                d.rect.min.y > head.max.y && (d.rect.center().x - head.center().x).abs() < 25.0
-            })
-            .min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
-            .unwrap_or_else(|| panic!("a cell under {header}"))
-            .clone()
-    };
-    // Bold text carries the strong colour, plain text keeps the label's own
-    // (none recorded) — and a bold column is laid out with the real bold
-    // face, not the proportional one.
-    let cell_is_bold = |test: &WindowTest, header: &str| -> bool {
-        cell(test, header).color.is_some()
-    };
-    let bold_family = egui::FontFamily::Name(crate::ui::theme::BOLD_FAMILY.into());
-    let cell_is_bold_font = |test: &WindowTest, header: &str| -> bool {
-        cell(test, header).font_family == bold_family
-    };
-    assert!(cell_is_bold(&test, "Ball Speed"), "Ball Speed starts bold");
-    assert!(cell_is_bold(&test, "Carry"), "Carry starts bold");
-    assert!(!cell_is_bold(&test, "Smash"), "Smash starts plain");
-    assert!(
-        cell_is_bold_font(&test, "Ball Speed") && cell_is_bold_font(&test, "Carry"),
-        "the bold columns are laid out with the bold face"
-    );
-    assert!(
-        !cell_is_bold_font(&test, "Smash"),
-        "a plain column keeps the proportional face"
-    );
+    /// The Shot Data table's Customize popup carries a Bold box on every column:
+    /// Ball Speed, Carry and Total are bold by default, a click on a box toggles
+    /// that column's weight in the table behind it and lands in the settings,
+    /// and Reset to default brings the defaults back.
+    #[test]
+    fn the_shot_table_customize_popup_bolds_any_column() {
+        use crate::ui::shot_metrics::MetricId;
+        let mut test = WindowTest::new("table-bold");
+        test.store_shots(&[("s2", "7I", "Good", 2), ("s1", "PT", "Short", 1)]);
+        // The bold boxes pin every picked column's cell, so none hides.
+        test.ctx
+            .update_settings(|s| s.home_panels.auto_hide_empty = false);
+        test.resize(1280.0, 720.0);
+        test.scroll_to_shot_table();
+        assert_eq!(
+            test.ctx.snapshot().settings.home_panels.shots_table.bold,
+            vec![MetricId::BallSpeed, MetricId::Carry, MetricId::Total],
+            "the defaults"
+        );
+        // The first data cell under a header, as it was drawn.
+        let cell = |test: &WindowTest, header: &str| -> Drawn {
+            let drawn = test.window(MAIN).1;
+            let head = drawn
+                .iter()
+                .filter(|d| d.text == header)
+                .max_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
+                .unwrap_or_else(|| panic!("header {header}"))
+                .rect;
+            drawn
+                .iter()
+                .filter(|d| {
+                    d.rect.min.y > head.max.y && (d.rect.center().x - head.center().x).abs() < 25.0
+                })
+                .min_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y))
+                .unwrap_or_else(|| panic!("a cell under {header}"))
+                .clone()
+        };
+        // Bold text carries the strong colour, plain text keeps the label's own
+        // (none recorded) — and a bold column is laid out with the real bold
+        // face, not the proportional one.
+        let cell_is_bold =
+            |test: &WindowTest, header: &str| -> bool { cell(test, header).color.is_some() };
+        let bold_family = egui::FontFamily::Name(crate::ui::theme::BOLD_FAMILY.into());
+        let cell_is_bold_font = |test: &WindowTest, header: &str| -> bool {
+            cell(test, header).font_family == bold_family
+        };
+        assert!(cell_is_bold(&test, "Ball Speed"), "Ball Speed starts bold");
+        assert!(cell_is_bold(&test, "Carry"), "Carry starts bold");
+        assert!(!cell_is_bold(&test, "Smash"), "Smash starts plain");
+        assert!(
+            cell_is_bold_font(&test, "Ball Speed") && cell_is_bold_font(&test, "Carry"),
+            "the bold columns are laid out with the bold face"
+        );
+        assert!(
+            !cell_is_bold_font(&test, "Smash"),
+            "a plain column keeps the proportional face"
+        );
 
-    let burger = crate::ui::home::SHOT_MENU_BUTTON
-        .with(|b| *b.borrow())
-        .expect("the hamburger button was drawn");
-    let customize = test
-        .window(MAIN)
-        .1
-        .iter()
-        .find(|d| {
-            d.text == "Customize"
-                && (d.rect.center().y - burger.center().y).abs() < 6.0
-                && d.rect.max.x <= burger.min.x
-        })
-        .expect("the table's Customize button")
-        .rect
-        .center();
-    click_in_windows(&mut test, customize);
-    test.frame(Vec::new());
-    // The Bold box of a listed column: on the row of its name, right of it.
-    let bold_box = |test: &WindowTest, name: &str| -> egui::Pos2 {
-        let drawn = test.window(MAIN).1;
-        let popup = drawn
-            .iter()
-            .find(|d| d.text == "Values — Drag a row or use the arrows to reorder")
-            .expect("the popup list")
-            .rect;
-        let row = drawn
-            .iter()
-            .find(|d| d.text == name && d.rect.min.y > popup.max.y && d.rect.min.x >= popup.min.x)
-            .unwrap_or_else(|| panic!("row {name}"))
-            .rect;
-        drawn
+        let burger = crate::ui::home::SHOT_MENU_BUTTON
+            .with(|b| *b.borrow())
+            .expect("the hamburger button was drawn");
+        let customize = test
+            .window(MAIN)
+            .1
             .iter()
             .find(|d| {
-                d.text == "Bold"
-                    && (d.rect.center().y - row.center().y).abs() < 4.0
-                    && d.rect.min.x > row.max.x
+                d.text == "Customize"
+                    && (d.rect.center().y - burger.center().y).abs() < 6.0
+                    && d.rect.max.x <= burger.min.x
             })
-            .unwrap_or_else(|| panic!("the Bold box of {name}"))
+            .expect("the table's Customize button")
             .rect
-            .center()
-    };
-    // Smash on, Ball Speed off.
-    let at = bold_box(&test, "Smash");
-    click_in_windows(&mut test, at);
-    test.frame(Vec::new());
-    let at = bold_box(&test, "Ball Speed");
-    click_in_windows(&mut test, at);
-    test.frame(Vec::new());
-    let bold = test.ctx.snapshot().settings.home_panels.shots_table.bold.clone();
-    assert!(bold.contains(&MetricId::Smash) && !bold.contains(&MetricId::BallSpeed));
-    assert!(bold.contains(&MetricId::Carry) && bold.contains(&MetricId::Total));
-    assert!(cell_is_bold(&test, "Smash"), "Smash turned bold");
-    assert!(!cell_is_bold(&test, "Ball Speed"), "Ball Speed turned plain");
-    assert!(
-        cell_is_bold_font(&test, "Smash") && !cell_is_bold_font(&test, "Ball Speed"),
-        "the bold face follows the toggles"
-    );
+            .center();
+        click_in_windows(&mut test, customize);
+        test.frame(Vec::new());
+        // The Bold box of a listed column: on the row of its name, right of it.
+        let bold_box = |test: &WindowTest, name: &str| -> egui::Pos2 {
+            let drawn = test.window(MAIN).1;
+            let popup = drawn
+                .iter()
+                .find(|d| d.text == "Values — Drag a row or use the arrows to reorder")
+                .expect("the popup list")
+                .rect;
+            let row = drawn
+                .iter()
+                .find(|d| {
+                    d.text == name && d.rect.min.y > popup.max.y && d.rect.min.x >= popup.min.x
+                })
+                .unwrap_or_else(|| panic!("row {name}"))
+                .rect;
+            drawn
+                .iter()
+                .find(|d| {
+                    d.text == "Bold"
+                        && (d.rect.center().y - row.center().y).abs() < 4.0
+                        && d.rect.min.x > row.max.x
+                })
+                .unwrap_or_else(|| panic!("the Bold box of {name}"))
+                .rect
+                .center()
+        };
+        // Smash on, Ball Speed off.
+        let at = bold_box(&test, "Smash");
+        click_in_windows(&mut test, at);
+        test.frame(Vec::new());
+        let at = bold_box(&test, "Ball Speed");
+        click_in_windows(&mut test, at);
+        test.frame(Vec::new());
+        let bold = test
+            .ctx
+            .snapshot()
+            .settings
+            .home_panels
+            .shots_table
+            .bold
+            .clone();
+        assert!(bold.contains(&MetricId::Smash) && !bold.contains(&MetricId::BallSpeed));
+        assert!(bold.contains(&MetricId::Carry) && bold.contains(&MetricId::Total));
+        assert!(cell_is_bold(&test, "Smash"), "Smash turned bold");
+        assert!(
+            !cell_is_bold(&test, "Ball Speed"),
+            "Ball Speed turned plain"
+        );
+        assert!(
+            cell_is_bold_font(&test, "Smash") && !cell_is_bold_font(&test, "Ball Speed"),
+            "the bold face follows the toggles"
+        );
 
-    // Reset to default: back to Ball Speed, Carry and Total.
-    let reset = window_text_rect(&test, MAIN, "Reset to default")
-        .expect("Reset to default")
-        .center();
-    click_in_windows(&mut test, reset);
-    test.frame(Vec::new());
-    assert_eq!(
-        test.ctx.snapshot().settings.home_panels.shots_table.bold,
-        vec![MetricId::BallSpeed, MetricId::Carry, MetricId::Total]
-    );
-    assert!(cell_is_bold(&test, "Ball Speed") && !cell_is_bold(&test, "Smash"));
-}
+        // Reset to default: back to Ball Speed, Carry and Total.
+        let reset = window_text_rect(&test, MAIN, "Reset to default")
+            .expect("Reset to default")
+            .center();
+        click_in_windows(&mut test, reset);
+        test.frame(Vec::new());
+        assert_eq!(
+            test.ctx.snapshot().settings.home_panels.shots_table.bold,
+            vec![MetricId::BallSpeed, MetricId::Carry, MetricId::Total]
+        );
+        assert!(cell_is_bold(&test, "Ball Speed") && !cell_is_bold(&test, "Smash"));
+    }
 
-/// The Shot Data table's Customize popup hides and shows its Shot and
-/// Result columns, and the choices stay in the settings: the table behind
-/// the popup updates as the clicks land.
-#[test]
-fn the_shot_table_customize_popup_hides_and_shows_its_columns() {
-    let mut test = WindowTest::new("table-columns");
-    test.store_shots(&[("s2", "7I", "Good", 2), ("s1", "PT", "Short", 1)]);
-    test.resize(1280.0, 720.0);
-    test.scroll_to_shot_table();
+    /// The Shot Data table's Customize popup hides and shows its Shot and
+    /// Result columns, and the choices stay in the settings: the table behind
+    /// the popup updates as the clicks land.
+    #[test]
+    fn the_shot_table_customize_popup_hides_and_shows_its_columns() {
+        let mut test = WindowTest::new("table-columns");
+        test.store_shots(&[("s2", "7I", "Good", 2), ("s1", "PT", "Short", 1)]);
+        test.resize(1280.0, 720.0);
+        test.scroll_to_shot_table();
 
-    // Both columns show by default, with the number-alone labels.
-    assert!(main_has(&test, "Shot"), "the Shot column starts shown");
-    assert!(main_has(&test, "Result"), "the Result column starts shown");
-    assert!(main_has(&test, "#1"), "the labels start shown");
+        // Both columns show by default, with the number-alone labels.
+        assert!(main_has(&test, "Shot"), "the Shot column starts shown");
+        assert!(main_has(&test, "Result"), "the Result column starts shown");
+        assert!(main_has(&test, "#1"), "the labels start shown");
 
-    // The table toolbar's Customize button: the one beside the hamburger.
-    let burger = crate::ui::home::SHOT_MENU_BUTTON
-        .with(|b| *b.borrow())
-        .expect("the hamburger button was drawn");
-    let customize = test
-        .window(MAIN)
-        .1
-        .iter()
-        .find(|d| {
-            d.text == "Customize"
-                && (d.rect.center().y - burger.center().y).abs() < 6.0
-                && d.rect.max.x <= burger.min.x
-        })
-        .expect("the table's Customize button")
-        .rect
-        .center();
-    click_in_windows(&mut test, customize);
-    test.frame(Vec::new());
-    assert!(
-        main_has(&test, "Show number") && main_has(&test, "Show result"),
-        "the popup carries the column toggles"
-    );
+        // The table toolbar's Customize button: the one beside the hamburger.
+        let burger = crate::ui::home::SHOT_MENU_BUTTON
+            .with(|b| *b.borrow())
+            .expect("the hamburger button was drawn");
+        let customize = test
+            .window(MAIN)
+            .1
+            .iter()
+            .find(|d| {
+                d.text == "Customize"
+                    && (d.rect.center().y - burger.center().y).abs() < 6.0
+                    && d.rect.max.x <= burger.min.x
+            })
+            .expect("the table's Customize button")
+            .rect
+            .center();
+        click_in_windows(&mut test, customize);
+        test.frame(Vec::new());
+        assert!(
+            main_has(&test, "Show number") && main_has(&test, "Show result"),
+            "the popup carries the column toggles"
+        );
 
-    // Hide the Result column: its header goes, the popup stays open.
-    let result_box = window_text_rect(&test, MAIN, "Show result")
-        .expect("Show result")
-        .center();
-    click_in_windows(&mut test, result_box);
-    test.frame(Vec::new());
-    assert!(!main_has(&test, "Result"), "the Result column is hidden");
-    assert!(main_has(&test, "Show result"), "the popup stays open");
-    assert!(
-        !test.ctx.snapshot().settings.home_panels.show_result,
-        "the choice landed in the settings"
-    );
+        // Hide the Result column: its header goes, the popup stays open.
+        let result_box = window_text_rect(&test, MAIN, "Show result")
+            .expect("Show result")
+            .center();
+        click_in_windows(&mut test, result_box);
+        test.frame(Vec::new());
+        assert!(!main_has(&test, "Result"), "the Result column is hidden");
+        assert!(main_has(&test, "Show result"), "the popup stays open");
+        assert!(
+            !test.ctx.snapshot().settings.home_panels.show_result,
+            "the choice landed in the settings"
+        );
 
-    // Show it again.
-    let result_box = window_text_rect(&test, MAIN, "Show result")
-        .expect("Show result")
-        .center();
-    click_in_windows(&mut test, result_box);
-    test.frame(Vec::new());
-    assert!(main_has(&test, "Result"), "the Result column is back");
-    assert!(test.ctx.snapshot().settings.home_panels.show_result);
+        // Show it again.
+        let result_box = window_text_rect(&test, MAIN, "Show result")
+            .expect("Show result")
+            .center();
+        click_in_windows(&mut test, result_box);
+        test.frame(Vec::new());
+        assert!(main_has(&test, "Result"), "the Result column is back");
+        assert!(test.ctx.snapshot().settings.home_panels.show_result);
 
-    // Hide the Shot column: its header and the labels go with it.
-    let number_box = window_text_rect(&test, MAIN, "Show number")
-        .expect("Show number")
-        .center();
-    click_in_windows(&mut test, number_box);
-    test.frame(Vec::new());
-    assert!(!main_has(&test, "Shot"), "the Shot column is hidden");
-    assert!(!main_has(&test, "#1"), "the labels go with the column");
-    assert!(!test.ctx.snapshot().settings.home_panels.show_shot);
+        // Hide the Shot column: its header and the labels go with it.
+        let number_box = window_text_rect(&test, MAIN, "Show number")
+            .expect("Show number")
+            .center();
+        click_in_windows(&mut test, number_box);
+        test.frame(Vec::new());
+        assert!(!main_has(&test, "Shot"), "the Shot column is hidden");
+        assert!(!main_has(&test, "#1"), "the labels go with the column");
+        assert!(!test.ctx.snapshot().settings.home_panels.show_shot);
 
-    // Close the popup: the table keeps the choice.
-    let done = window_text_rect(&test, MAIN, "Done").expect("Done").center();
-    click_in_windows(&mut test, done);
-    test.frame(Vec::new());
-    assert!(!main_has(&test, "Shot"));
-    assert!(!test.ctx.snapshot().settings.home_panels.show_shot);
-}
+        // Close the popup: the table keeps the choice.
+        let done = window_text_rect(&test, MAIN, "Done")
+            .expect("Done")
+            .center();
+        click_in_windows(&mut test, done);
+        test.frame(Vec::new());
+        assert!(!main_has(&test, "Shot"));
+        assert!(!test.ctx.snapshot().settings.home_panels.show_shot);
+    }
 
-/// The Last Shot panel's Customize popup toggles the shot number and the
-/// result on every surface they show — the panel's own header, the Last
-/// Shot window's header and the Shot Data table's columns — and the date
-/// setting puts the date on all of their labels.
-#[test]
-fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
-    let mut test = WindowTest::new("panel-labels");
-    test.store_shots(&[("s1", "PT", "Good", 1)]);
-    test.resize(1280.0, 720.0);
+    /// The Last Shot panel's Customize popup toggles the shot number and the
+    /// result on every surface they show — the panel's own header, the Last
+    /// Shot window's header and the Shot Data table's columns — and the date
+    /// setting puts the date on all of their labels.
+    #[test]
+    fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
+        let mut test = WindowTest::new("panel-labels");
+        test.store_shots(&[("s1", "PT", "Good", 1)]);
+        test.resize(1280.0, 720.0);
 
-    // The panel's header shows the number and the result by default.
-    assert!(
-        main_has(&test, "Shot 1"),
-        "the panel's header shows the number"
-    );
-    assert!(main_has(&test, "Good"), "the panel's header shows the result");
+        // The panel's header shows the number and the result by default.
+        assert!(
+            main_has(&test, "Shot 1"),
+            "the panel's header shows the number"
+        );
+        assert!(
+            main_has(&test, "Good"),
+            "the panel's header shows the result"
+        );
 
-    // The panel's Customize button: the one on the title's row.
-    let title = window_text_rect(&test, MAIN, "Last Shot")
-        .expect("the panel's title")
-        .center();
-    let customize = test
-        .window(MAIN)
-        .1
-        .iter()
-        .find(|d| d.text == "Customize" && (d.rect.center().y - title.y).abs() < 12.0)
-        .expect("the panel's Customize button")
-        .rect
-        .center();
-    click_in_windows(&mut test, customize);
-    test.frame(Vec::new());
-    assert!(
-        main_has(&test, "Show number") && main_has(&test, "Show result"),
-        "the popup carries the toggles"
-    );
+        // The panel's Customize button: the one on the title's row.
+        let title = window_text_rect(&test, MAIN, "Last Shot")
+            .expect("the panel's title")
+            .center();
+        let customize = test
+            .window(MAIN)
+            .1
+            .iter()
+            .find(|d| d.text == "Customize" && (d.rect.center().y - title.y).abs() < 12.0)
+            .expect("the panel's Customize button")
+            .rect
+            .center();
+        click_in_windows(&mut test, customize);
+        test.frame(Vec::new());
+        assert!(
+            main_has(&test, "Show number") && main_has(&test, "Show result"),
+            "the popup carries the toggles"
+        );
 
-    // Number off: the panel's header loses it, and so does the settings.
-    let number_box = window_text_rect(&test, MAIN, "Show number")
-        .expect("Show number")
-        .center();
-    click_in_windows(&mut test, number_box);
-    test.frame(Vec::new());
-    assert!(
-        !main_has(&test, "Shot 1"),
-        "the panel's header hides the number"
-    );
-    assert!(
-        !test.ctx.snapshot().settings.home_panels.show_shot,
-        "the choice landed in the settings"
-    );
+        // Number off: the panel's header loses it, and so does the settings.
+        let number_box = window_text_rect(&test, MAIN, "Show number")
+            .expect("Show number")
+            .center();
+        click_in_windows(&mut test, number_box);
+        test.frame(Vec::new());
+        assert!(
+            !main_has(&test, "Shot 1"),
+            "the panel's header hides the number"
+        );
+        assert!(
+            !test.ctx.snapshot().settings.home_panels.show_shot,
+            "the choice landed in the settings"
+        );
 
-    // Result off: the panel's header and the table's column lose it.
-    let result_box = window_text_rect(&test, MAIN, "Show result")
-        .expect("Show result")
-        .center();
-    click_in_windows(&mut test, result_box);
-    test.frame(Vec::new());
-    assert!(!main_has(&test, "Good"), "the result is hidden everywhere");
-    assert!(!main_has(&test, "Result"), "the table's column goes with it");
+        // Result off: the panel's header and the table's column lose it.
+        let result_box = window_text_rect(&test, MAIN, "Show result")
+            .expect("Show result")
+            .center();
+        click_in_windows(&mut test, result_box);
+        test.frame(Vec::new());
+        assert!(!main_has(&test, "Good"), "the result is hidden everywhere");
+        assert!(
+            !main_has(&test, "Result"),
+            "the table's column goes with it"
+        );
 
-    // The Last Shot window's header obeys the same setting: no number, no
-    // result beside the club pill.
-    test.app.open_last_shot_window(&test.egui_ctx);
-    test.frame(Vec::new());
-    let (_, win) = test.window("Last Shot");
-    assert!(
-        !win.iter().any(|d| d.text == "Shot 1" || d.text == "Good"),
-        "the window's header still shows them: {:?}",
-        win.iter().map(|d| &d.text).collect::<Vec<_>>()
-    );
+        // The Last Shot window's header obeys the same setting: no number, no
+        // result beside the club pill.
+        test.app.open_last_shot_window(&test.egui_ctx);
+        test.frame(Vec::new());
+        let (_, win) = test.window("Last Shot");
+        assert!(
+            !win.iter().any(|d| d.text == "Shot 1" || d.text == "Good"),
+            "the window's header still shows them: {:?}",
+            win.iter().map(|d| &d.text).collect::<Vec<_>>()
+        );
 
-    // Number back on with the date on: every label carries the date.
-    let number_box = window_text_rect(&test, MAIN, "Show number")
-        .expect("Show number")
-        .center();
-    click_in_windows(&mut test, number_box);
-    test.ctx
-        .update_settings(|s| s.home_panels.show_date = true);
-    test.frame(Vec::new());
-    assert!(
-        main_texts(&test).iter().any(|t| t.starts_with("Shot 1 · ")),
-        "the panel's header carries no date"
-    );
-    assert!(
-        main_texts(&test).iter().any(|t| t.starts_with("#1 · ")),
-        "the table's labels carry no date"
-    );
-    let (_, win) = test.window("Last Shot");
-    assert!(
-        win.iter().any(|d| d.text.starts_with("Shot 1 · ")),
-        "the window's header carries no date"
-    );
-}
+        // Number back on with the date on: every label carries the date.
+        let number_box = window_text_rect(&test, MAIN, "Show number")
+            .expect("Show number")
+            .center();
+        click_in_windows(&mut test, number_box);
+        test.ctx.update_settings(|s| s.home_panels.show_date = true);
+        test.frame(Vec::new());
+        assert!(
+            main_texts(&test).iter().any(|t| t.starts_with("Shot 1 · ")),
+            "the panel's header carries no date"
+        );
+        assert!(
+            main_texts(&test).iter().any(|t| t.starts_with("#1 · ")),
+            "the table's labels carry no date"
+        );
+        let (_, win) = test.window("Last Shot");
+        assert!(
+            win.iter().any(|d| d.text.starts_with("Shot 1 · ")),
+            "the window's header carries no date"
+        );
+    }
 
     /// The Export Logs window draws at the theme's normal type sizes: its
     /// body line and its checkbox label carry the same bounding height as
@@ -8208,11 +8555,12 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 .find(|(_, (_, drawn, _))| drawn.iter().any(|d| d.text == "Customize"))
                 .map(|(_, (_, drawn, frames))| (drawn.clone(), frames.clone()))
                 .unwrap_or_else(|| panic!("{w}x{h}: no Last Shot window with the panel"));
-            assert!(
-                !drawn.is_empty(),
-                "{w}x{h}: the window paints nothing"
-            );
-            for d in drawn.iter().map(|d| &d.rect).chain(frames.iter().map(|f| &f.rect)) {
+            assert!(!drawn.is_empty(), "{w}x{h}: the window paints nothing");
+            for d in drawn
+                .iter()
+                .map(|d| &d.rect)
+                .chain(frames.iter().map(|f| &f.rect))
+            {
                 assert!(
                     d.is_finite() && d.is_positive(),
                     "{w}x{h}: a rect of the window is degenerate: {d:?}"
@@ -8357,12 +8705,16 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         assert!(welcome_rect(&test, "Appearance Settings").is_some());
         assert!(welcome_rect(&test, "Brightness").is_none());
         for _ in 0..2 {
-            let pos = welcome_rect(&test, "Look & Feel").expect("tab drawn").center();
+            let pos = welcome_rect(&test, "Look & Feel")
+                .expect("tab drawn")
+                .center();
             welcome_click(&mut test, pos);
             assert_eq!(test.app.onboarding.tab, onboarding::Tab::LookAndFeel);
             assert!(welcome_rect(&test, "Brightness").is_some());
             assert!(welcome_rect(&test, "Appearance Settings").is_none());
-            let pos = welcome_rect(&test, "What's New").expect("tab drawn").center();
+            let pos = welcome_rect(&test, "What's New")
+                .expect("tab drawn")
+                .center();
             welcome_click(&mut test, pos);
             assert_eq!(test.app.onboarding.tab, onboarding::Tab::WhatsNew);
             assert!(welcome_rect(&test, "Appearance Settings").is_some());
@@ -8601,11 +8953,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 2,
                 "{w}x{h}: the no-video shot does not lay out the chosen pair"
             );
-            assert_eq!(
-                no_video_count(&test, &t),
-                2,
-                "{w}x{h}: every pane reads it"
-            );
+            assert_eq!(no_video_count(&test, &t), 2, "{w}x{h}: every pane reads it");
             assert_eq!(
                 no_labels(&test, &t),
                 Vec::<String>::new(),
@@ -8627,7 +8975,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             test.ctx.refresh_sessions();
             test.resize(w, h);
             assert_eq!(
-                cards(), cards_novideo,
+                cards(),
+                cards_novideo,
                 "{w}x{h}: the layout moved between the two shots"
             );
             assert_eq!(
@@ -8648,10 +8997,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             a.sort_by(|x, y| key(x).partial_cmp(&key(y)).unwrap());
             let mut b = panes.clone();
             b.sort_by(|x, y| key(x).partial_cmp(&key(y)).unwrap());
-            assert_eq!(
-                a, b,
-                "{w}x{h}: the video space moved between the two shots"
-            );
+            assert_eq!(a, b, "{w}x{h}: the video space moved between the two shots");
 
             // The videos off: the space goes to the other areas, the frame
             // is gone with it.
@@ -8733,17 +9079,22 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                         };
                     });
                     test.app.settings_draft.monitors.mlm2pro.connection_mode = mode;
-                    test.app.settings_draft.monitors.mlm2pro.native_wifi.wifi_mode =
-                        if direct_ap {
-                            WifiMode::DirectAp
-                        } else {
-                            WifiMode::LocalNetwork
-                        };
+                    test.app
+                        .settings_draft
+                        .monitors
+                        .mlm2pro
+                        .native_wifi
+                        .wifi_mode = if direct_ap {
+                        WifiMode::DirectAp
+                    } else {
+                        WifiMode::LocalNetwork
+                    };
                     test.ctx.set_direct_ap_info(
                         "MLM2PRO-AP_12345678901234567890",
                         "hotspot-phrase-1234567890",
                     );
-                    test.ctx.set_direct_ap_status("Joined through 192.168.35.100.");
+                    test.ctx
+                        .set_direct_ap_status("Joined through 192.168.35.100.");
                     // One frame so the text fields register, then texts
                     // being typed: their Save and Cancel buttons show.
                     test.resize(1280.0, 720.0);
@@ -8771,7 +9122,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                                 continue;
                             }
                             let window = egui::Rect::from_min_size(egui::Pos2::ZERO, *size);
-                            for Drawn { text, rect, clip, .. } in texts {
+                            for Drawn {
+                                text, rect, clip, ..
+                            } in texts
+                            {
                                 let clip = clip.intersect(window);
                                 let in_rows = rect.y_range().intersects(clip.y_range());
                                 if in_rows
@@ -8789,7 +9143,11 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                                     // edge, not a viewport, so a card that
                                     // simply runs over stays flagged.
                                     let scrolls_sideways = frames.iter().any(
-                                        |Framed { rect: wide, clip: wclip, .. }| {
+                                        |Framed {
+                                             rect: wide,
+                                             clip: wclip,
+                                             ..
+                                         }| {
                                             let wclip = wclip.intersect(window);
                                             // The same horizontal viewport …
                                             (wclip.min.x - clip.min.x).abs() <= 0.5
@@ -8820,11 +9178,9 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                             if title == MAIN {
                                 for Framed { rect, clip, .. } in frames {
                                     let clip = clip.intersect(window);
-                                    let full_width = clip.min.x <= 0.5
-                                        && clip.max.x >= size.x - 0.5;
-                                    if !full_width
-                                        || !rect.y_range().intersects(clip.y_range())
-                                    {
+                                    let full_width =
+                                        clip.min.x <= 0.5 && clip.max.x >= size.x - 0.5;
+                                    if !full_width || !rect.y_range().intersects(clip.y_range()) {
                                         continue;
                                     }
                                     if rect.left() < clip.left() - 1.0
@@ -8894,8 +9250,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             club_proj_error: None,
         };
         let mut test = WindowTest::new("maxvalues");
-        let mut stored =
-            StoredShot::new("shot-max".into(), std::time::UNIX_EPOCH, max.clone());
+        let mut stored = StoredShot::new("shot-max".into(), std::time::UNIX_EPOCH, max.clone());
         // A clip name so the window takes its video space as well; the file
         // is not there and the player says so — the layout is what matters.
         stored.angle1 = Some("angle_1.mp4".into());
@@ -9038,13 +9393,12 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 // The band list outlives a frame in which the area draws
                 // nothing (no slot): clear it so a size without the
                 // optimizer is checked on its own.
-                crate::ui::last_shot_window::optimizer::ROWS
-                    .with(|rows| rows.borrow_mut().clear());
+                crate::ui::last_shot_window::optimizer::ROWS.with(|rows| rows.borrow_mut().clear());
                 test.resize(width, height);
                 let (size, drawn) = test.window("Last Shot ·");
                 let texts: Vec<&str> = drawn.iter().map(|d| d.text.as_str()).collect();
-                let bands = crate::ui::last_shot_window::optimizer::ROWS
-                    .with(|rows| rows.borrow().clone());
+                let bands =
+                    crate::ui::last_shot_window::optimizer::ROWS.with(|rows| rows.borrow().clone());
                 if !drawn_rows {
                     assert!(
                         bands.is_empty() && !texts.contains(&"Shot Optimizer"),
@@ -9060,8 +9414,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 }
                 // A slot too small for five whole rows at this size: the
                 // notice stands in for the rows, and none is painted.
-                let rows_now = crate::ui::last_shot_window::optimizer::ROW_LABELS
-                    .with(|r| r.borrow().clone());
+                let rows_now =
+                    crate::ui::last_shot_window::optimizer::ROW_LABELS.with(|r| r.borrow().clone());
                 if rows_now.is_empty() {
                     assert!(
                         texts
@@ -9099,8 +9453,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 }
                 // The mode switch is one one-click target per half: the two
                 // segments must not overlap and be tall enough to hit.
-                let segments = crate::ui::last_shot_window::optimizer::SEGMENTS
-                    .with(|s| s.borrow().clone());
+                let segments =
+                    crate::ui::last_shot_window::optimizer::SEGMENTS.with(|s| s.borrow().clone());
                 if segments.len() == 2 {
                     let a = segments[0].1;
                     let b = segments[1].1;
@@ -9136,8 +9490,11 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                     .map(|d| d.text.as_str())
                     .chain(after.iter().map(|d| d.text.as_str()))
                     .collect();
-                let missing: Vec<&str> =
-                    labels.iter().copied().filter(|l| !union.contains(l)).collect();
+                let missing: Vec<&str> = labels
+                    .iter()
+                    .copied()
+                    .filter(|l| !union.contains(l))
+                    .collect();
                 assert!(
                     missing.is_empty(),
                     "{width}x{height} dark={dark}: rows missing: {missing:?}"
@@ -9218,22 +9575,23 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         // Optimizer above, so turning the setting off must change nothing.)
         // ("Ball Speed" and "Spin Rate" are tile labels too, so the check
         // uses the strings only the optimizer area draws.)
-        crate::ui::last_shot_window::optimizer::ROWS
-            .with(|rows| rows.borrow_mut().clear());
+        crate::ui::last_shot_window::optimizer::ROWS.with(|rows| rows.borrow_mut().clear());
         test.ctx
             .update_settings(|s| s.video.optimizer_enabled = false);
         test.resize(1280.0, 720.0);
         let (_, drawn) = test.window("Last Shot ·");
         let texts: Vec<&str> = drawn.iter().map(|d| d.text.as_str()).collect();
         let only_optimizer = ["Shot Optimizer", "Spin Loft", "Height", "Last 5 average"];
-        let shown: Vec<&str> =
-            only_optimizer.iter().copied().filter(|l| texts.contains(l)).collect();
+        let shown: Vec<&str> = only_optimizer
+            .iter()
+            .copied()
+            .filter(|l| texts.contains(l))
+            .collect();
         assert!(
             shown.contains(&"Shot Optimizer"),
             "the placed optimizer area vanished when the legacy setting went off: {shown:?}"
         );
-        let bands =
-            crate::ui::last_shot_window::optimizer::ROWS.with(|rows| rows.borrow().clone());
+        let bands = crate::ui::last_shot_window::optimizer::ROWS.with(|rows| rows.borrow().clone());
         // The placed area paints its rows where five fit whole and its own
         // notice where they do not — either state proves the area draws.
         // The legacy setting hiding it would paint neither. (At 1280x720
@@ -9275,15 +9633,12 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         if let Some(state) = test.app.last_shot_state.as_mut() {
             state.customize = false;
         }
-        crate::ui::last_shot_window::optimizer::ROWS
-            .with(|rows| rows.borrow_mut().clear());
-        crate::ui::last_shot_window::optimizer::ROW_LABELS
-            .with(|rows| rows.borrow_mut().clear());
+        crate::ui::last_shot_window::optimizer::ROWS.with(|rows| rows.borrow_mut().clear());
+        crate::ui::last_shot_window::optimizer::ROW_LABELS.with(|rows| rows.borrow_mut().clear());
         test.resize(950.0, 720.0);
         let (_, drawn) = test.window("Last Shot ·");
         let texts: Vec<&str> = drawn.iter().map(|d| d.text.as_str()).collect();
-        let rows =
-            crate::ui::last_shot_window::optimizer::ROW_LABELS.with(|r| r.borrow().clone());
+        let rows = crate::ui::last_shot_window::optimizer::ROW_LABELS.with(|r| r.borrow().clone());
         if rows.is_empty() {
             assert!(
                 texts
@@ -9333,7 +9688,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 ConnectionMode::NativeWifi,
                 ConnectionMode::Usb,
             ] {
-                test.ctx.update_settings(|s| s.monitors.mlm2pro.connection_mode = mode);
+                test.ctx
+                    .update_settings(|s| s.monitors.mlm2pro.connection_mode = mode);
                 test.app.settings_draft.monitors.mlm2pro.connection_mode = mode;
                 // The Launch Monitor card, with its checkbox rows, in view.
                 test.egui_ctx.data_mut(|d| {
@@ -9418,7 +9774,11 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             .cloned()
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(problems.is_empty(), "{} rows misplaced:\n{shown}", problems.len());
+        assert!(
+            problems.is_empty(),
+            "{} rows misplaced:\n{shown}",
+            problems.len()
+        );
     }
 
     /// Clicking a sidebar entry shows that page: its cards, not the old
@@ -9487,36 +9847,63 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             (
                 Page::Appearance,
                 &[
-                    "Color Theme:", "Contrast:", "Hide the title bar", "Last Shot size:",
-                    "Shot Data size:", "Status cards:", "Shot labels carry the date",
-                    "Style:", "Layout:", "App Zoom:", "Theme Name:", "Background:",
+                    "Color Theme:",
+                    "Contrast:",
+                    "Hide the title bar",
+                    "Last Shot size:",
+                    "Shot Data size:",
+                    "Status cards:",
+                    "Shot labels carry the date",
+                    "Style:",
+                    "Layout:",
+                    "App Zoom:",
+                    "Theme Name:",
+                    "Background:",
                     "Copy from:",
                 ],
             ),
             (
                 Page::General,
                 &[
-                    "Update channel:", "Enable System Tray", "Minimize / Close to Tray",
-                    "Export Settings...", "Import Settings...", "Restore Default Settings",
+                    "Update channel:",
+                    "Enable System Tray",
+                    "Minimize / Close to Tray",
+                    "Export Settings...",
+                    "Import Settings...",
+                    "Restore Default Settings",
                     "Remote layouts...",
                 ],
             ),
             (
                 Page::Simulator,
                 &[
-                    "Simulator:", "Simulator IP Address:", "Simulator Port:",
-                    "Connect Automatically", "Tournament Mode", "Enable Connector Relay",
-                    "Connector Relay Port:", "Launch Simulator Automatically",
-                    "Skip Simulator Launcher", "Simulator Program Path:", "Advanced…",
+                    "Simulator:",
+                    "Simulator IP Address:",
+                    "Simulator Port:",
+                    "Connect Automatically",
+                    "Tournament Mode",
+                    "Enable Connector Relay",
+                    "Connector Relay Port:",
+                    "Launch Simulator Automatically",
+                    "Skip Simulator Launcher",
+                    "Simulator Program Path:",
+                    "Advanced…",
                 ],
             ),
             (
                 Page::LaunchMonitor,
                 &[
-                    "Launch Monitor:", "Model:", "Connection Mode:",
-                    "Auto-Connect Launch Monitor", "Wake Launch Monitor Automatically",
-                    "Reconnect Wait Time:", "Ball:", "Device Name:", "Shot Export Folder:",
-                    "Wi-Fi Mode:", "Tracking Mode:",
+                    "Launch Monitor:",
+                    "Model:",
+                    "Connection Mode:",
+                    "Auto-Connect Launch Monitor",
+                    "Wake Launch Monitor Automatically",
+                    "Reconnect Wait Time:",
+                    "Ball:",
+                    "Device Name:",
+                    "Shot Export Folder:",
+                    "Wi-Fi Mode:",
+                    "Tracking Mode:",
                     "Automatically Send Wi-Fi Settings on Connect",
                     "Third-Party Authorization",
                 ],
@@ -9524,19 +9911,27 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             (
                 Page::Putting,
                 &[
-                    "Enable Putting", "Use Built-in Putting",
-                    "Only Run When Putter Is Selected", "Hide External App Console Window",
-                    "Auto-Hide Camera Window", "Keep Camera Window on Top",
-                    "Hide External App Logs", "Camera Number:", "Camera Preview Width:",
-                    "Ball Color:", "External Putting App Path:",
+                    "Enable Putting",
+                    "Use Built-in Putting",
+                    "Only Run When Putter Is Selected",
+                    "Hide External App Console Window",
+                    "Auto-Hide Camera Window",
+                    "Keep Camera Window on Top",
+                    "Hide External App Logs",
+                    "Camera Number:",
+                    "Camera Preview Width:",
+                    "Ball Color:",
+                    "External Putting App Path:",
                     "Extra Startup Options (External App):",
                 ],
             ),
             (
                 Page::ShotsStorage,
                 &[
-                    "Save Each Session in Its Own Folder", "Play Videos Without Keeping Them",
-                    "Keep Shots for:", "Storage Limit:",
+                    "Save Each Session in Its Own Folder",
+                    "Play Videos Without Keeping Them",
+                    "Keep Shots for:",
+                    "Storage Limit:",
                     "Only delete videos on cleanup (keep shot data)",
                     "Load Previous Shots on Startup",
                 ],
@@ -9544,9 +9939,17 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             (
                 Page::Replay,
                 &[
-                    "After Each Shot:", "Wait for Both Videos", "Arrangement:",
-                    "Closes After:", "Place and Resize by Hand...", "Shot Quality Badge",
-                    "Ball Tracer", "Clubhead Overlay", "Decode:", "Encode:", "Check Again",
+                    "After Each Shot:",
+                    "Wait for Both Videos",
+                    "Arrangement:",
+                    "Closes After:",
+                    "Place and Resize by Hand...",
+                    "Shot Quality Badge",
+                    "Ball Tracer",
+                    "Clubhead Overlay",
+                    "Decode:",
+                    "Encode:",
+                    "Check Again",
                     "Automatically Download Shot Videos",
                     "Require Alignment Before Session",
                     "Keep Alignment Level Sensor Active",
@@ -9556,8 +9959,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             (
                 Page::LastShot,
                 &[
-                    "Open at Start", "Show Videos in Last Shot Window",
-                    "Play video:", "Customize...",
+                    "Open at Start",
+                    "Show Videos in Last Shot Window",
+                    "Play video:",
+                    "Customize...",
                 ],
             ),
             (
@@ -9573,10 +9978,13 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             (
                 Page::Diagnostics,
                 &[
-                    "Log Level:", "Clear Log File on Startup",
-                    "Keep Backup of Previous Log File", "Export Logs for Support...",
+                    "Log Level:",
+                    "Clear Log File on Startup",
+                    "Keep Backup of Previous Log File",
+                    "Export Logs for Support...",
                     "Keep the unit's shot zip files",
-                    "Open OpenConnect Tester", "Test Last Shot as Popup",
+                    "Open OpenConnect Tester",
+                    "Test Last Shot as Popup",
                 ],
             ),
         ];
@@ -9630,7 +10038,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("settings_changed_button")))
             .expect("the count button is drawn");
         assert!(main_has(&test, "2 changed from default"));
-        let restore = main_exact_rect(&test, "Restore Default Settings").expect("the restore button");
+        let restore =
+            main_exact_rect(&test, "Restore Default Settings").expect("the restore button");
         assert!(
             btn.min.x > restore.max.x,
             "the count sits next to Restore Default Settings ({btn:?} vs {restore:?})"
@@ -9682,7 +10091,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             "the Reset restored the setting"
         );
         assert!(!test.ctx.get_settings().video.auto_download_shot_videos);
-        assert!(main_has(&test, "1 changed from default"), "the count dropped");
+        assert!(
+            main_has(&test, "1 changed from default"),
+            "the count dropped"
+        );
         let (_, drawn) = test.window(MAIN);
         let undo = drawn
             .iter()
@@ -9725,10 +10137,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 );
             }
             // The sidebar (left of the content) draws no bare number.
-            for text in drawn
-                .iter()
-                .filter(|d| d.rect.min.x < 220.0)
-            {
+            for text in drawn.iter().filter(|d| d.rect.min.x < 220.0) {
                 assert!(
                     text.text.parse::<usize>().is_err(),
                     "{}: the sidebar draws a count: {:?}",
@@ -9763,8 +10172,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         test.frame(Vec::new());
         test.frame(Vec::new());
         // The first click asks, the second restores.
-        let first =
-            main_exact_rect(&test, "Restore Default Settings").expect("the restore button");
+        let first = main_exact_rect(&test, "Restore Default Settings").expect("the restore button");
         click_at(&mut test, first.center());
         test.frame(Vec::new());
         let confirm =
@@ -9778,7 +10186,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             settings.video.auto_download_shot_videos,
             "Replay page reset"
         );
-        assert!(settings.putting.only_launch_when_putting, "Putting page reset");
+        assert!(
+            settings.putting.only_launch_when_putting,
+            "Putting page reset"
+        );
         assert!(
             !main_shows(&test, "changed from default"),
             "the count is gone with the changes"
@@ -9796,12 +10207,32 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         test.resize(1280.0, 1400.0);
         let pages: [(&str, &[&str]); 10] = [
             ("Appearance", &["Theme", "Home page", "Window & layout"]),
-            ("General", &["Updates", "Startup & tray", "Settings file", "Phone remote"]),
+            (
+                "General",
+                &["Updates", "Startup & tray", "Settings file", "Phone remote"],
+            ),
             ("Simulator", &["Connection", "Connector relay", "Launching"]),
-            ("Launch Monitor", &["Device", "Connection", "Wi-Fi Setup", "Third-Party Authorization"]),
+            (
+                "Launch Monitor",
+                &[
+                    "Device",
+                    "Connection",
+                    "Wi-Fi Setup",
+                    "Third-Party Authorization",
+                ],
+            ),
             ("Webcam Putting", &["Webcam Putting"]),
             ("Shots & Storage", &["Saving & keeping shots"]),
-            ("Replay & Videos", &["Replay window", "Popup", "Overlays", "Shot Videos", "Video hardware"]),
+            (
+                "Replay & Videos",
+                &[
+                    "Replay window",
+                    "Popup",
+                    "Overlays",
+                    "Shot Videos",
+                    "Video hardware",
+                ],
+            ),
             ("Last Shot Window", &["Last Shot window"]),
             ("Phone & Tablet", &["Phone & tablet page"]),
             ("Diagnostics", &["Log file", "Tools"]),
@@ -9823,13 +10254,17 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             };
             for card in cards {
                 assert!(
-                    texts.iter().any(|d| d.text == *card && d.rect.min.x > 220.0),
+                    texts
+                        .iter()
+                        .any(|d| d.text == *card && d.rect.min.x > 220.0),
                     "{entry}: the card {card:?} is drawn"
                 );
             }
             // The header names the page.
             assert!(
-                texts.iter().any(|d| d.text == entry && d.rect.min.x > 220.0),
+                texts
+                    .iter()
+                    .any(|d| d.text == entry && d.rect.min.x > 220.0),
                 "{entry}: the page header"
             );
         }
@@ -9853,13 +10288,24 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         test.draw();
         let row = main_exact_rect(&test, "Split Packets for Infinite Tees")
             .expect("the popup shows a switch per packet");
-        assert!(!test.ctx.get_settings().open_connect.split_packets_by_simulator.infinite_tees);
+        assert!(
+            !test
+                .ctx
+                .get_settings()
+                .open_connect
+                .split_packets_by_simulator
+                .infinite_tees
+        );
         click_at(&mut test, row.center());
         for _ in 0..3 {
             test.draw();
         }
         assert!(
-            test.ctx.get_settings().open_connect.split_packets_by_simulator.infinite_tees,
+            test.ctx
+                .get_settings()
+                .open_connect
+                .split_packets_by_simulator
+                .infinite_tees,
             "the switch saved"
         );
         assert!(main_exact_rect(&test, "Wait for Club Path").is_some());
@@ -9872,7 +10318,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         }]);
         test.draw();
         test.draw();
-        assert!(main_exact_rect(&test, "Split Packets for Infinite Tees").is_none(), "closed");
+        assert!(
+            main_exact_rect(&test, "Split Packets for Infinite Tees").is_none(),
+            "closed"
+        );
     }
 
     /// Bluetooth only folds the Wi-Fi card; a click on its title opens it.
@@ -9887,11 +10336,17 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         test.app.settings_draft = test.ctx.get_settings();
         settings::show_page(&test.egui_ctx, settings::Page::LaunchMonitor);
         test.resize(1280.0, 1600.0);
-        assert!(main_exact_rect(&test, "Scan for Networks").is_none(), "folded");
+        assert!(
+            main_exact_rect(&test, "Scan for Networks").is_none(),
+            "folded"
+        );
         let title = main_exact_rect(&test, "Wi-Fi Setup").expect("the card title stays");
         click_at(&mut test, title.center());
         test.draw();
-        assert!(main_exact_rect(&test, "Scan for Networks").is_some(), "opened");
+        assert!(
+            main_exact_rect(&test, "Scan for Networks").is_some(),
+            "opened"
+        );
         // The Shot Videos (alignment) card is folded on its page too.
         settings::show_page(&test.egui_ctx, settings::Page::Replay);
         test.resize(1280.0, 1600.0);
@@ -9925,7 +10380,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 problems.push(format!("{what}: block {rect:?} outside {window:?}"));
             }
         }
-        for Drawn { text, rect, clip, .. } in &texts {
+        for Drawn {
+            text, rect, clip, ..
+        } in &texts
+        {
             let clip = clip.intersect(window);
             if rect.y_range().intersects(clip.y_range())
                 && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0)
@@ -9960,7 +10418,11 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                     test.resize(w, h);
                     let what = format!("{layout:?} {} {w}x{h}", page.title());
                     // The layouts' own panels reach the window edge by design.
-                    let margin = if layout == crate::settings::UiLayout::Classic { 12.0 } else { 0.0 };
+                    let margin = if layout == crate::settings::UiLayout::Classic {
+                        12.0
+                    } else {
+                        0.0
+                    };
                     problems.extend(settings_fit_problems(&test, &what, margin));
                     let (_, texts) = test.window(MAIN);
                     assert!(
@@ -9970,7 +10432,12 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 }
             }
         }
-        let shown = problems.iter().take(20).cloned().collect::<Vec<_>>().join("\n");
+        let shown = problems
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(problems.is_empty(), "{} cut off:\n{shown}", problems.len());
     }
 
@@ -10026,16 +10493,24 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             test.resize(w, h);
             let rects = crate::ui::last_shot_window::last_area_rects();
             let slots: Vec<usize> = rects.iter().map(|(slot, _)| *slot).collect();
-            assert!(slots.contains(&0) && slots.contains(&1), "{w}x{h}: {slots:?}");
+            assert!(
+                slots.contains(&0) && slots.contains(&1),
+                "{w}x{h}: {slots:?}"
+            );
             let (size, drawn) = test.window("Last Shot ·");
             let big = rects.iter().find(|(slot, _)| *slot == 0).unwrap().1;
             let grid = rects.iter().find(|(slot, _)| *slot == 1).unwrap().1;
-            assert!(big.max.x <= size.x && grid.max.x <= size.x, "{w}x{h}: inside");
+            assert!(
+                big.max.x <= size.x && grid.max.x <= size.x,
+                "{w}x{h}: inside"
+            );
             assert!(!big.intersects(grid), "{w}x{h}: the two areas overlap");
             // The big card shows the picked headline: Carry in its
             // rectangle, under the label the Values list gives it.
             assert!(
-                drawn.iter().any(|d| d.text == "Carry (LM)" && big.contains_rect(d.rect)),
+                drawn
+                    .iter()
+                    .any(|d| d.text == "Carry (LM)" && big.contains_rect(d.rect)),
                 "{w}x{h}: Carry in the big stats {big:?}"
             );
             // The grid draws inside its rectangle (axis labels or dots).
@@ -10086,9 +10561,15 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                     }
                 }
                 // The headline is drawn inside the big card.
-                let big = areas.iter().find(|(k, _)| *k == LastShotArea::BigStats).unwrap().1;
+                let big = areas
+                    .iter()
+                    .find(|(k, _)| *k == LastShotArea::BigStats)
+                    .unwrap()
+                    .1;
                 assert!(
-                    texts.iter().any(|d| d.text == "Carry (LM)" && big.contains_rect(d.rect)),
+                    texts
+                        .iter()
+                        .any(|d| d.text == "Carry (LM)" && big.contains_rect(d.rect)),
                     "{layout:?} {w}x{h}: Carry in the big card"
                 );
             }
@@ -10118,7 +10599,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             let button = main_exact_rect(&test, "Customize").expect("the Customize button");
             click_at(&mut test, button.center());
             test.draw();
-            assert!(main_exact_rect(&test, "Place of each area").is_some(), "{layout:?}: panel");
+            assert!(
+                main_exact_rect(&test, "Place of each area").is_some(),
+                "{layout:?}: panel"
+            );
             // The Rows thumbnail (never any layout's default).
             let thumbs = crate::ui::last_shot_window::customize::last_thumb_rects();
             let rows = thumbs
@@ -10178,7 +10662,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             ConnectionMode::NativeWifi,
             ConnectionMode::Usb,
         ] {
-            test.ctx.update_settings(|s| s.monitors.mlm2pro.connection_mode = mode);
+            test.ctx
+                .update_settings(|s| s.monitors.mlm2pro.connection_mode = mode);
             test.app.settings_draft.monitors.mlm2pro.connection_mode = mode;
             for page in settings::Page::ALL {
                 settings::show_page(&test.egui_ctx, page);
@@ -10243,7 +10728,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                     problems.push(format!("block {rect:?} outside {window:?}"));
                 }
             }
-            for Drawn { text, rect, clip, .. } in &texts {
+            for Drawn {
+                text, rect, clip, ..
+            } in &texts
+            {
                 let clip = clip.intersect(window);
                 if rect.y_range().intersects(clip.y_range())
                     && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0)
@@ -10375,10 +10863,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 }
                 let drawn = test.window(MAIN).0;
                 test.frame(vec![
-                    egui::Event::PointerMoved(egui::pos2(
-                        drawn.x / 2.0,
-                        drawn.y / 2.0,
-                    )),
+                    egui::Event::PointerMoved(egui::pos2(drawn.x / 2.0, drawn.y / 2.0)),
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(0.0, -120.0),
@@ -10402,10 +10887,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 }
             }
             for Drawn {
-                text,
-                rect,
-                clip,
-                ..
+                text, rect, clip, ..
             } in &texts
             {
                 let clip = clip.intersect(window);
@@ -10491,7 +10973,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 problems.push(format!("block {rect:?} outside {window:?}"));
             }
         }
-        for Drawn { text, rect, clip, .. } in &texts {
+        for Drawn {
+            text, rect, clip, ..
+        } in &texts
+        {
             let clip = clip.intersect(window);
             if rect.y_range().intersects(clip.y_range())
                 && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0)
@@ -10559,7 +11044,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 let (size, texts) = test.window(MAIN);
                 assert!(texts.iter().any(|t| t.text == expected), "no {expected}");
                 let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-                for Drawn { text, rect, clip, .. } in &texts {
+                for Drawn {
+                    text, rect, clip, ..
+                } in &texts
+                {
                     let clip = clip.intersect(window);
                     assert!(
                         !rect.y_range().intersects(clip.y_range())
@@ -10630,19 +11118,14 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 if texts.iter().any(|t| t.text == "Shot") {
                     break;
                 }
-                test.frame(
-                    vec![
-                        egui::Event::PointerMoved(egui::pos2(
-                            drawn.x / 2.0,
-                            drawn.y / 2.0,
-                        )),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: egui::vec2(0.0, -120.0),
-                            modifiers: egui::Modifiers::default(),
-                        },
-                    ],
-                );
+                test.frame(vec![
+                    egui::Event::PointerMoved(egui::pos2(drawn.x / 2.0, drawn.y / 2.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -120.0),
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]);
                 texts = test.window(MAIN).1;
             }
             let (size, texts) = test.window(MAIN);
@@ -10760,7 +11243,11 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                     .rect
             };
             let count = if filtering { "1 of 2" } else { "2 of 2" };
-            let show = if filtering { "Show: Putts" } else { "Show: All" };
+            let show = if filtering {
+                "Show: Putts"
+            } else {
+                "Show: All"
+            };
             for needle in ["Club: All", show, "Advanced", count] {
                 let rect = at(needle);
                 assert!(
@@ -10865,11 +11352,16 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             "the filters take their own row when there is no room"
         );
         // And nothing leaves the window: the header's widgets all stay inside.
-        let size = ["Club: 7I", "Show: Full swings", "Clear filters", "Load session..."]
-            .iter()
-            .filter_map(|needle| texts.iter().find(|t| t.text == *needle))
-            .map(|t| t.rect.max.x)
-            .fold(0.0, f32::max);
+        let size = [
+            "Club: 7I",
+            "Show: Full swings",
+            "Clear filters",
+            "Load session...",
+        ]
+        .iter()
+        .filter_map(|needle| texts.iter().find(|t| t.text == *needle))
+        .map(|t| t.rect.max.x)
+        .fold(0.0, f32::max);
         assert!(size <= 960.0, "a header widget leaves the window at {size}");
     }
 
@@ -10943,8 +11435,17 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 })
                 .count()
         };
-        assert_eq!(customize_on_row(&test), 1, "Customize on the row, left of the hamburger");
-        let total = |test: &WindowTest| main_texts(test).iter().filter(|t| *t == "Customize").count();
+        assert_eq!(
+            customize_on_row(&test),
+            1,
+            "Customize on the row, left of the hamburger"
+        );
+        let total = |test: &WindowTest| {
+            main_texts(test)
+                .iter()
+                .filter(|t| *t == "Customize")
+                .count()
+        };
         let before = total(&test);
         test.open_shot_menu();
         assert_eq!(total(&test), before, "the menu does not carry Customize");
@@ -11083,11 +11584,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
 
     /// The texts of the main window, as one string.
     fn main_texts(test: &WindowTest) -> Vec<String> {
-        test.window(MAIN)
-            .1
-            .iter()
-            .map(|t| t.text.clone())
-            .collect()
+        test.window(MAIN).1.iter().map(|t| t.text.clone()).collect()
     }
 
     /// Whether the main window shows `needle`, anywhere.
@@ -11162,7 +11659,11 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             (crate::state::Tournament::Locked, true),
             (crate::state::Tournament::Off, false),
         ];
-        let render = |name: &str, phase: crate::state::SimulatorPhase, (tournament, relay): (crate::state::Tournament, bool), w: f32, h: f32| {
+        let render = |name: &str,
+                      phase: crate::state::SimulatorPhase,
+                      (tournament, relay): (crate::state::Tournament, bool),
+                      w: f32,
+                      h: f32| {
             let mut test = WindowTest::new(name);
             test.ctx.update_ui(|ui| {
                 // The driver's own words stay in the hover, never the banner.
@@ -11384,7 +11885,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         };
 
         // Idle: the combo shows the live choice; a pick saves at once.
-        assert!(click_text(&mut test, "Auto").is_some(), "the combo is drawn");
+        assert!(
+            click_text(&mut test, "Auto").is_some(),
+            "the combo is drawn"
+        );
         // The open list carries the choices; pick Muni Golf.
         assert!(
             click_text(&mut test, "Muni Golf").is_some(),
@@ -11478,7 +11982,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 crate::launch_monitor::LaunchMonitorKind::Sgo,
                 crate::launch_monitor::LaunchMonitorKind::Mlm2xPro,
             ] {
-                test.ctx.update_settings(|s| s.monitors.active_monitor = kind);
+                test.ctx
+                    .update_settings(|s| s.monitors.active_monitor = kind);
                 // The XPRO over the V3 LAN link: the state the LAN
                 // connection adds must not grow the card's grid either.
                 {
@@ -11488,135 +11993,127 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                             kind == crate::launch_monitor::LaunchMonitorKind::Mlm2xPro;
                     });
                 }
-            for width in [960.0, 1100.0, 1280.0, 1600.0, 1920.0] {
-                for height in [560.0, 720.0] {
-                    for phase in phases {
-                        test.ctx.update_ui(|ui| {
-                            ui.simulator_link = crate::state::SimulatorLink {
-                                phase,
-                                label: String::new(),
-                            };
-                            ui.simulator = (phase == SimulatorPhase::Connected).then(|| {
-                                crate::open_connect::SimulatorTarget {
-                                    simulator: crate::open_connect::FoundSimulator::GsPro,
-                                    label: "TestSim".into(),
-                                    addr: "127.0.0.1".into(),
-                                    port: 1500,
-                                    owner_pid: 0,
-                                }
+                for width in [960.0, 1100.0, 1280.0, 1600.0, 1920.0] {
+                    for height in [560.0, 720.0] {
+                        for phase in phases {
+                            test.ctx.update_ui(|ui| {
+                                ui.simulator_link = crate::state::SimulatorLink {
+                                    phase,
+                                    label: String::new(),
+                                };
+                                ui.simulator = (phase == SimulatorPhase::Connected).then(|| {
+                                    crate::open_connect::SimulatorTarget {
+                                        simulator: crate::open_connect::FoundSimulator::GsPro,
+                                        label: "TestSim".into(),
+                                        addr: "127.0.0.1".into(),
+                                        port: 1500,
+                                        owner_pid: 0,
+                                    }
+                                });
+                                ui.gspro_status = LONG_STATUS.into();
                             });
-                            ui.gspro_status = LONG_STATUS.into();
-                        });
-                        crate::ui::home::HOME_CARDS.with(|c| c.borrow_mut().clear());
-                        crate::ui::home::HOME_ROWS.with(|r| r.borrow_mut().clear());
-                        crate::ui::home::HOME_CHOICE.with(|c| c.borrow_mut().clear());
-                        crate::ui::home::HOME_AUTO_BTN.with(|c| c.borrow_mut().clear());
-                        test.resize(width, height);
-                        let where_ = format!("{width}x{height} {phase:?} dark={dark}");
-                        let cards =
-                            crate::ui::home::HOME_CARDS.with(|c| c.borrow().clone());
-                        let rows = crate::ui::home::HOME_ROWS.with(|r| r.borrow().clone());
-                        let choice =
-                            crate::ui::home::HOME_CHOICE.with(|c| c.borrow().clone());
+                            crate::ui::home::HOME_CARDS.with(|c| c.borrow_mut().clear());
+                            crate::ui::home::HOME_ROWS.with(|r| r.borrow_mut().clear());
+                            crate::ui::home::HOME_CHOICE.with(|c| c.borrow_mut().clear());
+                            crate::ui::home::HOME_AUTO_BTN.with(|c| c.borrow_mut().clear());
+                            test.resize(width, height);
+                            let where_ = format!("{width}x{height} {phase:?} dark={dark}");
+                            let cards = crate::ui::home::HOME_CARDS.with(|c| c.borrow().clone());
+                            let rows = crate::ui::home::HOME_ROWS.with(|r| r.borrow().clone());
+                            let choice = crate::ui::home::HOME_CHOICE.with(|c| c.borrow().clone());
 
-                        // No card has more than two rows of controls.
-                        for name in ["simulator", "monitor", "putting"] {
-                            let count =
-                                rows.iter().filter(|(c, _, _, _)| *c == name).count();
-                            assert!(
-                                count <= 2,
-                                "{where_}: the {name} card laid out {count} control rows"
-                            );
-                        }
-
-                        // The fixed grids, empty cells included: Simulator
-                        // 2x2, launch monitor 2x3, Putting 2x2 — in every
-                        // phase and for every monitor kind.
-                        let grid = |name: &str| -> Vec<usize> {
-                            rows.iter()
-                                .filter(|(c, _, _, _)| *c == name)
-                                .map(|(_, _, _, cols)| *cols)
-                                .collect()
-                        };
-                        for (name, want) in [
-                            ("simulator", vec![2, 2]),
-                            ("monitor", vec![3, 3]),
-                            ("putting", vec![2, 2]),
-                        ] {
-                            assert_eq!(
-                                grid(name),
-                                want,
-                                "{where_}: the {name} card's grid is not {want:?}"
-                            );
-                        }
-
-                        // The three cards are in line: same top, bottom and
-                        // height, and the same width side by side.
-                        assert_eq!(cards.len(), 3, "{where_}: {cards:?}");
-                        let tops: Vec<f32> =
-                            cards.iter().map(|(_, r)| r.min.y).collect();
-                        let bottoms: Vec<f32> =
-                            cards.iter().map(|(_, r)| r.max.y).collect();
-                        let widths: Vec<f32> =
-                            cards.iter().map(|(_, r)| r.width()).collect();
-                        for (what, vals) in [
-                            ("top", tops),
-                            ("bottom", bottoms),
-                            ("width", widths),
-                        ] {
-                            let first = vals[0];
-                            for v in vals.iter().skip(1) {
+                            // No card has more than two rows of controls.
+                            for name in ["simulator", "monitor", "putting"] {
+                                let count = rows.iter().filter(|(c, _, _, _)| *c == name).count();
                                 assert!(
-                                    (v - first).abs() < 1.0,
-                                    "{where_}: the cards' {what} differ: {vals:?}"
+                                    count <= 2,
+                                    "{where_}: the {name} card laid out {count} control rows"
                                 );
                             }
-                        }
 
-                        // The choice shares the phase row: its combo sits
-                        // inside the simulator card's first control row.
-                        let sim_rows: Vec<(f32, f32)> = rows
-                            .iter()
-                            .filter(|(c, _, _, _)| *c == "simulator")
-                            .map(|(_, top, bottom, _)| (*top, *bottom))
-                            .collect();
-                        assert!(!sim_rows.is_empty(), "{where_}: no rows noted");
-                        assert!(
-                            choice.len() <= 1,
-                            "{where_}: the choice drawn more than once: {choice:?}"
-                        );
-                        if let Some((c, label, hover)) = choice.first() {
-                            // The menu carries the connected simulator's
-                            // name, its port on the hover, once connected —
-                            // and the setting's label otherwise.
-                            if phase == SimulatorPhase::Connected {
-                                assert_eq!(label, "TestSim", "{where_}");
-                                assert!(
-                                    hover.contains("1500"),
-                                    "{where_}: the menu's hover has no port: {hover}"
-                                );
-                            } else {
+                            // The fixed grids, empty cells included: Simulator
+                            // 2x2, launch monitor 2x3, Putting 2x2 — in every
+                            // phase and for every monitor kind.
+                            let grid = |name: &str| -> Vec<usize> {
+                                rows.iter()
+                                    .filter(|(c, _, _, _)| *c == name)
+                                    .map(|(_, _, _, cols)| *cols)
+                                    .collect()
+                            };
+                            for (name, want) in [
+                                ("simulator", vec![2, 2]),
+                                ("monitor", vec![3, 3]),
+                                ("putting", vec![2, 2]),
+                            ] {
                                 assert_eq!(
-                                    label, "Auto",
-                                    "{where_}: the menu shows {label:?}, not the choice"
+                                    grid(name),
+                                    want,
+                                    "{where_}: the {name} card's grid is not {want:?}"
                                 );
                             }
-                            let y = c.center().y;
+
+                            // The three cards are in line: same top, bottom and
+                            // height, and the same width side by side.
+                            assert_eq!(cards.len(), 3, "{where_}: {cards:?}");
+                            let tops: Vec<f32> = cards.iter().map(|(_, r)| r.min.y).collect();
+                            let bottoms: Vec<f32> = cards.iter().map(|(_, r)| r.max.y).collect();
+                            let widths: Vec<f32> = cards.iter().map(|(_, r)| r.width()).collect();
+                            for (what, vals) in
+                                [("top", tops), ("bottom", bottoms), ("width", widths)]
+                            {
+                                let first = vals[0];
+                                for v in vals.iter().skip(1) {
+                                    assert!(
+                                        (v - first).abs() < 1.0,
+                                        "{where_}: the cards' {what} differ: {vals:?}"
+                                    );
+                                }
+                            }
+
+                            // The choice shares the phase row: its combo sits
+                            // inside the simulator card's first control row.
+                            let sim_rows: Vec<(f32, f32)> = rows
+                                .iter()
+                                .filter(|(c, _, _, _)| *c == "simulator")
+                                .map(|(_, top, bottom, _)| (*top, *bottom))
+                                .collect();
+                            assert!(!sim_rows.is_empty(), "{where_}: no rows noted");
                             assert!(
-                                y >= sim_rows[0].0 - 1.0 && y <= sim_rows[0].1 + 1.0,
-                                "{where_}: the choice is not in the first control \
+                                choice.len() <= 1,
+                                "{where_}: the choice drawn more than once: {choice:?}"
+                            );
+                            if let Some((c, label, hover)) = choice.first() {
+                                // The menu carries the connected simulator's
+                                // name, its port on the hover, once connected —
+                                // and the setting's label otherwise.
+                                if phase == SimulatorPhase::Connected {
+                                    assert_eq!(label, "TestSim", "{where_}");
+                                    assert!(
+                                        hover.contains("1500"),
+                                        "{where_}: the menu's hover has no port: {hover}"
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        label, "Auto",
+                                        "{where_}: the menu shows {label:?}, not the choice"
+                                    );
+                                }
+                                let y = c.center().y;
+                                assert!(
+                                    y >= sim_rows[0].0 - 1.0 && y <= sim_rows[0].1 + 1.0,
+                                    "{where_}: the choice is not in the first control \
                                  row: combo {c:?} rows {sim_rows:?}"
-                            );
-                            // The choice wears the button's footprint: the
-                            // same height as every other button in the card.
-                            assert!(
-                                (c.height() - 36.0).abs() < 0.5,
-                                "{where_}: the choice is {c:?}, not button-high"
-                            );
+                                );
+                                // The choice wears the button's footprint: the
+                                // same height as every other button in the card.
+                                assert!(
+                                    (c.height() - 36.0).abs() < 0.5,
+                                    "{where_}: the choice is {c:?}, not button-high"
+                                );
+                            }
                         }
                     }
                 }
-            }
             }
         }
 
@@ -11697,9 +12194,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         // Every level fits the tall windows.
         for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
             for level in LastShotLevel::ALL {
-                test.ctx.update_settings(|s| {
-                    s.home_panels.last_shot_panel.level = Some(level)
-                });
+                test.ctx
+                    .update_settings(|s| s.home_panels.last_shot_panel.level = Some(level));
                 fits(&mut test, w, h, &format!("{w}x{h} {level:?}"));
             }
         }
@@ -11761,8 +12257,9 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         // A wheel over the table's own rows scrolls them inside the card; the
         // page (the title) stays put. The wheel lands on a drawn row, so it
         // is inside the table's scrolling body.
-        let shot_card =
-            crate::ui::home::HOME_SHOT_CARD.with(|c| *c.borrow()).expect("the card");
+        let shot_card = crate::ui::home::HOME_SHOT_CARD
+            .with(|c| *c.borrow())
+            .expect("the card");
         let (_, texts) = test.window(MAIN);
         let row = club_rows(&texts)
             .last()
@@ -11893,10 +12390,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 .any(|c| matches!(c, BackendCommand::SendTestShot)),
             "a click sends the shot: {sent:?}"
         );
-        assert!(
-            !test.app.show_advanced_test_shot,
-            "a click opens nothing"
-        );
+        assert!(!test.app.show_advanced_test_shot, "a click opens nothing");
         // A secondary click opens no dialog and sends nothing.
         test.frame(vec![
             egui::Event::PointerMoved(pos),
@@ -11910,7 +12404,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         );
         let sent = test.drain_cmds();
         assert!(
-            !sent.iter()
+            !sent
+                .iter()
                 .any(|c| matches!(c, BackendCommand::SendTestShot)),
             "a secondary click sends nothing: {sent:?}"
         );
@@ -11935,21 +12430,17 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 .map(|d| d.rect.center())
                 .expect("the test shot button")
         };
-        let down = || {
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::default(),
-            }
+        let down = || egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
         };
-        let up = || {
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::default(),
-            }
+        let up = || egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
         };
         // A short press: one shot, as a click does.
         test.frame(vec![egui::Event::PointerMoved(pos), down()]);
@@ -11967,8 +12458,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         // A long press: the dialog opens while still held, and letting go
         // sends nothing on top of it.
         test.frame(vec![egui::Event::PointerMoved(pos), down()]);
-        let deadline =
-            std::time::Instant::now() + crate::ui::home::ADVANCED_TEST_SHOT_HOLD;
+        let deadline = std::time::Instant::now() + crate::ui::home::ADVANCED_TEST_SHOT_HOLD;
         // egui's kittest path keeps the press in memory but recomputes the
         // pointer's down state per frame, so the held button re-asserts its
         // press every frame, as a wiggling mouse does in the real app.
@@ -11992,7 +12482,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         test.frame(Vec::new());
         let sent = test.drain_cmds();
         assert!(
-            !sent.iter()
+            !sent
+                .iter()
                 .any(|c| matches!(c, BackendCommand::SendTestShot)),
             "letting go after the dialog sends nothing: {sent:?}"
         );
@@ -12093,13 +12584,21 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
             .expect("status is on");
             message.json.contains("LaunchMonitorBallDetected")
         };
-        assert!(test.ctx.get_settings().open_connect.open_api_status, "on by default");
+        assert!(
+            test.ctx.get_settings().open_connect.open_api_status,
+            "on by default"
+        );
         assert!(!has_ball_key(&test), "the ball key is off by default");
         let pos = find(&test, "Include ball detected").expect("the checkbox is on the page");
         let status = find(&test, "OpenAPI Status").expect("OpenAPI Status is on the page");
         assert!(pos.y > status.y, "under OpenAPI Status");
         click(&mut test, pos);
-        assert!(test.ctx.get_settings().open_connect.open_api_include_ball_detected);
+        assert!(
+            test.ctx
+                .get_settings()
+                .open_connect
+                .open_api_include_ball_detected
+        );
         assert!(has_ball_key(&test), "on: ready and the ball key");
         click(&mut test, pos);
         assert!(!has_ball_key(&test), "off: ready only, never the ball key");
@@ -12107,7 +12606,13 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         click(&mut test, status);
         assert!(!test.ctx.get_settings().open_connect.open_api_status);
         click(&mut test, pos);
-        assert!(!test.ctx.get_settings().open_connect.open_api_include_ball_detected);
+        assert!(
+            !test
+                .ctx
+                .get_settings()
+                .open_connect
+                .open_api_include_ball_detected
+        );
     }
 
     /// The "Keep the unit's shot zip files" checkbox sits on the
@@ -12286,17 +12791,17 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         let shot = details_shot("details-shot", at);
         crate::shot_store::save_shot(&test.ctx.shots_dir(), &shot).unwrap();
         test.ctx.load_shot_store();
-        test.app.shot_details_window =
-            Some(shot_details_window::ShotDetailsWindow::new("details-shot".into()));
-        for (width, height) in [
-            (640.0, 480.0),
-            (1280.0, 720.0),
-            (1920.0, 1080.0),
-        ] {
+        test.app.shot_details_window = Some(shot_details_window::ShotDetailsWindow::new(
+            "details-shot".into(),
+        ));
+        for (width, height) in [(640.0, 480.0), (1280.0, 720.0), (1920.0, 1080.0)] {
             test.resize(width, height);
             test.frame(Vec::new());
             let (size, texts) = test.window("Shot details");
-            assert!(size.x >= 640.0 && size.y >= 480.0, "{size:?} at {width}x{height}");
+            assert!(
+                size.x >= 640.0 && size.y >= 480.0,
+                "{size:?} at {width}x{height}"
+            );
             assert!(size.x <= 1920.0 && size.y <= 1080.0, "{size:?}");
             for t in &texts {
                 assert!(
@@ -12338,9 +12843,17 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                         }
                         test.app.putting_window_state.settings_visible = true;
                         test.resize(width, height);
-                        let title = if inline { MAIN } else { "MLM2PRO Putting Tracker" };
+                        let title = if inline {
+                            MAIN
+                        } else {
+                            "MLM2PRO Putting Tracker"
+                        };
                         // The header's two buttons set every section at once.
-                        let label = if expanded { "Expand All" } else { "Collapse All" };
+                        let label = if expanded {
+                            "Expand All"
+                        } else {
+                            "Collapse All"
+                        };
                         for _ in 0..2 {
                             let pos = test
                                 .window(title)
@@ -12398,8 +12911,9 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         let shot = details_shot("details-shot", at);
         crate::shot_store::save_shot(&test.ctx.shots_dir(), &shot).unwrap();
         test.ctx.load_shot_store();
-        test.app.shot_details_window =
-            Some(shot_details_window::ShotDetailsWindow::new("details-shot".into()));
+        test.app.shot_details_window = Some(shot_details_window::ShotDetailsWindow::new(
+            "details-shot".into(),
+        ));
         test.resize(1280.0, 720.0);
         test.frame(Vec::new());
         test.frame(Vec::new());
@@ -12546,7 +13060,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         assert!(main_shows(&test, "Test shots are off in Tournament Mode"));
 
         // Off: the buttons come back.
-        test.ctx.update_settings(|s| s.open_connect.tournament_mode = false);
+        test.ctx
+            .update_settings(|s| s.open_connect.tournament_mode = false);
         test.ctx.refresh_tournament();
         test.resize(1280.0, 720.0);
         assert!(main_shows(&test, "Send Test Shot"));
@@ -12562,7 +13077,8 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         let mut test = WindowTest::new("test-shots-pureplay");
         test.resize(1280.0, 720.0);
         // Tournament Mode off: without Pureplay the buttons are normal.
-        test.ctx.update_settings(|s| s.open_connect.tournament_mode = false);
+        test.ctx
+            .update_settings(|s| s.open_connect.tournament_mode = false);
         test.ctx.refresh_tournament();
         test.resize(1280.0, 720.0);
         assert!(main_shows(&test, "Send Test Shot"));
@@ -12715,7 +13231,9 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         test.failures.set(u32::MAX);
         test.draw();
         let app = &test.app;
-        assert!(app.tester.is_none() && !app.show_putting_window && !app.monitor_panel.replays_open());
+        assert!(
+            app.tester.is_none() && !app.show_putting_window && !app.monitor_panel.replays_open()
+        );
         assert!(app.sessions_window.is_none() && !app.show_debug_console);
         assert!(!app.putting_tracker.is_running(), "camera released");
     }
@@ -12754,7 +13272,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
 
     #[test]
     fn putting_card_hides_connect_disconnect_for_native_putting() {
-        fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, egui::Rect)>) {
+        fn collect_texts(
+            shapes: &[egui::epaint::ClippedShape],
+            out: &mut Vec<(String, egui::Rect)>,
+        ) {
             for cs in shapes {
                 match &cs.shape {
                     egui::Shape::Text(t) => {
@@ -12807,7 +13328,9 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
 
         let texts = run(&mut app, Vec::new());
         assert!(
-            !texts.iter().any(|(t, _)| t == "Connect" || t == "Disconnect"),
+            !texts
+                .iter()
+                .any(|(t, _)| t == "Connect" || t == "Disconnect"),
             "native putting hides Connect/Disconnect: {texts:?}"
         );
 
@@ -12839,7 +13362,10 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
                 saw_enable = true;
             }
         }
-        assert!(saw_enable, "clicking Connect sends BackendCommand::PuttingEnable");
+        assert!(
+            saw_enable,
+            "clicking Connect sends BackendCommand::PuttingEnable"
+        );
     }
 
     #[test]
@@ -12864,11 +13390,7 @@ fn the_last_shot_panel_customize_toggles_number_and_result_everywhere() {
         );
     }
 
-    fn assert_flush_caption_buttons(
-        rects: [egui::Rect; 3],
-        window_width: f32,
-        label: &str,
-    ) {
+    fn assert_flush_caption_buttons(rects: [egui::Rect; 3], window_width: f32, label: &str) {
         let [min_r, max_r, close_r] = rects;
         let w = window_chrome::CAPTION_BUTTON_WIDTH;
         let h = window_chrome::CAPTION_BAR_HEIGHT;

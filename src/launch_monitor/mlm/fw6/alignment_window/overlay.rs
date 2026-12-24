@@ -327,8 +327,7 @@ mod tests {
             match &off_shapes[0] {
                 egui::Shape::LineSegment { points, .. } => {
                     assert!(
-                        (points[0].x - golden).abs() < 1e-3
-                            && (points[1].x - golden).abs() < 1e-3,
+                        (points[0].x - golden).abs() < 1e-3 && (points[1].x - golden).abs() < 1e-3,
                         "{label} off: centre line at {points:?}, expected {golden}"
                     );
                     assert!(

@@ -231,11 +231,7 @@ const RECENT_FRAME_CAP: usize = 30;
 /// gate goes stale and nothing more is kept, and a push that slipped in
 /// before the stop is wiped by the stop path's clear — so a stopped or
 /// replaced session can never leave frames behind.
-fn push_recent_frame(
-    buf: &Mutex<VecDeque<Buffer>>,
-    image: Buffer,
-    gate: &SessionGate,
-) {
+fn push_recent_frame(buf: &Mutex<VecDeque<Buffer>>, image: Buffer, gate: &SessionGate) {
     let mut recent = lock_unpoisoned(buf);
     if !gate.active() {
         return;
@@ -716,6 +712,41 @@ impl Rate {
     }
 }
 
+/// Decides which camera frames get processed when the user limits the
+/// processing rate. Works on the frames' capture times, so it is right at any
+/// camera rate: a slow camera loses nothing, a fast one is thinned out evenly.
+#[derive(Default)]
+pub(super) struct FrameLimiter {
+    /// When the next kept frame is due.
+    due: Option<Instant>,
+}
+
+impl FrameLimiter {
+    /// Whether the frame captured at `at` is processed. `limit` is the most
+    /// frames a second, `None` for no limit.
+    pub(super) fn keep(&mut self, at: Instant, limit: Option<u32>) -> bool {
+        let Some(limit) = limit.filter(|l| *l > 0) else {
+            self.due = None;
+            return true;
+        };
+        let period = Duration::from_secs_f64(1.0 / limit as f64);
+        // A frame a little early still counts: camera timing jitters, and a
+        // camera running at the limit must not lose every other frame.
+        let slack = period / 8;
+        let due = *self.due.get_or_insert(at);
+        if at + slack < due {
+            return false;
+        }
+        // Keeps the rhythm; after a gap (slower camera, pause) starts over.
+        self.due = Some(if at.saturating_duration_since(due) >= period {
+            at + period
+        } else {
+            due + period
+        });
+        true
+    }
+}
+
 /// The frame rate a putt reports: the camera's own measured rate (the frames
 /// it delivered in the last second, rounded) when the counter has samples,
 /// else the configured one. The setting is 0 for automatic, so reporting the
@@ -724,6 +755,8 @@ fn logged_camera_fps(measured_per_second: f32, configured: u32) -> u32 {
     let measured = measured_per_second.round();
     if measured >= 1.0 {
         measured as u32
+    } else if configured == super::UNLIMITED_FPS {
+        0
     } else {
         configured
     }
@@ -789,6 +822,7 @@ fn read_camera(
     let mut camera: Option<OpenCamera> = None;
     let mut opened_for = None;
     let mut last_preview: Option<Instant> = None;
+    let mut limiter = FrameLimiter::default();
     // The camera was opened and its first frame has not arrived yet.
     let mut starting = false;
     while gate.active() {
@@ -842,6 +876,21 @@ fn read_camera(
             }
         }
         let at = Instant::now();
+        // A frame over the processing limit is only kept for the replay: it is
+        // never decoded, and the putt tracker never sees it.
+        if !limiter.keep(at, cfg.processing_limit()) {
+            if frames
+                .send(Captured {
+                    image,
+                    at,
+                    analysis: None,
+                })
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         let preview = last_preview.is_none_or(|t| at.duration_since(t) >= PREVIEW_INTERVAL);
         let (reply, analysis) = mpsc::sync_channel(1);
         let job = Job {
@@ -1103,6 +1152,75 @@ mod tests {
 
     /// The putt reports the camera's measured rate, not the configured one:
     /// automatic (0) must not log 0 forever, and a real 59.94 reads as 60.
+    /// Kept frames per second of a camera at `camera_fps` for `seconds`.
+    fn kept_per_second(camera_fps: u32, limit: Option<u32>, seconds: u32) -> f64 {
+        let start = Instant::now();
+        let mut limiter = FrameLimiter::default();
+        let total = camera_fps * seconds;
+        let kept = (0..total)
+            .filter(|i| {
+                let at = start + Duration::from_secs_f64(*i as f64 / camera_fps as f64);
+                limiter.keep(at, limit)
+            })
+            .count();
+        kept as f64 / seconds as f64
+    }
+
+    #[test]
+    fn the_limiter_thins_fast_cameras_to_the_limit() {
+        for (camera, limit) in [
+            (60, 40),
+            (120, 40),
+            (240, 60),
+            (120, 90),
+            (60, 30),
+            (240, 30),
+        ] {
+            let rate = kept_per_second(camera, Some(limit), 5);
+            assert!(
+                (rate - limit as f64).abs() <= 1.0,
+                "{camera} fps limited to {limit} kept {rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_limiter_never_drops_from_a_slower_or_equal_camera() {
+        assert_eq!(kept_per_second(30, Some(60), 4), 30.0);
+        assert_eq!(kept_per_second(60, Some(60), 4), 60.0);
+        assert_eq!(kept_per_second(30, Some(30), 4), 30.0);
+        assert_eq!(kept_per_second(120, None, 2), 120.0);
+    }
+
+    #[test]
+    fn the_limiter_survives_a_jittery_camera_at_the_limit() {
+        let start = Instant::now();
+        let mut limiter = FrameLimiter::default();
+        let kept = (0..60u32)
+            .filter(|i| {
+                let jitter = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let ms = *i as f64 * 1000.0 / 60.0 + jitter;
+                limiter.keep(
+                    start + Duration::from_secs_f64(ms.max(0.0) / 1000.0),
+                    Some(60),
+                )
+            })
+            .count();
+        assert_eq!(kept, 60);
+    }
+
+    #[test]
+    fn an_unlimited_setting_logs_the_measured_rate_or_automatic() {
+        assert_eq!(
+            logged_camera_fps(0.0, crate::putting_tracker::UNLIMITED_FPS),
+            0
+        );
+        assert_eq!(
+            logged_camera_fps(120.0, crate::putting_tracker::UNLIMITED_FPS),
+            120
+        );
+    }
+
     #[test]
     fn the_putt_reports_the_measured_camera_rate() {
         assert_eq!(logged_camera_fps(59.94, 0), 60);

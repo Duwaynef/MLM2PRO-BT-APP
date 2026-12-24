@@ -29,8 +29,8 @@ use crate::launch_monitor::mlm2xpro::settings::Mlm2xProSettings;
 use crate::launch_monitor::sgo::settings::SgoSettings;
 use crate::launch_monitor::LaunchMonitorKind;
 use crate::logger::LogLevel;
+use crate::settings_upgrade::{upgrade, version, CURRENT_VERSION, VERSION_KEY};
 use crate::transform;
-use crate::settings_upgrade::{upgrade, version, VERSION_KEY, CURRENT_VERSION};
 use crate::ui::replay_player::ReplayAngle;
 use crate::ui::window_place::{SavedPlace, WindowGeometry};
 use std::sync::{Arc, OnceLock};
@@ -558,7 +558,8 @@ impl ApplicationSettings {
         self.custom_themes.truncate(3);
         let defaults = default_custom_themes();
         while self.custom_themes.len() < 3 {
-            self.custom_themes.push(defaults[self.custom_themes.len()].clone());
+            self.custom_themes
+                .push(defaults[self.custom_themes.len()].clone());
         }
         for (slot, theme) in self.custom_themes.iter_mut().enumerate() {
             let name = theme.name.trim();
@@ -595,11 +596,12 @@ impl ApplicationSettings {
     /// a preview build offers preview builds, a full release (and anything
     /// built without a tag) only full releases.
     pub fn effective_update_channel(&self) -> UpdateChannel {
-        self.update_channel.unwrap_or(if crate::updates::is_preview_build() {
-            UpdateChannel::Preview
-        } else {
-            UpdateChannel::Stable
-        })
+        self.update_channel
+            .unwrap_or(if crate::updates::is_preview_build() {
+                UpdateChannel::Preview
+            } else {
+                UpdateChannel::Stable
+            })
     }
 }
 
@@ -778,9 +780,7 @@ pub struct SimulatorSlots {
 /// One remembered entry, taken alone: anything unusable — a wrong type, a
 /// half object — falls back to nothing remembered for that choice without
 /// touching the others or the rest of the file.
-fn lenient_remembered<'de, D>(
-    deserializer: D,
-) -> Result<Option<RememberedSimulator>, D::Error>
+fn lenient_remembered<'de, D>(deserializer: D) -> Result<Option<RememberedSimulator>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -1273,7 +1273,6 @@ impl PreloadMode {
         }
     }
 
-
     /// What the choice does, for the drop-down's hover.
     pub fn hint(self) -> &'static str {
         match self {
@@ -1703,7 +1702,9 @@ pub enum LastShotArea {
 
 /// The shape of the Last Shot window's three areas. `Auto` picks one from the
 /// window's shape; the rest are the six arrangements the panel offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "PascalCase")]
 pub enum LastShotArrangement {
     #[default]
@@ -1919,10 +1920,9 @@ impl LastShotLayout {
                 let Some(entry_obj) = entry.as_object() else {
                     continue;
                 };
-                let Some(id) = entry_obj
-                    .get("Id")
-                    .and_then(|v| serde_json::from_value::<crate::ui::shot_metrics::MetricId>(v.clone()).ok())
-                else {
+                let Some(id) = entry_obj.get("Id").and_then(|v| {
+                    serde_json::from_value::<crate::ui::shot_metrics::MetricId>(v.clone()).ok()
+                }) else {
                     // An unknown name drops only this entry.
                     continue;
                 };
@@ -1930,7 +1930,10 @@ impl LastShotLayout {
                 if values.iter().any(|v: &LastShotValuePick| v.id == id) {
                     continue;
                 }
-                let big = entry_obj.get("Big").and_then(|v| v.as_bool()).unwrap_or(false);
+                let big = entry_obj
+                    .get("Big")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 values.push(LastShotValuePick { id, big });
             }
         }
@@ -1938,13 +1941,18 @@ impl LastShotLayout {
         let mut splits = base.splits;
         if let Some(list) = get("Splits").as_array() {
             if list.len() == 2
-                && list.iter().all(|v| v.as_f64().is_some_and(|f| f.is_finite()))
+                && list
+                    .iter()
+                    .all(|v| v.as_f64().is_some_and(|f| f.is_finite()))
                 && list[0].as_f64().unwrap_or(0.0) >= 0.05
                 && list[0].as_f64().unwrap_or(0.0) <= 0.95
                 && list[1].as_f64().unwrap_or(0.0) >= 0.05
                 && list[1].as_f64().unwrap_or(0.0) <= 0.95
             {
-                splits = [list[0].as_f64().unwrap() as f32, list[1].as_f64().unwrap() as f32];
+                splits = [
+                    list[0].as_f64().unwrap() as f32,
+                    list[1].as_f64().unwrap() as f32,
+                ];
             }
         }
         Self {
@@ -2390,8 +2398,10 @@ impl HomePanelsSettings {
                 }
                 _ => values = default.values.clone(),
             }
-            let density = serde_json::from_value::<HomeDensity>(p.get("Density").cloned().unwrap_or(serde_json::Value::Null))
-                .unwrap_or(default.density);
+            let density = serde_json::from_value::<HomeDensity>(
+                p.get("Density").cloned().unwrap_or(serde_json::Value::Null),
+            )
+            .unwrap_or(default.density);
             // A missing or damaged level stays unset: the window height picks.
             let level = serde_json::from_value::<LastShotLevel>(
                 p.get("Level").cloned().unwrap_or(serde_json::Value::Null),
@@ -2414,7 +2424,11 @@ impl HomePanelsSettings {
                 _ => default.bold.clone(),
             };
             // The Last Shot panel never reads it.
-            let bold = if key == "ShotsTable" { bold } else { Vec::new() };
+            let bold = if key == "ShotsTable" {
+                bold
+            } else {
+                Vec::new()
+            };
             HomePanelSettings {
                 values,
                 density,
@@ -2425,11 +2439,7 @@ impl HomePanelsSettings {
         let default = HomePanelsSettings::default();
         let cards_state = serde_json::from_value::<HomeCardsState>(get("CardsState"))
             .unwrap_or(default.cards_state);
-        let flag = |key: &str, d: bool| -> bool {
-            get(key)
-                .as_bool()
-                .unwrap_or(d)
-        };
+        let flag = |key: &str, d: bool| -> bool { get(key).as_bool().unwrap_or(d) };
         Self {
             last_shot_panel: panel("LastShotPanel", &default.last_shot_panel),
             shots_table: panel("ShotsTable", &default.shots_table),
@@ -2501,8 +2511,7 @@ impl AppSettings {
             // own default and from the app's default GSPro path — is carried
             // over instead of wiped to empty; a stock or empty path takes the
             // new choice's default.
-            let stock = oc.gs_pro_exe == left.default_exe()
-                || oc.gs_pro_exe == default_gspro_exe();
+            let stock = oc.gs_pro_exe == left.default_exe() || oc.gs_pro_exe == default_gspro_exe();
             let carried = default.is_empty() && !oc.gs_pro_exe.is_empty() && !stock;
             if !carried {
                 oc.gs_pro_exe = default;
@@ -2904,9 +2913,7 @@ pub fn setting_label(pointer: &str) -> String {
         "/OpenConnect/EnableApiRelay" => "Enable Connector Relay",
         "/OpenConnect/ApiRelayPort" => "Connector Relay Port",
         "/OpenConnect/SplitPackets" => "OpenConnect Split Packets",
-        "/OpenConnect/SplitPacketsBySimulator/InfiniteTees" => {
-            "Split Packets for Infinite Tees"
-        }
+        "/OpenConnect/SplitPacketsBySimulator/InfiniteTees" => "Split Packets for Infinite Tees",
         "/OpenConnect/SplitPacketsBySimulator/MuniGolf" => "Split Packets for Muni Golf",
         "/OpenConnect/SplitPacketsBySimulator/MaxBogey" => "Split Packets for MaxBogey",
         "/OpenConnect/SplitPacketsBySimulator/PureplayOpenConnect" => {
@@ -2923,7 +2930,9 @@ pub fn setting_label(pointer: &str) -> String {
         "/Monitors/Mlm2Pro/Temperature" => "Temperature",
         "/Monitors/Mlm2Pro/SleepSeconds" => "Sleep After",
         "/Monitors/Mlm2Pro/TurnOffSeconds" => "Switch Off After",
-        "/Monitors/Mlm2Pro/ShowBallPositionVideo" => "Show Ball Position Video While Placing the Ball",
+        "/Monitors/Mlm2Pro/ShowBallPositionVideo" => {
+            "Show Ball Position Video While Placing the Ball"
+        }
         "/Monitors/Mlm2Pro/BallVideoCloseDelay" => "Close after ready",
         "/Monitors/Mlm2Pro/BallVideoStayOpen" => "Stay Open After the Ball Is Ready",
         "/Monitors/Mlm2Pro/AutoProvisionWifi" => "Automatically Send Wi-Fi Settings",
@@ -2942,12 +2951,13 @@ pub fn setting_label(pointer: &str) -> String {
         "/Monitors/Mlm2xPro/Temperature" => "Temperature",
         "/Monitors/Mlm2xPro/SleepSeconds" => "Sleep After",
         "/Monitors/Mlm2xPro/TurnOffSeconds" => "Switch Off After",
-        "/Monitors/Mlm2xPro/ShowBallPositionVideo" => "Show Ball Position Video While Placing the Ball",
+        "/Monitors/Mlm2xPro/ShowBallPositionVideo" => {
+            "Show Ball Position Video While Placing the Ball"
+        }
         "/Monitors/Mlm2xPro/BallVideoCloseDelay" => "Close after ready",
         "/Monitors/Mlm2xPro/BallVideoStayOpen" => "Stay Open After the Ball Is Ready",
         "/Monitors/Mlm2xPro/ConnectionMode" => "Connection Mode",
-        
-        
+
         "/Putting/PuttingEnabled" => "Enable Putting",
         "/Putting/UseNativePutting" => "Use Built-in Putting",
         "/Putting/OnlyLaunchWhenPutting" => "Open and Close Putting Window With the Putter",
@@ -3307,7 +3317,6 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<()> {
     Ok(())
 }
 
-
 /// An `AppSettings` where **every** field differs from its default, for the
 /// UI tests that draw the page with everything changed. Uses only reserved
 /// documentation-range placeholders (TEST-NET IPs, `.invalid` domains) —
@@ -3440,7 +3449,9 @@ pub(crate) mod distinctive {
         s.open_connect.split_packets_by_simulator.infinite_tees = true;
         s.open_connect.split_packets_by_simulator.muni_golf = true;
         s.open_connect.split_packets_by_simulator.max_bogey = true;
-        s.open_connect.split_packets_by_simulator.pureplay_open_connect = true;
+        s.open_connect
+            .split_packets_by_simulator
+            .pureplay_open_connect = true;
         s.open_connect.wait_for_club_data = true;
         s.open_connect.open_api_status = false;
         s.open_connect.open_api_include_ball_detected = true;
@@ -3528,7 +3539,8 @@ pub(crate) mod distinctive {
         s.monitors.sgo.alignment_window.scale = 2.0;
         s.monitors.sgo.target_angle = 1.5;
 
-        s.monitors.mlm2xpro.connection_mode = crate::launch_monitor::mlm2xpro::mode::ConnectionMode::Usb;
+        s.monitors.mlm2xpro.connection_mode =
+            crate::launch_monitor::mlm2xpro::mode::ConnectionMode::Usb;
         s.monitors.mlm2xpro.device_name_filter = "DistinctiveXpro".to_string();
         s.monitors.mlm2xpro.ball_type = BallType::Range;
         s.monitors.mlm2xpro.tracking_mode = 1;
@@ -3652,19 +3664,21 @@ pub(crate) mod distinctive {
                 }],
             },
         );
-        s.remote.custom_layouts.push(crate::remote::settings::CustomLayout {
-            id: "cl-distinctive".to_string(),
-            name: "Distinctive Layout".to_string(),
-            from: "general/gspro".to_string(),
-            cards: Vec::new(),
-            versions: vec![crate::remote::settings::LayoutVersion {
-                slot: crate::remote::settings::DeviceSlot::TabletLandscape,
-                cards: vec![crate::remote::settings::CardPlacement {
-                    action: "mulligan".to_string(),
-                    size: crate::remote::cards::CardSize::Large,
+        s.remote
+            .custom_layouts
+            .push(crate::remote::settings::CustomLayout {
+                id: "cl-distinctive".to_string(),
+                name: "Distinctive Layout".to_string(),
+                from: "general/gspro".to_string(),
+                cards: Vec::new(),
+                versions: vec![crate::remote::settings::LayoutVersion {
+                    slot: crate::remote::settings::DeviceSlot::TabletLandscape,
+                    cards: vec![crate::remote::settings::CardPlacement {
+                        action: "mulligan".to_string(),
+                        size: crate::remote::cards::CardSize::Large,
+                    }],
                 }],
-            }],
-        });
+            });
 
         s
     }
@@ -3751,7 +3765,11 @@ mod tests {
         assert_eq!(json["ShowShot"], false);
         assert_eq!(json["ShowResult"], false);
         assert_eq!(json["ShowDate"], true);
-        assert_eq!(HomePanelsSettings::sanitize(json), s, "they survive a restart");
+        assert_eq!(
+            HomePanelsSettings::sanitize(json),
+            s,
+            "they survive a restart"
+        );
     }
 
     /// The auto-hide-empty flag: on by default, a file without the key
@@ -3761,14 +3779,21 @@ mod tests {
         let d = HomePanelsSettings::default();
         assert!(d.auto_hide_empty);
         let old = HomePanelsSettings::sanitize(serde_json::json!({}));
-        assert!(old.auto_hide_empty, "a file without the key keeps the default");
+        assert!(
+            old.auto_hide_empty,
+            "a file without the key keeps the default"
+        );
         let s = HomePanelsSettings {
             auto_hide_empty: false,
             ..Default::default()
         };
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["AutoHideEmpty"], false);
-        assert_eq!(HomePanelsSettings::sanitize(json), s, "it survives a restart");
+        assert_eq!(
+            HomePanelsSettings::sanitize(json),
+            s,
+            "it survives a restart"
+        );
     }
 
     /// The Shot Data bold columns: Ball Speed, Carry and Total by default, a
@@ -3785,7 +3810,10 @@ mod tests {
         let old = HomePanelsSettings::sanitize(serde_json::json!({
             "ShotsTable": { "Values": ["Carry"] }
         }));
-        assert_eq!(old.shots_table.bold, d.shots_table.bold, "no key: the defaults");
+        assert_eq!(
+            old.shots_table.bold, d.shots_table.bold,
+            "no key: the defaults"
+        );
         let none = HomePanelsSettings::sanitize(serde_json::json!({
             "ShotsTable": { "Bold": [] }
         }));
@@ -3793,7 +3821,10 @@ mod tests {
         let mut s = HomePanelsSettings::default();
         s.shots_table.bold = vec![MetricId::Smash, MetricId::Total];
         let json = serde_json::to_value(&s).unwrap();
-        assert_eq!(json["ShotsTable"]["Bold"], serde_json::json!(["Smash", "Total"]));
+        assert_eq!(
+            json["ShotsTable"]["Bold"],
+            serde_json::json!(["Smash", "Total"])
+        );
         assert_eq!(HomePanelsSettings::sanitize(json), s);
         let bad = HomePanelsSettings::sanitize(serde_json::json!({
             "ShotsTable": { "Bold": ["Carry", "Carry", "Nope", 3] }
@@ -3828,7 +3859,7 @@ mod tests {
         assert_eq!(HomePanelsSettings::sanitize(back), parsed);
     }
 
-#[test]
+    #[test]
     fn settings_pascal_case_roundtrip() {
         let mut settings = AppSettings::default();
         settings
@@ -3864,7 +3895,10 @@ mod tests {
     #[test]
     fn home_layouts_have_their_own_defaults_and_roundtrip() {
         let d = HomePanelsSettings::default();
-        assert!(d.cockpit_home.places.contains(&LastShotArea::DistributionGrid));
+        assert!(d
+            .cockpit_home
+            .places
+            .contains(&LastShotArea::DistributionGrid));
         assert_eq!(d.range_hud_home.places[0], LastShotArea::BigStats);
         assert_eq!(d.range_hud_home.arrangement, LastShotArrangement::LargeTop);
         assert_ne!(d.cockpit_home, LastShotLayout::default());
@@ -4017,11 +4051,7 @@ mod tests {
             LastShotLayout::default_values()
         );
         let empty_values = r#"{ "Video": { "LastShotLayout": { "Values": [] } } }"#;
-        assert!(read(empty_values)
-            .video
-            .last_shot_layout
-            .values
-            .is_empty());
+        assert!(read(empty_values).video.last_shot_layout.values.is_empty());
     }
 
     #[test]
@@ -4146,7 +4176,12 @@ mod tests {
             "the dropped draft key leaves the default"
         );
         assert!(!loaded.open_connect.split_packets_by_simulator.max_bogey);
-        assert!(!loaded.open_connect.split_packets_by_simulator.pureplay_open_connect);
+        assert!(
+            !loaded
+                .open_connect
+                .split_packets_by_simulator
+                .pureplay_open_connect
+        );
     }
 
     /// The simulator choice round-trips by name; unknown, null and malformed
@@ -4228,9 +4263,11 @@ mod tests {
     /// behaviour (off); `true` loads as on; the restore default is off.
     #[test]
     fn the_hidden_title_bar_switch_loads_and_restores() {
-        assert!(!read(r#"{"ApplicationSettings": {}}"#)
-            .application_settings
-            .hide_title_bar);
+        assert!(
+            !read(r#"{"ApplicationSettings": {}}"#)
+                .application_settings
+                .hide_title_bar
+        );
         assert!(!AppSettings::default().application_settings.hide_title_bar);
         assert!(
             read(r#"{"ApplicationSettings": {"HideTitleBar": true}}"#)
@@ -4238,9 +4275,11 @@ mod tests {
                 .hide_title_bar
         );
         // A damaged value is the default, not an error.
-        assert!(!read(r#"{"ApplicationSettings": {"HideTitleBar": 3}}"#)
-            .application_settings
-            .hide_title_bar);
+        assert!(
+            !read(r#"{"ApplicationSettings": {"HideTitleBar": 3}}"#)
+                .application_settings
+                .hide_title_bar
+        );
         let restored = AppSettings {
             application_settings: ApplicationSettings {
                 hide_title_bar: true,
@@ -4307,7 +4346,10 @@ mod tests {
         settings.apply_simulator(Simulator::GsPro);
         assert_eq!(settings.open_connect.gs_pro_port, 921);
         assert_eq!(settings.open_connect.simulator, Simulator::GsPro);
-        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\GSProV1\Core\GSP\GSPro.exe");
+        assert_eq!(
+            settings.open_connect.gs_pro_exe,
+            r"C:\GSProV1\Core\GSP\GSPro.exe"
+        );
         // Auto and Custom keep the port the user has.
         settings.open_connect.gs_pro_port = 1921;
         settings.apply_simulator(Simulator::Auto);
@@ -4330,10 +4372,16 @@ mod tests {
         // Away to GSPro: Muni's values are remembered, GSPro takes its own
         // defaults (its usual path and port, not Muni's).
         settings.apply_simulator(Simulator::GsPro);
-        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\GSProV1\Core\GSP\GSPro.exe");
+        assert_eq!(
+            settings.open_connect.gs_pro_exe,
+            r"C:\GSProV1\Core\GSP\GSPro.exe"
+        );
         assert_eq!(settings.open_connect.gs_pro_port, GSPRO_PORT);
         assert_eq!(
-            settings.open_connect.simulator_slots.get(Simulator::MuniGolf),
+            settings
+                .open_connect
+                .simulator_slots
+                .get(Simulator::MuniGolf),
             Some(&RememberedSimulator {
                 exe: r"D:\muni\muni.exe".into(),
                 port: 1234,
@@ -4381,21 +4429,33 @@ mod tests {
         settings.open_connect.gs_pro_exe = r"C:\typed\by\the\user.exe".into();
         settings.open_connect.gs_pro_port = 4321;
         settings.apply_simulator(Simulator::Auto);
-        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\typed\by\the\user.exe");
+        assert_eq!(
+            settings.open_connect.gs_pro_exe,
+            r"C:\typed\by\the\user.exe"
+        );
         assert_eq!(settings.open_connect.gs_pro_port, 4321);
         settings.apply_simulator(Simulator::Custom);
-        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\typed\by\the\user.exe");
+        assert_eq!(
+            settings.open_connect.gs_pro_exe,
+            r"C:\typed\by\the\user.exe"
+        );
         assert_eq!(settings.open_connect.gs_pro_port, 4321);
         // A named detour takes over while it is picked... the path the user
         // picked under Auto comes along (it is not Auto's, nor Muni's,
         // default).
         settings.apply_simulator(Simulator::MuniGolf);
-        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\typed\by\the\user.exe");
+        assert_eq!(
+            settings.open_connect.gs_pro_exe,
+            r"C:\typed\by\the\user.exe"
+        );
         assert_eq!(settings.open_connect.gs_pro_port, MUNI_GOLF_PORT);
         // ...and is still in force when the user comes back to Auto: Auto
         // has nothing to give them.
         settings.apply_simulator(Simulator::Auto);
-        assert_eq!(settings.open_connect.gs_pro_exe, r"C:\typed\by\the\user.exe");
+        assert_eq!(
+            settings.open_connect.gs_pro_exe,
+            r"C:\typed\by\the\user.exe"
+        );
         assert_eq!(settings.open_connect.gs_pro_port, MUNI_GOLF_PORT);
     }
 
@@ -4511,8 +4571,7 @@ mod tests {
         for theme in AppTheme::ALL {
             let mut settings = AppSettings::default();
             settings.application_settings.theme = theme;
-            settings.application_settings.contrast_level =
-                crate::ui::theme::ContrastLevel::High;
+            settings.application_settings.contrast_level = crate::ui::theme::ContrastLevel::High;
             let json = serde_json::to_string_pretty(&settings).unwrap();
             assert!(json.contains(&format!("\"Theme\": \"{}\"", theme.name())));
             assert!(json.contains("\"ContrastLevel\": \"High\""));
@@ -4569,10 +4628,14 @@ mod tests {
         // A named, coloured, copied slot survives unchanged.
         let mut settings = AppSettings::default();
         settings.application_settings.custom_themes[1].name = "My Theme".into();
-        settings.application_settings.custom_themes[1].colors.background = "#101820".into();
+        settings.application_settings.custom_themes[1]
+            .colors
+            .background = "#101820".into();
         settings.application_settings.custom_themes[1].colors.accent = "#3366cc".into();
-        settings.application_settings.custom_themes[1].copied =
-            CopiedVariant { theme: AppTheme::Sunset, dark: false };
+        settings.application_settings.custom_themes[1].copied = CopiedVariant {
+            theme: AppTheme::Sunset,
+            dark: false,
+        };
         let json = serde_json::to_string(&settings).unwrap();
         assert_eq!(read(&json), settings);
 
@@ -4608,7 +4671,13 @@ mod tests {
         .application_settings;
         let slot = &app.custom_themes[0];
         assert_eq!(slot.name, "Half Broken");
-        assert_eq!(slot.copied, CopiedVariant { theme: AppTheme::Fairway, dark: true });
+        assert_eq!(
+            slot.copied,
+            CopiedVariant {
+                theme: AppTheme::Fairway,
+                dark: true
+            }
+        );
         assert_eq!(slot.colors.background, "#101820", "the good value stays");
         assert_eq!(slot.colors.card, "oops", "a bad colour is kept as typed");
         assert_eq!(slot.colors.text, "", "null becomes absent");
@@ -4616,7 +4685,10 @@ mod tests {
         // The app reads the fallbacks from the copied variant, one by one.
         let colors = slot.base_colors();
         let builtin = crate::ui::theme::BaseColors::from_builtin(AppTheme::Fairway, true);
-        assert_eq!(colors.background, eframe::egui::Color32::from_rgb(0x10, 0x18, 0x20));
+        assert_eq!(
+            colors.background,
+            eframe::egui::Color32::from_rgb(0x10, 0x18, 0x20)
+        );
         assert_eq!(colors.card, builtin.card);
         assert_eq!(colors.text, builtin.text);
         assert_eq!(colors.accent, builtin.accent);
@@ -4624,13 +4696,17 @@ mod tests {
 
         // A slot whose whole object is unusable still loads as a default-ish
         // slot: the name falls back, the colours to the copied variant's.
-        let app = read(
-            r#"{"ApplicationSettings": {"CustomThemes": [null, {"Name": ""}]}}"#,
-        )
-        .application_settings;
+        let app = read(r#"{"ApplicationSettings": {"CustomThemes": [null, {"Name": ""}]}}"#)
+            .application_settings;
         assert_eq!(app.custom_themes.len(), 3);
-        assert_eq!(app.custom_themes[0].name, "Custom 1", "a null slot is the default");
-        assert_eq!(app.custom_themes[1].name, "Custom 2", "an empty name is the default");
+        assert_eq!(
+            app.custom_themes[0].name, "Custom 1",
+            "a null slot is the default"
+        );
+        assert_eq!(
+            app.custom_themes[1].name, "Custom 2",
+            "an empty name is the default"
+        );
     }
 
     #[test]
@@ -4727,10 +4803,7 @@ mod tests {
             } }
         }"#;
         let parsed = read(legacy);
-        assert_eq!(
-            parsed.monitors.mlm2pro.connection_mode,
-            ConnectionMode::Usb
-        );
+        assert_eq!(parsed.monitors.mlm2pro.connection_mode, ConnectionMode::Usb);
         assert_eq!(parsed.monitors.mlm2pro.native_wifi.wifi_ssid, "SimNet");
         assert!(!parsed.monitors.mlm2pro.auto_wake);
     }
@@ -4778,17 +4851,13 @@ mod tests {
         let mut draft = saved.clone();
         draft.monitors.mlm2pro.usb.usb_bridge = UsbBridge::TetherKit;
         saved.monitors.mlm2pro.merge_draft(&draft.monitors.mlm2pro);
-        assert_eq!(
-            saved.monitors.mlm2pro.usb.usb_bridge,
-            UsbBridge::TetherKit
-        );
+        assert_eq!(saved.monitors.mlm2pro.usb.usb_bridge, UsbBridge::TetherKit);
         // ... while restore-defaults resets it (it is not device data).
         let mut with_builtin = AppSettings::default();
         with_builtin.monitors.mlm2pro.usb.usb_bridge = UsbBridge::BuiltIn;
         let kept = with_builtin.monitors.mlm2pro.restored_defaults();
         assert_eq!(kept.usb.usb_bridge, UsbBridge::TetherKit);
     }
-
 
     #[test]
     fn wifi_mode_defaults_to_local_network_and_roundtrips() {
@@ -4829,7 +4898,10 @@ mod tests {
                 WifiMode::LocalNetwork,
                 "{bad}"
             );
-            assert_eq!(parsed.monitors.mlm2pro.native_wifi.wifi_ssid, "Kept", "{bad}");
+            assert_eq!(
+                parsed.monitors.mlm2pro.native_wifi.wifi_ssid, "Kept",
+                "{bad}"
+            );
         }
     }
 
@@ -5088,7 +5160,10 @@ mod tests {
         AfterEachShot::DontShow.apply(&mut video);
         // The gate in `handle_shot_clip_ready` prompts the GUI only with
         // this switch on; with it off nothing opens after any shot.
-        assert!(!video.auto_open_shot_replay, "the shot path's gate is closed");
+        assert!(
+            !video.auto_open_shot_replay,
+            "the shot path's gate is closed"
+        );
         // Both places it could have opened lead nowhere with the gate shut.
         for popup in [false, true] {
             video.replay_as_popup = popup;
@@ -5165,8 +5240,14 @@ mod tests {
         *document.pointer_mut("/Video/DecodeHardware").unwrap() =
             serde_json::json!("FutureDecoder");
         let parsed = parse(document.as_object().unwrap().clone());
-        assert_eq!(parsed.settings.video.decode_hardware, HwAccelChoice::default());
-        assert_eq!(parsed.settings.video.encode_hardware, HwAccelChoice::Software);
+        assert_eq!(
+            parsed.settings.video.decode_hardware,
+            HwAccelChoice::default()
+        );
+        assert_eq!(
+            parsed.settings.video.encode_hardware,
+            HwAccelChoice::Software
+        );
         assert!(parsed.settings.video.group_shots_by_session);
         assert!(
             parsed
@@ -5194,7 +5275,10 @@ mod tests {
                 crate::settings_upgrade::VERSION_KEY.to_string(),
                 CURRENT_VERSION.into(),
             );
-            parse(document.as_object().unwrap().clone()).settings.monitors.active_monitor
+            parse(document.as_object().unwrap().clone())
+                .settings
+                .monitors
+                .active_monitor
         };
         assert_eq!(load(RapsodoModel::Mlm2Pro, K::Mlm2xPro), K::Mlm2Pro);
         assert_eq!(load(RapsodoModel::Mlm2Pro, K::Mlm2Pro), K::Mlm2Pro);
@@ -5507,6 +5591,8 @@ mod tests {
             "/Putting/NativePutting/camera_width",
             "/Putting/NativePutting/camera_height",
             "/Putting/NativePutting/camera_fps",
+            "/Putting/NativePutting/limit_processing_fps",
+            "/Putting/NativePutting/processing_fps_limit",
             "/Putting/NativePutting/keep_frame_rate",
             "/Putting/NativePutting/camera_profiles",
             "/Putting/NativePutting/my_balls",
@@ -5745,6 +5831,8 @@ mod tests {
                     camera_width: 0,
                     camera_height: 0,
                     camera_fps: 0,
+                    limit_processing_fps: false,
+                    processing_fps_limit: 60,
                     keep_frame_rate: false,
                     camera_profiles: BTreeMap::new(),
                     color_preset: "red".into(),
@@ -5873,6 +5961,9 @@ mod tests {
         let native_putting = saved["Putting"]["NativePutting"].as_object_mut().unwrap();
         for key in ["camera_width", "camera_height", "camera_fps"] {
             assert_eq!(native_putting.remove(key), Some(0.into()));
+        }
+        for key in ["limit_processing_fps", "processing_fps_limit"] {
+            assert!(native_putting.remove(key).is_some());
         }
         assert_eq!(
             native_putting.remove("camera_profiles"),
@@ -6175,12 +6266,11 @@ mod tests {
         let mut old = flat_settings_json();
         old[crate::settings_upgrade::VERSION_KEY] = serde_json::json!(CURRENT_VERSION);
         old["Video"]["ReplayWaitForBoth"] = serde_json::json!(false);
-        old["HomePanels"]["ShotsTable"]["Values"] = serde_json::json!(
-            crate::ui::shot_metrics::TABLE_ORDER
+        old["HomePanels"]["ShotsTable"]["Values"] =
+            serde_json::json!(crate::ui::shot_metrics::TABLE_ORDER
                 .iter()
                 .map(|id| serde_json::json!(id))
-                .collect::<Vec<_>>()
-        );
+                .collect::<Vec<_>>());
         let loaded = read(&old.to_string());
         assert!(!loaded.video.replay_wait_for_both, "a saved value stays");
         let restored = loaded.restored_defaults();
@@ -6311,21 +6401,12 @@ mod tests {
             // Application.
             ("/ApplicationSettings/Theme", "Glacier".into()),
             ("/ApplicationSettings/DarkTheme", false.into()),
-            (
-                "/ApplicationSettings/ContrastLevel",
-                "Strong".into(),
-            ),
+            ("/ApplicationSettings/ContrastLevel", "Strong".into()),
             ("/ApplicationSettings/UiScalePercent", (101_u32).into()),
             // Debug.
             ("/ApplicationSettings/LogLevel", "Trace".into()),
-            (
-                "/ApplicationSettings/RotateLogOnStartup",
-                false.into(),
-            ),
-            (
-                "/ApplicationSettings/BackupLogOnRotate",
-                true.into(),
-            ),
+            ("/ApplicationSettings/RotateLogOnStartup", false.into()),
+            ("/ApplicationSettings/BackupLogOnRotate", true.into()),
             // Simulator.
             ("/OpenConnect/Simulator", "PureplayConnect".into()),
             ("/OpenConnect/AutoConnect", false.into()),
@@ -6337,14 +6418,8 @@ mod tests {
                 "/OpenConnect/SplitPacketsBySimulator/InfiniteTees",
                 true.into(),
             ),
-            (
-                "/OpenConnect/SplitPacketsBySimulator/MuniGolf",
-                true.into(),
-            ),
-            (
-                "/OpenConnect/SplitPacketsBySimulator/MaxBogey",
-                true.into(),
-            ),
+            ("/OpenConnect/SplitPacketsBySimulator/MuniGolf", true.into()),
+            ("/OpenConnect/SplitPacketsBySimulator/MaxBogey", true.into()),
             (
                 "/OpenConnect/SplitPacketsBySimulator/PureplayOpenConnect",
                 true.into(),
@@ -6368,29 +6443,20 @@ mod tests {
             // Square Golf.
             ("/Monitors/SquareGolf/SpinSource", "Calculated".into()),
             ("/Monitors/SquareGolf/Hand", "Left".into()),
+            ("/Monitors/SquareGolf/SendClubSelection", false.into()),
+            ("/Monitors/SquareGolf/DiscardShotsWithoutSpin", true.into()),
+            ("/Monitors/SquareGolf/ShowBallPosition", false.into()),
             (
-                "/Monitors/SquareGolf/SendClubSelection",
-                false.into(),
+                "/Monitors/SquareGolf/BallWindow",
+                place("/Monitors/SquareGolf/BallWindow"),
             ),
-            (
-                "/Monitors/SquareGolf/DiscardShotsWithoutSpin",
-                true.into(),
-            ),
-            (
-                "/Monitors/SquareGolf/ShowBallPosition",
-                false.into(),
-            ),
-            ("/Monitors/SquareGolf/BallWindow", place("/Monitors/SquareGolf/BallWindow")),
             (
                 "/Monitors/SquareGolf/AlignmentWindow",
                 place("/Monitors/SquareGolf/AlignmentWindow"),
             ),
             // MLM2XPRO.
             ("/Monitors/Mlm2xPro/BallType", "Range".into()),
-            (
-                "/Monitors/Mlm2xPro/SendClubSelection",
-                false.into(),
-            ),
+            ("/Monitors/Mlm2xPro/SendClubSelection", false.into()),
             ("/Monitors/Mlm2xPro/DeviceNameFilter", "mine".into()),
             ("/Monitors/Mlm2xPro/Barometer", (1014.25_f64).into()),
             ("/Monitors/Mlm2xPro/Temperature", (22.0_f64).into()),
@@ -6614,14 +6680,14 @@ mod tests {
         // so a Reset in the Customize panel can be taken back.
         after.video.last_shot_layout.arrangement = LastShotArrangement::Rows;
 
-        let diff = undo_diff(
-            &settings_document(&before),
-            &settings_document(&after),
-        );
+        let diff = undo_diff(&settings_document(&before), &settings_document(&after));
         let paths: Vec<_> = diff.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(
             paths,
-            ["/Video/LastShotLayout/Arrangement", "/Video/PopupLingerSecs"]
+            [
+                "/Video/LastShotLayout/Arrangement",
+                "/Video/PopupLingerSecs"
+            ]
         );
         assert_eq!(diff[0].1, serde_json::json!("Auto"));
         assert_eq!(diff[1].1, serde_json::json!(9));
@@ -6643,7 +6709,9 @@ mod tests {
             "the popup's place is undoable: {paths:?}"
         );
         assert!(
-            !paths.iter().any(|p| p.starts_with("/Monitors/Mlm2Pro/WifiMode")),
+            !paths
+                .iter()
+                .any(|p| p.starts_with("/Monitors/Mlm2Pro/WifiMode")),
             "the switch stays out of the Undo bar: {paths:?}"
         );
     }
@@ -6682,8 +6750,8 @@ mod tests {
         );
 
         // And the un-pick write restores the fresh file: the key is out.
-        let undone = write_path(&picked, pointer, &serde_json::json!(null))
-            .expect("the un-pick saves");
+        let undone =
+            write_path(&picked, pointer, &serde_json::json!(null)).expect("the un-pick saves");
         assert_eq!(undone.application_settings.update_channel, None);
         assert!(read_path(&settings_document(&undone), pointer).is_none());
 
@@ -6729,7 +6797,8 @@ mod tests {
         // A saved other choice survives a restart.
         let (_keep, path) = temp_settings_path("ball");
         let mut saved = AppSettings::default();
-        saved.monitors.mlm2pro.ball_type = crate::launch_monitor::mlm2pro::settings::BallType::ProV1;
+        saved.monitors.mlm2pro.ball_type =
+            crate::launch_monitor::mlm2pro::settings::BallType::ProV1;
         save_settings(&path, &saved).expect("save");
         let back = load_settings(&path);
         assert_eq!(
@@ -6773,18 +6842,25 @@ mod tests {
     /// The Undo bar names the XPRO rows the way the page does.
     #[test]
     fn the_xpro_rows_have_their_labels() {
-        assert_eq!(setting_label("/Monitors/Mlm2xPro/ConnectionMode"), "Connection Mode");
+        assert_eq!(
+            setting_label("/Monitors/Mlm2xPro/ConnectionMode"),
+            "Connection Mode"
+        );
     }
 
     /// A missing key means one play, not endless; a saved count — endless
     /// included — is what the window does.
     #[test]
     fn last_shot_loops_defaults_to_one_and_keeps_a_saved_count() {
-        let missing: VideoSettings = serde_json::from_str(r#"{"LastShotShowVideos": true}"#).unwrap();
+        let missing: VideoSettings =
+            serde_json::from_str(r#"{"LastShotShowVideos": true}"#).unwrap();
         assert_eq!(missing.last_shot_loops, 1, "a missing key plays once");
         assert_eq!(VideoSettings::default().last_shot_loops, 1);
         assert_eq!(
-            AppSettings::default().restored_defaults().video.last_shot_loops,
+            AppSettings::default()
+                .restored_defaults()
+                .video
+                .last_shot_loops,
             1,
             "Restore Defaults gives one play"
         );
@@ -6821,4 +6897,3 @@ mod tests {
         );
     }
 }
-

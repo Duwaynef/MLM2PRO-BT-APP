@@ -106,14 +106,12 @@ fn ufw_active() -> bool {
         Ok(text) => text,
         Err(_) => return false,
     };
-    let enabled = conf
-        .lines()
-        .any(|line| {
-            line.trim_start()
-                .strip_prefix("ENABLED=")
-                .map(|value| value.trim() == "yes")
-                .unwrap_or(false)
-        });
+    let enabled = conf.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("ENABLED=")
+            .map(|value| value.trim() == "yes")
+            .unwrap_or(false)
+    });
     enabled && output_ok(&read("systemctl", &["is-active", "ufw"]))
 }
 
@@ -126,16 +124,11 @@ fn read(program: &str, args: &[&str]) -> String {
 }
 
 fn firewalld_active() -> bool {
-    let out = spawn(
-        "firewall-cmd",
-        &[String::from("--state")],
-    );
+    let out = spawn("firewall-cmd", &[String::from("--state")]);
     match out {
         // The word, not the exit code: `--state` says "running" when
         // firewalld runs; a stub that merely exits 0 is not firewalld.
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim() == "running"
-        }
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "running",
         _ => false,
     }
 }
@@ -186,7 +179,9 @@ fn firewalld_rule_state(port: u16, subnet: Option<&str>) -> RuleState {
         }
     }
     if rich.lines().any(|line| line.contains(&port_token))
-        || ports.lines().any(|line| line.trim() == format!("{port}/tcp"))
+        || ports
+            .lines()
+            .any(|line| line.trim() == format!("{port}/tcp"))
     {
         return RuleState::Other;
     }
@@ -264,10 +259,7 @@ fn spawn_detect(port: u16, subnet: Option<String>, gen: u64) {
 /// True while a background detection is in flight, so the Settings row can
 /// keep redrawing until the answer lands.
 pub fn detecting() -> bool {
-    CACHE
-        .lock()
-        .map(|state| state.in_flight)
-        .unwrap_or(false)
+    CACHE.lock().map(|state| state.in_flight).unwrap_or(false)
 }
 
 fn detect_now(port: u16, subnet: Option<&str>) -> Status {
@@ -428,13 +420,13 @@ pub fn run_on_worker(commands: Vec<(Vec<String>, String)>) {
                 Ok(out) if out.status.success() => {}
                 Ok(out) => {
                     let text = String::from_utf8_lossy(&out.stderr).to_string();
-                    outcome = Err(if text.contains("ancelled")
-                        || out.status.code() == Some(126)
-                    {
-                        "Cancelled at the password prompt.".to_string()
-                    } else {
-                        "The firewall refused the change.".to_string()
-                    });
+                    outcome = Err(
+                        if text.contains("ancelled") || out.status.code() == Some(126) {
+                            "Cancelled at the password prompt.".to_string()
+                        } else {
+                            "The firewall refused the change.".to_string()
+                        },
+                    );
                     break;
                 }
                 Err(e) => {
@@ -490,7 +482,10 @@ mod tests {
         std::sync::Mutex::new(Vec::new());
 
     fn runner(program: &str, args: &[String]) -> io::Result<std::process::Output> {
-        FAKE_SEEN.lock().unwrap().push(format!("{program} {}", args.join(" ")));
+        FAKE_SEEN
+            .lock()
+            .unwrap()
+            .push(format!("{program} {}", args.join(" ")));
         for (needle, answer, success) in FAKE_RULES.lock().unwrap().iter() {
             if program.contains(needle.as_str()) {
                 return if *success { ok(answer) } else { fail() };
@@ -508,7 +503,10 @@ mod tests {
     }
 
     fn respond(needle: &str, answer: &'static str, success: bool) {
-        FAKE_RULES.lock().unwrap().push((needle.to_string(), answer, success));
+        FAKE_RULES
+            .lock()
+            .unwrap()
+            .push((needle.to_string(), answer, success));
     }
 
     fn seen() -> Vec<String> {
@@ -734,7 +732,12 @@ mod tests {
         invalidate();
     }
 
-    fn scan(dir: &std::path::Path, root: &std::path::Path, needles: &[&str], out: &mut Vec<String>) {
+    fn scan(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+        needles: &[&str],
+        out: &mut Vec<String>,
+    ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };

@@ -8,21 +8,21 @@ use tokio::sync::mpsc;
 
 use crate::launch_monitor::mlm2pro::bootstrap::LinkProfile;
 use crate::launch_monitor::mlm2pro::native_format::{base64_decode, base64_encode};
-use crate::measurement::{map_gspro_club_to_mlm, round1, M_TO_YD, MS_TO_MPH};
 use crate::launch_monitor::ChargeState;
+use crate::measurement::{map_gspro_club_to_mlm, round1, MS_TO_MPH, M_TO_YD};
 use crate::state::{BackendCommand, SharedContext};
 
 use super::camera::{camera_slot, camera_start_plan, CameraStartPlan, CameraState};
 use super::chain::{
     apply_cancel_rearm, apply_device_state, apply_mlm_command_failed, apply_power_off_event,
     apply_session_started, apply_sleep_event, arm_disposition, arm_retry_decision,
-    handshake_repair_target, can_fire_queued_arm, command_failed_effect, push_wakeup_if_asleep,
-    rf1d_auto_rearm, session_sync_ready, stage_timeout, ArmDisposition, HandshakePhase, ChainStage,
-    CommandFailedEffect, RdcChain,
+    can_fire_queued_arm, command_failed_effect, handshake_repair_target, push_wakeup_if_asleep,
+    rf1d_auto_rearm, session_sync_ready, stage_timeout, ArmDisposition, ChainStage,
+    CommandFailedEffect, HandshakePhase, RdcChain,
 };
 use super::envelope::{
-    comm_seed_from_b64, open_inbound_envelope, unscramble_rdc_payload, scramble_rdc_payload,
-    rdc_static_comm_seed, select_chain_seed, RDC_COMM_SEED_LEN, RDC_TS_FORMAT,
+    comm_seed_from_b64, open_inbound_envelope, rdc_static_comm_seed, scramble_rdc_payload,
+    select_chain_seed, unscramble_rdc_payload, RDC_COMM_SEED_LEN, RDC_TS_FORMAT,
 };
 use super::protocol::{
     build_api_authenticate_packet, build_club_info_packet, build_command_packet,
@@ -31,16 +31,16 @@ use super::protocol::{
     cmd_disarm_device, cmd_session_info, comm_seed_of, comm_seed_partner_body, event_id_of,
     event_name_of, non_empty, normalize_ball_type, redact_sensitive_str, rejected_command_is_arm,
     response_status_of, ApiEventKind, RdcEvent, SessionInfoParams, ARM_ACK_WINDOW,
-    ARM_MAX_ATTEMPTS, ARM_RETRY_PAUSE, HANDSHAKE_SETTLE_DELAY, CMD_DISCONNECT_DEVICE, CMD_END_SESSION,
-    CMD_GET_COMM_KEY, CMD_NAME_API_AUTHENTICATE, CMD_NAME_ARM_DEVICE, CMD_NAME_DISARM_DEVICE,
+    ARM_MAX_ATTEMPTS, ARM_RETRY_PAUSE, CMD_DISCONNECT_DEVICE, CMD_END_SESSION, CMD_GET_COMM_KEY,
+    CMD_NAME_API_AUTHENTICATE, CMD_NAME_ARM_DEVICE, CMD_NAME_DISARM_DEVICE,
     CMD_NAME_DISCONNECT_DEVICE, CMD_NAME_END_SESSION, CMD_NAME_GET_COMM_KEY, CMD_NAME_SESSION_INFO,
     CMD_NAME_SET_GOLF_CLUB_TYPE, CMD_NAME_START_SESSION, CMD_NAME_SYNC_SYSTEM_TIME,
     CMD_SET_GOLF_CLUB_TYPE, CMD_START_SESSION, CMD_SYNC_SYSTEM_TIME, CMD_WAKEUP_DEVICE,
     DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C, DISARM_TEARDOWN_WAIT, DISCONNECT_FLUSH_DELAY,
     END_SESSION_MAX_ATTEMPTS, END_SESSION_RETRY_PAUSE, END_SESSION_WAIT_PER_ATTEMPT,
     EVT_DEVICE_ARMED, EVT_DEVICE_DISARMED, EVT_DEVICE_PARAMS, EVT_GET_COMM_KEY_RESULT,
-    EVT_MLM_COMMAND_FAILED, EVT_READY, EVT_SESSION_STARTED, EVT_TELEMETRY, HANDSHAKE_TIMEOUT,
-    RDC_SENTINEL_CONNECT, RDC_SENTINEL_DISCONNECT, RDC_ZMQ_PORT,
+    EVT_MLM_COMMAND_FAILED, EVT_READY, EVT_SESSION_STARTED, EVT_TELEMETRY, HANDSHAKE_SETTLE_DELAY,
+    HANDSHAKE_TIMEOUT, RDC_SENTINEL_CONNECT, RDC_SENTINEL_DISCONNECT, RDC_ZMQ_PORT,
 };
 use super::shots::{
     build_rdc_open_connect_shot, compute_smash_factor, is_valid_rdc_shot, rdc_payload_of,
@@ -228,10 +228,7 @@ fn api_authenticate_packet_plaintext_mode() {
     let data = parsed.get("Data").expect("Data must be JSON object");
     assert_eq!(data.get("PartnerId").and_then(Value::as_str), Some("PID"));
     assert_eq!(data.get("ApiKey").and_then(Value::as_str), Some("PCODE"));
-    assert_eq!(
-        data.get("SecretKey").and_then(Value::as_str),
-        Some("PWORD")
-    );
+    assert_eq!(data.get("SecretKey").and_then(Value::as_str), Some("PWORD"));
     assert!(data.get("TS").is_none());
 }
 
@@ -777,9 +774,10 @@ fn sync_system_time_pre_step_shape() {
 #[test]
 fn comm_seed_data_uses_static_partner_id_not_demo() {
     let body = comm_seed_partner_body().expect("static partner id must unscramble");
-    let static_pid =
-        crate::launch_monitor::mlm2pro::bootstrap::static_peer_id().expect("static pid unscrambles");
-    let demo_pid = crate::launch_monitor::mlm2pro::bootstrap::peer_id().expect("demo pid unscrambles");
+    let static_pid = crate::launch_monitor::mlm2pro::bootstrap::static_peer_id()
+        .expect("static pid unscrambles");
+    let demo_pid =
+        crate::launch_monitor::mlm2pro::bootstrap::peer_id().expect("demo pid unscrambles");
     assert_ne!(static_pid, demo_pid);
     assert_eq!(
         body.get("PartnerId").and_then(Value::as_str),
@@ -831,7 +829,8 @@ fn open_inbound_envelope_preserves_outer_fields_and_passthrough_null() {
     assert_eq!(out.get("Data"), Some(&inner));
     assert_ne!(out, inner);
 
-    let static_scrambled = scramble_rdc_payload(rdc_static_comm_seed(), &inner, false).expect("scramble");
+    let static_scrambled =
+        scramble_rdc_payload(rdc_static_comm_seed(), &inner, false).expect("scramble");
     let static_envelope = json!({ "EventID": 1, "IsEncrypted": true, "Data": static_scrambled });
     let other_key = base64_encode(&[9u8; RDC_COMM_SEED_LEN]);
     let creds = LinkProfile {
@@ -1000,7 +999,10 @@ fn request_arm_in_stage_idle_queues_instead_of_sending() {
 fn stage_timeouts_match_native_spec() {
     assert_eq!(HANDSHAKE_SETTLE_DELAY, Duration::from_millis(1500));
     assert_eq!(stage_timeout(ChainStage::CommSeed), Duration::from_secs(5));
-    assert_eq!(stage_timeout(ChainStage::Handshake), Duration::from_secs(15));
+    assert_eq!(
+        stage_timeout(ChainStage::Handshake),
+        Duration::from_secs(15)
+    );
     assert_eq!(stage_timeout(ChainStage::Start), Duration::from_secs(10));
     assert_eq!(stage_timeout(ChainStage::Idle), Duration::from_secs(10));
     assert_eq!(stage_timeout(ChainStage::Ready), Duration::from_secs(10));
@@ -1024,7 +1026,10 @@ fn handshake_phase_ladder_transitions_in_order() {
     assert_eq!(second, HandshakePhase::FreshBootstrapAfterCoap);
     let third = handshake_repair_target(second, Some(&good), true);
     assert_eq!(third, HandshakePhase::Exhausted);
-    assert_eq!(handshake_repair_target(third, None, false), HandshakePhase::Exhausted);
+    assert_eq!(
+        handshake_repair_target(third, None, false),
+        HandshakePhase::Exhausted
+    );
 
     assert_eq!(
         handshake_repair_target(HandshakePhase::Cached, None, true),
@@ -1209,7 +1214,10 @@ fn the_units_own_distances_are_converted_and_never_sent() {
 
     // The simulator's JSON never sees them.
     let payload = msg.build_payload(false).unwrap();
-    assert!(!payload.contains("Carry") && !payload.contains("Apex"), "{payload}");
+    assert!(
+        !payload.contains("Carry") && !payload.contains("Apex"),
+        "{payload}"
+    );
 }
 
 /// The unit's measured flight trace: when the `9044` event carries
@@ -1222,15 +1230,33 @@ fn the_measured_flight_trace_rides_along_and_is_never_sent() {
     // A real shot's coefficients (a 7-iron from the 2026-12-18 session
     // logs; the payload carries no device identity).
     let coeffs = json!([
-        [-0.05474882945418358, 1.8920297622680664, -0.46176019310951233,
-         0.11686696857213974, -0.03519054129719734, 0.0070266579277813435,
-         -0.0005752862780354917],
-        [-0.3064577877521515, 5.563354969024658, -4.065065860748291,
-         -0.043347783386707306, 0.06105310097336769, -0.01007175538688898,
-         0.0004518457571975887],
-        [2.350374460220337, 18.62295913696289, -1.600282907485962,
-         0.3832522928714752, -0.07876066863536835, 0.013290522620081902,
-         -0.0010374371195212009]
+        [
+            -0.05474882945418358,
+            1.8920297622680664,
+            -0.46176019310951233,
+            0.11686696857213974,
+            -0.03519054129719734,
+            0.0070266579277813435,
+            -0.0005752862780354917
+        ],
+        [
+            -0.3064577877521515,
+            5.563354969024658,
+            -4.065065860748291,
+            -0.043347783386707306,
+            0.06105310097336769,
+            -0.01007175538688898,
+            0.0004518457571975887
+        ],
+        [
+            2.350374460220337,
+            18.62295913696289,
+            -1.600282907485962,
+            0.3832522928714752,
+            -0.07876066863536835,
+            0.013290522620081902,
+            -0.0010374371195212009
+        ]
     ]);
     let envelope = json!({
         "EventID": 9044,
@@ -1264,7 +1290,10 @@ fn the_measured_flight_trace_rides_along_and_is_never_sent() {
         crate::launch_monitor::mlm2pro::settings::BallType::default(),
         super::shots::ClubSource::Shot,
     );
-    let path = msg.lm_extras.flight_path.expect("the trace becomes a measured path");
+    let path = msg
+        .lm_extras
+        .flight_path
+        .expect("the trace becomes a measured path");
     assert!((path.duration_secs - 1.375).abs() < 1e-12);
     // Yards, not metres: the wire's 2.35 m ball distance is 2.57 yd.
     assert!((path.z[0] - 2.350374460220337 * M_TO_YD).abs() < 1e-9);
@@ -1305,8 +1334,18 @@ fn the_measured_flight_trace_rides_along_and_is_never_sent() {
     assert_eq!(durationless.lm_extras.flight_path, None);
     let mut malformed = shot.clone();
     let two_rows = serde_json::Value::Array(vec![
-        serde_json::Value::Array(vec![0.0_f64; 7].into_iter().map(serde_json::Value::from).collect()),
-        serde_json::Value::Array(vec![0.0_f64; 7].into_iter().map(serde_json::Value::from).collect()),
+        serde_json::Value::Array(
+            vec![0.0_f64; 7]
+                .into_iter()
+                .map(serde_json::Value::from)
+                .collect(),
+        ),
+        serde_json::Value::Array(
+            vec![0.0_f64; 7]
+                .into_iter()
+                .map(serde_json::Value::from)
+                .collect(),
+        ),
     ]);
     malformed.trace_poly_coeffs_xyz = Some(two_rows);
     let broken = build_rdc_open_connect_shot(
@@ -1322,7 +1361,10 @@ fn the_measured_flight_trace_rides_along_and_is_never_sent() {
     // The simulator's JSON never sees the coefficients: byte for byte the
     // message of a shot without the trace.
     let payload = msg.build_payload(false).unwrap();
-    assert!(!payload.contains("Trace") && !payload.contains("Poly"), "{payload}");
+    assert!(
+        !payload.contains("Trace") && !payload.contains("Poly"),
+        "{payload}"
+    );
     assert_eq!(payload, none.build_payload(false).unwrap());
 }
 
@@ -1812,7 +1854,13 @@ fn deferred_fetch_waits_for_2006_serial_before_exhaustion() {
 
     // Entering Handshake with no creds and no serial arms `step_due` and does NOT
     // trigger `handshake_repair_needed` immediately.
-    assert!(!client.send_stage_packet(&mut chain, ChainStage::Handshake, None, &[0u8; 32], &mut outbox));
+    assert!(!client.send_stage_packet(
+        &mut chain,
+        ChainStage::Handshake,
+        None,
+        &[0u8; 32],
+        &mut outbox
+    ));
     assert!(!chain.handshake_repair_needed);
     assert!(!chain.halted);
     assert!(
@@ -2146,8 +2194,14 @@ async fn without_waiting_the_shot_goes_out_at_once() {
     let options = shot.shot_data_options.as_ref().unwrap();
     assert!(options.contains_ball_data && options.contains_club_data);
     assert!(!shot.is_club_only());
-    assert_eq!(shot.ball_data.as_ref().unwrap().speed, round1(60.0 * MS_TO_MPH));
-    assert_eq!(shot.club_data.as_ref().unwrap().speed, round1(40.0 * MS_TO_MPH));
+    assert_eq!(
+        shot.ball_data.as_ref().unwrap().speed,
+        round1(60.0 * MS_TO_MPH)
+    );
+    assert_eq!(
+        shot.club_data.as_ref().unwrap().speed,
+        round1(40.0 * MS_TO_MPH)
+    );
 
     // The simulator's JSON equals the waiting path's no-club-data packet:
     // the setting changes when it goes out, never what it contains.
@@ -2179,8 +2233,7 @@ async fn late_club_data_updates_the_record_not_the_simulator() {
     client.handle_shot_parameters(&mut chain, &ball_event(60.0));
     let shot = next_shot(&mut rx).expect("sent without waiting");
     // Stored the way the client stores it.
-    let record =
-        crate::open_connect::shot_record_from_msg(&shot, &client.ctx, "Success");
+    let record = crate::open_connect::shot_record_from_msg(&shot, &client.ctx, "Success");
     client.ctx.record_shot(record);
 
     client.handle_club_data(&club_event());
@@ -2198,12 +2251,7 @@ async fn late_club_data_updates_the_record_not_the_simulator() {
     assert_eq!(stored.shot.club_path, Some(1.7));
     assert_eq!(stored.shot.club_speed, round1(42.0 * MS_TO_MPH));
     // And it was consumed: it is not held for the next shot as well.
-    assert!(client
-        .pending_shot
-        .lock()
-        .unwrap()
-        .recent_club
-        .is_none());
+    assert!(client.pending_shot.lock().unwrap().recent_club.is_none());
     let _ = std::fs::remove_dir_all(&client.ctx.data_dir);
 }
 
@@ -2560,7 +2608,10 @@ fn the_recorded_fw4_cycle_drives_the_readiness_reports() {
     let fields = |mode| {
         let snap = client.ctx.snapshot();
         let mlm = snap.mlm2pro();
-        simulator_fields(&fw4_ball_wait(mlm.native_armed, mlm.native_processing), mode)
+        simulator_fields(
+            &fw4_ball_wait(mlm.native_armed, mlm.native_processing),
+            mode,
+        )
     };
     let mut replay = |frames: &[&str]| -> Vec<u64> {
         let mut ids = Vec::new();
@@ -3213,7 +3264,12 @@ fn the_status_follows_the_armed_state_however_it_is_confirmed() {
     let mut cameras = CameraState::default();
 
     // Session ready behind the alignment gate: ALIGN until Start Session.
-    inbound(&client, &mut chain, &mut cameras, json!({ "EventID": 9041 }));
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 9041 }),
+    );
     assert_eq!(chain.stage, ChainStage::Ready);
     assert_eq!(
         client.ctx.snapshot().lm_status,
@@ -3277,7 +3333,10 @@ fn an_unanswered_arm_warns_and_any_confirmation_clears_it() {
     // first expiry, and the ladder retries exactly as before it existed —
     // the original ARM plus two retries, and nothing the warning added.
     client.handle_arm_ack_timeout(&mut chain, &mut outbox);
-    assert!(client.ctx.snapshot().arm_unconfirmed, "the unit never answered");
+    assert!(
+        client.ctx.snapshot().arm_unconfirmed,
+        "the unit never answered"
+    );
     assert_eq!(command_ids(&outbox), [10004; 2], "the ladder is unchanged");
     client.handle_arm_ack_timeout(&mut chain, &mut outbox);
     assert_eq!(command_ids(&outbox), [10004; 3]);
@@ -3286,7 +3345,12 @@ fn an_unanswered_arm_warns_and_any_confirmation_clears_it() {
     assert_eq!(command_ids(&outbox), [10004; 3], "giving up sends nothing");
 
     // `2007` clears the warning.
-    inbound(&client, &mut chain, &mut cameras, json!({ "EventID": 2007 }));
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2007 }),
+    );
     assert!(!client.ctx.snapshot().arm_unconfirmed);
     assert!(client.is_armed());
 
@@ -3294,7 +3358,12 @@ fn an_unanswered_arm_warns_and_any_confirmation_clears_it() {
     client.request_arm(&mut chain, &mut outbox);
     client.handle_arm_ack_timeout(&mut chain, &mut outbox);
     assert!(client.ctx.snapshot().arm_unconfirmed);
-    inbound(&client, &mut chain, &mut cameras, json!({ "EventID": 2008 }));
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 2008 }),
+    );
     assert!(!client.ctx.snapshot().arm_unconfirmed);
 
     // Raised again, then cleared by a new session (`9041`): the unit is
@@ -3302,7 +3371,12 @@ fn an_unanswered_arm_warns_and_any_confirmation_clears_it() {
     client.request_arm(&mut chain, &mut outbox);
     client.handle_arm_ack_timeout(&mut chain, &mut outbox);
     assert!(client.ctx.snapshot().arm_unconfirmed);
-    inbound(&client, &mut chain, &mut cameras, json!({ "EventID": 9041 }));
+    inbound(
+        &client,
+        &mut chain,
+        &mut cameras,
+        json!({ "EventID": 9041 }),
+    );
     assert!(!client.ctx.snapshot().arm_unconfirmed);
 
     // Raised again, then cleared by a late `2006` State 4: the GAP-04
@@ -3340,7 +3414,11 @@ fn an_unanswered_arm_warns_and_any_confirmation_clears_it() {
 #[test]
 fn gate_on_automatic_arms_never_skip_the_alignment() {
     use crate::launch_monitor::mlm2pro::alignment::CAMERA_RS;
-    for stage in [ChainStage::CommSeed, ChainStage::Handshake, ChainStage::Start] {
+    for stage in [
+        ChainStage::CommSeed,
+        ChainStage::Handshake,
+        ChainStage::Start,
+    ] {
         let client = client_with_gate(true, false);
         let mut chain = RdcChain::new();
         chain.stage = stage;
@@ -3465,176 +3543,220 @@ fn session_ready_respects_arm_and_disarm_requests_made_while_connecting() {
 }
 
 /// Where each value of an MLM2PRO shot comes from: the unit measures the
-    /// speeds and angles; spin is measured only with the RPT ball; the club
-    /// values follow the `9046` estimation type, and a held club is an
-    /// estimate.
-    #[test]
-    fn rdc_shot_provenance() {
-        use crate::launch_monitor::mlm2pro::rdc_zmq::shots::ClubSource;
-        use crate::launch_monitor::mlm2pro::settings::BallType;
-        use crate::open_connect::Provenance;
+/// speeds and angles; spin is measured only with the RPT ball; the club
+/// values follow the `9046` estimation type, and a held club is an
+/// estimate.
+#[test]
+fn rdc_shot_provenance() {
+    use crate::launch_monitor::mlm2pro::rdc_zmq::shots::ClubSource;
+    use crate::launch_monitor::mlm2pro::settings::BallType;
+    use crate::open_connect::Provenance;
 
-        let shot: RdcShotParameters = serde_json::from_value(json!({
-            "BallSpeed": 60.0, "ClubSpeed": 40.0, "LaunchAngle": 12.0,
-            "LaunchDirection": -1.4, "SpinRate": 2500.0, "SpinAxis": 3.5,
-            "ValidShotParams": true
-        }))
-        .unwrap();
+    let shot: RdcShotParameters = serde_json::from_value(json!({
+        "BallSpeed": 60.0, "ClubSpeed": 40.0, "LaunchAngle": 12.0,
+        "LaunchDirection": -1.4, "SpinRate": 2500.0, "SpinAxis": 3.5,
+        "ValidShotParams": true
+    }))
+    .unwrap();
 
-        // The RPT ball: spin measured; back and side computed here are
-        // derived; the shot's own club speed is the radar's.
-        let msg = build_rdc_open_connect_shot(
-            1, false, &shot, None, BallType::ChromeSoftX, ClubSource::Shot,
-        );
-        let p = msg.provenance;
-        assert_eq!(p.ball_speed, Provenance::Measured);
-        assert_eq!(p.vla, Provenance::Measured);
-        assert_eq!(p.hla, Provenance::Measured);
-        assert_eq!(p.total_spin, Provenance::Measured);
-        assert_eq!(p.spin_axis, Provenance::Measured);
-        assert_eq!(p.back_spin, Provenance::Derived);
-        assert_eq!(p.side_spin, Provenance::Derived);
-        assert_eq!(p.club_speed, Provenance::Measured);
-        assert_eq!(p.face_angle, Provenance::Missing);
-        assert_eq!(p.loft, Provenance::Missing);
+    // The RPT ball: spin measured; back and side computed here are
+    // derived; the shot's own club speed is the radar's.
+    let msg = build_rdc_open_connect_shot(
+        1,
+        false,
+        &shot,
+        None,
+        BallType::ChromeSoftX,
+        ClubSource::Shot,
+    );
+    let p = msg.provenance;
+    assert_eq!(p.ball_speed, Provenance::Measured);
+    assert_eq!(p.vla, Provenance::Measured);
+    assert_eq!(p.hla, Provenance::Measured);
+    assert_eq!(p.total_spin, Provenance::Measured);
+    assert_eq!(p.spin_axis, Provenance::Measured);
+    assert_eq!(p.back_spin, Provenance::Derived);
+    assert_eq!(p.side_spin, Provenance::Derived);
+    assert_eq!(p.club_speed, Provenance::Measured);
+    assert_eq!(p.face_angle, Provenance::Missing);
+    assert_eq!(p.loft, Provenance::Missing);
 
-        // Without the RPT ball, the spin is an estimate.
-        let msg = build_rdc_open_connect_shot(
-            1, false, &shot, None, BallType::Premium, ClubSource::Shot,
-        );
-        assert_eq!(msg.provenance.total_spin, Provenance::Estimated);
-        assert_eq!(msg.provenance.spin_axis, Provenance::Estimated);
-        assert_eq!(msg.provenance.ball_speed, Provenance::Measured);
+    // Without the RPT ball, the spin is an estimate.
+    let msg =
+        build_rdc_open_connect_shot(1, false, &shot, None, BallType::Premium, ClubSource::Shot);
+    assert_eq!(msg.provenance.total_spin, Provenance::Estimated);
+    assert_eq!(msg.provenance.spin_axis, Provenance::Estimated);
+    assert_eq!(msg.provenance.ball_speed, Provenance::Measured);
 
-        // A zero total spin is missing, not a reading.
-        let zero: RdcShotParameters = serde_json::from_value(json!({
-            "BallSpeed": 60.0, "ClubSpeed": 40.0, "LaunchAngle": 12.0,
-            "LaunchDirection": 0.0, "SpinRate": 0.0, "SpinAxis": 0.0
-        }))
-        .unwrap();
-        let msg = build_rdc_open_connect_shot(
-            1, false, &zero, None, BallType::ChromeSoftX, ClubSource::Shot,
-        );
-        assert_eq!(msg.provenance.total_spin, Provenance::Missing);
-        assert_eq!(msg.provenance.back_spin, Provenance::Missing);
-        assert_eq!(msg.provenance.side_spin, Provenance::Missing);
-        assert_eq!(msg.provenance.spin_axis, Provenance::Missing);
+    // A zero total spin is missing, not a reading.
+    let zero: RdcShotParameters = serde_json::from_value(json!({
+        "BallSpeed": 60.0, "ClubSpeed": 40.0, "LaunchAngle": 12.0,
+        "LaunchDirection": 0.0, "SpinRate": 0.0, "SpinAxis": 0.0
+    }))
+    .unwrap();
+    let msg = build_rdc_open_connect_shot(
+        1,
+        false,
+        &zero,
+        None,
+        BallType::ChromeSoftX,
+        ClubSource::Shot,
+    );
+    assert_eq!(msg.provenance.total_spin, Provenance::Missing);
+    assert_eq!(msg.provenance.back_spin, Provenance::Missing);
+    assert_eq!(msg.provenance.side_spin, Provenance::Missing);
+    assert_eq!(msg.provenance.spin_axis, Provenance::Missing);
 
-        // Club data from the 9046 event follows its estimation type: 0 is
-        // what the unit reports for club data it measured.
-        let club0 = RdcClubData {
-            attack_angle: Some(-4.5),
-            club_path: Some(1.7),
-            club_data_est_type: Some(0),
-            club_speed: Some(42.0),
-            club_data_num_gs_obs: None,
-            club_data_proj_error: None,
-        };
-        let msg = build_rdc_open_connect_shot(
-            1, false, &shot, Some(&club0), BallType::ChromeSoftX, ClubSource::Event,
-        );
-        assert_eq!(msg.provenance.attack_angle, Provenance::Measured);
-        assert_eq!(msg.provenance.club_path, Provenance::Measured);
-        assert_eq!(msg.provenance.club_speed, Provenance::Measured);
+    // Club data from the 9046 event follows its estimation type: 0 is
+    // what the unit reports for club data it measured.
+    let club0 = RdcClubData {
+        attack_angle: Some(-4.5),
+        club_path: Some(1.7),
+        club_data_est_type: Some(0),
+        club_speed: Some(42.0),
+        club_data_num_gs_obs: None,
+        club_data_proj_error: None,
+    };
+    let msg = build_rdc_open_connect_shot(
+        1,
+        false,
+        &shot,
+        Some(&club0),
+        BallType::ChromeSoftX,
+        ClubSource::Event,
+    );
+    assert_eq!(msg.provenance.attack_angle, Provenance::Measured);
+    assert_eq!(msg.provenance.club_path, Provenance::Measured);
+    assert_eq!(msg.provenance.club_speed, Provenance::Measured);
 
-        // Any other estimation type stays an estimate.
-        let club1 = RdcClubData {
-            attack_angle: Some(-4.5),
-            club_data_est_type: Some(1),
-            ..Default::default()
-        };
-        let msg = build_rdc_open_connect_shot(
-            1, false, &shot, Some(&club1), BallType::ChromeSoftX, ClubSource::Event,
-        );
-        assert_eq!(msg.provenance.attack_angle, Provenance::Estimated);
+    // Any other estimation type stays an estimate.
+    let club1 = RdcClubData {
+        attack_angle: Some(-4.5),
+        club_data_est_type: Some(1),
+        ..Default::default()
+    };
+    let msg = build_rdc_open_connect_shot(
+        1,
+        false,
+        &shot,
+        Some(&club1),
+        BallType::ChromeSoftX,
+        ClubSource::Event,
+    );
+    assert_eq!(msg.provenance.attack_angle, Provenance::Estimated);
 
-        // EstType 3 means the club was not seen: the club drops out and the
-        // shot's own fields stand in.
-        let with_aoa: RdcShotParameters = serde_json::from_value(json!({
-            "BallSpeed": 60.0, "ClubSpeed": 40.0, "LaunchAngle": 12.0,
-            "LaunchDirection": 0.0, "SpinRate": 0.0, "SpinAxis": 0.0,
-            "AttackAngle": -3.0
-        }))
-        .unwrap();
-        let club3 = RdcClubData {
-            attack_angle: Some(-4.5),
-            club_data_est_type: Some(3),
-            ..Default::default()
-        };
-        let msg = build_rdc_open_connect_shot(
-            1, false, &with_aoa, Some(&club3), BallType::ChromeSoftX, ClubSource::Event,
-        );
-        assert_eq!(msg.provenance.attack_angle, Provenance::Measured);
-        assert_eq!(msg.club_data.unwrap().angle_of_attack, Some(-3.0));
+    // EstType 3 means the club was not seen: the club drops out and the
+    // shot's own fields stand in.
+    let with_aoa: RdcShotParameters = serde_json::from_value(json!({
+        "BallSpeed": 60.0, "ClubSpeed": 40.0, "LaunchAngle": 12.0,
+        "LaunchDirection": 0.0, "SpinRate": 0.0, "SpinAxis": 0.0,
+        "AttackAngle": -3.0
+    }))
+    .unwrap();
+    let club3 = RdcClubData {
+        attack_angle: Some(-4.5),
+        club_data_est_type: Some(3),
+        ..Default::default()
+    };
+    let msg = build_rdc_open_connect_shot(
+        1,
+        false,
+        &with_aoa,
+        Some(&club3),
+        BallType::ChromeSoftX,
+        ClubSource::Event,
+    );
+    assert_eq!(msg.provenance.attack_angle, Provenance::Measured);
+    assert_eq!(msg.club_data.unwrap().angle_of_attack, Some(-3.0));
 
-        // A held club from before the shot is an estimate.
-        let msg = build_rdc_open_connect_shot(
-            1, false, &shot, Some(&club0), BallType::ChromeSoftX, ClubSource::Held,
-        );
-        assert_eq!(msg.provenance.attack_angle, Provenance::Estimated);
-        assert_eq!(msg.provenance.club_path, Provenance::Estimated);
+    // A held club from before the shot is an estimate.
+    let msg = build_rdc_open_connect_shot(
+        1,
+        false,
+        &shot,
+        Some(&club0),
+        BallType::ChromeSoftX,
+        ClubSource::Held,
+    );
+    assert_eq!(msg.provenance.attack_angle, Provenance::Estimated);
+    assert_eq!(msg.provenance.club_path, Provenance::Estimated);
 
-        // A club speed of 0 is missing.
-        let no_club_speed: RdcShotParameters = serde_json::from_value(json!({
-            "BallSpeed": 60.0, "ClubSpeed": 0.0, "LaunchAngle": 12.0,
-            "LaunchDirection": 0.0, "SpinRate": 0.0, "SpinAxis": 0.0
-        }))
-        .unwrap();
-        let msg = build_rdc_open_connect_shot(
-            1, false, &no_club_speed, None, BallType::ChromeSoftX, ClubSource::Shot,
-        );
-        assert_eq!(msg.provenance.club_speed, Provenance::Missing);
-    }
+    // A club speed of 0 is missing.
+    let no_club_speed: RdcShotParameters = serde_json::from_value(json!({
+        "BallSpeed": 60.0, "ClubSpeed": 0.0, "LaunchAngle": 12.0,
+        "LaunchDirection": 0.0, "SpinRate": 0.0, "SpinAxis": 0.0
+    }))
+    .unwrap();
+    let msg = build_rdc_open_connect_shot(
+        1,
+        false,
+        &no_club_speed,
+        None,
+        BallType::ChromeSoftX,
+        ClubSource::Shot,
+    );
+    assert_eq!(msg.provenance.club_speed, Provenance::Missing);
+}
 
-    /// The quality of the `9046` club reading — the estimation type, the
-    /// number of GS observations, the projection error — rides with the
-    /// shot's process-only club data for the quality badge, and never
-    /// appears in the simulator's JSON.
-    #[test]
-    fn club_data_quality_rides_with_the_shot_never_with_the_simulator() {
-        use crate::launch_monitor::mlm2pro::rdc_zmq::shots::ClubSource;
-        use crate::launch_monitor::mlm2pro::settings::BallType;
+/// The quality of the `9046` club reading — the estimation type, the
+/// number of GS observations, the projection error — rides with the
+/// shot's process-only club data for the quality badge, and never
+/// appears in the simulator's JSON.
+#[test]
+fn club_data_quality_rides_with_the_shot_never_with_the_simulator() {
+    use crate::launch_monitor::mlm2pro::rdc_zmq::shots::ClubSource;
+    use crate::launch_monitor::mlm2pro::settings::BallType;
 
-        let shot: RdcShotParameters = serde_json::from_value(json!({
-            "BallSpeed": 60.0, "ClubSpeed": 40.0, "LaunchAngle": 12.0,
-            "LaunchDirection": 0.0, "SpinRate": 2500.0, "SpinAxis": 0.0
-        }))
-        .unwrap();
-        // A payload like the unit's `9046`: the two quality fields ride along.
-        let club: RdcClubData = serde_json::from_value(json!({
-            "AttackAngle": -4.5,
-            "ClubPath": 1.7,
-            "ClubDataEstType": 0,
-            "ClubDataNumGsObs": 7.0,
-            "ClubDataProjError": 4.03,
-            "ClubSpeed": 42.0
-        }))
-        .unwrap();
-        assert_eq!(club.club_data_est_type, Some(0));
-        assert_eq!(club.club_data_num_gs_obs, Some(7.0));
-        assert_eq!(club.club_data_proj_error, Some(4.03));
+    let shot: RdcShotParameters = serde_json::from_value(json!({
+        "BallSpeed": 60.0, "ClubSpeed": 40.0, "LaunchAngle": 12.0,
+        "LaunchDirection": 0.0, "SpinRate": 2500.0, "SpinAxis": 0.0
+    }))
+    .unwrap();
+    // A payload like the unit's `9046`: the two quality fields ride along.
+    let club: RdcClubData = serde_json::from_value(json!({
+        "AttackAngle": -4.5,
+        "ClubPath": 1.7,
+        "ClubDataEstType": 0,
+        "ClubDataNumGsObs": 7.0,
+        "ClubDataProjError": 4.03,
+        "ClubSpeed": 42.0
+    }))
+    .unwrap();
+    assert_eq!(club.club_data_est_type, Some(0));
+    assert_eq!(club.club_data_num_gs_obs, Some(7.0));
+    assert_eq!(club.club_data_proj_error, Some(4.03));
 
-        let msg = build_rdc_open_connect_shot(
-            1, false, &shot, Some(&club), BallType::ChromeSoftX, ClubSource::Event,
-        );
-        let cd = msg.club_data.as_ref().expect("club data");
-        assert_eq!(cd.est_type, Some(0));
-        assert_eq!(cd.num_gs_obs, Some(7));
-        assert_eq!(cd.proj_error, Some(4.03));
-        // The simulator's JSON is byte for byte what it was before.
-        let json = msg.to_json().unwrap();
-        assert!(!json.contains("NumGsObs"), "{json}");
-        assert!(!json.contains("ProjError"), "{json}");
-        assert!(!json.contains("EstType"), "{json}");
+    let msg = build_rdc_open_connect_shot(
+        1,
+        false,
+        &shot,
+        Some(&club),
+        BallType::ChromeSoftX,
+        ClubSource::Event,
+    );
+    let cd = msg.club_data.as_ref().expect("club data");
+    assert_eq!(cd.est_type, Some(0));
+    assert_eq!(cd.num_gs_obs, Some(7));
+    assert_eq!(cd.proj_error, Some(4.03));
+    // The simulator's JSON is byte for byte what it was before.
+    let json = msg.to_json().unwrap();
+    assert!(!json.contains("NumGsObs"), "{json}");
+    assert!(!json.contains("ProjError"), "{json}");
+    assert!(!json.contains("EstType"), "{json}");
 
-        // A club the unit never saw (est 3) still carries its provenance:
-        // the badge reads it as an estimate.
-        let club3: RdcClubData = serde_json::from_value(json!({
-            "ClubDataEstType": 3
-        }))
-        .unwrap();
-        let msg = build_rdc_open_connect_shot(
-            1, false, &shot, Some(&club3), BallType::ChromeSoftX, ClubSource::Event,
-        );
-        assert_eq!(msg.club_data.as_ref().and_then(|c| c.est_type), Some(3));
-    }
+    // A club the unit never saw (est 3) still carries its provenance:
+    // the badge reads it as an estimate.
+    let club3: RdcClubData = serde_json::from_value(json!({
+        "ClubDataEstType": 3
+    }))
+    .unwrap();
+    let msg = build_rdc_open_connect_shot(
+        1,
+        false,
+        &shot,
+        Some(&club3),
+        BallType::ChromeSoftX,
+        ClubSource::Event,
+    );
+    assert_eq!(msg.club_data.as_ref().and_then(|c| c.est_type), Some(3));
+}

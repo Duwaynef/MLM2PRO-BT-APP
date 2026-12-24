@@ -590,9 +590,13 @@ pub fn start_installed_update(logger: &AppLogger, data_dir: &Path) {
     // very start. The spawn result is added afterwards.
     let mut marker = restart::RestartMarker::new(&from, &tag, std::process::id());
     if let Err(e) = restart::begin_update(data_dir, &marker) {
-        logger.warn(format!("The update restart marker could not be written: {e}"));
+        logger.warn(format!(
+            "The update restart marker could not be written: {e}"
+        ));
     }
-    logger.info(format!("Starting the new version {name} ({from} \u{2192} {tag})"));
+    logger.info(format!(
+        "Starting the new version {name} ({from} \u{2192} {tag})"
+    ));
     // Not waited on: the child is the new app and runs on after this one.
     let child = command.spawn();
     match &child {
@@ -747,11 +751,19 @@ fn replace_bundled_ffmpeg(
     has_ffmpeg: bool,
     logger: &AppLogger,
 ) {
-    let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let ffmpeg_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     // On Linux the app may have been copied to a folder like `~/.local/bin`. An
     // FFmpeg there is the user's, and a new one would hide that of the system.
     let ffmpeg = installation.dir.join(ffmpeg_name);
-    let ours = installation.dir.join(LICENSES_DIR).join(FFMPEG_NOTICES[0]).is_file()
+    let ours = installation
+        .dir
+        .join(LICENSES_DIR)
+        .join(FFMPEG_NOTICES[0])
+        .is_file()
         || installation.dir.join(FFMPEG_NOTICES[0]).is_file();
     // Versions from before it was bundled, or somebody deleted it.
     let missing = !has_ffmpeg && !ffmpeg.is_file();
@@ -794,11 +806,18 @@ fn move_to_licenses(new: &Path, install_dir: &Path, name: &str, logger: &AppLogg
             return;
         }
     }
-    if !fs::symlink_metadata(&dir).map(|m| m.is_dir() && !m.is_symlink()).unwrap_or(false) {
+    if !fs::symlink_metadata(&dir)
+        .map(|m| m.is_dir() && !m.is_symlink())
+        .unwrap_or(false)
+    {
         return;
     }
     let target = dir.join(name);
-    if target.exists() && fs::symlink_metadata(&target).map(|m| m.is_symlink()).unwrap_or(true) {
+    if target.exists()
+        && fs::symlink_metadata(&target)
+            .map(|m| m.is_symlink())
+            .unwrap_or(true)
+    {
         return;
     }
     if let Err(e) = fs::copy(new, &target) {
@@ -806,7 +825,11 @@ fn move_to_licenses(new: &Path, install_dir: &Path, name: &str, logger: &AppLogg
         return;
     }
     let legacy = install_dir.join(name);
-    if legacy.is_file() && !fs::symlink_metadata(&legacy).map(|m| m.is_symlink()).unwrap_or(true) {
+    if legacy.is_file()
+        && !fs::symlink_metadata(&legacy)
+            .map(|m| m.is_symlink())
+            .unwrap_or(true)
+    {
         let _ = fs::remove_file(&legacy);
     }
 }
@@ -817,8 +840,8 @@ fn move_to_licenses(new: &Path, install_dir: &Path, name: &str, logger: &AppLogg
 #[cfg(not(target_os = "macos"))]
 fn update_license_files(install_dir: &Path, unpacked: &Path, logger: &AppLogger) {
     for name in LICENSE_FILES {
-        let have = install_dir.join(LICENSES_DIR).join(name).is_file()
-            || install_dir.join(name).is_file();
+        let have =
+            install_dir.join(LICENSES_DIR).join(name).is_file() || install_dir.join(name).is_file();
         if !have {
             continue;
         }
@@ -867,7 +890,9 @@ const HELP_DOCS: [&str; 15] = [
 fn update_help_files(install_dir: &Path, unpacked: &Path, logger: &AppLogger) {
     let is_plain_file = |p: &Path| {
         p.is_file()
-            && !fs::symlink_metadata(p).map(|m| m.is_symlink()).unwrap_or(true)
+            && !fs::symlink_metadata(p)
+                .map(|m| m.is_symlink())
+                .unwrap_or(true)
     };
     let refresh = |name: &str, new: PathBuf, target: PathBuf| {
         if !target.exists() || !is_plain_file(&target) {
@@ -913,7 +938,10 @@ fn update_help_files(install_dir: &Path, unpacked: &Path, logger: &AppLogger) {
         }
     }
     // A docs/ that is not a plain folder (a symlink, say) is left alone.
-    if fs::symlink_metadata(&docs_dir).map(|m| m.is_dir() && !m.is_symlink()).unwrap_or(false) {
+    if fs::symlink_metadata(&docs_dir)
+        .map(|m| m.is_dir() && !m.is_symlink())
+        .unwrap_or(false)
+    {
         for name in HELP_DOCS {
             let new = src_docs.join(name);
             if new.is_file() {
@@ -936,7 +964,9 @@ fn update_help_files_macos(install_dir: &Path, unpacked: &Path, logger: &AppLogg
     }
     let is_plain_file = |p: &Path| {
         p.is_file()
-            && !fs::symlink_metadata(p).map(|m| m.is_symlink()).unwrap_or(true)
+            && !fs::symlink_metadata(p)
+                .map(|m| m.is_symlink())
+                .unwrap_or(true)
     };
     let refresh = |name: &str, new: PathBuf, target: PathBuf| {
         if !is_plain_file(&target) {
@@ -962,7 +992,10 @@ fn update_help_files_macos(install_dir: &Path, unpacked: &Path, logger: &AppLogg
             return;
         }
     }
-    if fs::symlink_metadata(&docs_dir).map(|m| m.is_dir() && !m.is_symlink()).unwrap_or(false) {
+    if fs::symlink_metadata(&docs_dir)
+        .map(|m| m.is_dir() && !m.is_symlink())
+        .unwrap_or(false)
+    {
         for name in HELP_DOCS {
             let new = src_docs.join(name);
             if !new.is_file() {
@@ -987,7 +1020,9 @@ fn same_content(a: &Path, b: &Path) -> bool {
         Ok(hasher.finalize().into())
     };
     let size = |path: &Path| fs::metadata(path).map(|m| m.len()).ok();
-    size(a).is_some() && size(a) == size(b) && matches!((hash(a), hash(b)), (Ok(a), Ok(b)) if a == b)
+    size(a).is_some()
+        && size(a) == size(b)
+        && matches!((hash(a), hash(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Move `new` to `target`, even if that is a running program.
@@ -1012,17 +1047,17 @@ fn replace_file(new: &Path, target: &Path, logger: Option<&AppLogger>) -> std::i
 /// Windows does not let a running program be overwritten, only renamed.
 /// Every step goes to `log` in plain words, with file names only.
 #[cfg(any(not(target_os = "macos"), test))]
-fn replace_via_old(
-    new: &Path,
-    target: &Path,
-    log: &mut dyn FnMut(String),
-) -> std::io::Result<()> {
+fn replace_via_old(new: &Path, target: &Path, log: &mut dyn FnMut(String)) -> std::io::Result<()> {
     let name = crate::update_restart::file_name(target);
     if !target.exists() {
         let result = fs::rename(new, target);
         match &result {
-            Ok(()) => log(format!("Update: {name} did not exist; the new file was moved into place")),
-            Err(e) => log(format!("Update: moving the new {name} into place failed: {e}")),
+            Ok(()) => log(format!(
+                "Update: {name} did not exist; the new file was moved into place"
+            )),
+            Err(e) => log(format!(
+                "Update: moving the new {name} into place failed: {e}"
+            )),
         }
         return result;
     }
@@ -1035,7 +1070,9 @@ fn replace_via_old(
     }
     log(format!("Update: renamed the running {name} to {old_name}"));
     if let Err(e) = fs::rename(new, target) {
-        log(format!("Update: moving the new {name} into place failed: {e}"));
+        log(format!(
+            "Update: moving the new {name} into place failed: {e}"
+        ));
         let back = fs::rename(&old, target);
         log(match &back {
             Ok(()) => format!("Update: {old_name} was renamed back to {name}"),
@@ -1365,12 +1402,7 @@ mod tests {
                 },
             }
         };
-        let all = [
-            "preview-2-1-0-2",
-            "v1.9.9",
-            "v2.0.5",
-            "preview-2-1-0-10",
-        ];
+        let all = ["preview-2-1-0-2", "v1.9.9", "v2.0.5", "preview-2-1-0-10"];
         // A newer release of the channel, whichever tag carries it.
         assert_eq!(outcome(&all, "v2.0.0", UpdateChannel::Preview), "update");
         assert_eq!(outcome(&all, "v2.0.0", UpdateChannel::Stable), "update");
@@ -1410,23 +1442,37 @@ mod tests {
     #[test]
     fn nothing_newer_means_up_to_date_when_the_channel_holds_releases() {
         // Full releases the user is already on.
-        let full: Vec<GitHubRelease> =
-            ["v2.0.5", "v2.0.1"].iter().map(|tag| release(tag)).collect();
+        let full: Vec<GitHubRelease> = ["v2.0.5", "v2.0.1"]
+            .iter()
+            .map(|tag| release(tag))
+            .collect();
         assert_eq!(no_newer_outcome(&full, false), ChannelCheck::UpToDate);
         // Only previews: no full release to offer.
         let previews: Vec<GitHubRelease> =
             ["preview-2-1-0-2"].iter().map(|tag| release(tag)).collect();
-        assert_eq!(no_newer_outcome(&previews, false), ChannelCheck::NoReleaseOnChannel);
+        assert_eq!(
+            no_newer_outcome(&previews, false),
+            ChannelCheck::NoReleaseOnChannel
+        );
         // A draft full release is not one the channel offers.
         let mut draft = release("v2.0.5");
         draft.draft = true;
-        assert_eq!(no_newer_outcome(&[draft], false), ChannelCheck::NoReleaseOnChannel);
+        assert_eq!(
+            no_newer_outcome(&[draft], false),
+            ChannelCheck::NoReleaseOnChannel
+        );
         // A preview tag with the flag forgotten is still not a full release.
         let mut unflagged = release("preview-3-0-0-1");
         unflagged.prerelease = false;
-        assert_eq!(no_newer_outcome(&[unflagged], false), ChannelCheck::NoReleaseOnChannel);
+        assert_eq!(
+            no_newer_outcome(&[unflagged], false),
+            ChannelCheck::NoReleaseOnChannel
+        );
         // An empty stable channel is empty.
-        assert_eq!(no_newer_outcome(&[], false), ChannelCheck::NoReleaseOnChannel);
+        assert_eq!(
+            no_newer_outcome(&[], false),
+            ChannelCheck::NoReleaseOnChannel
+        );
         // The preview channel is up to date with nothing newer, empty or not.
         assert_eq!(no_newer_outcome(&[], true), ChannelCheck::UpToDate);
         assert_eq!(no_newer_outcome(&previews, true), ChannelCheck::UpToDate);
@@ -1641,7 +1687,11 @@ mod tests {
         // Added where there is none at all, but not next to the system's.
         let bare = dir.join("bare");
         let unpacked = dir.join("unpacked");
-        for (name, text) in [("mlm2pro-bt-app", "v3"), ("ffmpeg", "ff"), ("FFMPEG-LICENSE.txt", "l")] {
+        for (name, text) in [
+            ("mlm2pro-bt-app", "v3"),
+            ("ffmpeg", "ff"),
+            ("FFMPEG-LICENSE.txt", "l"),
+        ] {
             fs::create_dir_all(&unpacked).unwrap();
             fs::write(unpacked.join(name), text).unwrap();
         }
@@ -1700,7 +1750,10 @@ mod tests {
         let bare = dir.join("bare");
         fs::create_dir_all(&bare).unwrap();
         update_help_files(&bare, &unpacked, &logger(&dir));
-        assert!(bare.join("docs/shot-history.md").is_file(), "docs/ is created");
+        assert!(
+            bare.join("docs/shot-history.md").is_file(),
+            "docs/ is created"
+        );
         assert!(!bare.join("README.md").exists(), "top level stays put");
         // An archive without docs/ creates nothing.
         let nodocs = dir.join("nodocs");
@@ -1718,18 +1771,10 @@ mod tests {
             let ro = dir.join("ro");
             fs::create_dir_all(ro.join("docs")).unwrap();
             fs::write(ro.join("docs/shot-history.md"), "old").unwrap();
-            fs::set_permissions(
-                ro.join("docs"),
-                fs::Permissions::from_mode(0o555),
-            )
-            .unwrap();
+            fs::set_permissions(ro.join("docs"), fs::Permissions::from_mode(0o555)).unwrap();
             update_help_files(&ro, &unpacked, &logger(&dir));
             assert_eq!(fs::read(ro.join("docs/shot-history.md")).unwrap(), b"old");
-            fs::set_permissions(
-                ro.join("docs"),
-                fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+            fs::set_permissions(ro.join("docs"), fs::Permissions::from_mode(0o755)).unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1768,7 +1813,11 @@ mod tests {
         install_files(&installation, &unpacked, true, &logger(&dir)).unwrap();
 
         assert_eq!(fs::read(install.join(exe_name)).unwrap(), b"v5");
-        assert_eq!(fs::read(install.join("ffmpeg")).unwrap(), b"same", "left alone");
+        assert_eq!(
+            fs::read(install.join("ffmpeg")).unwrap(),
+            b"same",
+            "left alone"
+        );
         assert_eq!(fs::read(install.join("README.md")).unwrap(), b"new readme");
         assert_eq!(
             fs::read(install.join("docs/shot-history.md")).unwrap(),
@@ -1785,7 +1834,10 @@ mod tests {
         fs::write(&target, "old").unwrap();
         let mut lines = Vec::new();
         let mut log = |l: String| lines.push(l);
-        assert!(replace_via_old(&new, &target, &mut log).is_err(), "there is no new");
+        assert!(
+            replace_via_old(&new, &target, &mut log).is_err(),
+            "there is no new"
+        );
         assert_eq!(fs::read(&target).unwrap(), b"old");
 
         fs::write(&new, "new").unwrap();
@@ -1794,9 +1846,17 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert!(!new.exists() && !old_path(&target).exists());
         let all = lines.join("\n");
-        assert!(all.contains("moving the new app.exe into place failed"), "{all}");
-        assert!(all.contains("app.exe.old was renamed back to app.exe"), "{all}");
-        assert!(all.contains("the new app.exe is in place") && all.contains("app.exe.old was deleted"));
+        assert!(
+            all.contains("moving the new app.exe into place failed"),
+            "{all}"
+        );
+        assert!(
+            all.contains("app.exe.old was renamed back to app.exe"),
+            "{all}"
+        );
+        assert!(
+            all.contains("the new app.exe is in place") && all.contains("app.exe.old was deleted")
+        );
         let dir_text = dir.to_string_lossy().into_owned();
         assert!(!all.contains(&dir_text), "no full path in the lines: {all}");
         let _ = fs::remove_dir_all(&dir);
@@ -1902,8 +1962,9 @@ mod tests {
 
         // A program that cannot be started: the error is in the marker.
         // (Same test: both use the one-slot statics.)
-        *INSTALLED_UPDATE.lock().unwrap() =
-            Some(Command::new(dir.join("no-such-program-for-the-update-test")));
+        *INSTALLED_UPDATE.lock().unwrap() = Some(Command::new(
+            dir.join("no-such-program-for-the-update-test"),
+        ));
         INSTALLED_TAG.lock().unwrap().replace("v9.9.9".to_string());
         start_installed_update(&log, &dir);
         let marker = crate::update_restart::read_marker(&dir).expect("the marker is written");

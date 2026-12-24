@@ -1,4 +1,4 @@
-use super::format::{unscramble_with_offset, scramble_with_offset};
+use super::format::{scramble_with_offset, unscramble_with_offset};
 use super::ids::{unscramble_embedded, STATIC_COMM_SEED_HEX};
 use anyhow::{anyhow, Result};
 use rand::Rng;
@@ -890,7 +890,10 @@ mod tests {
         assert!(wrapped.get("rapsodokey").is_some());
         let unwrapped = native_unscramble_rhost_data(&wrapped, &key).unwrap();
         assert_eq!(unwrapped.as_deref(), Some(inner));
-        assert_eq!(native_unscramble_rhost_data(&json!({}), &key).unwrap(), None);
+        assert_eq!(
+            native_unscramble_rhost_data(&json!({}), &key).unwrap(),
+            None
+        );
         assert_eq!(
             native_unscramble_rhost_data(&json!({ "rapsodokey": null }), &key).unwrap(),
             None
@@ -998,9 +1001,8 @@ mod tests {
         // Full 32/64-byte slots with no NUL padding at all.
         let mut full = [0u8; 96];
         full[..32].copy_from_slice(b"0123456789abcdefghijAAAAAAAAAAAA");
-        full[32..96].copy_from_slice(
-            b"0123456789abcdefghij0123456789abcdefghij0123456789ABCDEFGHIJKLMN",
-        );
+        full[32..96]
+            .copy_from_slice(b"0123456789abcdefghij0123456789abcdefghij0123456789ABCDEFGHIJKLMN");
         let full = parse_ap_mode(&full).expect("fully packed AP_MODE must parse");
         assert_eq!(full.ssid.len(), 32);
         assert_eq!(full.phrase.len(), 64);

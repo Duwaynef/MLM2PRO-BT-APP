@@ -171,9 +171,7 @@ impl VideoService {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn lock_states(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<(SourceKey, bool), ClipState>> {
+    fn lock_states(&self) -> std::sync::MutexGuard<'_, HashMap<(SourceKey, bool), ClipState>> {
         self.states.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -194,18 +192,16 @@ impl VideoService {
         started: std::time::Instant,
         outcome: &str,
     ) {
-        self.ctx
-            .logger
-            .info(video_request_line(shot_id, angle, hevc, started.elapsed().as_millis(), outcome));
+        self.ctx.logger.info(video_request_line(
+            shot_id,
+            angle,
+            hevc,
+            started.elapsed().as_millis(),
+            outcome,
+        ));
     }
 
-    fn log_preparing(
-        &self,
-        shot_id: &str,
-        angle: u8,
-        hevc: bool,
-        started: std::time::Instant,
-    ) {
+    fn log_preparing(&self, shot_id: &str, angle: u8, hevc: bool, started: std::time::Instant) {
         self.log_request(shot_id, angle, hevc, started, "preparing");
     }
 
@@ -217,13 +213,7 @@ impl VideoService {
         started: std::time::Instant,
         message: &'static str,
     ) {
-        self.log_request(
-            shot_id,
-            angle,
-            hevc,
-            started,
-            &format!("failed: {message}"),
-        );
+        self.log_request(shot_id, angle, hevc, started, &format!("failed: {message}"));
     }
 
     /// Lower the conversion time limit (test hook) to force a timeout.
@@ -279,17 +269,17 @@ impl VideoService {
                     started,
                     &served_outcome(codec, work, hevc, source_hevc),
                 );
-                return Clip::Ready(path, codec)
+                return Clip::Ready(path, codec);
             }
             Some(ClipState::Failed(message)) => {
                 self.log_failed(shot_id, angle, hevc, started, message);
-                return Clip::Failed(message)
+                return Clip::Failed(message);
             }
             Some(ClipState::Queued) => {
                 // Another request's worker is already on this clip; this one
                 // answers "preparing" at once.
                 self.log_preparing(shot_id, angle, hevc, started);
-                return Clip::Preparing
+                return Clip::Preparing;
             }
             _ => {}
         }
@@ -301,8 +291,7 @@ impl VideoService {
         // once. A real conversion announces itself and the wait ends right
         // there: the page polls from its own side, and the clips of a pair
         // never wait on each other. The worker keeps running either way.
-        let bound =
-            std::time::Duration::from_millis(self.first_answer_ms.load(Ordering::SeqCst));
+        let bound = std::time::Duration::from_millis(self.first_answer_ms.load(Ordering::SeqCst));
         loop {
             let remaining = bound.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -394,12 +383,7 @@ impl VideoService {
         self.prepare(shot_id, angle, hevc).await
     }
 
-    fn spawn_worker(
-        &self,
-        key: (SourceKey, bool),
-        source: PathBuf,
-        phase: watch::Sender<Phase>,
-    ) {
+    fn spawn_worker(&self, key: (SourceKey, bool), source: PathBuf, phase: watch::Sender<Phase>) {
         let hevc = key.1;
         let cache_dir = self.cache_dir.clone();
         let gate = self.gate.clone();
@@ -473,13 +457,16 @@ impl VideoService {
             // One preparation job for this source, whatever it turns out to
             // be — the test hook counts jobs, not only re-encodes.
             conversions.fetch_add(1, Ordering::SeqCst);
-            let cached =
-                cache_path(&cache_dir, &source, &std::fs::metadata(&source).ok(), hevc);
+            let cached = cache_path(&cache_dir, &source, &std::fs::metadata(&source).ok(), hevc);
             let work_dir = cache_dir.clone();
             let gate_inner = gate.clone();
             let result = tokio::time::timeout(limit, async {
                 tokio::task::spawn_blocking(move || {
-                    let gate_for_plan = if converting { None } else { Some(gate_inner.as_ref()) };
+                    let gate_for_plan = if converting {
+                        None
+                    } else {
+                        Some(gate_inner.as_ref())
+                    };
                     run_plan(
                         &exe,
                         &source,
@@ -506,7 +493,10 @@ impl VideoService {
                 // A time limit (or a cancelled job) is retryable by hand once.
                 _ => ClipState::Failed(TIMEOUT_MESSAGE),
             };
-            states.lock().unwrap_or_else(|e| e.into_inner()).insert(key, state);
+            states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, state);
             let _ = phase.send(Phase::Done);
         });
         self.lock_jobs().push(job);
@@ -523,7 +513,6 @@ impl VideoService {
             .find(|stored| stored.id == shot_id)
             .cloned()
     }
-
 }
 
 fn enforce_cache_limit(cache_dir: &Path) -> Result<(), ()> {
@@ -531,18 +520,18 @@ fn enforce_cache_limit(cache_dir: &Path) -> Result<(), ()> {
         Ok(entries) => entries,
         Err(_) => return Err(()),
     };
-        let mut files: Vec<_> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let modified = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(UNIX_EPOCH);
-                let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-                (!path.is_dir()).then_some((modified, len, path))
-            })
-            .collect();
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            (!path.is_dir()).then_some((modified, len, path))
+        })
+        .collect();
     let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
     files.sort_by_key(|(modified, _, _)| *modified);
     for (_, len, path) in files {
@@ -838,14 +827,25 @@ fn probe_file(exe: &Path, source: &Path, deadline: std::time::Instant) -> Probe 
 
 /// Stream copy into an Apple-readable MP4: the hvc1 tag and faststart, and no
 /// re-encode — the picture stays exactly the recording.
-fn remux_hvc1(exe: &Path, source: &Path, temp: &Path, deadline: std::time::Instant) -> Result<(), ()> {
+fn remux_hvc1(
+    exe: &Path,
+    source: &Path,
+    temp: &Path,
+    deadline: std::time::Instant,
+) -> Result<(), ()> {
     let mut command = ffmpeg(exe);
     command
         .args(["-y", "-hide_banner", "-loglevel", "error"])
         .arg("-i")
         .arg(source)
         .args([
-            "-c", "copy", "-an", "-tag:v", "hvc1", "-movflags", "+faststart",
+            "-c",
+            "copy",
+            "-an",
+            "-tag:v",
+            "hvc1",
+            "-movflags",
+            "+faststart",
         ])
         .arg(temp);
     let Ok(mut child) = command.spawn() else {
@@ -883,8 +883,7 @@ fn encode_h264(
     // The hardware detection's answer for this job goes first, the software
     // baseline stays the fallback, and a hardware failure is given up at
     // once so the next run does not retry it.
-    let hardware =
-        crate::video::hardware::encode_front(crate::video::hardware::Job::Reencode);
+    let hardware = crate::video::hardware::encode_front(crate::video::hardware::Job::Reencode);
     let candidates =
         crate::video::hardware::encode_candidates(crate::video::hardware::Job::Reencode);
     for encoder in candidates {
@@ -903,12 +902,7 @@ fn encode_h264(
         } else if encoder == "libx264" {
             command.args(["-preset", "fast", "-crf", "23"]);
         }
-        command.args([
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ]);
+        command.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
         command.arg(temp);
         let Ok(mut child) = command.spawn() else {
             continue;
@@ -947,9 +941,7 @@ fn faststart(path: &Path) -> bool {
     let mut offset = 0_u64;
     let mut header = [0_u8; 8];
     while offset + 8 <= meta.len() && offset < FASTSTART_SCAN_BYTES {
-        if file.seek(SeekFrom::Start(offset)).is_err()
-            || file.read_exact(&mut header).is_err()
-        {
+        if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut header).is_err() {
             return false;
         }
         let size32 = u32::from_be_bytes(header[0..4].try_into().unwrap()) as u64;
@@ -987,7 +979,9 @@ mod tests {
     fn shot_ids_cannot_escape_the_store() {
         assert!(valid_shot_id("shot-20261217-1"));
         assert!(valid_shot_id("shot-20261217-1-2"));
-        for bad in ["", ".", "..", "../shot", "a/b", r"a\b", "a..b", "shot%2e", "a b"] {
+        for bad in [
+            "", ".", "..", "../shot", "a/b", r"a\b", "a..b", "shot%2e", "a b",
+        ] {
             assert!(!valid_shot_id(bad), "{bad}");
         }
     }
@@ -1077,8 +1071,14 @@ mod tests {
             .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
             .arg("testsrc2=size=320x240:rate=15:duration=1")
             .args([
-                "-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
-                "-movflags", "+faststart",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p",
+                "-tag:v",
+                "hvc1",
+                "-movflags",
+                "+faststart",
             ])
             .arg(&source)
             .status();
@@ -1228,7 +1228,10 @@ mod tests {
             "the copy lands under the plain H.264 cache name"
         );
         assert!(path.is_file());
-        assert!(!hevc_cached.exists(), "nothing is written under the HEVC name");
+        assert!(
+            !hevc_cached.exists(),
+            "nothing is written under the HEVC name"
+        );
         assert_eq!(codec, Codec::H264);
         assert_eq!(work, Work::Converted);
         // The gate is free again: it locks at once (the guard drops at once).
@@ -1295,7 +1298,10 @@ mod tests {
             "video: shot-20261218-090731-9 angle 1: served hvc1 as-is in 145 ms (asked HEVC)"
         );
         let preparing = video_request_line("shot-x", 2, false, 312, "preparing");
-        assert_eq!(preparing, "video: shot-x angle 2: preparing in 312 ms (asked H.264)");
+        assert_eq!(
+            preparing,
+            "video: shot-x angle 2: preparing in 312 ms (asked H.264)"
+        );
         let failed = video_request_line(
             "shot-x",
             1,
@@ -1303,9 +1309,14 @@ mod tests {
             89,
             "failed: That video cannot be played on the tablet.",
         );
-        assert!(failed.contains("failed:") && failed.contains("asked HEVC"), "{failed}");
+        assert!(
+            failed.contains("failed:") && failed.contains("asked HEVC"),
+            "{failed}"
+        );
         for secret in ["/shots/", "C:\\", "192.168.", "token", "enc:"] {
-            assert!(!line.contains(secret) && !preparing.contains(secret) && !failed.contains(secret));
+            assert!(
+                !line.contains(secret) && !preparing.contains(secret) && !failed.contains(secret)
+            );
         }
     }
 
@@ -1318,8 +1329,14 @@ mod tests {
         // An H.264 source asked for as HEVC: served, not a fallback.
         for work in [Work::AsIs, Work::Remux, Work::Converted] {
             let outcome = served_outcome(Codec::H264, work, true, false);
-            assert!(!outcome.contains("fell back"), "H.264 source is no fallback: {outcome}");
-            assert!(outcome.starts_with(&format!("served h264 {}", work.label())), "{outcome}");
+            assert!(
+                !outcome.contains("fell back"),
+                "H.264 source is no fallback: {outcome}"
+            );
+            assert!(
+                outcome.starts_with(&format!("served h264 {}", work.label())),
+                "{outcome}"
+            );
         }
         assert_eq!(
             served_outcome(Codec::H264, Work::AsIs, true, false),
@@ -1338,13 +1355,22 @@ mod tests {
         // An HEVC source served as HEVC: no fallback phrase.
         for work in [Work::AsIs, Work::Remux] {
             let outcome = served_outcome(Codec::Hvc1, work, true, true);
-            assert!(!outcome.contains("fell back"), "served HEVC is no fallback: {outcome}");
+            assert!(
+                !outcome.contains("fell back"),
+                "served HEVC is no fallback: {outcome}"
+            );
         }
-        assert_eq!(served_outcome(Codec::Hvc1, Work::Remux, true, true), "served hvc1 remux");
+        assert_eq!(
+            served_outcome(Codec::Hvc1, Work::Remux, true, true),
+            "served hvc1 remux"
+        );
         // Asked H.264: never a fallback phrase, whatever the source was.
         for source_hevc in [false, true] {
             let outcome = served_outcome(Codec::H264, Work::Converted, false, source_hevc);
-            assert!(!outcome.contains("fell back"), "asked H.264 is no fallback: {outcome}");
+            assert!(
+                !outcome.contains("fell back"),
+                "asked H.264 is no fallback: {outcome}"
+            );
         }
         // The full line still carries the outcome and nothing private.
         let line = video_request_line(

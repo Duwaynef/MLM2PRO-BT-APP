@@ -152,7 +152,12 @@ mod tests {
         assert_eq!(export_logs(&dir, &dest, false).unwrap(), 4);
         assert_eq!(
             names(&dest),
-            ["appLog.log", "appLog.prev.log", "update-restart.json", "update-start.txt"]
+            [
+                "appLog.log",
+                "appLog.prev.log",
+                "update-restart.json",
+                "update-start.txt"
+            ]
         );
         let _ = fs::remove_dir_all(&dir);
     }

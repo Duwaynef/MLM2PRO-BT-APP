@@ -153,7 +153,10 @@ fn probe_with(
 /// candidates for the subnet search, so a settled home network is never
 /// probed. The known `192.168.36.x` subnet is tried first, wherever it shows
 /// up.
-pub fn detect(baseline: &BTreeMap<String, Vec<(Ipv4Addr, u8)>>, trace: &TraceLog) -> Option<UsbLink> {
+pub fn detect(
+    baseline: &BTreeMap<String, Vec<(Ipv4Addr, u8)>>,
+    trace: &TraceLog,
+) -> Option<UsbLink> {
     detect_in(&current_interfaces(), baseline, &port_open, trace)
 }
 
@@ -186,7 +189,9 @@ pub fn detect_in(
                 .collect::<Vec<_>>()
                 .join("/")
         ));
-        if let Some(mut link) = probe_with(FIRST_TRY, Some(iface.name.clone()), local, &mut port_open) {
+        if let Some(mut link) =
+            probe_with(FIRST_TRY, Some(iface.name.clone()), local, &mut port_open)
+        {
             link.usb_ids = usb_ids_of(&iface.name);
             link.how = "a local address sits on the 192.168.36.x link and the unit answered";
             return Some(link);
@@ -197,7 +202,10 @@ pub fn detect_in(
         ));
     }
     // 2. Interfaces that appeared or changed since the baseline, one peer each.
-    for iface in interfaces.iter().filter(|i| changed_since(&i.name, &i.addrs, baseline)) {
+    for iface in interfaces
+        .iter()
+        .filter(|i| changed_since(&i.name, &i.addrs, baseline))
+    {
         for (addr, prefix) in &iface.addrs {
             if !is_gadget_subnet(*addr, *prefix) {
                 continue;
@@ -214,18 +222,18 @@ pub fn detect_in(
                 ids.as_ref().map(|s| format!(", {s}")).unwrap_or_default(),
                 trace::loggable_ip(&peer.into())
             ));
-            if let Some(mut link) = probe_with(peer, Some(iface.name.clone()), Some(*addr), &mut port_open)
+            if let Some(mut link) =
+                probe_with(peer, Some(iface.name.clone()), Some(*addr), &mut port_open)
             {
                 link.usb_ids = ids;
                 return Some(link);
             }
         }
     }
-    if interfaces
-        .iter()
-        .any(|i| changed_since(&i.name, &i.addrs, baseline)
-            && i.addrs.iter().any(|(a, p)| is_gadget_subnet(*a, *p)))
-    {
+    if interfaces.iter().any(|i| {
+        changed_since(&i.name, &i.addrs, baseline)
+            && i.addrs.iter().any(|(a, p)| is_gadget_subnet(*a, *p))
+    }) {
         trace.note(
             "USB: a new interface is there but no peer answered on :53560/:32501; \
              the MLM2XPRO's USB subnet is unknown (open question for testers)",
@@ -301,12 +309,24 @@ mod tests {
         assert!(is_gadget_subnet(Ipv4Addr::new(192, 168, 36, 15), 24));
         assert!(is_gadget_subnet(Ipv4Addr::new(10, 0, 0, 5), 24));
         assert!(is_gadget_subnet(Ipv4Addr::new(172, 20, 0, 5), 24));
-        assert!(is_gadget_subnet(Ipv4Addr::new(192, 168, 1, 20), 24), "a new /24 is a candidate; the baseline keeps the home LAN out");
+        assert!(
+            is_gadget_subnet(Ipv4Addr::new(192, 168, 1, 20), 24),
+            "a new /24 is a candidate; the baseline keeps the home LAN out"
+        );
         // Not gadget links.
         assert!(!is_gadget_subnet(Ipv4Addr::new(8, 8, 8, 8), 24));
-        assert!(!is_gadget_subnet(Ipv4Addr::new(10, 0, 0, 5), 8), "a /8 is too big");
-        assert!(!is_gadget_subnet(Ipv4Addr::new(172, 32, 0, 5), 24), "172.32 is not private");
-        assert!(!is_gadget_subnet(Ipv4Addr::new(169, 254, 1, 2), 24), "link-local is not it");
+        assert!(
+            !is_gadget_subnet(Ipv4Addr::new(10, 0, 0, 5), 8),
+            "a /8 is too big"
+        );
+        assert!(
+            !is_gadget_subnet(Ipv4Addr::new(172, 32, 0, 5), 24),
+            "172.32 is not private"
+        );
+        assert!(
+            !is_gadget_subnet(Ipv4Addr::new(169, 254, 1, 2), 24),
+            "link-local is not it"
+        );
     }
 
     #[test]
@@ -350,7 +370,10 @@ mod tests {
         // must not hang: the timeout bounds it.
         let start = std::time::Instant::now();
         let _ = port_open(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53560)));
-        assert!(start.elapsed() < Duration::from_secs(5), "the probe is bounded");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the probe is bounded"
+        );
     }
 
     fn test_trace() -> (TraceLog, crate::testdirs::TempDirGuard) {

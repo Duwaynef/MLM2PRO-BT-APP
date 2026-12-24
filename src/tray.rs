@@ -622,7 +622,10 @@ mod tests {
     fn clicks_resolve_against_the_labels_shown() {
         let idle = TrayView::default();
         let up = view(MonitorBar::Connected, SimulatorPhase::Connected);
-        assert_eq!(resolve(MenuItemId::Show, &idle), Some(TrayAction::ShowWindow));
+        assert_eq!(
+            resolve(MenuItemId::Show, &idle),
+            Some(TrayAction::ShowWindow)
+        );
         assert_eq!(resolve(MenuItemId::Quit, &up), Some(TrayAction::Quit));
         assert_eq!(
             resolve(MenuItemId::Monitor, &idle),

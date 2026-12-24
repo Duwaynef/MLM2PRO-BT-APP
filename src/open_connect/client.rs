@@ -7,22 +7,21 @@
 //! the owners. See [`crate::open_connect::discovery`].
 
 use super::discovery::{
-    scan_ports_settings, searchable, settings_target, FoundSimulator, SimulatorTarget, Wire,
-    Scanner,
+    scan_ports_settings, searchable, settings_target, FoundSimulator, Scanner, SimulatorTarget,
+    Wire,
 };
 use super::incoming::Incoming;
 use super::protocol::{
-    build_sgo_keepalive_message, build_sgo_keepalive_status, build_status_message, shot_record_from_msg, JsonObjectFramer, OpenConnectApiMessage,
-    OpenConnectApiResponse, MAX_JSON_FRAME_BYTES, RESULT_FAIL, RESULT_SUCCESS,
+    build_sgo_keepalive_message, build_sgo_keepalive_status, build_status_message,
+    shot_record_from_msg, JsonObjectFramer, OpenConnectApiMessage, OpenConnectApiResponse,
+    MAX_JSON_FRAME_BYTES, RESULT_FAIL, RESULT_SUCCESS,
 };
 use super::relay::OpenConnectRelay;
 use super::status;
 use crate::launch_monitor::{ArmIntent, MonitorCommand};
 use crate::pureplay::session::{self as pp_session, End as PureplayEnd, ShotIds};
 use crate::settings::Simulator;
-use crate::state::{
-    BackendCommand, SharedContext, SimulatorLink, SimulatorPhase, RELAYED_RESULT,
-};
+use crate::state::{BackendCommand, SharedContext, SimulatorLink, SimulatorPhase, RELAYED_RESULT};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -222,7 +221,11 @@ impl SessionShared {
 
         // The protocol follows the connected target, never the port alone.
         self.wire.store(
-            if pureplay { WIRE_PUREPLAY } else { WIRE_OPEN_CONNECT },
+            if pureplay {
+                WIRE_PUREPLAY
+            } else {
+                WIRE_OPEN_CONNECT
+            },
             Ordering::SeqCst,
         );
         // Pureplay's written permission hangs on the session's wire: the
@@ -254,9 +257,10 @@ impl SessionShared {
         }
 
         if !pureplay {
-            self.ctx
-                .logger
-                .info(format!("OpenConnectTCPClient: Connected to {}.", target.label));
+            self.ctx.logger.info(format!(
+                "OpenConnectTCPClient: Connected to {}.",
+                target.label
+            ));
             self.ctx.set_simulator(Some(target.clone()));
             self.ctx.set_simulator_port(Some(target.port));
             self.ctx.set_gspro_status("CONNECTED");
@@ -489,9 +493,9 @@ fn spawn_spoof_keepalive(
             let sent = match tx_spoof.try_send(keepalive.as_bytes().to_vec()) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    ctx_spoof.logger.warn(
-                        "OpenConnectTCPClient: Write queue full; dropping SGO keepalive.",
-                    );
+                    ctx_spoof
+                        .logger
+                        .warn("OpenConnectTCPClient: Write queue full; dropping SGO keepalive.");
                     false
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
@@ -641,9 +645,7 @@ fn handle_incoming_gspro_message(
     // session — never removes them — and only fires while they are not yet
     // on, so it is one line per activation. No other text changes anything.
     if let Some(message) = response.message.as_deref() {
-        if message.to_ascii_lowercase().contains("pureplay")
-            && !ctx.pureplay_simulator_active()
-        {
+        if message.to_ascii_lowercase().contains("pureplay") && !ctx.pureplay_simulator_active() {
             ctx.set_pureplay_target(true);
             ctx.logger
                 .info("Simulator identifies itself as Pureplay: Pureplay rules apply");
@@ -677,7 +679,10 @@ fn handle_incoming_gspro_message(
         ctx.logger.debug(format!(
             "OpenConnectTCPClient: 202 \"{}\" {} after the last shot was sent",
             response.message.as_deref().unwrap_or(""),
-            since.map_or("(no shot yet)".to_string(), |d| format!("{} ms", d.as_millis())),
+            since.map_or("(no shot yet)".to_string(), |d| format!(
+                "{} ms",
+                d.as_millis()
+            )),
         ));
     }
     match response.code {
@@ -698,7 +703,8 @@ fn handle_incoming_gspro_message(
             // shot bookkeeping stays untouched.
             let (since, in_flight) = ctx.read_ui(|ui| {
                 (
-                    ui.status_sent_at.map(|at| now.saturating_duration_since(at)),
+                    ui.status_sent_at
+                        .map(|at| now.saturating_duration_since(at)),
                     ui.shot_gate.in_flight(),
                 )
             });
@@ -783,9 +789,7 @@ fn note_session_end(
         // A host error (another launch monitor selected, ...) retries at most
         // once a minute.
         Some(PureplayEnd::HostError(_)) => Some(HOST_ERROR_RETRY),
-        Some(PureplayEnd::HandshakeTimeout)
-        | Some(PureplayEnd::Closed)
-        | None => None,
+        Some(PureplayEnd::HandshakeTimeout) | Some(PureplayEnd::Closed) | None => None,
     };
     if let Some(retry) = forced_retry {
         if let Ok(mut guard) = table.lock() {
@@ -939,7 +943,16 @@ async fn connect_and_run(
     let (cancel_tx, cancel_rx_inner) = watch::channel(false);
     let run = async {
         if target.wire() == Wire::Pureplay {
-            Some(run_pureplay_session(shared.clone(), my_gen, io, cancel_tx.clone(), cancel_rx_inner).await)
+            Some(
+                run_pureplay_session(
+                    shared.clone(),
+                    my_gen,
+                    io,
+                    cancel_tx.clone(),
+                    cancel_rx_inner,
+                )
+                .await,
+            )
         } else {
             run_json_session(shared.clone(), my_gen, io, cancel_tx, cancel_rx_inner).await;
             None
@@ -993,17 +1006,12 @@ async fn connect_and_run(
 
 /// The grace task: after [`SIMULATOR_GONE_GRACE`], disarm the unit only if
 /// nothing cancelled the pending disarm in the meantime.
-fn spawn_simulator_gone_disarm(
-    ctx: SharedContext,
-    disarm_seq: Arc<AtomicU64>,
-    my_seq: u64,
-) {
+fn spawn_simulator_gone_disarm(ctx: SharedContext, disarm_seq: Arc<AtomicU64>, my_seq: u64) {
     tokio::spawn(async move {
         tokio::time::sleep(SIMULATOR_GONE_GRACE).await;
         if disarm_seq.load(Ordering::SeqCst) != my_seq {
-            ctx.logger.debug(
-                "Simulator-gone grace: a newer session took over, no disarm requested",
-            );
+            ctx.logger
+                .debug("Simulator-gone grace: a newer session took over, no disarm requested");
             return;
         }
         if !ctx.read_ui(|ui| ui.simulator_armed) {
@@ -1024,9 +1032,8 @@ fn spawn_simulator_gone_disarm(
                 .info("Simulator gone: disarming the launch monitor.");
             ctx.send(BackendCommand::Monitor(MonitorCommand::Disarm));
         } else {
-            ctx.logger.debug(
-                "Simulator-gone grace: the unit is already disarmed, no disarm requested",
-            );
+            ctx.logger
+                .debug("Simulator-gone grace: the unit is already disarmed, no disarm requested");
         }
     });
 }
@@ -1072,11 +1079,7 @@ async fn run_search(
     status_changes: Arc<AtomicU64>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let _guard = ConnectingGuard::new(
-        shared.connecting.clone(),
-        shared.conn_gen.clone(),
-        my_gen,
-    );
+    let _guard = ConnectingGuard::new(shared.connecting.clone(), shared.conn_gen.clone(), my_gen);
     let ctx = shared.ctx.clone();
     let mut status = StatusKeeper::new(ctx.clone(), status_changes);
     let mut first_seen: std::collections::HashMap<SimulatorTarget, tokio::time::Instant> =
@@ -1102,8 +1105,7 @@ async fn run_search(
             None => None,
         };
         if let Some(target) = forced {
-            let outcome = connect_and_run(&shared, my_gen, &target, cancel_rx.clone())
-                .await;
+            let outcome = connect_and_run(&shared, my_gen, &target, cancel_rx.clone()).await;
             match outcome {
                 SessionOutcome::Ended { duration, pureplay } => {
                     note_session_end(&backoff, &target, duration, pureplay);
@@ -1161,9 +1163,7 @@ async fn run_search(
                             ctx.set_simulator_choices(Vec::new());
                             return;
                         }
-                        if e != "cancelled"
-                            && last_warned.as_ref() != Some(&backoff_key(&target))
-                        {
+                        if e != "cancelled" && last_warned.as_ref() != Some(&backoff_key(&target)) {
                             ctx.logger.warn(format!(
                                 "OpenConnectTCPClient: Failed to connect to {}: {e}",
                                 target.label
@@ -1230,18 +1230,16 @@ async fn run_search(
         let eligible = match plan.mode {
             SearchMode::Launch { deadline } if oc.simulator == Simulator::Auto => {
                 if baseline.is_none() {
-                    baseline = Some(
-                        found
-                            .iter()
-                            .map(|t| (t.addr.clone(), t.port))
-                            .collect(),
-                    );
+                    baseline = Some(found.iter().map(|t| (t.addr.clone(), t.port)).collect());
                 }
                 let past = tokio::time::Instant::now() >= deadline;
                 found
                     .into_iter()
                     .filter(|t| {
-                        past || !baseline.as_ref().unwrap().contains(&(t.addr.clone(), t.port))
+                        past || !baseline
+                            .as_ref()
+                            .unwrap()
+                            .contains(&(t.addr.clone(), t.port))
                     })
                     .collect::<Vec<_>>()
             }
@@ -1761,8 +1759,7 @@ impl OpenConnectManager {
         // A disconnect ends a tournament round.
         self.ctx.tournament_round_ended();
         self.ctx.set_simulator_choices(Vec::new());
-        self.ctx
-            .set_simulator_link(SimulatorLink::default());
+        self.ctx.set_simulator_link(SimulatorLink::default());
         self.ctx.logger.info("Disconnected from server.");
         self.ctx.set_gspro_status("DISCONNECTED");
     }
@@ -1821,16 +1818,17 @@ impl OpenConnectManager {
         }
         if self.send_raw_json(&message.json) {
             self.status.sent(generation, message.fields, now);
-            self.ctx
-                .update_ui(|ui| ui.status_sent_at = Some(now));
+            self.ctx.update_ui(|ui| ui.status_sent_at = Some(now));
             // In line with the answers: a 200 answering this must not stand
             // in for a shot's answer.
-            self.ctx
-                .update_ui(|ui| ui.shot_gate.status_sent(now));
+            self.ctx.update_ui(|ui| ui.shot_gate.status_sent(now));
             self.ctx.logger.debug(format!(
                 "OpenConnectTCPClient: status sent (ready={}, ball={})",
                 message.fields.0,
-                message.fields.1.map_or("omitted".to_string(), |b| b.to_string())
+                message
+                    .fields
+                    .1
+                    .map_or("omitted".to_string(), |b| b.to_string())
             ));
         }
     }
@@ -1852,10 +1850,8 @@ impl OpenConnectManager {
         };
         if self.send_raw_json(&json) {
             let now = Instant::now();
-            self.ctx
-                .update_ui(|ui| ui.status_sent_at = Some(now));
-            self.ctx
-                .update_ui(|ui| ui.shot_gate.status_sent(now));
+            self.ctx.update_ui(|ui| ui.status_sent_at = Some(now));
+            self.ctx.update_ui(|ui| ui.shot_gate.status_sent(now));
             self.ctx.logger.debug(format!(
                 "OpenConnectTCPClient: status sent now (ready={ready}, ball={})",
                 ball_detected.map_or("omitted".to_string(), |b| b.to_string())
@@ -1900,21 +1896,16 @@ impl OpenConnectManager {
         self.last_auto_connect = auto_now;
 
         if relevant {
-            let was_active =
-                self.is_connected() || self.connecting.load(Ordering::SeqCst);
+            let was_active = self.is_connected() || self.connecting.load(Ordering::SeqCst);
             // A Search Network pick writes its own fixed address (choice,
             // address and port at once): the forced run `choose` started is
             // already connecting on the kept socket, and this write must
             // not tear it down. The marker covers exactly one relevant
             // change, matched or not; a pick on an existing connection is
             // not it, so that still switches.
-            let pick_running = self
-                .pick_pending
-                .as_ref()
-                .is_some_and(|(sim, addr, port)| {
-                    *sim == oc.simulator && *addr == oc.gs_pro_ip && *port == oc.gs_pro_port
-                })
-                && !self.is_connected();
+            let pick_running = self.pick_pending.as_ref().is_some_and(|(sim, addr, port)| {
+                *sim == oc.simulator && *addr == oc.gs_pro_ip && *port == oc.gs_pro_port
+            }) && !self.is_connected();
             self.pick_pending = None;
             if !pick_running && (was_active || self.stopped) {
                 // Disconnect and follow the new choice. A stopped search
@@ -1973,8 +1964,7 @@ impl OpenConnectManager {
             forced: Some(target),
             startup: false,
         });
-        let deadline =
-            tokio::time::Instant::now() + CONNECT_TIMEOUT + Duration::from_millis(500);
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT + Duration::from_millis(500);
         while tokio::time::Instant::now() < deadline {
             if self.is_connected() {
                 return true;
@@ -1997,7 +1987,9 @@ impl OpenConnectManager {
     /// history as not sent, with one quiet line — no error, no "second
     /// attempt" and no FAILED status, since a reconnect cannot help.
     fn note_not_sent(&mut self, msg: &OpenConnectApiMessage) {
-        self.ctx.logger.info("Shot not sent: no simulator connected");
+        self.ctx
+            .logger
+            .info("Shot not sent: no simulator connected");
         self.ctx
             .record_shot(shot_record_from_msg(msg, &self.ctx, RESULT_FAIL));
     }
@@ -2075,8 +2067,8 @@ impl OpenConnectManager {
             if let Some(club) = msg.club_data {
                 // Reads the stored shots.
                 let ctx = self.ctx.clone();
-                let _ = tokio::task::spawn_blocking(move || ctx.attach_club_data(number, &club))
-                    .await;
+                let _ =
+                    tokio::task::spawn_blocking(move || ctx.attach_club_data(number, &club)).await;
             }
             return;
         }
@@ -2111,10 +2103,9 @@ impl OpenConnectManager {
         // is the one the shot actually used: Tournament Mode switches a
         // PretendSquareGolf shot to the normal format.
         let this_connection = self.conn_gen.load(Ordering::SeqCst);
-        let pretend_sgo = self.ctx.get_settings().open_connect.pretend_sgo
-            && !self.ctx.tournament_active();
-        if self.last_sent_shot != Some((number, this_connection)) || pretend_sgo
-        {
+        let pretend_sgo =
+            self.ctx.get_settings().open_connect.pretend_sgo && !self.ctx.tournament_active();
+        if self.last_sent_shot != Some((number, this_connection)) || pretend_sgo {
             self.ctx.logger.info(format!(
                 "OpenConnectTCPClient: Club data of shot #{number} only stored - the simulator \
                  did not get its ball data"
@@ -2135,8 +2126,7 @@ impl OpenConnectManager {
         if let Some(club) = msg.club_data {
             // Reads the stored shots.
             let ctx = self.ctx.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || ctx.attach_club_data(number, &club)).await;
+            let _ = tokio::task::spawn_blocking(move || ctx.attach_club_data(number, &club)).await;
         }
     }
 
@@ -2302,11 +2292,10 @@ impl OpenConnectManager {
         match self.try_send_pureplay_shot(&msg) {
             PureplaySend::Sent => return,
             PureplaySend::Refused(reason) => {
-                self.ctx.record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
-                self.ctx.show_snackbar(
-                    format!("Tournament Mode: shot not sent - {reason}"),
-                    6,
-                );
+                self.ctx
+                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
+                self.ctx
+                    .show_snackbar(format!("Tournament Mode: shot not sent - {reason}"), 6);
                 if self.is_connected() {
                     self.ctx.set_gspro_status("CONNECTED, SHOT NOT SENT");
                 }
@@ -2330,8 +2319,8 @@ impl OpenConnectManager {
             // The reconnect landed on an OpenConnect target: the shot goes
             // out as JSON instead of the Pureplay wire — the filtered
             // payload when that target is the Pureplay one.
-            let pretend_sgo = self.ctx.get_settings().open_connect.pretend_sgo
-                && !self.ctx.tournament_active();
+            let pretend_sgo =
+                self.ctx.get_settings().open_connect.pretend_sgo && !self.ctx.tournament_active();
             let payload = match self.shot_payload(&msg, pretend_sgo) {
                 ShotPayload::Refuse(reason) => {
                     self.ctx.logger.info(format!(
@@ -2374,11 +2363,10 @@ impl OpenConnectManager {
                 self.ctx.logger.info("Second attempt worked!");
             }
             PureplaySend::Refused(reason) => {
-                self.ctx.record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
-                self.ctx.show_snackbar(
-                    format!("Tournament Mode: shot not sent - {reason}"),
-                    6,
-                );
+                self.ctx
+                    .record_shot(shot_record_from_msg(&msg, &self.ctx, RESULT_FAIL));
+                self.ctx
+                    .show_snackbar(format!("Tournament Mode: shot not sent - {reason}"), 6);
                 if self.is_connected() {
                     self.ctx.set_gspro_status("CONNECTED, SHOT NOT SENT");
                 }
@@ -2539,9 +2527,7 @@ mod tests {
 
     type Scanner = Arc<dyn Fn(&[u16]) -> Vec<SimulatorTarget> + Send + Sync>;
 
-    fn fake_scanner(
-        list: Vec<SimulatorTarget>,
-    ) -> (FakeScanner, Scanner) {
+    fn fake_scanner(list: Vec<SimulatorTarget>) -> (FakeScanner, Scanner) {
         let fake = FakeScanner {
             list: Arc::new(Mutex::new(list)),
             calls: Arc::new(AtomicU64::new(0)),
@@ -2657,11 +2643,12 @@ mod tests {
         let second = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
         assert!(second.is_err(), "the pick dialed a second time");
         let mut buf = [0u8; 1];
-        let alive = match tokio::time::timeout(Duration::from_millis(500), peer.read(&mut buf)).await {
-            Err(_) => true,
-            Ok(Ok(n)) => n > 0,
-            _ => false,
-        };
+        let alive =
+            match tokio::time::timeout(Duration::from_millis(500), peer.read(&mut buf)).await {
+                Err(_) => true,
+                Ok(Ok(n)) => n > 0,
+                _ => false,
+            };
         assert!(
             alive,
             "the kept socket was dropped: the session runs elsewhere"
@@ -2710,7 +2697,11 @@ mod tests {
         ctx.update_settings(|s| {
             s.open_connect.gs_pro_port = port2;
         });
-        fake.set(vec![target(port2, FoundSimulator::Generic, "Simulator on port")]);
+        fake.set(vec![target(
+            port2,
+            FoundSimulator::Generic,
+            "Simulator on port",
+        )]);
         mgr.on_settings_updated();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!mgr.is_connected(), "the user edit disconnects");
@@ -2783,8 +2774,10 @@ mod tests {
     async fn one_target_connects() {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
 
         mgr.connect();
         let (_peer, _addr) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
@@ -2838,7 +2831,7 @@ mod tests {
             let snap = ctx.snapshot();
             (snap.simulator_link.phase == SimulatorPhase::Looking
                 && snap.simulator_choices.is_empty())
-                .then_some(())
+            .then_some(())
         })
         .await;
 
@@ -2895,8 +2888,14 @@ mod tests {
         drop(dead);
 
         let (_guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port_b, FoundSimulator::InfiniteTees, "Infinite Tees")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(
+                port_b,
+                FoundSimulator::InfiniteTees,
+                "Infinite Tees",
+            )],
+        );
 
         // The user chooses the dead target.
         mgr.choose(target(dead_port, FoundSimulator::GsPro, "GSPro"));
@@ -3128,10 +3127,7 @@ mod tests {
         }
         assert!(acked, "the Hello was answered");
         wait_for_status(&ctx, "CONNECTED").await;
-        assert_eq!(
-            ctx.snapshot().simulator.as_ref().map(|t| t.port),
-            Some(p2)
-        );
+        assert_eq!(ctx.snapshot().simulator.as_ref().map(|t| t.port), Some(p2));
         let _ = l1;
         mgr.disconnect();
     }
@@ -3217,8 +3213,10 @@ mod tests {
     async fn simulator_restarts_the_search() {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
 
         mgr.connect();
         let (peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
@@ -3257,8 +3255,10 @@ mod tests {
     async fn status_follows_the_search_after_a_session_ends() {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
 
         mgr.connect();
         let (peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
@@ -3284,8 +3284,10 @@ mod tests {
     async fn short_session_backs_off() {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
 
         mgr.connect();
         let (peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
@@ -3322,8 +3324,10 @@ mod tests {
     async fn stopped_search_does_not_reconnect_for_a_shot() {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
 
         mgr.connect();
         let (peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
@@ -3400,8 +3404,10 @@ mod tests {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
         ctx.update_settings(|s| s.open_connect.auto_connect = false);
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
 
         mgr.connect();
         // The target is seen in the first scan but needs the confirmation
@@ -3632,10 +3638,7 @@ mod tests {
         // Nothing was ever connected: no FAILED status, the banner stays.
         assert_eq!(ctx.snapshot().gspro_status, status_before);
         let quiet = tokio::time::timeout(Duration::from_millis(300), listener_x.accept()).await;
-        assert!(
-            quiet.is_err(),
-            "the settings address was not dialled"
-        );
+        assert!(quiet.is_err(), "the settings address was not dialled");
         mgr.disconnect();
     }
 
@@ -3800,7 +3803,10 @@ mod tests {
         assert_eq!(ba.estimated, Some(spin_bits));
 
         // The recorded round: spin is left out entirely.
-        cmd_tx.send(wire::Message::SetStrictMode(true)).await.unwrap();
+        cmd_tx
+            .send(wire::Message::SetStrictMode(true))
+            .await
+            .unwrap();
         wait_until("the round is locked", &ctx, || {
             ctx.tournament_locked().then_some(())
         })
@@ -3961,8 +3967,10 @@ mod tests {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
         ctx.update_settings(|s| s.open_connect.simulator = crate::settings::Simulator::Custom);
-        let (mut mgr, fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
 
         mgr.connect();
         let (peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
@@ -4089,8 +4097,10 @@ mod tests {
     async fn auto_connect_off_keeps_an_existing_connection() {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
 
         mgr.connect();
         let (peer, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
@@ -4140,8 +4150,10 @@ mod tests {
         // The session ends. With AutoConnect off no new search starts: the
         // phase goes idle instead of looking (and reconnecting) forever.
         drop(peer);
-        wait_until("the link ends", &ctx, || (!mgr.is_connected()).then_some(()))
-            .await;
+        wait_until("the link ends", &ctx, || {
+            (!mgr.is_connected()).then_some(())
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
             ctx.snapshot().simulator_link.phase,
@@ -4272,8 +4284,10 @@ mod tests {
             s.open_connect.tournament_mode = true;
         });
         ctx.refresh_tournament();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
         mgr.connect();
         let (mut peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
@@ -4334,7 +4348,11 @@ mod tests {
             s.open_connect.simulator = Simulator::PureplayOpenConnect;
         });
         let (mut mgr, _fake) = manager_with(ctx.clone(), Vec::new());
-        mgr.choose(target(port, FoundSimulator::PureplayOpenConnect, "Pureplay"));
+        mgr.choose(target(
+            port,
+            FoundSimulator::PureplayOpenConnect,
+            "Pureplay",
+        ));
         let (mut peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .unwrap()
@@ -4378,7 +4396,11 @@ mod tests {
             s.open_connect.simulator = Simulator::PureplayOpenConnect;
         });
         let (mut mgr, _fake) = manager_with(ctx.clone(), Vec::new());
-        mgr.choose(target(port, FoundSimulator::PureplayOpenConnect, "Pureplay"));
+        mgr.choose(target(
+            port,
+            FoundSimulator::PureplayOpenConnect,
+            "Pureplay",
+        ));
         let (mut peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .unwrap()
@@ -4476,7 +4498,11 @@ mod tests {
         let (_guard, ctx, _rx) = test_ctx(); // the default choice: Auto
         let (mut mgr, _fake) = manager_with(
             ctx.clone(),
-            vec![target(port, FoundSimulator::PureplayOpenConnect, "Pureplay")],
+            vec![target(
+                port,
+                FoundSimulator::PureplayOpenConnect,
+                "Pureplay",
+            )],
         );
         mgr.connect();
         let (mut peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
@@ -4531,8 +4557,10 @@ mod tests {
     async fn a_found_gspro_target_keeps_every_value() {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
         mgr.connect();
         let (mut peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
@@ -4566,8 +4594,10 @@ mod tests {
     async fn a_pureplay_message_turns_on_the_rules() {
         let (listener, port) = listener_port().await;
         let (guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
         mgr.connect();
         let (mut peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
@@ -4612,7 +4642,9 @@ mod tests {
         .await
         .expect("the INFO line is logged");
         assert_eq!(
-            logged.matches("Simulator identifies itself as Pureplay").count(),
+            logged
+                .matches("Simulator identifies itself as Pureplay")
+                .count(),
             1
         );
 
@@ -4646,7 +4678,8 @@ mod tests {
         sleep(Duration::from_millis(300)).await;
         let text = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert_eq!(
-            text.matches("Simulator identifies itself as Pureplay").count(),
+            text.matches("Simulator identifies itself as Pureplay")
+                .count(),
             1
         );
         mgr.disconnect();
@@ -4658,8 +4691,10 @@ mod tests {
     async fn shots_keep_their_old_rules() {
         let (listener, port) = listener_port().await;
         let (_guard, ctx, _rx) = test_ctx();
-        let (mut mgr, _fake) =
-            manager_with(ctx.clone(), vec![target(port, FoundSimulator::GsPro, "GSPro")]);
+        let (mut mgr, _fake) = manager_with(
+            ctx.clone(),
+            vec![target(port, FoundSimulator::GsPro, "GSPro")],
+        );
         mgr.connect();
         let (mut peer, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
@@ -4713,7 +4748,8 @@ mod tests {
         };
         mgr.send_shot_data(shot(1, 80.0, None).ball_only()).await;
         assert_eq!(ctx.snapshot().shots[0].club_speed, 80.0, "known already");
-        mgr.send_shot_data(shot(1, 100.0, Some(-4.5)).club_only()).await;
+        mgr.send_shot_data(shot(1, 100.0, Some(-4.5)).club_only())
+            .await;
         wait_until("the late club data is stored", &ctx, || {
             (ctx.snapshot().shots[0].club_speed == 100.0).then_some(())
         })
@@ -5007,7 +5043,10 @@ mod tests {
         ctx.remember_simulator_ready_dropped();
         mgr.unit_link_ended();
         assert!(!mgr.is_device_armed.load(Ordering::SeqCst));
-        assert!(!ctx.take_simulator_ready_dropped(), "unit link down forgets it");
+        assert!(
+            !ctx.take_simulator_ready_dropped(),
+            "unit link down forgets it"
+        );
 
         // The unit reporting disarmed: the armed flag goes, the memory stays
         // - it names the simulator's ask, not the unit's state. The simulator's
@@ -5021,7 +5060,10 @@ mod tests {
         let seq_before = mgr.disarm_seq.load(Ordering::SeqCst);
         mgr.unit_disarmed();
         assert!(!mgr.is_device_armed.load(Ordering::SeqCst));
-        assert!(ctx.take_simulator_ready_dropped(), "disarm keeps the memory");
+        assert!(
+            ctx.take_simulator_ready_dropped(),
+            "disarm keeps the memory"
+        );
         assert!(
             ctx.read_ui(|ui| ui.simulator_armed),
             "the simulator's arm hold survives the unit's 2008"
@@ -5179,11 +5221,15 @@ mod tests {
     /// disarms; a doubled 203 with the unit already disarmed sends nothing.
     #[test]
     fn round_end_disarms_by_the_simulator_bookkeeping_or_the_unit() {
-        assert!(crate::open_connect::incoming::round_end_disarms(true, false));
+        assert!(crate::open_connect::incoming::round_end_disarms(
+            true, false
+        ));
         assert!(crate::open_connect::incoming::round_end_disarms(
             false, true
         ));
-        assert!(!crate::open_connect::incoming::round_end_disarms(false, false));
+        assert!(!crate::open_connect::incoming::round_end_disarms(
+            false, false
+        ));
     }
 
     /// The grace is ten seconds; the decision after the wait is the
@@ -5208,7 +5254,10 @@ mod tests {
     #[test]
     fn a_gone_simulator_disarms_only_its_own_arm() {
         assert!(gone_disarms(true, true));
-        assert!(!gone_disarms(false, true), "a manual ARM is never overridden");
+        assert!(
+            !gone_disarms(false, true),
+            "a manual ARM is never overridden"
+        );
         assert!(!gone_disarms(true, false), "already disarmed");
     }
 
@@ -5234,7 +5283,10 @@ mod tests {
 
     /// A mock driver installed as the active monitor, so `monitor_status()`
     /// answers like a real unit's.
-    fn mock_monitor_armed(ctx: &SharedContext, armed: bool) -> crate::launch_monitor::MonitorHandle {
+    fn mock_monitor_armed(
+        ctx: &SharedContext,
+        armed: bool,
+    ) -> crate::launch_monitor::MonitorHandle {
         use crate::launch_monitor::{mock_monitor::MockMonitor, MonitorHandle, MonitorServices};
         let (event_tx, _events) = mpsc::unbounded_channel();
         let mock = Arc::new(MockMonitor::new(MonitorServices {

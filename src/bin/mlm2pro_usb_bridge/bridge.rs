@@ -73,9 +73,8 @@ pub fn run_bridge(
 
     // Device -> network.
     let rx_shutdown = Arc::clone(&shutdown);
-    let rx = std::thread::Builder::new()
-        .name("usb-rx".into())
-        .spawn(move || -> std::io::Result<()> {
+    let rx = std::thread::Builder::new().name("usb-rx".into()).spawn(
+        move || -> std::io::Result<()> {
             let _stop = StopOnDrop(Arc::clone(&rx_shutdown));
             let mut buf = vec![0u8; BULK_BUFFER];
             while !rx_shutdown.load(Ordering::Relaxed) {
@@ -96,30 +95,32 @@ pub fn run_bridge(
                 pump_rx(&buf[..n], &mut sink)?;
             }
             Ok(())
-        })?;
+        },
+    )?;
 
     // Network -> device.
     let tx_shutdown = Arc::clone(&shutdown);
-    let tx = std::thread::Builder::new()
-        .name("usb-tx".into())
-        .spawn(move || -> std::io::Result<()> {
-            let _stop = StopOnDrop(Arc::clone(&tx_shutdown));
-            let mut frames: Vec<Vec<u8>> = Vec::new();
-            while !tx_shutdown.load(Ordering::Relaxed) {
-                frames.clear();
-                if !source.read_frames(&mut frames)? {
-                    break;
+    let tx =
+        std::thread::Builder::new()
+            .name("usb-tx".into())
+            .spawn(move || -> std::io::Result<()> {
+                let _stop = StopOnDrop(Arc::clone(&tx_shutdown));
+                let mut frames: Vec<Vec<u8>> = Vec::new();
+                while !tx_shutdown.load(Ordering::Relaxed) {
+                    frames.clear();
+                    if !source.read_frames(&mut frames)? {
+                        break;
+                    }
+                    for frame in frames.drain(..) {
+                        let transfer = build_tx_transfer(&frame, max_packet_size);
+                        bulk_out.write_all(&transfer)?;
+                        // `EndpointWrite` buffers until flushed; per-frame latency
+                        // matters more than batching at these rates.
+                        bulk_out.flush()?;
+                    }
                 }
-                for frame in frames.drain(..) {
-                    let transfer = build_tx_transfer(&frame, max_packet_size);
-                    bulk_out.write_all(&transfer)?;
-                    // `EndpointWrite` buffers until flushed; per-frame latency
-                    // matters more than batching at these rates.
-                    bulk_out.flush()?;
-                }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
     let tx = match tx {
         Ok(tx) => tx,
         Err(e) => {

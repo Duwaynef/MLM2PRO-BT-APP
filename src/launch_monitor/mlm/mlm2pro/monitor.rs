@@ -6,14 +6,14 @@
 use crate::backend::{
     disconnect_bounded, SHUTDOWN_ACTIVE_DISCONNECT_TIMEOUT, SHUTDOWN_DISCONNECT_TIMEOUT,
 };
+use crate::launch_monitor::mlm::v3::V3Takeover;
+use crate::launch_monitor::mlm::v3::{V3Identity, V3Monitor};
 use crate::launch_monitor::mlm2pro::alignment::{CAMERA_GS, CAMERA_RS};
 use crate::launch_monitor::mlm2pro::bluetooth::BluetoothManager;
 use crate::launch_monitor::mlm2pro::file_transfer::ZmqClipSource;
 use crate::launch_monitor::mlm2pro::native_ble::NativeWifiManager;
 use crate::launch_monitor::mlm2pro::settings::BallType;
 use crate::launch_monitor::mlm2pro::ui::Mlm2ProPanel;
-use crate::launch_monitor::mlm::v3::V3Takeover;
-use crate::launch_monitor::mlm::v3::{V3Identity, V3Monitor};
 use crate::launch_monitor::mlm2pro::{
     fw4_ball_wait, ConnectionMode, Mlm2ProContext, Mlm2ProView, WifiMode, LM_STATUS_CONNECTED,
 };
@@ -205,7 +205,8 @@ impl Mlm2ProMonitor {
         let manager_ctx = divert_shots(&ctx, event_tx);
         let mode = ctx.get_settings().monitors.mlm2pro.connection_mode;
         let wifi_mode = ctx.get_settings().monitors.mlm2pro.native_wifi.wifi_mode;
-        ctx.logger.debug(format!("ConnectionMode: {mode:?}, WifiMode: {wifi_mode:?}"));
+        ctx.logger
+            .debug(format!("ConnectionMode: {mode:?}, WifiMode: {wifi_mode:?}"));
         Self {
             #[cfg(test)]
             manager_ctx: manager_ctx.clone(),
@@ -323,9 +324,7 @@ impl Mlm2ProMonitor {
         }
         match mode {
             ConnectionMode::ThirdPartyBle => self.bluetooth.disconnect().await,
-            ConnectionMode::NativeWifi | ConnectionMode::Usb => {
-                self.native_wifi.disconnect().await
-            }
+            ConnectionMode::NativeWifi | ConnectionMode::Usb => self.native_wifi.disconnect().await,
         }
     }
 
@@ -389,9 +388,10 @@ impl Mlm2ProMonitor {
     /// and processing a shot from its trigger until the next arm.
     fn v2_readiness(&self) -> (bool, bool) {
         match self.mode() {
-            ConnectionMode::ThirdPartyBle => {
-                (self.bluetooth.is_armed(), self.bluetooth.is_shot_processing())
-            }
+            ConnectionMode::ThirdPartyBle => (
+                self.bluetooth.is_armed(),
+                self.bluetooth.is_shot_processing(),
+            ),
             ConnectionMode::NativeWifi | ConnectionMode::Usb => {
                 let state = self.ctx.snapshot();
                 let mlm = state.mlm2pro();
@@ -482,9 +482,7 @@ fn link_state(mode: ConnectionMode, state: &UiState) -> MonitorLinkState {
     ];
     let connected = match mode {
         ConnectionMode::ThirdPartyBle => state.lm_status.starts_with("CONNECTED"),
-        ConnectionMode::NativeWifi | ConnectionMode::Usb => {
-            state.mlm2pro().native_rhost_connected
-        }
+        ConnectionMode::NativeWifi | ConnectionMode::Usb => state.mlm2pro().native_rhost_connected,
     };
     if connected {
         MonitorLinkState::Connected
@@ -530,9 +528,7 @@ impl LaunchMonitor for Mlm2ProMonitor {
             link,
             armed: match mode {
                 ConnectionMode::ThirdPartyBle => self.bluetooth.is_armed(),
-                ConnectionMode::NativeWifi | ConnectionMode::Usb => {
-                    state.mlm2pro().native_armed
-                }
+                ConnectionMode::NativeWifi | ConnectionMode::Usb => state.mlm2pro().native_armed,
             },
             firmware: state.mlm2pro().native_fw_version.clone(),
             text: state.lm_status,
@@ -668,10 +664,7 @@ impl LaunchMonitor for Mlm2ProMonitor {
                 }
             }
             (ArmIntent::Simulator, ConnectionMode::ThirdPartyBle)
-            | (
-                ArmIntent::AlignmentPreview,
-                ConnectionMode::NativeWifi | ConnectionMode::Usb,
-            ) => {
+            | (ArmIntent::AlignmentPreview, ConnectionMode::NativeWifi | ConnectionMode::Usb) => {
                 self.ctx.clear_user_disarmed();
             }
             // The native session decides whether the simulator may arm it.
@@ -816,7 +809,10 @@ impl LaunchMonitor for Mlm2ProMonitor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .record(ball, handed);
-        if matches!(self.mode(), ConnectionMode::NativeWifi | ConnectionMode::Usb) {
+        if matches!(
+            self.mode(),
+            ConnectionMode::NativeWifi | ConnectionMode::Usb
+        ) {
             self.native_wifi.sync_player_info(club, handed);
         }
     }
@@ -874,7 +870,9 @@ impl LaunchMonitor for Mlm2ProMonitor {
                 // FW 4.x keeps its own rule: the impact camera needs the
                 // unit disarmed there.
                 if !self.v3_active() {
-                    return Err(MonitorError::Unsupported("the ball position video on this firmware"));
+                    return Err(MonitorError::Unsupported(
+                        "the ball position video on this firmware",
+                    ));
                 }
                 let v3 = self.v3.clone();
                 let start = *start;

@@ -226,11 +226,12 @@ pub fn encode_with_key(command: Command, number: u32, data: &Value, key: &[u8; 3
     };
     // The iOS capture sends `"Data": {}` (not null) for these two.
     let empty = Value::Object(Map::new());
-    let data = if data.is_null() && matches!(command, Command::GetDeviceInfo | Command::CheckBattery) {
-        &empty
-    } else {
-        data
-    };
+    let data =
+        if data.is_null() && matches!(command, Command::GetDeviceInfo | Command::CheckBattery) {
+            &empty
+        } else {
+            data
+        };
     let is_scrambled = match command {
         Command::ApiAuthenticate => data.is_string(),
         other => other.is_scrambled(),
@@ -405,8 +406,7 @@ impl Envelope {
 
 /// The vendor's fixed offset for Bluetooth. The seed is [`STATIC_COMM_SEED_HEX`].
 const COMM_OFFSET_MASKED: [u8; 16] = [
-    0x28, 0x2A, 0x29, 0x3E, 0x37, 0x18, 0x3E, 0x17, 0x5B, 0x38, 0x08, 0x58, 0x39, 0x31, 0x29,
-    0x7B,
+    0x28, 0x2A, 0x29, 0x3E, 0x37, 0x18, 0x3E, 0x17, 0x5B, 0x38, 0x08, 0x58, 0x39, 0x31, 0x29, 0x7B,
 ];
 
 /// XOR-0x5A unmask matching the app-wide pattern in `transform.rs`.
@@ -474,8 +474,12 @@ pub fn decode(message: &[u8]) -> Result<Envelope> {
 /// [`decode`] under the active session comm `key` ([`open_data_with`]).
 pub fn decode_with(message: &[u8], key: &[u8; 32]) -> Result<Envelope> {
     let mut envelope: Envelope = serde_json::from_slice(message)?;
-    envelope.data = open_data_with(std::mem::take(&mut envelope.data), envelope.is_scrambled, key)
-        .with_context(|| format!("event {}", envelope.event_id))?;
+    envelope.data = open_data_with(
+        std::mem::take(&mut envelope.data),
+        envelope.is_scrambled,
+        key,
+    )
+    .with_context(|| format!("event {}", envelope.event_id))?;
     Ok(envelope)
 }
 
@@ -885,7 +889,11 @@ mod tests {
         // The unit's real shape: a successful 6000 answered with number 0.
         assert!(result_matches(&result(0, 6000), 1, Command::SetDeviceTime));
         // A zero number with a foreign id is not this command's answer.
-        assert!(!result_matches(&result(0, 10026), 1, Command::SetDeviceTime));
+        assert!(!result_matches(
+            &result(0, 10026),
+            1,
+            Command::SetDeviceTime
+        ));
         // A non-zero number that does not match is rejected.
         assert!(!result_matches(&result(7, 6000), 1, Command::SetDeviceTime));
         // An echoed number is accepted even without an id.
@@ -925,7 +933,10 @@ mod tests {
         let key = [9u8; 32];
         for (command, data) in [
             (Command::SetSessionInfo, json!({"BallType": 1})),
-            (Command::ConfigureSleep, json!({"SleepSec": 5, "TurnOffSec": 9})),
+            (
+                Command::ConfigureSleep,
+                json!({"SleepSec": 5, "TurnOffSec": 9}),
+            ),
             (Command::SetClub, json!({"ClubType": "DR"})),
         ] {
             assert!(encrypts_data(command));
@@ -1031,13 +1042,17 @@ mod tests {
         let ts = body["TS"].as_str().expect("a timestamp string");
         let parts: Vec<&str> = ts.split('-').collect();
         assert_eq!(parts.len(), 6, "the TS has the vendor's shape: {ts}");
-        assert!(parts[0].len() == 2 && parts[0].parse::<u32>().is_ok_and(|d| (1..=31).contains(&d)));
+        assert!(
+            parts[0].len() == 2 && parts[0].parse::<u32>().is_ok_and(|d| (1..=31).contains(&d))
+        );
         assert!(parts[2].len() == 4 && parts[2].parse::<u32>().is_ok());
 
         let key = [3u8; 32];
         let data = auth_body_encrypted("partner-id", "api-key", "secret-key", &key).unwrap();
         let text = data.as_str().expect("the encrypted form is a string");
-        let bytes = base64::engine::general_purpose::STANDARD.decode(text).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .unwrap();
         let plain = unscramble_with_offset(&bytes, &key, &COMM_OFFSET).unwrap();
         let opened: Value = serde_json::from_slice(&plain).unwrap();
         assert_eq!(opened["ApiKey"], "api-key");
@@ -1054,18 +1069,24 @@ mod tests {
         let encrypted = Value::String("cGxhaW4=".into());
         let json = encode(Command::ApiAuthenticate, 1, &encrypted);
         assert!(
-            String::from_utf8(json).unwrap().contains(r#""IsEncrypted":true"#),
+            String::from_utf8(json)
+                .unwrap()
+                .contains(r#""IsEncrypted":true"#),
             "the encrypted form says so"
         );
         let plain = json!({"PartnerId": "p", "ApiKey": "a", "SecretKey": "s"});
         let json = encode(Command::ApiAuthenticate, 2, &plain);
         assert!(
-            String::from_utf8(json).unwrap().contains(r#""IsEncrypted":false"#),
+            String::from_utf8(json)
+                .unwrap()
+                .contains(r#""IsEncrypted":false"#),
             "the plaintext fallback does not"
         );
         // Every other command keeps its fixed flag.
         let json = encode(Command::SetClub, 3, &json!({"ClubType": "PT"}));
-        assert!(String::from_utf8(json).unwrap().contains(r#""IsEncrypted":true"#));
+        assert!(String::from_utf8(json)
+            .unwrap()
+            .contains(r#""IsEncrypted":true"#));
     }
 
     /// The `GetNetworkStatus` request exactly as the protocol defines it:

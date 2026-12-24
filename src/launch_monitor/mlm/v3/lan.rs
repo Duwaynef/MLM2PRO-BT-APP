@@ -39,11 +39,11 @@ use super::monitor::Shared;
 use super::protocol::{self, Command};
 use super::session::{Desired, Output, Session};
 use super::trace::{TraceLog, TAG_LAN};
-use crate::logger::LogLevel;
 use crate::launch_monitor::mlm::bootstrap::{self, LinkProfile};
 use crate::launch_monitor::mlm::curvezmq::CurveDealer;
-use crate::launch_monitor::mlm::ids;
 use crate::launch_monitor::mlm::file_transfer::TransferPorts;
+use crate::launch_monitor::mlm::ids;
+use crate::logger::LogLevel;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -336,7 +336,8 @@ fn post_login_recovery(
     if command == Command::ApiAuthenticate || !matches!(code, 2 | 3) {
         return PostLoginRecovery::NotApplicable;
     }
-    let factory_null = last_auth_partner_id.is_some_and(|p| p.trim().eq_ignore_ascii_case(ZERO_PARTNER_ID));
+    let factory_null =
+        last_auth_partner_id.is_some_and(|p| p.trim().eq_ignore_ascii_case(ZERO_PARTNER_ID));
     if code == 3 && factory_null {
         return PostLoginRecovery::ServicingOnly;
     }
@@ -468,9 +469,7 @@ pub struct LanConnection {
 impl Drop for LanConnection {
     fn drop(&mut self) {
         if let Some(mut guard) = self.auth_step.take() {
-            guard.fail_if_open(
-                "the attempt ended before the unit answered the authentication",
-            );
+            guard.fail_if_open("the attempt ended before the unit answered the authentication");
         }
     }
 }
@@ -534,10 +533,13 @@ pub async fn connect(
             )),
         }
     }
-    let exchange = tokio::time::timeout(PROFILE_TIMEOUT, bootstrap::fetch_server_seed_v3(ip, ports.seed))
-        .await
-        .context("the seed probe timed out")?
-        .context("the unit did not hand out a CurveZMQ server key")?;
+    let exchange = tokio::time::timeout(
+        PROFILE_TIMEOUT,
+        bootstrap::fetch_server_seed_v3(ip, ports.seed),
+    )
+    .await
+    .context("the seed probe timed out")?
+    .context("the unit did not hand out a CurveZMQ server key")?;
     trace.note(&format!(
         "seed port :{} answered: {} byte(s) in {} frame(s), peer {} ZMTP {}.{}",
         ports.seed,
@@ -631,7 +633,8 @@ pub async fn connect(
     let profile_cached = profile.is_some();
     if profile.is_none() {
         if let Some(serial) = serial.clone() {
-            match tokio::time::timeout(PROFILE_TIMEOUT, bootstrap::fetch_link_profile(&serial)).await
+            match tokio::time::timeout(PROFILE_TIMEOUT, bootstrap::fetch_link_profile(&serial))
+                .await
             {
                 Ok(Ok(p)) if p.is_complete() => {
                     profile = Some(p.clone());
@@ -676,8 +679,13 @@ pub async fn connect(
     // while it answers 10001 within milliseconds: do not wait that long.
     session.set_clock_wait(LAN_CLOCK_WAIT);
     let auth = auth_commands(profile.as_ref());
-    let first_label = auth.first().map_or("factory-null", |a| a.variant.key_label());
-    session.set_comm_key(auth.first().map_or_else(licence_comm_key, |a| a.key), first_label);
+    let first_label = auth
+        .first()
+        .map_or("factory-null", |a| a.variant.key_label());
+    session.set_comm_key(
+        auth.first().map_or_else(licence_comm_key, |a| a.key),
+        first_label,
+    );
     trace.log(LogLevel::Info, &format!("comm key: {first_label}"));
     if let Some(first) = auth.first() {
         session.append_handshake(vec![(Command::ApiAuthenticate, first.data.clone())]);
@@ -699,9 +707,7 @@ pub async fn connect(
         trace.note(&format!(
             "{} authentication form(s) prepared; {} goes first, the rest on a refusal",
             auth.len(),
-            auth.first()
-                .map(|a| a.variant.label())
-                .unwrap_or("?")
+            auth.first().map(|a| a.variant.label()).unwrap_or("?")
         ));
         (Some(trace.step("authentication")), None)
     };
@@ -1061,9 +1067,7 @@ enum Flow {
 /// What the run loop's select produced; handled outside the select so its
 /// futures and the loop body never borrow the same piece at once.
 enum Event {
-    Frames(
-        std::result::Result<Vec<Vec<u8>>, crate::launch_monitor::mlm::curvezmq::CurveError>,
-    ),
+    Frames(std::result::Result<Vec<Vec<u8>>, crate::launch_monitor::mlm::curvezmq::CurveError>),
     Command(Option<super::link::LinkCommand>),
     Tick,
 }
@@ -1256,7 +1260,11 @@ impl LanConnection {
                             }
                         }
                     }
-                    if self.dealer.as_ref().is_some_and(|d| d.silent_for() > SILENCE_LIMIT) {
+                    if self
+                        .dealer
+                        .as_ref()
+                        .is_some_and(|d| d.silent_for() > SILENCE_LIMIT)
+                    {
                         trace.timeout(
                             "anything from the unit",
                             &format!("nothing for {} s", SILENCE_LIMIT.as_secs()),
@@ -1416,16 +1424,19 @@ impl LanConnection {
                 // The unit took the keys: the session talks under that
                 // form's comm key from here on.
                 if let Some(accepted) = self.auth.get(self.auth_tried) {
-                    self.session.set_comm_key(accepted.key, accepted.variant.key_label());
+                    self.session
+                        .set_comm_key(accepted.key, accepted.variant.key_label());
                     trace.log(
                         LogLevel::Info,
-                        &format!("comm key: {} (authentication accepted)", accepted.variant.key_label()),
+                        &format!(
+                            "comm key: {} (authentication accepted)",
+                            accepted.variant.key_label()
+                        ),
                     );
                 }
                 if std::mem::take(&mut self.fetch_only_pending) {
-                    trace.note(
-                        "logged in with the cloud's current keys; the unit was not re-keyed",
-                    );
+                    trace
+                        .note("logged in with the cloud's current keys; the unit was not re-keyed");
                 }
                 self.save_proven_profile(shared, trace);
                 // The session setup runs on.
@@ -1507,12 +1518,18 @@ impl LanConnection {
                         if self.fetch_only_retry(code, variant, trace).await.is_some() {
                             return Flow::Continue;
                         }
-                        let reason = "the cloud's keys could not be fetched; /dh skipped (fetch-only)"
-                            .to_string();
+                        let reason =
+                            "the cloud's keys could not be fetched; /dh skipped (fetch-only)"
+                                .to_string();
                         if let Some(mut guard) = self.auth_step.take() {
                             guard.fail_if_open(reason.clone());
                         }
-                        trace.error("authentication", &reason, Some(code), "ending this attempt cleanly");
+                        trace.error(
+                            "authentication",
+                            &reason,
+                            Some(code),
+                            "ending this attempt cleanly",
+                        );
                         return Flow::Stop(self.lost_after_teardown(reason, trace).await);
                     }
                     self.coap_exchanged = true;
@@ -1699,7 +1716,9 @@ impl LanConnection {
         trace: &TraceLog,
     ) -> Flow {
         let notice = || {
-            shared.handle(Output::Notice(super::session::ACTIVATION_NOTICE.to_string()));
+            shared.handle(Output::Notice(
+                super::session::ACTIVATION_NOTICE.to_string(),
+            ));
         };
         match post_login_recovery(
             command,
@@ -1859,9 +1878,9 @@ impl LanConnection {
             Ok(Err(e)) => trace.note(&format!(
                 "POPOPO before the CoAP exchange failed ({e:#}); the old DEALER was closed"
             )),
-            Err(_) => trace.note(
-                "POPOPO before the CoAP exchange timed out; the old DEALER was closed",
-            ),
+            Err(_) => {
+                trace.note("POPOPO before the CoAP exchange timed out; the old DEALER was closed")
+            }
         }
     }
 
@@ -1870,7 +1889,10 @@ impl LanConnection {
     async fn upload_exchange(&self, material: &ExchangeMaterial, trace: &TraceLog) -> bool {
         trace.log(
             LogLevel::Info,
-            &format!("CoAP :5683 re-uploading the {} exchange material", material.source),
+            &format!(
+                "CoAP :5683 re-uploading the {} exchange material",
+                material.source
+            ),
         );
         let upload = tokio::time::timeout(
             EXCHANGE_TIMEOUT,
@@ -1901,10 +1923,14 @@ impl LanConnection {
         self.auth = auth_commands(self.profile.as_ref());
         self.auth_tried = 0;
         if let Some(first) = self.auth.first() {
-            self.session.set_comm_key(first.key, first.variant.key_label());
+            self.session
+                .set_comm_key(first.key, first.variant.key_label());
             trace.log(
                 LogLevel::Info,
-                &format!("comm key: {} (re-authentication)", first.variant.key_label()),
+                &format!(
+                    "comm key: {} (re-authentication)",
+                    first.variant.key_label()
+                ),
             );
             self.session.push_reprovision_handshake(first.data.clone());
             self.auth_in_flight = Some(first.variant);
@@ -2104,7 +2130,10 @@ fn command_of(message: &[u8]) -> (u16, String, u32) {
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
-    let seq = value.get("CommandNumber").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let seq = value
+        .get("CommandNumber")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
     (id, name, seq)
 }
 
@@ -2120,7 +2149,10 @@ fn decoded_message(message: &[u8]) -> Option<Value> {
     if is_auth {
         value["Data"] = json!("<authentication payload hidden>");
     } else if value.get("IsEncrypted").and_then(Value::as_bool) == Some(true) {
-        let len = value.get("Data").and_then(Value::as_str).map_or(0, str::len);
+        let len = value
+            .get("Data")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
         value["Data"] = json!(format!("<scrambled, {len} bytes>"));
     }
     Some(value)
@@ -2134,7 +2166,9 @@ mod tests {
     /// printed, only their shape is checked.
     fn open_auth_body(data: &Value, key: &[u8; 32]) -> Option<Value> {
         let text = data.as_str()?;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(text).ok()?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .ok()?;
         let plain =
             crate::transform::unscramble_with_offset(&bytes, key, &protocol::COMM_OFFSET).ok()?;
         serde_json::from_slice(&plain).ok()
@@ -2157,7 +2191,11 @@ mod tests {
         assert!(saved.coap_sent && saved.same_keys(&fresh));
         assert_eq!(saved.last_known_ip, "10.0.0.9");
         // No upload this attempt: the CoAP state is whatever it was.
-        assert!(!proven_profile(Some(&fresh), false, "10.0.0.9").unwrap().coap_sent);
+        assert!(
+            !proven_profile(Some(&fresh), false, "10.0.0.9")
+                .unwrap()
+                .coap_sent
+        );
         // No (or an incomplete) profile: nothing to save.
         assert!(proven_profile(None, true, "10.0.0.9").is_none());
         assert!(proven_profile(Some(&LinkProfile::default()), true, "10.0.0.9").is_none());
@@ -2214,10 +2252,12 @@ mod tests {
         assert!(plain.get("TS").is_none());
         let commands: Vec<_> = commands
             .into_iter()
-            .filter(|c| !matches!(
-                c.variant,
-                AuthVariant::ProfileKeysStatic | AuthVariant::ProfileKeysPlaintext
-            ))
+            .filter(|c| {
+                !matches!(
+                    c.variant,
+                    AuthVariant::ProfileKeysStatic | AuthVariant::ProfileKeysPlaintext
+                )
+            })
             .collect();
         assert_eq!(commands[1].variant, AuthVariant::NullKeys);
         assert_eq!(commands[2].variant, AuthVariant::NullKeysPlaintext);
@@ -2247,7 +2287,10 @@ mod tests {
                     == Some(licence.secret_key.as_str()),
             "the plaintext form carries the licence's keys"
         );
-        assert!(body.get("TS").is_none(), "the plaintext form has no timestamp");
+        assert!(
+            body.get("TS").is_none(),
+            "the plaintext form has no timestamp"
+        );
     }
 
     /// FW 6.0.9 (live): the profile's keys under the static key took `10001`
@@ -2482,11 +2525,7 @@ mod tests {
         assert!(decoded["Data"].as_str().unwrap().contains("scrambled"));
         // The authentication body is key material in every form: hidden
         // whether encrypted or plaintext.
-        let encrypted = protocol::encode(
-            Command::ApiAuthenticate,
-            5,
-            &json!("<base64 blob>"),
-        );
+        let encrypted = protocol::encode(Command::ApiAuthenticate, 5, &json!("<base64 blob>"));
         let decoded = decoded_message(&encrypted).unwrap();
         assert!(decoded["Data"].as_str().unwrap().contains("hidden"));
         let plaintext = protocol::encode(
@@ -2566,7 +2605,10 @@ mod tests {
         let ttl = Duration::from_millis(
             u64::from(crate::launch_monitor::mlm::curvezmq::zmtp::PING_TTL_DECISEC) * 100,
         );
-        assert!(PING_INTERVAL + TICK < ttl / 2, "{PING_INTERVAL:?} vs TTL {ttl:?}");
+        assert!(
+            PING_INTERVAL + TICK < ttl / 2,
+            "{PING_INTERVAL:?} vs TTL {ttl:?}"
+        );
         assert_eq!(PING_INTERVAL, Duration::from_secs(1));
     }
 
@@ -2583,8 +2625,16 @@ mod tests {
             "a shorter test limit stays"
         );
         let limit = answer_limit(true, FIRST_ANSWER_LIMIT);
-        assert!(first_answer_gate_opened(0, limit + Duration::from_secs(1), limit));
-        assert!(!first_answer_gate_opened(1, Duration::from_secs(9999), limit));
+        assert!(first_answer_gate_opened(
+            0,
+            limit + Duration::from_secs(1),
+            limit
+        ));
+        assert!(!first_answer_gate_opened(
+            1,
+            Duration::from_secs(9999),
+            limit
+        ));
         let line = silent_reopen_line(Duration::from_secs(21));
         assert!(line.contains("reopened"), "{line}");
         assert!(line.contains("21 s"), "{line}");
@@ -2669,8 +2719,14 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("TX id 10003"), "{text}");
         assert!(text.contains("seq 42"), "{text}");
-        assert!(text.contains(&format!("{} bytes", end_session.len())), "{text}");
-        assert!(text.contains(&format!("RX id {}", protocol::event::COMMAND_RESULT)), "{text}");
+        assert!(
+            text.contains(&format!("{} bytes", end_session.len())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("RX id {}", protocol::event::COMMAND_RESULT)),
+            "{text}"
+        );
         assert!(text.contains("ms to reply"), "{text}");
     }
 }

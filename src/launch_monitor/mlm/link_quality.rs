@@ -183,7 +183,11 @@ impl LinkQualityMonitor {
         }
     }
 
-    pub fn record_drop(&mut self, transport: LinkTransport, now: Instant) -> Option<UnstableVerdict> {
+    pub fn record_drop(
+        &mut self,
+        transport: LinkTransport,
+        now: Instant,
+    ) -> Option<UnstableVerdict> {
         let stats = self.stats_mut(transport);
         stats.drops.push_back(now);
         stats.evaluate(transport, now)
@@ -268,8 +272,12 @@ mod tests {
             .expect("3 drops should warn");
         assert_eq!(v.transport, LinkTransport::Wifi);
         assert_eq!(v.drops, 3);
-        assert!(v.notice_text().contains("Wi-Fi connection unstable: 3 drops in 10 minutes."));
-        assert!(v.notice_text().contains("Move the unit closer to the router"));
+        assert!(v
+            .notice_text()
+            .contains("Wi-Fi connection unstable: 3 drops in 10 minutes."));
+        assert!(v
+            .notice_text()
+            .contains("Move the unit closer to the router"));
         assert!(v.log_line().contains("drops=3/10m"));
 
         // Drops outside the 10-minute window expire.
@@ -317,7 +325,9 @@ mod tests {
         assert!(v.reason.contains("re-enumerated"));
 
         let mut m2 = LinkQualityMonitor::default();
-        assert!(m2.record_usb_speed(UsbSpeed::High, Some("480"), t0).is_none());
+        assert!(m2
+            .record_usb_speed(UsbSpeed::High, Some("480"), t0)
+            .is_none());
         let v2 = m2
             .record_usb_speed(UsbSpeed::Full, Some("12"), t0 + Duration::from_secs(1))
             .expect("Full Speed warns");

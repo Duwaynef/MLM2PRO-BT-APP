@@ -198,13 +198,21 @@ fn convert_yuy2(frame: &RawFrame, out: &mut Vec<u8>) -> Result<(), String> {
             needed
         ));
     }
-    out.resize(picture_bytes(frame.width, frame.height.unsigned_abs(), 3)?, 0);
+    out.resize(
+        picture_bytes(frame.width, frame.height.unsigned_abs(), 3)?,
+        0,
+    );
     for y in 0..height {
         let at = row_offset(frame, stride, y, height);
         let row = &frame.data[at..at + width * 2];
         let dst = &mut out[y * width * 3..][..width * 3];
         // Four bytes carry two pixels sharing one chroma pair.
-        for (chunk, dst) in row.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<6>().0) {
+        for (chunk, dst) in row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<6>().0)
+        {
             let [r1, g1, b1] = yuy2_pixel(chunk[0], chunk[1], chunk[3]);
             let [r2, g2, b2] = yuy2_pixel(chunk[2], chunk[1], chunk[3]);
             dst[..3].copy_from_slice(&[r1, g1, b1]);
@@ -242,9 +250,7 @@ fn try_decode_mjpg(data: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> R
     let mut picture = decoder.rgb().map_err(text)?;
     let (w, h) = (picture.width(), picture.height());
     if (w as u32, h as u32) != (width, height) {
-        return Err(format!(
-            "the MJPG picture is {w}x{h}, not {width}x{height}"
-        ));
+        return Err(format!("the MJPG picture is {w}x{h}, not {width}x{height}"));
     }
     out.resize(picture.min_flat_buffer_size(), 0);
     picture.read_scanlines_into::<u8>(out).map_err(text)?;
@@ -306,7 +312,7 @@ mod tests {
         data.extend([0xFF, 0xFF, 0xFF]); // white
         data.extend([0x80, 0x80, 0x80]); // gray
         data.extend([0x00, 0x00, 0x00]); // row padding
-        // Top row: red (R=255), green (G=255), blue (B=255)
+                                         // Top row: red (R=255), green (G=255), blue (B=255)
         data.extend([0x00, 0x00, 0xFF]); // red
         data.extend([0x00, 0xFF, 0x00]); // green
         data.extend([0xFF, 0x00, 0x00]); // blue

@@ -733,7 +733,12 @@ pub fn luminance(c: egui::Color32) -> f32 {
 
 /// Move `color` toward `target` until it reaches `floor` contrast against
 /// `bg`, or `target` is reached. Never past what the floor needs.
-pub fn to_floor(color: egui::Color32, target: egui::Color32, bg: egui::Color32, floor: f32) -> egui::Color32 {
+pub fn to_floor(
+    color: egui::Color32,
+    target: egui::Color32,
+    bg: egui::Color32,
+    floor: f32,
+) -> egui::Color32 {
     let mut out = color;
     let mut t = 0.0;
     while t < 1.0 && contrast(out, bg) < floor {
@@ -748,7 +753,12 @@ pub fn to_floor(color: egui::Color32, target: egui::Color32, bg: egui::Color32, 
 /// contrast against `bg`, never past what the floor needs. A colour that
 /// already reads is returned unchanged. Used where a state colour paints a
 /// fill or a mark that must stay legible on the theme's own surfaces.
-pub fn readable_on(p: &Palette, color: egui::Color32, bg: egui::Color32, floor: f32) -> egui::Color32 {
+pub fn readable_on(
+    p: &Palette,
+    color: egui::Color32,
+    bg: egui::Color32,
+    floor: f32,
+) -> egui::Color32 {
     let target = if p.dark {
         egui::Color32::WHITE
     } else {
@@ -763,7 +773,12 @@ pub fn readable_on(p: &Palette, color: egui::Color32, bg: egui::Color32, floor: 
 /// soft levels lower glare, they never raise readability past what the theme
 /// has, and never lower it past the floor. The last mix still above the floor
 /// is returned, so the floor always holds.
-fn to_soft_floor(color: egui::Color32, bg: egui::Color32, card: egui::Color32, floor: f32) -> egui::Color32 {
+fn to_soft_floor(
+    color: egui::Color32,
+    bg: egui::Color32,
+    card: egui::Color32,
+    floor: f32,
+) -> egui::Color32 {
     if contrast(color, card) <= floor {
         return color;
     }
@@ -1548,10 +1563,16 @@ pub fn battery_pill(
         );
         for triangle in charge_bolt_triangles() {
             let points = triangle.map(|p| {
-                egui::pos2(bolt.left() + p[0] * bolt.width(), bolt.top() + p[1] * bolt.height())
+                egui::pos2(
+                    bolt.left() + p[0] * bolt.width(),
+                    bolt.top() + p[1] * bolt.height(),
+                )
             });
-            ui.painter()
-                .add(egui::Shape::convex_polygon(points.to_vec(), ink, egui::Stroke::NONE));
+            ui.painter().add(egui::Shape::convex_polygon(
+                points.to_vec(),
+                ink,
+                egui::Stroke::NONE,
+            ));
         }
     }
     match charge.hover() {
@@ -1622,7 +1643,6 @@ pub fn tile_stroke(palette: &Palette) -> egui::Stroke {
         egui::Stroke::NONE
     }
 }
-
 
 /// Compact metric card tile used in Last Shot summary and Shot Replay metrics.
 /// Returns the tile's response, so callers can put a hover text over the
@@ -1738,7 +1758,11 @@ impl WindowTiming {
         Some(format!(
             "Window \"{title}\" {what}: {} ms ({} {} ms, content {} ms, painting {} ms)",
             (self.prepare + self.content + self.present).as_millis(),
-            if self.first { "creating it" } else { "preparing" },
+            if self.first {
+                "creating it"
+            } else {
+                "preparing"
+            },
             self.prepare.as_millis(),
             self.content.as_millis(),
             self.present.as_millis()
@@ -2360,19 +2384,42 @@ mod tests {
                     let p = level_palette(&base, theme, level);
                     assert_eq!(p.level, level, "{name} {level:?}");
                     for (what, out, std_c, floor) in [
-                        ("text", contrast(p.text, p.card), contrast(base.text, p.card), pf),
-                        ("strong", contrast(p.strong, p.card), contrast(base.strong, p.card), pf),
+                        (
+                            "text",
+                            contrast(p.text, p.card),
+                            contrast(base.text, p.card),
+                            pf,
+                        ),
+                        (
+                            "strong",
+                            contrast(p.strong, p.card),
+                            contrast(base.strong, p.card),
+                            pf,
+                        ),
                         (
                             "button_text",
                             contrast(p.button_text, p.card),
                             contrast(base.button_text, p.card),
                             pf,
                         ),
-                        ("muted", contrast(p.muted, p.card), contrast(base.muted, p.card), sf),
-                        ("border", contrast(p.border, p.card), contrast(base.border, p.card), bf),
+                        (
+                            "muted",
+                            contrast(p.muted, p.card),
+                            contrast(base.muted, p.card),
+                            sf,
+                        ),
+                        (
+                            "border",
+                            contrast(p.border, p.card),
+                            contrast(base.border, p.card),
+                            bf,
+                        ),
                     ] {
                         if std_c >= floor {
-                            assert!(out >= floor - 0.01, "{name} {level:?}: {what} {out:.2} < {floor}");
+                            assert!(
+                                out >= floor - 0.01,
+                                "{name} {level:?}: {what} {out:.2} < {floor}"
+                            );
                             assert!(out <= std_c + 0.01, "{name} {level:?}: {what} was raised");
                         } else {
                             assert!(
@@ -2397,16 +2444,28 @@ mod tests {
                         ("muted", p.muted),
                     ] {
                         let ratio = contrast(c, p.card);
-                        assert!(ratio >= tf - 0.01, "{name} {level:?}: {what} {ratio:.2} < {tf}");
+                        assert!(
+                            ratio >= tf - 0.01,
+                            "{name} {level:?}: {what} {ratio:.2} < {tf}"
+                        );
                     }
                     let b = contrast(p.border, p.card);
                     assert!(b >= bf - 0.01, "{name} {level:?}: border {b:.2} < {bf}");
-                    assert_ne!(p, base, "{name}: {level:?} must be visibly different from Standard");
+                    assert_ne!(
+                        p, base,
+                        "{name}: {level:?} must be visibly different from Standard"
+                    );
                 }
                 let enh = level_palette(&base, theme, ContrastLevel::Enhanced);
                 let strong = level_palette(&base, theme, ContrastLevel::Strong);
-                assert_ne!(strong, enh, "{name}: Strong must be visibly different from Enhanced");
-                assert_ne!(high, strong, "{name}: High must be visibly different from Strong");
+                assert_ne!(
+                    strong, enh,
+                    "{name}: Strong must be visibly different from Enhanced"
+                );
+                assert_ne!(
+                    high, strong,
+                    "{name}: High must be visibly different from Strong"
+                );
                 // State colours used as text reach their level's floor.
                 for status in [OK, WARN, DANGER, INFO_CYAN] {
                     assert!(
@@ -2415,8 +2474,10 @@ mod tests {
                         "{name}: Enhanced state {status:?}"
                     );
                     assert!(
-                        contrast(state_text(&strong, ContrastLevel::Strong, status), strong.card)
-                            >= 7.0 - 0.01,
+                        contrast(
+                            state_text(&strong, ContrastLevel::Strong, status),
+                            strong.card
+                        ) >= 7.0 - 0.01,
                         "{name}: Strong state {status:?}"
                     );
                     assert!(
@@ -2463,14 +2524,26 @@ mod tests {
                     if let Some(q) = prev {
                         for (what, a, b) in [
                             ("text", contrast(p.text, p.card), contrast(q.text, q.card)),
-                            ("strong", contrast(p.strong, p.card), contrast(q.strong, q.card)),
+                            (
+                                "strong",
+                                contrast(p.strong, p.card),
+                                contrast(q.strong, q.card),
+                            ),
                             (
                                 "button_text",
                                 contrast(p.button_text, p.card),
                                 contrast(q.button_text, q.card),
                             ),
-                            ("muted", contrast(p.muted, p.card), contrast(q.muted, q.card)),
-                            ("border", contrast(p.border, p.card), contrast(q.border, q.card)),
+                            (
+                                "muted",
+                                contrast(p.muted, p.card),
+                                contrast(q.muted, q.card),
+                            ),
+                            (
+                                "border",
+                                contrast(p.border, p.card),
+                                contrast(q.border, q.card),
+                            ),
                         ] {
                             assert!(
                                 a >= b - eps,
@@ -2573,11 +2646,24 @@ mod tests {
                 let p = Palette::from_custom(&base, level);
                 assert_eq!(p.level, level, "{name} {level:?}");
                 for (what, out, std_c, floor) in [
-                    ("text", contrast(p.text, p.card), contrast(std.text, std.card), pf),
-                    ("muted", contrast(p.muted, p.card), contrast(std.muted, std.card), sf),
+                    (
+                        "text",
+                        contrast(p.text, p.card),
+                        contrast(std.text, std.card),
+                        pf,
+                    ),
+                    (
+                        "muted",
+                        contrast(p.muted, p.card),
+                        contrast(std.muted, std.card),
+                        sf,
+                    ),
                 ] {
                     if std_c >= floor {
-                        assert!(out >= floor - 0.01, "{name} {level:?}: {what} {out:.2} < {floor}");
+                        assert!(
+                            out >= floor - 0.01,
+                            "{name} {level:?}: {what} {out:.2} < {floor}"
+                        );
                         assert!(out <= std_c + 0.01, "{name} {level:?}: {what} was raised");
                     } else {
                         assert!(
@@ -2620,8 +2706,10 @@ mod tests {
             assert!(contrast(high.text, high.surface) > 20.0);
             // The state colours keep their level's floor as text.
             for status in [high.good, high.warning, high.error] {
-                assert!(contrast(state_text(&high, ContrastLevel::High, status), high.card)
-                    >= MIN_CONTRAST_HIGH);
+                assert!(
+                    contrast(state_text(&high, ContrastLevel::High, status), high.card)
+                        >= MIN_CONTRAST_HIGH
+                );
             }
         }
     }
@@ -2746,14 +2834,8 @@ mod tests {
                 set(0xF4F6FA, 0xFFFFFF, 0x23262B, 0x5A626D),
             ),
             ("dark readable", set(0x101418, 0x181E26, 0xE6E6E6, 0x9AA0AC)),
-            (
-                "all black",
-                set(0x000000, 0x000000, 0x000000, 0x000000),
-            ),
-            (
-                "all white",
-                set(0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF),
-            ),
+            ("all black", set(0x000000, 0x000000, 0x000000, 0x000000)),
+            ("all white", set(0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF)),
         ];
         for (name, colors) in customs {
             let live = Palette::from_custom(&colors, ContrastLevel::Standard);
@@ -2771,7 +2853,11 @@ mod tests {
             } else {
                 assert_ne!(ed, live, "{name}: a collapsed set must fall back");
                 assert_eq!(ed.dark, live.dark, "{name}: the fallback keeps the side");
-                assert_eq!(ed.level, ContrastLevel::Standard, "{name}: the fallback is Standard");
+                assert_eq!(
+                    ed.level,
+                    ContrastLevel::Standard,
+                    "{name}: the fallback is Standard"
+                );
             }
         }
         // The fallback is what lifts the fixed dark's below-floor body grey.

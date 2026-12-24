@@ -317,9 +317,15 @@ impl Shared {
             let Some(ball) = shot::ball_data(&last.ball) else {
                 return;
             };
-            let message =
-                shot::message(last.number, pretend, ball, &last.ball, &club, last.spin_mode)
-                    .club_only();
+            let message = shot::message(
+                last.number,
+                pretend,
+                ball,
+                &last.ball,
+                &club,
+                last.spin_mode,
+            )
+            .club_only();
             if !message.is_club_only() {
                 // Nothing of this club's was measured; there is no packet.
                 return;
@@ -1121,7 +1127,11 @@ mod tests {
         assert!(message.club_data.is_none(), "no club data in the packet");
 
         // The backend stores it; then the club data follows.
-        ctx.record_shot(crate::open_connect::shot_record_from_msg(&message, &ctx, crate::open_connect::RESULT_SUCCESS));
+        ctx.record_shot(crate::open_connect::shot_record_from_msg(
+            &message,
+            &ctx,
+            crate::open_connect::RESULT_SUCCESS,
+        ));
         let outputs = session.on_notification(&fixtures::home_club(), now);
         assert!(matches!(outputs[..], [Output::LateClub(_)]));
         for output in outputs {

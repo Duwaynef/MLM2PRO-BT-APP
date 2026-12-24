@@ -259,19 +259,38 @@ mod tests {
     #[test]
     fn clicks_map_back_to_the_tracking_picture() {
         // A 1280x720 frame shown in a 640x360 rect: scale 0.5, no letterbox.
-        let centre = display_to_tracking((320.0, 180.0), (640.0, 360.0), (1280.0, 720.0), (640.0, 360.0));
+        let centre = display_to_tracking(
+            (320.0, 180.0),
+            (640.0, 360.0),
+            (1280.0, 720.0),
+            (640.0, 360.0),
+        );
         assert_eq!(centre, Some((320.0, 180.0)));
-        let corner = display_to_tracking((0.0, 0.0), (640.0, 360.0), (1280.0, 720.0), (640.0, 360.0));
+        let corner =
+            display_to_tracking((0.0, 0.0), (640.0, 360.0), (1280.0, 720.0), (640.0, 360.0));
         assert_eq!(corner, Some((0.0, 0.0)));
         // Letterbox: a 640x360 rect showing a 1280x480 frame (wider) — the
         // picture is height-fit, letterboxed left/right; a click in the
         // letterbox clamps to the picture edge.
-        let wide = display_to_tracking((10.0, 180.0), (640.0, 360.0), (1280.0, 480.0), (960.0, 360.0));
+        let wide = display_to_tracking(
+            (10.0, 180.0),
+            (640.0, 360.0),
+            (1280.0, 480.0),
+            (960.0, 360.0),
+        );
         assert!(wide.is_some_and(|(x, y)| x >= 0.0 && y >= 0.0));
         // Degenerate inputs answer None.
-        assert!(display_to_tracking((0.0, 0.0), (0.0, 360.0), (1280.0, 720.0), (640.0, 360.0)).is_none());
-        assert!(display_to_tracking((0.0, 0.0), (640.0, 360.0), (0.0, 720.0), (640.0, 360.0)).is_none());
-        assert!(display_to_tracking((0.0, 0.0), (640.0, 360.0), (1280.0, 720.0), (0.0, 360.0)).is_none());
+        assert!(
+            display_to_tracking((0.0, 0.0), (0.0, 360.0), (1280.0, 720.0), (640.0, 360.0))
+                .is_none()
+        );
+        assert!(
+            display_to_tracking((0.0, 0.0), (640.0, 360.0), (0.0, 720.0), (640.0, 360.0)).is_none()
+        );
+        assert!(
+            display_to_tracking((0.0, 0.0), (640.0, 360.0), (1280.0, 720.0), (0.0, 360.0))
+                .is_none()
+        );
     }
 
     #[test]

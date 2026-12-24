@@ -2,8 +2,8 @@
 //! in [`crate::transform`].
 
 pub use crate::transform::{
-    unscramble, unscramble_with_offset, unscramble_slice, scramble,
-    scramble_with_offset, scramble_slice, APP_SEED,
+    scramble, scramble_slice, scramble_with_offset, unscramble, unscramble_slice,
+    unscramble_with_offset, APP_SEED,
 };
 use anyhow::{anyhow, Result};
 

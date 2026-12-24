@@ -148,11 +148,7 @@ pub struct OpenConnectApiMessage {
         default = "default_api_version"
     )]
     pub api_version: String,
-    #[serde(
-        alias = "ballData",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(alias = "ballData", default, skip_serializing_if = "Option::is_none")]
     pub ball_data: Option<BallData>,
     #[serde(alias = "clubData", default)]
     pub club_data: Option<ClubData>,
@@ -549,7 +545,10 @@ impl OpenConnectApiMessage {
         // Ball data: the measured ball speed and launch direction are in
         // (the gate above); every other value leaves when not measured.
         // The key names are the ones the struct's serde renames produce.
-        if let Some(map) = value.get_mut("BallData").and_then(serde_json::Value::as_object_mut) {
+        if let Some(map) = value
+            .get_mut("BallData")
+            .and_then(serde_json::Value::as_object_mut)
+        {
             for (key, keep) in [
                 ("SpinAxis", measured(p.spin_axis)),
                 ("TotalSpin", measured(p.total_spin)),
@@ -565,7 +564,10 @@ impl OpenConnectApiMessage {
         // Club data: the same. An object left empty becomes the
         // established no-club shape: null + ContainsClubData false.
         let mut club_empty = true;
-        if let Some(map) = value.get_mut("ClubData").and_then(serde_json::Value::as_object_mut) {
+        if let Some(map) = value
+            .get_mut("ClubData")
+            .and_then(serde_json::Value::as_object_mut)
+        {
             for (key, keep) in [
                 ("Speed", measured(p.club_speed)),
                 ("AngleOfAttack", measured(p.attack_angle)),
@@ -706,9 +708,7 @@ struct SgoShotDataOptions {
     is_heart_beat: bool,
 }
 
-pub fn build_sgo_shot_message(
-    msg: &OpenConnectApiMessage,
-) -> Result<String, serde_json::Error> {
+pub fn build_sgo_shot_message(msg: &OpenConnectApiMessage) -> Result<String, serde_json::Error> {
     validate_message_floats(msg)?;
     let b = msg.ball_data.as_ref();
     let c = msg.club_data.as_ref();
@@ -801,11 +801,7 @@ pub const RESULT_FAIL: &str = "Fail";
 /// Every result a shot can carry, in the order the Shot Data filter's
 /// Result drop-down lists them: nothing else is ever produced, so nothing
 /// else is offered.
-pub const RESULT_VALUES: [&str; 3] = [
-    RESULT_SUCCESS,
-    RESULT_FAIL,
-    crate::state::RELAYED_RESULT,
-];
+pub const RESULT_VALUES: [&str; 3] = [RESULT_SUCCESS, RESULT_FAIL, crate::state::RELAYED_RESULT];
 
 pub fn shot_record_from_msg(
     msg: &OpenConnectApiMessage,
@@ -1167,19 +1163,22 @@ mod tests {
             path: Some(1.7),
             ..ClubData::from_speed(100.0)
         };
-        let plain = OpenConnectApiMessage::new_shot(7, false, ball.clone(), Some(club.clone()), true);
-        let known = plain
-            .clone()
-            .with_provenance(ShotProvenance {
-                ball_speed: Provenance::Measured,
-                made_up: true,
-                ..ShotProvenance::default()
-            });
+        let plain =
+            OpenConnectApiMessage::new_shot(7, false, ball.clone(), Some(club.clone()), true);
+        let known = plain.clone().with_provenance(ShotProvenance {
+            ball_speed: Provenance::Measured,
+            made_up: true,
+            ..ShotProvenance::default()
+        });
         assert_eq!(plain.to_json().unwrap(), known.to_json().unwrap());
-        assert_eq!(plain.to_json().unwrap(), known.build_payload(false).unwrap());
+        assert_eq!(
+            plain.to_json().unwrap(),
+            known.build_payload(false).unwrap()
+        );
         // Relayed or deserialized messages carry the default: everything
         // estimated, nothing made up.
-        let parsed: OpenConnectApiMessage = serde_json::from_str(&plain.to_json().unwrap()).unwrap();
+        let parsed: OpenConnectApiMessage =
+            serde_json::from_str(&plain.to_json().unwrap()).unwrap();
         assert_eq!(parsed.provenance, ShotProvenance::default());
         assert!(!parsed.provenance.made_up);
     }

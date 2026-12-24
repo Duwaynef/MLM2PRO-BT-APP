@@ -362,11 +362,7 @@ pub fn evaluate_frames(
         (0.0, 0.0)
     };
 
-    let mean_radius_px = if detected_frames > 0 {
-        sum_r / nd
-    } else {
-        0.0
-    };
+    let mean_radius_px = if detected_frames > 0 { sum_r / nd } else { 0.0 };
     let radius_error_pct = ground_truth.map(|gt| {
         if gt.radius_px > 0.0 {
             ((mean_radius_px - gt.radius_px).abs() / gt.radius_px) * 100.0
@@ -414,7 +410,9 @@ fn radius_spread_pct(radii: &[f32]) -> f32 {
     let mean = radii.iter().sum::<f32>() / radii.len().max(1) as f32;
     let (lo, hi) = radii
         .iter()
-        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &r| (lo.min(r), hi.max(r)));
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &r| {
+            (lo.min(r), hi.max(r))
+        });
     if radii.is_empty() || mean <= 0.0 {
         0.0
     } else {
@@ -449,13 +447,20 @@ pub fn parse_ball_clicks(text: &str) -> Result<Vec<BallClick>, String> {
                 .ok_or_else(|| format!("balls.txt line {}: {:?} is not a number", n + 1, parts[i]))
         };
         if !(3..=4).contains(&parts.len()) {
-            return Err(format!("balls.txt line {}: want <name> <x> <y> [radius]", n + 1));
+            return Err(format!(
+                "balls.txt line {}: want <name> <x> <y> [radius]",
+                n + 1
+            ));
         }
         clicks.push(BallClick {
             name: parts[0].to_string(),
             x: number(1)?,
             y: number(2)?,
-            radius: if parts.len() == 4 { Some(number(3)?) } else { None },
+            radius: if parts.len() == 4 {
+                Some(number(3)?)
+            } else {
+                None
+            },
         });
     }
     Ok(clicks)
@@ -482,7 +487,15 @@ pub fn evaluate_clicks(
                     cy: click.y,
                     radius_px,
                 });
-                Some(evaluate_frames(frames, w, h, &tuned, truth, ball.white, clicks.len()))
+                Some(evaluate_frames(
+                    frames,
+                    w,
+                    h,
+                    &tuned,
+                    truth,
+                    ball.white,
+                    clicks.len(),
+                ))
             });
             (click.name.clone(), metrics)
         })
@@ -552,7 +565,11 @@ pub fn run_folder_cli(dir: &Path) -> i32 {
     };
     let refs: Vec<&[u8]> = loaded.iter().map(|v| v.as_slice()).collect();
     let base_cfg = NativePuttingConfig::default();
-    println!("putting-eval: {} ({} frames, {w}x{h})", dir.display(), refs.len());
+    println!(
+        "putting-eval: {} ({} frames, {w}x{h})",
+        dir.display(),
+        refs.len()
+    );
     let clicks_path = dir.join("balls.txt");
     if clicks_path.is_file() {
         let clicks = match std::fs::read_to_string(&clicks_path)
@@ -616,7 +633,10 @@ struct Lcg(u64);
 #[cfg(test)]
 impl Lcg {
     fn next_i32(&mut self, amp: i32) -> i32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let v = ((self.0 >> 32) as u32) % (2 * amp as u32 + 1);
         v as i32 - amp
     }
@@ -676,7 +696,11 @@ pub fn make_synthetic_frame(
 
             let i = (y * w + x) * 4;
             for c in 0..3 {
-                let n = if noise_amp > 0 { rng.next_i32(noise_amp) } else { 0 };
+                let n = if noise_amp > 0 {
+                    rng.next_i32(noise_amp)
+                } else {
+                    0
+                };
                 raw[i + c] = (rgb[c].round() as i32 + n).clamp(0, 255) as u8;
             }
             raw[i + 3] = 255;
@@ -712,7 +736,15 @@ pub fn make_synthetic_sequence(
     noise_amp: i32,
 ) -> Vec<Vec<u8>> {
     (0..n)
-        .map(|k| make_synthetic_frame(w, h, balls, 0x9E37_79B9_7F4A_7C15 ^ (k as u64 + 1), noise_amp))
+        .map(|k| {
+            make_synthetic_frame(
+                w,
+                h,
+                balls,
+                0x9E37_79B9_7F4A_7C15 ^ (k as u64 + 1),
+                noise_amp,
+            )
+        })
         .collect()
 }
 
@@ -771,7 +803,10 @@ mod tests {
             calib.candidates_seen,
         );
         assert_eq!(m.detected_frames, N_FRAMES, "{name}: {m}");
-        assert!(m.mean_circularity >= 0.90, "{name}: circularity < 0.90: {m}");
+        assert!(
+            m.mean_circularity >= 0.90,
+            "{name}: circularity < 0.90: {m}"
+        );
         assert!(
             m.radius_error_pct.unwrap() <= 5.0,
             "{name}: radius error > 5%: {m}"
@@ -802,17 +837,41 @@ mod tests {
     #[test]
     fn all_four_balls_in_view_auto_locks_onto_one() {
         let balls = [
-            SyntheticBall { cx: 110.0, cy: 135.0, radius: 16.0, rgb: LIGHT_YELLOW },
-            SyntheticBall { cx: 210.0, cy: 135.0, radius: 16.0, rgb: DEEP_YELLOW },
-            SyntheticBall { cx: 310.0, cy: 135.0, radius: 16.0, rgb: WHITE },
-            SyntheticBall { cx: 400.0, cy: 135.0, radius: 16.0, rgb: ORANGE },
+            SyntheticBall {
+                cx: 110.0,
+                cy: 135.0,
+                radius: 16.0,
+                rgb: LIGHT_YELLOW,
+            },
+            SyntheticBall {
+                cx: 210.0,
+                cy: 135.0,
+                radius: 16.0,
+                rgb: DEEP_YELLOW,
+            },
+            SyntheticBall {
+                cx: 310.0,
+                cy: 135.0,
+                radius: 16.0,
+                rgb: WHITE,
+            },
+            SyntheticBall {
+                cx: 400.0,
+                cy: 135.0,
+                radius: 16.0,
+                rgb: ORANGE,
+            },
         ];
         let frames = make_synthetic_sequence(W, H, &balls, N_FRAMES, 6);
         let refs: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
         let base = full_zone_cfg();
         let calib = auto_calibrate_sequence(&refs, W, H, &base)
             .expect("all-4 auto_calibrate_sequence returned None");
-        assert!(calib.candidates_seen >= 4, "saw only {}", calib.candidates_seen);
+        assert!(
+            calib.candidates_seen >= 4,
+            "saw only {}",
+            calib.candidates_seen
+        );
 
         // Chosen ball should match one of the 4 ground-truth balls.
         let target = balls
@@ -848,16 +907,27 @@ mod tests {
         );
         assert_eq!(m.detected_frames, N_FRAMES, "all4: {m}");
         assert!(m.mean_circularity >= 0.90, "all4 circularity < 0.90: {m}");
-        assert!(m.radius_error_pct.unwrap() <= 5.0, "all4 radius error > 5%: {m}");
+        assert!(
+            m.radius_error_pct.unwrap() <= 5.0,
+            "all4 radius error > 5%: {m}"
+        );
         assert_eq!(m.total_false_positives, 0, "all4 false positives: {m}");
     }
 
     #[test]
     fn ball_clicks_read_names_points_and_an_optional_radius() {
-        let clicks = parse_ball_clicks("# comment\nwhite 10 20\n\norange 1.5 2.5 22 # measured\n")
-            .unwrap();
+        let clicks =
+            parse_ball_clicks("# comment\nwhite 10 20\n\norange 1.5 2.5 22 # measured\n").unwrap();
         assert_eq!(clicks.len(), 2);
-        assert_eq!(clicks[0], BallClick { name: "white".into(), x: 10.0, y: 20.0, radius: None });
+        assert_eq!(
+            clicks[0],
+            BallClick {
+                name: "white".into(),
+                x: 10.0,
+                y: 20.0,
+                radius: None
+            }
+        );
         assert_eq!(clicks[1].radius, Some(22.0));
         assert!(parse_ball_clicks("white 10").is_err());
         assert!(parse_ball_clicks("white 10 y").is_err());
@@ -869,11 +939,29 @@ mod tests {
     /// colour below the radius limit does not.
     #[test]
     fn a_twin_ball_is_a_false_positive_and_a_small_speck_is_not() {
-        let target = SyntheticBall { cx: 110.0, cy: 135.0, radius: 16.0, rgb: LIGHT_YELLOW };
-        let twin = SyntheticBall { cx: 300.0, cy: 135.0, ..target };
-        let speck = SyntheticBall { cx: 300.0, cy: 135.0, radius: 4.0, ..target };
+        let target = SyntheticBall {
+            cx: 110.0,
+            cy: 135.0,
+            radius: 16.0,
+            rgb: LIGHT_YELLOW,
+        };
+        let twin = SyntheticBall {
+            cx: 300.0,
+            cy: 135.0,
+            ..target
+        };
+        let speck = SyntheticBall {
+            cx: 300.0,
+            cy: 135.0,
+            radius: 4.0,
+            ..target
+        };
         let base = full_zone_cfg();
-        let gt = Some(GroundTruth { cx: target.cx, cy: target.cy, radius_px: target.radius });
+        let gt = Some(GroundTruth {
+            cx: target.cx,
+            cy: target.cy,
+            radius_px: target.radius,
+        });
         let tuned = |frames: &[Vec<u8>]| {
             let calib = auto_match_ball(&frames[0], W, H, target.cx, target.cy, &base)
                 .expect("auto_match_ball failed");
@@ -958,10 +1046,42 @@ mod tests {
     #[test]
     fn all_four_balls_targeted_click_each_isolates_only_itself() {
         let balls = [
-            ("light_yellow", SyntheticBall { cx: 110.0, cy: 135.0, radius: 16.0, rgb: LIGHT_YELLOW }),
-            ("deep_yellow", SyntheticBall { cx: 210.0, cy: 135.0, radius: 16.0, rgb: DEEP_YELLOW }),
-            ("white", SyntheticBall { cx: 310.0, cy: 135.0, radius: 16.0, rgb: WHITE }),
-            ("orange", SyntheticBall { cx: 400.0, cy: 135.0, radius: 16.0, rgb: ORANGE }),
+            (
+                "light_yellow",
+                SyntheticBall {
+                    cx: 110.0,
+                    cy: 135.0,
+                    radius: 16.0,
+                    rgb: LIGHT_YELLOW,
+                },
+            ),
+            (
+                "deep_yellow",
+                SyntheticBall {
+                    cx: 210.0,
+                    cy: 135.0,
+                    radius: 16.0,
+                    rgb: DEEP_YELLOW,
+                },
+            ),
+            (
+                "white",
+                SyntheticBall {
+                    cx: 310.0,
+                    cy: 135.0,
+                    radius: 16.0,
+                    rgb: WHITE,
+                },
+            ),
+            (
+                "orange",
+                SyntheticBall {
+                    cx: 400.0,
+                    cy: 135.0,
+                    radius: 16.0,
+                    rgb: ORANGE,
+                },
+            ),
         ];
         let specs: Vec<SyntheticBall> = balls.iter().map(|(_, b)| *b).collect();
         let frames = make_synthetic_sequence(W, H, &specs, N_FRAMES, 6);
@@ -987,8 +1107,14 @@ mod tests {
                 4,
             );
             assert_eq!(m.detected_frames, N_FRAMES, "{name}: {m}");
-            assert!(m.mean_circularity >= 0.90, "{name}: circularity < 0.90: {m}");
-            assert!(m.radius_error_pct.unwrap() <= 5.0, "{name}: radius error > 5%: {m}");
+            assert!(
+                m.mean_circularity >= 0.90,
+                "{name}: circularity < 0.90: {m}"
+            );
+            assert!(
+                m.radius_error_pct.unwrap() <= 5.0,
+                "{name}: radius error > 5%: {m}"
+            );
             assert_eq!(m.total_false_positives, 0, "{name}: false positives: {m}");
         }
     }
@@ -1049,13 +1175,27 @@ mod real_frames {
         let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
         let clicks: Vec<BallClick> = BALLS
             .iter()
-            .map(|&(name, x, y)| BallClick { name: name.into(), x, y, radius: None })
+            .map(|&(name, x, y)| BallClick {
+                name: name.into(),
+                x,
+                y,
+                radius: None,
+            })
             .collect();
-        for (name, metrics) in evaluate_clicks(&refs, w, h, &NativePuttingConfig::default(), &clicks) {
+        for (name, metrics) in
+            evaluate_clicks(&refs, w, h, &NativePuttingConfig::default(), &clicks)
+        {
             let m = metrics.unwrap_or_else(|| panic!("{name}: no ball under the click"));
             assert_good(&name, &m, refs.len());
-            let (x, y) = BALLS.iter().find(|b| b.0 == name).map(|b| (b.1, b.2)).unwrap();
-            assert!((m.mean_cx - x).hypot(m.mean_cy - y) < 4.0, "{name}: off the ball: {m}");
+            let (x, y) = BALLS
+                .iter()
+                .find(|b| b.0 == name)
+                .map(|b| (b.1, b.2))
+                .unwrap();
+            assert!(
+                (m.mean_cx - x).hypot(m.mean_cy - y) < 4.0,
+                "{name}: off the ball: {m}"
+            );
         }
     }
 
@@ -1073,7 +1213,15 @@ mod real_frames {
         assert!(on_ball, "auto picked ({}, {})", calib.cx, calib.cy);
         let mut tuned = base;
         calib.apply(&mut tuned, 1.0);
-        let m = evaluate_frames(&refs, w, h, &tuned, None, calib.ball.white, calib.candidates_seen);
+        let m = evaluate_frames(
+            &refs,
+            w,
+            h,
+            &tuned,
+            None,
+            calib.ball.white,
+            calib.candidates_seen,
+        );
         assert_good("auto", &m, refs.len());
     }
 }

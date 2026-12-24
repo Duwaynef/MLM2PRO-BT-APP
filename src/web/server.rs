@@ -7,8 +7,8 @@ use super::cert;
 use super::dto::{self, PageDto};
 use super::net;
 use super::runtime::{cookie_name, HandoffError, WebRuntime, SESSION_TTL};
-use crate::settings::WebTlsMode;
 use super::video::{Clip, VideoService};
+use crate::settings::WebTlsMode;
 use futures::stream::unfold;
 use futures::StreamExt as _;
 use http_body_util::combinators::BoxBody;
@@ -18,7 +18,6 @@ use hyper::header::HeaderValue;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
-use tokio::io::{AsyncRead, AsyncWrite};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::future::Future;
@@ -27,6 +26,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -101,7 +101,13 @@ pub fn start(app: Arc<App>, port: u16) -> Result<RunningServer, String> {
     // The running server re-checks the certificate every few hours: a new
     // address or a near-expiry certificate is replaced here, so new
     // connections pick the new one up without a restart.
-    if app.tls.lock().unwrap_or_else(|e| e.into_inner()).store.is_some() {
+    if app
+        .tls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .store
+        .is_some()
+    {
         let refresh_app = app.clone();
         let mut refresh_rx = shutdown_rx.clone();
         tokio::spawn(async move {
@@ -239,7 +245,10 @@ fn ipv6_unsupported(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         ErrorKind::Unsupported | ErrorKind::AddrNotAvailable
-    ) || matches!(error.raw_os_error(), Some(92) | Some(47) | Some(97) | Some(192) | Some(10047) | Some(10049))
+    ) || matches!(
+        error.raw_os_error(),
+        Some(92) | Some(47) | Some(97) | Some(192) | Some(10047) | Some(10049)
+    )
 }
 
 /// Whether a bind error means "this port is already taken". On Windows a
@@ -342,10 +351,7 @@ impl App {
     /// Refusals go to the log once a minute at most, with the reason and
     /// never the peer's address: a scan would otherwise fill the log.
     fn log_refused_once(&self) {
-        let mut last = self
-            .page_refused
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut last = self.page_refused.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         if last
             .map(|t| now.duration_since(t).as_secs() < 60)
@@ -364,10 +370,7 @@ impl App {
     /// reload storm in the log. The address appears only as the project's
     /// private-address tag, never in full.
     fn log_page_load(&self, peer: IpAddr) {
-        let mut map = self
-            .page_loads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.page_loads.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         if map
             .get(&peer)
@@ -377,9 +380,10 @@ impl App {
             return;
         }
         map.insert(peer, now);
-        self.ctx
-            .logger
-            .info(format!("Phone & tablet page: loaded from {}", net::log_peer_tag(peer)));
+        self.ctx.logger.info(format!(
+            "Phone & tablet page: loaded from {}",
+            net::log_peer_tag(peer)
+        ));
     }
 
     pub fn new(
@@ -555,8 +559,7 @@ async fn upgrade(app: &Arc<App>, stream: tokio::net::TcpStream) -> Option<(Strea
         return Some((Stream::Plain(stream), false));
     }
     let mut first = [0u8; 1];
-    let Ok(Ok(1)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await
-    else {
+    let Ok(Ok(1)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await else {
         return None;
     };
     if first[0] != 0x16 {
@@ -649,16 +652,18 @@ impl Router {
                 .ctx
                 .logger
                 .warn("Phone & tablet page: refused a request whose Host is not this computer's");
-            return error(&method, StatusCode::FORBIDDEN, "This address cannot open the phone or tablet page.");
+            return error(
+                &method,
+                StatusCode::FORBIDDEN,
+                "This address cannot open the phone or tablet page.",
+            );
         }
         // HTTPS only: a plain-HTTP request gets the hint and nothing else —
         // no session, no settings, no data. An API call gets a non-200 status
         // so the phone never reads the hint as a successful action (a 200 on a
         // POST made the page act as if the change had landed).
         let path = req.uri().path().to_string();
-        if !self.secure
-            && self.app.ctx.effective_web_tls() == WebTlsMode::HttpsOnly
-        {
+        if !self.secure && self.app.ctx.effective_web_tls() == WebTlsMode::HttpsOnly {
             if path.starts_with("/api/") {
                 return error(
                     &method,
@@ -669,7 +674,11 @@ impl Router {
             return static_response(&method, "text/html; charset=utf-8", HTTPS_HINT);
         }
         if path.contains("..") || path.contains('%') {
-            return error(&method, StatusCode::BAD_REQUEST, "That address is not valid.");
+            return error(
+                &method,
+                StatusCode::BAD_REQUEST,
+                "That address is not valid.",
+            );
         }
         if path == "/" && matches!(method, Method::GET | Method::HEAD) {
             self.app.log_page_load(self.peer);
@@ -697,11 +706,7 @@ impl Router {
             return static_response(&method, "text/css; charset=utf-8", APP_CSS);
         }
         if path == "/boot-error.js" && matches!(method, Method::GET | Method::HEAD) {
-            return static_response(
-                &method,
-                "text/javascript; charset=utf-8",
-                BOOT_ERROR_JS,
-            );
+            return static_response(&method, "text/javascript; charset=utf-8", BOOT_ERROR_JS);
         }
         if path == "/app.js" && matches!(method, Method::GET | Method::HEAD) {
             return static_response(&method, "text/javascript; charset=utf-8", APP_JS);
@@ -717,7 +722,11 @@ impl Router {
         }
         if path == "/api/handoff" {
             if method != Method::POST {
-                return error(&method, StatusCode::METHOD_NOT_ALLOWED, "Use POST for the handoff.");
+                return error(
+                    &method,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "Use POST for the handoff.",
+                );
             }
             return self.handoff(req).await;
         }
@@ -757,8 +766,12 @@ impl Router {
                 let mut response = json_response(&method, StatusCode::OK, &snapshot);
                 // Renew the session cookie while the device is in use.
                 if let Some(token) = cookie_token(req.headers(), cookie_name(self.secure)) {
-                    if let Ok(value) = HeaderValue::from_str(&session_cookie_value(self.secure, &token)) {
-                        response.headers_mut().insert(hyper::header::SET_COOKIE, value);
+                    if let Ok(value) =
+                        HeaderValue::from_str(&session_cookie_value(self.secure, &token))
+                    {
+                        response
+                            .headers_mut()
+                            .insert(hyper::header::SET_COOKIE, value);
                     }
                 }
                 response
@@ -783,7 +796,11 @@ impl Router {
                 let hevc = query.split('&').any(|p| p == "hevc=1");
                 self.video(&method, &path, req.headers(), retry, hevc).await
             }
-            _ => error(&method, StatusCode::NOT_FOUND, "That address is not on the phone or tablet page."),
+            _ => error(
+                &method,
+                StatusCode::NOT_FOUND,
+                "That address is not on the phone or tablet page.",
+            ),
         }
     }
 
@@ -808,38 +825,45 @@ impl Router {
                 .ctx
                 .logger
                 .warn("Phone & tablet page: refused a request whose Origin is not this page's");
-            return error(&method, StatusCode::FORBIDDEN, "That request came from another site.");
+            return error(
+                &method,
+                StatusCode::FORBIDDEN,
+                "That request came from another site.",
+            );
         }
         let Ok(body) = read_json_body(req).await else {
-            return error(&method, StatusCode::BAD_REQUEST, "That pairing request is not valid.");
+            return error(
+                &method,
+                StatusCode::BAD_REQUEST,
+                "That pairing request is not valid.",
+            );
         };
         let request: PairRequest = serde_json::from_value(body).unwrap_or(PairRequest {
             code: String::new(),
             device: None,
         });
-        match self.app.runtime.pair(request.code.trim(), self.peer, request.device.as_deref(), self.secure) {
+        match self.app.runtime.pair(
+            request.code.trim(),
+            self.peer,
+            request.device.as_deref(),
+            self.secure,
+        ) {
             super::runtime::PairOutcome::Paired(token) => {
-                let total = self
-                    .app
-                    .pair_ok
-                    .fetch_add(1, Ordering::SeqCst)
-                    + 1;
+                let total = self.app.pair_ok.fetch_add(1, Ordering::SeqCst) + 1;
                 self.app.ctx.logger.info(format!(
                     "Phone & tablet page: pairing succeeded ({total} total)"
                 ));
-                let mut response =
-                    json_response(&method, StatusCode::OK, &json!({ "ok": true }));
-                if let Ok(value) = HeaderValue::from_str(&session_cookie_value(self.secure, &token)) {
-                    response.headers_mut().insert(hyper::header::SET_COOKIE, value);
+                let mut response = json_response(&method, StatusCode::OK, &json!({ "ok": true }));
+                if let Ok(value) = HeaderValue::from_str(&session_cookie_value(self.secure, &token))
+                {
+                    response
+                        .headers_mut()
+                        .insert(hyper::header::SET_COOKIE, value);
                 }
                 response
             }
             super::runtime::PairOutcome::WrongCode | super::runtime::PairOutcome::Expired => {
-                let total = self
-                    .app
-                    .pair_fail
-                    .fetch_add(1, Ordering::SeqCst)
-                    + 1;
+                let total = self.app.pair_fail.fetch_add(1, Ordering::SeqCst) + 1;
                 self.app.ctx.logger.warn(format!(
                     "Phone & tablet page: pairing refused, wrong or expired code ({total} total)"
                 ));
@@ -850,11 +874,7 @@ impl Router {
                 )
             }
             super::runtime::PairOutcome::Limited(left) => {
-                let total = self
-                    .app
-                    .pair_fail
-                    .fetch_add(1, Ordering::SeqCst)
-                    + 1;
+                let total = self.app.pair_fail.fetch_add(1, Ordering::SeqCst) + 1;
                 self.app.ctx.logger.warn(format!(
                     "Phone & tablet page: pairing refused, too many wrong codes ({total} total)"
                 ));
@@ -886,11 +906,14 @@ impl Router {
             );
         }
         if !net::origin_allowed(req.headers(), self.secure) {
-            self.app
-                .ctx
-                .logger
-                .warn("Phone & tablet page: refused a handoff request whose Origin is not this page's");
-            return error(&method, StatusCode::FORBIDDEN, "That request came from another site.");
+            self.app.ctx.logger.warn(
+                "Phone & tablet page: refused a handoff request whose Origin is not this page's",
+            );
+            return error(
+                &method,
+                StatusCode::FORBIDDEN,
+                "That request came from another site.",
+            );
         }
         // The plain-HTTP session rides the cookie; read it before the body
         // consumes the request. The HTTPS side spends a code from the body.
@@ -898,7 +921,11 @@ impl Router {
             .then(|| cookie_token(req.headers(), cookie_name(false)))
             .flatten();
         let Ok(body) = read_json_body(req).await else {
-            return error(&method, StatusCode::BAD_REQUEST, "That handoff request is not valid.");
+            return error(
+                &method,
+                StatusCode::BAD_REQUEST,
+                "That handoff request is not valid.",
+            );
         };
         if self.secure {
             self.handoff_exchange(&method, &body)
@@ -925,7 +952,11 @@ impl Router {
                 error(method, StatusCode::UNAUTHORIZED, "Pair this device first.")
             }
             Err(HandoffError::Limited(left)) => self.handoff_limited(method, left),
-            Err(_) => error(method, StatusCode::BAD_REQUEST, "The handoff is not available."),
+            Err(_) => error(
+                method,
+                StatusCode::BAD_REQUEST,
+                "The handoff is not available.",
+            ),
         }
     }
 
@@ -941,7 +972,9 @@ impl Router {
                     .info("Phone & tablet page: handoff exchanged for a secure session");
                 let mut response = json_response(method, StatusCode::OK, &json!({ "ok": true }));
                 if let Ok(value) = HeaderValue::from_str(&session_cookie_value(true, &token)) {
-                    response.headers_mut().insert(hyper::header::SET_COOKIE, value);
+                    response
+                        .headers_mut()
+                        .insert(hyper::header::SET_COOKIE, value);
                 }
                 response
             }
@@ -993,10 +1026,18 @@ impl Router {
                 .ctx
                 .logger
                 .warn("Phone & tablet page: refused a request whose Origin is not this page's");
-            return error(&method, StatusCode::FORBIDDEN, "That request came from another site.");
+            return error(
+                &method,
+                StatusCode::FORBIDDEN,
+                "That request came from another site.",
+            );
         }
         let Ok(body) = read_json_body(req).await else {
-            return error(&method, StatusCode::BAD_REQUEST, "That action is not valid.");
+            return error(
+                &method,
+                StatusCode::BAD_REQUEST,
+                "That action is not valid.",
+            );
         };
         let action: Action = match serde_json::from_value(body) {
             Ok(action) => action,
@@ -1085,9 +1126,10 @@ impl Router {
             hyper::header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream"),
         );
-        response
-            .headers_mut()
-            .insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response.headers_mut().insert(
+            hyper::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
         response
     }
 
@@ -1160,7 +1202,9 @@ impl Router {
         );
         let body = StreamBody::new(
             futures::stream::once(async move {
-                Ok::<Frame<Bytes>, std::convert::Infallible>(Frame::data(Bytes::from(initial_frame)))
+                Ok::<Frame<Bytes>, std::convert::Infallible>(Frame::data(Bytes::from(
+                    initial_frame,
+                )))
             })
             .chain(updates),
         );
@@ -1171,12 +1215,14 @@ impl Router {
             hyper::header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream"),
         );
-        response
-            .headers_mut()
-            .insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        response
-            .headers_mut()
-            .insert(hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        response.headers_mut().insert(
+            hyper::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        response.headers_mut().insert(
+            hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
         response
     }
 
@@ -1190,7 +1236,11 @@ impl Router {
     ) -> Response<Body> {
         let mut parts = path.trim_start_matches("/api/video/").split('/');
         let (Some(id), Some(angle), None) = (parts.next(), parts.next(), parts.next()) else {
-            return error(method, StatusCode::NOT_FOUND, "That video is not on the phone or tablet page.");
+            return error(
+                method,
+                StatusCode::NOT_FOUND,
+                "That video is not on the phone or tablet page.",
+            );
         };
         let angle: u8 = match angle {
             "1" => 1,
@@ -1214,10 +1264,9 @@ impl Router {
                     serve_video(method, &path, headers.get(hyper::header::RANGE)).await;
                 // Which copy was served, so the page can fall back once when
                 // a device claimed HEVC and then failed to play it.
-                response.headers_mut().insert(
-                    "x-mlm2pro-codec",
-                    HeaderValue::from_static(codec.label()),
-                );
+                response
+                    .headers_mut()
+                    .insert("x-mlm2pro-codec", HeaderValue::from_static(codec.label()));
                 response
             }
             Clip::Preparing => error(
@@ -1225,9 +1274,7 @@ impl Router {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "That video is still being prepared.",
             ),
-            Clip::Failed(message) => {
-                error(method, StatusCode::UNPROCESSABLE_ENTITY, message)
-            }
+            Clip::Failed(message) => error(method, StatusCode::UNPROCESSABLE_ENTITY, message),
         }
     }
 }
@@ -1320,10 +1367,10 @@ impl Drop for EventGuard {
         // A client that is gone can never send the release: the held key
         // (if any) goes up here, so nothing stays down after a lost page.
         self.app.ctx.remote_release_all();
-        self.app
-            .ctx
-            .logger
-            .info(format!("Phone & tablet page: event stream closed from {}", self.tag));
+        self.app.ctx.logger.info(format!(
+            "Phone & tablet page: event stream closed from {}",
+            self.tag
+        ));
     }
 }
 
@@ -1447,10 +1494,10 @@ struct ApiStreamGuard {
 impl Drop for ApiStreamGuard {
     fn drop(&mut self) {
         self.app.api_streams.fetch_sub(1, Ordering::SeqCst);
-        self.app
-            .ctx
-            .logger
-            .info(format!("Phone & tablet page: status API stream closed from {}", self.tag));
+        self.app.ctx.logger.info(format!(
+            "Phone & tablet page: status API stream closed from {}",
+            self.tag
+        ));
     }
 }
 
@@ -1525,9 +1572,10 @@ fn common_headers(headers: &mut HeaderMap) {
 fn error(method: &Method, status: StatusCode, message: &str) -> Response<Body> {
     let body = json!({ "error": message });
     let mut response = body_response(method, status, &body);
-    response
-        .headers_mut()
-        .insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
     response
 }
 
@@ -1570,16 +1618,19 @@ fn static_response(method: &Method, content_type: &'static str, text: &str) -> R
     *response.status_mut() = StatusCode::OK;
     common_headers(response.headers_mut());
     if let Ok(value) = HeaderValue::from_str(content_type) {
-        response.headers_mut().insert(hyper::header::CONTENT_TYPE, value);
+        response
+            .headers_mut()
+            .insert(hyper::header::CONTENT_TYPE, value);
     }
     if let Ok(value) = HeaderValue::from_str(&bytes.len().to_string()) {
         response
             .headers_mut()
             .insert(hyper::header::CONTENT_LENGTH, value);
     }
-    response
-        .headers_mut()
-        .insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
     response
 }
 
@@ -1600,9 +1651,10 @@ fn binary_static_response(method: &Method, bytes: &[u8]) -> Response<Body> {
             .headers_mut()
             .insert(hyper::header::CONTENT_LENGTH, value);
     }
-    response
-        .headers_mut()
-        .insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
     response
 }
 
@@ -1677,7 +1729,9 @@ async fn serve_video(
                 "That video range is not valid.",
             );
             if let Ok(value) = HeaderValue::from_str(&format!("bytes */{len}")) {
-                response.headers_mut().insert(hyper::header::CONTENT_RANGE, value);
+                response
+                    .headers_mut()
+                    .insert(hyper::header::CONTENT_RANGE, value);
             }
             return response;
         }
@@ -1713,10 +1767,7 @@ async fn serve_video(
                             Ok(read) => {
                                 remaining.fetch_sub(read as u64, Ordering::SeqCst);
                                 buf.resize(read, 0);
-                                Some((
-                                    Ok(Frame::data(Bytes::from(buf))),
-                                    (file, remaining),
-                                ))
+                                Some((Ok(Frame::data(Bytes::from(buf))), (file, remaining)))
                             }
                         }
                     });
@@ -1777,13 +1828,34 @@ mod tests {
     #[test]
     fn ranges_cover_full_single_and_suffix_requests() {
         assert_eq!(parse_range(None, 100), Range::Full);
-        assert_eq!(parse_range(Some(&header("bytes=0-")), 100), Range::Bytes(0, 99));
-        assert_eq!(parse_range(Some(&header("bytes=10-19")), 100), Range::Bytes(10, 19));
-        assert_eq!(parse_range(Some(&header("bytes=90-200")), 100), Range::Bytes(90, 99));
-        assert_eq!(parse_range(Some(&header("bytes=-20")), 100), Range::Bytes(80, 99));
-        assert_eq!(parse_range(Some(&header("bytes=100-")), 100), Range::Invalid);
-        assert_eq!(parse_range(Some(&header("bytes=50-10")), 100), Range::Invalid);
-        assert_eq!(parse_range(Some(&header("bytes=0-,20-30")), 100), Range::Full);
+        assert_eq!(
+            parse_range(Some(&header("bytes=0-")), 100),
+            Range::Bytes(0, 99)
+        );
+        assert_eq!(
+            parse_range(Some(&header("bytes=10-19")), 100),
+            Range::Bytes(10, 19)
+        );
+        assert_eq!(
+            parse_range(Some(&header("bytes=90-200")), 100),
+            Range::Bytes(90, 99)
+        );
+        assert_eq!(
+            parse_range(Some(&header("bytes=-20")), 100),
+            Range::Bytes(80, 99)
+        );
+        assert_eq!(
+            parse_range(Some(&header("bytes=100-")), 100),
+            Range::Invalid
+        );
+        assert_eq!(
+            parse_range(Some(&header("bytes=50-10")), 100),
+            Range::Invalid
+        );
+        assert_eq!(
+            parse_range(Some(&header("bytes=0-,20-30")), 100),
+            Range::Full
+        );
     }
 
     fn header(value: &str) -> HeaderValue {
@@ -1800,10 +1872,16 @@ mod tests {
         assert!(ipv6_unsupported(&Error::from_raw_os_error(10049)));
         // The portable kinds.
         assert!(ipv6_unsupported(&Error::new(ErrorKind::Unsupported, "x")));
-        assert!(ipv6_unsupported(&Error::new(ErrorKind::AddrNotAvailable, "x")));
+        assert!(ipv6_unsupported(&Error::new(
+            ErrorKind::AddrNotAvailable,
+            "x"
+        )));
         // A taken port or denied permission is not "no IPv6".
         assert!(!ipv6_unsupported(&Error::new(ErrorKind::AddrInUse, "x")));
-        assert!(!ipv6_unsupported(&Error::new(ErrorKind::PermissionDenied, "x")));
+        assert!(!ipv6_unsupported(&Error::new(
+            ErrorKind::PermissionDenied,
+            "x"
+        )));
         // Windows: WSAEACCES — a permission problem, not a missing stack.
         assert!(!ipv6_unsupported(&Error::from_raw_os_error(10013)));
     }
@@ -1843,9 +1921,7 @@ mod tests {
                 Err(error) => panic!("accept failed: {error}"),
             }
         };
-        server_side
-            .shutdown(std::net::Shutdown::Write)
-            .unwrap();
+        server_side.shutdown(std::net::Shutdown::Write).unwrap();
         drop(client);
         drop(listener);
         // Let the close settle into TIME_WAIT, like a restart leaves it.

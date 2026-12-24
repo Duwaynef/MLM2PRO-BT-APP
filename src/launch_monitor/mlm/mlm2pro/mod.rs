@@ -27,8 +27,8 @@ mod monitor;
 pub mod native_ble;
 pub mod packets;
 pub mod rdc_zmq;
-pub mod riff;
 pub mod rhost;
+pub mod riff;
 pub mod settings;
 pub mod state;
 pub mod ui;
@@ -37,8 +37,8 @@ pub mod usb;
 pub mod web_api;
 
 // Shared with the other MLM drivers, under the names this one uses.
-pub use super::{curvezmq, bootstrap, native_format};
 pub(crate) use super::file_transfer;
+pub use super::{bootstrap, curvezmq, native_format};
 
 pub use mode::{ConnectionMode, WifiMode};
 pub use monitor::{Mlm2ProCommand, DESCRIPTOR};

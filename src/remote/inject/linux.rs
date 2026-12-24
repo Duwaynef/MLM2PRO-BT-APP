@@ -68,7 +68,9 @@ fn backend_choice(display: bool, wayland: bool) -> Option<Mode> {
 }
 
 fn env_set(name: &str) -> bool {
-    std::env::var(name).map(|v| !v.trim().is_empty()).unwrap_or(false)
+    std::env::var(name)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
 }
 
 pub fn probe() -> Result<Box<dyn KeyInjector>, Refusal> {
@@ -116,7 +118,9 @@ fn build_x11() -> Result<LinuxInjector, Refusal> {
 
 /// Read the keyboard mapping into a keysym -> keycode table (the first
 /// keycode that carries each keysym wins).
-fn keyboard_keycodes(conn: &x11rb::rust_connection::RustConnection) -> Result<BTreeMap<u32, u16>, Refusal> {
+fn keyboard_keycodes(
+    conn: &x11rb::rust_connection::RustConnection,
+) -> Result<BTreeMap<u32, u16>, Refusal> {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
     let setup = conn.setup();
@@ -244,14 +248,22 @@ fn mod_keysym(m: Mod) -> u32 {
 /// One XTEST key event on the core keyboard. Key events ignore the root and
 /// position arguments; `deviceid` 0 is the core keyboard, which is what the
 /// focused window follows.
-fn fake_key(conn: &x11rb::rust_connection::RustConnection, keycode: u16, press: bool) -> Result<(), InjectError> {
+fn fake_key(
+    conn: &x11rb::rust_connection::RustConnection,
+    keycode: u16,
+    press: bool,
+) -> Result<(), InjectError> {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
     use x11rb::protocol::xtest::ConnectionExt as _;
     let keycode = u8::try_from(keycode)
         .map_err(|_| InjectError::new("The keymap reports an impossible keycode."))?;
     conn.xtest_fake_input(
-        if press { KEY_PRESS_EVENT } else { KEY_RELEASE_EVENT },
+        if press {
+            KEY_PRESS_EVENT
+        } else {
+            KEY_RELEASE_EVENT
+        },
         keycode,
         x11rb::CURRENT_TIME,
         0,
@@ -319,14 +331,13 @@ impl LinuxInjector {
                     KeyStep::Mod(m) => mod_keysym(m),
                     KeyStep::Key(k) => keysym(k),
                 };
-                let keycode = *x11
-                    .keycodes
-                    .get(&keysym)
-                    .ok_or_else(|| InjectError::new(format!("The X11 keymap has no key 0x{keysym:04X}")))?;
+                let keycode = *x11.keycodes.get(&keysym).ok_or_else(|| {
+                    InjectError::new(format!("The X11 keymap has no key 0x{keysym:04X}"))
+                })?;
                 fake_key(&x11.conn, keycode, press)
             }
             Backend::Libei(enigo) => {
-                use enigo::{Keyboard as _, Key};
+                use enigo::{Key, Keyboard as _};
                 let key = match step {
                     KeyStep::Mod(m) => match m {
                         Mod::Control => Key::Control,
@@ -411,7 +422,10 @@ fn property_words(
         .collect()
 }
 
-fn intern(conn: &impl x11rb::connection::Connection, name: &[u8]) -> Option<x11rb::protocol::xproto::Atom> {
+fn intern(
+    conn: &impl x11rb::connection::Connection,
+    name: &[u8],
+) -> Option<x11rb::protocol::xproto::Atom> {
     use x11rb::protocol::xproto::ConnectionExt as _;
     conn.intern_atom(false, name)
         .ok()
@@ -489,13 +503,20 @@ fn bring_to_front_x11(target: &TargetInfo) -> Result<(), Refusal> {
         return Err(fail("The X11 display has no screens."));
     };
     let root = screen.root;
-    let (Some(client_list), Some(wm_pid), Some(active_window), Some(wm_state), Some(wm_state_hidden)) = (
+    let (
+        Some(client_list),
+        Some(wm_pid),
+        Some(active_window),
+        Some(wm_state),
+        Some(wm_state_hidden),
+    ) = (
         intern(&conn, b"_NET_CLIENT_LIST"),
         intern(&conn, b"_NET_WM_PID"),
         intern(&conn, b"_NET_ACTIVE_WINDOW"),
         intern(&conn, b"_NET_WM_STATE"),
         intern(&conn, b"_NET_WM_STATE_HIDDEN"),
-    ) else {
+    )
+    else {
         return Err(fail(
             "This X11 window manager does not publish the window list the remote needs to bring the simulator to the front.",
         ));
@@ -523,15 +544,15 @@ fn bring_to_front_x11(target: &TargetInfo) -> Result<(), Refusal> {
     // event (the construction is pinned by the tests below).
     let states = property_words(&conn, window, wm_state, 32);
     let hidden = states.contains(&wm_state_hidden);
-    for (destination, event_mask, event) in
-        bring_to_front_messages(root, window, wm_state, wm_state_hidden, active_window, hidden)
-    {
-        let _ = conn.send_event(
-            false,
-            destination,
-            EventMask::from(event_mask),
-            event,
-        );
+    for (destination, event_mask, event) in bring_to_front_messages(
+        root,
+        window,
+        wm_state,
+        wm_state_hidden,
+        active_window,
+        hidden,
+    ) {
+        let _ = conn.send_event(false, destination, EventMask::from(event_mask), event);
     }
     let _ = conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
     let _ = conn.flush();
@@ -643,7 +664,10 @@ mod tests {
         let messages = bring_to_front_messages(root, window, wm_state, hidden, active, false);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].2.type_, active);
-        assert_eq!(messages[0].2.data.as_data32(), [2, x11rb::CURRENT_TIME, 0, 0, 0]);
+        assert_eq!(
+            messages[0].2.data.as_data32(),
+            [2, x11rb::CURRENT_TIME, 0, 0, 0]
+        );
         assert_eq!(messages[0].2.window, window);
     }
 }

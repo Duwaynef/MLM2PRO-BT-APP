@@ -9,10 +9,10 @@
 
 use super::settings::Page;
 use super::{theme, ActivePage, AppShell};
-use crate::settings::{AfterEachShot, AppTheme, DesignStyle, UiLayout};
+use crate::launch_monitor::mlm2pro::ConnectionMode as Mlm2ProMode;
 use crate::launch_monitor::mlm2xpro::mode::ConnectionMode as Mlm2xProMode;
 use crate::launch_monitor::LaunchMonitorKind;
-use crate::launch_monitor::mlm2pro::ConnectionMode as Mlm2ProMode;
+use crate::settings::{AfterEachShot, AppTheme, DesignStyle, UiLayout};
 use eframe::egui;
 
 // The window's three tabs.
@@ -171,12 +171,7 @@ pub(super) fn apply(app: &mut AppShell, egui_ctx: &egui::Context, action: Action
     }
     app.onboarding.open = false;
     // Persists Settings.json; a no-op write is skipped.
-    if !app
-        .ctx
-        .get_settings()
-        .application_settings
-        .onboarded_v2
-    {
+    if !app.ctx.get_settings().application_settings.onboarded_v2 {
         app.ctx
             .update_settings(|s| s.application_settings.onboarded_v2 = true);
     }
@@ -298,7 +293,8 @@ fn hero(ui: &mut egui::Ui, tab: Tab) -> Option<Action> {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 26.0), egui::Sense::hover());
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(46.0, 26.0), egui::Sense::hover());
                 ui.painter()
                     .rect_filled(rect, tokens.pill_radius.min(13.0), palette.accent);
                 ui.painter().text(
@@ -340,7 +336,10 @@ fn footer(ui: &mut egui::Ui, tab: Tab) -> Option<Action> {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(index > 0, egui::Button::new("Back").min_size(egui::vec2(64.0, 28.0)))
+            .add_enabled(
+                index > 0,
+                egui::Button::new("Back").min_size(egui::vec2(64.0, 28.0)),
+            )
             .clicked()
         {
             chosen = Some(Action::Tab(Tab::ALL[index - 1]));
@@ -360,7 +359,10 @@ fn footer(ui: &mut egui::Ui, tab: Tab) -> Option<Action> {
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 if ui
-                    .add(theme::accent_button(ui.ctx(), "Get Started").min_size(egui::vec2(120.0, 28.0)))
+                    .add(
+                        theme::accent_button(ui.ctx(), "Get Started")
+                            .min_size(egui::vec2(120.0, 28.0)),
+                    )
                     .clicked()
                 {
                     chosen = Some(Action::Close);
@@ -457,7 +459,11 @@ fn label_text(
 ) {
     let ctx_palette = |c: &egui::Painter| theme::Palette::of(c.ctx());
     let palette = ctx_palette(painter);
-    let color = if selected { palette.strong } else { palette.text };
+    let color = if selected {
+        palette.strong
+    } else {
+        palette.text
+    };
     painter.text(pos, align, text, egui::FontId::proportional(13.5), color);
 }
 
@@ -475,7 +481,11 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
             }
         });
         ui.add_space(2.0);
-        ui.label(egui::RichText::new("Color Scheme").strong().color(palette.strong));
+        ui.label(
+            egui::RichText::new("Color Scheme")
+                .strong()
+                .color(palette.strong),
+        );
         ui.add_space(2.0);
         for (i, (rect, response)) in tiles(ui, "theme", 5, AppTheme::ALL.len(), 32.0)
             .into_iter()
@@ -491,12 +501,13 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
             );
             painter.rect_filled(mini, 4.0, swatch.surface);
             let inner = mini.shrink(4.0);
-            let card = egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), inner.height() * 0.55));
-            painter.rect_filled(card, 2.0, swatch.card);
-            let bar = egui::Rect::from_min_max(
-                egui::pos2(inner.min.x, card.max.y + 3.0),
-                inner.max,
+            let card = egui::Rect::from_min_size(
+                inner.min,
+                egui::vec2(inner.width(), inner.height() * 0.55),
             );
+            painter.rect_filled(card, 2.0, swatch.card);
+            let bar =
+                egui::Rect::from_min_max(egui::pos2(inner.min.x, card.max.y + 3.0), inner.max);
             painter.rect_filled(bar, 2.0, swatch.accent);
             painter.rect_stroke(
                 mini,
@@ -516,7 +527,11 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
             }
         }
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Design Style").strong().color(palette.strong));
+        ui.label(
+            egui::RichText::new("Design Style")
+                .strong()
+                .color(palette.strong),
+        );
         ui.add_space(2.0);
         for (i, (rect, response)) in tiles(ui, "style", 3, DesignStyle::ALL.len(), 30.0)
             .into_iter()
@@ -530,7 +545,11 @@ fn look_and_feel(ui: &mut egui::Ui, look: Look) -> Option<Action> {
                 rect.min + egui::vec2(6.0, 6.0),
                 egui::vec2(30.0, rect.height() - 12.0),
             );
-            painter.rect_filled(mini, tokens.card_radius.min(12.0) * 0.7, tokens.card_fill(&palette));
+            painter.rect_filled(
+                mini,
+                tokens.card_radius.min(12.0) * 0.7,
+                tokens.card_fill(&palette),
+            );
             painter.rect_stroke(
                 mini,
                 tokens.card_radius.min(12.0) * 0.7,
@@ -758,7 +777,10 @@ fn video_wireframe(
                 let row = at(0.0, 0.22 + 0.2 * i as f32, w, 0.13);
                 block(painter, row, palette.card, line);
                 painter.rect_filled(
-                    egui::Rect::from_min_size(row.min + egui::vec2(4.0, 3.0), egui::vec2(row.width() * 0.3, (row.height() - 6.0).max(2.0))),
+                    egui::Rect::from_min_size(
+                        row.min + egui::vec2(4.0, 3.0),
+                        egui::vec2(row.width() * 0.3, (row.height() - 6.0).max(2.0)),
+                    ),
                     1.0,
                     palette.muted,
                 );
@@ -780,7 +802,13 @@ fn feature_icon(ui: &mut egui::Ui, index: usize) {
         0 => {
             let r = egui::Rect::from_center_size(c, egui::vec2(22.0, 18.0));
             painter.rect_stroke(r, 3.0, stroke, egui::StrokeKind::Inside);
-            painter.line_segment([r.left_top() + egui::vec2(7.0, 0.0), r.left_bottom() + egui::vec2(7.0, 0.0)], stroke);
+            painter.line_segment(
+                [
+                    r.left_top() + egui::vec2(7.0, 0.0),
+                    r.left_bottom() + egui::vec2(7.0, 0.0),
+                ],
+                stroke,
+            );
             painter.circle_filled(c + egui::vec2(3.0, -3.0), 2.5, palette.accent);
             painter.circle_filled(c + egui::vec2(3.0, 3.5), 2.5, palette.accent);
             painter.circle_filled(c + egui::vec2(8.0, 0.5), 2.0, palette.accent);
@@ -796,13 +824,22 @@ fn feature_icon(ui: &mut egui::Ui, index: usize) {
             let r = egui::Rect::from_center_size(c, egui::vec2(13.0, 22.0));
             painter.rect_stroke(r, 3.0, stroke, egui::StrokeKind::Inside);
             painter.circle_filled(c + egui::vec2(0.0, 7.0), 1.4, palette.accent);
-            painter.line_segment([c + egui::vec2(-2.5, -8.0), c + egui::vec2(2.5, -8.0)], stroke);
+            painter.line_segment(
+                [c + egui::vec2(-2.5, -8.0), c + egui::vec2(2.5, -8.0)],
+                stroke,
+            );
         }
         // Tray / window: a window with a bar of dots along the bottom.
         _ => {
             let r = egui::Rect::from_center_size(c, egui::vec2(23.0, 18.0));
             painter.rect_stroke(r, 3.0, stroke, egui::StrokeKind::Inside);
-            painter.line_segment([r.left_bottom() + egui::vec2(0.0, -5.0), r.right_bottom() + egui::vec2(0.0, -5.0)], stroke);
+            painter.line_segment(
+                [
+                    r.left_bottom() + egui::vec2(0.0, -5.0),
+                    r.right_bottom() + egui::vec2(0.0, -5.0),
+                ],
+                stroke,
+            );
             for dx in [-6.0_f32, 0.0, 6.0] {
                 painter.circle_filled(c + egui::vec2(dx, 5.0), 1.3, palette.accent);
             }
@@ -825,36 +862,42 @@ fn whats_new(ui: &mut egui::Ui) -> Option<Action> {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (offset, feature) in pair.iter().enumerate() {
-                ui.allocate_ui_with_layout(egui::vec2(col_w, card_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_min_width(col_w);
-                    ui.set_max_width(col_w);
-                    frame.show(ui, |ui| {
-                        ui.set_width(col_w - inset.x);
-                        ui.set_height(card_h - inset.y);
-                        ui.horizontal(|ui| {
-                            feature_icon(ui, first + offset);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_w, card_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(col_w);
+                        ui.set_max_width(col_w);
+                        frame.show(ui, |ui| {
+                            ui.set_width(col_w - inset.x);
+                            ui.set_height(card_h - inset.y);
+                            ui.horizontal(|ui| {
+                                feature_icon(ui, first + offset);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(feature.title)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(palette.strong),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(4.0);
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(feature.title)
-                                        .size(15.0)
-                                        .strong()
-                                        .color(palette.strong),
+                                    egui::RichText::new(feature.text).color(palette.text),
                                 )
                                 .wrap(),
                             );
+                            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                                if ui.add(egui::Button::new(feature.button)).clicked() {
+                                    chosen = Some(feature.action);
+                                }
+                            });
                         });
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(feature.text).color(palette.text))
-                                .wrap(),
-                        );
-                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                            if ui.add(egui::Button::new(feature.button)).clicked() {
-                                chosen = Some(feature.action);
-                            }
-                        });
-                    });
-                });
+                    },
+                );
             }
         });
         ui.add_space(gap);

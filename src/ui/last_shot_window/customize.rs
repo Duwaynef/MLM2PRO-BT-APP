@@ -99,7 +99,6 @@ pub fn last_thumb_rects() -> Vec<(LastShotArrangement, egui::Rect)> {
     THUMB_RECTS.with(|r| r.borrow().clone())
 }
 
-
 fn area_name(area: LastShotArea) -> &'static str {
     match area {
         LastShotArea::Values => "Values",
@@ -219,20 +218,24 @@ fn thumbnail(
             let large = if left_first {
                 egui::Rect::from_min_size(inner.min, egui::vec2(wide, inner.height()))
             } else {
-                egui::Rect::from_min_max(
-                    egui::pos2(inner.max.x - wide, inner.min.y),
-                    inner.max,
-                )
+                egui::Rect::from_min_max(egui::pos2(inner.max.x - wide, inner.min.y), inner.max)
             };
             bar(0, large);
-            let x0 = if left_first { inner.min.x + wide + 2.0 } else { inner.min.x };
+            let x0 = if left_first {
+                inner.min.x + wide + 2.0
+            } else {
+                inner.min.x
+            };
             let w = inner.width() - wide - 2.0;
             let h = (inner.height() - 2.0) / 2.0;
-            bar(1, egui::Rect::from_min_size(egui::pos2(x0, inner.min.y), egui::vec2(w, h)));
-            bar(2, egui::Rect::from_min_size(
-                egui::pos2(x0, inner.min.y + h + 2.0),
-                egui::vec2(w, h),
-            ));
+            bar(
+                1,
+                egui::Rect::from_min_size(egui::pos2(x0, inner.min.y), egui::vec2(w, h)),
+            );
+            bar(
+                2,
+                egui::Rect::from_min_size(egui::pos2(x0, inner.min.y + h + 2.0), egui::vec2(w, h)),
+            );
         }
         LastShotArrangement::LargeTop | LastShotArrangement::LargeBottom => {
             let top_first = arrangement == LastShotArrangement::LargeTop;
@@ -240,20 +243,24 @@ fn thumbnail(
             let large = if top_first {
                 egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), high))
             } else {
-                egui::Rect::from_min_max(
-                    egui::pos2(inner.min.x, inner.max.y - high),
-                    inner.max,
-                )
+                egui::Rect::from_min_max(egui::pos2(inner.min.x, inner.max.y - high), inner.max)
             };
             bar(0, large);
-            let y0 = if top_first { inner.min.y + high + 2.0 } else { inner.min.y };
+            let y0 = if top_first {
+                inner.min.y + high + 2.0
+            } else {
+                inner.min.y
+            };
             let h = inner.height() - high - 2.0;
             let w = (inner.width() - 2.0) / 2.0;
-            bar(1, egui::Rect::from_min_size(egui::pos2(inner.min.x, y0), egui::vec2(w, h)));
-            bar(2, egui::Rect::from_min_size(
-                egui::pos2(inner.min.x + w + 2.0, y0),
-                egui::vec2(w, h),
-            ));
+            bar(
+                1,
+                egui::Rect::from_min_size(egui::pos2(inner.min.x, y0), egui::vec2(w, h)),
+            );
+            bar(
+                2,
+                egui::Rect::from_min_size(egui::pos2(inner.min.x + w + 2.0, y0), egui::vec2(w, h)),
+            );
         }
         LastShotArrangement::TwoByTwo => {
             let w = (inner.width() - 2.0) / 2.0;
@@ -275,9 +282,7 @@ fn thumbnail(
         LastShotArrangement::Auto => {
             "Automatic — picks from the window's shape and the numbers it can show".to_string()
         }
-        LastShotArrangement::Columns => {
-            "Columns — the three areas side by side".to_string()
-        }
+        LastShotArrangement::Columns => "Columns — the three areas side by side".to_string(),
         LastShotArrangement::Rows => "Rows — the three areas stacked".to_string(),
         LastShotArrangement::LargeLeft => {
             "Large left — the large area left, two stacked right".to_string()
@@ -285,9 +290,7 @@ fn thumbnail(
         LastShotArrangement::LargeRight => {
             "Large right — two stacked left, the large area right".to_string()
         }
-        LastShotArrangement::LargeTop => {
-            "Large top — the large area on top, two below".to_string()
-        }
+        LastShotArrangement::LargeTop => "Large top — the large area on top, two below".to_string(),
         LastShotArrangement::LargeBottom => {
             "Large bottom — two on top, the large area below".to_string()
         }
@@ -394,46 +397,49 @@ pub fn panel(
             // and never hides one that still has an effect.
             let slots = super::layout::slot_count(resolved);
             for slot in 0..slots {
-                ui.push_id(("ls_place_row", slot), |ui| crate::ui::metric_picker::row(ui, |ui| {
-                    ui.label(egui::RichText::new(format!("Area {}", slot + 1)).size(12.0));
-                    let current = area_name(layout.places[slot]);
-                    egui::ComboBox::from_id_salt(("ls_place", slot))
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            for &area in target.areas() {
-                                if ui
-                                    .button(area_name(area))
-                                    .clicked()
-                                    && area != layout.places[slot]
-                                {
-                                    // An area placed elsewhere swaps places with
-                                    // this one; one that is off takes the slot and
-                                    // the area that was there goes off.
-                                    let mut updated = layout.clone();
-                                    match updated.places.iter().position(|p| *p == area) {
-                                        Some(other) => updated.places.swap(slot, other),
-                                        None => updated.places[slot] = area,
+                ui.push_id(("ls_place_row", slot), |ui| {
+                    crate::ui::metric_picker::row(ui, |ui| {
+                        ui.label(egui::RichText::new(format!("Area {}", slot + 1)).size(12.0));
+                        let current = area_name(layout.places[slot]);
+                        egui::ComboBox::from_id_salt(("ls_place", slot))
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for &area in target.areas() {
+                                    if ui.button(area_name(area)).clicked()
+                                        && area != layout.places[slot]
+                                    {
+                                        // An area placed elsewhere swaps places with
+                                        // this one; one that is off takes the slot and
+                                        // the area that was there goes off.
+                                        let mut updated = layout.clone();
+                                        match updated.places.iter().position(|p| *p == area) {
+                                            Some(other) => updated.places.swap(slot, other),
+                                            None => updated.places[slot] = area,
+                                        }
+                                        changed = Some(updated);
                                     }
-                                    changed = Some(updated);
                                 }
-                            }
-                        });
-                }));
+                            });
+                    })
+                });
             }
             ui.add_space(6.0);
             ui.weak("Values — Drag a row or use the arrows to reorder");
             crate::ui::metric_picker::value_rows(ui, layout, reorder, &mut changed);
             ui.add_space(6.0);
-            ui.push_id("ls_keep", |ui| crate::ui::metric_picker::row(ui, |ui| {
-                let mut keep = layout.keep_missing;
-                let changed_keep =
-                    ui.checkbox(&mut keep, "Keep a place for missing values").changed();
-                if changed_keep && keep != layout.keep_missing {
-                    let mut updated = layout.clone();
-                    updated.keep_missing = keep;
-                    changed = Some(updated);
-                }
-            }));
+            ui.push_id("ls_keep", |ui| {
+                crate::ui::metric_picker::row(ui, |ui| {
+                    let mut keep = layout.keep_missing;
+                    let changed_keep = ui
+                        .checkbox(&mut keep, "Keep a place for missing values")
+                        .changed();
+                    if changed_keep && keep != layout.keep_missing {
+                        let mut updated = layout.clone();
+                        updated.keep_missing = keep;
+                        changed = Some(updated);
+                    }
+                })
+            });
             ui.add_space(6.0);
             crate::ui::metric_picker::row(ui, |ui| {
                 if ui.button("Reset to default").clicked() {

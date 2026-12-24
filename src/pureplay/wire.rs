@@ -96,11 +96,8 @@ pub const CLUB_PAYLOAD: usize = 38;
 /// (0 Driver, 1-8 Wood2-9, 9-16 Hybrid2-9, 17-25 Iron1-9, 26-29 wedges,
 /// 30 Putter). `None` for unknown values, including 255: no club change.
 const CLUB_CODES: [&str; 31] = [
-    "DR",
-    "2W", "3W", "4W", "5W", "6W", "7W", "8W", "9W",
-    "2H", "3H", "4H", "5H", "6H", "7H", "8H", "9H",
-    "1I", "2I", "3I", "4I", "5I", "6I", "7I", "8I", "9I",
-    "PW", "GW", "SW", "LW", "PT",
+    "DR", "2W", "3W", "4W", "5W", "6W", "7W", "8W", "9W", "2H", "3H", "4H", "5H", "6H", "7H", "8H",
+    "9H", "1I", "2I", "3I", "4I", "5I", "6I", "7I", "8I", "9I", "PW", "GW", "SW", "LW", "PT",
 ];
 
 pub fn club_to_code(club: u8) -> Option<&'static str> {
@@ -345,9 +342,7 @@ pub fn decode(kind: u8, payload: &[u8]) -> Result<Message, Malformed> {
             need(payload, 1, "SetBallType payload too short")?;
             Ok(Message::SetBallType(payload[0]))
         }
-        SET_SHOT_CONTEXT => {
-            Ok(Message::SetShotContext(f32_at(payload, 0)?))
-        }
+        SET_SHOT_CONTEXT => Ok(Message::SetShotContext(f32_at(payload, 0)?)),
         SET_STRICT_MODE => {
             need(payload, 1, "SetStrictMode payload too short")?;
             Ok(Message::SetStrictMode(payload[0] != 0))
@@ -610,7 +605,10 @@ mod tests {
     fn crc_matches_the_specification() {
         // The Ping frame of section 10 carries its CRC.
         let ping = frame("50 4C 01 00 82 00 00 D0 A9 7C 7D");
-        assert_eq!(crc32c(&ping[..7]), u32::from_le_bytes([0xD0, 0xA9, 0x7C, 0x7D]));
+        assert_eq!(
+            crc32c(&ping[..7]),
+            u32::from_le_bytes([0xD0, 0xA9, 0x7C, 0x7D])
+        );
     }
 
     #[test]
@@ -672,9 +670,8 @@ mod tests {
         assert_eq!(c.impact_y, -2.0);
 
         // Hello, HelloAck, Ping, SetShotContext, SetStrictMode, StrictModeAck, Error.
-        let hello = frame(
-            "50 4C 01 00 01 0F 00 01 10 00 07 41 43 4D 45 20 4C 4D 03 31 2E 30 C0 C9 B1 D0",
-        );
+        let hello =
+            frame("50 4C 01 00 01 0F 00 01 10 00 07 41 43 4D 45 20 4C 4D 03 31 2E 30 C0 C9 B1 D0");
         let mut out = Vec::new();
         FrameDecoder::new().push(&hello, &mut out);
         let Decoded::Frame(HELLO, payload) = &out[0] else {
@@ -696,7 +693,10 @@ mod tests {
         let Decoded::Frame(HELLO_ACK, payload) = &out[0] else {
             panic!("not HelloAck")
         };
-        assert_eq!(decode(HELLO_ACK, payload).unwrap(), Message::HelloAck { version: 1 });
+        assert_eq!(
+            decode(HELLO_ACK, payload).unwrap(),
+            Message::HelloAck { version: 1 }
+        );
 
         let ping = frame("50 4C 01 00 82 00 00 D0 A9 7C 7D");
         let mut out = Vec::new();
@@ -723,7 +723,10 @@ mod tests {
         };
         assert!((first - 142.5).abs() < 1e-3);
         let Decoded::Frame(_, payload) = &out[1];
-        assert_eq!(decode(SET_SHOT_CONTEXT, payload).unwrap(), Message::SetShotContext(0.0));
+        assert_eq!(
+            decode(SET_SHOT_CONTEXT, payload).unwrap(),
+            Message::SetShotContext(0.0)
+        );
 
         let strict = frames(
             "50 4C 01 00 94 01 00 01 61 7C D8 FB\n\
@@ -736,9 +739,15 @@ mod tests {
         }
         assert_eq!(out.len(), 2);
         let Decoded::Frame(_, payload) = &out[0];
-        assert_eq!(decode(SET_STRICT_MODE, payload).unwrap(), Message::SetStrictMode(true));
+        assert_eq!(
+            decode(SET_STRICT_MODE, payload).unwrap(),
+            Message::SetStrictMode(true)
+        );
         let Decoded::Frame(_, payload) = &out[1];
-        assert_eq!(decode(SET_STRICT_MODE, payload).unwrap(), Message::SetStrictMode(false));
+        assert_eq!(
+            decode(SET_STRICT_MODE, payload).unwrap(),
+            Message::SetStrictMode(false)
+        );
 
         let acks = frames(
             "50 4C 01 00 04 02 00 01 00 FA A6 89 42\n\
@@ -788,10 +797,14 @@ mod tests {
     fn spec_examples_encode_back_to_the_same_bytes() {
         // Every example decodes and encodes back to its exact bytes.
         let examples = [
-            ("50 4C 01 00 10 22 00 01 00 00 00 7F 00 00 00 80 42 00 00 48 41 \
-              00 00 C0 BF 00 40 1C 45 00 20 19 45 00 00 96 C3 29 5C DF C0 72 2F 20 B3",),
-            ("50 4C 01 00 11 26 00 01 00 00 00 FF 00 00 00 3E 42 7F 6A AC 3F \
-              33 33 63 41 CD CC 4C BF 66 66 06 40 9A 99 59 C0 00 00 A0 40 00 00 00 C0 5D D2 D9 F1",),
+            (
+                "50 4C 01 00 10 22 00 01 00 00 00 7F 00 00 00 80 42 00 00 48 41 \
+              00 00 C0 BF 00 40 1C 45 00 20 19 45 00 00 96 C3 29 5C DF C0 72 2F 20 B3",
+            ),
+            (
+                "50 4C 01 00 11 26 00 01 00 00 00 FF 00 00 00 3E 42 7F 6A AC 3F \
+              33 33 63 41 CD CC 4C BF 66 66 06 40 9A 99 59 C0 00 00 A0 40 00 00 00 C0 5D D2 D9 F1",
+            ),
             ("50 4C 01 00 01 0F 00 01 10 00 07 41 43 4D 45 20 4C 4D 03 31 2E 30 C0 C9 B1 D0",),
             ("50 4C 01 00 81 04 00 01 00 00 00 64 CA B4 DA",),
             ("50 4C 01 00 82 00 00 D0 A9 7C 7D",),
@@ -801,8 +814,10 @@ mod tests {
             ("50 4C 01 00 94 01 00 00 62 FF B3 09",),
             ("50 4C 01 00 04 02 00 01 00 FA A6 89 42",),
             ("50 4C 01 00 04 0F 00 00 0D 4E 6F 74 20 73 75 70 70 6F 72 74 65 64 1B 9D FD 27",),
-            ("50 4C 01 00 1F 17 00 02 00 14 53 74 72 69 63 74 20 6D 6F 64 65 20 72 65 71 \
-              75 69 72 65 64 31 B3 14 C5",),
+            (
+                "50 4C 01 00 1F 17 00 02 00 14 53 74 72 69 63 74 20 6D 6F 64 65 20 72 65 71 \
+              75 69 72 65 64 31 B3 14 C5",
+            ),
         ];
         for (text,) in examples {
             let want = frame(text);
@@ -840,7 +855,8 @@ mod tests {
         let mut out = Vec::new();
         decoder.push(&stream, &mut out);
         assert!(
-            out.iter().any(|d| matches!(d, Decoded::Frame(SET_DETECT, _))),
+            out.iter()
+                .any(|d| matches!(d, Decoded::Frame(SET_DETECT, _))),
             "{out:?}"
         );
         assert!(decoder.take_resync_count() > 0);
@@ -854,7 +870,8 @@ mod tests {
         let mut out = Vec::new();
         decoder.push(&stream, &mut out);
         assert!(
-            out.iter().any(|d| matches!(d, Decoded::Frame(t, _) if *t == SET_DETECT)),
+            out.iter()
+                .any(|d| matches!(d, Decoded::Frame(t, _) if *t == SET_DETECT)),
             "{out:?}"
         );
     }
@@ -905,7 +922,9 @@ mod tests {
         let crc = crc32c(&covered).to_le_bytes();
         rest[MAX_PAYLOAD..].copy_from_slice(&crc);
         decoder.push(&rest, &mut out);
-        assert!(out.iter().any(|d| matches!(d, Decoded::Frame(SET_DETECT, _))));
+        assert!(out
+            .iter()
+            .any(|d| matches!(d, Decoded::Frame(SET_DETECT, _))));
     }
 
     #[test]

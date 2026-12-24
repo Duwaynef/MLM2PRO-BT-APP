@@ -1,19 +1,19 @@
+use crate::launch_monitor::mlm2pro::ConnectionMode as Mlm2ProConnectionMode;
+use crate::launch_monitor::mlm2xpro::mode::ConnectionMode as Mlm2xProConnectionMode;
+use crate::launch_monitor::LaunchMonitorKind;
 use crate::launch_monitor::{
     ConnectionSlot, MonitorSettingsSection, MonitorUiContext, SectionPlacement, SectionState,
     SwitchPick,
 };
-use crate::launch_monitor::mlm2pro::ConnectionMode as Mlm2ProConnectionMode;
-use crate::launch_monitor::mlm2xpro::mode::ConnectionMode as Mlm2xProConnectionMode;
 use crate::logger::LogLevel;
-use crate::launch_monitor::LaunchMonitorKind;
 use crate::settings::{
     write_path, AppSettings, AppTheme, HomeCardsState, HomeDensity, HwAccelChoice, RapsodoModel,
     ReplayLayout, Simulator, WebTlsMode,
 };
 use crate::state::{RelayStatus, UiState};
 use crate::ui::form::{
-    self, check_row, combo, note, record_undo, restore_in, setting_row, sub_heading, two_columns,
-    u64_drag, i32_drag, valid_address, valid_any, valid_port, TextSection,
+    self, check_row, combo, i32_drag, note, record_undo, restore_in, setting_row, sub_heading,
+    two_columns, u64_drag, valid_address, valid_any, valid_port, TextSection,
 };
 use crate::ui::log_export_window;
 use crate::ui::replay_player::ReplayAngle;
@@ -144,9 +144,14 @@ impl Page {
                         card(ui, app, state, "Theme", CardOpts::default(), |ui, app| {
                             render_theme_card(app, ui, state)
                         });
-                        card(ui, app, state, "Home page", CardOpts::default(), |ui, app| {
-                            render_home(app, ui, state)
-                        });
+                        card(
+                            ui,
+                            app,
+                            state,
+                            "Home page",
+                            CardOpts::default(),
+                            |ui, app| render_home(app, ui, state),
+                        );
                     },
                     |ui, app| {
                         card(
@@ -171,34 +176,64 @@ impl Page {
                     card(ui, app, state, "Updates", CardOpts::default(), |ui, app| {
                         render_updates_card(app, ui, state)
                     });
-                    card(ui, app, state, "Startup & tray", CardOpts::default(), |ui, app| {
-                        render_tray_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Startup & tray",
+                        CardOpts::default(),
+                        |ui, app| render_tray_card(app, ui, state),
+                    );
                 },
                 |ui, app| {
-                    card(ui, app, state, "Settings file", CardOpts::default(), |ui, app| {
-                        render_settings_file_card(app, ui, state)
-                    });
-                    card(ui, app, state, "Phone remote", CardOpts::default(), |ui, app| {
-                        render_remote_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Settings file",
+                        CardOpts::default(),
+                        |ui, app| render_settings_file_card(app, ui, state),
+                    );
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Phone remote",
+                        CardOpts::default(),
+                        |ui, app| render_remote_card(app, ui, state),
+                    );
                 },
             ),
             Self::Simulator => page_columns(
                 ui,
                 app,
                 |ui, app| {
-                    card(ui, app, state, "Connection", CardOpts::default(), |ui, app| {
-                        render_sim_connection_card(app, ui, state)
-                    });
-                    card(ui, app, state, "Connector relay", CardOpts::default(), |ui, app| {
-                        render_sim_relay_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Connection",
+                        CardOpts::default(),
+                        |ui, app| render_sim_connection_card(app, ui, state),
+                    );
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Connector relay",
+                        CardOpts::default(),
+                        |ui, app| render_sim_relay_card(app, ui, state),
+                    );
                 },
                 |ui, app| {
-                    card(ui, app, state, "Launching", CardOpts::default(), |ui, app| {
-                        render_sim_launch_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Launching",
+                        CardOpts::default(),
+                        |ui, app| render_sim_launch_card(app, ui, state),
+                    );
                 },
             ),
             Self::LaunchMonitor => page_columns(
@@ -208,9 +243,14 @@ impl Page {
                     card(ui, app, state, "Device", CardOpts::default(), |ui, app| {
                         render_lm_device_card(app, ui, state)
                     });
-                    card(ui, app, state, "Connection", CardOpts::default(), |ui, app| {
-                        render_lm_connection_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Connection",
+                        CardOpts::default(),
+                        |ui, app| render_lm_connection_card(app, ui, state),
+                    );
                 },
                 |ui, app| {
                     monitor_cards(ui, app, state, Self::LaunchMonitor, false);
@@ -264,30 +304,50 @@ impl Page {
                 ui,
                 app,
                 |ui, app| {
-                    card(ui, app, state, "Replay window", CardOpts::default(), |ui, app| {
-                        render_replay_window_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Replay window",
+                        CardOpts::default(),
+                        |ui, app| render_replay_window_card(app, ui, state),
+                    );
                     card(ui, app, state, "Popup", CardOpts::default(), |ui, app| {
                         render_popup_card(app, ui, state)
                     });
                 },
                 |ui, app| {
-                    card(ui, app, state, "Overlays", CardOpts::default(), |ui, app| {
-                        render_overlays_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Overlays",
+                        CardOpts::default(),
+                        |ui, app| render_overlays_card(app, ui, state),
+                    );
                     monitor_cards(ui, app, state, Self::Replay, false);
-                    card(ui, app, state, "Video hardware", CardOpts::default(), |ui, app| {
-                        render_hardware_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Video hardware",
+                        CardOpts::default(),
+                        |ui, app| render_hardware_card(app, ui, state),
+                    );
                 },
             ),
             Self::LastShot => page_columns(
                 ui,
                 app,
                 |ui, app| {
-                    card(ui, app, state, "Last Shot window", CardOpts::default(), |ui, app| {
-                        render_last_shot_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Last Shot window",
+                        CardOpts::default(),
+                        |ui, app| render_last_shot_card(app, ui, state),
+                    );
                 },
                 |_, _| {},
             ),
@@ -310,12 +370,22 @@ impl Page {
                 ui,
                 app,
                 |ui, app| {
-                    card(ui, app, state, "Log file", CardOpts::default(), |ui, app| {
-                        render_log_card(app, ui, state)
-                    });
-                    card(ui, app, state, "Shot files", CardOpts::default(), |ui, app| {
-                        render_shot_files_card(app, ui, state)
-                    });
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Log file",
+                        CardOpts::default(),
+                        |ui, app| render_log_card(app, ui, state),
+                    );
+                    card(
+                        ui,
+                        app,
+                        state,
+                        "Shot files",
+                        CardOpts::default(),
+                        |ui, app| render_shot_files_card(app, ui, state),
+                    );
                 },
                 |ui, app| {
                     card(ui, app, state, "Tools", CardOpts::default(), |ui, app| {
@@ -387,7 +457,12 @@ pub(super) const PUTTING_RESTORE: &[&str] = &[
 /// popup, on the page they change.
 fn render_home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let densities = HomeDensity::ALL.map(|d| (d, d.label()));
-    let current = app.settings_draft.home_panels.last_shot_panel.density.label();
+    let current = app
+        .settings_draft
+        .home_panels
+        .last_shot_panel
+        .density
+        .label();
     let (_, slot) = setting_row(ui, "Last Shot size:", |ui| {
         combo(ui, "home_panel_density", current, form::MENU_WIDTH, |ui| {
             for (density, label) in densities {
@@ -476,7 +551,11 @@ fn render_home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         combo(ui, "home_cards_state", current, form::MENU_WIDTH, |ui| {
             for (state_pick, label) in states {
                 if ui
-                    .selectable_value(&mut app.settings_draft.home_panels.cards_state, state_pick, label)
+                    .selectable_value(
+                        &mut app.settings_draft.home_panels.cards_state,
+                        state_pick,
+                        label,
+                    )
                     .changed()
                 {
                     app.settings_dirty = true;
@@ -495,7 +574,10 @@ fn render_home(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &["/HomePanels/CardsState"],
         "",
     );
-    note(ui, "The value lists of each card are edited in its own Customize popup");
+    note(
+        ui,
+        "The value lists of each card are edited in its own Customize popup",
+    );
 }
 
 pub(super) const STORAGE_RESTORE: &[&str] = &[
@@ -688,13 +770,9 @@ fn monitor_cards(
                 json: &mut app.settings_json,
                 pending_switch: &mut app.pending_switch,
             };
-            app.settings_dirty |= app.monitor_panel.settings_section(
-                i,
-                ui,
-                &cx,
-                &mut app.settings_draft,
-                &mut edit,
-            );
+            app.settings_dirty |=
+                app.monitor_panel
+                    .settings_section(i, ui, &cx, &mut app.settings_draft, &mut edit);
         });
     }
 }
@@ -702,22 +780,19 @@ fn monitor_cards(
 /// One entry of the sidebar: neutral fill while selected, an accent bar at
 /// the left edge and a dot while text is still being typed on it. The
 /// changed settings live in the one count on the General page, never here.
-fn sidebar_entry(
-    ui: &mut egui::Ui,
-    page: Page,
-    selected: bool,
-    unsaved: bool,
-) -> egui::Response {
+fn sidebar_entry(ui: &mut egui::Ui, page: Page, selected: bool, unsaved: bool) -> egui::Response {
     let palette = theme::Palette::of(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 30.0),
-        egui::Sense::click(),
-    );
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
     if !ui.is_rect_visible(rect) {
         return resp;
     }
     if selected || resp.hovered() {
-        let fill = if selected { palette.card } else { palette.hover };
+        let fill = if selected {
+            palette.card
+        } else {
+            palette.hover
+        };
         ui.painter().rect_filled(rect, theme::CORNER_RADIUS, fill);
     }
     if selected {
@@ -727,7 +802,11 @@ fn sidebar_entry(
         );
         ui.painter().rect_filled(bar, 2.0, palette.accent);
     }
-    let text_color = if selected { palette.strong } else { palette.text };
+    let text_color = if selected {
+        palette.strong
+    } else {
+        palette.text
+    };
     // The unsaved-text dot is the entry's only mark: a per-page count of
     // changed settings confused more than it told, and the one count of the
     // whole app lives next to Restore Default Settings on the General page.
@@ -741,12 +820,11 @@ fn sidebar_entry(
         text_color,
     );
     if unsaved {
-        ui.painter()
-            .circle_filled(
-                egui::pos2(rect.max.x - 12.0, rect.center().y),
-                3.5,
-                palette.accent,
-            );
+        ui.painter().circle_filled(
+            egui::pos2(rect.max.x - 12.0, rect.center().y),
+            3.5,
+            palette.accent,
+        );
     }
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, true, page.title())
@@ -867,7 +945,8 @@ pub fn render(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                         })
                         .show(ui, |ui| page.render(app, ui, state));
                     if page != Page::Simulator {
-                        ui.ctx().data_mut(|d| d.remove::<bool>(egui::Id::new(PACKETS_POPUP_OPEN)));
+                        ui.ctx()
+                            .data_mut(|d| d.remove::<bool>(egui::Id::new(PACKETS_POPUP_OPEN)));
                     }
                 });
         });
@@ -1174,18 +1253,26 @@ fn render_updates_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let effective = live_app.effective_update_channel();
     let mut channel = effective;
     let (_, slot) = setting_row(ui, "Update channel:", |ui| {
-        combo(ui, "update_channel", channel.name(), form::MENU_WIDTH, |ui| {
-            for option in crate::settings::UpdateChannel::ALL {
-                ui.selectable_value(&mut channel, option, option.name());
-            }
-        })
+        combo(
+            ui,
+            "update_channel",
+            channel.name(),
+            form::MENU_WIDTH,
+            |ui| {
+                for option in crate::settings::UpdateChannel::ALL {
+                    ui.selectable_value(&mut channel, option, option.name());
+                }
+            },
+        )
         .on_hover_text(
             "Preview offers preview builds, which may have bugs. Stable only \
              offers full releases.",
         );
     });
     if channel != effective {
-        change_with_undo(app, |s| s.application_settings.update_channel = Some(channel));
+        change_with_undo(app, |s| {
+            s.application_settings.update_channel = Some(channel)
+        });
         app.ctx.send(crate::BackendCommand::CheckForUpdates);
     }
     restore_in(
@@ -1290,14 +1377,11 @@ fn render_changed_summary(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState
     let mut seen: Vec<&'static str> = Vec::new();
     for page in Page::ALL {
         let paths = page.restore_paths(app);
-        let changed: Vec<form::ChangedSetting> = form::changed_in(
-            &mut app.settings_json,
-            &state.settings,
-            &paths,
-        )
-        .into_iter()
-        .filter(|setting| !seen.contains(&setting.path))
-        .collect();
+        let changed: Vec<form::ChangedSetting> =
+            form::changed_in(&mut app.settings_json, &state.settings, &paths)
+                .into_iter()
+                .filter(|setting| !seen.contains(&setting.path))
+                .collect();
         seen.extend(changed.iter().map(|setting| setting.path));
         if !changed.is_empty() {
             groups.push((page.title(), changed));
@@ -1320,18 +1404,22 @@ fn render_changed_summary(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState
             )
             .frame(false),
         )
-        .on_hover_text(
-            "See what changed from the defaults, and restore them one by one.",
-        );
+        .on_hover_text("See what changed from the defaults, and restore them one by one.");
     // The rect the tests click.
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new("settings_changed_button"), btn.rect));
     if btn.clicked() {
-        let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(open_id, !was_open));
+        let was_open = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(open_id))
+            .unwrap_or(false);
+        ui.ctx().data_mut(|d| d.insert_temp(open_id, !was_open));
     }
-    if !ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) {
+    if !ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(open_id))
+        .unwrap_or(false)
+    {
         return;
     }
 
@@ -1449,12 +1537,7 @@ fn render_remote_card(app: &mut AppShell, ui: &mut egui::Ui, _state: &UiState) {
 /// cards; only when the colours being picked would make its own labels
 /// unreadable does it swap in [`theme::editor_palette`]'s fixed fallback, so
 /// it stays readable even when a set collapses the theme around it.
-fn render_custom_theme_editor(
-    app: &mut AppShell,
-    ui: &mut egui::Ui,
-    state: &UiState,
-    slot: usize,
-) {
+fn render_custom_theme_editor(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState, slot: usize) {
     let live = &state.settings.application_settings;
     let name_path: &'static str = form::CUSTOM_THEME_NAME_PATHS[slot];
     // The slot as the draft holds it: what the editor shows and edits.
@@ -1618,10 +1701,7 @@ fn render_custom_theme_editor(
                 theme::BaseColors::from_builtin(draft_theme.copied.theme, draft_theme.copied.dark);
             let differs = colors != copied_colors;
             setting_row(ui, "", |ui| {
-                let reset = ui.add_enabled(
-                    differs,
-                    egui::Button::new("Reset to the copied theme"),
-                );
+                let reset = ui.add_enabled(differs, egui::Button::new("Reset to the copied theme"));
                 let hover = if differs {
                     format!(
                         "Back to the {} colours it was copied from.",
@@ -2118,14 +2198,15 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             };
             if ui.button(label).clicked() {
                 ui.data_mut(|d| {
-                    d.insert_temp(
-                        egui::Id::new("web-show-fingerprint"),
-                        !show_fingerprint,
-                    );
+                    d.insert_temp(egui::Id::new("web-show-fingerprint"), !show_fingerprint);
                 });
             }
             if show_fingerprint {
-                ui.weak(egui::RichText::new(fingerprint.clone()).monospace().size(12.0));
+                ui.weak(
+                    egui::RichText::new(fingerprint.clone())
+                        .monospace()
+                        .size(12.0),
+                );
             }
         });
     }
@@ -2135,12 +2216,10 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             // The address the QR and the text under it use. "Auto" follows
             // the ranking (default route first); picking one is not stored.
             if status.addresses.len() > 1 {
-                let mut chosen = ui
-                    .ctx()
-                    .data_mut(|d| {
-                        *d.get_temp::<usize>(egui::Id::new("web-qr-address"))
-                            .get_or_insert(0)
-                    });
+                let mut chosen = ui.ctx().data_mut(|d| {
+                    *d.get_temp::<usize>(egui::Id::new("web-qr-address"))
+                        .get_or_insert(0)
+                });
                 if chosen > status.addresses.len() {
                     chosen = 0;
                 }
@@ -2156,10 +2235,7 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             )
                         })
                         .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(chosen == 0, "Auto (best)")
-                                .clicked()
-                            {
+                            if ui.selectable_label(chosen == 0, "Auto (best)").clicked() {
                                 chosen = 0;
                             }
                             for (i, address) in status.addresses.iter().enumerate() {
@@ -2175,9 +2251,8 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                             }
                         });
                 });
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(egui::Id::new("web-qr-address"), chosen)
-                });
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new("web-qr-address"), chosen));
             }
             let picked = ui
                 .ctx()
@@ -2198,8 +2273,11 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             };
             match tablet_pair_url(&status, code, host.as_deref(), scheme) {
                 Some(url) => {
-                    let url_without_code =
-                        format!("{scheme}://{}:{}", host.clone().unwrap_or_default(), status.port);
+                    let url_without_code = format!(
+                        "{scheme}://{}:{}",
+                        host.clone().unwrap_or_default(),
+                        status.port
+                    );
                     setting_row(ui, "Pairing Code:", |ui| {
                         ui.strong(egui::RichText::new(code).monospace().size(18.0));
                     });
@@ -2230,10 +2308,7 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 }
                 // Never a loopback QR: with no LAN address the page cannot
                 // be reached from a phone at all, so say that instead.
-                None => note(
-                    ui,
-                    "No local address was found; connect a network first.",
-                ),
+                None => note(ui, "No local address was found; connect a network first."),
             }
             ui.add_space(6.0);
             if !status.addresses.is_empty() {
@@ -2290,7 +2365,8 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             let (forget, _slot) = setting_row(ui, &label, |ui| {
                 let mut draft = ui
                     .data_mut(|d| {
-                        d.get_temp::<String>(key).unwrap_or_else(|| device.name.clone())
+                        d.get_temp::<String>(key)
+                            .unwrap_or_else(|| device.name.clone())
                     })
                     .clone();
                 let response = ui.add_sized(
@@ -2307,8 +2383,11 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 }
                 // Right-to-left row: the Forget button sits right of the box,
                 // at a fixed width, so the column stays aligned.
-                ui.add_sized(egui::vec2(74.0, form::ROW_HEIGHT), egui::Button::new("Forget"))
-                    .on_hover_text("Closes only this device's streams")
+                ui.add_sized(
+                    egui::vec2(74.0, form::ROW_HEIGHT),
+                    egui::Button::new("Forget"),
+                )
+                .on_hover_text("Closes only this device's streams")
             });
             if forget.clicked() {
                 if let Some(runtime) = crate::web::current() {
@@ -2321,9 +2400,11 @@ fn render_tablet(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
                 if ui
                     .add_sized(
                         egui::vec2(200.0, form::ROW_HEIGHT),
-                        egui::Button::new(egui::RichText::new("Confirm Forget All Devices")
-                            .color(theme::on_status(ui.ctx(), theme::error(ui.ctx())))
-                            .strong())
+                        egui::Button::new(
+                            egui::RichText::new("Confirm Forget All Devices")
+                                .color(theme::on_status(ui.ctx(), theme::error(ui.ctx())))
+                                .strong(),
+                        )
                         .fill(theme::error(ui.ctx())),
                     )
                     .clicked()
@@ -2415,7 +2496,12 @@ fn tablet_pair_url(
     scheme: &str,
 ) -> Option<String> {
     let host = host.or_else(|| status.addresses.first().map(|a| a.host.as_str()))?;
-    Some(crate::web::net::pair_url_for_host(host, status.port, code, scheme))
+    Some(crate::web::net::pair_url_for_host(
+        host,
+        status.port,
+        code,
+        scheme,
+    ))
 }
 
 /// The Linux firewall row of the Phone & Tablet Page section: read-only
@@ -2424,11 +2510,7 @@ fn tablet_pair_url(
 /// command module keeps every spawn behind a fake-able runner so tests and
 /// GUI runs never reach the real firewall.
 #[cfg(target_os = "linux")]
-fn render_firewall_row(
-    ui: &mut egui::Ui,
-    port: u16,
-    addresses: &[crate::web::AddressInfo],
-) {
+fn render_firewall_row(ui: &mut egui::Ui, port: u16, addresses: &[crate::web::AddressInfo]) {
     use crate::web::firewall;
     // The same address the QR encodes, so the rule scopes the network the
     // phone actually arrives on.
@@ -2442,8 +2524,7 @@ fn render_firewall_row(
     }
     .map(|a| a.host.as_str());
     let scope = host.and_then(crate::web::net::subnet_of);
-    let status =
-        firewall::status(port, scope.as_ref().map(|(subnet, _)| subnet.as_str()));
+    let status = firewall::status(port, scope.as_ref().map(|(subnet, _)| subnet.as_str()));
     if firewall::detecting() {
         // A background detection is running or landing: keep repainting so
         // the row shows the answer without another click. The detection
@@ -2461,9 +2542,7 @@ fn render_firewall_row(
         firewall::RuleState::Ours => {
             note(ui, &format!("Allowed on the firewall ({}).", kind.name()));
             if let Some((subnet, prefix)) = &scope {
-                if let Some(commands) =
-                    firewall::remove_commands(kind, subnet, *prefix, port)
-                {
+                if let Some(commands) = firewall::remove_commands(kind, subnet, *prefix, port) {
                     firewall_action_row(ui, &commands, "Remove Firewall Rule…");
                 }
             }
@@ -2480,9 +2559,7 @@ fn render_firewall_row(
                 ),
             );
             if let Some((subnet, prefix)) = &scope {
-                if let Some(commands) =
-                    firewall::allow_commands(kind, subnet, *prefix, port)
-                {
+                if let Some(commands) = firewall::allow_commands(kind, subnet, *prefix, port) {
                     firewall_action_row(ui, &commands, "Allow on Firewall…");
                 }
             }
@@ -2493,11 +2570,7 @@ fn render_firewall_row(
 /// The Allow/Remove button plus the exact command and its Copy button, on
 /// the row's weak line the outcome lands while the worker runs.
 #[cfg(target_os = "linux")]
-fn firewall_action_row(
-    ui: &mut egui::Ui,
-    commands: &[(Vec<String>, String)],
-    label: &str,
-) {
+fn firewall_action_row(ui: &mut egui::Ui, commands: &[(Vec<String>, String)], label: &str) {
     use crate::web::firewall;
     if firewall::pending() {
         // The worker is at the password prompt; keep the row repainting so
@@ -2569,17 +2642,12 @@ fn tablet_qr<'a>(
             size: [size, size],
             pixels,
         };
-        let texture = ctx.load_texture(
-            "tablet_pairing_qr",
-            image,
-            egui::TextureOptions::LINEAR,
-        );
+        let texture = ctx.load_texture("tablet_pairing_qr", image, egui::TextureOptions::LINEAR);
         app.web_qr = Some(texture);
         app.web_qr_key = Some(key);
     }
     app.web_qr.as_ref()
 }
-
 
 fn render_log_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     let level_label = format!("{:?}", app.settings_draft.application_settings.log_level);
@@ -2613,11 +2681,17 @@ fn render_log_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         &["/ApplicationSettings/LogLevel"],
         "",
     );
-    let rotate = app.settings_draft.application_settings.rotate_log_on_startup;
+    let rotate = app
+        .settings_draft
+        .application_settings
+        .rotate_log_on_startup;
     let (_, slot) = check_row(ui, |ui| {
         if ui
             .checkbox(
-                &mut app.settings_draft.application_settings.rotate_log_on_startup,
+                &mut app
+                    .settings_draft
+                    .application_settings
+                    .rotate_log_on_startup,
                 "Clear Log File on Startup",
             )
             .on_hover_text(
@@ -2802,10 +2876,15 @@ fn render_tools_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         let mut shots = state.shot_store.iter();
         match shots.find(|shot| shot.video_count() > 0) {
             Some(shot) => app.open_replay_popup(shot, state),
-            None => app.ctx.show_snackbar("There is no shot with a video yet.", 3),
+            None => app
+                .ctx
+                .show_snackbar("There is no shot with a video yet.", 3),
         }
     }
-    note(ui, "Plays the newest shot video in the popup, as after a real shot.");
+    note(
+        ui,
+        "Plays the newest shot video in the popup, as after a real shot.",
+    );
 }
 
 const SPLIT_PACKETS_HINT: &str =
@@ -2972,17 +3051,25 @@ fn open_api_status_row(right: &mut egui::Ui, app: &mut AppShell, state: &UiState
     // Indented under it; greyed while the status is off.
     let (_, slot) = check_row(right, |ui| {
         ui.add_space(18.0);
-        let mut on = app.settings_draft.open_connect.open_api_include_ball_detected;
+        let mut on = app
+            .settings_draft
+            .open_connect
+            .open_api_include_ball_detected;
         let enabled = app.settings_draft.open_connect.open_api_status;
         if ui
-            .add_enabled(enabled, egui::Checkbox::new(&mut on, "Include ball detected"))
+            .add_enabled(
+                enabled,
+                egui::Checkbox::new(&mut on, "Include ball detected"),
+            )
             .on_hover_text(
                 "Also tell the simulator whether the launch monitor sees a ball. \
                  Off by default: sends only Ready.",
             )
             .changed()
         {
-            app.settings_draft.open_connect.open_api_include_ball_detected = on;
+            app.settings_draft
+                .open_connect
+                .open_api_include_ball_detected = on;
             app.settings_dirty = true;
         }
     });
@@ -3019,7 +3106,10 @@ fn wait_for_club_row(right: &mut egui::Ui, app: &mut AppShell, state: &UiState) 
     let (_, slot) = check_row(right, |ui| {
         let mut wait = current && enabled;
         if ui
-            .add_enabled(enabled, egui::Checkbox::new(&mut wait, "Wait for Club Path"))
+            .add_enabled(
+                enabled,
+                egui::Checkbox::new(&mut wait, "Wait for Club Path"),
+            )
             .on_hover_text(WAIT_HINT)
             .on_disabled_hover_text(SPLIT_REASON)
             .changed()
@@ -3050,11 +3140,17 @@ fn render_sim_connection_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiS
     let current_sim = app.settings_draft.open_connect.simulator;
     let mut picked_sim = current_sim;
     let (_, slot) = setting_row(ui, "Simulator:", |ui| {
-        combo(ui, "sim_choice", current_sim.label(), form::MENU_WIDTH, |ui| {
-            for option in crate::settings::Simulator::ALL {
-                ui.selectable_value(&mut picked_sim, option, option.label());
-            }
-        });
+        combo(
+            ui,
+            "sim_choice",
+            current_sim.label(),
+            form::MENU_WIDTH,
+            |ui| {
+                for option in crate::settings::Simulator::ALL {
+                    ui.selectable_value(&mut picked_sim, option, option.label());
+                }
+            },
+        );
     });
     if picked_sim != current_sim {
         // The choice brings what the old Presets buttons used to
@@ -3209,9 +3305,7 @@ fn render_sim_relay_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
                 &mut app.settings_draft.open_connect.enable_api_relay,
                 "Enable Connector Relay",
             )
-            .on_hover_text(
-                "Forward simulator data to another connector app on the relay port.",
-            )
+            .on_hover_text("Forward simulator data to another connector app on the relay port.")
             .changed()
         {
             app.settings_dirty = true;
@@ -3259,10 +3353,8 @@ fn render_sim_relay_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
         RelayStatus::Failed(reason) => {
             let text = format!("Relay not running: {reason}");
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new(text).color(palette.readable(palette.error)),
-                )
-                .wrap(),
+                egui::Label::new(egui::RichText::new(text).color(palette.readable(palette.error)))
+                    .wrap(),
             );
         }
     }
@@ -3362,9 +3454,7 @@ fn render_sim_packets_rows(app: &mut AppShell, ui: &mut egui::Ui, state: &UiStat
             split_packets_row(ui, app, state, SplitKey::PureplayOpenConnect, true);
         }
         Simulator::GsPro => split_packets_row(ui, app, state, SplitKey::Main, false),
-        Simulator::InfiniteTees => {
-            split_packets_row(ui, app, state, SplitKey::InfiniteTees, false)
-        }
+        Simulator::InfiniteTees => split_packets_row(ui, app, state, SplitKey::InfiniteTees, false),
         Simulator::MuniGolf => split_packets_row(ui, app, state, SplitKey::MuniGolf, false),
         Simulator::MaxBogey => split_packets_row(ui, app, state, SplitKey::MaxBogey, false),
         Simulator::PureplayConnect => {}
@@ -3506,16 +3596,19 @@ fn render_lm_device_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
                 sgo_name.to_string()
             };
             setting_row(left, "Launch Monitor:", |ui| {
-                combo(ui, "active_launch_monitor", &group_label, form::MENU_WIDTH, |ui| {
-                    ui.selectable_value(&mut group, Group::Rapsodo, "Rapsodo");
-                    ui.selectable_value(&mut group, Group::SquareGolf, sgo_name);
-                });
+                combo(
+                    ui,
+                    "active_launch_monitor",
+                    &group_label,
+                    form::MENU_WIDTH,
+                    |ui| {
+                        ui.selectable_value(&mut group, Group::Rapsodo, "Rapsodo");
+                        ui.selectable_value(&mut group, Group::SquareGolf, sgo_name);
+                    },
+                );
             });
             if group == Group::Rapsodo {
-                let model_label = match (
-                    model,
-                    app.settings_draft.monitors.rapsodo_detected,
-                ) {
+                let model_label = match (model, app.settings_draft.monitors.rapsodo_detected) {
                     (RapsodoModel::Auto, Some(detected)) => {
                         format!("Auto ({})", detected.label())
                     }
@@ -3561,9 +3654,12 @@ fn render_lm_device_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
                 ctx: &app.ctx,
                 state,
             };
-            app.settings_dirty |= app
-                .monitor_panel
-                .connection_mode(right, &cx, &mut app.settings_draft, &mut edit_state!(app));
+            app.settings_dirty |= app.monitor_panel.connection_mode(
+                right,
+                &cx,
+                &mut app.settings_draft,
+                &mut edit_state!(app),
+            );
         },
     );
     // The group and the model decide the driver: a change goes through the
@@ -3597,7 +3693,6 @@ fn render_lm_device_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
 }
 
 fn render_lm_connection_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
-
     two_columns(
         ui,
         &mut *app,
@@ -3610,10 +3705,7 @@ fn render_lm_connection_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiSt
             let (_, slot) = check_row(left, |ui| {
                 if ui
                     .checkbox(
-                        &mut app
-                            .settings_draft
-                            .launch_monitor
-                            .auto_start_launch_monitor,
+                        &mut app.settings_draft.launch_monitor.auto_start_launch_monitor,
                         "Auto-Connect Launch Monitor",
                     )
                     .changed()
@@ -3821,7 +3913,6 @@ fn render_putting_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
             }
         },
     );
-
 }
 
 fn render_putting_external_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
@@ -4035,10 +4126,7 @@ fn render_putting_external_card(app: &mut AppShell, ui: &mut egui::Ui, state: &U
 
 /// What the "Auto" choice would use for one job, from the stored detection:
 /// the hardware that measured fastest, or why software stands in.
-fn hw_detection_note(
-    result: Option<&crate::video::hardware::JobResult>,
-    what: &str,
-) -> String {
+fn hw_detection_note(result: Option<&crate::video::hardware::JobResult>, what: &str) -> String {
     match result {
         None => "Auto — nothing measured yet.".to_string(),
         Some(result) if result.software_ms == 0 => {
@@ -4385,7 +4473,6 @@ fn render_overlays_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) 
          each shot's stored data when it is shown, and never change the \
          videos themselves.",
     );
-
 }
 
 fn render_last_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
@@ -4483,7 +4570,11 @@ fn render_last_shot_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState)
         combo(ui, "last_shot_loops", &current, form::MENU_WIDTH, |ui| {
             for count in 1..=10_u8 {
                 if ui
-                    .selectable_value(&mut app.settings_draft.video.last_shot_loops, count, format!("{count} plays"))
+                    .selectable_value(
+                        &mut app.settings_draft.video.last_shot_loops,
+                        count,
+                        format!("{count} plays"),
+                    )
                     .changed()
                 {
                     app.settings_dirty = true;
@@ -4530,17 +4621,23 @@ fn render_hardware_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) 
     let decode_choice = app.settings_draft.video.decode_hardware;
     let (_, slot) = setting_row(ui, "Decode:", |ui| {
         let mut picked = decode_choice;
-        combo(ui, "decode_hardware", picked.label(), form::MENU_WIDTH, |ui| {
-            for candidate in HwAccelChoice::ALL {
-                if ui
-                    .selectable_value(&mut picked, candidate, candidate.label())
-                    .changed()
-                {
-                    app.settings_draft.video.decode_hardware = picked;
-                    app.settings_dirty = true;
+        combo(
+            ui,
+            "decode_hardware",
+            picked.label(),
+            form::MENU_WIDTH,
+            |ui| {
+                for candidate in HwAccelChoice::ALL {
+                    if ui
+                        .selectable_value(&mut picked, candidate, candidate.label())
+                        .changed()
+                    {
+                        app.settings_draft.video.decode_hardware = picked;
+                        app.settings_dirty = true;
+                    }
                 }
-            }
-        })
+            },
+        )
         .on_hover_text(
             "Auto uses the decode hardware this computer measured fastest; \
              Graphics card uses it even when it measured slower; \
@@ -4561,7 +4658,12 @@ fn render_hardware_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) 
     note(
         ui,
         &hw_detection_note(
-            state.settings.video.hw_detection.as_ref().map(|d| &d.decode),
+            state
+                .settings
+                .video
+                .hw_detection
+                .as_ref()
+                .map(|d| &d.decode),
             "decoding",
         ),
     );
@@ -4575,17 +4677,23 @@ fn render_hardware_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) 
     let encode_choice = app.settings_draft.video.encode_hardware;
     let (_, slot) = setting_row(ui, "Encode:", |ui| {
         let mut picked = encode_choice;
-        combo(ui, "encode_hardware", picked.label(), form::MENU_WIDTH, |ui| {
-            for candidate in [HwAccelChoice::Auto, HwAccelChoice::Software] {
-                if ui
-                    .selectable_value(&mut picked, candidate, candidate.label())
-                    .changed()
-                {
-                    app.settings_draft.video.encode_hardware = picked;
-                    app.settings_dirty = true;
+        combo(
+            ui,
+            "encode_hardware",
+            picked.label(),
+            form::MENU_WIDTH,
+            |ui| {
+                for candidate in [HwAccelChoice::Auto, HwAccelChoice::Software] {
+                    if ui
+                        .selectable_value(&mut picked, candidate, candidate.label())
+                        .changed()
+                    {
+                        app.settings_draft.video.encode_hardware = picked;
+                        app.settings_dirty = true;
+                    }
                 }
-            }
-        })
+            },
+        )
         .on_hover_text(
             "Auto uses the encode hardware this computer measured fastest for \
              the Impact Vision clip and the phone's re-encode; Software never \
@@ -4606,7 +4714,12 @@ fn render_hardware_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) 
     note(
         ui,
         &hw_detection_note(
-            state.settings.video.hw_detection.as_ref().map(|d| &d.impact_encode),
+            state
+                .settings
+                .video
+                .hw_detection
+                .as_ref()
+                .map(|d| &d.impact_encode),
             "encoding",
         ),
     );
@@ -4619,7 +4732,6 @@ fn render_hardware_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) 
     if check_again.clicked() {
         crate::video::hardware::ensure_detection(app.ctx.clone(), true);
     }
-
 }
 
 /// How new shots are replayed. Saved with the rest of the page, once no
@@ -4631,17 +4743,23 @@ fn render_replay_window_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiSt
     let choice = crate::settings::AfterEachShot::of(&app.settings_draft.video);
     let (_, slot) = setting_row(ui, "After Each Shot:", |ui| {
         let mut picked = choice;
-        combo(ui, "after_each_shot", picked.label(), form::MENU_WIDTH, |ui| {
-            for candidate in crate::settings::AfterEachShot::ALL {
-                if ui
-                    .selectable_value(&mut picked, candidate, candidate.label())
-                    .changed()
-                {
-                    candidate.apply(&mut app.settings_draft.video);
-                    app.settings_dirty = true;
+        combo(
+            ui,
+            "after_each_shot",
+            picked.label(),
+            form::MENU_WIDTH,
+            |ui| {
+                for candidate in crate::settings::AfterEachShot::ALL {
+                    if ui
+                        .selectable_value(&mut picked, candidate, candidate.label())
+                        .changed()
+                    {
+                        candidate.apply(&mut app.settings_draft.video);
+                        app.settings_dirty = true;
+                    }
                 }
-            }
-        })
+            },
+        )
         .on_hover_text(
             "What opens when a new shot's video has been downloaded. Don't Show \
              opens nothing after any shot; the Last Shot window has its own video \
@@ -4695,11 +4813,7 @@ fn render_replay_window_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiSt
         combo(ui, "replay_view", current, form::MENU_WIDTH, |ui| {
             for (option, text) in &views {
                 if ui
-                    .selectable_value(
-                        &mut app.settings_draft.video.replay_view,
-                        *option,
-                        *text,
-                    )
+                    .selectable_value(&mut app.settings_draft.video.replay_view, *option, *text)
                     .changed()
                 {
                     app.settings_dirty = true;
@@ -4718,7 +4832,10 @@ fn render_replay_window_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiSt
         &["/Video/ReplayView"],
         "",
     );
-    note(ui, "Also remembers what you choose in the window, and where you put it.");
+    note(
+        ui,
+        "Also remembers what you choose in the window, and where you put it.",
+    );
 }
 
 fn render_popup_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
@@ -4733,11 +4850,7 @@ fn render_popup_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
         combo(ui, "popup_view", current, form::MENU_WIDTH, |ui| {
             for (option, text) in &views {
                 if ui
-                    .selectable_value(
-                        &mut app.settings_draft.video.popup_view,
-                        *option,
-                        *text,
-                    )
+                    .selectable_value(&mut app.settings_draft.video.popup_view, *option, *text)
                     .changed()
                 {
                     app.settings_dirty = true;
@@ -4822,9 +4935,8 @@ fn render_popup_card(app: &mut AppShell, ui: &mut egui::Ui, state: &UiState) {
     // One button for the whole place group: screen, position and
     // size; the slot keeps its restore button on the line.
     let (adjust, slot) = setting_row(ui, "", |ui| {
-        ui.button("Place and Resize by Hand...").on_hover_text(
-            "Opens the popup so that you can drag it where it belongs.",
-        )
+        ui.button("Place and Resize by Hand...")
+            .on_hover_text("Opens the popup so that you can drag it where it belongs.")
     });
     let adjust = adjust.clicked();
     restore_in(
@@ -4941,8 +5053,13 @@ fn merge_settings_draft(target: &mut AppSettings, draft: &AppSettings) {
         draft.open_connect.split_packets_by_simulator.muni_golf;
     target.open_connect.split_packets_by_simulator.max_bogey =
         draft.open_connect.split_packets_by_simulator.max_bogey;
-    target.open_connect.split_packets_by_simulator.pureplay_open_connect =
-        draft.open_connect.split_packets_by_simulator.pureplay_open_connect;
+    target
+        .open_connect
+        .split_packets_by_simulator
+        .pureplay_open_connect = draft
+        .open_connect
+        .split_packets_by_simulator
+        .pureplay_open_connect;
     target.open_connect.wait_for_club_data = draft.open_connect.wait_for_club_data;
     target.open_connect.open_api_status = draft.open_connect.open_api_status;
     target.open_connect.open_api_include_ball_detected =
@@ -5071,7 +5188,11 @@ mod tests {
         use super::rapsodo_driver_wanted as wanted;
         use crate::settings::RapsodoModel::{Auto, Mlm2Pro, Mlm2xPro};
         use LaunchMonitorKind as K;
-        assert_eq!(wanted(Mlm2Pro, K::Mlm2xPro), K::Mlm2Pro, "never the MLM2XPRO driver");
+        assert_eq!(
+            wanted(Mlm2Pro, K::Mlm2xPro),
+            K::Mlm2Pro,
+            "never the MLM2XPRO driver"
+        );
         assert_eq!(wanted(Mlm2Pro, K::Mlm2Pro), K::Mlm2Pro);
         assert_eq!(wanted(Mlm2Pro, K::Sgo), K::Mlm2Pro);
         assert_eq!(wanted(Mlm2xPro, K::Mlm2Pro), K::Mlm2xPro);
@@ -5287,8 +5408,14 @@ mod tests {
                 restore: &[],
             })
         };
-        assert_eq!(page(SectionPlacement::AfterLaunchMonitor), Page::LaunchMonitor);
-        assert_eq!(page(SectionPlacement::LaunchMonitorAdvanced), Page::LaunchMonitor);
+        assert_eq!(
+            page(SectionPlacement::AfterLaunchMonitor),
+            Page::LaunchMonitor
+        );
+        assert_eq!(
+            page(SectionPlacement::LaunchMonitorAdvanced),
+            Page::LaunchMonitor
+        );
         assert_eq!(page(SectionPlacement::AfterVideo), Page::Replay);
         // The sidebar always lists the same ten pages, whatever the monitor.
         assert_eq!(Page::ALL.len(), 10);
@@ -5340,7 +5467,9 @@ mod tests {
         }
         // The place menus are one width: their closed text may be truncated.
         assert!(
-            texts.iter().any(|(text, _)| text.starts_with("Automatic (main scre")),
+            texts
+                .iter()
+                .any(|(text, _)| text.starts_with("Automatic (main scre")),
             "{texts:?}"
         );
         // The monitor menu is one width: the closed text may be truncated.
@@ -5471,7 +5600,9 @@ mod tests {
             "Looks for a simulator on this computer and connects when it finds one."
         ));
         assert!(shown("Tournament Mode"));
-        assert!(has("Test shots are off, and values the app makes up are not sent."));
+        assert!(has(
+            "Test shots are off, and values the app makes up are not sent."
+        ));
         assert!(has(
             "Launch monitor estimates are still sent outside recorded Pureplay rounds."
         ));
@@ -5503,9 +5634,8 @@ mod tests {
             s.open_connect.simulator = crate::settings::Simulator::Custom;
             s.open_connect.gs_pro_ip = "127.0.0.1".into();
         });
-        assert!(loopback
-            .iter()
-            .any(|(text, _)| text == "Looks for a simulator on this computer and connects when it finds one."));
+        assert!(loopback.iter().any(|(text, _)| text
+            == "Looks for a simulator on this computer and connects when it finds one."));
         let fixed = rendered_simulator_section(|s| {
             s.open_connect.simulator = crate::settings::Simulator::Custom;
             s.open_connect.gs_pro_ip = "192.0.2.50".into();
@@ -5533,7 +5663,10 @@ mod tests {
             crate::updates::build_line_from(Some("preview-2-0-0-9")),
             "Build: 2.0.0 preview 9"
         );
-        assert_eq!(crate::updates::build_line_from(Some("v2.0.0")), "Build: 2.0.0");
+        assert_eq!(
+            crate::updates::build_line_from(Some("v2.0.0")),
+            "Build: 2.0.0"
+        );
 
         // The line shows on a section that is not the Debug one.
         let temp_guard = crate::testdirs::TempDirGuard::new("debug-build");
@@ -5691,7 +5824,10 @@ mod tests {
         // sit, in order, in the "Shot Videos" card of the Replay page.
         in_order(
             Page::ShotsStorage,
-            &["Save Each Session in Its Own Folder", "Load Previous Shots on Startup"],
+            &[
+                "Save Each Session in Its Own Folder",
+                "Load Previous Shots on Startup",
+            ],
         );
         in_order(
             Page::Replay,
@@ -5720,10 +5856,19 @@ mod tests {
             page_texts(pages, page).iter().any(|(t, _)| t == label)
         };
         let ble = rendered_pages(LaunchMonitorKind::Mlm2Pro, |_| {});
-        assert!(has(&ble, Page::LaunchMonitor, "Wi-Fi Setup"), "the title stays");
-        assert!(!has(&ble, Page::LaunchMonitor, "Scan for Networks"), "folded");
+        assert!(
+            has(&ble, Page::LaunchMonitor, "Wi-Fi Setup"),
+            "the title stays"
+        );
+        assert!(
+            !has(&ble, Page::LaunchMonitor, "Scan for Networks"),
+            "folded"
+        );
         assert!(has(&ble, Page::Replay, "Shot Videos"));
-        assert!(!has(&ble, Page::Replay, "Require Alignment Before Session"), "folded");
+        assert!(
+            !has(&ble, Page::Replay, "Require Alignment Before Session"),
+            "folded"
+        );
         // Not Third-Party Authorization's: it is Advanced, folded either way.
         assert!(!has(&ble, Page::LaunchMonitor, "Authorization Expires:"));
         let wifi = rendered_pages(LaunchMonitorKind::Mlm2Pro, |s| {
@@ -5773,7 +5918,10 @@ mod tests {
             "/Putting/AdditionalExeArgs",
             "/LaunchMonitor/CustomExportPath",
         ] {
-            assert!(!all.contains(&excluded), "{excluded} must stay without a button");
+            assert!(
+                !all.contains(&excluded),
+                "{excluded} must stay without a button"
+            );
         }
         for expected in [
             "/ApplicationSettings/Theme",
@@ -5905,7 +6053,10 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(egui_ctx.clone());
         let mut app = crate::ui::AppShell::new(&cc, ctx.clone());
         let state = ctx.snapshot();
-        assert_eq!(app.settings_draft.web.tls, crate::settings::WebTlsMode::HttpsFallback);
+        assert_eq!(
+            app.settings_draft.web.tls,
+            crate::settings::WebTlsMode::HttpsFallback
+        );
 
         // The centre of the first text equal to `text`, if drawn.
         let text_center = |output: &egui::FullOutput, text: &str| -> Option<egui::Pos2> {
@@ -5998,8 +6149,15 @@ mod tests {
             .expect("the Shot Videos card title");
         for label in MOVED {
             let rows: Vec<_> = replay.iter().filter(|(t, _)| t == label).collect();
-            assert_eq!(rows.len(), 1, "{label} drawn {rows:?} — once, in the section");
-            assert!(rows[0].1.y > title_y, "{label} is not in the Shot Videos card");
+            assert_eq!(
+                rows.len(),
+                1,
+                "{label} drawn {rows:?} — once, in the section"
+            );
+            assert!(
+                rows[0].1.y > title_y,
+                "{label} is not in the Shot Videos card"
+            );
         }
         // The keep-the-zip switch moved to the Diagnostics page's "Shot
         // files" card: there exactly once, never in the section.
@@ -6008,7 +6166,11 @@ mod tests {
             .iter()
             .filter(|(t, _)| t == "Keep the unit's shot zip files")
             .collect();
-        assert_eq!(kept.len(), 1, "the switch drawn {kept:?} — once, on Diagnostics");
+        assert_eq!(
+            kept.len(),
+            1,
+            "the switch drawn {kept:?} — once, on Diagnostics"
+        );
         assert!(
             !replay
                 .iter()
@@ -6017,13 +6179,19 @@ mod tests {
         );
         // The storage rows are on the Shots & Storage page, never on Replay.
         let storage = page_texts(&pages, Page::ShotsStorage);
-        for label in ["Save Each Session in Its Own Folder", "Load Previous Shots on Startup"] {
+        for label in [
+            "Save Each Session in Its Own Folder",
+            "Load Previous Shots on Startup",
+        ] {
             assert!(storage.iter().any(|(t, _)| t == label), "{label}");
             assert!(!replay.iter().any(|(t, _)| t == label), "{label} on Replay");
         }
         // The one "After Each Shot" choice sits on the Replay page with the
         // replay options — never in the driver's section.
-        let after: Vec<_> = replay.iter().filter(|(t, _)| t == "After Each Shot:").collect();
+        let after: Vec<_> = replay
+            .iter()
+            .filter(|(t, _)| t == "After Each Shot:")
+            .collect();
         assert_eq!(after.len(), 1, "the choice drawn {after:?}");
 
         // Square Golf: no such section, so the rows are nowhere on its pages.
@@ -6091,7 +6259,12 @@ mod tests {
             "the ball is back"
         );
         assert_eq!(
-            ctx.get_settings().monitors.mlm2pro.native_wifi.link_cache.len(),
+            ctx.get_settings()
+                .monitors
+                .mlm2pro
+                .native_wifi
+                .link_cache
+                .len(),
             1,
             "the driver's data stays"
         );
@@ -6215,7 +6388,10 @@ mod tests {
         );
         assert_eq!(
             live.monitors.mlm2pro.known_bluetooth_ids,
-            crate::settings::distinctive::settings().monitors.mlm2pro.known_bluetooth_ids
+            crate::settings::distinctive::settings()
+                .monitors
+                .mlm2pro
+                .known_bluetooth_ids
         );
     }
 
@@ -6275,7 +6451,12 @@ mod tests {
                 |egui_ctx| {
                     egui::CentralPanel::default().show(egui_ctx, |ui| {
                         super::render_status_api_addresses(
-                            ui, &ctx.logger, "http", status, host, active,
+                            ui,
+                            &ctx.logger,
+                            "http",
+                            status,
+                            host,
+                            active,
                         );
                     });
                 },
@@ -6285,7 +6466,12 @@ mod tests {
         let url = "http://192.0.2.10:8099/api/v1/status";
         let out = frame(&status, Some("192.0.2.10"), true, Vec::new());
         let pos = text_center(&out, url).expect("status URL is rendered");
-        frame(&status, Some("192.0.2.10"), true, vec![egui::Event::PointerMoved(pos)]);
+        frame(
+            &status,
+            Some("192.0.2.10"),
+            true,
+            vec![egui::Event::PointerMoved(pos)],
+        );
         // The link carries an `on_hover_text` tooltip. egui reports a widget
         // as not hovered for the single frame its tooltip first draws, so a
         // press on that frame misses the link. Two idle frames let the tooltip
@@ -6311,7 +6497,12 @@ mod tests {
         let placeholder = "http://<this computer>:8099/api/v1/status";
         let out = frame(&placeholder_status, None, true, Vec::new());
         let pos = text_center(&out, placeholder).expect("placeholder URL is rendered");
-        frame(&placeholder_status, None, true, vec![egui::Event::PointerMoved(pos)]);
+        frame(
+            &placeholder_status,
+            None,
+            true,
+            vec![egui::Event::PointerMoved(pos)],
+        );
         frame(&placeholder_status, None, true, Vec::new());
         frame(&placeholder_status, None, true, Vec::new());
         frame(&placeholder_status, None, true, vec![press(pos, true)]);
@@ -6360,8 +6551,14 @@ mod tests {
             tls_fingerprint: None,
             tls_warning: None,
             addresses: vec![
-                crate::web::AddressInfo { host: "192.0.2.10".to_string(), adapter: "eth0".to_string() },
-                crate::web::AddressInfo { host: "192.0.2.20".to_string(), adapter: "wlan0".to_string() },
+                crate::web::AddressInfo {
+                    host: "192.0.2.10".to_string(),
+                    adapter: "eth0".to_string(),
+                },
+                crate::web::AddressInfo {
+                    host: "192.0.2.20".to_string(),
+                    adapter: "wlan0".to_string(),
+                },
             ],
             pairing_code: None,
             pairing_expires_in_secs: None,
@@ -6381,7 +6578,12 @@ mod tests {
                 |egui_ctx| {
                     egui::CentralPanel::default().show(egui_ctx, |ui| {
                         super::render_status_api_addresses(
-                            ui, &ctx.logger, "http", &status, host, active,
+                            ui,
+                            &ctx.logger,
+                            "http",
+                            &status,
+                            host,
+                            active,
                         );
                     });
                 },
@@ -6406,7 +6608,11 @@ mod tests {
         ctx.logger.clear();
         let out = frame(Some("192.0.2.20"), false, Vec::new());
         let pos = text_center(&out, picked_url).expect("off URL is rendered as text");
-        frame(Some("192.0.2.20"), false, vec![egui::Event::PointerMoved(pos)]);
+        frame(
+            Some("192.0.2.20"),
+            false,
+            vec![egui::Event::PointerMoved(pos)],
+        );
         frame(Some("192.0.2.20"), false, Vec::new());
         frame(Some("192.0.2.20"), false, Vec::new());
         frame(Some("192.0.2.20"), false, vec![press(pos, true)]);

@@ -231,8 +231,8 @@ pub fn probe_usb_link(iface_name: Option<&str>) -> Result<UsbLinkInfo, String> {
         let iface = match iface_name {
             Some(name) if !name.trim().is_empty() => name,
             _ => {
-                owned = find_usb_iface()
-                    .ok_or_else(|| "no adapter on the USB subnet".to_string())?;
+                owned =
+                    find_usb_iface().ok_or_else(|| "no adapter on the USB subnet".to_string())?;
                 &owned
             }
         };
@@ -244,8 +244,8 @@ pub fn probe_usb_link(iface_name: Option<&str>) -> Result<UsbLinkInfo, String> {
         let iface = match iface_name {
             Some(name) if !name.trim().is_empty() => name,
             _ => {
-                owned = find_usb_iface()
-                    .ok_or_else(|| "no adapter on the USB subnet".to_string())?;
+                owned =
+                    find_usb_iface().ok_or_else(|| "no adapter on the USB subnet".to_string())?;
                 &owned
             }
         };
@@ -282,8 +282,8 @@ pub fn read_usb_info_from_sysfs(
     let usb_dir = find_usb_device_dir(&canonical)
         .ok_or_else(|| format!("no USB speed file above {iface_name}"))?;
 
-    let raw_speed = read_trimmed(&usb_dir.join("speed"))
-        .ok_or_else(|| "speed file unreadable".to_string())?;
+    let raw_speed =
+        read_trimmed(&usb_dir.join("speed")).ok_or_else(|| "speed file unreadable".to_string())?;
     let mbps = raw_speed
         .parse::<f64>()
         .map_err(|_| format!("unrecognized speed value '{raw_speed}'"))?;
@@ -360,10 +360,10 @@ mod windows_impl {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
     };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
 
     // cfgmgr32.h's `MAX_DEVICE_ID_LEN` — a C macro windows-sys does not export.
     const MAX_DEVICE_ID_LEN: u32 = 200;
@@ -464,14 +464,8 @@ mod windows_impl {
                     break;
                 }
                 index += 1;
-                let hkey = SetupDiOpenDevRegKey(
-                    devs,
-                    &data,
-                    DICS_FLAG_GLOBAL,
-                    0,
-                    DIREG_DRV,
-                    KEY_READ,
-                );
+                let hkey =
+                    SetupDiOpenDevRegKey(devs, &data, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ);
                 // A failed open can come back as 0 or as an invalid handle.
                 if hkey == 0 || hkey == INVALID_HANDLE_VALUE {
                     continue;
@@ -532,7 +526,11 @@ mod windows_impl {
     }
 
     fn query_hub_port_speed(hub_id: &str, port: u32) -> Result<UsbLinkInfo, String> {
-        let path = format!("\\\\.\\{}#{}", hub_id.replace('\\', "#"), USB_HUB_INTERFACE_GUID);
+        let path = format!(
+            "\\\\.\\{}#{}",
+            hub_id.replace('\\', "#"),
+            USB_HUB_INTERFACE_GUID
+        );
         let wide = to_wide(&path);
         let handle: HANDLE = unsafe {
             CreateFileW(
@@ -620,7 +618,10 @@ mod windows_impl {
             }
             if let Some(pid) = device_id(parent) {
                 let upper = pid.to_ascii_uppercase();
-                if upper.starts_with("USB\\ROOT_HUB") || upper.contains("ROOT_HUB") || upper.starts_with("USB\\VID_") {
+                if upper.starts_with("USB\\ROOT_HUB")
+                    || upper.contains("ROOT_HUB")
+                    || upper.starts_with("USB\\VID_")
+                {
                     if let Some(port) = devnode_address(devinst) {
                         if let Ok(info) = query_hub_port_speed(&pid, port) {
                             if info.speed != UsbSpeed::Unknown {

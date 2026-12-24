@@ -92,7 +92,10 @@ impl MetricId {
             | MetricId::DynamicLoft
             | MetricId::ImpactH
             | MetricId::ImpactV => Club,
-            MetricId::Carry | MetricId::Total | MetricId::SideCarry | MetricId::Apex
+            MetricId::Carry
+            | MetricId::Total
+            | MetricId::SideCarry
+            | MetricId::Apex
             | MetricId::Descent => Flight,
         }
     }
@@ -146,7 +149,8 @@ const TOTAL_HOVER: &str = "The launch monitor's own total distance — carry plu
 const SIDE_CARRY_HOVER: &str = "The launch monitor's own side carry, in yards. Its distance values are not confirmed on hardware.";
 const APEX_HOVER: &str = "The launch monitor's own apex height, in yards. Its distance values are not confirmed on hardware.";
 const DESCENT_HOVER: &str = "The descent angle of the flight, as measured by the launch monitor.";
-const FACE_HOVER: &str = "The club face angle to the target line at impact, as measured by the launch monitor.";
+const FACE_HOVER: &str =
+    "The club face angle to the target line at impact, as measured by the launch monitor.";
 const LOFT_HOVER: &str = "The club's dynamic loft at impact, as measured by the launch monitor.";
 const IMPACT_HOVER: &str = "Impact position on the face, in inches; 0 is dead centre. The unit reports millimetres; not confirmed on hardware.";
 const SMASH_HOVER: &str = "Ball speed divided by club speed.";
@@ -175,7 +179,6 @@ pub fn label_of(id: MetricId) -> &'static str {
         MetricId::ImpactV => "Impact V",
     }
 }
-
 
 /// The order the Home Last Shot panel shows its tiles in today: the order
 /// [`tiles`] returns, which the panel's default list reproduces.
@@ -602,7 +605,10 @@ mod tests {
         for tile in tiles.iter().filter(|tile| tile.label.ends_with("(LM)")) {
             assert!(tile.hover.is_some(), "{} has no hover", tile.label);
         }
-        let carry = tiles.iter().find(|tile| tile.label == "Carry (LM)").unwrap();
+        let carry = tiles
+            .iter()
+            .find(|tile| tile.label == "Carry (LM)")
+            .unwrap();
         assert_eq!(carry.value, "241");
         assert_eq!(carry.unit, "yd");
     }
@@ -692,10 +698,7 @@ mod tests {
             3,
             "the dated labels repeat: {dated:?}"
         );
-        assert!(
-            dated.iter().all(|l| l.starts_with("#3 · ")),
-            "{dated:?}"
-        );
+        assert!(dated.iter().all(|l| l.starts_with("#3 · ")), "{dated:?}");
         // A missing created time falls back to the list index.
         assert_eq!(table_labels(&[(5, None)], true), vec!["#5 · 1"]);
     }

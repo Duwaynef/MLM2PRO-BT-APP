@@ -35,7 +35,10 @@ fn address_is_loggable(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_loopback()
-                || matches!(v4.octets(), [192, 168, 35, _] | [192, 168, 36, _] | [169, 254, _, _])
+                || matches!(
+                    v4.octets(),
+                    [192, 168, 35, _] | [192, 168, 36, _] | [169, 254, _, _]
+                )
         }
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unicast_link_local(),
     }
@@ -167,9 +170,9 @@ pub fn mask_addresses(text: &str) -> String {
             let run = &text[start..end];
             let parts: Vec<&str> = run.split('.').collect();
             let looks_like_quad = parts.len() == 4
-                && parts
-                    .iter()
-                    .all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()));
+                && parts.iter().all(|p| {
+                    !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit())
+                });
             let octets = parts
                 .iter()
                 .map(|p| p.parse::<u8>().ok())
@@ -355,8 +358,7 @@ impl Secrets {
         if self.values.iter().any(|(s, _, _)| s == plain) {
             return;
         }
-        self.values
-            .push((plain.to_string(), kind, forms_of(plain)));
+        self.values.push((plain.to_string(), kind, forms_of(plain)));
     }
 
     /// Add several Wi-Fi and link values of one settings section at once.
@@ -535,7 +537,11 @@ fn replace_whole_word(hay: &str, word: &str, repl: &str) -> String {
             out.push_str(rest);
             break;
         };
-        let before_ok = at == 0 || !rest[..at].chars().next_back().is_some_and(char::is_alphanumeric);
+        let before_ok = at == 0
+            || !rest[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
         let after = &rest[at + word.len()..];
         let after_ok = after.chars().next().is_none_or(|c| !c.is_alphanumeric());
         out.push_str(&rest[..at]);
@@ -590,9 +596,9 @@ const SECRET_KEYS: &[&str] = &[
 
 fn key_is_secret(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    SECRET_KEYS
-        .iter()
-        .any(|s| lower == *s || lower.ends_with(&format!("_{s}")) || lower.ends_with(&format!("-{s}")))
+    SECRET_KEYS.iter().any(|s| {
+        lower == *s || lower.ends_with(&format!("_{s}")) || lower.ends_with(&format!("-{s}"))
+    })
 }
 
 /// Redacted JSON for the log. Secret keys become their shape, never their
@@ -614,7 +620,9 @@ pub fn redact_json(value: &Value, secrets: &Secrets) -> Value {
                 })
                 .collect(),
         ),
-        Value::Array(items) => Value::Array(items.iter().map(|i| redact_json(i, secrets)).collect()),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|i| redact_json(i, secrets)).collect())
+        }
         Value::String(text) => Value::String(secrets.redact_text(text)),
         other => other.clone(),
     }
@@ -888,7 +896,12 @@ impl TraceLog {
     }
 
     fn step_label(&self, number: usize) -> String {
-        let total = self.inner.planned.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let total = self
+            .inner
+            .planned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         if total >= number {
             format!("step {number}/{total}")
         } else {
@@ -1020,11 +1033,7 @@ impl TraceLog {
     pub fn state(&self, from: &str, to: &str, reason: &str) {
         self.write(
             LogLevel::Info,
-            &format!(
-                "{} state {from} -> {to}: {}",
-                self.prefix(),
-                reason
-            ),
+            &format!("{} state {from} -> {to}: {}", self.prefix(), reason),
         );
     }
 
@@ -1143,11 +1152,7 @@ impl TraceLog {
     /// are logged at the end of the attempt ([`flush_repeats`](Self::flush_repeats)).
     pub fn repeat(&self, kind: &'static str, detail: &str) {
         let due = {
-            let mut repeats = self
-                .inner
-                .repeats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut repeats = self.inner.repeats.lock().unwrap_or_else(|e| e.into_inner());
             let entry = match repeats.entries.iter_mut().find(|e| e.kind == kind) {
                 Some(entry) => entry,
                 None => {
@@ -1186,11 +1191,7 @@ impl TraceLog {
     /// logged at the end of the attempt so nothing is lost silently.
     fn flush_repeats(&self) {
         let left: Vec<(&'static str, u64)> = {
-            let mut repeats = self
-                .inner
-                .repeats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut repeats = self.inner.repeats.lock().unwrap_or_else(|e| e.into_inner());
             let left: Vec<_> = repeats
                 .entries
                 .iter()
@@ -1435,9 +1436,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn file_logger(
-        tag: &str,
-    ) -> (AppLogger, std::path::PathBuf, crate::testdirs::TempDirGuard) {
+    fn file_logger(tag: &str) -> (AppLogger, std::path::PathBuf, crate::testdirs::TempDirGuard) {
         let guard = crate::testdirs::TempDirGuard::new(&format!("trace-{tag}"));
         let path = guard.path().join("appLog.log");
         let logger = AppLogger::new_with_rotation(path.clone(), true, false);
@@ -1524,8 +1523,12 @@ mod tests {
         let as_b64 = base64::engine::general_purpose::STANDARD.encode(key_bytes);
         let mut secrets = Secrets::new();
         secrets.add(&as_b64, "comm seed");
-        assert!(!secrets.hidden_ranges(hex::encode(key_bytes).as_bytes()).is_empty());
-        assert!(!secrets.hidden_ranges(hex::encode(key_bytes).to_uppercase().as_bytes()).is_empty());
+        assert!(!secrets
+            .hidden_ranges(hex::encode(key_bytes).as_bytes())
+            .is_empty());
+        assert!(!secrets
+            .hidden_ranges(hex::encode(key_bytes).to_uppercase().as_bytes())
+            .is_empty());
         // And the other way: a secret stored as hex text, on the wire as b64.
         let mut secrets = Secrets::new();
         secrets.add(&hex::encode(key_bytes), "session key");
@@ -1538,7 +1541,10 @@ mod tests {
         let mut secrets = Secrets::new();
         secrets.add("AaBbCcDd1234", "wifi password");
         let lower = "aabbccdd1234".to_string();
-        assert!(!secrets.hidden_ranges(lower.as_bytes()).is_empty(), "hex case");
+        assert!(
+            !secrets.hidden_ranges(lower.as_bytes()).is_empty(),
+            "hex case"
+        );
         let mut with_serial = Secrets::new();
         with_serial.serial("M2X00E2ETEST01");
         assert!(
@@ -1547,7 +1553,9 @@ mod tests {
                 .is_empty(),
             "serial case"
         );
-        assert!(!with_serial.scrub("unit M2X00E2ETEST01 here").contains("M2X00E2ETEST01"));
+        assert!(!with_serial
+            .scrub("unit M2X00E2ETEST01 here")
+            .contains("M2X00E2ETEST01"));
     }
 
     #[test]
@@ -1573,7 +1581,10 @@ mod tests {
         });
         let text = read(&logger, &path);
         assert!(!text.contains(secret), "the secret leaked: {text}");
-        assert!(!text.contains(&hex::encode(secret)), "the hex form leaked: {text}");
+        assert!(
+            !text.contains(&hex::encode(secret)),
+            "the hex form leaked: {text}"
+        );
         // The bytes around the cut are still shown; nothing is hidden whole.
         assert!(text.contains("first 512 bytes hex"), "{text}");
         assert!(text.contains("total 512/617 bytes"), "{text}");
@@ -1602,7 +1613,10 @@ mod tests {
         });
         let text = read(&logger, &path);
         assert!(!text.contains(secret), "the secret leaked: {text}");
-        assert!(!text.contains(&hex::encode(secret)), "the hex form leaked: {text}");
+        assert!(
+            !text.contains(&hex::encode(secret)),
+            "the hex form leaked: {text}"
+        );
         // The bytes around the secret are still shown, as hex.
         assert!(text.contains(&"aa".repeat(8)), "{text}");
         assert!(text.contains(&"bb".repeat(8)), "{text}");
@@ -1625,7 +1639,10 @@ mod tests {
         assert!(!redacted.contains("HomeNet"), "{redacted}");
         // ...and the secret value is replaced in place, in any string.
         assert!(!redacted.contains("hunter2"), "{redacted}");
-        assert!(redacted.contains("<wifi password hidden, 14 bytes>"), "{redacted}");
+        assert!(
+            redacted.contains("<wifi password hidden, 14 bytes>"),
+            "{redacted}"
+        );
         assert!(redacted.contains("key "), "{redacted}");
         assert!(redacted.contains(" here"), "{redacted}");
         // A long blob that is no known secret is shown: only key material
@@ -1724,7 +1741,10 @@ mod tests {
         assert_eq!(mask_addresses("at ::1 now"), "at ::1 now");
         assert!(mask_addresses("fe80::a1:2b3c").contains("fe80::a1:2b3c"));
         // Times and versions are not addresses.
-        assert_eq!(mask_addresses("at 12:30:45 fw 3.1.0"), "at 12:30:45 fw 3.1.0");
+        assert_eq!(
+            mask_addresses("at 12:30:45 fw 3.1.0"),
+            "at 12:30:45 fw 3.1.0"
+        );
         // MACs still work.
         assert!(mask_addresses("84:2F:57:AB:CD:EF").contains("<mac hidden>"));
     }
@@ -1755,7 +1775,9 @@ mod tests {
         let trace = TraceLog::new(logger.clone(), TAG_LAN, 1, "test");
         trace.plan_steps(&["port probe", "session setup", "teardown"]);
         trace.step("port probe").ok_with("answered");
-        trace.step("session setup").fail("the unit never became armed");
+        trace
+            .step("session setup")
+            .fail("the unit never became armed");
         // The attempt ends with the user stopping it - the summary would be
         // Trace, but a planned step failed, so it is visible at Info.
         trace.summary(&AttemptOutcome::Ended("disconnected".into()));
@@ -1775,7 +1797,9 @@ mod tests {
         let trace = TraceLog::new(logger.clone(), TAG_LAN, 1, "test");
         trace.plan_steps(&["port probe", "session setup", "teardown"]);
         trace.step("port probe").ok_with("answered");
-        trace.step("session setup").note("not armed: no ARM requested");
+        trace
+            .step("session setup")
+            .note("not armed: no ARM requested");
         trace.step("teardown").ok_with("POPOPO sent");
         trace.summary(&AttemptOutcome::Ended("disconnected".into()));
         let text = read(&logger, &path);
@@ -1893,22 +1917,36 @@ mod tests {
         trace.summary(&AttemptOutcome::Lost(format!("gave up on {secret}")));
         let text = read(&logger, &path);
         assert!(!text.contains(secret), "a line leaked the secret: {text}");
-        assert!(!text.contains("M2X00E2ETEST01"), "a line leaked the serial: {text}");
-        assert!(!text.contains("00E2ETEST01"), "a line leaked the name: {text}");
+        assert!(
+            !text.contains("M2X00E2ETEST01"),
+            "a line leaked the serial: {text}"
+        );
+        assert!(
+            !text.contains("00E2ETEST01"),
+            "a line leaked the name: {text}"
+        );
     }
 
     #[test]
     fn the_summary_lists_planned_steps_and_chooses_the_level_by_outcome() {
         let (logger, path, _guard) = file_logger("summary");
         let trace = TraceLog::new(logger.clone(), TAG_LAN, 1, "test");
-        trace.plan_steps(&["port probe", "CurveZMQ handshake", "authentication", "teardown"]);
+        trace.plan_steps(&[
+            "port probe",
+            "CurveZMQ handshake",
+            "authentication",
+            "teardown",
+        ]);
         trace.step("port probe").ok_with("all answered");
         // The handshake and authentication never start.
         trace.summary(&AttemptOutcome::Failed("the seed probe failed".into()));
         let text = read(&logger, &path);
         // A failed attempt is visible at Info.
         assert!(text.contains("[INFO]"), "{text}");
-        assert!(text.contains("summary: failed: the seed probe failed"), "{text}");
+        assert!(
+            text.contains("summary: failed: the seed probe failed"),
+            "{text}"
+        );
         assert!(text.contains("CurveZMQ handshake"), "{text}");
         assert!(text.contains("NOT REACHED (never started)"), "{text}");
         // The NOT REACHED steps carry their plan number, never "?.".
@@ -1931,13 +1969,19 @@ mod tests {
         trace.error("authentication", "refused once", Some(4), "retrying");
         trace.summary(&AttemptOutcome::Ended("disconnected".into()));
         let text = read(&logger, &path);
-        assert!(text.contains("recovered: authentication: refused once"), "{text}");
+        assert!(
+            text.contains("recovered: authentication: refused once"),
+            "{text}"
+        );
         assert!(!text.contains("last error:"), "{text}");
 
         let trace2 = TraceLog::new(logger.clone(), TAG_LAN, 2, "test");
         trace2.error("authentication", "refused", Some(4), "giving up");
         trace2.summary(&AttemptOutcome::Lost("auth failed".into()));
         let text = read(&logger, &path);
-        assert!(text.contains("last error: authentication: refused"), "{text}");
+        assert!(
+            text.contains("last error: authentication: refused"),
+            "{text}"
+        );
     }
 }

@@ -36,7 +36,8 @@ use serde_json::{json, Value};
 /// The reason a [`Spec::pureplay_lock`] row shows while a Pureplay simulator
 /// is active — the same words the desktop field carries, so the page and the
 /// desktop never disagree about why the row is locked.
-pub const PUREPLAY_LOCK_NOTE: &str = "Locked at 1.0 for Pureplay. Use calibration to adjust distance.";
+pub const PUREPLAY_LOCK_NOTE: &str =
+    "Locked at 1.0 for Pureplay. Use calibration to adjust distance.";
 
 /// A value as the settings document stores it; read-back compares by this.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,7 +66,9 @@ pub struct Choice {
 pub enum Kind {
     Bool,
     Choice(Vec<Choice>),
-    Text { max: usize },
+    Text {
+        max: usize,
+    },
     Number {
         min: f64,
         max: f64,
@@ -79,7 +82,6 @@ pub enum Kind {
         big: bool,
     },
 }
-
 
 /// Settings numbers are stored as f32 by the driver code, and an f32 read
 /// back as f64 carries noise (`0.7` becomes `0.699999988079071`). The page
@@ -665,7 +667,12 @@ fn build() -> Vec<Spec> {
     let metrics: Vec<Choice> = crate::ui::shot_metrics::TILE_ORDER
         .iter()
         .map(|id| Choice {
-            id: serde_json::to_value(*id).unwrap_or_default().as_str().unwrap_or("?").to_string().leak(),
+            id: serde_json::to_value(*id)
+                .unwrap_or_default()
+                .as_str()
+                .unwrap_or("?")
+                .to_string()
+                .leak(),
             label: crate::ui::shot_metrics::label_of(*id),
             label_path: None,
             stored: Stored::Text(""),
@@ -1700,6 +1707,32 @@ fn build() -> Vec<Spec> {
             Some(use_native_putting),
             false,
             "0 is automatic.",
+        ),
+        spec(
+            "nativeLimitProcessingFps",
+            "/Putting/NativePutting/limit_processing_fps",
+            "Limit FPS for processing",
+            Kind::Bool,
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "Looks at no more than this many frames a second; replays keep every frame.",
+        ),
+        spec(
+            "nativeProcessingFpsLimit",
+            "/Putting/NativePutting/processing_fps_limit",
+            "Processing limit",
+            Kind::Number {
+                min: 30.0,
+                max: 240.0,
+                unit: " fps",
+            },
+            "putting",
+            None,
+            Some(use_native_putting),
+            false,
+            "Only used while the limit is on.",
         ),
         spec(
             "nativeKeepFrameRate",
@@ -3118,6 +3151,8 @@ pub static LAYOUT: [PageDef; 27] = [
                 "nativeCameraWidth",
                 "nativeCameraHeight",
                 "nativeCameraFps",
+                "nativeLimitProcessingFps",
+                "nativeProcessingFpsLimit",
                 "nativeKeepFrameRate",
                 "camPreviewWidth",
             ],
@@ -3728,10 +3763,7 @@ fn under(leaf: &str, prefix: &str) -> bool {
     }
     leaf == prefix
         || (leaf.starts_with(prefix)
-            && matches!(
-                leaf.as_bytes().get(prefix.len()),
-                Some(b'/') | Some(b'[')
-            ))
+            && matches!(leaf.as_bytes().get(prefix.len()), Some(b'/') | Some(b'[')))
 }
 
 /// The read model: the sections with their rows, generated from the table.
@@ -3755,13 +3787,20 @@ pub fn read_rows(
             .pointer_mut("/ApplicationSettings")
             .and_then(Value::as_object_mut)
         {
-            let channel = settings.application_settings.effective_update_channel().name();
+            let channel = settings
+                .application_settings
+                .effective_update_channel()
+                .name();
             section.insert("UpdateChannel".to_string(), json!(channel));
         }
     }
     let mut out: Vec<dto::SectionDto> = Vec::new();
     for (id, title) in SECTIONS {
-        let title = if id == "monitor" { monitor_title.to_string() } else { title.to_string() };
+        let title = if id == "monitor" {
+            monitor_title.to_string()
+        } else {
+            title.to_string()
+        };
         let mut fields = Vec::new();
         for spec in specs() {
             if spec.section != id {
@@ -3776,11 +3815,7 @@ pub fn read_rows(
             fields.push(row(spec, &document, secure, pureplay_active));
         }
         if !fields.is_empty() {
-            out.push(dto::SectionDto {
-                id,
-                title,
-                fields,
-            });
+            out.push(dto::SectionDto { id, title, fields });
         }
     }
     out
@@ -3791,7 +3826,9 @@ pub fn read_rows(
 /// shows its value at all; a Pureplay-locked row shows the lock's reason
 /// while a Pureplay simulator is active.
 fn row(spec: &Spec, document: &Value, secure: bool, pureplay_active: bool) -> FieldDto {
-    let leaf = read_path(document, spec.path).cloned().unwrap_or(Value::Null);
+    let leaf = read_path(document, spec.path)
+        .cloned()
+        .unwrap_or(Value::Null);
     let (kind, value) = match &spec.kind {
         Kind::Bool => (
             FieldKind::Bool,
@@ -3827,7 +3864,10 @@ fn row(spec: &Spec, document: &Value, secure: bool, pureplay_active: bool) -> Fi
         ),
     };
     let (options, unit) = match &spec.kind {
-        Kind::Choice(allowed) | Kind::ValueList { options: allowed, .. } => (
+        Kind::Choice(allowed)
+        | Kind::ValueList {
+            options: allowed, ..
+        } => (
             allowed
                 .iter()
                 .map(|choice| option_dto(choice, document))
@@ -3959,18 +3999,20 @@ fn list_view(leaf: &Value, big: bool, options: &[Choice]) -> Vec<ListEntryDto> {
 
 /// The restore default of one row: its value in the default document.
 fn default_row(spec: &Spec) -> Option<FieldValue> {
-    let leaf = read_path(default_document(), spec.path).cloned().unwrap_or(Value::Null);
+    let leaf = read_path(default_document(), spec.path)
+        .cloned()
+        .unwrap_or(Value::Null);
     match &spec.kind {
         Kind::Bool => Some(FieldValue::Bool(leaf.as_bool().unwrap_or(false))),
         Kind::Choice(allowed) => {
             let id = choice_view(allowed, &leaf);
             Some(FieldValue::Text(id.unwrap_or_default()))
         }
-        Kind::Number { .. } => Some(FieldValue::Number(round_value(leaf.as_f64().unwrap_or_default()))),
+        Kind::Number { .. } => Some(FieldValue::Number(round_value(
+            leaf.as_f64().unwrap_or_default(),
+        ))),
         Kind::Text { .. } => Some(FieldValue::Text(leaf.as_str().unwrap_or("").to_string())),
-        Kind::ValueList { options, big } => {
-            Some(FieldValue::List(list_view(&leaf, *big, options)))
-        }
+        Kind::ValueList { options, big } => Some(FieldValue::List(list_view(&leaf, *big, options))),
     }
 }
 
@@ -4265,8 +4307,7 @@ mod tests {
         match spec {
             None => true,
             Some(spec) => {
-                (spec.monitor.is_none()
-                    || spec.monitor == Some(settings.monitors.active_monitor))
+                (spec.monitor.is_none() || spec.monitor == Some(settings.monitors.active_monitor))
                     && spec.when.is_none_or(|when| when(settings))
             }
         }
@@ -4359,10 +4400,7 @@ mod tests {
         collect_leaves("", &document, &mut leaves);
         for (prefix, reason) in EXCLUDED {
             assert!(
-                matches!(
-                    *reason,
-                    R_PATH | R_WEB | R_DRIVER | R_SECRET | R_PC
-                ),
+                matches!(*reason, R_PATH | R_WEB | R_DRIVER | R_SECRET | R_PC),
                 "{prefix} is excluded for {reason:?}, which is not one of the five"
             );
             let covered: Vec<&String> = leaves.iter().filter(|leaf| under(leaf, prefix)).collect();
@@ -4412,7 +4450,8 @@ mod tests {
         for leaf in &leaves {
             if let Some(spec) = specs().iter().find(|spec| under(leaf, spec.path)) {
                 println!("{leaf} | yes | {} ({})", spec.id, spec.section);
-            } else if let Some((_, reason)) = EXCLUDED.iter().find(|(prefix, _)| under(leaf, prefix))
+            } else if let Some((_, reason)) =
+                EXCLUDED.iter().find(|(prefix, _)| under(leaf, prefix))
             {
                 println!("{leaf} | no | {reason}");
             } else {
@@ -4464,15 +4503,20 @@ mod tests {
         settings.open_connect.gs_pro_exe = "/secret/gspro.exe".into();
         // A remembered path for a choice: the page shows neither this nor
         // the key it lives under.
-        settings.open_connect.simulator_slots.gs_pro =
-            Some(crate::settings::RememberedSimulator {
-                exe: "/secret/remembered.exe".into(),
-                port: 4711,
-            });
+        settings.open_connect.simulator_slots.gs_pro = Some(crate::settings::RememberedSimulator {
+            exe: "/secret/remembered.exe".into(),
+            port: 4711,
+        });
         settings.launch_monitor.custom_export_path = "/secret/export".into();
         settings.putting.exe_path = "/secret/ball_tracking.exe".into();
 
-        let sections = read_rows(&settings, LaunchMonitorKind::Mlm2Pro, "MLM2PRO", false, false);
+        let sections = read_rows(
+            &settings,
+            LaunchMonitorKind::Mlm2Pro,
+            "MLM2PRO",
+            false,
+            false,
+        );
         let serialized = serde_json::to_string(&sections).unwrap();
         for secret in [
             "SECRETSSID",
@@ -4508,7 +4552,10 @@ mod tests {
 
     #[test]
     fn writes_are_validated_against_the_row() {
-        let spec = specs().iter().find(|spec| spec.id == "mlm2xproBarometer").unwrap();
+        let spec = specs()
+            .iter()
+            .find(|spec| spec.id == "mlm2xproBarometer")
+            .unwrap();
         let ok = ActionValue {
             text: None,
             bool: None,
@@ -4548,7 +4595,10 @@ mod tests {
             number: None,
             list: None,
         };
-        assert!(validate(choice, &nonsense).is_err(), "an unknown one is not");
+        assert!(
+            validate(choice, &nonsense).is_err(),
+            "an unknown one is not"
+        );
         let gspro = ActionValue {
             text: Some("gspro".into()),
             bool: None,
@@ -4558,7 +4608,10 @@ mod tests {
         assert_eq!(validate(choice, &gspro).unwrap(), json!("GsPro"));
 
         // The value lists take known ids in order, once each.
-        let list_spec = specs().iter().find(|spec| spec.id == "lastShotValues").unwrap();
+        let list_spec = specs()
+            .iter()
+            .find(|spec| spec.id == "lastShotValues")
+            .unwrap();
         let two = ActionValue {
             text: None,
             bool: None,
@@ -4626,7 +4679,11 @@ mod tests {
         let kind = LaunchMonitorKind::Mlm2Pro;
         let rows = read_rows(&settings, kind, "MLM2PRO", true, false);
         let monitor = rows.iter().find(|section| section.id == "monitor").unwrap();
-        let ids: Vec<&str> = monitor.fields.iter().map(|field| field.id.as_str()).collect();
+        let ids: Vec<&str> = monitor
+            .fields
+            .iter()
+            .map(|field| field.id.as_str())
+            .collect();
         assert!(ids.contains(&"mlm2proBall"));
         assert!(
             !ids.contains(&"mlm2proTracking"),
@@ -4702,16 +4759,20 @@ mod tests {
         assert_eq!(err.message, PUREPLAY_LOCK_NOTE);
 
         // The lock never changes the saved value.
-        assert!(
-            (settings.putting.native_putting.speed_multiplier - 1.0).abs() < f32::EPSILON
-        );
+        assert!((settings.putting.native_putting.speed_multiplier - 1.0).abs() < f32::EPSILON);
     }
 
     /// The restore defaults come from the default document and match the row
     /// kinds; the value lists carry the default picks.
     #[test]
     fn restore_defaults_are_the_default_document() {
-        let sections = read_rows(&AppSettings::default(), LaunchMonitorKind::Mlm2Pro, "M", true, false);
+        let sections = read_rows(
+            &AppSettings::default(),
+            LaunchMonitorKind::Mlm2Pro,
+            "M",
+            true,
+            false,
+        );
         let field = sections
             .iter()
             .flat_map(|section| section.fields.iter())
@@ -4778,7 +4839,10 @@ mod tests {
             Some(FieldValue::Text("Preview".into()))
         );
         // The choices are the two channels, and the write takes their names.
-        let spec = specs().iter().find(|spec| spec.id == "updateChannel").unwrap();
+        let spec = specs()
+            .iter()
+            .find(|spec| spec.id == "updateChannel")
+            .unwrap();
         let ids: Vec<&str> = match &spec.kind {
             Kind::Choice(choices) => choices.iter().map(|choice| choice.id).collect(),
             other => panic!("not a choice: {other:?}"),
@@ -4796,15 +4860,16 @@ mod tests {
     #[test]
     fn the_putting_section_and_page_are_named_webcam_putting() {
         assert_eq!(
-            SECTIONS.iter().find(|(id, _)| *id == "putting").map(|(_, t)| *t),
+            SECTIONS
+                .iter()
+                .find(|(id, _)| *id == "putting")
+                .map(|(_, t)| *t),
             Some("Webcam Putting")
         );
         let page = layout().iter().find(|p| p.id == "putting").unwrap();
         assert_eq!(page.title, "Webcam Putting");
-        assert!(
-            specs().iter().any(|s| s.id == "mlm2xproTracking"
-                && s.path == "/Monitors/Mlm2xPro/TrackingMode"
-                && s.monitor == Some(LaunchMonitorKind::Mlm2xPro))
-        );
+        assert!(specs().iter().any(|s| s.id == "mlm2xproTracking"
+            && s.path == "/Monitors/Mlm2xPro/TrackingMode"
+            && s.monitor == Some(LaunchMonitorKind::Mlm2xPro)));
     }
 }

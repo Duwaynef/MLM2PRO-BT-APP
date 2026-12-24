@@ -44,9 +44,9 @@ async fn bounded_step<T>(
     allowance: Duration,
     step: impl Future<Output = crate::launch_monitor::mlm2pro::bootstrap::Result<T>>,
 ) -> crate::launch_monitor::mlm2pro::bootstrap::Result<T> {
-    tokio::time::timeout(allowance, step)
-        .await
-        .unwrap_or(Err(crate::launch_monitor::mlm2pro::bootstrap::BootstrapError::Timeout))
+    tokio::time::timeout(allowance, step).await.unwrap_or(Err(
+        crate::launch_monitor::mlm2pro::bootstrap::BootstrapError::Timeout,
+    ))
 }
 
 /// Clears the tracked handover [`AbortHandle`] when the spawned handover task
@@ -111,7 +111,10 @@ impl NativeWifiManager {
     ) -> bool {
         if self.is_cancelled() {
             self.diag_log(|| {
-                format!("{} [diag]: disconnect in progress; skipping handover to {ip}", flavor.label())
+                format!(
+                    "{} [diag]: disconnect in progress; skipping handover to {ip}",
+                    flavor.label()
+                )
             });
             return false;
         }
@@ -236,8 +239,7 @@ impl NativeWifiManager {
     ) -> bool {
         let started = tokio::time::Instant::now();
         let serial = self.connected_serial_snapshot();
-        let mut cached_creds: Option<crate::launch_monitor::mlm2pro::bootstrap::LinkProfile> =
-            None;
+        let mut cached_creds: Option<crate::launch_monitor::mlm2pro::bootstrap::LinkProfile> = None;
 
         // Probe the CurveZMQ ZMTP key-bootstrap port first (requires only IP,
         // no serial or profile). Success identifies a FW 4.x device.
@@ -332,7 +334,10 @@ impl NativeWifiManager {
                 // Opportunistic CoAP /cert + /dh upload using the 44-char Base64
                 // bootstrap `commKey` (not the CurveZMQ Z85 pubkey).
                 if let Some(creds) = cached_creds.as_mut() {
-                    if !creds.comm_seed.is_empty() && !creds.exchange_blob.is_empty() && !creds.coap_sent {
+                    if !creds.comm_seed.is_empty()
+                        && !creds.exchange_blob.is_empty()
+                        && !creds.coap_sent
+                    {
                         match crate::launch_monitor::mlm2pro::bootstrap::peer_id() {
                             Ok(pid) => {
                                 match bounded_step(
@@ -520,8 +525,8 @@ impl NativeWifiManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch_monitor::mlm2pro::curvezmq::zmtp::{self, ZmtpStream};
     use crate::launch_monitor::mlm2pro::bootstrap::LinkProfile;
+    use crate::launch_monitor::mlm2pro::curvezmq::zmtp::{self, ZmtpStream};
     use crate::state::SharedContext;
     use crypto_box::SecretKey;
     use tokio::net::{TcpListener, UdpSocket};
@@ -548,8 +553,7 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_link_profile_fetch_gives_up_at_its_cap() {
-        let step =
-            bounded_step::<LinkProfile>(Duration::from_millis(30), std::future::pending());
+        let step = bounded_step::<LinkProfile>(Duration::from_millis(30), std::future::pending());
         let res = tokio::time::timeout(Duration::from_secs(2), step)
             .await
             .expect("a stalled fetch must be abandoned at its cap");

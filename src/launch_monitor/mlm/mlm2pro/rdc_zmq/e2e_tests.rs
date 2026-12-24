@@ -24,12 +24,12 @@ use serde_json::{json, Value};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use crate::launch_monitor::mlm2pro::bootstrap::{self, LinkProfile};
 use crate::launch_monitor::mlm2pro::curvezmq::tests::{
-    accept_curve_handshake, unseal_server_message, read_frame_raw, send_message,
+    accept_curve_handshake, read_frame_raw, send_message, unseal_server_message,
 };
 use crate::launch_monitor::mlm2pro::curvezmq::zmtp::ZMTP_FLAG_COMMAND;
 use crate::launch_monitor::mlm2pro::curvezmq::{z85_encode, BOX_PREFIX_MSG_CLIENT};
-use crate::launch_monitor::mlm2pro::bootstrap::{self, LinkProfile};
 use crate::measurement::{round1, MS_TO_MPH};
 use crate::state::{BackendCommand, SharedContext};
 
@@ -350,8 +350,7 @@ async fn run_coap_mock(socket: UdpSocket, log: Arc<Mutex<Vec<String>>>) {
 /// The guard and the path together: the guard removes the folder when the
 /// test drops it, panics included.
 fn temp_dir(tag: &str) -> (crate::testdirs::TempDirGuard, std::path::PathBuf) {
-    let temp_guard =
-        crate::testdirs::TempDirGuard::new(&format!("rdc-e2e-{tag}"));
+    let temp_guard = crate::testdirs::TempDirGuard::new(&format!("rdc-e2e-{tag}"));
     let dir = temp_guard.path().to_path_buf();
     std::fs::create_dir_all(&dir).expect("create temp dir");
     (temp_guard, dir)
@@ -1187,7 +1186,6 @@ async fn tc_e2e09_session_stays_disarmed_until_asked_to_arm() {
         h.client.disconnect_and_wait(Duration::from_secs(30)).await;
         h.cleanup();
     }
-
 }
 
 /// The ball the user plays rides in every `SetSessionInfo` (`10008`), and
@@ -1198,8 +1196,8 @@ async fn tc_e2e09_session_stays_disarmed_until_asked_to_arm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tc_e2e13_session_info_carries_the_ball() {
     use crate::launch_monitor::mlm2pro::monitor::SessionSyncGate;
-    use crate::launch_monitor::mlm2pro::settings::BallType;
     use crate::launch_monitor::mlm2pro::rdc_zmq::{DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C};
+    use crate::launch_monitor::mlm2pro::settings::BallType;
 
     let h = Harness::new("ball", ScriptOpts::default()).await;
     h.connect().await;
@@ -1229,7 +1227,9 @@ async fn tc_e2e13_session_info_carries_the_ball() {
     .await;
 
     // A settings change unrelated to the ball or the hand sends nothing.
-    h.client.ctx.update_settings(|s| s.putting.putting_port = 1234);
+    h.client
+        .ctx
+        .update_settings(|s| s.putting.putting_port = 1234);
     assert!(!gate.should_sync(BallType::default(), "RH"));
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
@@ -1239,9 +1239,9 @@ async fn tc_e2e13_session_info_carries_the_ball() {
     );
 
     // A ball change reaches the unit through exactly one SetSessionInfo.
-    h.client.ctx.update_settings(|s| {
-        s.monitors.mlm2pro.ball_type = BallType::Premium
-    });
+    h.client
+        .ctx
+        .update_settings(|s| s.monitors.mlm2pro.ball_type = BallType::Premium);
     assert!(gate.should_sync(BallType::Premium, "RH"));
     h.client
         .sync_session_info(0, DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C, 1);
@@ -1275,17 +1275,15 @@ async fn tc_e2e13_session_info_carries_the_ball() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tc_e2e14_ball_change_during_setup_reaches_the_unit() {
     use crate::launch_monitor::mlm2pro::monitor::SessionSyncGate;
+    use crate::launch_monitor::mlm2pro::rdc_zmq::{DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C};
     use crate::launch_monitor::mlm2pro::settings::BallType;
-    use crate::launch_monitor::mlm2pro::rdc_zmq::{
-        DEFAULT_BAROMETER_HPA, DEFAULT_TEMPERATURE_C,
-    };
 
     let h = Harness::new("ball-setup", ScriptOpts::default()).await;
     h.connect().await;
     // The change lands while the chain is still starting, not Ready yet.
-    h.client.ctx.update_settings(|s| {
-        s.monitors.mlm2pro.ball_type = BallType::Premium
-    });
+    h.client
+        .ctx
+        .update_settings(|s| s.monitors.mlm2pro.ball_type = BallType::Premium);
     let mut gate = SessionSyncGate::default();
     assert!(gate.should_sync(BallType::Premium, "RH"));
     h.client

@@ -24,13 +24,7 @@ pub enum PackMode {
 /// widths proportional to their aspects side by side, or equal widths and
 /// heights proportional stacked. The block is centred in `area`; a clip whose
 /// texture is not known yet counts as 16:9. The gap is between the tiles.
-pub fn pack_two(
-    area: egui::Rect,
-    a1: f32,
-    a2: f32,
-    gap: f32,
-    mode: PackMode,
-) -> [egui::Rect; 2] {
+pub fn pack_two(area: egui::Rect, a1: f32, a2: f32, gap: f32, mode: PackMode) -> [egui::Rect; 2] {
     let (a1, a2) = (aspect_or(a1), aspect_or(a2));
     match mode {
         PackMode::SideBySide => {
@@ -38,10 +32,7 @@ pub fn pack_two(
             // area; h is the larger value that still does. The area wins
             // over any floor: a tile that leaves the area would cover
             // whatever sits next to it.
-            let h = area
-                .height()
-                .min((area.width() - gap) / (a1 + a2))
-                .max(1.0);
+            let h = area.height().min((area.width() - gap) / (a1 + a2)).max(1.0);
             let w1 = h * a1;
             let w2 = h * a2;
             let total_w = w1 + w2 + gap;
@@ -73,7 +64,11 @@ pub fn pack_two(
 }
 
 fn aspect_or(a: f32) -> f32 {
-    if a.is_finite() && a > 0.0 { a } else { 16.0 / 9.0 }
+    if a.is_finite() && a > 0.0 {
+        a
+    } else {
+        16.0 / 9.0
+    }
 }
 
 /// The orientation whose packed content fills `area` better: the side-by-side
@@ -201,7 +196,10 @@ pub fn paint_tile(
     // theme and contrast level paints the tile the way the page does.
     let palette = theme::Palette::of(ui.ctx());
     ui.painter().rect_filled(rect, 6.0, palette.surface);
-    if tex.as_ref().is_none_or(|t| t.size()[0] == 0 || t.size()[1] == 0) {
+    if tex
+        .as_ref()
+        .is_none_or(|t| t.size()[0] == 0 || t.size()[1] == 0)
+    {
         // An empty or still-loading tile keeps a soft, theme-aware frame:
         // the space it holds reads as video space before the first picture.
         ui.painter().rect_stroke(
@@ -275,10 +273,15 @@ mod tests {
     fn the_orientation_follows_the_window_shape() {
         let wide = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 400.0));
         let tall = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 1600.0));
-        assert_eq!(pick_pack_mode(wide, 16.0 / 9.0, 16.0 / 9.0), PackMode::SideBySide);
-        assert_eq!(pick_pack_mode(tall, 16.0 / 9.0, 16.0 / 9.0), PackMode::Stacked);
+        assert_eq!(
+            pick_pack_mode(wide, 16.0 / 9.0, 16.0 / 9.0),
+            PackMode::SideBySide
+        );
+        assert_eq!(
+            pick_pack_mode(tall, 16.0 / 9.0, 16.0 / 9.0),
+            PackMode::Stacked
+        );
     }
-
 
     #[test]
     fn fit_aspect_inside_preserves_aspect_and_centres() {

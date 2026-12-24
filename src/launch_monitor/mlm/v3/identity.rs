@@ -16,8 +16,8 @@
 //! [`V3Identity`] is the one place that tells the engine which driver's
 //! settings it reads and writes.
 
-use super::mode::ConnectionMode;
 use super::ball::BallType;
+use super::mode::ConnectionMode;
 use crate::launch_monitor::mlm::auto;
 use crate::launch_monitor::mlm::profile::LinkProfile;
 use crate::launch_monitor::mlm2pro::settings::BallType as ProBallType;
@@ -340,7 +340,11 @@ mod tests {
             coap_sent: true,
             ..LinkProfile::default()
         };
-        s.monitors.mlm2pro.native_wifi.link_cache.insert("S1".into(), profile.clone());
+        s.monitors
+            .mlm2pro
+            .native_wifi
+            .link_cache
+            .insert("S1".into(), profile.clone());
         s.monitors.mlm2xpro.link_cache.insert(
             "S1".into(),
             LinkProfile {
@@ -352,8 +356,15 @@ mod tests {
         let pro = V3Identity::Mlm2Pro;
         assert_eq!(pro.mode(&s), ConnectionMode::Wifi, "Wi-Fi stays Wi-Fi");
         assert_eq!(pro.ball_type(&s), BallType::TitleistProV1X);
-        assert_eq!(pro.link_cache(&s).get("S1"), Some(&profile), "the licence the unit holds");
-        assert_eq!(pro.brand("The MLM2XPRO answered nothing"), "The MLM2PRO answered nothing");
+        assert_eq!(
+            pro.link_cache(&s).get("S1"),
+            Some(&profile),
+            "the licence the unit holds"
+        );
+        assert_eq!(
+            pro.brand("The MLM2XPRO answered nothing"),
+            "The MLM2PRO answered nothing"
+        );
         assert!(pro.name_filter(&s).is_empty());
 
         // Each identity reads its own per-device settings; MLM2PRO defaults
@@ -363,9 +374,20 @@ mod tests {
         s.monitors.mlm2xpro.send_club_selection = false;
         s.monitors.mlm2xpro.barometer = 990.0;
         s.monitors.mlm2xpro.temperature = 5.0;
-        assert_eq!(pro.sleep_seconds(&s), (0, 0), "MLM2PRO default keeps the unit's own times");
-        assert!(pro.send_club_selection(&s), "MLM2PRO default sends club selection");
-        assert_eq!(pro.air(&s), (1013.25, 21.0), "MLM2PRO default matches V2 air");
+        assert_eq!(
+            pro.sleep_seconds(&s),
+            (0, 0),
+            "MLM2PRO default keeps the unit's own times"
+        );
+        assert!(
+            pro.send_club_selection(&s),
+            "MLM2PRO default sends club selection"
+        );
+        assert_eq!(
+            pro.air(&s),
+            (1013.25, 21.0),
+            "MLM2PRO default matches V2 air"
+        );
         assert_eq!(pro.clip_prefix(), "mlm2pro-shot-");
 
         // Changing MLM2PRO's own keys reaches MLM2PRO without affecting MLM2XPRO.
@@ -384,7 +406,10 @@ mod tests {
         assert_eq!(xpro.air(&s), (990.0, 5.0));
         assert_eq!(xpro.clip_prefix(), "mlm2xpro-shot-");
         assert_eq!(xpro.mode(&s), ConnectionMode::Bluetooth);
-        assert_eq!(xpro.link_cache(&s).get("S1").map(|p| p.comm_seed.as_str()), Some("xpro"));
+        assert_eq!(
+            xpro.link_cache(&s).get("S1").map(|p| p.comm_seed.as_str()),
+            Some("xpro")
+        );
         assert_eq!(xpro.brand("MLM2XPRO: x"), "MLM2XPRO: x");
     }
 
@@ -397,7 +422,11 @@ mod tests {
             coap_sent: true,
             ..LinkProfile::default()
         };
-        s.monitors.mlm2pro.native_wifi.link_cache.insert("S1".into(), held.clone());
+        s.monitors
+            .mlm2pro
+            .native_wifi
+            .link_cache
+            .insert("S1".into(), held.clone());
         let again = LinkProfile {
             coap_sent: false,
             last_known_ip: "10.0.0.2".into(),
@@ -414,7 +443,10 @@ mod tests {
         };
         V3Identity::Mlm2Pro.save_profile(&mut s, "S1", fresh);
         assert!(!s.monitors.mlm2pro.native_wifi.link_cache["S1"].coap_sent);
-        assert!(s.monitors.mlm2xpro.link_cache.is_empty(), "the MLM2XPRO cache is untouched");
+        assert!(
+            s.monitors.mlm2xpro.link_cache.is_empty(),
+            "the MLM2XPRO cache is untouched"
+        );
     }
 
     #[test]

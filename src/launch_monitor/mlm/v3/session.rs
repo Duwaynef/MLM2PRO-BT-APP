@@ -69,7 +69,11 @@ pub enum Output {
     BallReady(bool),
     /// A shot, with the club data that was there when it went out, and how
     /// long after the unit's shot event it went out (the send log).
-    Shot(Box<ShotParameters>, Option<ClubParameters>, std::time::Duration),
+    Shot(
+        Box<ShotParameters>,
+        Option<ClubParameters>,
+        std::time::Duration,
+    ),
     /// Club data that arrived for a shot already sent (no club wait): the
     /// driver updates the stored shot with it; the simulator hears nothing.
     LateClub(ClubParameters),
@@ -147,8 +151,7 @@ pub const BLE_AUTH_NOTICE: &str = "This launch monitor only signs in over Blueto
 /// Why the Bluetooth attempt ends with [`BLE_AUTH_NOTICE`]: the link task
 /// closes the connection and the driver's reconnect takes over, the way the
 /// LAN ends an attempt whose last auth form was refused (`Flow::Stop`).
-pub const BLE_AUTH_ENDED: &str =
-    "the Bluetooth sign-in ended without the unit taking a form";
+pub const BLE_AUTH_ENDED: &str = "the Bluetooth sign-in ended without the unit taking a form";
 
 struct Pending {
     command: Command,
@@ -397,21 +400,16 @@ impl Session {
     #[cfg(test)]
     pub fn camera_waits_for(&self) -> Option<bool> {
         self.cameras.iter().find_map(|(command, id)| {
-            (*command == Command::StartCameraStream
-                && !self.camera_allowed(*command, *id))
-            .then_some(*id == CAMERA_ARMED)
+            (*command == Command::StartCameraStream && !self.camera_allowed(*command, *id))
+                .then_some(*id == CAMERA_ARMED)
         })
     }
 
     /// The first camera command the arm state allows, taken off the queue.
     fn next_camera_command(&mut self) -> Option<(Command, Value)> {
-        let index = self
-            .cameras
-            .iter()
-            .position(|(command, id)| {
-                self.camera_allowed(*command, *id)
-                    && camera_session_ready(*command, self.in_session)
-            })?;
+        let index = self.cameras.iter().position(|(command, id)| {
+            self.camera_allowed(*command, *id) && camera_session_ready(*command, self.in_session)
+        })?;
         let (command, id) = self.cameras.remove(index)?;
         Some((command, json!({ "CameraId": id })))
     }
@@ -564,7 +562,11 @@ impl Session {
     /// in flight is left alone: were the unit to confirm it, the desired
     /// unarmed state walks it back to disarmed again.
     pub fn cancel_pending_arm(&mut self) {
-        if self.retry.as_ref().is_some_and(|r| r.command == Command::Arm) {
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|r| r.command == Command::Arm)
+        {
             self.retry = None;
         }
         self.arm_after = None;
@@ -774,7 +776,10 @@ impl Session {
     fn finish(&mut self, pending: &Pending, error: Option<i32>, now: Instant) {
         let ok = error.is_none();
         if let Some(code) = error.filter(|_| {
-            !matches!(pending.command, Command::ApiAuthenticate | Command::EndSession)
+            !matches!(
+                pending.command,
+                Command::ApiAuthenticate | Command::EndSession
+            )
         }) {
             self.last_failed = Some((pending.command, code));
         }
@@ -916,7 +921,10 @@ impl Session {
                     // tells "not allowed in current state" (retried) from a
                     // real refusal.
                     if unit_message.trim().is_empty() {
-                        format!("The camera did not start: {} (code {code})", protocol::error_text(code))
+                        format!(
+                            "The camera did not start: {} (code {code})",
+                            protocol::error_text(code)
+                        )
                     } else {
                         format!(
                             "The camera did not start: {} (code {code}) - {}",
@@ -1020,7 +1028,8 @@ impl Session {
         }
         if info.is_older_than_v3() {
             out.push(Output::Unusable(
-                "This does not seem to be an MLM2XPRO. Select the MLM2PRO in Settings instead.".to_string(),
+                "This does not seem to be an MLM2XPRO. Select the MLM2PRO in Settings instead."
+                    .to_string(),
             ));
         }
         out.push(Output::Device(info));
@@ -1131,7 +1140,9 @@ impl Session {
             event::RTSP_STREAM_STARTED => out.push(Output::CameraStarted(data)),
             event::RTSP_STREAM_STOPPED => match camera_id_of(&data) {
                 Some(camera) => out.push(Output::CameraStopped(camera)),
-                None => out.push(Output::Log(format!("camera stop without a camera id: {data}"))),
+                None => out.push(Output::Log(format!(
+                    "camera stop without a camera id: {data}"
+                ))),
             },
             event::LOW_BATTERY => out.push(notice("The launch monitor's battery is low.")),
             event::CRITICAL_BATTERY => {
@@ -1215,7 +1226,9 @@ impl Session {
                 pending.command.name()
             )));
             if pending.command == Command::Arm && !self.armed {
-                out.push(notice("The launch monitor did not get ready. Click ARM to try again."));
+                out.push(notice(
+                    "The launch monitor did not get ready. Click ARM to try again.",
+                ));
             }
             self.finish(&pending, Some(-1), now);
             // A silent 6000 never skips 4029 (SetPartnerId): 10001 on a
@@ -1413,7 +1426,10 @@ mod tests {
         for body in seen.values() {
             let ts = body["TS"].as_str().expect("a TS");
             // dd-MM-yyyy-HH-mm-ss
-            assert!(chrono::NaiveDateTime::parse_from_str(ts, "%d-%m-%Y-%H-%M-%S").is_ok(), "{ts}");
+            assert!(
+                chrono::NaiveDateTime::parse_from_str(ts, "%d-%m-%Y-%H-%M-%S").is_ok(),
+                "{ts}"
+            );
         }
     }
 
@@ -1499,9 +1515,9 @@ mod tests {
                 };
             }
             assert!(
-                outputs
-                    .iter()
-                    .any(|o| matches!(o, Output::NotSignedIn(Command::SetSessionInfo, c) if *c == code)),
+                outputs.iter().any(
+                    |o| matches!(o, Output::NotSignedIn(Command::SetSessionInfo, c) if *c == code)
+                ),
                 "{outputs:?}"
             );
         }
@@ -1572,7 +1588,11 @@ mod tests {
         // The session path starts with exactly these three, then CheckBattery.
         let session = super::Session::new(desired(), Some("pid".to_string()));
         assert_eq!(
-            session.handshake.iter().map(|(c, _)| c.id()).collect::<Vec<_>>(),
+            session
+                .handshake
+                .iter()
+                .map(|(c, _)| c.id())
+                .collect::<Vec<_>>(),
             [6000, 4029, 10026, 10007]
         );
     }
@@ -1609,14 +1629,17 @@ mod tests {
         // The unit's real reply shape: CommandNumber 0, CommandID 6000, code 0.
         let outputs = talk.receive(&fixtures::result_with_id(0, 6000, 0, Value::Null));
         assert!(
-            !outputs
-                .iter()
-                .any(|o| matches!(o, Output::Log(line) if line.contains("answer to another command"))),
+            !outputs.iter().any(
+                |o| matches!(o, Output::Log(line) if line.contains("answer to another command"))
+            ),
             "the unit's own time answer was discarded: {outputs:?}"
         );
         // The handshake moved on: SetPartnerId is next.
         let next = talk.sent();
-        assert!(next.is_some(), "the handshake did not advance past SetDeviceTime");
+        assert!(
+            next.is_some(),
+            "the handshake did not advance past SetDeviceTime"
+        );
         assert_eq!(next.unwrap()["CommandID"], 4029);
     }
 
@@ -1630,12 +1653,15 @@ mod tests {
         // CommandNumber 0 but CommandID 10026: not this command's answer.
         let outputs = talk.receive(&fixtures::result_with_id(0, 10026, 0, Value::Null));
         assert!(
-            outputs
-                .iter()
-                .any(|o| matches!(o, Output::Log(line) if line.contains("answer to another command"))),
+            outputs.iter().any(
+                |o| matches!(o, Output::Log(line) if line.contains("answer to another command"))
+            ),
             "a foreign zero-numbered answer was accepted: {outputs:?}"
         );
-        assert!(talk.sent().is_none(), "the session moved on without its answer");
+        assert!(
+            talk.sent().is_none(),
+            "the session moved on without its answer"
+        );
     }
 
     #[test]
@@ -1675,7 +1701,11 @@ mod tests {
             .iter()
             .map(|m| serde_json::from_slice::<Value>(m).unwrap()["CommandID"].clone())
             .collect();
-        assert_eq!(ids, [json!(10005), json!(10003)], "disarm first, then the session ends");
+        assert_eq!(
+            ids,
+            [json!(10005), json!(10003)],
+            "disarm first, then the session ends"
+        );
 
         wanted.armed = false;
         talk.session.set_desired(wanted);
@@ -1705,7 +1735,9 @@ mod tests {
         assert!(talk.sent().is_none(), "no disarm again at once");
 
         talk.wait(DISARM_RETRY_WAIT.as_millis() as u64);
-        let again = talk.sent().expect("the disarm is asked again after the pause");
+        let again = talk
+            .sent()
+            .expect("the disarm is asked again after the pause");
         assert_eq!(again["CommandID"], 10005);
         talk.answer(&again, -1, Value::Null);
         assert!(talk.session.is_armed());
@@ -1738,7 +1770,11 @@ mod tests {
     fn a_refused_command_is_recorded_for_the_trace() {
         let mut talk = Talk::new(desired());
         talk.run();
-        assert_eq!(talk.session.last_failed(), None, "successes are no failures");
+        assert_eq!(
+            talk.session.last_failed(),
+            None,
+            "successes are no failures"
+        );
 
         let mut wanted = desired();
         wanted.armed = true;
@@ -1899,9 +1935,7 @@ mod tests {
         );
         // Not fatal: no activation notice, and the session setup follows.
         assert!(
-            !outputs
-                .iter()
-                .any(|o| matches!(o, Output::Notice(_))),
+            !outputs.iter().any(|o| matches!(o, Output::Notice(_))),
             "an auth refusal is not an activation notice: {outputs:?}"
         );
         let next = talk.sent().expect("the handshake moved on");
@@ -1981,9 +2015,7 @@ mod tests {
         talk.now += Duration::from_secs(5);
         let outputs = talk.session.tick(talk.now);
         assert!(
-            outputs
-                .iter()
-                .any(|o| matches!(o, Output::AuthTimedOut)),
+            outputs.iter().any(|o| matches!(o, Output::AuthTimedOut)),
             "the wait ends 15 s after the last packet: {outputs:?}"
         );
     }
@@ -2070,16 +2102,19 @@ mod tests {
             "the refusal reports its verdict: {outputs:?}"
         );
         assert!(
-            outputs.iter().any(
-                |o| matches!(o, Output::Log(t) if t.contains("trying the second form"))
-            ),
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Log(t) if t.contains("trying the second form"))),
             "the refusal moves the walk on: {outputs:?}"
         );
         // The second form goes out next — before any session setup.
         let second = talk.sent().expect("the next form follows");
         assert_eq!(second["CommandID"], 10001);
         assert_eq!(second["CommandNumber"], 6, "the numbering carries on");
-        assert_eq!(second["Data"], json!({"PartnerId": "p", "ApiKey": "a", "SecretKey": "s"}));
+        assert_eq!(
+            second["Data"],
+            json!({"PartnerId": "p", "ApiKey": "a", "SecretKey": "s"})
+        );
         // Accepted: the session setup follows, and no third auth goes out.
         talk.answer(&second, 0, Value::Null);
         assert_eq!(talk.run(), [10008, 10002, 10021, 10004]);
@@ -2118,9 +2153,9 @@ mod tests {
                 "code {code} reports its verdict: {outputs:?}"
             );
             assert!(
-                !outputs.iter().any(
-                    |o| matches!(o, Output::Log(t) if t.contains("trying the second form"))
-                ),
+                !outputs
+                    .iter()
+                    .any(|o| matches!(o, Output::Log(t) if t.contains("trying the second form"))),
                 "code {code} ends the walk: {outputs:?}"
             );
             let next = talk.sent().expect("the handshake moved on");
@@ -2207,15 +2242,13 @@ mod tests {
         // The unit does not answer the first form: its 15 s run out.
         let outputs = talk.wait(15_000);
         assert!(
-            outputs
-                .iter()
-                .any(|o| matches!(o, Output::AuthTimedOut)),
+            outputs.iter().any(|o| matches!(o, Output::AuthTimedOut)),
             "the no-answer reports itself: {outputs:?}"
         );
         assert!(
-            outputs.iter().any(
-                |o| matches!(o, Output::Log(t) if t.contains("trying the second form"))
-            ),
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Log(t) if t.contains("trying the second form"))),
             "the no-answer moves the walk on: {outputs:?}"
         );
         let second = talk.sent().expect("the second form follows");
@@ -2303,8 +2336,7 @@ mod tests {
         // move on and no notice goes out.
         let late = talk.receive(&fixtures::result(first_number as u32, 4, Value::Null));
         assert!(
-            late
-                .iter()
+            late.iter()
                 .any(|o| matches!(o, Output::Log(t) if t.contains("answer to another command"))),
             "the late answer is logged and ignored: {late:?}"
         );
@@ -2563,7 +2595,9 @@ mod tests {
         assert_eq!(first["CommandID"], 6000);
         let outputs = talk.wait(2100);
         assert!(
-            outputs.iter().any(|o| matches!(o, Output::Log(t) if t.contains("no answer to"))),
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Log(t) if t.contains("no answer to"))),
             "{outputs:?}"
         );
         let next = talk.sent().unwrap();
@@ -2580,7 +2614,9 @@ mod tests {
         assert_eq!(first["CommandID"], 6000);
         let outputs = talk.wait(3100);
         assert!(
-            outputs.iter().any(|o| matches!(o, Output::Log(t) if t.contains("no answer to"))),
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::Log(t) if t.contains("no answer to"))),
             "{outputs:?}"
         );
         let next = talk.sent().unwrap();
@@ -2609,8 +2645,14 @@ mod tests {
         }))
         .unwrap();
         let outputs = talk.session.on_message(&message, talk.now);
-        assert!(outputs.iter().any(|o| matches!(o, Output::Params(_))), "{outputs:?}");
-        assert!(!outputs.iter().any(|o| matches!(o, Output::Notice(_))), "{outputs:?}");
+        assert!(
+            outputs.iter().any(|o| matches!(o, Output::Params(_))),
+            "{outputs:?}"
+        );
+        assert!(
+            !outputs.iter().any(|o| matches!(o, Output::Notice(_))),
+            "{outputs:?}"
+        );
         assert_eq!(shots(&talk.wait(3000)), 0);
     }
 
@@ -2651,7 +2693,9 @@ mod tests {
     }
 
     fn ball_view(locked: bool, balls: u32) -> Vec<u8> {
-        let all: Vec<Value> = (0..balls).map(|i| json!([f64::from(i) * 10.0, 5.0])).collect();
+        let all: Vec<Value> = (0..balls)
+            .map(|i| json!([f64::from(i) * 10.0, 5.0]))
+            .collect();
         json!({
             "EventID": 9045, "EventName": "APIEvent::BallAlignmentData",
             "EventNumber": 1, "DeviceID": 0, "IsEncrypted": false,
@@ -2676,7 +2720,9 @@ mod tests {
 
     /// Nothing but the raw alignment feed, which goes on every sample.
     fn quiet(outputs: &[Output]) -> bool {
-        outputs.iter().all(|o| matches!(o, Output::AlignmentFeed(_)))
+        outputs
+            .iter()
+            .all(|o| matches!(o, Output::AlignmentFeed(_)))
     }
 
     fn ignored(outputs: &[Output]) -> bool {
@@ -2703,7 +2749,9 @@ mod tests {
         // A ball appears, not yet locked: the view changes, readiness not.
         let seen = talk.receive(&ball_view(false, 1));
         assert!(ready_edges(&seen).is_empty(), "{seen:?}");
-        assert!(seen.iter().any(|o| matches!(o, Output::Alignment(a) if a.active_balls == 1)));
+        assert!(seen
+            .iter()
+            .any(|o| matches!(o, Output::Alignment(a) if a.active_balls == 1)));
         assert_eq!(talk.session.active_balls(), 1);
         // Locked: one edge to ready, then nothing on repeats.
         let locked = talk.receive(&ball_view(true, 1));
@@ -2736,7 +2784,8 @@ mod tests {
         let next = talk.receive(&ball_view(true, 1));
         assert_eq!(ready_edges(&next), vec![true]);
         assert!(
-            next.iter().any(|o| matches!(o, Output::Alignment(a) if a.active_balls == 1)),
+            next.iter()
+                .any(|o| matches!(o, Output::Alignment(a) if a.active_balls == 1)),
             "the first view after the shot is sent again: {next:?}"
         );
         // Without a ball view first, a shot sends no edge.
@@ -2772,14 +2821,22 @@ mod tests {
         let first = talk.receive(&area("OK"));
         assert!(!ignored(&first), "9053 is no longer ignored: {first:?}");
         assert_eq!(tilts(&first), vec![Tilt::Level]);
-        assert!(first.iter().any(|o| matches!(o, Output::BallPosition(p) if p.tilt == Some(Tilt::Level))));
+        assert!(first
+            .iter()
+            .any(|o| matches!(o, Output::BallPosition(p) if p.tilt == Some(Tilt::Level))));
         let again = talk.receive(&area("OK"));
         assert!(tilts(&again).is_empty(), "no repeat: {again:?}");
-        assert_eq!(tilts(&talk.receive(&area("tiltedTooFront"))), vec![Tilt::TooFarForward]);
+        assert_eq!(
+            tilts(&talk.receive(&area("tiltedTooFront"))),
+            vec![Tilt::TooFarForward]
+        );
         assert!(tilts(&talk.receive(&area("tiltedTooFront"))).is_empty());
         assert_eq!(tilts(&talk.receive(&area("OK"))), vec![Tilt::Level]);
         // A sample with no tilt says nothing about it.
-        let no_tilt = talk.receive(&fixtures::event(event::HITTING_AREA_DATA, json!({"rx1": 1})));
+        let no_tilt = talk.receive(&fixtures::event(
+            event::HITTING_AREA_DATA,
+            json!({"rx1": 1}),
+        ));
         assert!(tilts(&no_tilt).is_empty());
         assert!(!ignored(&no_tilt));
     }
@@ -2807,7 +2864,9 @@ mod tests {
         assert!(!talk.session.is_processing_shot(), "an arm is not a shot");
         let later = talk.wait(10_500);
         assert!(
-            !later.iter().any(|o| matches!(o, Output::Notice(t) if t.contains("No shot data"))),
+            !later
+                .iter()
+                .any(|o| matches!(o, Output::Notice(t) if t.contains("No shot data"))),
             "{later:?}"
         );
         let outputs = talk.receive(&fixtures::event(2008, Value::Null));
@@ -2832,10 +2891,20 @@ mod tests {
         // Shot #1: trigger, numbers, end.
         talk.receive(&fixtures::event(9043, Value::Null));
         let outputs = talk.receive(&fixtures::event(9005, fixtures::shot()));
-        let outputs = [outputs, talk.receive(&fixtures::event(9046, json!({"attackAngle": -1.0, "clubPath": 0.5})))].concat();
+        let outputs = [
+            outputs,
+            talk.receive(&fixtures::event(
+                9046,
+                json!({"attackAngle": -1.0, "clubPath": 0.5}),
+            )),
+        ]
+        .concat();
         assert_eq!(shots(&outputs), 1, "{outputs:?}");
         talk.receive(&fixtures::event(9057, Value::Null));
-        assert!(talk.session.is_armed(), "still armed until the unit says otherwise");
+        assert!(
+            talk.session.is_armed(),
+            "still armed until the unit says otherwise"
+        );
         // The post-shot auto-disarm.
         talk.receive(&fixtures::event(2008, Value::Null));
         assert!(!talk.session.is_armed(), "2008 clears the armed state");
@@ -2891,7 +2960,10 @@ mod tests {
             9000,
             json!({"CameraId": 1, "Url": "rtsp://0.0.0.0:1554/rapsodo/impact", "Width": 640, "Height": 480, "Fps": 30}),
         ));
-        assert!(matches!(&started[..], [Output::CameraStarted(d)] if d["CameraId"] == 1), "{started:?}");
+        assert!(
+            matches!(&started[..], [Output::CameraStarted(d)] if d["CameraId"] == 1),
+            "{started:?}"
+        );
         // The open session sends its settings (the club); no ARM goes out.
         while let Some(next) = talk.sent() {
             assert_ne!(next["CommandID"], 10004, "no ARM for a camera");
@@ -2904,23 +2976,43 @@ mod tests {
         assert!(talk.sent().is_none(), "nothing until the unit is armed");
         talk.receive(&fixtures::event(2007, Value::Null));
         let start = talk.sent().unwrap();
-        assert_eq!((start["CommandID"].as_u64(), start["Data"]["CameraId"].as_u64()), (Some(10009), Some(0)));
+        assert_eq!(
+            (
+                start["CommandID"].as_u64(),
+                start["Data"]["CameraId"].as_u64()
+            ),
+            (Some(10009), Some(0))
+        );
         talk.answer(&start, 0, Value::Null);
         // Armed: Impact Vision waits for the disarm; a stop goes at once.
         talk.session.request_camera(true, CAMERA_DISARMED);
         assert_eq!(talk.session.camera_waits_for(), Some(false));
         talk.session.request_camera(false, CAMERA_ARMED);
         let stop = talk.sent().unwrap();
-        assert_eq!((stop["CommandID"].as_u64(), stop["Data"]["CameraId"].as_u64()), (Some(10010), Some(0)));
+        assert_eq!(
+            (
+                stop["CommandID"].as_u64(),
+                stop["Data"]["CameraId"].as_u64()
+            ),
+            (Some(10010), Some(0))
+        );
         talk.answer(&stop, 0, Value::Null);
         let stopped = talk.receive(&fixtures::event(9001, json!({"CameraId": 0})));
-        assert!(matches!(&stopped[..], [Output::CameraStopped(0)]), "{stopped:?}");
+        assert!(
+            matches!(&stopped[..], [Output::CameraStopped(0)]),
+            "{stopped:?}"
+        );
         // A refused start names its camera.
         talk.receive(&fixtures::event(2008, Value::Null));
         let start = talk.sent().unwrap();
         assert_eq!(start["Data"]["CameraId"], 1);
         let refused = talk.answer(&start, 16, Value::Null);
-        assert!(refused.iter().any(|o| matches!(o, Output::CameraFailed(1, _))), "{refused:?}");
+        assert!(
+            refused
+                .iter()
+                .any(|o| matches!(o, Output::CameraFailed(1, _))),
+            "{refused:?}"
+        );
     }
 
     /// The ball position video: the impact camera starts while the unit is
@@ -2946,14 +3038,21 @@ mod tests {
         assert_eq!(talk.session.camera_waits_for(), None);
         let start = talk.sent().unwrap();
         assert_eq!(
-            (start["CommandID"].as_u64(), start["Data"]["CameraId"].as_u64()),
+            (
+                start["CommandID"].as_u64(),
+                start["Data"]["CameraId"].as_u64()
+            ),
             (Some(10009), Some(1))
         );
         talk.answer(&start, 0, Value::Null);
         // Shot Vision is not exempt: it still needs the arm (it has it), and
         // a later plain Impact request waits again.
         talk.session.request_camera(true, CAMERA_DISARMED);
-        assert_eq!(talk.session.camera_waits_for(), Some(false), "no lasting exemption");
+        assert_eq!(
+            talk.session.camera_waits_for(),
+            Some(false),
+            "no lasting exemption"
+        );
     }
 
     #[test]
@@ -3074,7 +3173,10 @@ mod tests {
 
     #[test]
     fn device_params_2006_state_skips_redundant_arm_but_never_skips_disarm() {
-        for state in [protocol::DEVICE_STATE_ARMED, protocol::DEVICE_STATE_TRIGGERED] {
+        for state in [
+            protocol::DEVICE_STATE_ARMED,
+            protocol::DEVICE_STATE_TRIGGERED,
+        ] {
             let mut wanted = desired();
             wanted.armed = true;
             let mut talk = Talk::new(wanted);
@@ -3088,7 +3190,10 @@ mod tests {
             }))
             .unwrap();
             talk.receive(&params_2006);
-            assert!(talk.session.is_armed(), "state {state} marks armed when wanting arm");
+            assert!(
+                talk.session.is_armed(),
+                "state {state} marks armed when wanting arm"
+            );
             let ids = talk.run();
             assert!(
                 !ids.contains(&10004),
@@ -3097,7 +3202,11 @@ mod tests {
         }
 
         // Disarming is never skipped even when DeviceParams reports Armed/triggered or idle.
-        for state in [0u8, protocol::DEVICE_STATE_ARMED, protocol::DEVICE_STATE_TRIGGERED] {
+        for state in [
+            0u8,
+            protocol::DEVICE_STATE_ARMED,
+            protocol::DEVICE_STATE_TRIGGERED,
+        ] {
             let (mut talk, mut wanted) = armed_talk();
             wanted.armed = false;
             talk.session.set_desired(wanted);

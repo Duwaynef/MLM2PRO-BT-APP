@@ -253,10 +253,13 @@ pub fn parse(data: &[u8], has_masks: bool) -> Option<Message> {
         (0x11, Some(kind)) => parse_event(kind, data, has_masks),
         // Level with the charging state from byte [2]. A missing byte means
         // unknown; a state above 3 (5 = no battery) is not a reading.
-        (0x91, Some(level)) if data.get(2).is_none_or(|state| *state <= 3) => Some(Message::Battery(
-            level.min(100),
-            data.get(2).map_or(ChargeState::Unknown, |b| charge_state(*b)),
-        )),
+        (0x91, Some(level)) if data.get(2).is_none_or(|state| *state <= 3) => {
+            Some(Message::Battery(
+                level.min(100),
+                data.get(2)
+                    .map_or(ChargeState::Unknown, |b| charge_state(*b)),
+            ))
+        }
         _ => None,
     }
 }
@@ -676,7 +679,10 @@ mod tests {
             parse("1103cd000007010001"),
             Some(Message::Status(DeviceState::None))
         );
-        assert_eq!(parse("911b02"), Some(Message::Battery(27, ChargeState::Charging)));
+        assert_eq!(
+            parse("911b02"),
+            Some(Message::Battery(27, ChargeState::Charging))
+        );
         assert_eq!(parse("71000000000000025c"), None, "the unit's clock");
         let untracked = Message::Club(ClubMetrics::default());
         assert_eq!(parse("110700ffffffffffffffff"), Some(untracked));

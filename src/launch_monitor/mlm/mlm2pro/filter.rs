@@ -2,8 +2,8 @@
 
 use crate::ble::DeviceFilter;
 use crate::launch_monitor::mlm::gatt_table;
-use crate::launch_monitor::mlm2pro::settings::Mlm2ProSettings;
 use crate::launch_monitor::mlm::v3::filter::REQUIRED;
+use crate::launch_monitor::mlm2pro::settings::Mlm2ProSettings;
 use uuid::Uuid;
 
 /// Primary MLM2PRO GATT service UUID shared across 3rd-party and
@@ -79,8 +79,6 @@ pub fn mlm2pro_v3_filter() -> DeviceFilter {
         ..DeviceFilter::default()
     }
 }
-
-
 
 #[cfg(test)]
 mod tests {

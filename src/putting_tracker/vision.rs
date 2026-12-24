@@ -796,7 +796,11 @@ fn detect_ball_in_mask(
 
             // For non-blurred blobs of reasonable size, fill interior holes
             // (specular highlights), compute circularity, and fit a circle.
-            if !blurred && (0.55..=1.8).contains(&aspect) && bw <= MAX_HOLE_FILL_DIM && bh <= MAX_HOLE_FILL_DIM {
+            if !blurred
+                && (0.55..=1.8).contains(&aspect)
+                && bw <= MAX_HOLE_FILL_DIM
+                && bh <= MAX_HOLE_FILL_DIM
+            {
                 local_mask.clear();
                 local_mask.resize(bw * bh, 0);
                 for &(px, py) in blob_pixels.iter() {
@@ -884,9 +888,8 @@ fn detect_ball_in_mask(
                 area,
                 blurred,
             };
-            if best.is_none_or(|(best_score, b)| {
-                (!blurred, shape_score) > (!b.blurred, best_score)
-            }) {
+            if best.is_none_or(|(best_score, b)| (!blurred, shape_score) > (!b.blurred, best_score))
+            {
                 // Write the filled interior holes back into `mask` so
                 // `show_mask` displays a clean solid circle.
                 if filled_any {
@@ -1147,7 +1150,12 @@ fn drop_sub_min_radius_components(
             if y > max_y {
                 max_y = y;
             }
-            for (nx, ny) in [(x as i32 - 1, y as i32), (x as i32 + 1, y as i32), (x as i32, y as i32 - 1), (x as i32, y as i32 + 1)] {
+            for (nx, ny) in [
+                (x as i32 - 1, y as i32),
+                (x as i32 + 1, y as i32),
+                (x as i32, y as i32 - 1),
+                (x as i32, y as i32 + 1),
+            ] {
                 if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
                     continue;
                 }
@@ -1494,7 +1502,8 @@ mod tests {
         let icx = det.cx.round() as usize;
         let icy = det.cy.round() as usize - scratch.roi_y0;
         assert_eq!(
-            scratch.mask[icy * w + icx], 1,
+            scratch.mask[icy * w + icx],
+            1,
             "the detected ball's component was dropped"
         );
         // The speck, below the gate with no fit above it, is gone (the mask is
@@ -1505,9 +1514,9 @@ mod tests {
             "speck row outside the ROI"
         );
         assert_eq!(
-            scratch.mask[speck_y as usize * w + 41], 0,
+            scratch.mask[speck_y as usize * w + 41],
+            0,
             "the small speck survived the drop"
         );
     }
 }
-

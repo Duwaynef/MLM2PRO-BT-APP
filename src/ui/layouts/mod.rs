@@ -109,7 +109,10 @@ pub(in crate::ui) fn entries(state: &UiState) -> Vec<Entry<'_>> {
 }
 
 /// The index of the shot the layouts show: the picked one, else the newest.
-pub(in crate::ui) fn selected_index(entries: &[Entry<'_>], picked: &Option<String>) -> Option<usize> {
+pub(in crate::ui) fn selected_index(
+    entries: &[Entry<'_>],
+    picked: &Option<String>,
+) -> Option<usize> {
     if entries.is_empty() {
         return None;
     }
@@ -125,7 +128,9 @@ pub(in crate::ui) fn selected_index(entries: &[Entry<'_>], picked: &Option<Strin
 pub(super) fn monitor_bar(app: &AppShell, state: &UiState) -> MonitorBar {
     let status = app.ctx.monitor_status();
     MonitorBar::from(
-        state.monitor_link.or_else(|| status.as_ref().map(|s| s.link)),
+        state
+            .monitor_link
+            .or_else(|| status.as_ref().map(|s| s.link)),
         status.as_ref().map(|s| s.armed).unwrap_or(false),
         state.arm_unconfirmed,
     )
@@ -249,7 +254,12 @@ pub(super) fn central(
 
 /// The Trace warning, as the Classic bar shows it; a click opens Settings at
 /// the Log Level.
-pub(super) fn trace_warning(app: &mut AppShell, ctx: &egui::Context, ui: &mut egui::Ui, state: &UiState) {
+pub(super) fn trace_warning(
+    app: &mut AppShell,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &UiState,
+) {
     if !super::trace_logging_active(&app.ctx) {
         return;
     }
@@ -337,10 +347,24 @@ pub(super) fn nav_items(
             app.goto_page(target, state);
         }
     }
-    if item(ui, NavIcon::Putting, "Putting Cam", app.page == ActivePage::Putting).clicked() {
+    if item(
+        ui,
+        NavIcon::Putting,
+        "Putting Cam",
+        app.page == ActivePage::Putting,
+    )
+    .clicked()
+    {
         app.goto_page(ActivePage::Putting, state);
     }
-    if item(ui, NavIcon::Settings, "Settings", app.page == ActivePage::Settings).clicked() {
+    if item(
+        ui,
+        NavIcon::Settings,
+        "Settings",
+        app.page == ActivePage::Settings,
+    )
+    .clicked()
+    {
         app.goto_page(ActivePage::Settings, state);
     }
     if item(ui, NavIcon::Help, "Help", app.page == ActivePage::Help).clicked() {
@@ -356,9 +380,8 @@ pub(super) const POP_OUT_BUTTON: &str = "page_pop_out_button";
 /// The pop-out button: two windows and an arrow, drawn in the text colour,
 /// with the tooltip every layout shares.
 fn pop_out_button(ui: &mut egui::Ui) -> egui::Response {
-    let resp = ui.add(
-        theme::toolbar_button("", None).min_size(egui::vec2(32.0, theme::TOOLBAR_HEIGHT)),
-    );
+    let resp =
+        ui.add(theme::toolbar_button("", None).min_size(egui::vec2(32.0, theme::TOOLBAR_HEIGHT)));
     let color = ui.ctx().style().visuals.strong_text_color();
     let stroke = egui::Stroke::new(1.5_f32, color);
     let c = resp.rect.center();
@@ -510,7 +533,10 @@ pub(in crate::ui) fn big_stats_groups(
     layout: &crate::settings::LastShotLayout,
     tiles: &[crate::ui::shot_metrics::ShotMetric],
     hide_empty: bool,
-) -> (Vec<crate::ui::shot_metrics::MetricId>, Vec<crate::ui::shot_metrics::MetricId>) {
+) -> (
+    Vec<crate::ui::shot_metrics::MetricId>,
+    Vec<crate::ui::shot_metrics::MetricId>,
+) {
     use crate::ui::shot_metrics::MetricId;
     let shown = |id: MetricId| tiles.iter().any(|t| t.id == Some(id)) || !hide_empty;
     let visible: Vec<MetricId> = layout
@@ -567,7 +593,13 @@ pub(in crate::ui) fn hero_numbers(
             tiles
                 .iter()
                 .find(|t| t.id == Some(*id))
-                .map(|m| (label_of(*id).to_string(), m.value.clone(), m.unit.to_string()))
+                .map(|m| {
+                    (
+                        label_of(*id).to_string(),
+                        m.value.clone(),
+                        m.unit.to_string(),
+                    )
+                })
                 .unwrap_or_else(|| (label_of(*id).to_string(), "--".into(), String::new()))
         })
         .collect();
@@ -579,21 +611,34 @@ pub(in crate::ui) fn hero_numbers(
         ui.spacing_mut().item_spacing.x = big * 0.5;
         for (i, (name, value, unit)) in numbers.iter().enumerate() {
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new(name.as_str()).color(palette.muted).size(label));
+                ui.label(
+                    egui::RichText::new(name.as_str())
+                        .color(palette.muted)
+                        .size(label),
+                );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let color = if i == 0 { palette.accent } else { palette.strong };
-                    ui.label(egui::RichText::new(value.as_str()).size(big).strong().color(color));
+                    let color = if i == 0 {
+                        palette.accent
+                    } else {
+                        palette.strong
+                    };
                     ui.label(
-                        egui::RichText::new(unit.as_str()).size(small).color(palette.muted),
+                        egui::RichText::new(value.as_str())
+                            .size(big)
+                            .strong()
+                            .color(color),
+                    );
+                    ui.label(
+                        egui::RichText::new(unit.as_str())
+                            .size(small)
+                            .color(palette.muted),
                     );
                 });
             });
         }
     });
 }
-
-
 
 /// The big stats' tiles: `(label, value, unit)` items as cards, one width for
 /// all of them — the widest item's content at the number's size — and as many
@@ -671,15 +716,16 @@ pub(in crate::ui) fn kpi_tiles(
                 );
                 child.set_clip_rect(inner);
                 child.add(
-                    egui::Label::new(
-                        egui::RichText::new(*label).color(palette.muted).size(12.0),
-                    )
-                    .truncate(),
+                    egui::Label::new(egui::RichText::new(*label).color(palette.muted).size(12.0))
+                        .truncate(),
                 );
                 child.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     ui.label(
-                        egui::RichText::new(*value).strong().size(value_size).color(palette.strong),
+                        egui::RichText::new(*value)
+                            .strong()
+                            .size(value_size)
+                            .color(palette.strong),
                     );
                     ui.label(egui::RichText::new(*unit).color(palette.muted).size(12.0));
                 });
@@ -757,7 +803,10 @@ pub(super) fn shot_ticker(
             egui::FontId::proportional(14.0),
             fg,
         );
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
             *selection = Some(entry.key.clone());
         }
     }
@@ -777,7 +826,10 @@ pub(in crate::ui) struct DispersionPoint {
 /// The shots with a measured carry, as points. The sideways distance is the
 /// unit's own side carry; a shot without one is placed by its start line
 /// (the horizontal launch angle over its carry).
-pub(in crate::ui) fn dispersion_points(entries: &[Entry<'_>], limit: usize) -> Vec<DispersionPoint> {
+pub(in crate::ui) fn dispersion_points(
+    entries: &[Entry<'_>],
+    limit: usize,
+) -> Vec<DispersionPoint> {
     entries
         .iter()
         .take(limit)
@@ -821,10 +873,7 @@ pub(in crate::ui) fn dispersion_plot(
         tokens.card_stroke,
         egui::StrokeKind::Inside,
     );
-    let max_carry = round_up(
-        points.iter().map(|p| p.carry).fold(100.0, f32::max),
-        50.0,
-    );
+    let max_carry = round_up(points.iter().map(|p| p.carry).fold(100.0, f32::max), 50.0);
     let max_side = round_up(
         points.iter().map(|p| p.lateral.abs()).fold(20.0, f32::max),
         10.0,
@@ -890,4 +939,3 @@ pub(in crate::ui) fn dispersion_plot(
         );
     }
 }
-

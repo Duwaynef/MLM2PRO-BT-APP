@@ -301,12 +301,18 @@ async fn disarm_and_disconnect_clear_the_arm_unconfirmed_warning() {
     f.ctx.set_arm_unconfirmed(true);
     assert!(f.ctx.snapshot().arm_unconfirmed);
     drop(f.monitor.disarm());
-    assert!(!f.ctx.snapshot().arm_unconfirmed, "a disarm ends the warning");
+    assert!(
+        !f.ctx.snapshot().arm_unconfirmed,
+        "a disarm ends the warning"
+    );
 
     f.ctx.set_native_rhost_connected(true);
     f.ctx.set_arm_unconfirmed(true);
     f.ctx.set_native_rhost_connected(false);
-    assert!(!f.ctx.snapshot().arm_unconfirmed, "a disconnect ends it too");
+    assert!(
+        !f.ctx.snapshot().arm_unconfirmed,
+        "a disconnect ends it too"
+    );
 }
 
 #[tokio::test]
@@ -385,17 +391,35 @@ async fn status_reports_the_link_per_mode() {
         ("NOT CONNECTED", MonitorLinkState::Disconnected),
         ("DISCONNECTED", MonitorLinkState::Disconnected),
         ("LOOKING FOR DEVICES", MonitorLinkState::Connecting),
-        ("SEARCHING, 3RD PARTY TOKEN MAY HAVE EXPIRED", MonitorLinkState::Connecting),
+        (
+            "SEARCHING, 3RD PARTY TOKEN MAY HAVE EXPIRED",
+            MonitorLinkState::Connecting,
+        ),
         ("CONNECTING: MLM2-X", MonitorLinkState::Connecting),
         ("SETTING UP CONNECTION", MonitorLinkState::Connecting),
         ("SENDING WI-FI DETAILS...", MonitorLinkState::Connecting),
         ("JOINING WI-FI...", MonitorLinkState::Connecting),
         ("CONNECTING OVER WI-FI...", MonitorLinkState::Connecting),
-        ("DIRECT CONNECT: STARTING HOTSPOT...", MonitorLinkState::Connecting),
-        ("DIRECT CONNECT: JOINING HOTSPOT...", MonitorLinkState::Connecting),
-        ("DIRECT CONNECT: PLEASE JOIN THE HOTSPOT", MonitorLinkState::Disconnected),
-        ("CONNECT TO YOUR MLM2PRO ONCE FIRST", MonitorLinkState::Disconnected),
-        ("CONNECTION FAILED, RETRYING", MonitorLinkState::Disconnected),
+        (
+            "DIRECT CONNECT: STARTING HOTSPOT...",
+            MonitorLinkState::Connecting,
+        ),
+        (
+            "DIRECT CONNECT: JOINING HOTSPOT...",
+            MonitorLinkState::Connecting,
+        ),
+        (
+            "DIRECT CONNECT: PLEASE JOIN THE HOTSPOT",
+            MonitorLinkState::Disconnected,
+        ),
+        (
+            "CONNECT TO YOUR MLM2PRO ONCE FIRST",
+            MonitorLinkState::Disconnected,
+        ),
+        (
+            "CONNECTION FAILED, RETRYING",
+            MonitorLinkState::Disconnected,
+        ),
         (
             "3RD PARTY TOKEN EXPIRED, REFRESH IN RAPSODO APP",
             MonitorLinkState::Disconnected,
@@ -579,24 +603,40 @@ async fn a_fw_6_0_9_mlm2pro_runs_on_the_v3_engine_and_stays_an_mlm2pro() {
     driver.v3_takeover.request();
     driver.take_v3_request();
     assert!(driver.v3_active());
-    assert_eq!(f.monitor.kind(), LaunchMonitorKind::Mlm2Pro, "never MLM2XPRO");
+    assert_eq!(
+        f.monitor.kind(),
+        LaunchMonitorKind::Mlm2Pro,
+        "never MLM2XPRO"
+    );
     let caps = f.monitor.capabilities();
     assert!(caps.alignment, "the Alignment button stays");
     assert!(caps.shot_video_download, "Shot Replays stay");
-    assert_eq!(f.monitor.status(), driver.v3.status(), "the engine's status");
+    assert_eq!(
+        f.monitor.status(),
+        driver.v3.status(),
+        "the engine's status"
+    );
     // Wi-Fi: the engine's LAN session carries both cameras.
     assert_eq!(
-        f.monitor.live_video().expect("camera streams over V3 Wi-Fi").cameras().len(),
+        f.monitor
+            .live_video()
+            .expect("camera streams over V3 Wi-Fi")
+            .cameras()
+            .len(),
         2
     );
-    assert!(f.monitor.shot_clips().is_none(), "the engine downloads its own clips");
+    assert!(
+        f.monitor.shot_clips().is_none(),
+        "the engine downloads its own clips"
+    );
     // A second request changes nothing.
     driver.v3_takeover.request();
     driver.take_v3_request();
     assert!(driver.v3_active());
 
     // A mode change stands the engine down; the next connect probes anew.
-    f.ctx.update_settings(|s| s.monitors.mlm2pro.connection_mode = ConnectionMode::ThirdPartyBle);
+    f.ctx
+        .update_settings(|s| s.monitors.mlm2pro.connection_mode = ConnectionMode::ThirdPartyBle);
     f.monitor.settings_changed().await;
     assert!(!driver.v3_active());
 }
@@ -620,15 +660,23 @@ async fn alignment_on_a_v3_mlm2pro_routes_to_the_v3_engine() {
         f.ctx.begin_alignment_hold();
         f.ctx.mark_user_disarmed();
         f.monitor.arm(ArmIntent::AlignmentPreview).await;
-        assert!(shared.desired().armed, "{mode:?}: the preview arm reaches the engine");
-        assert!(f.ctx.snapshot().awaiting_alignment(), "the preview keeps the hold");
+        assert!(
+            shared.desired().armed,
+            "{mode:?}: the preview arm reaches the engine"
+        );
+        assert!(
+            f.ctx.snapshot().awaiting_alignment(),
+            "the preview keeps the hold"
+        );
         assert!(!f.ctx.snapshot().mlm2pro().user_disarmed);
 
         // Camera requests go through the engine's live video source.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         shared.set_commands(Some(tx));
         f.monitor
-            .execute(MonitorCommand::StartCameraStream { camera_id: CAMERA_GS })
+            .execute(MonitorCommand::StartCameraStream {
+                camera_id: CAMERA_GS,
+            })
             .expect("live video over V3")
             .await;
         let mut seen = Vec::new();
@@ -652,9 +700,15 @@ async fn alignment_on_a_v3_mlm2pro_routes_to_the_v3_engine() {
     driver.user_disconnected.store(true, Ordering::SeqCst);
     driver.v3_takeover.request();
     driver.take_v3_request();
-    assert!(f.monitor.live_video().is_none(), "Bluetooth carries no video");
+    assert!(
+        f.monitor.live_video().is_none(),
+        "Bluetooth carries no video"
+    );
     f.monitor.arm(ArmIntent::AlignmentPreview).await;
-    assert!(!driver.v3.shared().desired().armed, "no preview arm over Bluetooth");
+    assert!(
+        !driver.v3.shared().desired().armed,
+        "no preview arm over Bluetooth"
+    );
 }
 
 /// USB mode: a FW 6.0.9 MLM2PRO found on the cable (the V2 attempt saw V3
@@ -677,15 +731,29 @@ async fn a_fw_6_0_9_mlm2pro_over_usb_runs_on_the_v3_usb_transport() {
     assert!(adopt_v3_usb_unit(&f.ctx, false, true, &driver.v3_takeover));
     driver.take_v3_request();
     assert!(driver.v3_active());
-    assert_eq!(f.monitor.kind(), LaunchMonitorKind::Mlm2Pro, "never MLM2XPRO");
+    assert_eq!(
+        f.monitor.kind(),
+        LaunchMonitorKind::Mlm2Pro,
+        "never MLM2XPRO"
+    );
     assert_eq!(
         V3Identity::Mlm2Pro.mode(&f.ctx.get_settings()),
         crate::launch_monitor::mlm::v3::mode::ConnectionMode::Usb,
         "the engine runs its USB transport"
     );
-    assert!(driver.native_wifi.is_user_disconnected(), "the V2 USB loop idles");
-    assert!(f.monitor.capabilities().alignment, "the Alignment button stays");
-    assert_eq!(f.monitor.status(), driver.v3.status(), "the engine's status");
+    assert!(
+        driver.native_wifi.is_user_disconnected(),
+        "the V2 USB loop idles"
+    );
+    assert!(
+        f.monitor.capabilities().alignment,
+        "the Alignment button stays"
+    );
+    assert_eq!(
+        f.monitor.status(),
+        driver.v3.status(),
+        "the engine's status"
+    );
 
     // Disconnect goes to the engine and leaves it in charge.
     f.monitor.disconnect().await;
@@ -693,7 +761,8 @@ async fn a_fw_6_0_9_mlm2pro_over_usb_runs_on_the_v3_usb_transport() {
     assert!(driver.user_disconnected.load(Ordering::SeqCst));
 
     // Back to Bluetooth: the engine stands down.
-    f.ctx.update_settings(|s| s.monitors.mlm2pro.connection_mode = ConnectionMode::ThirdPartyBle);
+    f.ctx
+        .update_settings(|s| s.monitors.mlm2pro.connection_mode = ConnectionMode::ThirdPartyBle);
     f.monitor.settings_changed().await;
     assert!(!driver.v3_active());
 }

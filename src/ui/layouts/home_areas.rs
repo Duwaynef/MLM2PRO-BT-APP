@@ -179,7 +179,12 @@ pub(super) fn show(
             }
             LastShotArea::Optimizer => {
                 if let Some(stored) = stored {
-                    optimizer::render_area(&mut child, state, stored, &mut app.layout.optimizer_mode);
+                    optimizer::render_area(
+                        &mut child,
+                        state,
+                        stored,
+                        &mut app.layout.optimizer_mode,
+                    );
                 }
             }
             LastShotArea::DistributionGrid => {

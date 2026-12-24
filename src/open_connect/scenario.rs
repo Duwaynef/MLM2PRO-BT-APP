@@ -385,11 +385,7 @@ impl Scenario {
                 reply_200_to_status: true,
                 gspro_ready_delay: Some(READY_DELAY),
                 concat_replies: false,
-                expected_light: vec![
-                    (Some(true), None),
-                    (Some(false), None),
-                    (Some(true), None),
-                ],
+                expected_light: vec![(Some(true), None), (Some(false), None), (Some(true), None)],
                 run: |s| Box::pin(fw4_flow(s)),
             },
             Scenario {
@@ -458,11 +454,7 @@ impl Scenario {
                 reply_200_to_status: true,
                 gspro_ready_delay: Some(READY_DELAY),
                 concat_replies: false,
-                expected_light: vec![
-                    (Some(true), None),
-                    (Some(false), None),
-                    (Some(true), None),
-                ],
+                expected_light: vec![(Some(true), None), (Some(false), None), (Some(true), None)],
                 run: |s| Box::pin(ball_field_off_flow(s)),
             },
             Scenario {
@@ -549,7 +541,9 @@ async fn wait_ready_pair(script: &Script, since: usize) -> Result<(), String> {
     wait_for("the 202 \"GSPro ready\" and the fresh 201", || {
         let state = tester::lock(&script.tester);
         let mut seen_202 = false;
-        for entry in state.timeline.get(since.min(state.timeline.len())..)
+        for entry in state
+            .timeline
+            .get(since.min(state.timeline.len())..)
             .into_iter()
             .flatten()
         {
@@ -596,8 +590,10 @@ async fn gspro_flow(script: &Script, ready_pair: bool) -> Result<Vec<String>, St
     steps.push("unit connected, disarmed".into());
 
     // The 201 arms it — the greeting may already have arrived.
-    wait_for("the unit to be armed by the 201", || script.control.state().armed)
-        .await?;
+    wait_for("the unit to be armed by the 201", || {
+        script.control.state().armed
+    })
+    .await?;
     wait_for("the light to show ready, no ball", || {
         light(&script.tester) == (Some(true), Some(false))
     })
@@ -624,17 +620,12 @@ async fn gspro_flow(script: &Script, ready_pair: bool) -> Result<Vec<String>, St
     // after five seconds, so a lost update self-heals.
     let before = timeline_len(&script.tester);
     tokio::time::sleep(Duration::from_millis(5600)).await;
-    wait_timeline(
-        &script.tester,
-        "the keep-alive status",
-        before,
-        |e| {
-            e.direction == tester::Direction::Rx
-                && e.kind == tester::MsgKind::Status
-                && e.ready == Some(true)
-                && e.ball == Some(true)
-        },
-    )
+    wait_timeline(&script.tester, "the keep-alive status", before, |e| {
+        e.direction == tester::Direction::Rx
+            && e.kind == tester::MsgKind::Status
+            && e.ready == Some(true)
+            && e.ball == Some(true)
+    })
     .await?;
     steps.push("keep-alive: the current state repeated after 5 s".into());
 
@@ -682,11 +673,16 @@ async fn gspro_flow(script: &Script, ready_pair: bool) -> Result<Vec<String>, St
     .await?;
     let since = timeline_len(&script.tester);
     let number = script.control.fire_shot();
-    wait_timeline(&script.tester, "the second shot to reach the tester", since, |e| {
-        e.direction == tester::Direction::Rx
-            && e.kind == tester::MsgKind::Shot
-            && e.shot_number == Some(number)
-    })
+    wait_timeline(
+        &script.tester,
+        "the second shot to reach the tester",
+        since,
+        |e| {
+            e.direction == tester::Direction::Rx
+                && e.kind == tester::MsgKind::Shot
+                && e.shot_number == Some(number)
+        },
+    )
     .await?;
     steps.push(format!("shot {number} sent and acknowledged"));
     script.control.set_processing(true);
@@ -765,8 +761,10 @@ async fn fw4_flow(script: &Script) -> Result<Vec<String>, String> {
             .is_some_and(|s| s.link == MonitorLinkState::Connected)
     })
     .await?;
-    wait_for("the unit to be armed by the 201", || script.control.state().armed)
-        .await?;
+    wait_for("the unit to be armed by the 201", || {
+        script.control.state().armed
+    })
+    .await?;
     wait_for("the light to show ready, ball unknown", || {
         light(&script.tester) == (Some(true), None)
     })
@@ -827,8 +825,10 @@ async fn square_flow(script: &Script) -> Result<Vec<String>, String> {
             .is_some_and(|s| s.link == MonitorLinkState::Connected)
     })
     .await?;
-    wait_for("the unit to be armed by the 201", || script.control.state().armed)
-        .await?;
+    wait_for("the unit to be armed by the 201", || {
+        script.control.state().armed
+    })
+    .await?;
     wait_for("the light to show ready, no ball", || {
         light(&script.tester) == (Some(true), Some(false))
     })
@@ -912,10 +912,14 @@ async fn gspro_flow_without_ball_fields(script: &Script) -> Result<Vec<String>, 
             .is_some_and(|s| s.link == MonitorLinkState::Connected)
     })
     .await?;
-    wait_for("the unit to be armed by the 201", || script.control.state().armed)
-        .await?;
-    wait_for("the light to show ready", || light(&script.tester).0 == Some(true))
-        .await?;
+    wait_for("the unit to be armed by the 201", || {
+        script.control.state().armed
+    })
+    .await?;
+    wait_for("the light to show ready", || {
+        light(&script.tester).0 == Some(true)
+    })
+    .await?;
     steps.push("armed by the 201: light green, ball unknown (the key is off)".into());
 
     script.control.set_ball(BallState::Found);
@@ -1049,17 +1053,15 @@ pub async fn run(name: &str, out: Option<&Path>) -> Result<ScenarioOutcome, Stri
     let scenario = find(name)?;
 
     // The working folder: settings, log, shots — temporary, deleted at the end.
-    let work = std::env::temp_dir()
-        .join("mlm2pro-bt-app")
-        .join(format!(
-            "openapi-scenario-{}-{}-{}",
-            scenario.name,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    let work = std::env::temp_dir().join("mlm2pro-bt-app").join(format!(
+        "openapi-scenario-{}-{}-{}",
+        scenario.name,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     std::fs::create_dir_all(&work).map_err(|e| format!("cannot create {work:?}: {e}"))?;
 
     // The tester, GSPro-like with the scenario's settings.
@@ -1076,7 +1078,10 @@ pub async fn run(name: &str, out: Option<&Path>) -> Result<ScenarioOutcome, Stri
         port,
     });
     wait_for("the tester to listen", || {
-        matches!(tester::lock(&tester.shared).status, tester::Status::Listening)
+        matches!(
+            tester::lock(&tester.shared).status,
+            tester::Status::Listening
+        )
     })
     .await?;
 
@@ -1232,10 +1237,7 @@ fn write_outputs(
         scenario.name, scenario.description
     );
     for (ms, ready, ball) in light_history {
-        txt.push_str(&format!(
-            "  {ms:>7} ms  {}\n",
-            light_words(*ready, *ball)
-        ));
+        txt.push_str(&format!("  {ms:>7} ms  {}\n", light_words(*ready, *ball)));
     }
     txt.push_str("\n--- what the tester received and sent ---\n");
     for entry in timeline {
@@ -1250,7 +1252,9 @@ fn write_outputs(
             kind_word(entry.kind),
             tri(entry.ready),
             tri(entry.ball),
-            entry.shot_number.map_or("--".to_string(), |n| n.to_string()),
+            entry
+                .shot_number
+                .map_or("--".to_string(), |n| n.to_string()),
             entry.text.replace(['\r', '\n'], " "),
         ));
     }
@@ -1271,16 +1275,16 @@ fn write_outputs(
     for (i, step) in steps.iter().enumerate() {
         summary.push_str(&format!("  {}. {}\n", i + 1, step));
     }
-    summary.push_str(&format!("\nshots received: {shot_count}\n\n--- indicator sequence ---\n"));
-    let history: Vec<_> = light_history
-        .iter()
-        .map(|(_, r, b)| (*r, *b))
-        .collect();
+    summary.push_str(&format!(
+        "\nshots received: {shot_count}\n\n--- indicator sequence ---\n"
+    ));
+    let history: Vec<_> = light_history.iter().map(|(_, r, b)| (*r, *b)).collect();
     summary.push_str(&format!(
         "  expected: {:?}\n  actual:   {:?}\n",
         scenario.expected_light, history
     ));
-    std::fs::write(&summary_path, summary).map_err(|e| format!("{}: {e}", summary_path.display()))?;
+    std::fs::write(&summary_path, summary)
+        .map_err(|e| format!("{}: {e}", summary_path.display()))?;
     files.push(summary_path);
 
     // The app's own log: the arm/disarm/status lines belong to the evidence.
@@ -1295,11 +1299,15 @@ fn write_outputs(
 }
 
 fn light_words(ready: Option<bool>, ball: Option<bool>) -> String {
-    format!("{} / ball {}", match ready {
-        Some(true) => "green (ready)".to_string(),
-        Some(false) => "grey (not ready)".to_string(),
-        None => "grey (no message yet)".to_string(),
-    }, tri(ball))
+    format!(
+        "{} / ball {}",
+        match ready {
+            Some(true) => "green (ready)".to_string(),
+            Some(false) => "grey (not ready)".to_string(),
+            None => "grey (no message yet)".to_string(),
+        },
+        tri(ball)
+    )
 }
 
 fn kind_word(kind: tester::MsgKind) -> &'static str {
@@ -1371,10 +1379,7 @@ pub fn run_cli(name: &str, out: Option<&Path>) -> i32 {
                 println!("  {step}");
             }
             println!("indicator: {}", outcome.light_sequence());
-            println!(
-                "expected:  {:?}",
-                outcome.expected_light
-            );
+            println!("expected:  {:?}", outcome.expected_light);
             for file in &outcome.files {
                 println!("wrote {}", file.display());
             }
@@ -1469,11 +1474,35 @@ mod tests {
                 .map(|(i, (r, b))| (i as u128, *r, *b))
                 .collect::<Vec<_>>()
         };
-        assert!(matches_light(&expected, &history(&[(None, None), (Some(true), Some(false))])).is_ok());
-        assert!(matches_light(&expected, &history(&[(None, None), (Some(false), Some(false)), (Some(true), Some(false))])).is_ok());
-        assert!(matches_light(&expected, &history(&[(None, None), (Some(true), Some(false)), (Some(true), Some(true))])).is_err());
+        assert!(matches_light(
+            &expected,
+            &history(&[(None, None), (Some(true), Some(false))])
+        )
+        .is_ok());
+        assert!(matches_light(
+            &expected,
+            &history(&[
+                (None, None),
+                (Some(false), Some(false)),
+                (Some(true), Some(false))
+            ])
+        )
+        .is_ok());
+        assert!(matches_light(
+            &expected,
+            &history(&[
+                (None, None),
+                (Some(true), Some(false)),
+                (Some(true), Some(true))
+            ])
+        )
+        .is_err());
         // A leading grey that is not the first expected step's ball shape is
         // not the allowed one.
-        assert!(matches_light(&expected, &history(&[(None, None), (Some(false), None), (Some(true), Some(false))])).is_err());
+        assert!(matches_light(
+            &expected,
+            &history(&[(None, None), (Some(false), None), (Some(true), Some(false))])
+        )
+        .is_err());
     }
 }

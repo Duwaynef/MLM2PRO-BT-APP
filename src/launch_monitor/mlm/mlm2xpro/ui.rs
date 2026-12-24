@@ -16,19 +16,17 @@ use crate::launch_monitor::mlm::fw6::alignment_window::{
 use crate::launch_monitor::mlm::mlm2pro::Mlm2ProView;
 use crate::launch_monitor::mlm::v3::V3Identity;
 use crate::launch_monitor::mlm::wifi_fields::{WifiFields, WifiFieldsSpec};
+use crate::launch_monitor::mlm::wifi_prompt::{self, WifiPrompt};
 use crate::launch_monitor::{
     unit_is_up, ConnectionSlot, EmbeddedNav, EmbeddedPage, LaunchMonitorKind,
-    MonitorSettingsSection,
-    MonitorUiContext, MonitorUiPanel, SectionPlacement, SectionState, SwitchPick,
+    MonitorSettingsSection, MonitorUiContext, MonitorUiPanel, SectionPlacement, SectionState,
+    SwitchPick,
 };
 use crate::settings::AppSettings;
 use crate::state::{SharedContext, UiState};
+use crate::ui::form::{self, combo, note, restore_in, setting_row, valid_any, TextSection};
 use crate::ui::place_controls::PlaceControls;
 use crate::ui::shot_videos;
-use crate::ui::form::{
-    self, combo, note, restore_in, setting_row, valid_any, TextSection,
-};
-use crate::launch_monitor::mlm::wifi_prompt::{self, WifiPrompt};
 use eframe::egui;
 use serde_json::json;
 
@@ -220,8 +218,10 @@ impl MonitorUiPanel for Mlm2xProPanel {
     }
 
     fn intercept_connect(&mut self, egui_ctx: &egui::Context, cx: &MonitorUiContext<'_>) -> bool {
-        if !needs_wifi_prompt(cx.state.settings.monitors.mlm2xpro.connection_mode, &cx.state.settings)
-        {
+        if !needs_wifi_prompt(
+            cx.state.settings.monitors.mlm2xpro.connection_mode,
+            &cx.state.settings,
+        ) {
             return false;
         }
         self.wifi_prompt.get_or_insert_with(WifiPrompt::for_xpro);
@@ -284,12 +284,7 @@ impl MonitorUiPanel for Mlm2xProPanel {
         self.close_alignment(cx.ctx, false);
     }
 
-    fn draw_embedded(
-        &mut self,
-        ui: &mut egui::Ui,
-        cx: &MonitorUiContext<'_>,
-        page: EmbeddedPage,
-    ) {
+    fn draw_embedded(&mut self, ui: &mut egui::Ui, cx: &MonitorUiContext<'_>, page: EmbeddedPage) {
         let tab = match page {
             EmbeddedPage::Replays => VideoTab::Replay,
             EmbeddedPage::Alignment => VideoTab::Alignment,
@@ -705,11 +700,7 @@ mod tests {
         // Wi-Fi and USB carry video: "Shot Videos" joins the list.
         for mode in [ConnectionMode::Wifi, ConnectionMode::Usb] {
             ctx.update_settings(|s| s.monitors.mlm2xpro.connection_mode = mode);
-            assert_eq!(
-                titles(&mut panel, &ctx),
-                ["Shot Videos"],
-                "{mode:?}"
-            );
+            assert_eq!(titles(&mut panel, &ctx), ["Shot Videos"], "{mode:?}");
         }
 
         // Back to Bluetooth: the section is gone again.
@@ -729,7 +720,13 @@ mod tests {
         ctx.update_settings(|s| s.monitors.mlm2xpro.connection_mode = ConnectionMode::Wifi);
         let ask = |panel: &mut Mlm2xProPanel| {
             let state = ctx.snapshot();
-            panel.intercept_connect(&egui_ctx, &MonitorUiContext { ctx: &ctx, state: &state })
+            panel.intercept_connect(
+                &egui_ctx,
+                &MonitorUiContext {
+                    ctx: &ctx,
+                    state: &state,
+                },
+            )
         };
         assert!(ask(&mut panel), "nothing saved: the popup opens");
         assert!(panel.wifi_prompt.is_some());
@@ -758,7 +755,10 @@ mod tests {
         let egui_ctx = egui::Context::default();
         let mut panel = Mlm2xProPanel::default();
         let state = ctx.snapshot();
-        let cx = MonitorUiContext { ctx: &ctx, state: &state };
+        let cx = MonitorUiContext {
+            ctx: &ctx,
+            state: &state,
+        };
         panel.update(&egui_ctx, &cx);
         let sections = panel.settings_sections();
         assert_eq!(sections.len(), 1);
@@ -788,7 +788,9 @@ mod tests {
                 _ => {}
             }
         }
-        out.shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
+        out.shapes
+            .iter()
+            .for_each(|s| collect(&s.shape, &mut texts));
         for expected in [
             "Ball Position Video (Experimental)",
             "Show Ball Position Video While Placing the Ball",

@@ -45,7 +45,10 @@ pub fn plan(inputs: &StatusInputs<'_>) -> Option<StatusMessage> {
     if !inputs.open_api_status || inputs.pureplay || !inputs.readiness_reported {
         return None;
     }
-    let fields = simulator_fields(inputs.wait, StatusFields::from_setting(inputs.include_ball_detected));
+    let fields = simulator_fields(
+        inputs.wait,
+        StatusFields::from_setting(inputs.include_ball_detected),
+    );
     let json = if inputs.pretend_sgo {
         // The SquareGolf shape: same fields, its fixed message. The made-up
         // keepalive does not go out in Tournament Mode, nor does this.
@@ -135,8 +138,7 @@ impl ShotGate {
     /// and at least the gap after the last answer.
     pub fn open(&self, now: Instant) -> bool {
         let shot_in_flight = self.queue.iter().any(|(at, kind)| {
-            *kind == InFlight::Shot
-                && now.saturating_duration_since(*at) < RESPONSE_PATIENCE
+            *kind == InFlight::Shot && now.saturating_duration_since(*at) < RESPONSE_PATIENCE
         });
         if shot_in_flight {
             return false;

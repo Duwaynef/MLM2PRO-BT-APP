@@ -169,8 +169,7 @@ fn detect() -> Option<String> {
 pub fn parse_nmcli(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let (kind, name) = line.split_once(':')?;
-        (kind == "wifi" && !name.trim().is_empty())
-            .then(|| name.trim().to_string())
+        (kind == "wifi" && !name.trim().is_empty()).then(|| name.trim().to_string())
     })
 }
 
@@ -247,10 +246,7 @@ mod tests {
             parse_networksetup("Current Wi-Fi Network: HomeNet\n"),
             Some("HomeNet".into())
         );
-        assert_eq!(
-            parse_networksetup("Current Wi-Fi Network: \n"),
-            None
-        );
+        assert_eq!(parse_networksetup("Current Wi-Fi Network: \n"), None);
         assert_eq!(
             parse_netsh("   SSID : HomeNet\n   State : connected\n"),
             Some("HomeNet".into())
@@ -271,10 +267,7 @@ mod tests {
     fn wait_for_quiet_cache() {
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
-            let busy = CACHE
-                .lock()
-                .map(|state| state.in_flight)
-                .unwrap_or(false);
+            let busy = CACHE.lock().map(|state| state.in_flight).unwrap_or(false);
             if !busy {
                 return;
             }

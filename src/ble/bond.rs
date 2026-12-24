@@ -219,7 +219,11 @@ pub(super) mod windows_pair {
     const POLL: Duration = Duration::from_millis(50);
 
     /// Wait for `op` until `deadline`, cancelling it when the time is up.
-    pub(in crate::ble) fn wait<T>(op: IAsyncOperation<T>, deadline: Instant, what: &str) -> Result<T, String>
+    pub(in crate::ble) fn wait<T>(
+        op: IAsyncOperation<T>,
+        deadline: Instant,
+        what: &str,
+    ) -> Result<T, String>
     where
         T: windows::core::RuntimeType + 'static,
     {
@@ -316,9 +320,8 @@ pub(super) mod windows_pair {
             .map_err(|e| format!("unpair request: {e}"))
             .and_then(|op| wait(op, deadline, "unpairing"))?;
         match result.Status().map_err(|e| format!("unpair status: {e}"))? {
-            DeviceUnpairingResultStatus::Unpaired | DeviceUnpairingResultStatus::AlreadyUnpaired => {
-                Ok(true)
-            }
+            DeviceUnpairingResultStatus::Unpaired
+            | DeviceUnpairingResultStatus::AlreadyUnpaired => Ok(true),
             other => Err(format!("unpairing failed (status {})", other.0)),
         }
     }

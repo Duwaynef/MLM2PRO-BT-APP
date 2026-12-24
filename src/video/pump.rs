@@ -8,10 +8,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::ffmpeg::{
-    file_args, find_ffmpeg_for_host, hwaccel_failed, hwaccel_name, live_args,
-    mark_hwaccel_failed, RtspTransport,
+    file_args, find_ffmpeg_for_host, hwaccel_failed, hwaccel_name, live_args, mark_hwaccel_failed,
+    RtspTransport,
 };
-use super::{FRAME_QUEUE_CAP, stall_timeout, start_timeout};
+use super::{stall_timeout, start_timeout, FRAME_QUEUE_CAP};
 #[cfg(test)]
 use super::{STALL_TIMEOUT, START_TIMEOUT};
 
@@ -246,8 +246,10 @@ pub fn yuv420_to_rgb(yuv: &[u8], width: u32, height: u32, color: YuvColor, out: 
             let v10 = yuv[v_at + j0 * cw + i1] as f32;
             let v01 = yuv[v_at + j1 * cw + i0] as f32;
             let v11 = yuv[v_at + j1 * cw + i1] as f32;
-            let du = (u00 * (1.0 - fx) + u10 * fx) * (1.0 - fy) + (u01 * (1.0 - fx) + u11 * fx) * fy;
-            let dv = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy;
+            let du =
+                (u00 * (1.0 - fx) + u10 * fx) * (1.0 - fy) + (u01 * (1.0 - fx) + u11 * fx) * fy;
+            let dv =
+                (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy;
             let yy = ((yuv[row_u + x] as f32) - yo) * yl;
             let uu = (du - 128.0) * cl;
             let vv = (dv - 128.0) * cl;
@@ -283,9 +285,7 @@ impl PumpStatus {
     /// Short human label for the status line.
     pub fn label(&self) -> String {
         match self {
-            PumpStatus::FfmpegMissing => {
-                "Video needs FFmpeg, which is not installed".to_string()
-            }
+            PumpStatus::FfmpegMissing => "Video needs FFmpeg, which is not installed".to_string(),
             PumpStatus::Starting => "Starting video…".to_string(),
             PumpStatus::Running => "Live".to_string(),
             // The reason is technical and goes to the log, see `log_problem`.
@@ -587,7 +587,14 @@ impl FramePump {
             guard.is_live = true;
         }
         let args = live_args(url, width, height, fps, transport);
-        self.spawn(args, width, height, true, None, crate::video::memtrace::Job::Playback)
+        self.spawn(
+            args,
+            width,
+            height,
+            true,
+            None,
+            crate::video::memtrace::Job::Playback,
+        )
     }
 
     /// Restart the last live pump on the other RTSP transport (TCP ↔ UDP).
@@ -616,7 +623,15 @@ impl FramePump {
         fps: u32,
         job: crate::video::memtrace::Job,
     ) -> Result<(), String> {
-        let args = file_args(path, start_secs, width, height, fps, !hwaccel_failed(), "rgb24");
+        let args = file_args(
+            path,
+            start_secs,
+            width,
+            height,
+            fps,
+            !hwaccel_failed(),
+            "rgb24",
+        );
         self.last_live = None;
         {
             let mut guard = lock(&self.inner);
@@ -725,10 +740,8 @@ impl FramePump {
         // Whether the first attempt asks for hardware decoding, so a failed
         // one knows it is worth retrying without it. A platform that names no
         // decoder has nothing to retry from.
-        let hwaccel_used = !is_live
-            && retry.is_some()
-            && !hwaccel_failed()
-            && hwaccel_name().is_some();
+        let hwaccel_used =
+            !is_live && retry.is_some() && !hwaccel_failed() && hwaccel_name().is_some();
         let retry_at = retry.as_ref().map(|file| (file.start_secs, file.fps));
 
         // The reader thread starts the child: once for the given arguments,
@@ -855,16 +868,17 @@ impl FramePump {
                 // The attempt running now is the retry without -hwaccel.
                 let mut attempt_is_retry = false;
                 loop {
-                    let launched = launch(attempt_offset).and_then(|mut child| match child.stdout.take() {
-                        Some(stdout) => Ok((child, stdout)),
-                        None => {
-                            crate::video::memtrace::track_reaping(child.id());
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            crate::video::memtrace::track_done(child.id());
-                            Err(std::io::Error::other("no stdout pipe"))
-                        }
-                    });
+                    let launched =
+                        launch(attempt_offset).and_then(|mut child| match child.stdout.take() {
+                            Some(stdout) => Ok((child, stdout)),
+                            None => {
+                                crate::video::memtrace::track_reaping(child.id());
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                crate::video::memtrace::track_done(child.id());
+                                Err(std::io::Error::other("no stdout pipe"))
+                            }
+                        });
                     let (mut child, stdout) = match launched {
                         Ok(launched) => launched,
                         Err(e) => {
@@ -931,7 +945,10 @@ impl FramePump {
                                 was_paused = true;
                                 guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }
-                            if guard.run_id != my_run_id || guard.stop || stop.load(Ordering::SeqCst) {
+                            if guard.run_id != my_run_id
+                                || guard.stop
+                                || stop.load(Ordering::SeqCst)
+                            {
                                 break;
                             }
                             if was_paused {
@@ -963,7 +980,10 @@ impl FramePump {
 
                         {
                             let mut guard = lock(&inner);
-                            if guard.run_id != my_run_id || guard.stop || stop.load(Ordering::SeqCst) {
+                            if guard.run_id != my_run_id
+                                || guard.stop
+                                || stop.load(Ordering::SeqCst)
+                            {
                                 break;
                             }
                             // Move `buf` into the frame without cloning, swapping
@@ -1010,7 +1030,8 @@ impl FramePump {
                                     };
                                     let deadline = base + cur_iv;
                                     let now = Instant::now();
-                                    let Some(remaining) = deadline.checked_duration_since(now) else {
+                                    let Some(remaining) = deadline.checked_duration_since(now)
+                                    else {
                                         next_deadline = Some(deadline);
                                         break;
                                     };
@@ -1530,7 +1551,10 @@ mod tests {
         let mut delta = rgb.clone();
         delta_encode_pixels(&mut delta, w, h, false);
         delta_decode_pixels(&mut delta, w, h, false);
-        assert_eq!(delta, rgb, "the delta filter alone must be exactly reversible");
+        assert_eq!(
+            delta, rgb,
+            "the delta filter alone must be exactly reversible"
+        );
         let compressed = compress_pixels(&rgb, w, h, false);
         let frame = Frame {
             width: w,
@@ -1541,11 +1565,16 @@ mod tests {
             seq: 1,
         };
         let mut back = Vec::new();
-        assert!(frame.decompress_into(&mut back), "the frame must decompress");
+        assert!(
+            frame.decompress_into(&mut back),
+            "the frame must decompress"
+        );
         assert_eq!(back, rgb, "RGB round trip must be byte exact");
 
         // YUV: the planes' own rows, one and a half bytes per pixel.
-        let yuv: Vec<u8> = (0..w as usize * h as usize * 3 / 2).map(|_| next()).collect();
+        let yuv: Vec<u8> = (0..w as usize * h as usize * 3 / 2)
+            .map(|_| next())
+            .collect();
         let compressed = compress_pixels(&yuv, w, h, true);
         let frame = Frame {
             width: w,
@@ -1559,7 +1588,10 @@ mod tests {
             seq: 2,
         };
         let mut back = Vec::new();
-        assert!(frame.decompress_into(&mut back), "the frame must decompress");
+        assert!(
+            frame.decompress_into(&mut back),
+            "the frame must decompress"
+        );
         assert_eq!(back, yuv, "YUV round trip must be byte exact");
 
         // A truncated buffer is refused, never shown as wrong pixels.
@@ -1571,7 +1603,10 @@ mod tests {
             ..frame
         };
         let mut back = Vec::new();
-        assert!(!frame.decompress_into(&mut back), "truncation must be caught");
+        assert!(
+            !frame.decompress_into(&mut back),
+            "truncation must be caught"
+        );
     }
 
     #[test]
@@ -1613,7 +1648,14 @@ mod tests {
         assert!(matches!(pump.status(), PumpStatus::Failed(_)));
 
         let err2 = pump
-            .start_file("/tmp/clip.mp4", 0.0, 16, 0, 10, crate::video::memtrace::Job::Playback)
+            .start_file(
+                "/tmp/clip.mp4",
+                0.0,
+                16,
+                0,
+                10,
+                crate::video::memtrace::Job::Playback,
+            )
             .expect_err("zero height must be rejected");
         assert!(err2.contains("non-zero"), "{err2}");
         assert!(matches!(pump.status(), PumpStatus::Failed(_)));
@@ -1700,7 +1742,8 @@ mod tests {
         let (open, gate) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
         pump.report_progress_for_tests(tx);
-        pump.run(slow(gate), 12, (2, 2), false, None, false).unwrap();
+        pump.run(slow(gate), 12, (2, 2), false, None, false)
+            .unwrap();
         // The launch is gated, so there is nothing to fail yet: a pump still
         // launching is not a silent start, however far in the future `now` is.
         pump.fail_if_silent_start(later());
@@ -1711,13 +1754,17 @@ mod tests {
         expect(&rx, PumpEvent::Spawned);
         // Launched and silent past the window: now it counts as silent.
         pump.fail_if_silent_start(later());
-        assert!(matches!(pump.status(), PumpStatus::Failed(_)), "now it is silent");
+        assert!(
+            matches!(pump.status(), PumpStatus::Failed(_)),
+            "now it is silent"
+        );
 
         // Stopped meanwhile: the child must not outlive its launch.
         let (open, gate) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
         pump.report_progress_for_tests(tx);
-        pump.run(slow(gate), 12, (2, 2), false, None, false).unwrap();
+        pump.run(slow(gate), 12, (2, 2), false, None, false)
+            .unwrap();
         pump.stop();
         open.send(()).unwrap();
         // The launch still happens — and the reader reaps the child (killed
@@ -1829,7 +1876,14 @@ mod tests {
     #[test]
     fn pump_reports_stopped_after_stop() {
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 5, crate::video::memtrace::Job::Playback);
+        let _ = pump.start_file(
+            "/definitely/not/a/real/clip.mp4",
+            0.0,
+            16,
+            16,
+            5,
+            crate::video::memtrace::Job::Playback,
+        );
         pump.stop();
         assert_eq!(pump.status(), PumpStatus::Stopped);
         assert_eq!(pump.produced(), 0);
@@ -1842,7 +1896,14 @@ mod tests {
         // work from any bare thread.
         let handle = std::thread::spawn(|| {
             let mut pump = FramePump::default();
-            let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 10, crate::video::memtrace::Job::Playback);
+            let _ = pump.start_file(
+                "/definitely/not/a/real/clip.mp4",
+                0.0,
+                16,
+                16,
+                10,
+                crate::video::memtrace::Job::Playback,
+            );
             pump.stop();
             assert_eq!(pump.status(), PumpStatus::Stopped);
         });
@@ -1852,7 +1913,14 @@ mod tests {
     #[test]
     fn pump_speed_and_pause_state_round_trip() {
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 2.0, 16, 16, 20, crate::video::memtrace::Job::Playback);
+        let _ = pump.start_file(
+            "/definitely/not/a/real/clip.mp4",
+            2.0,
+            16,
+            16,
+            20,
+            crate::video::memtrace::Job::Playback,
+        );
         // Speed + pause bookkeeping survives a (here failing) spawn.
         assert!(!pump.is_paused());
         pump.set_speed(0.5);
@@ -1869,7 +1937,14 @@ mod tests {
     #[test]
     fn start_live_clears_previous_file_pacing() {
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 30, crate::video::memtrace::Job::Playback);
+        let _ = pump.start_file(
+            "/definitely/not/a/real/clip.mp4",
+            0.0,
+            16,
+            16,
+            30,
+            crate::video::memtrace::Job::Playback,
+        );
         assert!(lock(&pump.inner).frame_interval.is_some());
         let _ = pump.start_live_with("rtsp://127.0.0.1:1/live", 16, 16, 15, RtspTransport::Tcp);
         {
@@ -2043,7 +2118,14 @@ mod tests {
     fn file_pump_does_not_register_in_live_runs() {
         let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut pump = FramePump::default();
-        let _ = pump.start_file("/definitely/not/a/real/clip.mp4", 0.0, 16, 16, 10, crate::video::memtrace::Job::Playback);
+        let _ = pump.start_file(
+            "/definitely/not/a/real/clip.mp4",
+            0.0,
+            16,
+            16,
+            10,
+            crate::video::memtrace::Job::Playback,
+        );
         let registered = live_runs()
             .lock()
             .map(|r| r.iter().any(|e| Arc::ptr_eq(&e.child, &pump.child_slot)))
@@ -2065,10 +2147,7 @@ mod tests {
             while let Some(frame) = pump.next_frame() {
                 patterns.push(frame.rgb[0]);
             }
-            done = matches!(
-                pump.status(),
-                PumpStatus::Finished | PumpStatus::Failed(_)
-            );
+            done = matches!(pump.status(), PumpStatus::Finished | PumpStatus::Failed(_));
             if !done {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -2098,7 +2177,15 @@ mod tests {
         let log = dir.join("log1.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub1", 0, 6, 1, 0, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
+        pump.start_file(
+            "/fake.mp4",
+            0.0,
+            2,
+            2,
+            10,
+            crate::video::memtrace::Job::Playback,
+        )
+        .unwrap();
         let patterns = drain_patterns(&pump, Instant::now() + Duration::from_secs(10));
         assert_eq!(patterns, vec![b'B'; 6], "the retry's frames, in order");
         let text = std::fs::read_to_string(&log).unwrap();
@@ -2115,7 +2202,15 @@ mod tests {
         let log = dir.join("log2.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub2", 3, 6, 1, 0, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
+        pump.start_file(
+            "/fake.mp4",
+            0.0,
+            2,
+            2,
+            10,
+            crate::video::memtrace::Job::Playback,
+        )
+        .unwrap();
         let patterns = drain_patterns(&pump, Instant::now() + Duration::from_secs(10));
         assert_eq!(
             patterns,
@@ -2137,7 +2232,15 @@ mod tests {
         let log = dir.join("log3.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub3", 0, 0, 1, 1, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
+        pump.start_file(
+            "/fake.mp4",
+            0.0,
+            2,
+            2,
+            10,
+            crate::video::memtrace::Job::Playback,
+        )
+        .unwrap();
         let until = Instant::now() + Duration::from_secs(10);
         let status = loop {
             let status = pump.status();
@@ -2158,12 +2261,24 @@ mod tests {
         let log = dir.join("log4.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub4", 0, 9, 1, 0, false, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
+        pump.start_file(
+            "/fake.mp4",
+            0.0,
+            2,
+            2,
+            10,
+            crate::video::memtrace::Job::Playback,
+        )
+        .unwrap();
         let patterns = drain_patterns(&pump, Instant::now() + Duration::from_secs(10));
         assert_eq!(patterns, vec![b'B'; 9]);
         let text = std::fs::read_to_string(&log).unwrap();
         let calls: Vec<&str> = text.lines().collect();
-        assert_eq!(calls.len(), 2, "the next file tries hardware again: {calls:?}");
+        assert_eq!(
+            calls.len(),
+            2,
+            "the next file tries hardware again: {calls:?}"
+        );
         assert!(calls[0].contains("-hwaccel"), "{calls:?}");
 
         // A stop during the retry window kills the child and stops the pump.
@@ -2171,7 +2286,15 @@ mod tests {
         let log = dir.join("log5.txt");
         let mut pump = FramePump::default();
         pump.set_ffmpeg_for_tests(stub_ffmpeg_script(&dir, "stub5", 3, 6, 1, 0, true, &log));
-        pump.start_file("/fake.mp4", 0.0, 2, 2, 10, crate::video::memtrace::Job::Playback).unwrap();
+        pump.start_file(
+            "/fake.mp4",
+            0.0,
+            2,
+            2,
+            10,
+            crate::video::memtrace::Job::Playback,
+        )
+        .unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while pump.produced() < 3 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
@@ -2236,34 +2359,59 @@ mod tests {
             (
                 "pc-bt709",
                 vec![
-                    "-pix_fmt", "yuvj420p",
-                    "-color_range", "pc",
-                    "-colorspace", "bt709",
+                    "-pix_fmt",
+                    "yuvj420p",
+                    "-color_range",
+                    "pc",
+                    "-colorspace",
+                    "bt709",
                 ],
                 "yuvj420p",
-                YuvColor { full: true, bt709: true },
+                YuvColor {
+                    full: true,
+                    bt709: true,
+                },
             ),
             // x264 spells BT.601 as `smpte170m`; the app's rules resolve it
             // to the same limited-range, BT.601 matrix swscale then uses.
             (
                 "tv-601",
                 vec![
-                    "-pix_fmt", "yuv420p",
-                    "-color_range", "tv",
-                    "-colorspace", "smpte170m",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-color_range",
+                    "tv",
+                    "-colorspace",
+                    "smpte170m",
                 ],
                 "yuv420p",
-                YuvColor { full: false, bt709: false },
+                YuvColor {
+                    full: false,
+                    bt709: false,
+                },
             ),
             // An untagged SD clip keeps the resolution default: limited range,
             // BT.601 — the same answer ffmpeg's swscale gives for it.
-            ("untagged", vec!["-pix_fmt", "yuv420p"], "yuv420p", YuvColor { full: false, bt709: false }),
+            (
+                "untagged",
+                vec!["-pix_fmt", "yuv420p"],
+                "yuv420p",
+                YuvColor {
+                    full: false,
+                    bt709: false,
+                },
+            ),
         ] {
             let clip = dir.join(format!("{name}.mp4"));
             let status = std::process::Command::new(&ffmpeg)
                 .args([
-                    "-y", "-v", "error", "-f", "lavfi",
-                    "-i", "color=c=black:s=64x48:r=10,geq=r='128+X':g='128+Y':b='128+(X+Y)/2'",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=64x48:r=10,geq=r='128+X':g='128+Y':b='128+(X+Y)/2'",
                 ])
                 .args(["-frames:v", "2"])
                 .args(&encode)
@@ -2282,7 +2430,13 @@ mod tests {
             let mut right_max = 0_u8;
             let mut mine = Vec::new();
             for i in 0..frames {
-                yuv420_to_rgb(&yuv[i * yuv_frame..(i + 1) * yuv_frame], 64, 48, right, &mut mine);
+                yuv420_to_rgb(
+                    &yuv[i * yuv_frame..(i + 1) * yuv_frame],
+                    64,
+                    48,
+                    right,
+                    &mut mine,
+                );
                 let (m, x) = channel_diff(&rgb[i * rgb_frame..(i + 1) * rgb_frame], &mine);
                 right_sum += m;
                 right_max = right_max.max(x);

@@ -203,7 +203,10 @@ pub struct Startup {
 /// time, and keep the old run's log when a marker says an update happened.
 pub fn begin_startup(dir: &Path, after_update_from: Option<&str>, now: i64) -> Startup {
     let mut marker = read_marker(dir);
-    if marker.as_ref().is_some_and(|m| now - m.created_unix > KEEP_SECS) {
+    if marker
+        .as_ref()
+        .is_some_and(|m| now - m.created_unix > KEEP_SECS)
+    {
         remove_files(dir);
         marker = None;
     }
@@ -233,7 +236,9 @@ impl Startup {
         match (&self.after_update_from, &self.marker) {
             (Some(from), marker) => {
                 let to = marker.as_ref().map(|m| m.to_version.as_str());
-                let from = marker.as_ref().map_or(from.as_str(), |m| m.from_version.as_str());
+                let from = marker
+                    .as_ref()
+                    .map_or(from.as_str(), |m| m.from_version.as_str());
                 log.info(match to {
                     Some(to) => format!("Application Started (after update from {from} to {to})"),
                     None => format!("Application Started (after update from {from})"),
@@ -305,7 +310,11 @@ mod tests {
         assert!(m.summary().contains("process 777"));
         let mut failed = marker();
         record_spawn(&dir, &mut failed, Err("access denied".into()));
-        assert!(read_marker(&dir).unwrap().spawn_error.unwrap().contains("access denied"));
+        assert!(read_marker(&dir)
+            .unwrap()
+            .spawn_error
+            .unwrap()
+            .contains("access denied"));
         // The new version already cleaned up: no stale marker comes back.
         remove_files(&dir);
         record_spawn(&dir, &mut m, Ok(1));
@@ -439,6 +448,9 @@ mod tests {
         let text = log_text(&dir, &log);
         let dir_text = dir.to_string_lossy().into_owned();
         assert!(!text.contains(&dir_text), "{text}");
-        assert_eq!(file_name(&dir.join("MLM2PRO-BT-APP.exe")), "MLM2PRO-BT-APP.exe");
+        assert_eq!(
+            file_name(&dir.join("MLM2PRO-BT-APP.exe")),
+            "MLM2PRO-BT-APP.exe"
+        );
     }
 }

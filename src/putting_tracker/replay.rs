@@ -394,14 +394,7 @@ impl Encoder {
         let args: &[&str] = match self {
             Self::OpenH264 => unreachable!("handled above"),
             Self::Cpu => &[
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                &q,
-                "-threads",
-                &threads,
-                "-pix_fmt",
+                "libx264", "-preset", "fast", "-crf", &q, "-threads", &threads, "-pix_fmt",
                 "yuv420p",
             ],
             Self::Nvidia => &[
@@ -418,32 +411,11 @@ impl Encoder {
                 "nv12",
             ],
             Self::Amd => &[
-                "h264_amf",
-                "-quality",
-                "quality",
-                "-rc",
-                "cqp",
-                "-qp_i",
-                &q,
-                "-qp_p",
-                &q,
-                "-pix_fmt",
-                "nv12",
+                "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", &q, "-qp_p", &q,
+                "-pix_fmt", "nv12",
             ],
-            Self::Intel => &[
-                "h264_qsv",
-                "-global_quality",
-                &q,
-                "-pix_fmt",
-                "nv12",
-            ],
-            Self::Apple => &[
-                "h264_videotoolbox",
-                "-q:v",
-                &apple,
-                "-pix_fmt",
-                "nv12",
-            ],
+            Self::Intel => &["h264_qsv", "-global_quality", &q, "-pix_fmt", "nv12"],
+            Self::Apple => &["h264_videotoolbox", "-q:v", &apple, "-pix_fmt", "nv12"],
         };
         std::iter::once("-c:v")
             .chain(args.iter().copied())
@@ -919,7 +891,9 @@ mod tests {
         // Better quality and bigger pictures ask for more bitrate, capped.
         let low = openh264_bitrate(26, 1920, 1080, 30).parse::<u64>().unwrap();
         let high = openh264_bitrate(18, 1920, 1080, 30).parse::<u64>().unwrap();
-        let max = openh264_bitrate(10, 3840, 2160, 120).parse::<u64>().unwrap();
+        let max = openh264_bitrate(10, 3840, 2160, 120)
+            .parse::<u64>()
+            .unwrap();
         assert!(low < high && high < max && max <= 60_000_000);
 
         // libx264 keeps its CRF workflow.

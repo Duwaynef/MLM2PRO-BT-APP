@@ -2,9 +2,7 @@
 //! the centre line and the Ball Placement overlay painted over the video.
 
 use super::layout::{rs_view_rect, TileChrome, TileSlot};
-use super::overlay::{
-    paint_gs_overlay, paint_legend_bar, paint_rs_overlay, TileOverlay,
-};
+use super::overlay::{paint_gs_overlay, paint_legend_bar, paint_rs_overlay, TileOverlay};
 use super::pumps::{camera_stream, camera_stream_error, stream_label};
 use super::AlignmentWindowState;
 use crate::launch_monitor::mlm2pro::alignment::{
@@ -83,11 +81,7 @@ pub(super) fn render_camera_tiles(
             stream_label(camera_stream(ui_state, camera), pump, error, name)
         }
     });
-    let overlay = tile_overlay_ctx(
-        layout,
-        ui_state.mlm2pro().ball_position.as_ref(),
-        camera,
-    );
+    let overlay = tile_overlay_ctx(layout, ui_state.mlm2pro().ball_position.as_ref(), camera);
     let container = ui.available_size().max(egui::vec2(1.0, 1.0));
     video_tile(
         ui,

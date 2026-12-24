@@ -149,11 +149,16 @@ mod tests {
     fn closed_links_are_told_from_failed_writes() {
         let other = |text: &str| btleplug::Error::Other(text.to_string().into());
         // As logged on Windows.
-        let closed = "Error { code: HRESULT(0x80000013), message: \"The object has been closed.\" }";
+        let closed =
+            "Error { code: HRESULT(0x80000013), message: \"The object has been closed.\" }";
         assert!(is_link_closed(&other(closed)));
-        assert!(is_link_closed(&other("HRESULT(0x80000013): Das Objekt wurde geschlossen.")));
+        assert!(is_link_closed(&other(
+            "HRESULT(0x80000013): Das Objekt wurde geschlossen."
+        )));
         assert!(is_link_closed(&btleplug::Error::NotConnected));
-        assert!(!is_link_closed(&other("GATT Protocol Error: Write Not Permitted")));
+        assert!(!is_link_closed(&other(
+            "GATT Protocol Error: Write Not Permitted"
+        )));
         assert!(!is_link_closed(&btleplug::Error::PermissionDenied));
     }
 

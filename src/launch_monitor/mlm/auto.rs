@@ -42,7 +42,9 @@ pub fn model_from_name(name: &str) -> Option<RapsodoModel> {
     // The MLM2PRO filter's reference: a name that starts with `MLM2` or
     // contains `MLM2-` (as the original C# app matches it).
     if has_any_prefix(name, &MLM2_NAME_PREFIXES)
-        || MLM2_NAME_FRAGMENTS.iter().any(|f| contains_ignore_ascii_case(name, f))
+        || MLM2_NAME_FRAGMENTS
+            .iter()
+            .any(|f| contains_ignore_ascii_case(name, f))
     {
         return Some(RapsodoModel::Mlm2Pro);
     }
@@ -289,8 +291,11 @@ pub fn remember_and_request(ctx: &SharedContext, model: RapsodoModel, reason: Re
     // with Auto-Connect off (the 2026-12-21 log: the switch happened and the
     // new driver then sat idle until the app was restarted).
     ctx.request_rapsodo_switch_and_connect(kind);
-    ctx.logger
-        .info(format!("Auto: {} ({}); switching driver", model.label(), reason.text()));
+    ctx.logger.info(format!(
+        "Auto: {} ({}); switching driver",
+        model.label(),
+        reason.text()
+    ));
 }
 
 /// The read-only look: any list at all, 10 s to connect, 10 s to discover.
@@ -333,7 +338,10 @@ pub async fn screen_known(
 ) -> bool {
     let (model, reason) = match model_from_name(name) {
         Some(model) => (Some(model), Reason::Name),
-        None => (confirm_by_characteristics(p, &ctx.logger).await, Reason::Characteristics),
+        None => (
+            confirm_by_characteristics(p, &ctx.logger).await,
+            Reason::Characteristics,
+        ),
     };
     match model {
         Some(model) if model != running => {
@@ -454,7 +462,10 @@ mod tests {
         // All required V3 characteristics: an MLM2PRO on FW 6.0.9 offers
         // them as well, so without a name they stay an MLM2PRO.
         let xpro: Vec<Uuid> = v3_filter::REQUIRED.to_vec();
-        assert_eq!(model_from_characteristics(&xpro), Some(RapsodoModel::Mlm2Pro));
+        assert_eq!(
+            model_from_characteristics(&xpro),
+            Some(RapsodoModel::Mlm2Pro)
+        );
         // Two of the three is not enough.
         assert_eq!(
             model_from_characteristics(&xpro[..2]),
@@ -471,13 +482,13 @@ mod tests {
             Some(RapsodoModel::Mlm2Pro)
         );
         let mixed = [xpro.clone(), vec![nb::NATIVE_SERIAL_UUID]].concat();
-        assert_eq!(model_from_characteristics(&mixed), Some(RapsodoModel::Mlm2Pro));
+        assert_eq!(
+            model_from_characteristics(&mixed),
+            Some(RapsodoModel::Mlm2Pro)
+        );
         // Nothing known: unknown, never "not XPRO" and never "MLM2PRO".
         assert_eq!(model_from_characteristics(&[]), None);
-        assert_eq!(
-            model_from_characteristics(&[Uuid::from_u128(42)]),
-            None
-        );
+        assert_eq!(model_from_characteristics(&[Uuid::from_u128(42)]), None);
     }
 
     #[test]
@@ -584,11 +595,17 @@ mod tests {
         ]
         .concat();
         assert!(is_v3_only(&v3_full));
-        assert_eq!(model_from_characteristics(&v3_full), Some(RapsodoModel::Mlm2Pro));
+        assert_eq!(
+            model_from_characteristics(&v3_full),
+            Some(RapsodoModel::Mlm2Pro)
+        );
         // The marker alone, without the V2 set, says V3 as well.
         let marker_only = [standard.as_slice(), &[v3_filter::MARKER]].concat();
         assert!(is_v3_only(&marker_only));
-        assert_eq!(model_from_characteristics(&marker_only), Some(RapsodoModel::Mlm2Pro));
+        assert_eq!(
+            model_from_characteristics(&marker_only),
+            Some(RapsodoModel::Mlm2Pro)
+        );
 
         // An old-firmware MLM2PRO: the whole V2 set, no V3 one. Unchanged.
         let v2 = [standard.as_slice(), &legacy_v2_set()].concat();
@@ -607,7 +624,10 @@ mod tests {
         // MLM2PRO driver keeps a unit that still speaks V2.
         let marker_and_v2 = [legacy_v2_set(), vec![v3_filter::MARKER]].concat();
         assert!(!is_v3_only(&marker_and_v2));
-        assert_eq!(model_from_characteristics(&marker_and_v2), Some(RapsodoModel::Mlm2Pro));
+        assert_eq!(
+            model_from_characteristics(&marker_and_v2),
+            Some(RapsodoModel::Mlm2Pro)
+        );
         // Nothing V3 at all is never V3.
         assert!(!is_v3_only(&standard));
         assert!(!is_v3_only(&[]));
@@ -623,25 +643,48 @@ mod tests {
             Decision::Connect
         );
         assert_eq!(
-            decide(&pro_only, "MLM2-M2P1", Some(RapsodoModel::Mlm2xPro), RapsodoModel::Mlm2xPro),
+            decide(
+                &pro_only,
+                "MLM2-M2P1",
+                Some(RapsodoModel::Mlm2xPro),
+                RapsodoModel::Mlm2xPro
+            ),
             Decision::Switch(RapsodoModel::Mlm2Pro, Reason::Name)
         );
         assert_eq!(
-            decide(&Sightings::default(), "MLM2-M2P1", Some(RapsodoModel::Mlm2xPro), RapsodoModel::Mlm2xPro),
+            decide(
+                &Sightings::default(),
+                "MLM2-M2P1",
+                Some(RapsodoModel::Mlm2xPro),
+                RapsodoModel::Mlm2xPro
+            ),
             Decision::Switch(RapsodoModel::Mlm2Pro, Reason::Name),
             "a late name decides the same way"
         );
         // A real MLM2XPRO still goes to (and stays on) the MLM2XPRO driver.
         assert_eq!(
-            decide(&Sightings::default(), "MLM2-M2X1", Some(RapsodoModel::Mlm2xPro), RapsodoModel::Mlm2xPro),
+            decide(
+                &Sightings::default(),
+                "MLM2-M2X1",
+                Some(RapsodoModel::Mlm2xPro),
+                RapsodoModel::Mlm2xPro
+            ),
             Decision::Connect
         );
         let xpro_only = sightings(&[("MLM2-M2X1", Some(-50))]);
         assert_eq!(
-            decide(&xpro_only, "MLM2-M2X1", Some(RapsodoModel::Mlm2Pro), RapsodoModel::Mlm2Pro),
+            decide(
+                &xpro_only,
+                "MLM2-M2X1",
+                Some(RapsodoModel::Mlm2Pro),
+                RapsodoModel::Mlm2Pro
+            ),
             Decision::Switch(RapsodoModel::Mlm2xPro, Reason::Name)
         );
-        assert_eq!(model_from_characteristics(&legacy_v2_set()), Some(RapsodoModel::Mlm2Pro));
+        assert_eq!(
+            model_from_characteristics(&legacy_v2_set()),
+            Some(RapsodoModel::Mlm2Pro)
+        );
     }
 
     /// An Auto switch carries the attempt that detected it: the driver
@@ -706,7 +749,10 @@ mod tests {
         assert!(is_v3_only(&fw609));
         // The Windows log: this unit advertised no name. Its table matches an
         // MLM2XPRO's, but without a name it must stay an MLM2PRO.
-        assert_eq!(model_from_characteristics(&fw609), Some(RapsodoModel::Mlm2Pro));
+        assert_eq!(
+            model_from_characteristics(&fw609),
+            Some(RapsodoModel::Mlm2Pro)
+        );
         assert_eq!(
             model_from_gap_and_characteristics(None, &fw609),
             Some(RapsodoModel::Mlm2Pro)
@@ -743,13 +789,23 @@ mod tests {
             "the only unit in range corrects the running driver"
         );
         assert_eq!(
-            decide(&pro_only, "MLM2-M2P1", Some(RapsodoModel::Mlm2Pro), RapsodoModel::Mlm2xPro),
+            decide(
+                &pro_only,
+                "MLM2-M2P1",
+                Some(RapsodoModel::Mlm2Pro),
+                RapsodoModel::Mlm2xPro
+            ),
             Decision::Switch(RapsodoModel::Mlm2Pro, Reason::Name)
         );
         // A remembered MLM2XPRO in front of an MLM2PRO name: an MLM2PRO on
         // either firmware is the MLM2PRO driver's, so the name corrects it.
         assert_eq!(
-            decide(&pro_only, "MLM2-M2P1", Some(RapsodoModel::Mlm2xPro), RapsodoModel::Mlm2xPro),
+            decide(
+                &pro_only,
+                "MLM2-M2P1",
+                Some(RapsodoModel::Mlm2xPro),
+                RapsodoModel::Mlm2xPro
+            ),
             Decision::Switch(RapsodoModel::Mlm2Pro, Reason::Name),
         );
 
@@ -759,7 +815,12 @@ mod tests {
             Decision::Connect
         );
         assert_eq!(
-            decide(&xpro_only, "MLM2-M2X1", Some(RapsodoModel::Mlm2Pro), RapsodoModel::Mlm2Pro),
+            decide(
+                &xpro_only,
+                "MLM2-M2X1",
+                Some(RapsodoModel::Mlm2Pro),
+                RapsodoModel::Mlm2Pro
+            ),
             Decision::Switch(RapsodoModel::Mlm2xPro, Reason::Name)
         );
     }
@@ -770,11 +831,21 @@ mod tests {
 
         // The last-used model stays, whoever is running.
         assert_eq!(
-            decide(&both, "MLM2-M2X1", Some(RapsodoModel::Mlm2Pro), RapsodoModel::Mlm2Pro),
+            decide(
+                &both,
+                "MLM2-M2X1",
+                Some(RapsodoModel::Mlm2Pro),
+                RapsodoModel::Mlm2Pro
+            ),
             Decision::KeepLastUsed
         );
         assert_eq!(
-            decide(&both, "MLM2-M2P1", Some(RapsodoModel::Mlm2Pro), RapsodoModel::Mlm2xPro),
+            decide(
+                &both,
+                "MLM2-M2P1",
+                Some(RapsodoModel::Mlm2Pro),
+                RapsodoModel::Mlm2xPro
+            ),
             Decision::Switch(RapsodoModel::Mlm2Pro, Reason::LastUsed)
         );
 
@@ -817,7 +888,12 @@ mod tests {
         // without a memory the strongest signal decides.
         let both = sightings(&[("MLM2-M2P1", Some(-60)), ("MLM2-M2X1", Some(-40))]);
         assert_eq!(
-            decide(&both, "MLM2-M2X1", Some(RapsodoModel::Mlm2Pro), RapsodoModel::Mlm2xPro),
+            decide(
+                &both,
+                "MLM2-M2X1",
+                Some(RapsodoModel::Mlm2Pro),
+                RapsodoModel::Mlm2xPro
+            ),
             Decision::Switch(RapsodoModel::Mlm2Pro, Reason::LastUsed)
         );
         let both = sightings(&[("MLM2-M2P1", Some(-40)), ("MLM2-M2X1", Some(-60))]);

@@ -24,10 +24,10 @@ mod tests;
 mod tiles;
 mod wizard;
 
-use crate::launch_monitor::mlm2pro::LM_STATUS_CONNECTED;
 use crate::launch_monitor::mlm2pro::alignment::{
     tilt_freshness, AlignmentWizard, TiltFreshness, TiltGate, TiltStabilizer, CAMERA_GS, CAMERA_RS,
 };
+use crate::launch_monitor::mlm2pro::LM_STATUS_CONNECTED;
 use crate::launch_monitor::mlm2pro::{Mlm2ProContext, Mlm2ProView};
 use crate::launch_monitor::{ArmIntent, MonitorCommand};
 use crate::state::{BackendCommand, SharedContext, SimulatorPhase, UiState};
@@ -243,7 +243,11 @@ impl AlignmentWindowState {
 
     /// Switch tabs. A replay does not keep playing out of sight.
     pub fn show_tab(&mut self, tab: VideoTab) {
-        let tab = if self.replays_only { VideoTab::Replay } else { tab };
+        let tab = if self.replays_only {
+            VideoTab::Replay
+        } else {
+            tab
+        };
         if tab != VideoTab::Replay {
             self.replay.pause();
         }
@@ -594,10 +598,7 @@ fn render_inner(
     // at the band's full width, the same width the browser's band packs at —
     // the compare band's while comparing.
     let stats_overflow = if state.tab == VideoTab::Replay && state.replay.comparing() {
-        crate::ui::replay_stats::compare_overflow(
-            ui,
-            &ui_state.settings.video.replay_stats,
-        )
+        crate::ui::replay_stats::compare_overflow(ui, &ui_state.settings.video.replay_stats)
     } else {
         crate::ui::replay_stats::overflow(ui, &ui_state.settings.video.replay_stats)
     };
@@ -637,7 +638,9 @@ fn render_inner(
                     }
                     let active = state.tab == tab;
                     let hover = match tab {
-                        VideoTab::Alignment => "Line up and level your launch monitor before hitting",
+                        VideoTab::Alignment => {
+                            "Line up and level your launch monitor before hitting"
+                        }
                         VideoTab::Replay => "Watch saved shot videos",
                     };
                     if theme::pill_tab_button(ui, label, active, 32.0)
