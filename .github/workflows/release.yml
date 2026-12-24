@@ -210,23 +210,32 @@ jobs:
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
-          # Pinned to autobuild 2026-12-24 14:01 (master N-130659, g2e805fa820),
-          # the same non-shared LGPL flavour as before. The moving `latest` release
-          # this step used to track was removed upstream — every asset under it 404s
-          # and release run 51599626246 died here on both OSes. The repo also moved
-          # from BtbN/FFmpeg-Builds to FFmpeg-Builds/FFmpeg-Builds; these are the
-          # canonical URLs. Upstream keeps only a limited number of dated autobuilds
-          # (39 at the time of writing), so the pin can expire: on any download
-          # failure, fall back to the newest release's win64 LGPL (non-shared) asset
-          # instead of killing the release.
-          $pinned = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-N-130659-g2e805fa820-win64-lgpl.zip"
-          try {
-            Invoke-WebRequest -Uri $pinned -OutFile ffmpeg-lgpl.zip
-          } catch {
+          # Pinned to the month-end build of November 2026 (autobuild-2026-11-30-12-45,
+          # master N-129410, g7deb6639f9), the same non-shared LGPL flavour as before.
+          # Upstream retention keeps the last build of each month for two years (plus
+          # the last 14 daily builds), so a month-end pin outlives the daily builds.
+          # The floating `latest` tag was removed upstream — every asset under it 404s
+          # and release run 51599626246 died here — but it is tried again in case it
+          # comes back; if both fail, the newest release's win64 LGPL (non-shared)
+          # asset from the API is the last resort. The repo moved from BtbN/FFmpeg-
+          # Builds to FFmpeg-Builds/FFmpeg-Builds; these are the canonical URLs.
+          $pinned = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-N-129410-g7deb6639f9-win64-lgpl.zip"
+          $latest = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
+          $downloaded = $false
+          foreach ($url in @($pinned, $latest)) {
+            try {
+              Invoke-WebRequest -Uri $url -OutFile ffmpeg-lgpl.zip
+              $downloaded = $true
+              break
+            } catch {
+              Write-Host "FFmpeg download failed for $url"
+            }
+          }
+          if (-not $downloaded) {
             $newest = Invoke-RestMethod "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1"
             $asset = $newest[0].assets | Where-Object { $_.name -like "*-win64-lgpl.zip" } | Select-Object -First 1
-            if (-not $asset) { throw "the newest BtbN release has no win64 LGPL (non-shared) asset" }
-            Write-Host "pinned FFmpeg download failed; falling back to $($newest[0].tag_name): $($asset.name)"
+            if (-not $asset) { throw "the newest FFmpeg-Builds release has no win64 LGPL (non-shared) asset" }
+            Write-Host "falling back to the newest release: $($newest[0].tag_name): $($asset.name)"
             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg-lgpl.zip
           }
           Expand-Archive -Path ffmpeg-lgpl.zip -DestinationPath ffmpeg-lgpl -Force
@@ -245,25 +254,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Pinned to autobuild 2026-12-24 14:01 (master N-130659, g2e805fa820),
-          # the same non-shared LGPL flavour as before. The moving `latest` release
-          # this step used to track was removed upstream — every asset under it 404s
-          # and release run 51599626246 died here on both OSes. The repo also moved
-          # from BtbN/FFmpeg-Builds to FFmpeg-Builds/FFmpeg-Builds; these are the
-          # canonical URLs. Upstream keeps only a limited number of dated autobuilds
-          # (39 at the time of writing), so the pin can expire: on any download
-          # failure, fall back to the newest release's linux64 LGPL (non-shared)
-          # asset instead of killing the release.
-          pinned="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-N-130659-g2e805fa820-linux64-lgpl.tar.xz"
-          if ! curl -fsSL --retry 3 -o ffmpeg-lgpl.tar.xz "$pinned"; then
+          # Pinned to the month-end build of November 2026 (autobuild-2026-11-30-12-45,
+          # master N-129410, g7deb6639f9), the same non-shared LGPL flavour as before.
+          # Upstream retention keeps the last build of each month for two years (plus
+          # the last 14 daily builds), so a month-end pin outlives the daily builds.
+          # The floating `latest` tag was removed upstream — every asset under it 404s
+          # and release run 51599626246 died here — but it is tried again in case it
+          # comes back; if both fail, the newest release's linux64 LGPL (non-shared)
+          # asset from the API is the last resort. The repo moved from BtbN/FFmpeg-
+          # Builds to FFmpeg-Builds/FFmpeg-Builds; these are the canonical URLs.
+          pinned="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-N-129410-g7deb6639f9-linux64-lgpl.tar.xz"
+          latest="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-lgpl.tar.xz"
+          downloaded=""
+          for url in "$pinned" "$latest"; do
+            if curl -fsSL --retry 3 -o ffmpeg-lgpl.tar.xz "$url"; then
+              downloaded="$url"
+              break
+            fi
+            echo "FFmpeg download failed for $url"
+          done
+          if [ -z "$downloaded" ]; then
             newest=$(curl -fsSL "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1")
             tag=$(jq -r '.[0].tag_name' <<< "$newest")
             url=$(jq -r '.[0].assets[].browser_download_url' <<< "$newest" | grep -E '\-linux64-lgpl\.tar\.xz$' | head -n 1)
             if [ -z "$url" ]; then
-              echo "the newest BtbN release has no linux64 LGPL (non-shared) asset" >&2
+              echo "the newest FFmpeg-Builds release has no linux64 LGPL (non-shared) asset" >&2
               exit 1
             fi
-            echo "pinned FFmpeg download failed; falling back to $tag: $url"
+            echo "falling back to the newest release: $tag: $url"
             curl -fsSL --retry 3 -o ffmpeg-lgpl.tar.xz "$url"
           fi
           mkdir -p ffmpeg-lgpl
